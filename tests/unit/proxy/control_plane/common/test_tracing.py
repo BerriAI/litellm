@@ -1,5 +1,6 @@
 import asyncio
 import importlib.abc
+import os
 import sys
 from collections.abc import Iterator, Mapping, Sequence
 from importlib.machinery import ModuleSpec
@@ -26,6 +27,7 @@ from litellm.proxy.control_plane.common.tracing import (
     tracing_enabled,
 )
 from litellm.proxy.control_plane.settings import ControlPlaneSettings
+from tests.test_litellm_rust.support.child_interpreter import run_child_interpreter
 from tests.unit.proxy.control_plane.support import DATAPLANES, MASTER_KEY, Licensed, response, rig
 
 PROXY_ROUTE: Final = "GET /api/v1/dataplanes/{dataplane_id}/proxy/{path:path}"
@@ -484,3 +486,33 @@ def test_app_shutdown_flushes_the_server_span() -> None:
     assert reply.status_code == 200, reply.text
     server_spans: Final = _by_kind(exporter.get_finished_spans(), SpanKind.SERVER)
     assert tuple(span.name for span in server_spans) == (PROXY_ROUTE,)
+
+
+_BUILD_AN_EXPORTING_PROVIDER: Final = """
+import os
+
+from prometheus_client import REGISTRY
+
+from litellm.proxy.control_plane.common.tracing import build_provider
+from litellm.proxy.control_plane.settings import ControlPlaneSettings
+
+provider = build_provider(ControlPlaneSettings.model_validate({"LITELLM_MASTER_KEY": os.environ["MASTER_KEY"]}))
+print(sorted(name for name in REGISTRY._names_to_collectors if name.startswith("litellm_otel")))
+provider.shutdown()
+"""
+
+
+def test_a_control_plane_that_exports_traces_registers_no_otel_v2_span_export_counters() -> None:
+    ran: Final = run_child_interpreter(
+        _BUILD_AN_EXPORTING_PROVIDER,
+        env={
+            **os.environ,
+            "MASTER_KEY": MASTER_KEY,
+            "OTEL_EXPORTER": "otlp_http",
+            "OTEL_ENDPOINT": "http://127.0.0.1:9",
+        },
+        timeout=120,
+    )
+
+    assert ran.returncode == 0, ran.stderr
+    assert ran.stdout.strip() == "[]"

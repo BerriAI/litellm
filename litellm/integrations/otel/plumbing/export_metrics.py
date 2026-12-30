@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
 from opentelemetry import metrics
 from opentelemetry.metrics import Counter as OtelCounter
 from opentelemetry.metrics import Meter
+from opentelemetry.sdk.metrics import MeterProvider as SDKMeterProvider
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor, SpanExporter, SpanExportResult
 
@@ -36,6 +37,9 @@ _LossFinalizer: TypeAlias = "weakref.finalize[[int], ReadableSpan]"
 
 _DESTINATION_LABELS: Final = ("destination", "scope")
 _DROP_LABELS: Final = (*_DESTINATION_LABELS, "reason")
+_PROMETHEUS_EXPORTED: Final = "litellm_otel_spans_exported"
+_PROMETHEUS_FAILURES: Final = "litellm_otel_span_export_failures"
+_PROMETHEUS_DROPPED: Final = "litellm_otel_spans_dropped"
 _EXPORTED_HELP: Final = "Spans an OTel v2 exporter delivered to its destination"
 _FAILURES_HELP: Final = "Export calls an OTel v2 exporter gave up on, each losing its batch of spans"
 _DROPPED_HELP: Final = (
@@ -86,15 +90,21 @@ def prometheus_export_counters(registry: "CollectorRegistry | None" = None) -> _
     target: Final = REGISTRY if registry is None else registry
     return _PrometheusCounters(
         exported=PrometheusCounter(
-            "litellm_otel_spans_exported", _EXPORTED_HELP, labelnames=_DESTINATION_LABELS, registry=target
+            _PROMETHEUS_EXPORTED, _EXPORTED_HELP, labelnames=_DESTINATION_LABELS, registry=target
         ),
         failures=PrometheusCounter(
-            "litellm_otel_span_export_failures", _FAILURES_HELP, labelnames=_DESTINATION_LABELS, registry=target
+            _PROMETHEUS_FAILURES, _FAILURES_HELP, labelnames=_DESTINATION_LABELS, registry=target
         ),
-        dropped=PrometheusCounter(
-            "litellm_otel_spans_dropped", _DROPPED_HELP, labelnames=_DROP_LABELS, registry=target
-        ),
+        dropped=PrometheusCounter(_PROMETHEUS_DROPPED, _DROPPED_HELP, labelnames=_DROP_LABELS, registry=target),
     )
+
+
+def span_export_counters_on_the_otel_meter() -> frozenset[str]:
+    """The prometheus names of the counters an OTel SDK meter provider already exports under their OTel names.
+    A push of the prometheus registry over OTLP leaves these out, or a backend would receive every span twice."""
+    if isinstance(metrics.get_meter_provider(), SDKMeterProvider):
+        return frozenset({_PROMETHEUS_EXPORTED, _PROMETHEUS_FAILURES, _PROMETHEUS_DROPPED})
+    return frozenset()
 
 
 def _labels(target: ExportTarget) -> Mapping[str, str]:

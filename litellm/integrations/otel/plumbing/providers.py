@@ -1973,14 +1973,14 @@ def _spec_processor(
     strip_message_content: bool,
     strip_destination_langfuse_attributes: bool,
     langfuse_mapped: bool,
-    export_scope: ExportScope,
+    export_scope: ExportScope | None,
 ) -> SpanProcessor:
     batching: Final = _processor_for(
         _exporter_from_spec(spec),
         (spec.use_simple_processor if spec.use_simple_processor is not None else use_simple_processor),
         counted_as=(
             ExportTarget(spec.owner.value if spec.owner is not None else _GENERIC_DESTINATION, export_scope)
-            if _exports_to_the_wire(spec)
+            if export_scope is not None and _exports_to_the_wire(spec)
             else None
         ),
     )
@@ -2032,7 +2032,7 @@ def build_tracer_provider(
     tenant_overrides: bool = False,
     strip_message_content: bool = False,
     console_default: bool = False,
-    export_scope: ExportScope = "operator",
+    export_scope: ExportScope | None = "operator",
 ) -> TracerProvider:
     """Build the shared :class:`TracerProvider`.
 
@@ -2063,7 +2063,8 @@ def build_tracer_provider(
     vendor preset or the proxy's background global logger was never asked to print.
 
     ``export_scope`` labels the span export counters of every exporter that sends to
-    a destination: ``tenant`` for a provider built for a key's or team's own account.
+    a destination: ``tenant`` for a provider built for a key's or team's own account,
+    and ``None`` for a provider outside OTel v2, whose exports are not counted.
     """
     excluded_db_systems: Final[frozenset[str]] = (
         config.excluded_services
