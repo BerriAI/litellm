@@ -96,6 +96,7 @@ from litellm.llms.base_llm.base_utils import (
 )
 from litellm.llms.base_llm.chat.transformation import REQUEST_PARAMS, BaseConfig, BaseLLMException
 from litellm.types.llms.anthropic import (
+    ANTHROPIC_ADVISOR_TOOL_NAME,
     ANTHROPIC_ADVISOR_TOOL_TYPE,
     ANTHROPIC_BETA_HEADER_VALUES,
     ANTHROPIC_COMPUTER_TOOL_NAME,
@@ -1739,7 +1740,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 raise ValueError("Advisor tool must have a valid model")
             _advisor_tool: Final = AnthropicAdvisorTool(
                 type=ANTHROPIC_ADVISOR_TOOL_TYPE,
-                name="advisor",
+                name=ANTHROPIC_ADVISOR_TOOL_NAME,
                 model=advisor_model,
             )
             if _tool_dict.get("max_uses") is not None:

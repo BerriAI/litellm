@@ -17,11 +17,14 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.types.llms.anthropic import (
+    ANTHROPIC_ADVISOR_TOOL_NAME,
+    ANTHROPIC_ADVISOR_TOOL_TYPE,
     ANTHROPIC_COMPUTER_TOOL_NAME,
     ANTHROPIC_COMPUTER_TOOL_TYPE_PREFIX,
     ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX,
 )
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicUsage
+from litellm.types.llms.bedrock import bedrock_unnamed_claude_tool_name
 from litellm.types.llms.gemini import GEMINI_SEARCH_TOOL_ID_PREFIX
 from litellm.types.llms.openai import AllMessageValues, ResponseAPIUsage
 from litellm.types.responses.main import hosted_web_tool_call, web_search_call_tool_id, with_hosted_web_tool_arguments
@@ -472,21 +475,23 @@ def anthropic_tool_names(tool: object) -> tuple[str, ...]:
 
 
 def chat_typed_tool_names(tool: object) -> tuple[str, ...]:
-    """Every name a non-function chat completions tool can act under. Claude's typed tools (bash, text editor,
-    computer, and the other hosted tools) carry a flat ``name`` or ``function.name``, and a computer tool whose
-    ``function`` has no name acts as ``computer``."""
+    """Every name a non-function chat completions tool can act under once a chat translation sends it to Claude: its
+    flat ``name``, its ``function.name``, and the name a translation fills in itself (``computer`` for a computer
+    tool's unnamed ``function``, Bedrock's names for an unnamed bash or text editor tool, and ``advisor`` always)."""
     fields: Final = _dict_or_none(tool)
-    tool_type: Final = None if fields is None else fields.get("type")
-    if fields is None or tool_type == "function":
+    raw_type: Final = None if fields is None else fields.get("type")
+    if fields is None or raw_type == "function":
         return ()
+    tool_type: Final = raw_type if isinstance(raw_type, str) else ""
     function: Final = _dict_or_none(fields.get("function"))
     unnamed_function_name: Final = (
-        ANTHROPIC_COMPUTER_TOOL_NAME
-        if isinstance(tool_type, str) and tool_type.startswith(ANTHROPIC_COMPUTER_TOOL_TYPE_PREFIX)
-        else None
+        ANTHROPIC_COMPUTER_TOOL_NAME if tool_type.startswith(ANTHROPIC_COMPUTER_TOOL_TYPE_PREFIX) else None
     )
     function_name: Final = None if function is None else function.get("name", unnamed_function_name)
-    return tuple(name for name in (fields.get("name"), function_name) if isinstance(name, str) and name)
+    unnamed_tool_name: Final = None if "name" in fields else bedrock_unnamed_claude_tool_name(tool_type)
+    advisor_name: Final = ANTHROPIC_ADVISOR_TOOL_NAME if tool_type == ANTHROPIC_ADVISOR_TOOL_TYPE else None
+    candidates: Final = (fields.get("name"), function_name, unnamed_tool_name, advisor_name)
+    return tuple(dict.fromkeys(name for name in candidates if isinstance(name, str) and name))
 
 
 def _inline_tool_definition(block: object) -> object | None:

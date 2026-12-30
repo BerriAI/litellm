@@ -142,6 +142,7 @@ class AnthropicToolSearchToolBM25(TypedDict, total=False):
 
 
 ANTHROPIC_ADVISOR_TOOL_TYPE: Final = "advisor_20260301"
+ANTHROPIC_ADVISOR_TOOL_NAME: Final = "advisor"
 ANTHROPIC_COMPUTER_TOOL_TYPE_PREFIX: Final = "computer_"
 ANTHROPIC_COMPUTER_TOOL_NAME: Final = "computer"
 

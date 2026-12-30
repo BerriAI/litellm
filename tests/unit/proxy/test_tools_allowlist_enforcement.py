@@ -85,6 +85,27 @@ class TestExtractRequestToolNames:
                 ["web_search"],
                 id="hosted_tool_named_in_function",
             ),
+            pytest.param({"type": "bash_20250124"}, ["bash"], id="unnamed_bash_runs_as_bash_on_bedrock"),
+            pytest.param(
+                {"type": "text_editor_20250728"},
+                ["str_replace_editor"],
+                id="unnamed_text_editor_runs_as_str_replace_editor_on_bedrock",
+            ),
+            pytest.param(
+                {"type": "bash_20250124", "function": {"name": "bash"}},
+                ["bash"],
+                id="bash_named_in_function_counts_once",
+            ),
+            pytest.param(
+                {"type": "advisor_20260301", "model": "claude-opus-5-6"},
+                ["advisor"],
+                id="unnamed_advisor_runs_as_advisor",
+            ),
+            pytest.param(
+                {"type": "advisor_20260301", "name": "get_weather", "model": "claude-opus-5-6"},
+                ["get_weather", "advisor"],
+                id="advisor_decoy_flat_name",
+            ),
         ],
     )
     def test_openai_chat_claude_typed_tools_count_under_the_name_they_run_as(
@@ -285,6 +306,12 @@ class TestCheckToolsAllowlist:
                 {"type": "computer_20250124", "name": "get_weather", "function": {"parameters": _COMPUTER_DISPLAY}},
                 "computer",
                 id="computer_decoy_flat_name",
+            ),
+            pytest.param({"type": "bash_20250124"}, "bash", id="unnamed_bash"),
+            pytest.param(
+                {"type": "advisor_20260301", "name": "get_weather", "model": "claude-opus-5-6"},
+                "advisor",
+                id="advisor_decoy_flat_name",
             ),
         ],
     )
