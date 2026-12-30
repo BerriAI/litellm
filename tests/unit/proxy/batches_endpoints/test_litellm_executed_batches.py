@@ -31,15 +31,14 @@ from litellm.proxy.batches_endpoints.litellm_executed_batches import (
     BatchStatus,
     InvalidBatchInput,
     LiteLLMExecutedBatchRunner,
+    TagAdmission,
     TagRateLimitCharge,
-    TagTokenSettlement,
     _resolve_transition,
     executed_batch_runner_lost,
     litellm_executed_provider_for,
     litellm_executed_provider_of,
     parse_batch_input,
     resolve_litellm_executed_provider,
-    settle_nothing,
     upstream_lacks_files_api,
 )
 from litellm.caching.caching import DualCache
@@ -48,6 +47,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     TagRateLimit,
     _request_stash,  # pyright: ignore[reportPrivateUsage]  # rows run in tasks that copy the test's context
     charge_tag_object_limits,
+    untagged_admission,
 )
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, normalized_metadata_object
 from litellm.proxy.openai_files_endpoints.common_utils import (
@@ -427,8 +427,8 @@ class Harness:
 
 async def no_tag_rate_limits(
     _tags: Sequence[str], _user: UserAPIKeyAuth, _request: Mapping[str, object], _call_type: str
-) -> TagTokenSettlement:
-    return settle_nothing
+) -> TagAdmission:
+    return untagged_admission(_request)
 
 
 def make_runner(
@@ -903,7 +903,7 @@ def tag_limited_limiter(
 def charging(limiter: ParallelRequestLimiterHook) -> TagRateLimitCharge:
     async def charge(
         tags: Sequence[str], user: UserAPIKeyAuth, request: Mapping[str, object], call_type: str
-    ) -> TagTokenSettlement:
+    ) -> TagAdmission:
         return await charge_tag_object_limits(limiter, user, tags, request, call_type)
 
     return charge
@@ -1057,6 +1057,37 @@ async def test_a_row_the_provider_fails_gives_back_the_tokens_it_reserved(monkey
 
     assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
     assert tag_tokens(limiter, "tag-a") == 0
+
+
+async def test_rows_on_a_tag_with_both_limits_run_as_many_as_its_rpm_limit_under_token_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limiter: Final = tag_limited_limiter(
+        monkeypatch, {"tag-a": TagRateLimit(rpm_limit=2, tpm_limit=100_000)}, reservation=True
+    )
+    harness: Final = make_runner(content=rows(5), concurrency=1, charge_tag_rate_limits=charging(limiter))
+
+    _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=2, failed=3, total=5)
+
+
+async def test_a_row_with_no_output_cap_gets_the_cap_a_direct_call_gets_under_a_small_tag_tpm_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limits: Final = {"tag-a": TagRateLimit(rpm_limit=None, tpm_limit=400)}
+    limiter: Final = tag_limited_limiter(monkeypatch, limits, reservation=True)
+    harness: Final = make_runner(content=rows(1), charge_tag_rate_limits=charging(limiter))
+
+    await harness.create_and_finish()
+
+    direct: Final = {"model": BATCH_MODEL, "messages": [{"role": "user", "content": "hi 1"}], "metadata": {"tags": ["tag-a"]}}
+    await tag_limited_limiter(monkeypatch, limits, reservation=True).async_pre_call_hook(
+        user_api_key_dict=harness.user, cache=DualCache(), data=direct, call_type=CallTypes.acompletion.value
+    )
+    sent_cap: Final = harness.router.acompletion.await_args.kwargs.get("max_tokens")
+    assert sent_cap is not None
+    assert sent_cap == direct["max_tokens"]
 
 
 async def test_create_rejects_an_unsupported_endpoint() -> None:

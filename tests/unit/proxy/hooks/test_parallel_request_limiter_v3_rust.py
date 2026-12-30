@@ -5702,7 +5702,7 @@ async def test_a_tag_object_charge_settles_the_used_tokens_on_its_tpm_limited_ta
         internal_usage_cache=InternalUsageCache(DualCache()), tag_rate_limit_resolver=resolver
     )
 
-    settle: Final = await charge_tag_object_limits(
+    admission: Final = await charge_tag_object_limits(
         handler,
         UserAPIKeyAuth(api_key=hash_token("sk-batch-tokens")),
         ["tpm-tag", "rpm-tag"],
@@ -5710,7 +5710,7 @@ async def test_a_tag_object_charge_settles_the_used_tokens_on_its_tpm_limited_ta
         call_type,
     )
     tpm_tag_before: Final = _tokens_counted(handler, "tag", "tpm-tag")
-    await settle(usage)
+    await admission.settle(usage)
 
     assert _tokens_counted(handler, "tag", "tpm-tag") - tpm_tag_before == settled_tokens
     assert _tokens_counted(handler, "tag", "rpm-tag") == 0
@@ -5730,9 +5730,9 @@ async def test_a_tag_object_charge_settled_after_its_window_rolls_over_counts_in
     )
     batch_key: Final = UserAPIKeyAuth(api_key=hash_token("sk-batch-rollover"))
 
-    settle: Final = await charge_tag_object_limits(handler, batch_key, ["tpm-tag"], _TAGGED_REQUEST, "acompletion")
+    admission: Final = await charge_tag_object_limits(handler, batch_key, ["tpm-tag"], _TAGGED_REQUEST, "acompletion")
     controller.advance(handler.window_size + 1)
-    await settle(Usage(prompt_tokens=100, completion_tokens=50, total_tokens=150))
+    await admission.settle(Usage(prompt_tokens=100, completion_tokens=50, total_tokens=150))
 
     with pytest.raises(ProxyRateLimitError) as refused:
         await charge_tag_object_limits(handler, batch_key, ["tpm-tag"], _TAGGED_REQUEST, "acompletion")
@@ -5753,10 +5753,29 @@ async def test_a_tag_object_charge_reserves_its_estimated_tokens_and_gives_back_
     first: Final = await charge_tag_object_limits(handler, batch_key, ["tpm-tag"], _TAGGED_REQUEST, "acompletion")
     with pytest.raises(ProxyRateLimitError) as refused:
         await charge_tag_object_limits(handler, batch_key, ["tpm-tag"], _TAGGED_REQUEST, "acompletion")
-    await first(None)
+    await first.settle(None)
     await charge_tag_object_limits(handler, batch_key, ["tpm-tag"], _TAGGED_REQUEST, "acompletion")
 
     assert "Limit type: tokens" in str(refused.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_a_tag_with_both_limits_admits_as_many_requests_as_its_rpm_limit_under_token_reservation(monkeypatch):
+    monkeypatch.setenv("LITELLM_RATE_LIMIT_WINDOW_SIZE", "60")
+    monkeypatch.setenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", "true")
+    _request_stash.set(None)
+    resolver, _ = _static_tag_limits({"both-tag": TagRateLimit(rpm_limit=2, tpm_limit=100_000)})
+    handler = _PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), tag_rate_limit_resolver=resolver
+    )
+    batch_key: Final = UserAPIKeyAuth(api_key=hash_token("sk-batch-both-limits"))
+
+    for _ in range(2):
+        await charge_tag_object_limits(handler, batch_key, ["both-tag"], _TAGGED_REQUEST, "acompletion")
+    with pytest.raises(ProxyRateLimitError) as refused:
+        await charge_tag_object_limits(handler, batch_key, ["both-tag"], _TAGGED_REQUEST, "acompletion")
+
+    assert "Limit type: requests" in str(refused.value.detail)
 
 
 # --------------------------------------------------------------------------

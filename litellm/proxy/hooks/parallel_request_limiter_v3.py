@@ -2690,19 +2690,14 @@ async def _reserve_tag_object_tokens(
     tagged: Mapping[str, object],
     request: Mapping[str, object],
     call_type: str,
-    descriptors: Sequence[RateLimitDescriptor],
+    min_tpm_limit: int,
 ) -> tuple[ReservationOperation, ...]:
     model: Final = request.get("model")
-    tpm_limits: Final = tuple(
-        limit
-        for descriptor in descriptors
-        if (limit := (descriptor["rate_limit"] or {}).get("tokens_per_unit")) is not None
-    )
-    if not limiter.tpm_reservation_enabled or not tpm_limits:
+    if not limiter.tpm_reservation_enabled:
         return ()
     estimate: Final = await offload_token_count(estimate_tokens_and_unpriced_media)(
         data=dict(request),
-        min_configured_tpm_limit=min(tpm_limits),
+        min_configured_tpm_limit=min_tpm_limit,
         call_type=call_type,
         configured_output_tokens=get_estimated_output_tokens(
             user_api_key_dict=user_api_key_dict, model_name=model if isinstance(model, str) else None
@@ -2714,7 +2709,7 @@ async def _reserve_tag_object_tokens(
         limiter,
         user_api_key_dict,
         tagged,
-        {"kind": "tag_objects"},
+        {"kind": "tag_object_tokens"},
         {"kind": "reserve_socket_turn", "input_tokens": estimate.input_tokens, "output_tokens": estimate.output_tokens},
         batched=False,
     )
@@ -2724,18 +2719,38 @@ async def _reserve_tag_object_tokens(
     return tuple(map(reservation_operation, _NATIVE_OPS.validate_python(reserved.reply["refunds"])))
 
 
+@dataclass(frozen=True, slots=True)
+class TagObjectAdmission:
+    request: Mapping[str, object]
+    settle: Callable[[Usage | None], Awaitable[None]]
+
+
+async def _settle_nothing(_usage: Usage | None) -> None:
+    return None
+
+
+def untagged_admission(request: Mapping[str, object]) -> TagObjectAdmission:
+    return TagObjectAdmission(request=request, settle=_settle_nothing)
+
+
+def _output_capped(request: Mapping[str, object], call_type: str, min_tpm_limit: int) -> Mapping[str, object]:
+    capped: Final = dict(request)
+    cap_output_for_limit(capped, min_tpm_limit, call_type)
+    return MappingProxyType(capped)
+
+
 async def charge_tag_object_limits(
     limiter: ParallelRequestLimiterHook,
     user_api_key_dict: UserAPIKeyAuth,
     tags: Sequence[str],
     request: Mapping[str, object],
     call_type: str,
-) -> Callable[[Usage | None], Awaitable[None]]:
+) -> TagObjectAdmission:
     """Check and count a request the proxy runs outside its pre-call against the rpm and tpm limits set on its
-    tags' Tag objects, reserving its estimated tokens when token reservation is on, and raising the 429 a direct
-    call gets once one is used up. The returned settlement, called once whether the request succeeded or not,
-    charges the tokens it used to each of those tags with a tpm limit and gives back the reservation, as a direct
-    call's success or failure does."""
+    tags' Tag objects, as a direct call's pre-call does: the output cap a small tpm limit puts on a request with
+    none, a reservation of its estimated tokens when token reservation is on, and the 429 once a limit is used up.
+    The admission's settlement, called once whether the request succeeded or not, charges the tokens it used to
+    each tpm-limited tag and gives back the reservation, as a direct call's success or failure does."""
     model: Final = request.get("model")
     tagged: Final = MappingProxyType({"model": model, "metadata": {"tags": list(tags)}})
     checked: Final = await run_scoped(
@@ -2749,12 +2764,16 @@ async def charge_tag_object_limits(
     response: Final = _native_reply(checked.reply)
     if response["overall_code"] == "OVER_LIMIT":
         handle_rate_limit_error(limiter, response, checked.descriptors, model if isinstance(model, str) else None)
-    if not any(
-        (descriptor["rate_limit"] or {}).get("tokens_per_unit") is not None for descriptor in checked.descriptors
-    ):
-        return _settle_nothing
+    tpm_limits: Final = tuple(
+        limit
+        for descriptor in checked.descriptors
+        if (limit := (descriptor["rate_limit"] or {}).get("tokens_per_unit")) is not None
+    )
+    if not tpm_limits:
+        return untagged_admission(request)
+    capped: Final = _output_capped(request, call_type, min(tpm_limits))
     refunds: Final = await _reserve_tag_object_tokens(
-        limiter, user_api_key_dict, tagged, request, call_type, checked.descriptors
+        limiter, user_api_key_dict, tagged, capped, call_type, min(tpm_limits)
     )
 
     async def settle(usage: Usage | None) -> None:
@@ -2774,11 +2793,7 @@ async def charge_tag_object_limits(
             )
             await increment_reservation_aware_tokens(limiter, refunds, user_api_key_dict.parent_otel_span)
 
-    return settle
-
-
-async def _settle_nothing(_usage: Usage | None) -> None:
-    return None
+    return TagObjectAdmission(request=capped, settle=settle)
 
 
 async def _release_request_capacity_when_admitted(

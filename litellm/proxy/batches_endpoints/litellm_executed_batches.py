@@ -290,14 +290,18 @@ class TagTokenSettlement(Protocol):
     def __call__(self, usage: Usage | None, /) -> Awaitable[None]: ...
 
 
+class TagAdmission(Protocol):
+    @property
+    def request(self) -> Mapping[str, object]: ...
+
+    @property
+    def settle(self) -> TagTokenSettlement: ...
+
+
 class TagRateLimitCharge(Protocol):
     def __call__(
         self, tags: Sequence[str], user_api_key_dict: UserAPIKeyAuth, request: Mapping[str, object], call_type: str, /
-    ) -> Awaitable[TagTokenSettlement]: ...
-
-
-async def settle_nothing(_usage: Usage | None, /) -> None:
-    return None
+    ) -> Awaitable[TagAdmission]: ...
 
 
 @runtime_checkable
@@ -783,18 +787,18 @@ class LiteLLMExecutedBatchRunner:
                 "disable_fallbacks": True,
             }
         )
-        settle: Final = await self.charge_tag_rate_limits(
+        admission: Final = await self.charge_tag_rate_limits(
             _row_request_tags(run.request_tags, body, params),
             run.user_api_key_dict,
             params,
             _ROUTER_METHODS[run.endpoint],
         )
         try:
-            response: Final = await self._router_call(run.endpoint)(**params)
+            response: Final = await self._router_call(run.endpoint)(**admission.request)
         except BaseException:
-            await settle(None)
+            await admission.settle(None)
             raise
-        await settle(get_usage_object(response))
+        await admission.settle(get_usage_object(response))
         return _dump(response)
 
     def _proxy_metadata(self, run: _BatchRun, body: Mapping[str, object]) -> Mapping[str, object]:

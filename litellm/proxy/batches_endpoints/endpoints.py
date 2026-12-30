@@ -31,13 +31,12 @@ from litellm.proxy.batches_endpoints.litellm_executed_batches import (
     LITELLM_EXECUTED_BATCH_UPLOAD_GUIDANCE,
     LiteLLMExecutedBatchRunner,
     ManagedBatchStore,
+    TagAdmission,
     TagRateLimitCharge,
-    TagTokenSettlement,
     batch_error,
     executed_batch_runner_lost,
     litellm_executed_provider_for,
     resolve_litellm_executed_provider,
-    settle_nothing,
 )
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
@@ -54,7 +53,11 @@ from litellm.proxy.common_utils.openai_endpoint_utils import (
     get_custom_llm_provider_from_request_query,
 )
 from litellm.proxy.common_utils.openai_error_payload import with_notice_when_the_file_or_batch_create_may_exist
-from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook, charge_tag_object_limits
+from litellm.proxy.hooks.parallel_request_limiter_v3 import (
+    ParallelRequestLimiterHook,
+    charge_tag_object_limits,
+    untagged_admission,
+)
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     BATCH_CREATE_HIDDEN_PARAM,
@@ -129,9 +132,9 @@ def _tag_rate_limit(proxy_logging_obj: ProxyLogging) -> TagRateLimitCharge:
 
     async def charge(
         tags: Sequence[str], user_api_key_dict: UserAPIKeyAuth, request: Mapping[str, object], call_type: str
-    ) -> TagTokenSettlement:
+    ) -> TagAdmission:
         if not tags or not isinstance(limiter, ParallelRequestLimiterHook):
-            return settle_nothing
+            return untagged_admission(request)
         return await charge_tag_object_limits(limiter, user_api_key_dict, tags, request, call_type)
 
     return charge

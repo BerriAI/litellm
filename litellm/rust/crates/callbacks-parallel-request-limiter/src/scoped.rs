@@ -532,6 +532,27 @@ mod tests {
                 tag("b", json!(null), json!(20))
             ]
         );
+        let tokens = Request {
+            auth: &auth,
+            rpm_limit_type: None,
+            tpm_limit_type: None,
+            metadata: &metadata,
+            lookups: &lookups,
+            request: &crate::builder::RequestFacts {
+                tags: vec![json!("a"), json!("b"), json!("no-limit"), json!("a")],
+                ..crate::builder::RequestFacts::default()
+            },
+            requested_model: Some("m"),
+            window_size: 60,
+        }
+        .select(&Selection::TagObjectTokens)
+        .unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                json!({"key": "tag", "value": "b", "rate_limit": {"tokens_per_unit": 20, "window_size": 60}})
+            ]
+        );
     }
 
     #[rstest]
