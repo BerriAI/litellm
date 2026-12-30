@@ -205,6 +205,18 @@ impl<V: Counter> Memory<V> {
             Ok((Some(V::from(total)), total))
         })
     }
+
+    /// `increment` for an entry memory holds, leaving a missing one missing.
+    pub(crate) fn increment_held(&self, key: &str, amount: Number) -> Result<(), Error> {
+        let _guard = self.guard();
+        self.cache.update(key, Expiry::KeepExisting(None), |held| {
+            let Some(held) = held else {
+                return Ok((None, ()));
+            };
+            let current = held.as_number().ok_or(Error::InvalidEntry(None))?;
+            Ok((Some(V::from(current + amount)), ()))
+        })
+    }
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
