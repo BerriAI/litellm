@@ -137,3 +137,10 @@ def test_cancel_preserves_provider_conflict_and_rejects_the_wrong_method(admin: 
     assert (denied.status_code, denied.headers["allow"]) == (405, "POST")
     assert (response.status_code, response.json()) == (409, conflict)
     assert route.call_count == 1
+
+
+@pytest.mark.parametrize("suffix", ("jobs", "v2/jobs", "jobs/id", "jobs/id/start", "jobs/id/cancel", "jobs/id/files"))
+def test_batch_routes_respect_the_inference_switch(suffix: str) -> None:
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    assert RouteChecks.is_llm_api_route(f"/gnani/stt/v3/batch/{suffix}")

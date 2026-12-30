@@ -13278,12 +13278,6 @@ async def test_client_supplied_inherited_session_marker_keeps_the_switchyard_ses
     assert await switchyard_session({SESSION_ID_INHERITED_METADATA_KEY: True}) == unmarked
 
 
-
-
-
-
-
-
 def _fake_chatgpt_oauth_token(account_id: str) -> str:
     header = base64.urlsafe_b64encode(b'{"alg":"RS256"}').rstrip(b"=").decode()
     payload = (

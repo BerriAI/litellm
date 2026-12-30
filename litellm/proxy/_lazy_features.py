@@ -310,6 +310,7 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
     ),
     LazyFeature(
         name="gnani_batch",
+        route_category=RouteCategory.INFERENCE,
         module_path="litellm.proxy.pass_through_endpoints.gnani_batch",
         path_prefixes=("/gnani/stt/v3/batch/",),
     ),
