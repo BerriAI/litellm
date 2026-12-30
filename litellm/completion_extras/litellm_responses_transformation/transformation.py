@@ -266,7 +266,12 @@ def _effort_with_requested_summary(nested_effort: object, top_level_effort: obje
             return nested_effort
 
 
-_LIFTED_EXTRA_BODY_PARAMS: Final = frozenset({*ResponsesAPIOptionalRequestParams.__annotations__, "reasoning_effort"})
+_CHAT_PARAMS_RENAMED_BY_THE_BRIDGE: Final = frozenset(
+    {"max_completion_tokens", "max_tokens", "reasoning_effort", "verbosity"}
+)
+_LIFTED_EXTRA_BODY_PARAMS: Final = _CHAT_PARAMS_RENAMED_BY_THE_BRIDGE.union(
+    ResponsesAPIOptionalRequestParams.__annotations__
+)
 _RESERVED_EXTRA_BODY_PARAMS: Final = frozenset({"conversation", "input", "model"})
 _AZURE_PROVIDERS: Final = frozenset({"azure", "azure_ai"})
 _AZURE_AUTH_EXTRA_BODY_PARAMS: Final = AZURE_ENTRA_LITELLM_PARAM_KEYS | frozenset({"azure_ad_token_provider"})
