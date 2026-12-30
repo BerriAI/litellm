@@ -56,11 +56,16 @@ def _on_disk(file: Path, sha256: str) -> bool:
     return urlsafe_b64encode(hashlib.sha256(file.read_bytes()).digest()).rstrip(b"=").decode() == sha256
 
 
+def _is_on_disk_rather_than(record: Distribution, other: Distribution) -> bool:
+    own: Final = _files_only_in(record, _listed(other))
+    if own:
+        return _on_disk(*own[0])
+    theirs: Final = _files_only_in(other, _listed(record))
+    return bool(theirs) and not _on_disk(*theirs[0])
+
+
 def _is_the_release_on_disk(record: Distribution, records: tuple[Distribution, ...]) -> bool:
-    empty: Final[frozenset[tuple[str, str]]] = frozenset()
-    others: Final = empty.union(*(_listed(other) for other in records if other is not record))
-    own: Final = _files_only_in(record, others)
-    return bool(own) and _on_disk(*own[0])
+    return all(_is_on_disk_rather_than(record, other) for other in records if other is not record)
 
 
 def release_on_disk(package: Path, name: str) -> str | None:
