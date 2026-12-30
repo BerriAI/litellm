@@ -603,6 +603,19 @@ def test_chat_completions_openai_sdk_stream_and_non_stream_are_masked(gateway: G
         assert len(rig.analyzer.drain()) == len(rig.anonymizer.drain()) == 2
 
 
+def test_chat_completions_stream_fails_closed_when_analyzer_is_down(gateway: Gateway, tmp_path: Path) -> None:
+    identity: Final = "chatcmpl-" + uuid.uuid4().hex
+    with presidio_rig(gateway, tmp_path, openai_provider(identity), analyze=broken) as rig:
+        received: Final = rig.stream(
+            "/v1/chat/completions",
+            {"model": rig.openai, "stream": True, "messages": [{"role": "user", "content": "who designed it"}]},
+        )
+        assert PERSON not in received.text, received.text
+        assert "Presidio analyzer" in received.text, received.text
+        assert len(rig.upstream.drain()) == 1
+        assert rig.anonymizer.drain() == ()
+
+
 def test_mixed_burst_survives_anonymizer_outage_and_recovers(gateway: Gateway, tmp_path: Path) -> None:
     outage: Final = threading.Event()
 

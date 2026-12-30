@@ -1994,58 +1994,50 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         """Apply Presidio masking to streaming output (apply_to_output=True path)."""
         all_chunks: list[ModelResponseStream] = []
         passthrough_due_to_unknown_stream_shape = False
-        try:
-            stream: Final = _coalesce_first_sse_frame(response.__aiter__())
-            async for chunk in stream:
-                whole_stream_masking = (
-                    None
-                    if all_chunks or passthrough_due_to_unknown_stream_shape
-                    else self._whole_stream_masking(chunk, stream, request_data)
-                )
-                if whole_stream_masking is not None:
-                    for masked_chunk in await whole_stream_masking:
-                        yield masked_chunk
-                    return
-                if isinstance(chunk, ModelResponseStream):
-                    if passthrough_due_to_unknown_stream_shape:
-                        yield chunk
-                    else:
-                        all_chunks.append(chunk)
-                elif isinstance(chunk, _SsePreface):
-                    yield chunk.raw
-                elif isinstance(chunk, bytes):
-                    passthrough_due_to_unknown_stream_shape = passthrough_due_to_unknown_stream_shape or not all_chunks
+        stream: Final = _coalesce_first_sse_frame(response.__aiter__())
+        async for chunk in stream:
+            whole_stream_masking = (
+                None
+                if all_chunks or passthrough_due_to_unknown_stream_shape
+                else self._whole_stream_masking(chunk, stream, request_data)
+            )
+            if whole_stream_masking is not None:
+                for masked_chunk in await whole_stream_masking:
+                    yield masked_chunk
+                return
+            if isinstance(chunk, ModelResponseStream):
+                if passthrough_due_to_unknown_stream_shape:
                     yield chunk
                 else:
-                    for buffered_chunk in _flush_unmaskable_buffer(all_chunks):
-                        yield buffered_chunk
-                    all_chunks = []
-                    passthrough_due_to_unknown_stream_shape = True
-                    yield chunk
-            if passthrough_due_to_unknown_stream_shape:
-                verbose_proxy_logger.warning(
-                    "Presidio apply_to_output: streaming response was not a parsed chat completion stream "
-                    "(raw non-Anthropic SSE passthrough or a mixed stream). "
-                    "Output PII masking was skipped for this response."
-                )
-                return
-            if not all_chunks:
-                verbose_proxy_logger.warning(
-                    "Presidio apply_to_output: streaming response contained no "
-                    "ModelResponseStream chunks (an empty upstream stream). "
-                    "Output PII masking was skipped for this response."
-                )
-                return
-
-            for masked_chunk in await self._mask_buffered_model_response_stream(all_chunks, request_data):
-                yield masked_chunk
-
-        except Exception as e:
-            if not all_chunks or isinstance(e, BlockedPiiEntityError):
-                raise
-            verbose_proxy_logger.error("Error masking streaming PII output: %s", e)
-            for chunk in all_chunks:
+                    all_chunks.append(chunk)
+            elif isinstance(chunk, _SsePreface):
+                yield chunk.raw
+            elif isinstance(chunk, bytes):
+                passthrough_due_to_unknown_stream_shape = passthrough_due_to_unknown_stream_shape or not all_chunks
                 yield chunk
+            else:
+                for buffered_chunk in _flush_unmaskable_buffer(all_chunks):
+                    yield buffered_chunk
+                all_chunks = []
+                passthrough_due_to_unknown_stream_shape = True
+                yield chunk
+        if passthrough_due_to_unknown_stream_shape:
+            verbose_proxy_logger.warning(
+                "Presidio apply_to_output: streaming response was not a parsed chat completion stream "
+                "(raw non-Anthropic SSE passthrough or a mixed stream). "
+                "Output PII masking was skipped for this response."
+            )
+            return
+        if not all_chunks:
+            verbose_proxy_logger.warning(
+                "Presidio apply_to_output: streaming response contained no "
+                "ModelResponseStream chunks (an empty upstream stream). "
+                "Output PII masking was skipped for this response."
+            )
+            return
+
+        for masked_chunk in await self._mask_buffered_model_response_stream(all_chunks, request_data):
+            yield masked_chunk
 
     def _whole_stream_masking(
         self,
@@ -2070,9 +2062,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         request_data: dict[str, object],  # mutable-ok: the per-request state dict every guardrail hook shares
     ) -> tuple[object, ...]:
         """The chunks of a cached /v1/completions stream, each choice's text masked as a whole and carried by its
-        first chunk. Presidio reads the full text, since an entity can span chunks. A failed masking call relays
-        the stream as it came, the way a chat stream does. A cached reply was masked as chat chunks before it
-        was replayed as text completion chunks, a live one never was."""
+        first chunk. Presidio reads the full text, since an entity can span chunks. A cached reply was masked as chat
+        chunks before it was replayed as text completion chunks, a live one never was."""
         chunks: Final = (first_chunk, *[chunk async for chunk in rest])
         streamed_choices: Final = tuple(
             chain.from_iterable(chunk.choices for chunk in chunks if isinstance(chunk, TextCompletionResponse))
@@ -2082,13 +2073,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             for index in dict.fromkeys(choice.index or 0 for choice in streamed_choices)
         }
         masked_text: Final = self._pii_processor(request_data, "mask").text
-        try:
-            masked: Final = {index: await masked_text(text) for index, text in texts.items() if text}
-        except BlockedPiiEntityError:
-            raise
-        except Exception as e:  # noqa: BLE001  # a chat stream also relays its chunks when masking fails
-            verbose_proxy_logger.error("Error masking streaming PII output: %s", e)
-            return chunks
+        masked: Final = {index: await masked_text(text) for index, text in texts.items() if text}
         changed: Final = {index: text for index, text in masked.items() if text != texts[index]}
         carriers: Final = {
             index: next(id(choice) for choice in streamed_choices if (choice.index or 0) == index) for index in changed

@@ -9,7 +9,7 @@ import json
 import os
 import re
 import tracemalloc
-from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -5064,6 +5064,106 @@ async def test_apply_to_output_streaming_anthropic_sse_bytes_fail_closed_when_pr
         await collect_masked_stream()
 
     assert collected == []
+
+
+def _presidio_app_with_an_unsupported_language() -> web.Application:
+    async def analyze(request: web.Request) -> web.Response:
+        return web.json_response({"error": "No matching recognizers were found to serve the request."}, status=500)
+
+    app: Final = web.Application()
+    app.router.add_post("/analyze", analyze)
+    return app
+
+
+def _cached_text_completion_request_data() -> dict[str, object]:
+    logging_obj: Final = Logging(
+        model="gpt-4",
+        messages=[{"role": "user", "content": "what is my number"}],
+        stream=True,
+        call_type="atext_completion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="text-completion-output-mask-failure",
+        function_id="text-completion-output-mask-failure",
+    )
+    logging_obj.caching_details = {"cache_hit": True}
+    return {"prompt": "what is my number", "litellm_logging_obj": logging_obj}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("upstream_chunks", "request_data"),
+    [
+        (
+            lambda: (_chat_delta_chunk(f"Call me at {_PHONE}"), _chat_delta_chunk(" tomorrow.", finish_reason="stop")),
+            lambda: {"messages": [{"role": "user", "content": "what is my number"}]},
+        ),
+        (
+            lambda: (
+                _text_completion_chunk(f"Call me at {_PHONE}"),
+                _text_completion_chunk(" tomorrow.", finish_reason="stop"),
+            ),
+            _cached_text_completion_request_data,
+        ),
+    ],
+    ids=["chat_completion_stream", "cached_text_completion_stream"],
+)
+@pytest.mark.parametrize(
+    ("analyzer_is_reachable", "expected_error", "match"),
+    [
+        (True, GuardrailRaisedException, "HTTP 500 from Presidio analyzer"),
+        (False, Exception, "Presidio PII analysis failed"),
+    ],
+    ids=["analyzer_answers_http_500", "analyzer_is_unreachable"],
+)
+async def test_apply_to_output_streaming_refuses_the_reply_instead_of_sending_it_raw_when_masking_fails(
+    upstream_chunks: Callable[[], tuple[object, ...]],
+    request_data: Callable[[], dict[str, object]],
+    analyzer_is_reachable: bool,
+    expected_error: type[Exception],
+    match: str,
+) -> None:
+    async def upstream() -> AsyncIterator[object]:
+        for chunk in upstream_chunks():
+            yield chunk
+
+    async with TestServer(_presidio_app_with_an_unsupported_language()) as server:
+        presidio_base: Final = str(server.make_url("/")) if analyzer_is_reachable else "http://127.0.0.1:9/"
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            apply_to_output=True,
+            presidio_analyzer_api_base=presidio_base,
+            presidio_anonymizer_api_base=presidio_base,
+            pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.MASK},
+        )
+        masked_stream: Final = guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key"), response=upstream(), request_data=request_data()
+        )
+        try:
+            with pytest.raises(expected_error, match=match):
+                await anext(masked_stream)
+        finally:
+            await guardrail._close_http_session()
+
+
+@pytest.mark.asyncio
+async def test_apply_to_output_streaming_upstream_error_after_buffered_chat_chunks_is_raised_without_them():
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(
+        mock_testing=True,
+        apply_to_output=True,
+        mock_redacted_text={"text": "Call me at <PHONE_NUMBER>"},
+    )
+
+    async def upstream_cut_mid_reply() -> AsyncIterator[ModelResponseStream]:
+        yield _chat_delta_chunk(f"Call me at {_PHONE}")
+        raise RuntimeError("upstream cut the stream")
+
+    masked_stream: Final = guardrail.async_post_call_streaming_iterator_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+        response=upstream_cut_mid_reply(),
+        request_data={"messages": [{"role": "user", "content": "what is my number"}]},
+    )
+
+    with pytest.raises(RuntimeError, match="upstream cut the stream"):
+        await anext(masked_stream)
 
 
 @pytest.mark.asyncio
