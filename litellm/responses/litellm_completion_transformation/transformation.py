@@ -1242,11 +1242,11 @@ def _assistant_tool_calls(message: object) -> tuple[object, ...]:
 
 
 def _answered_tool_call_ids(messages: Sequence[object]) -> frozenset[str]:
-    called: Final = frozenset(
-        _str_field(call, "id") for call in chain.from_iterable(map(_assistant_tool_calls, messages))
-    )
+    called: Final = tuple(_str_field(call, "id") for call in chain.from_iterable(map(_assistant_tool_calls, messages)))
     return frozenset(
-        call_id for call_id in map(_tool_output_call_id, messages) if call_id is not None and call_id not in called
+        call_id
+        for call_id in map(_tool_output_call_id, messages)
+        if call_id is not None and not any(call == call_id or is_same_tool_call(call, call_id) for call in called)
     )
 
 

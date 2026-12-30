@@ -1763,6 +1763,45 @@ async def test_a_turn_after_a_compaction_item_keeps_the_signed_call_its_cut_tool
     assert _tool_call_ids(session["messages"][1]) == (replayed_call_id,)
 
 
+_SHORT_SIGNED_CALL_ID: Final = f"call_1{THOUGHT_SIGNATURE_SEPARATOR}{'S' * 100}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "resent_call_id, output_call_id",
+    [
+        pytest.param(_SHORT_SIGNED_CALL_ID, "call_1", id="signed-call-unsigned-output"),
+        pytest.param("call_1", _SHORT_SIGNED_CALL_ID, id="unsigned-call-signed-output"),
+    ],
+)
+async def test_a_turn_after_a_compaction_item_that_resends_its_call_replays_that_call_once(
+    resent_call_id: str, output_call_id: str
+):
+    resent_call: Final = {
+        "type": "function_call",
+        "call_id": resent_call_id,
+        "name": "get_weather",
+        "arguments": '{"city": "Paris"}',
+    }
+    compacted_turn: Final = {
+        **_turn_spend_log(
+            [
+                _COMPACTION_ITEM_SENT,
+                resent_call,
+                {"type": "function_call_output", "call_id": output_call_id, "output": "sunny"},
+            ],
+            "It is sunny.",
+        ),
+        "request_id": "resp_compacted",
+    }
+
+    session: Final = await _history_from_stored_turns(
+        (_weather_call_turn(_SHORT_SIGNED_CALL_ID), compacted_turn), "resp_compacted"
+    )
+
+    assert tuple(chain.from_iterable(map(_tool_call_ids, session["messages"]))) == (resent_call_id,)
+
+
 _WHOLE_THINKING_BLOCK: Final = {"type": "thinking", "thinking": "Count.", "signature": "Eq0BCkYI=="}
 _LONG_SIGNATURE: Final = "Eq0BCkYICxgCKkB" * 2000
 
