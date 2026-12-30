@@ -229,6 +229,8 @@ class _CreatorRow:
     poll_lease_expires_at: datetime
     scheduled_runs_done: bool = False
     earlier_payers: object = ()
+    payer_version: int = 0
+    missing_since: datetime | None = None
 
 
 def _stored_row(data: Mapping[str, object]) -> _CreatorRow:
@@ -256,6 +258,7 @@ class _CreatorTable:
         return len(new_rows)
 
     async def find_unique(self, *, where: Mapping[str, str]) -> _CreatorRow | None:
+        await asyncio.sleep(0)
         return self.rows.get(where["automation_id"])
 
     async def find_many(
@@ -274,6 +277,10 @@ class _CreatorTable:
         row: Final = self.rows.get(str(where["automation_id"]))
         lapsed_by: Final = where.get("poll_lease_expires_at")
         if row is None or (isinstance(lapsed_by, Mapping) and row.poll_lease_expires_at > lapsed_by["lte"]):
+            return 0
+        if "payer_version" in where and row.payer_version != where["payer_version"]:
+            return 0
+        if isinstance(lapsed_by, datetime) and row.poll_lease_expires_at != lapsed_by:
             return 0
         unwrapped: Final = {
             field: getattr(value, "data")
@@ -514,6 +521,10 @@ class _RotationTable:
 NO_KEY_TABLES: Final = KeyLookup(keys=lambda: None, rotations=lambda: None)
 
 
+async def _no_wait(_: float) -> None:
+    await asyncio.sleep(0)
+
+
 def _proxy(
     api: _AgentsApi,
     creators: _CreatorTable | None = None,
@@ -558,6 +569,7 @@ def _proxy(
             agents_api_get=api.get,
             key_lookup=key_lookup,
             clock=lambda: SWEEP_TIME,
+            sleep=_no_wait,
         ),
         released_slots=released_slots,
         billing_tasks=[],
@@ -615,6 +627,7 @@ async def _relay(
     start_time: datetime = CREATE_TIME,
     key_hash: str = CREATOR_KEY_HASH,
     team_id: str = CREATOR_TEAM_ID,
+    method: str = "POST",
 ) -> None:
     litellm_params: Final[dict[str, object]] = {
         "metadata": {
@@ -625,7 +638,7 @@ async def _relay(
         "proxy_server_request": {"headers": {"x-pass-openai-project": CREATOR_PROJECT}},
     }
     await proxy.logging.pass_through_async_success_handler(
-        httpx_response=httpx.Response(status_code, json=body, request=httpx.Request("POST", url_route)),
+        httpx_response=httpx.Response(status_code, json=body, request=httpx.Request(method, url_route)),
         response_body=body,
         logging_obj=_create_logging_obj(litellm_params, litellm_call_id, start_time),
         url_route=url_route,
@@ -635,7 +648,7 @@ async def _relay(
         cache_hit=False,
         request_body=request_body,
         passthrough_logging_payload=PassthroughStandardLoggingPayload(
-            url=url_route, request_body=request_body, request_method="POST"
+            url=url_route, request_body=request_body, request_method=method
         ),
         custom_llm_provider="openai",
         litellm_params=litellm_params,
@@ -788,16 +801,42 @@ async def test_a_queued_run_holds_the_cursor_and_is_billed_once_delivered(local_
 
 
 @pytest.mark.asyncio
-async def test_a_deleted_automation_stops_being_swept(local_model_cost_map: None):
-    proxy: Final = _proxy(_AgentsApi({INVOCATIONS_URL: (404,)}))
+async def test_an_automation_deleted_through_the_proxy_stops_being_swept_at_once(local_model_cost_map: None):
+    proxy: Final = _proxy(_AgentsApi({}))
+    await _create_automation(proxy)
+
+    await _relay(
+        proxy,
+        f"{AUTOMATIONS_URL}/{AUTOMATION_ID}",
+        {},
+        {"id": AUTOMATION_ID, "object": "agent.automation.deleted", "deleted": True},
+        method="DELETE",
+    )
+
+    assert proxy.creators.rows == {}
+
+
+@pytest.mark.asyncio
+async def test_an_automation_openai_stops_finding_is_rechecked_hourly_and_retired_after_a_day(
+    local_model_cost_map: None,
+):
+    proxy: Final = _proxy(_AgentsApi({INVOCATIONS_URL: (404, 404, _page(), 404, 404)}))
     await _create_automation(proxy)
 
     await proxy.sweep().sweep()
-    calls_before_next_sweep: Final = len(proxy.api.urls)
-    await proxy.sweep(at=SWEEP_TIME + timedelta(minutes=5)).sweep()
+    assert proxy.creators.rows[AUTOMATION_ID].missing_since == SWEEP_TIME
+    assert proxy.creators.rows[AUTOMATION_ID].poll_lease_expires_at == SWEEP_TIME + timedelta(hours=1)
 
+    await proxy.sweep(at=SWEEP_TIME + timedelta(minutes=30)).sweep()
+    assert proxy.api.urls.count(INVOCATIONS_URL) == 1, "nothing is read again before the hourly recheck"
+
+    await proxy.sweep(at=SWEEP_TIME + timedelta(hours=1)).sweep()
+    await proxy.sweep(at=SWEEP_TIME + timedelta(hours=2)).sweep()
+    assert proxy.creators.rows[AUTOMATION_ID].missing_since is None, "a read that works again clears the mark"
+
+    await proxy.sweep(at=SWEEP_TIME + timedelta(hours=3)).sweep()
+    await proxy.sweep(at=SWEEP_TIME + timedelta(hours=28)).sweep()
     assert proxy.creators.rows == {}
-    assert len(proxy.api.urls) == calls_before_next_sweep == 1
 
 
 @pytest.mark.asyncio
@@ -1696,3 +1735,200 @@ async def test_a_one_time_automation_is_not_polled_before_its_run_time_unless_a_
     await proxy.sweep(at=SWEEP_TIME + timedelta(hours=1, minutes=1)).sweep()
 
     assert list(await proxy.billed()) == ["ainv_manual_1"]
+
+
+@pytest.mark.asyncio
+async def test_a_manual_run_with_no_record_of_who_started_it_waits_one_sweep_before_billing_the_holder(
+    local_model_cost_map: None,
+):
+    proxy: Final = _proxy(_AgentsApi(_manual_run_replies("ainv_manual_1")))
+    await _create_automation(proxy)
+
+    await proxy.sweep(at=datetime.fromtimestamp(RUN_CREATED_AT + 10, tz=timezone.utc)).sweep()
+    assert proxy.runs.rows == {}, "a run now through the proxy records its key within milliseconds, so wait for it"
+
+    await proxy.sweep(at=datetime.fromtimestamp(RUN_CREATED_AT + 90, tz=timezone.utc)).sweep()
+    billed: Final = await proxy.billed()
+
+    assert billed["ainv_manual_1"]["api_key"] == CREATOR_KEY_HASH
+
+
+class _BothReadFirstCreatorTable(_CreatorTable):
+    def __init__(self) -> None:
+        super().__init__()
+        self.reads = 0
+        self.both_read: Final = asyncio.Event()
+
+    async def find_unique(self, *, where: Mapping[str, str]) -> _CreatorRow | None:
+        row: Final = self.rows.get(where["automation_id"])
+        self.reads += 1
+        if self.reads >= 2:
+            self.both_read.set()
+        await self.both_read.wait()
+        return row
+
+
+@pytest.mark.asyncio
+async def test_two_keys_updating_an_automation_at_once_both_stay_in_its_payer_history(local_model_cost_map: None):
+    third_key_hash: Final = hash_token("a-third-teams-key")
+    creators: Final = _BothReadFirstCreatorTable()
+    proxy: Final = _proxy(_AgentsApi({}), creators=creators)
+    await _create_automation(proxy)
+    creators.reads = 0
+    payer: Final = AgentsAutomationPayer.model_validate(creators.rows[AUTOMATION_ID].create_context)
+    store: Final = proxy.logging.agents_automation_creators
+
+    def keyed(key_hash: str) -> AgentsAutomationPayer:
+        metadata: Final = {**payer.context.metadata, "user_api_key": key_hash, "user_api_key_hash": key_hash}
+        return payer.model_copy(update={"context": payer.context.model_copy(update={"metadata": metadata})})
+
+    await asyncio.gather(
+        store.reassign(AUTOMATION_ID, keyed(OTHER_KEY_HASH), RUN_CREATED_AT + 60, SWEEP_TIME),
+        store.reassign(AUTOMATION_ID, keyed(third_key_hash), RUN_CREATED_AT + 61, SWEEP_TIME),
+    )
+
+    automation: Final = await store.find(AUTOMATION_ID)
+    assert automation is not None
+    earlier_keys: Final = [
+        earlier.payer.context.metadata["user_api_key"] for earlier in automation.creator.earlier_payers
+    ]
+    assert len(earlier_keys) == 2
+    assert {*earlier_keys, automation.creator.context.metadata["user_api_key"]} == {
+        CREATOR_KEY_HASH,
+        OTHER_KEY_HASH,
+        third_key_hash,
+    }
+
+
+class _FailingFirstCreatorTable(_CreatorTable):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures_left = 1
+
+    async def create_many(self, data: Sequence[Mapping[str, object]], *, skip_duplicates: bool) -> int:
+        if self.failures_left > 0:
+            self.failures_left -= 1
+            raise ConnectionError("database unavailable")
+        return await super().create_many(data, skip_duplicates=skip_duplicates)
+
+
+@pytest.mark.asyncio
+async def test_an_automation_whose_creator_could_not_be_recorded_at_create_is_recorded_by_a_retry(
+    local_model_cost_map: None,
+):
+    creators: Final = _FailingFirstCreatorTable()
+    proxy: Final = _proxy(_AgentsApi({}), creators=creators)
+
+    await _create_automation(proxy)
+    assert creators.rows == {}
+    for _ in range(6000):
+        if AUTOMATION_ID in creators.rows:
+            break
+        await asyncio.sleep(0.01)
+
+    assert AUTOMATION_ID in creators.rows
+
+
+@pytest.mark.asyncio
+async def test_a_run_queued_at_openai_for_over_an_hour_stops_holding_back_the_runs_after_it(
+    local_model_cost_map: None,
+):
+    proxy: Final = _proxy(
+        _AgentsApi(
+            _new_session_run_replies(
+                (
+                    _invocation("ainv_stuck", None, status="queued", created_at=RUN_CREATED_AT - 2 * 60 * 60),
+                    _invocation("ainv_new_1", NEW_SESSION_ID),
+                )
+            )
+        )
+    )
+    await _create_automation(proxy)
+
+    await proxy.sweep().sweep()
+
+    assert list(await proxy.billed()) == ["ainv_new_1"]
+    assert proxy.creators.rows[AUTOMATION_ID].last_invocation_id == "ainv_new_1"
+
+
+@pytest.mark.asyncio
+async def test_a_watched_turns_automations_stop_at_the_next_turn_so_a_later_keys_automation_is_not_its(
+    local_model_cost_map: None,
+):
+    created_in_watched_turn: Final = {
+        **_automation(EXISTING_SESSION_TARGET),
+        "id": AGENT_AUTOMATION_ID,
+        "created_at": RUN_CREATED_AT - 55,
+        "created_by": {"type": "agent", "session_id": EXISTING_SESSION_ID, "tool_call_id": "exec-336003ac"},
+    }
+    created_in_later_turn: Final = {
+        **created_in_watched_turn,
+        "id": "auto_7c41e2a9b0d3f5e8",
+        "created_at": RUN_CREATED_AT + 620,
+        "created_by": {"type": "agent", "session_id": EXISTING_SESSION_ID, "tool_call_id": "exec-7a2c9e14"},
+    }
+    proxy: Final = _proxy(
+        _AgentsApi(
+            {
+                f"{UPSTREAM}/agents/automations?order=desc&limit=100": (
+                    _page(created_in_later_turn, created_in_watched_turn),
+                ),
+                _turns_url(EXISTING_SESSION_ID): (
+                    _page(
+                        _turn("turn_later", EXISTING_SESSION_ID, RUN_CREATED_AT + 600, USER_TURN_USAGE),
+                        _turn("turn_watched", EXISTING_SESSION_ID, RUN_CREATED_AT - 60, TURN_USAGE),
+                    ),
+                ),
+            }
+        )
+    )
+    await _create_automation(proxy)
+    payer: Final = AgentsAutomationPayer.model_validate(proxy.creators.rows[AUTOMATION_ID].create_context)
+    await proxy.logging.agents_automation_watches.watch(
+        AgentsAutomationWatch(
+            watch_id=f"{EXISTING_SESSION_ID}:call",
+            session_id=EXISTING_SESSION_ID,
+            upstream_url=UPSTREAM,
+            payer=payer,
+            created_from=RUN_CREATED_AT - 62,
+            created_before=RUN_CREATED_AT + 3538,
+        ),
+        sweep_after=SWEEP_TIME - timedelta(minutes=1),
+    )
+
+    await proxy.sweep().sweep()
+
+    assert AGENT_AUTOMATION_ID in proxy.creators.rows
+    assert "auto_7c41e2a9b0d3f5e8" not in proxy.creators.rows
+
+
+class _WakeDuringSweepApi(_AgentsApi):
+    def __init__(self, replies: Mapping[str, Sequence[_Reply]], creators: _CreatorTable) -> None:
+        super().__init__(replies)
+        self.creators: Final = creators
+
+    async def get(self, base_url: str, path: str, scope_headers: Mapping[str, str]) -> httpx.Response:
+        if path.startswith(f"agents/automations/{AUTOMATION_ID}/invocations?"):
+            woken: Final = replace(self.creators.rows[AUTOMATION_ID], poll_lease_expires_at=SWEEP_NOW_LEASE)
+            self.creators.rows[AUTOMATION_ID] = woken
+        return await super().get(base_url, path, scope_headers)
+
+
+SWEEP_NOW_LEASE: Final = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+async def test_a_run_now_during_a_sweep_keeps_the_automation_due_though_the_sweep_finished_its_scheduled_run(
+    local_model_cost_map: None,
+):
+    creators: Final = _CreatorTable()
+    proxy: Final = _proxy(
+        _WakeDuringSweepApi(_new_session_run_replies((_invocation("ainv_new_1", NEW_SESSION_ID),)), creators),
+        creators=creators,
+    )
+    await _create_automation(proxy)
+
+    await proxy.sweep().sweep()
+
+    assert list(await proxy.billed()) == ["ainv_new_1"]
+    assert creators.rows[AUTOMATION_ID].poll_lease_expires_at == SWEEP_NOW_LEASE

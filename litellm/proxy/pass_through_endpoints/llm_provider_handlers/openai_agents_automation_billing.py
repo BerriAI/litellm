@@ -17,11 +17,15 @@ from litellm.constants import (
     OPENAI_AGENTS_AUTOMATION_DELETE_WAITS_SECONDS,
     OPENAI_AGENTS_AUTOMATION_FINISHED_SWEEP_INTERVAL_SECONDS,
     OPENAI_AGENTS_AUTOMATION_LEASE_SECONDS,
+    OPENAI_AGENTS_AUTOMATION_MISSING_RECHECK_SECONDS,
+    OPENAI_AGENTS_AUTOMATION_MISSING_RETIRE_SECONDS,
     OPENAI_AGENTS_AUTOMATION_RUN_RETENTION_SECONDS,
+    OPENAI_AGENTS_AUTOMATION_RUN_TRACK_GRACE_SECONDS,
     OPENAI_AGENTS_AUTOMATION_SWEEP_BATCHES,
     OPENAI_AGENTS_AUTOMATION_UNREADABLE_RETRY_SECONDS,
     OPENAI_AGENTS_AUTOMATIONS_PER_SWEEP,
     OPENAI_AGENTS_LIST_PAGE_LIMIT,
+    OPENAI_AGENTS_TURN_POLL_TIMEOUT_SECONDS,
 )
 from litellm.integrations.otel.runtime import background_job_span
 from litellm.llms.openai.common_utils import OpenAIError as LiteLLMOpenAIError
@@ -141,6 +145,21 @@ class _ListedAutomation(BaseModel):
             and created_from <= self.created_at < created_before
             and _URL_SAFE_ID.fullmatch(self.id) is not None
         )
+
+
+class _TurnRef(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    created_at: int
+    subagent_id: str | None = None
+
+
+class _TurnsPage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    data: tuple[_TurnRef, ...]
+    has_more: bool = False
+    last_id: str | None = None
 
 
 class _AutomationsPage(BaseModel):
@@ -300,7 +319,7 @@ def changed_agents_automation(
     )
 
 
-_BodyT = TypeVar("_BodyT", _InvocationsPage, _Invocation, _AutomationsPage, _SessionStart)
+_BodyT = TypeVar("_BodyT", _InvocationsPage, _Invocation, _AutomationsPage, _SessionStart, _TurnsPage)
 
 
 @dataclass(frozen=True, slots=True)
@@ -437,6 +456,10 @@ class OpenAIAgentsAutomationSweep:
     finished_sweep_interval_seconds: float = OPENAI_AGENTS_AUTOMATION_FINISHED_SWEEP_INTERVAL_SECONDS
     unreadable_retry_seconds: float = OPENAI_AGENTS_AUTOMATION_UNREADABLE_RETRY_SECONDS
     sweep_batches: int = OPENAI_AGENTS_AUTOMATION_SWEEP_BATCHES
+    run_track_grace_seconds: float = OPENAI_AGENTS_AUTOMATION_RUN_TRACK_GRACE_SECONDS
+    missing_recheck_seconds: float = OPENAI_AGENTS_AUTOMATION_MISSING_RECHECK_SECONDS
+    missing_retire_seconds: float = OPENAI_AGENTS_AUTOMATION_MISSING_RETIRE_SECONDS
+    queued_give_up_seconds: float = OPENAI_AGENTS_TURN_POLL_TIMEOUT_SECONDS
 
     async def sweep(self) -> None:
         try:
@@ -477,7 +500,7 @@ class OpenAIAgentsAutomationSweep:
         self, creator: AgentsAutomationCreator, invocation: _Invocation, waits: Sequence[float]
     ) -> None:
         if invocation.status != _QUEUED or not waits:
-            _ = await self._resolves(creator, invocation)
+            _ = await self._resolves(creator, invocation, before_delete=True)
             return
         await self.sleep(waits[0])
         delivered: Final = await self._invocation(creator, invocation.id)
@@ -514,8 +537,8 @@ class OpenAIAgentsAutomationSweep:
         taken: Final = await asyncio.gather(*(self.creators.take_lease(key, now, until) for key, until in leases))
         _ = await asyncio.gather(
             *(
-                self._sweep_automation(row)
-                for row, took in zip(due, taken, strict=True)
+                self._sweep_automation(row, until)
+                for row, (_, until), took in zip(due, leases, taken, strict=True)
                 if took and isinstance(row, LeasedAgentsAutomation)
             )
         )
@@ -546,12 +569,24 @@ class OpenAIAgentsAutomationSweep:
                 return key, now + timedelta(seconds=self.unreadable_retry_seconds)
 
     async def _record_watched(self, watch: AgentsAutomationWatch) -> None:
+        turn_starts: Final = await self._root_turn_starts(watch)
+        if isinstance(turn_starts, _ReadFailed):
+            verbose_proxy_logger.warning(
+                "OpenAI Agents passthrough: could not read the turns of session %s, a later sweep retries: %s",
+                watch.session_id,
+                turn_starts.reason,
+            )
+            return
+        next_turn_starts: Final = sorted(turn_starts)[1:] if isinstance(turn_starts, tuple) else []
         created: Final = await agent_created_automations(
-            self.get, _watched_turn_start(watch), watch.created_from, watch.created_before
+            self.get,
+            _watched_turn_start(watch),
+            watch.created_from,
+            min((watch.created_before, *next_turn_starts[:1])),
         )
         if created is None:
             return
-        _ = await asyncio.gather(
+        recorded: Final = await asyncio.gather(
             *(
                 self.creators.register(
                     AgentsAutomationCreator(
@@ -566,11 +601,35 @@ class OpenAIAgentsAutomationSweep:
                 for automation in created
             )
         )
-        await self.watches.forget(watch.watch_id)
+        if all(recorded):
+            await self.watches.forget(watch.watch_id)
 
-    async def _sweep_automation(self, leased: LeasedAgentsAutomation) -> None:
+    async def _root_turn_starts(
+        self, watch: AgentsAutomationWatch, after: str | None = None
+    ) -> tuple[int, ...] | _AutomationGone | _ReadFailed:
+        cursor: Final = "" if after is None else f"&after={quote(after, safe='')}"
+        page: Final = await _read_json(
+            self.get,
+            watch.upstream_url,
+            watch.payer.scope_headers,
+            f"agents/sessions/{quote(watch.session_id, safe='')}/turns?order=desc"
+            f"&limit={OPENAI_AGENTS_LIST_PAGE_LIMIT}{cursor}",
+            _TurnsPage,
+        )
+        if not isinstance(page, _TurnsPage):
+            return page
+        since: Final = tuple(
+            turn.created_at for turn in page.data if turn.subagent_id is None and turn.created_at >= watch.created_from
+        )
+        older_than_window: Final = any(turn.created_at < watch.created_from for turn in page.data)
+        if older_than_window or not page.has_more or page.last_id is None:
+            return since
+        rest: Final = await self._root_turn_starts(watch, page.last_id)
+        return (*since, *rest) if isinstance(rest, tuple) else rest
+
+    async def _sweep_automation(self, leased: LeasedAgentsAutomation, held_until: datetime) -> None:
         try:
-            await self._sweep_runs(leased)
+            await self._sweep_runs(leased, held_until)
         except Exception as e:  # noqa: BLE001  # one automation's failure must not stop the others' sweep
             verbose_proxy_logger.warning(
                 "OpenAI Agents passthrough: could not sweep the runs of automation %s: %s",
@@ -578,30 +637,48 @@ class OpenAIAgentsAutomationSweep:
                 e,
             )
 
-    async def _sweep_runs(self, leased: LeasedAgentsAutomation) -> None:
+    async def _sweep_runs(self, leased: LeasedAgentsAutomation, held_until: datetime) -> None:
         automation_id: Final = leased.creator.automation_id
         match await self._walk(leased.creator, leased.last_invocation_id):
             case _AutomationGone():
-                verbose_proxy_logger.info(
-                    "OpenAI Agents passthrough: automation %s is gone, so its runs are no longer swept", automation_id
-                )
-                await self.creators.retire(automation_id)
+                await self._recheck_or_retire(leased, held_until)
             case _WalkedTo() as walked:
+                if leased.missing_since is not None:
+                    await self.creators.set_missing_since(automation_id, None)
                 await self._advance(leased, walked)
-                await self._rest_when_finished(leased, walked)
+                await self._rest_when_finished(leased, walked, held_until)
+
+    async def _recheck_or_retire(self, leased: LeasedAgentsAutomation, held_until: datetime) -> None:
+        automation_id: Final = leased.creator.automation_id
+        now: Final = self.now()
+        missing_since: Final = leased.missing_since or now
+        if (now - missing_since).total_seconds() >= self.missing_retire_seconds:
+            verbose_proxy_logger.info(
+                "OpenAI Agents passthrough: automation %s has been missing at OpenAI since %s, so its runs are no "
+                "longer swept",
+                automation_id,
+                missing_since.isoformat(),
+            )
+            await self.creators.retire(automation_id)
+            return
+        if leased.missing_since is None:
+            await self.creators.set_missing_since(automation_id, now)
+        await self.creators.reschedule(automation_id, held_until, now + timedelta(seconds=self.missing_recheck_seconds))
 
     async def _advance(self, leased: LeasedAgentsAutomation, walked: _WalkedTo) -> None:
         last: Final = walked.last_invocation_id
         if last is not None and last != leased.last_invocation_id:
             await self.creators.advance(leased.creator.automation_id, last)
 
-    async def _rest_when_finished(self, leased: LeasedAgentsAutomation, walked: _WalkedTo) -> None:
+    async def _rest_when_finished(
+        self, leased: LeasedAgentsAutomation, walked: _WalkedTo, held_until: datetime
+    ) -> None:
         automation_id: Final = leased.creator.automation_id
         if walked.scheduled_runs_done and not leased.scheduled_runs_done:
-            await self.creators.mark_scheduled_runs_done(automation_id)
+            await self.creators.mark_scheduled_runs_done(automation_id, leased.payer_version)
         if (leased.scheduled_runs_done or walked.scheduled_runs_done) and not walked.stopped:
-            await self.creators.next_sweep_at(
-                automation_id, self.now() + timedelta(seconds=self.finished_sweep_interval_seconds)
+            await self.creators.reschedule(
+                automation_id, held_until, self.now() + timedelta(seconds=self.finished_sweep_interval_seconds)
             )
 
     async def _walk(
@@ -646,9 +723,11 @@ class OpenAIAgentsAutomationSweep:
             ),
         )
 
-    async def _resolves(self, creator: AgentsAutomationCreator, invocation: _Invocation) -> bool:
+    async def _resolves(
+        self, creator: AgentsAutomationCreator, invocation: _Invocation, before_delete: bool = False
+    ) -> bool:
         if invocation.status == _QUEUED:
-            return False
+            return self._gives_up_on(invocation)
         session_id: Final = invocation.session_id
         if invocation.status == _SKIPPED or session_id is None:
             return True
@@ -665,7 +744,7 @@ class OpenAIAgentsAutomationSweep:
                 return True
             case bool() as starts_new_session:
                 pass
-        payer: Final = await self._payer(creator, invocation)
+        payer: Final = await self._payer(creator, invocation, before_delete)
         if payer is None:
             return False
         match await self.runs.claim(creator.automation_id, invocation.id):
@@ -678,13 +757,30 @@ class OpenAIAgentsAutomationSweep:
             case ClaimUnrecorded():
                 return False
 
-    async def _payer(self, creator: AgentsAutomationCreator, invocation: _Invocation) -> AgentsAutomationCreator | None:
+    def _gives_up_on(self, invocation: _Invocation) -> bool:
+        if self.now().timestamp() - invocation.created_at < self.queued_give_up_seconds:
+            return False
+        verbose_proxy_logger.warning(
+            "OpenAI Agents passthrough: run %s is still queued at OpenAI after %ss, so it is left unbilled and later "
+            "runs are billed past it",
+            invocation.id,
+            self.queued_give_up_seconds,
+        )
+        return True
+
+    async def _payer(
+        self, creator: AgentsAutomationCreator, invocation: _Invocation, before_delete: bool
+    ) -> AgentsAutomationCreator | None:
         if invocation.source.type == _SCHEDULED_RUN_SOURCE:
             return creator.payer_at(invocation.created_at)
         invoker: Final = await self.runs.invoker(invocation.id)
         if isinstance(invoker, InvokerUnread):
             return None
-        return creator.payer_at(invocation.created_at) if invoker is None else creator.billed_to(invoker)
+        if invoker is not None:
+            return creator.billed_to(invoker)
+        if not before_delete and self.now().timestamp() - invocation.created_at < self.run_track_grace_seconds:
+            return None
+        return creator.payer_at(invocation.created_at)
 
     async def _bill_claimed(
         self, creator: AgentsAutomationCreator, turn_start: AgentsTurnStart, invocation: _Invocation

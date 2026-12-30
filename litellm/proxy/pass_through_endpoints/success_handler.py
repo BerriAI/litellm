@@ -20,6 +20,7 @@ from litellm.constants import (
     AZURE_SPEECH_CUSTOM_LLM_PROVIDER,
     BACKGROUND_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS,
     JWT_SESSION_KEY_PREFIX,
+    OPENAI_AGENTS_AUTOMATION_REGISTER_RETRY_SECONDS,
     OPENAI_AGENTS_AUTOMATION_SWEEP_INTERVAL_SECONDS,
     OPENAI_AGENTS_TURN_POLL_TIMEOUT_SECONDS,
     USAGE_ONLY_SETTLEMENT_KEY,
@@ -366,8 +367,11 @@ class PassThroughEndpointLogging:
         agents_api_get: AgentsApiGet = live_agents_api_get,
         key_lookup: KeyLookup | None = None,
         clock: Callable[[], datetime] = _utc_now,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ):
         self.clock: Final = clock
+        self._sleep: Final = sleep
+        self._registration_retries: Final[set[asyncio.Task[None]]] = set()  # mutable-ok: asyncio holds tasks weakly
         self.creator_logging_wiring: Final = creator_logging_wiring
         self.agents_automation_creators: Final[AgentsAutomationCreatorStore] = (
             agents_automation_creators
@@ -485,6 +489,12 @@ class PassThroughEndpointLogging:
         start_time: datetime,
         custom_llm_provider: str | None,
     ) -> None:
+        deleted: Final = (
+            deleted_agents_automation(httpx_response.request.method, url_route) if httpx_response.is_success else None
+        )
+        if deleted is not None:
+            await self.agents_automation_creators.retire(deleted)
+            return
         created: Final = created_agents_automation(url_route, custom_llm_provider, httpx_response, response_body)
         changed: Final = changed_agents_automation(url_route, custom_llm_provider, httpx_response, response_body)
         invoked: Final = invoked_agents_automation(url_route, custom_llm_provider, httpx_response, response_body)
@@ -504,7 +514,7 @@ class PassThroughEndpointLogging:
             ).context,
         )
         if created is not None:
-            await self.agents_automation_creators.register(
+            await self._register_or_retry(
                 _creator(created.automation_id, created.upstream_url, calling_key), created.first_due
             )
         if changed is not None:
@@ -512,8 +522,32 @@ class PassThroughEndpointLogging:
                 changed.automation_id, calling_key, int(start_time.timestamp()), _SWEEP_NOW
             )
         if invoked is not None:
-            await self.agents_automation_runs.track(invoked.automation_id, invoked.invocation_id, calling_key)
-            await self.agents_automation_creators.next_sweep_at(invoked.automation_id, _SWEEP_NOW)
+            _ = await asyncio.gather(
+                self.agents_automation_runs.track(invoked.automation_id, invoked.invocation_id, calling_key),
+                self.agents_automation_creators.next_sweep_at(invoked.automation_id, _SWEEP_NOW),
+            )
+
+    async def _register_or_retry(self, creator: AgentsAutomationCreator, first_due: int | None) -> None:
+        if await self.agents_automation_creators.register(creator, first_due):
+            return
+        retry: Final = asyncio.create_task(
+            self._retry_registration(creator, first_due, OPENAI_AGENTS_AUTOMATION_REGISTER_RETRY_SECONDS)
+        )
+        self._registration_retries.add(retry)
+        retry.add_done_callback(self._registration_retries.discard)
+
+    async def _retry_registration(
+        self, creator: AgentsAutomationCreator, first_due: int | None, delays: Sequence[float]
+    ) -> None:
+        if not delays:
+            verbose_proxy_logger.error(
+                "OpenAI Agents passthrough: gave up recording the creator of automation %s, so its runs stay unbilled",
+                creator.automation_id,
+            )
+            return
+        await self._sleep(delays[0])
+        if not await self.agents_automation_creators.register(creator, first_due):
+            await self._retry_registration(creator, first_due, delays[1:])
 
     async def _payer(
         self, scope_headers: Mapping[str, str], context: BackgroundResponseCreateContext

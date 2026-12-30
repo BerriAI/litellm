@@ -27,6 +27,7 @@ from ..background_response_settlement import CLAIM_UNRECORDED, CLAIMED, CLAIMED_
 
 _MAX_KEY_ROTATION_HOPS: Final = 16
 _PENDING_RUNS_READ: Final = 20
+_REASSIGN_ATTEMPTS: Final = 3
 _DEFAULT_PORTS: Final = MappingProxyType({"https": 443, "http": 80})
 
 
@@ -94,6 +95,8 @@ class LeasedAgentsAutomation:
     creator: AgentsAutomationCreator
     last_invocation_id: str | None
     scheduled_runs_done: bool = False
+    payer_version: int = 0
+    missing_since: datetime | None = None
 
 
 class _CreatorRow(Protocol):
@@ -109,6 +112,10 @@ class _CreatorRow(Protocol):
     def scheduled_runs_done(self) -> bool: ...
     @property
     def earlier_payers(self) -> object: ...
+    @property
+    def payer_version(self) -> int: ...
+    @property
+    def missing_since(self) -> datetime | None: ...
 
 
 class _NewCreatorRow(TypedDict):
@@ -132,6 +139,16 @@ class _DueCreators(TypedDict):
     poll_lease_expires_at: ReadOnly[_NotAfter]
 
 
+class _CreatorAtVersion(TypedDict):
+    automation_id: ReadOnly[str]
+    payer_version: ReadOnly[int]
+
+
+class _HeldLease(TypedDict):
+    automation_id: ReadOnly[str]
+    poll_lease_expires_at: ReadOnly[datetime]
+
+
 class _UnleasedCreator(TypedDict):
     automation_id: ReadOnly[str]
     poll_lease_expires_at: ReadOnly[_NotAfter]
@@ -149,6 +166,10 @@ class _Cursor(TypedDict):
     last_invocation_id: ReadOnly[str]
 
 
+class _MissingSince(TypedDict):
+    missing_since: ReadOnly[datetime | None]
+
+
 class _ScheduledRunsDone(TypedDict):
     scheduled_runs_done: ReadOnly[bool]
 
@@ -156,6 +177,7 @@ class _ScheduledRunsDone(TypedDict):
 class _Reassigned(TypedDict):
     create_context: ReadOnly[object]
     earlier_payers: ReadOnly[object]
+    payer_version: ReadOnly[int]
     scheduled_runs_done: ReadOnly[bool]
     poll_lease_expires_at: ReadOnly[datetime]
 
@@ -168,14 +190,17 @@ class AgentsAutomationCreatorTable(Protocol):
     def find_many(self, *, where: _DueCreators, take: int, order: _LeaseOrder) -> Awaitable[Sequence[_CreatorRow]]: ...
 
     def update_many(
-        self, *, data: _Lease | _Cursor | _ScheduledRunsDone | _Reassigned, where: _CreatorKey | _UnleasedCreator
+        self,
+        *,
+        data: _Lease | _Cursor | _ScheduledRunsDone | _Reassigned | _MissingSince,
+        where: _CreatorKey | _UnleasedCreator | _CreatorAtVersion | _HeldLease,
     ) -> Awaitable[int]: ...
 
     def delete_many(self, *, where: _CreatorKey) -> Awaitable[int]: ...
 
 
 class AgentsAutomationCreatorStore(Protocol):
-    async def register(self, creator: AgentsAutomationCreator, first_due: int | None = None) -> None: ...
+    async def register(self, creator: AgentsAutomationCreator, first_due: int | None = None) -> bool: ...
 
     async def find(self, automation_id: str) -> LeasedAgentsAutomation | None: ...
 
@@ -187,7 +212,11 @@ class AgentsAutomationCreatorStore(Protocol):
 
     async def next_sweep_at(self, automation_id: str, at: datetime) -> None: ...
 
-    async def mark_scheduled_runs_done(self, automation_id: str) -> None: ...
+    async def reschedule(self, automation_id: str, held_until: datetime, at: datetime) -> None: ...
+
+    async def mark_scheduled_runs_done(self, automation_id: str, payer_version: int) -> None: ...
+
+    async def set_missing_since(self, automation_id: str, since: datetime | None) -> None: ...
 
     async def reassign(
         self, automation_id: str, payer: AgentsAutomationPayer, changed_at: int, at: datetime
@@ -201,7 +230,7 @@ def _proxy_creator_table() -> AgentsAutomationCreatorTable | None:
 
     if prisma_client is None:
         return None
-    return AgentsAutomationCreatorRepository(prisma_client).table
+    return AgentsAutomationCreatorRepository(prisma_client, use_writer=True).table
 
 
 def _json(data: Mapping[str, object]) -> object:
@@ -248,6 +277,8 @@ def _leased(row: _CreatorRow) -> LeasedAgentsAutomation | UnreadableRow:
         ),
         last_invocation_id=row.last_invocation_id,
         scheduled_runs_done=row.scheduled_runs_done,
+        payer_version=row.payer_version,
+        missing_since=row.missing_since,
     )
 
 
@@ -259,7 +290,7 @@ class PrismaAgentsAutomationCreatorStore:
     table: Callable[[], AgentsAutomationCreatorTable | None] = _proxy_creator_table
     timeout_seconds: float = BACKGROUND_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS
 
-    async def register(self, creator: AgentsAutomationCreator, first_due: int | None = None) -> None:
+    async def register(self, creator: AgentsAutomationCreator, first_due: int | None = None) -> bool:
         new_row: Final = _NewCreatorRow(
             automation_id=creator.automation_id,
             upstream_url=creator.upstream_url,
@@ -267,11 +298,12 @@ class PrismaAgentsAutomationCreatorStore:
             create_context=_stored_payer(creator.payer),
             poll_lease_expires_at=datetime.fromtimestamp(first_due or 0, tz=timezone.utc),
         )
-        await self._query(
+        recorded: Final = await self._query(
             lambda table: table.create_many([new_row], skip_duplicates=True),
-            0,
-            f"record the creator of automation {creator.automation_id}, so its runs stay unbilled",
+            None,
+            f"record the creator of automation {creator.automation_id}, so its runs stay unbilled until a retry",
         )
+        return recorded is not None
 
     async def find(self, automation_id: str) -> LeasedAgentsAutomation | None:
         row: Final = await self._query(
@@ -323,18 +355,50 @@ class PrismaAgentsAutomationCreatorStore:
             f"set when automation {automation_id} is next swept",
         )
 
-    async def mark_scheduled_runs_done(self, automation_id: str) -> None:
+    async def reschedule(self, automation_id: str, held_until: datetime, at: datetime) -> None:
         await self._query(
             lambda table: table.update_many(
-                data=_ScheduledRunsDone(scheduled_runs_done=True), where=_CreatorKey(automation_id=automation_id)
+                data=_Lease(poll_lease_expires_at=at),
+                where=_HeldLease(automation_id=automation_id, poll_lease_expires_at=held_until),
+            ),
+            0,
+            f"set when automation {automation_id} is next swept, unless a change woke it meanwhile",
+        )
+
+    async def mark_scheduled_runs_done(self, automation_id: str, payer_version: int) -> None:
+        await self._query(
+            lambda table: table.update_many(
+                data=_ScheduledRunsDone(scheduled_runs_done=True),
+                where=_CreatorAtVersion(automation_id=automation_id, payer_version=payer_version),
             ),
             0,
             f"record that automation {automation_id} has no scheduled run left",
         )
 
+    async def set_missing_since(self, automation_id: str, since: datetime | None) -> None:
+        await self._query(
+            lambda table: table.update_many(
+                data=_MissingSince(missing_since=since), where=_CreatorKey(automation_id=automation_id)
+            ),
+            0,
+            f"record when OpenAI last stopped finding automation {automation_id}",
+        )
+
     async def reassign(self, automation_id: str, payer: AgentsAutomationPayer, changed_at: int, at: datetime) -> None:
+        await self._reassign(automation_id, payer, changed_at, at, _REASSIGN_ATTEMPTS)
+
+    async def _reassign(
+        self, automation_id: str, payer: AgentsAutomationPayer, changed_at: int, at: datetime, attempts_left: int
+    ) -> None:
         current: Final = await self.find(automation_id)
         if current is None:
+            return
+        if attempts_left == 0:
+            verbose_proxy_logger.warning(
+                "OpenAI Agents passthrough: automation %s kept changing while its payer was recorded, so its later runs "
+                "stay with the earlier key",
+                automation_id,
+            )
             return
         kept: Final = tuple(
             earlier
@@ -346,20 +410,23 @@ class PrismaAgentsAutomationCreatorStore:
             if _same_key(current.creator.payer, payer)
             else (*kept, EarlierPayer(until=changed_at, payer=current.creator.payer))
         )
-        await self._query(
+        updated: Final = await self._query(
             lambda table: table.update_many(
                 data=_Reassigned(
                     create_context=_stored_payer(payer),
                     earlier_payers=_json_list(tuple(earlier.model_dump(mode="json") for earlier in earlier_payers)),
+                    payer_version=current.payer_version + 1,
                     scheduled_runs_done=False,
                     poll_lease_expires_at=at,
                 ),
-                where=_CreatorKey(automation_id=automation_id),
+                where=_CreatorAtVersion(automation_id=automation_id, payer_version=current.payer_version),
             ),
             0,
             f"bill the later runs of automation {automation_id} to the key that changed it, so they stay with the "
             "earlier key",
         )
+        if updated == 0:
+            await self._reassign(automation_id, payer, changed_at, at, attempts_left - 1)
 
     async def retire(self, automation_id: str) -> None:
         await self._query(
@@ -474,7 +541,7 @@ def _proxy_run_table() -> AgentsAutomationRunTable | None:
 
     if prisma_client is None:
         return None
-    return AgentsAutomationRunRepository(prisma_client).table
+    return AgentsAutomationRunRepository(prisma_client, use_writer=True).table
 
 
 def _now() -> datetime:
@@ -676,7 +743,7 @@ def _proxy_watch_table() -> AgentsAutomationWatchTable | None:
 
     if prisma_client is None:
         return None
-    return AgentsAutomationWatchRepository(prisma_client).table
+    return AgentsAutomationWatchRepository(prisma_client, use_writer=True).table
 
 
 def _watch(row: _WatchRow) -> AgentsAutomationWatch | UnreadableRow:
