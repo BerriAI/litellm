@@ -12,14 +12,17 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 from litellm.proxy.management.roles.authorize import WITHOUT_ROLES_SCOPE_KEY, permissions_from_roles
-from litellm.proxy.management.roles.permissions import BUILT_IN_ROLES, Permission
+from litellm.proxy.management.roles.permissions import ROLE_TEMPLATES, Permission
+from tests.unit.proxy.management.roles.role_switch import switch_roles
 
-VIEWER_ROW: Final = {"role_id": "mcp-viewer", "permissions": None}
+VIEWER_ROW: Final = {"role_id": "viewer", "permissions": ["mcp.server.read"]}
+OPERATOR: Final = next(each.permissions for each in ROLE_TEMPLATES if each.name == "MCP Operator")
+OPERATOR_ROW: Final = {"role_id": "operator", "permissions": sorted(each.value for each in OPERATOR)}
 
 
 @pytest.fixture(autouse=True)
 def _roles_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
+    switch_roles(monkeypatch, True)
 
 
 def _refused(code: str) -> Exception:
@@ -77,16 +80,16 @@ def _held(
     [
         ([], set()),
         ([VIEWER_ROW], {Permission.MCP_SERVER_READ}),
-        ([VIEWER_ROW, {"role_id": "mcp-operator", "permissions": None}], BUILT_IN_ROLES["mcp-operator"].permissions),
+        ([VIEWER_ROW, OPERATOR_ROW], OPERATOR),
         ([{"role_id": "custom", "permissions": ["guardrail.test"]}], {Permission.GUARDRAIL_TEST}),
-        ([{"role_id": "mcp-viewer", "permissions": ["guardrail.test"]}], {Permission.MCP_SERVER_READ}),
+        ([{"role_id": "mcp-admin", "permissions": None}], set()),
         ([{"role_id": "deleted", "permissions": None}], set()),
         (
             [{"role_id": "newer", "permissions": ["from.a.newer.release", "guardrail.read"]}],
             {Permission.GUARDRAIL_READ},
         ),
     ],
-    ids=["no_role", "built_in", "overlapping", "custom", "built_in_row_ignored", "deleted", "unknown_name"],
+    ids=["no_role", "one", "overlapping", "custom", "old_built_in_id", "deleted", "unknown_name"],
 )
 def test_what_the_stored_roles_grant(
     monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, object]], held: set[Permission]
@@ -148,7 +151,7 @@ def test_a_login_session_attributed_to_a_team_keeps_the_persons_roles(monkeypatc
 
 
 def test_nothing_is_read_while_roles_are_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("LITELLM_ENABLE_ROLES")
+    switch_roles(monkeypatch, None)
     database: Final = FakeDatabase([VIEWER_ROW])
     assert (_held(monkeypatch, database), database.reads) == (frozenset(), [])
 
@@ -221,13 +224,16 @@ def test_a_route_limited_key_does_not_get_what_would_add_to_a_route_it_can_reach
         Permission.MCP_SUBMISSION_READ,
         Permission.MCP_AUDIT_READ,
         Permission.MCP_TOOLSET_READ,
-        Permission.MCP_TOOLSET_WRITE,
+        Permission.MCP_TOOLSET_CREATE,
+        Permission.MCP_TOOLSET_UPDATE,
+        Permission.MCP_TOOLSET_DELETE,
         Permission.MCP_SERVER_DELETE,
-        Permission.MCP_SUBMISSION_DECIDE,
+        Permission.MCP_SUBMISSION_APPROVE,
         Permission.GUARDRAIL_READ,
         Permission.GUARDRAIL_TEST,
         Permission.GUARDRAIL_CREATE,
         Permission.GUARDRAIL_UPDATE,
         Permission.GUARDRAIL_DELETE,
-        Permission.GUARDRAIL_APPROVE,
+        Permission.GUARDRAIL_SUBMISSION_READ,
+        Permission.GUARDRAIL_SUBMISSION_APPROVE,
     }

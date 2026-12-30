@@ -386,6 +386,9 @@ class VertexChirpRealtimeConfig(BaseRealtimeConfig):
         verbose_logger.debug("Speech-to-Text streaming: dropping unsupported client event %s", event_type)
         return ()
 
+    def forwards_session_instructions(self) -> bool:
+        return False
+
     def unbilled_usage_on_session_close(self, model: str) -> RealtimeInputAudioTranscriptionUsage | None:
         return self._transformer.take_unbilled_usage()
 

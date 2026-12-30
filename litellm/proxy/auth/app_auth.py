@@ -3,6 +3,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Final, NoReturn
 
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy.auth.auth_checks import teamless_caller_auth
 from litellm.proxy.auth.customer_hierarchy_auth import (
     CustomerBudgetExceededError,
     check_customer_hierarchy_access,
@@ -216,7 +217,13 @@ async def resolve_app_hierarchy(
 
     try:
         admitted: Final = await check_customer_hierarchy_access(
-            app_hierarchy, llm_router, request_model, route, metadata, team_id=authenticated.team_id
+            app_hierarchy,
+            llm_router,
+            request_model,
+            route,
+            metadata,
+            team_id=authenticated.team_id,
+            teamless_caller=teamless_caller_auth(authenticated),
         )
     except CustomerBudgetExceededError as error:
         raise CustomerBudgetExceededError(combined(error.customer_hierarchy.scopes), error) from error

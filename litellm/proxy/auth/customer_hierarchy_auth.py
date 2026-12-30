@@ -26,6 +26,7 @@ from litellm.proxy._types import (
     LiteLLM_JWTAuth,
     ProxyErrorTypes,
     ProxyException,
+    UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_checks import can_object_call_model
 from litellm.proxy.auth.auth_object_prefetch import AUTH_OBJECTS_TARGET
@@ -606,7 +607,12 @@ def _check_customer_window_usage(hierarchy: CustomerHierarchyAuth) -> None:
 
 
 def check_customer_hierarchy_model_access(
-    hierarchy: CustomerHierarchyAuth, model: str, llm_router: "RegistryReader | None", team_id: str | None = None
+    hierarchy: CustomerHierarchyAuth,
+    model: str,
+    llm_router: "RegistryReader | None",
+    team_id: str | None = None,
+    *,
+    teamless_caller: UserAPIKeyAuth | None = None,
 ) -> None:
     """Every level with an ``allowed_models`` list must permit ``model``; a level without one permits every model."""
     for scope in hierarchy.scopes:
@@ -617,6 +623,7 @@ def check_customer_hierarchy_model_access(
                 models=list(scope.allowed_models),
                 team_id=team_id,
                 object_type="customer",
+                teamless_caller=teamless_caller,
             )
 
 
@@ -847,6 +854,7 @@ async def resolve_customer_hierarchy(
     *,
     header_names: CustomerIdentityHeaderNames = DEFAULT_CUSTOMER_HEADER_NAMES,
     team_id: str | None = None,
+    teamless_caller: UserAPIKeyAuth | None = None,
 ) -> CustomerHierarchyAuth | None:
     """Load the hierarchy the headers name and admit the request against it, or None when no id is known.
     ``request_model`` is the model the route will actually serve, which may differ from the body.
@@ -873,6 +881,7 @@ async def resolve_customer_hierarchy(
         key_metadata,
         member_header=header_names.member_id,
         team_id=team_id,
+        teamless_caller=teamless_caller,
     )
 
 
@@ -886,6 +895,7 @@ async def check_customer_hierarchy_access(
     member_header: str = CUSTOMER_MEMBER_ID_HEADER,
     now: datetime | None = None,
     team_id: str | None = None,
+    teamless_caller: UserAPIKeyAuth | None = None,
 ) -> CustomerHierarchyAuth:
     """The admitted hierarchy with its budget windows read. A level over budget raises
     ``CustomerBudgetExceededError`` carrying the same readings."""
@@ -893,7 +903,9 @@ async def check_customer_hierarchy_access(
     requested: Final = (request_model,) if isinstance(request_model, str) else tuple(request_model or ())
     for model in requested:
         if model:
-            check_customer_hierarchy_model_access(hierarchy, model, llm_router, team_id)
+            check_customer_hierarchy_model_access(
+                hierarchy, model, llm_router, team_id, teamless_caller=teamless_caller
+            )
     if RouteChecks.is_info_route(route):
         return hierarchy
     measured, unavailable = (

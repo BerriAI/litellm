@@ -84,17 +84,20 @@ class Seen:
 
 @dataclass(slots=True)
 class Outage:
-    """The queue endpoint answers 503 while `down` is set."""
+    """The queue endpoint answers 503 while `down` is set, and keeps the body of every send it accepted."""
 
     down: threading.Event = field(default_factory=threading.Event)
+    accepted: list[str] = field(default_factory=list)  # mutable-ok: appended by the queue's server thread
 
-    def respond(self, _: Request) -> Reply:
+    def respond(self, request: Request) -> Reply:
         if self.down.is_set():
             return Reply(
                 status=503,
                 body=b"<ErrorResponse><Error><Code>ServiceUnavailable</Code></Error></ErrorResponse>",
                 content_type="text/xml",
             )
+        if request.method == "POST":
+            self.accepted.append(parse_qs(request.body.decode())["MessageBody"][0])
         return Reply(body=b"<SendMessageResponse/>", content_type="text/xml")
 
 
@@ -201,6 +204,10 @@ class Rig:
     def queue_messages(self, marker: str) -> list[dict[str, JsonValue]]:
         """Every payload SQS was sent for the marker's request, delivered or refused."""
         return list(filter(_mentions(marker), map(self.decode, self.queue_bodies())))
+
+    def accepted_messages(self, marker: str) -> list[dict[str, JsonValue]]:
+        """Every payload the queue took for the marker's request, leaving out the sends it refused."""
+        return list(filter(_mentions(marker), map(self.decode, tuple(self.outage.accepted))))
 
     def handed(self, marker: str) -> list[dict[str, JsonValue]]:
         """Every relay the probe made for the marker's own request."""
