@@ -41,6 +41,7 @@ CLIENT_HEADER_MARKERS: Final = {
     "cookie": "cookie-marker",
 }
 IDENTITY_MARKER: Final = "identity-marker"
+REASON_MARKER: Final = "reason-marker"
 
 
 def ranked(*labels: str, decision_id: str = "d1") -> Mapping[str, object]:
@@ -99,8 +100,8 @@ async def served(router: litellm.Router) -> object:
 
 
 class SuccessCapture(CustomLogger):
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, message_logging: bool = True) -> None:
+        super().__init__(message_logging=message_logging)
         self.events: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
 
     async def async_log_success_event(
@@ -112,8 +113,8 @@ class SuccessCapture(CustomLogger):
         return await asyncio.wait_for(self.events.get(), timeout=EVENT_TIMEOUT_SECONDS)
 
 
-def captured() -> SuccessCapture:
-    capture: Final = SuccessCapture()
+def captured(message_logging: bool = True) -> SuccessCapture:
+    capture: Final = SuccessCapture(message_logging)
     litellm.logging_callback_manager.add_litellm_callback(capture)
     return capture
 
@@ -395,6 +396,32 @@ async def test_router_fallback_reports_the_group_that_served(emissary_http: resp
     await asyncio.sleep(USAGE_SETTLE_SECONDS)
     assert usage.call_count == 1
     assert json.loads(usage.calls.last.request.content)["model"] == "opus"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("callback_logs_messages", "request_params", "reason_logged"),
+    [(True, {}, True), (True, {"turn_off_message_logging": True}, False), (False, {}, False)],
+    ids=["logging-on", "request-off", "callback-off"],
+)
+async def test_stored_reason_reaches_callbacks_only_with_message_logging_on(
+    callback_logs_messages: bool,
+    request_params: dict[str, bool],
+    reason_logged: bool,
+    emissary_http: respx.MockRouter,
+) -> None:
+    answer: Final = {**ranked("sonnet"), "reason": REASON_MARKER}
+    _ = emissary_http.post(EMISSARY_ROUTE).respond(200, json=answer)
+    usage: Final = emissary_http.post(EMISSARY_USAGE).respond(202)
+    capture: Final = captured(callback_logs_messages)
+
+    _ = await llm_router(retry_policy=False).acompletion(model=ROUTER, messages=MESSAGES, **request_params)
+    state: Final = read_route_state(logged_params(await capture.next_event()))
+
+    assert state is not None
+    assert state.decision_id == "d1"
+    assert state.reason == (REASON_MARKER if reason_logged else None)
+    assert await eventually(lambda: usage.call_count == 1)
 
 
 def test_reporters_follow_router_lifecycle() -> None:

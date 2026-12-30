@@ -309,6 +309,25 @@ async def test_service_text_is_not_logged_for_a_no_log_request_that_redact_mode_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("message_logging_off", [False, True])
+@pytest.mark.parametrize(
+    "result", [answer(SONNET), answer(("gpt", "gpt-group", None))], ids=["decided", "no-mapped-candidate"]
+)
+async def test_reason_is_stored_only_with_message_logging_on(result: Result, message_logging_off: bool) -> None:
+    kwargs: Final = {
+        **request(),
+        "standard_callback_dynamic_params": {"turn_off_message_logging": message_logging_off},
+    }
+
+    _ = await hook(emissary(FakeClient(result)), kwargs)
+    stored: Final = read_route_state(kwargs)
+
+    assert stored is not None
+    assert stored.decision_id == "d1"
+    assert stored.reason == (None if message_logging_off else "cheapest capable")
+
+
+@pytest.mark.asyncio
 async def test_repeated_groups_are_picked_once() -> None:
     fake: Final = FakeClient(answer(SONNET, *([("sonnet", "claude-sonnet", "high")] * 500), HAIKU))
     router: Final = emissary(fake)

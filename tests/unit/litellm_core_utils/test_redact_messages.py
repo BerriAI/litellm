@@ -2353,6 +2353,22 @@ def test_baseline_snapshots_are_redacted_without_mutating_request_state(
         assert details["litellm_params"] is params
 
 
+@pytest.mark.parametrize("bucket", ["metadata", "litellm_metadata"])
+def test_redaction_drops_only_the_reason_from_the_stored_emissary_decision(bucket: str) -> None:
+    state: Final = {"decision_id": "d1", "reason": SECRET, "calls": 1}
+    params: Final = {bucket: {"emissary_route_state": state, "session_id": "session"}}
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(
+        {"litellm_params": params}, CustomLogger(message_logging=False)
+    )
+
+    assert redacted["litellm_params"] == {
+        bucket: {"emissary_route_state": {**state, "reason": None}, "session_id": "session"}
+    }
+    assert params[bucket]["emissary_route_state"] is state
+    assert state["reason"] == SECRET
+
+
 @pytest.fixture()
 def _vcr_outcome_gate(request, vcr):
     install_live_call_probe(request, vcr)

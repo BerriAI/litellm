@@ -24,6 +24,7 @@ from pydantic_core import PydanticSerializationError, to_json, to_jsonable_pytho
 import litellm
 from litellm.constants import (
     CACHE_HIT_MAY_KEEP_PROMPT_FIELDS,
+    EMISSARY_ROUTE_STATE_METADATA_KEY,
     JSON_MODE_PREAMBLE_TEXT_KEY,
     REDACTED_BY_LITELLM,
     VLLM_PROMPT_DERIVED_FIELDS,
@@ -1371,11 +1372,24 @@ def _redact_model_response_dict_choices(choices: Iterable[object], redacted_str:
             _redact_choice_content(choice)
 
 
-def _redacted_baseline_metadata(metadata: Mapping[str, object]) -> Mapping[str, object]:
+def _redacted_routing_metadata(metadata: Mapping[str, object]) -> Mapping[str, object]:
     route: Final = metadata.get("_autorouter_baseline_route")
-    if not isinstance(route, BaselineRouteStamp):
+    emissary_state: Final = _as_mapping(metadata.get(EMISSARY_ROUTE_STATE_METADATA_KEY))
+    if not isinstance(route, BaselineRouteStamp) and emissary_state is None:
         return metadata
-    return {**metadata, "_autorouter_baseline_route": replace(route, request_parameters=None)}
+    return {
+        **metadata,
+        **(
+            {"_autorouter_baseline_route": replace(route, request_parameters=None)}
+            if isinstance(route, BaselineRouteStamp)
+            else {}
+        ),
+        **(
+            {EMISSARY_ROUTE_STATE_METADATA_KEY: {**emissary_state, "reason": None}}
+            if emissary_state is not None
+            else {}
+        ),
+    }
 
 
 def _redacted_proxy_server_request(
@@ -1490,7 +1504,7 @@ def redacted_litellm_params(
     params: Mapping[str, object], *, redact_request_body: bool = True, call_type: object = None
 ) -> dict[str, object]:
     """
-    Copy of litellm_params without classifier audit fields or baseline route request parameters.
+    Copy of litellm_params without classifier audit fields, baseline route request parameters or Emissary's reason.
     redact_request_body also redacts the request instructions and the nested proxy_server_request body.
     A rerank call_type also redacts the rerank query, documents, and instruction.
     """
@@ -1498,7 +1512,7 @@ def redacted_litellm_params(
     return {
         **(_with_redacted_request_fields(params, call_type) if redact_request_body else params),
         **{
-            key: _redacted_baseline_metadata(value)
+            key: _redacted_routing_metadata(value)
             for key, value in params.items()
             if key in ("metadata", "litellm_metadata") and isinstance(value, Mapping)
         },

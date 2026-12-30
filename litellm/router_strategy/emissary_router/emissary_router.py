@@ -104,13 +104,14 @@ class EmissaryRouter:
         reason: EmissaryFallbackReason,
         error_status: int | None = None,
         decided: EmissaryRouteResponse | None = None,
+        redact: bool = False,
     ) -> EmissaryRouteState:
         return EmissaryRouteState(
             router_model_name=self.model_name,
             strategy_key=self.strategy_key,
             trace_id=trace_id,
             decision_id=decided.decision_id if decided is not None else None,
-            reason=decided.reason if decided is not None else None,
+            reason=decided.reason if decided is not None and not redact else None,
             picks=(self._default_pick,),
             warnings=tuple(warning.code for warning in decided.warnings) if decided is not None else (),
             fallback_reason=reason,
@@ -162,13 +163,13 @@ class EmissaryRouter:
             if c.model_id in labels and first_by_group[c.model_id] is c
         )
         if not picks:
-            return self._fallback(trace_id, "no_mapped_candidate", decided=response)
+            return self._fallback(trace_id, "no_mapped_candidate", decided=response, redact=redact)
         return EmissaryRouteState(
             router_model_name=self.model_name,
             strategy_key=self.strategy_key,
             trace_id=trace_id,
             decision_id=response.decision_id,
-            reason=response.reason,
+            reason=None if redact else response.reason,
             picks=picks,
             warnings=tuple(warning.code for warning in response.warnings),
             fallback_reason=None,
