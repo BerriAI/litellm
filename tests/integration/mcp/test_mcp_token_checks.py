@@ -507,6 +507,23 @@ def test_an_edit_of_something_else_keeps_the_token_checks(scenario: Scenario, fi
         assert saved.json()["accepted_audiences"] == ["billing-api"]
 
 
+def test_token_checks_save_on_a_row_whose_env_vars_are_json_text(scenario: Scenario) -> None:
+    with mcp_peer() as upstream:
+        env_vars: Final = [{"name": "REGION", "value": "", "scope": "user"}]
+        server_id: Final = _server(scenario, upstream, _alias(), env_vars=env_vars)
+        with psycopg.connect(os.environ["DATABASE_URL"]) as rows:
+            rows.execute(
+                'UPDATE "LiteLLM_MCPServerTable" SET env_vars = to_jsonb(env_vars::text) WHERE server_id = %s',
+                (server_id,),
+            )
+        assert isinstance(_row(server_id)["env_vars"], str)
+
+        saved: Final = _put(scenario.gateway, server_id, {"accepted_audiences": ["billing-api"]})
+
+        assert saved.status_code == 202, saved.text
+        assert saved.json()["accepted_audiences"] == ["billing-api"]
+
+
 def test_null_token_checks_are_unset_on_create(scenario: Scenario) -> None:
     gateway: Final = scenario.gateway
     member: Final = scenario.key(team_id=scenario.team())

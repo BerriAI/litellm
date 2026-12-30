@@ -1267,6 +1267,8 @@ def _stored_binding_failure(row: "prisma_db_models.LiteLLM_MCPServerTable") -> M
 _TOKEN_CHECK_JUDGED_FIELDS: Final = MCP_TOKEN_CHECK_FIELDS | frozenset(
     ("auth_type", "extra_headers", "oauth_passthrough", "delegate_auth_to_upstream")
 )
+# The row's other columns may hold JSON text the model refuses, and must not fail the save.
+_TOKEN_CHECK_ROW_FIELDS: Final = _TOKEN_CHECK_JUDGED_FIELDS | frozenset(("server_id", "transport"))
 
 
 def _stored_token_check_failure(
@@ -1274,7 +1276,7 @@ def _stored_token_check_failure(
 ) -> McpInvalidTokenCheck | None:
     if not (row.accepted_issuers or row.accepted_audiences or row.accepted_scopes or row.required_scopes):
         return None
-    server: Final = LiteLLM_MCPServerTable.model_validate(row.model_dump())
+    server: Final = LiteLLM_MCPServerTable.model_validate(row.model_dump(include=set(_TOKEN_CHECK_ROW_FIELDS)))
     sends_issuers: Final = written.get("accepted_issuers") not in (None, "[]")
     error: Final = (unused_issuers_error(server) if sends_issuers else None) or token_check_error(server)
     return None if error is None else McpInvalidTokenCheck(error)
