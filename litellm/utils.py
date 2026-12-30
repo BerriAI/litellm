@@ -3042,6 +3042,7 @@ def client(original_function):
         kwargs.pop("_is_litellm_internal_call", None)  # discard if injected
         _is_litellm_internal_call: Final = is_internal_call.get()
         _deployment_call_end_time: datetime.datetime | None = None
+        request_before_deployment_hooks: Mapping[str, object] = kwargs  # pyright: ignore[reportUnknownVariableType]  # kwargs is the untyped request dict
 
         try:
             if logging_obj is None:
@@ -3058,6 +3059,7 @@ def client(original_function):
                 bind_budget_reservation_to_callbacks(logging_obj.litellm_params)
 
             kwargs["litellm_logging_obj"] = logging_obj
+            request_before_deployment_hooks = kwargs  # pyright: ignore[reportUnknownVariableType]  # kwargs is the untyped request dict  # rebind-ok: the request as deployment hooks receive it
             modified_kwargs: Final = await async_pre_call_deployment_hook(kwargs, call_type, include_v2=True)
             transcription_runs_unstreamed: Final = _transcription_runs_unstreamed(call_type, kwargs, modified_kwargs)
             if modified_kwargs is not None:
@@ -3364,7 +3366,7 @@ def client(original_function):
                     return await acompletion_with_context_window_fallback(
                         original_function,
                         args,
-                        kwargs,
+                        request_before_deployment_hooks,  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
                         context_window_target,
                     )
             elif retry_call_type == CallTypes.aresponses.value:

@@ -1196,7 +1196,7 @@ def _strip_client_sdk_context_window_fallbacks(
 
     The Router ignores it, and on the direct SDK route it let a caller pick a model outside
     every per-model control the proxy applies. The Router's ``context_window_fallbacks`` is the
-    proxy's setting for this.
+    proxy's setting for this. Proxy admins keep it, since they can already call every model.
     """
     stripped_root: Final = data.pop(_SDK_CONTEXT_WINDOW_FALLBACKS, None) is not None
     data.update(
@@ -4317,7 +4317,8 @@ async def add_litellm_data_to_request(
     # Same reason as the strips above: runs after the metadata string-to-dict parse
     # so JSON-string metadata cannot smuggle callback credentials past the dict guard.
     _strip_client_callback_credentials(data)
-    _strip_client_sdk_context_window_fallbacks(data)  # pyright: ignore[reportUnknownArgumentType]  # the request body is untyped here
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        _strip_client_sdk_context_window_fallbacks(data)  # pyright: ignore[reportUnknownArgumentType]  # the request body is untyped here
 
     if not _allow_client_message_redaction_opt_out and litellm.turn_off_message_logging is True:
         _strip_client_message_redaction_opt_out(data)

@@ -16536,7 +16536,6 @@ def test_clean_headers_never_forwards_the_claude_code_connection_token():
     assert result.get("content-type") == "application/json"
 
 
-
 @pytest.mark.asyncio
 async def test_add_litellm_data_to_request_drops_the_sdk_context_window_fallback_dict():
     from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
@@ -16574,3 +16573,33 @@ async def test_add_litellm_data_to_request_drops_the_sdk_context_window_fallback
     assert "context_window_fallback_dict" not in updated
     assert updated["fallbacks"] == ["openai/gpt-5.4-mini", {"model": "openai/gpt-5.4-mini"}]
     assert updated["context_window_fallbacks"] == [{"openai/gpt-5.4-nano": [{"model": "openai/gpt-5.4"}]}]
+
+
+@pytest.mark.asyncio
+async def test_add_litellm_data_to_request_keeps_the_sdk_context_window_fallback_dict_for_a_proxy_admin():
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+
+    request_mock = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json"}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+    targets = {"openai/gpt-5.4-nano": "openai/gpt-6-luna"}
+
+    updated = await add_litellm_data_to_request(
+        data={
+            "model": "openai/gpt-5.4-nano",
+            "messages": [{"role": "user", "content": "hi"}],
+            "context_window_fallback_dict": targets,
+        },
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", user_role=LitellmUserRoles.PROXY_ADMIN),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    assert updated["context_window_fallback_dict"] == targets

@@ -49747,13 +49747,6 @@ export interface components {
              */
             caching: boolean | null;
             /**
-             * Context Window Fallback Dict
-             * @default null
-             */
-            context_window_fallback_dict: {
-                [key: string]: string;
-            } | null;
-            /**
              * Fallbacks
              * @default null
              */
@@ -65572,13 +65565,6 @@ export interface operations {
                      */
                     caching?: boolean | null;
                     /**
-                     * Context Window Fallback Dict
-                     * @default null
-                     */
-                    context_window_fallback_dict?: {
-                        [key: string]: string;
-                    } | null;
-                    /**
                      * Fallbacks
                      * @default null
                      */
@@ -70221,13 +70207,6 @@ export interface operations {
                      * @default null
                      */
                     caching?: boolean | null;
-                    /**
-                     * Context Window Fallback Dict
-                     * @default null
-                     */
-                    context_window_fallback_dict?: {
-                        [key: string]: string;
-                    } | null;
                     /**
                      * Fallbacks
                      * @default null
@@ -80852,13 +80831,6 @@ export interface operations {
                      * @default null
                      */
                     caching?: boolean | null;
-                    /**
-                     * Context Window Fallback Dict
-                     * @default null
-                     */
-                    context_window_fallback_dict?: {
-                        [key: string]: string;
-                    } | null;
                     /**
                      * Fallbacks
                      * @default null
@@ -94582,13 +94554,6 @@ export interface operations {
                      * @default null
                      */
                     caching?: boolean | null;
-                    /**
-                     * Context Window Fallback Dict
-                     * @default null
-                     */
-                    context_window_fallback_dict?: {
-                        [key: string]: string;
-                    } | null;
                     /**
                      * Fallbacks
                      * @default null
