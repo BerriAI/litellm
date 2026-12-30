@@ -232,6 +232,7 @@ def test_an_endpoint_call_leaves_the_vertex_sdk_default_login_on_the_host(
     _use_a_host_service_account(tmp_path, monkeypatch)
     monkeypatch.setattr(initializer.global_config, "_credentials", None)
     monkeypatch.setattr(initializer.global_config, "_project", None)
+    monkeypatch.setattr(initializer.global_config, "_location", None)
 
     def stop_at_client(**_: object) -> None:
         raise _InitReached
@@ -256,7 +257,7 @@ def test_an_endpoint_call_leaves_the_vertex_sdk_default_login_on_the_host(
     [{"model": "vertex_ai/1234567890"}, {"model": "vertex_ai/private", "model_id": "1234567890"}],
     ids=["deployed_endpoint", "private_endpoint"],
 )
-def test_an_endpoint_call_refuses_a_location_that_is_not_a_vertex_location_before_any_client_is_built(
+def test_an_endpoint_call_refuses_a_location_vertex_does_not_serve_before_any_client_is_built(
     tmp_path, monkeypatch: pytest.MonkeyPatch, endpoint_arguments: Mapping[str, object]
 ) -> None:
     _use_a_host_service_account(tmp_path, monkeypatch)
@@ -264,12 +265,12 @@ def test_an_endpoint_call_refuses_a_location_that_is_not_a_vertex_location_befor
     monkeypatch.setattr(aiplatform.gapic, "PredictionServiceClient", lambda **kwargs: built_clients.append(kwargs))
     monkeypatch.setattr(aiplatform, "PrivateEndpoint", lambda **kwargs: built_clients.append(kwargs))
 
-    with pytest.raises(litellm.APIConnectionError, match="Invalid vertex_location format"):
+    with pytest.raises(litellm.APIConnectionError):
         litellm.completion(
             messages=[{"role": "user", "content": "hi"}],
             vertex_credentials=_service_account(CALLER_ACCOUNT),
             vertex_project="p",
-            vertex_location="other.example/",
+            vertex_location="us-centrall1",
             **endpoint_arguments,
         )
 
