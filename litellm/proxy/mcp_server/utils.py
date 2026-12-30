@@ -409,15 +409,22 @@ def iter_known_tool_name_spellings(tool_name: str, server: MCPServer) -> Iterato
         yield add_server_prefix_to_name(tool_name, prefix)
 
 
+def _tool_policy_forms(name: str, server: MCPServer) -> Iterator[str]:
+    yield from iter_known_tool_name_spellings(name, server)
+    for prefix in (server.name, *iter_known_server_prefixes(server)):
+        yield f"{prefix}/{name}"
+
+
 def tool_policy_names(tool_name: str, server: MCPServer) -> tuple[str, ...]:
-    """Every name a tool policy row can hold ``tool_name`` on ``server`` under: its wire spellings, and the
-    ``<server>/<tool>`` form an MCP call is discovered into the tool table as.
+    """Every name a tool policy row can hold ``tool_name`` on ``server`` under: the wire spellings of the tool and
+    of its display name, and the ``<server>/<name>`` forms MCP calls are discovered into the tool table as.
     """
+    display_name: Final = (server.tool_name_to_display_name or {}).get(tool_name)
     return tuple(
         dict.fromkeys(
             (
-                *iter_known_tool_name_spellings(tool_name, server),
-                *(f"{prefix}/{tool_name}" for prefix in (server.name, *iter_known_server_prefixes(server))),
+                *_tool_policy_forms(tool_name, server),
+                *(_tool_policy_forms(display_name, server) if display_name else ()),
             )
         )
     )

@@ -358,7 +358,12 @@ async def test_blocked_tool_defined_at_the_top_level_and_in_an_item_is_named_onc
 
 
 _MCP_SERVER: Final = MCPServer(
-    server_id="srv-lookup", name="lookup_service", alias="lookups", transport="http", url="https://mcp.example.com/mcp"
+    server_id="srv-lookup",
+    name="lookup_service",
+    alias="lookups",
+    transport="http",
+    url="https://mcp.example.com/mcp",
+    tool_name_to_display_name={"lookup": "LookupRecords"},
 )
 
 
@@ -382,7 +387,18 @@ def test_tool_policy_configured_for_mcp_calls_runs_on_the_call_but_not_on_the_to
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("policy_name", ["lookup", "lookups-lookup", "lookups/lookup", "lookup_service/lookup"])
+@pytest.mark.parametrize(
+    "policy_name",
+    [
+        "lookup",
+        "lookups-lookup",
+        "lookups/lookup",
+        "lookup_service/lookup",
+        "LookupRecords",
+        "lookups-LookupRecords",
+        "lookups/LookupRecords",
+    ],
+)
 async def test_mcp_tool_call_is_refused_by_a_blocked_policy_on_any_name_the_tool_goes_by(
     policy_name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
