@@ -742,12 +742,16 @@ _PROVIDER_OWNED_METADATA_CALL_TYPES: Final = frozenset(
 )
 
 
+def is_provider_owned_metadata_call_type(call_type: str | None) -> bool:
+    return call_type in _PROVIDER_OWNED_METADATA_CALL_TYPES
+
+
 def logged_litellm_metadata(kwargs: Mapping[str, object], call_type: str | None, default: object = None) -> object:
     """The request's `metadata` is the provider's own field on Messages and Responses calls, so they log a copy of
     `litellm_metadata` as LiteLLM's metadata, plus the key fields spend rows also take from `metadata`. Every other
     call type logs `metadata`, or `default` when it is absent."""
     litellm_metadata: Final = as_str_mapping(kwargs.get("litellm_metadata"))
-    if call_type not in _PROVIDER_OWNED_METADATA_CALL_TYPES or not isinstance(litellm_metadata, dict):
+    if not is_provider_owned_metadata_call_type(call_type) or not isinstance(litellm_metadata, dict):
         return kwargs.get("metadata", default)
     metadata: Final = as_str_mapping(kwargs.get("metadata"))
     return add_missing_spend_metadata_to_litellm_metadata(dict(litellm_metadata), metadata or {})

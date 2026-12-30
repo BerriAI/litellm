@@ -796,6 +796,8 @@ async def _rust_input_failure_row(
         ("/v1/messages", "litellm_metadata"),
         ("/v1/responses", "litellm_metadata"),
         ("/chat/completions", "metadata"),
+        ("/v1/batches", "metadata"),
+        ("/v1/files", "metadata"),
     ],
 )
 async def test_the_failure_row_logs_spend_logs_metadata_from_the_routes_own_litellm_bucket(

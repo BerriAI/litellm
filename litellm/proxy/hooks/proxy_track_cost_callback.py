@@ -28,6 +28,7 @@ from litellm.constants import (
 from litellm.cost.shared.guardrail_cost import guardrail_entries, guardrail_information_cost, proxy_recorded_entries
 from litellm.cost.shared.response_usage import served_service_tier
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.batch_utils import defers_batch_cost, repeat_poll_cost
 from litellm.litellm_core_utils.core_helpers import (
     budget_reservation_from_metadata,
@@ -35,6 +36,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_litellm_metadata_from_kwargs,
     get_metadata_variable_name_from_kwargs,
     get_parent_otel_span_from_kwargs,
+    is_provider_owned_metadata_call_type,
 )
 from litellm.litellm_core_utils.litellm_logging import (
     StandardLoggingPayloadSetup,
@@ -65,6 +67,7 @@ from litellm.proxy.db.db_spend_update_writer import (
 from litellm.proxy.hooks.search_free_tier import apply_search_free_tier
 from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
+    is_cursor_responses_request,
     is_custom_guardrail_billing_prepared,
     metadata_variable_name_for_request,
 )
@@ -239,7 +242,13 @@ def _proxy_stamped_metadata(request_data: Mapping[str, object], request_route: s
 def _failure_row_bucket(
     request_data: Mapping[str, object], request_route: str | None
 ) -> Literal["metadata", "litellm_metadata"]:
-    return "metadata" if request_route is None else metadata_variable_name_for_request(request_route, request_data)
+    if request_route is None:
+        return "metadata"
+    route_call_types: Final = get_call_types_for_route(request_route) or ()
+    provider_owned: Final = is_cursor_responses_request(request_route, request_data) or any(
+        is_provider_owned_metadata_call_type(call_type.value) for call_type in route_call_types
+    )
+    return metadata_variable_name_for_request(request_route, request_data) if provider_owned else "metadata"
 
 
 def _failure_row_metadata(

@@ -719,6 +719,65 @@ async def test_a_responses_cache_hit_keeps_the_key_and_team_a_caller_sent_in_met
     assert logged[1][1:] == ("row-key-hash", "row-team", {"source": "litellm_metadata"}), logged
 
 
+@pytest.mark.asyncio
+async def test_a_responses_cache_hit_logs_the_spend_logs_metadata_a_provider_answered_miss_logged(
+    monkeypatch: pytest.MonkeyPatch, copilot_response_cache: Cache, respx_mock: respx.MockRouter
+) -> None:
+    logged: Final[list[tuple[object, object]]] = []
+
+    class Recorder(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+        ) -> None:
+            payload: Final = TypeAdapter(Mapping[str, object]).validate_python(kwargs["standard_logging_object"])
+            metadata: Final = TypeAdapter(Mapping[str, object]).validate_python(payload["metadata"])
+            logged.append((payload["cache_hit"], metadata["spend_logs_metadata"]))
+
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "callbacks", [Recorder()])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    provider: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "resp_provider",
+                "object": "response",
+                "created_at": 1,
+                "status": "completed",
+                "model": "gpt-6.3-astra",
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg_provider",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+                    }
+                ],
+                "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+            },
+        )
+    )
+
+    for _ in range(2):
+        await aresponses(
+            model="openai/gpt-6.3-astra",
+            input="provider answered miss",
+            api_key="test-key",
+            caching=True,
+            metadata={"spend_logs_metadata": {"source": "metadata"}},
+            litellm_metadata={"spend_logs_metadata": {"source": "litellm_metadata"}},
+        )
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        await drain_logging_tasks()
+        await GLOBAL_LOGGING_WORKER.flush()
+
+    assert provider.call_count == 1
+    assert logged == [(None, {"source": "litellm_metadata"}), (True, {"source": "litellm_metadata"})], logged
+
+
 @pytest.mark.parametrize(
     "send",
     [
