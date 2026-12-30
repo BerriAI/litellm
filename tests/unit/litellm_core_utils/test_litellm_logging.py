@@ -11853,6 +11853,7 @@ def test_a_refused_tool_loop_bills_no_cached_round_and_survives_unreadable_usage
         ({"input_tokens": 10, "output_tokens": 1}, True),
         ({"input_tokens": 20, "output_tokens": 1}, False),
         ({"input_tokens": None, "output_tokens": None}, False),
+        ({"input_tokens": 30, "output_tokens": 1, "cache_read_input_tokens": "7"}, False),
     ):
         reply = {**_upstream_messages_reply(usage), "model": "claude-haiku-5-5"}
         logging_obj.model_call_details["cache_hit"] = cache_hit
@@ -11929,6 +11930,69 @@ def test_a_refused_tool_loop_prices_each_reply_a_provider_without_a_stated_cost_
     assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx(
         [tokens * price["input_cost_per_token"] + price["output_cost_per_token"] for tokens in (10, 200, 3000)]
     )
+
+
+def test_a_refused_tool_loop_keeps_the_token_details_of_each_bridged_reply() -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.stream = False
+    logging_obj.optional_params = {}
+    logging_obj.defer_async_logging = True
+    logging_obj.model_call_details["custom_llm_provider"] = "gemini"
+    for reasoning, audio, cache_hit in ((20, 5, False), (30, 7, False), (0, 0, True)):
+        if not cache_hit:
+            logging_obj.record_bridged_model_response(
+                ModelResponse(
+                    model="gemini-2.5-flash",
+                    usage=Usage(
+                        prompt_tokens=10,
+                        completion_tokens=40,
+                        prompt_tokens_details={"audio_tokens": audio},
+                        completion_tokens_details={"reasoning_tokens": reasoning},
+                    ),
+                )
+            )
+        logging_obj.model_call_details["cache_hit"] = cache_hit
+        served = _upstream_messages_reply({"input_tokens": 10, "output_tokens": 40})
+        _schedule_async_success_logging(logging_obj, served, now, now, False)
+        logging_obj.record_tool_loop_reply(served)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    owed: Final = tuple(usage for usage, _ in logging_obj.failed_attempts_owed_on_success)
+    assert [(usage.prompt_tokens, usage.completion_tokens) for usage in owed] == [(10, 40)] * 3
+    assert [usage.completion_tokens_details.reasoning_tokens for usage in owed[:2]] == [20, 30]
+    assert owed[2].completion_tokens_details is None
+    assert [usage.prompt_tokens_details.audio_tokens for usage in owed[:2]] == [5, 7]
+
+
+@pytest.mark.parametrize("custom_price_wins", [False, True])
+def test_a_discarded_reply_with_a_stated_cost_follows_the_custom_price_setting(
+    monkeypatch: pytest.MonkeyPatch, custom_price_wins: bool
+) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_returned_cost", custom_price_wins)
+    rates: Final = {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}
+    monkeypatch.setitem(litellm.model_cost, "priced-deployment", {**rates, "litellm_provider": "edenai"})
+    now: Final = datetime.datetime.now()
+    refused: Final = {**_upstream_messages_reply({"input_tokens": 11, "output_tokens": 2}), "cost": 0.03}
+    logging_obj: Final = _logging_obj_answered_by(refused, False, "edenai")
+    logging_obj.update_from_kwargs(
+        kwargs={},
+        optional_params={},
+        litellm_params={"metadata": {"model_info": {"id": "priced-deployment", **rates}}},
+    )
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    logging_obj.record_upstream_charge(0.03)
+    _schedule_async_success_logging(logging_obj, refused, now, now, False)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == [
+        pytest.approx(11 * 0.001 + 2 * 0.002 if custom_price_wins else 0.03)
+    ]
 
 
 def test_a_tool_loop_an_ordinary_error_ended_is_not_charged_for_a_later_refusal() -> None:

@@ -3723,17 +3723,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 if isinstance(reported_cost, float)
                 and math.isfinite(reported_cost)
                 and reported_cost >= 0
-                and not provider_stated_cost_is_overridden(
-                    custom_pricing=custom_pricing,
-                    custom_cost_per_token=self.custom_cost_per_token if custom_pricing else None,
-                    custom_cost_per_second=self.custom_cost_per_second if custom_pricing else None,
-                    requested_model_info_override=self.custom_model_info
-                    if custom_pricing and self.per_call_pricing_beats_provider_total
-                    else None,
-                    request_set_prices=self.prices_set_by_request,
-                    router_model_id=router_model_id if isinstance(router_model_id, str) else None,
-                    call_type=str(self.call_type),
-                )
+                and not self._stated_cost_is_overridden(custom_pricing, router_model_id)
                 and base_model is None
                 else litellm.response_cost_calculator(**response_cost_calculator_kwargs)
             )
@@ -3813,6 +3803,19 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def uncached_price(self, result: object) -> UncachedPrice:
         return self._price_without_recording(result, cache_hit=False, ignore_stamped_cost=True)
+
+    def _stated_cost_is_overridden(self, custom_pricing: bool, router_model_id: object) -> bool:
+        return provider_stated_cost_is_overridden(
+            custom_pricing=custom_pricing,
+            custom_cost_per_token=self.custom_cost_per_token if custom_pricing else None,
+            custom_cost_per_second=self.custom_cost_per_second if custom_pricing else None,
+            requested_model_info_override=self.custom_model_info
+            if custom_pricing and self.per_call_pricing_beats_provider_total
+            else None,
+            request_set_prices=self.prices_set_by_request,
+            router_model_id=router_model_id if isinstance(router_model_id, str) else None,
+            call_type=str(self.call_type),
+        )
 
     def _price_without_recording(
         self, result: object, *, cache_hit: bool | None, ignore_stamped_cost: bool
@@ -4443,14 +4446,18 @@ class Logging(LiteLLMLoggingBaseClass):
     def _discarded_usage(self, response: object) -> Usage | None:
         try:
             usage: Final = _billed_usage(response)
-        except ValidationError:
+        except (ValidationError, TypeError):
             verbose_logger.warning("A discarded reply reported usage that cannot be read, so its tokens are not billed")
             return None
         return None if usage is None else usage_with_service_tier(usage, served_service_tier(response, None))
 
     def _discarded_round(self, discarded: _ServedReply) -> _DiscardedRound | None:
-        usage: Final = self._discarded_usage(discarded.response)
-        if discarded.upstream_charge:
+        usage: Final = self._discarded_usage(
+            discarded.response if discarded.bridged is None or discarded.cache_hit else discarded.bridged
+        )
+        if discarded.upstream_charge and not self._stated_cost_is_overridden(
+            self.custom_pricing_for(discarded.response), self.get_router_model_id()
+        ):
             return _DiscardedRound(usage or Usage(), discarded.upstream_charge, 0.0)
         if usage is None:
             return None
