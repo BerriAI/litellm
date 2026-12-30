@@ -1330,7 +1330,7 @@ class _ConfigTransaction:
 class _ConfigDb:
     litellm_config: _ConfigTable
 
-    def tx(self) -> _ConfigTransaction:
+    def tx(self, **_options: object) -> _ConfigTransaction:
         return _ConfigTransaction(self.litellm_config)
 
 
@@ -1338,8 +1338,8 @@ class _ConfigDb:
 class _ConfigPrisma:
     db: _ConfigDb
 
-    def tx(self) -> _ConfigTransaction:
-        return self.db.tx()
+    def tx(self, **options: object) -> _ConfigTransaction:
+        return self.db.tx(**options)
 
     async def insert_data(self, *, data: Mapping[str, object], table_name: str) -> None:
         if table_name != "config":

@@ -14503,6 +14503,95 @@ async def test_concurrent_pass_through_creates_all_persist(tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_a_pass_through_create_keeps_the_endpoint_another_worker_saves_while_it_waits(tmp_path, monkeypatch):
+    from litellm.proxy._types import PassThroughGenericEndpoint
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import create_pass_through_endpoints
+    from litellm.repositories.config_repository import CONFIG_PARAM_LOCK_SQL
+
+    proxy: Final = await _boot_db_backed_proxy(
+        tmp_path, monkeypatch, config_pass_through_endpoints=[], db_pass_through_endpoints=[]
+    )
+    other_worker_endpoint: Final = {"id": "other-worker", "path": "/other-worker", "target": "http://example.com/api"}
+
+    async with proxy.config_table.writer_db.tx() as other_worker:
+        await other_worker.query_raw(CONFIG_PARAM_LOCK_SQL, "general_settings")
+        assert await other_worker.litellm_config.find_unique(where={"param_name": "general_settings"}) is None
+        create: Final = asyncio.create_task(
+            create_pass_through_endpoints(
+                data=PassThroughGenericEndpoint(path="/this-worker", target="http://example.com/api"),
+                request=_admin_save_request(),
+                user_api_key_dict=_pass_through_admin(),
+            )
+        )
+        for _ in range(100):
+            await asyncio.sleep(0)
+        await other_worker.litellm_config.upsert(
+            where={"param_name": "general_settings"},
+            data={"update": {"param_value": json.dumps({"pass_through_endpoints": [other_worker_endpoint]})}},
+        )
+    await create
+
+    assert _stored_pass_through_paths(proxy) == ["/other-worker", "/this-worker"]
+
+
+class _ManualClock:
+    def __init__(self) -> None:
+        self.now = timedelta()
+
+    def advance(self, by: timedelta) -> None:
+        self.now += by
+
+
+@pytest.mark.asyncio
+async def test_a_pass_through_save_queued_six_seconds_behind_another_workers_save_still_lands(tmp_path, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from litellm.proxy._types import PassThroughGenericEndpoint
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import create_pass_through_endpoints
+    from litellm.repositories.config_repository import CONFIG_PARAM_LOCK_SQL
+
+    proxy: Final = await _boot_db_backed_proxy(
+        tmp_path, monkeypatch, config_pass_through_endpoints=[], db_pass_through_endpoints=[]
+    )
+    clock: Final = _ManualClock()
+    locked_transaction: Final = proxy.config_table.writer_db.tx
+
+    @asynccontextmanager
+    async def expiring_transaction(timeout: timedelta = timedelta(seconds=5), **options: object) -> AsyncIterator[object]:
+        started: Final = clock.now
+        async with locked_transaction(**options) as transaction:
+
+            async def query_raw(query: str, *args: object) -> object:
+                rows: Final = await transaction.query_raw(query, *args)
+                if clock.now - started > timeout:
+                    raise RuntimeError(f"Transaction already closed: the timeout for this transaction was {timeout}")
+                return rows
+
+            yield SimpleNamespace(
+                litellm_config=transaction.litellm_config, query_raw=query_raw, execute_raw=transaction.execute_raw
+            )
+
+    proxy.config_table.writer_db.tx = expiring_transaction
+
+    async with locked_transaction() as other_worker:
+        await other_worker.query_raw(CONFIG_PARAM_LOCK_SQL, "general_settings")
+        create: Final = asyncio.create_task(
+            create_pass_through_endpoints(
+                data=PassThroughGenericEndpoint(path="/queued", target="http://example.com/api"),
+                request=_admin_save_request(),
+                user_api_key_dict=_pass_through_admin(),
+            )
+        )
+        for _ in range(100):
+            await asyncio.sleep(0)
+        clock.advance(timedelta(seconds=6))
+    response: Final = await create
+
+    assert response.endpoints[0].path == "/queued"
+    assert _stored_pass_through_paths(proxy) == ["/queued"]
+
+
+@pytest.mark.asyncio
 async def test_concurrent_pass_through_creates_updates_and_deletes_each_keep_their_change(tmp_path, monkeypatch):
     from litellm.proxy._types import PassThroughGenericEndpoint
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
