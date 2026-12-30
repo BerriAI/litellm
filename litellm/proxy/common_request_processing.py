@@ -88,7 +88,7 @@ from litellm.google_genai.streaming_iterator import (
     AsyncCustomGenerateContentStreamingIterator,
     BaseGoogleGenAIGenerateContentStreamingIterator,
 )
-from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
+from litellm.integrations.custom_guardrail import GUARDRAIL_REFUSAL_ERRORS, CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import subclass_overrides_hook
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
 from litellm.integrations.custom_logger_v2.legacy import hook_subscribers
@@ -166,6 +166,7 @@ from litellm.litellm_core_utils.tool_fields import DropPolicy, MalformedField, d
 from litellm.llms.a2a.common_utils import extract_text_from_a2a_response
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.anthropic.messages.utils import MessagesKeyHashStamp, messages_key_hash_stamp
+from litellm.llms.custom_httpx.http_handler import decode_error_body
 from litellm.llms.custom_httpx.stream_close import SupportsAclose, SupportsClose, aclose_if_supported
 from litellm.llms.openai.common_utils import NON_IDEMPOTENT_CREATES, CreatedResource, create_may_already_exist
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
@@ -4027,6 +4028,7 @@ class ProxyBaseLLMRequestProcessing:
         rate_limited_model: str | None = None,
         skip_guardrails: bool = False,
         logging_auth: UserAPIKeyAuth | None = None,
+        guardrails_only: bool = False,
     ) -> tuple[dict, LiteLLMLoggingObj]:
         start_time: Final = datetime.now()  # start before calling guardrail hooks
         self.route_type = route_type
@@ -4220,6 +4222,7 @@ class ProxyBaseLLMRequestProcessing:
             user_api_key_dict=user_api_key_dict,
             data=self.data,
             call_type=route_type,
+            guardrails_only=guardrails_only,
             skip_guardrails=skip_guardrails,
         )
         await _enforce_guardrail_added_tag_budgets(
@@ -6286,7 +6289,7 @@ class ProxyBaseLLMRequestProcessing:
             # This matches the original behavior before the refactor in commit 511d435f6f
             http_status_error: Final[httpx.HTTPStatusError] = failure
             error_body: Final = await http_status_error.response.aread()
-            error_text: Final = error_body.decode("utf-8")
+            error_text: Final = decode_error_body(error_body, http_status_error.response)
 
             raise ProxyHeadersHTTPException(
                 status_code=http_status_error.response.status_code,
@@ -6509,6 +6512,7 @@ class ProxyBaseLLMRequestProcessing:
         *,
         serialize_chunk: StreamChunkSerializer,
         serialize_error: StreamErrorSerializer,
+        serialize_guardrail_error: StreamErrorSerializer | None = None,
         request: Request | None = None,
         flush_tail: Callable[[], bytes] | None = None,
         seal_open_frame: Callable[[bytes], str] | None = None,
@@ -6681,7 +6685,16 @@ class ProxyBaseLLMRequestProcessing:
                 raise failure from e
             stream_completed = True
             for frame in _after_open_frame_seal(block_frames, seal_open_frame, recent_tail) or (
-                _stream_failure_frame(failure, serialize_error, seal_open_frame, recent_tail),
+                _stream_failure_frame(
+                    failure,
+                    (
+                        serialize_guardrail_error
+                        if serialize_guardrail_error is not None and isinstance(failure, GUARDRAIL_REFUSAL_ERRORS)
+                        else serialize_error
+                    ),
+                    seal_open_frame,
+                    recent_tail,
+                ),
             ):
                 yield frame
         finally:

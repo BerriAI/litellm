@@ -4061,7 +4061,7 @@ def test_add_deployment_does_not_leak_custom_metadata_to_shared_backend_key():
 
 def test_shared_backend_model_info_keeps_schema_fields_and_drops_the_rest():
     """Unit test of the whitelist helper: cost-map schema fields survive,
-    custom pricing overrides and per-deployment metadata do not.
+    custom pricing overrides, token and rate limits, and per-deployment metadata do not.
     """
     from litellm.types.utils import shared_backend_model_info
 
@@ -4070,6 +4070,10 @@ def test_shared_backend_model_info_keeps_schema_fields_and_drops_the_rest():
             "mode": "chat",
             "litellm_provider": "openai",
             "max_tokens": 128000,
+            "max_input_tokens": 64000,
+            "max_output_tokens": 16000,
+            "tpm": 1234,
+            "rpm": 56,
             "supports_vision": True,
             "supported_endpoints": ["/v1/responses"],
             "use_openai_responses_path": True,
@@ -4086,7 +4090,6 @@ def test_shared_backend_model_info_keeps_schema_fields_and_drops_the_rest():
     assert filtered == {
         "mode": "chat",
         "litellm_provider": "openai",
-        "max_tokens": 128000,
         "supports_vision": True,
         "supported_endpoints": ["/v1/responses"],
         "use_openai_responses_path": True,
@@ -4258,72 +4261,755 @@ def test_token_limits_stay_on_the_deployment_that_set_them(override_first: bool)
         litellm.get_model_info.cache_clear()
 
 
-def test_unknown_backend_token_limits_still_fill_the_shared_key() -> None:
-    backend_model: Final = "hosted_vllm/somelab.lit4544-unmapped-token-limits"
-    first_id: Final = "unknown-token-limit-first-deployment"
-    second_id: Final = "unknown-token-limit-second-deployment"
-    token_fields: Final = ("max_input_tokens", "max_output_tokens", "max_tokens")
-    first_limits: Final = {"max_input_tokens": 4321, "max_output_tokens": 987, "max_tokens": 987}
-    second_limits: Final = {"max_input_tokens": 1234, "max_output_tokens": 456, "max_tokens": 456}
+_TOKEN_LIMIT_FIELDS: Final = ("max_input_tokens", "max_output_tokens", "max_tokens")
+_NO_TOKEN_LIMITS: Final = MappingProxyType(dict.fromkeys(_TOKEN_LIMIT_FIELDS))
+_UNMAPPED_BACKEND: Final = "hosted_vllm/somelab.lit4544-unmapped-token-limits"
+
+
+def _token_limits(model_info: Mapping[str, object]) -> Mapping[str, object]:
+    return {field: model_info.get(field) for field in _TOKEN_LIMIT_FIELDS}
+
+
+def _unmapped_deployment(name: str, model_id: str, **model_info: object) -> DeploymentTypedDict:
+    return {
+        "model_name": name,
+        "litellm_params": {"model": _UNMAPPED_BACKEND, "api_key": "fake-key"},
+        "model_info": {"id": model_id, **model_info},
+    }
+
+
+@pytest.mark.parametrize("capped_first", [True, False], ids=["capped-first", "capped-last"])
+def test_unmapped_backend_token_limits_stay_on_the_deployment_that_set_them(capped_first: bool) -> None:
+    capped_limits: Final = {"max_input_tokens": 4321, "max_output_tokens": 987, "max_tokens": 987}
+    capped: Final = _unmapped_deployment("unmapped-capped", "unmapped-capped-deployment", **capped_limits)
+    plain: Final = _unmapped_deployment("unmapped-plain", "unmapped-plain-deployment")
     model_keys: Final = {
-        key: copy.deepcopy(litellm.model_cost.get(key)) for key in (backend_model, first_id, second_id)
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (_UNMAPPED_BACKEND, "unmapped-capped-deployment", "unmapped-plain-deployment")
     }
     try:
-        Router(
-            model_list=[
-                {
-                    "model_name": "unknown-token-limit-first",
-                    "litellm_params": {"model": backend_model, "api_key": "fake-key"},
-                    "model_info": {"id": first_id, **first_limits},
-                },
-                {
-                    "model_name": "unknown-token-limit-second",
-                    "litellm_params": {"model": backend_model, "api_key": "fake-key"},
-                    "model_info": {"id": second_id, **second_limits},
-                },
-            ]
-        )
+        registry: Final = Router(model_list=[capped, plain] if capped_first else [plain, capped]).registry()
+        litellm.get_model_info.cache_clear()
 
-        assert {
-            field: (litellm.model_cost.get(backend_model) or {}).get(field) for field in token_fields
-        } == second_limits
-        assert {field: litellm.get_model_info(first_id).get(field) for field in token_fields} == first_limits
-        assert {field: litellm.get_model_info(second_id).get(field) for field in token_fields} == second_limits
+        assert _token_limits(litellm.get_model_info(_UNMAPPED_BACKEND)) == _NO_TOKEN_LIMITS
+        assert (
+            _token_limits(
+                registry.router_model_info(
+                    deployment=None, received_model_name="unmapped-plain", id="unmapped-plain-deployment"
+                )
+            )
+            == _NO_TOKEN_LIMITS
+        )
+        assert (
+            _token_limits(
+                registry.router_model_info(
+                    deployment=None, received_model_name="unmapped-capped", id="unmapped-capped-deployment"
+                )
+            )
+            == capped_limits
+        )
     finally:
         _restore_model_cost_entries(model_keys)
         litellm.get_model_info.cache_clear()
 
 
-def test_unknown_backend_token_limit_updates_when_deployment_is_upserted() -> None:
-    backend_model: Final = "hosted_vllm/somelab.lit4544-token-limit-update"
-    model_id: Final = "unknown-token-limit-updated-deployment"
-    model_keys: Final = {key: copy.deepcopy(litellm.model_cost.get(key)) for key in (backend_model, model_id)}
+def test_an_unmapped_deployment_reports_max_tokens_from_its_own_limits_and_its_sibling_none() -> None:
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (_UNMAPPED_BACKEND, "unmapped-capped-deployment", "unmapped-plain-deployment")
+    }
     try:
-        deployment: Final = Deployment(
-            model_name="unknown-token-limit-update",
-            litellm_params=LiteLLM_Params(
-                model=backend_model,
-                api_base="https://unknown-model.test/v1",
-                api_key="fake-key",
-            ),
-            model_info=ModelInfo(id=model_id, max_output_tokens=999),
-        )
-        router: Final = Router(model_list=[deployment.to_json()])
-        assert (litellm.model_cost.get(backend_model) or {}).get("max_output_tokens") == 999
-
-        router.upsert_deployment(
-            Deployment(
-                model_name="unknown-token-limit-update",
-                litellm_params=LiteLLM_Params(
-                    model=backend_model,
-                    api_base="https://unknown-model.test/v1",
-                    api_key="fake-key",
+        registry: Final = Router(
+            model_list=[
+                _unmapped_deployment(
+                    "unmapped-capped", "unmapped-capped-deployment", max_input_tokens=60, max_output_tokens=30
                 ),
-                model_info=ModelInfo(id=model_id, max_output_tokens=1500),
-            )
+                _unmapped_deployment("unmapped-plain", "unmapped-plain-deployment"),
+            ]
+        ).registry()
+
+        def reported_max_tokens(name: str) -> object:
+            return registry.router_model_info(deployment=None, received_model_name=name, id=f"{name}-deployment")[
+                "max_tokens"
+            ]
+
+        assert (reported_max_tokens("unmapped-capped"), reported_max_tokens("unmapped-plain")) == (30, None)
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "written, listed", [("1.5", 1), ("1e9", 1_000_000_000)], ids=["decimal-string", "exponent-string"]
+)
+def test_a_deployments_numeric_string_limit_is_listed_as_the_number_it_spells(written: str, listed: int) -> None:
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (_UNMAPPED_BACKEND, "unmapped-string-limit-deployment")
+    }
+    try:
+        registry: Final = Router(
+            model_list=[
+                _unmapped_deployment(
+                    "unmapped-string-limit",
+                    "unmapped-string-limit-deployment",
+                    max_input_tokens=written,
+                    max_output_tokens=written,
+                )
+            ]
+        ).registry()
+
+        listing: Final = registry.group("unmapped-string-limit", field="listing_info")
+
+        assert listing is not None
+        assert (listing.max_input_tokens, listing.max_output_tokens) == (listed, listed)
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+def test_unmapped_backend_deployments_with_different_limits_each_keep_their_own() -> None:
+    first_limits: Final = {"max_input_tokens": 4321, "max_output_tokens": 987, "max_tokens": 987}
+    second_limits: Final = {"max_input_tokens": 1234, "max_output_tokens": 456, "max_tokens": 456}
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (_UNMAPPED_BACKEND, "unmapped-first-deployment", "unmapped-second-deployment")
+    }
+    try:
+        Router(
+            model_list=[
+                _unmapped_deployment("unmapped-first", "unmapped-first-deployment", **first_limits),
+                _unmapped_deployment("unmapped-second", "unmapped-second-deployment", **second_limits),
+            ]
+        )
+        litellm.get_model_info.cache_clear()
+
+        assert _token_limits(litellm.get_model_info(_UNMAPPED_BACKEND)) == _NO_TOKEN_LIMITS
+        assert _token_limits(litellm.get_model_info("unmapped-first-deployment")) == first_limits
+        assert _token_limits(litellm.get_model_info("unmapped-second-deployment")) == second_limits
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+def test_unmapped_backend_token_limit_updates_on_its_own_deployment_when_upserted() -> None:
+    model_id: Final = "unmapped-token-limit-updated-deployment"
+    model_keys: Final = {key: copy.deepcopy(litellm.model_cost.get(key)) for key in (_UNMAPPED_BACKEND, model_id)}
+
+    def deployment(max_output_tokens: int) -> Deployment:
+        return Deployment(
+            model_name="unmapped-token-limit-update",
+            litellm_params=LiteLLM_Params(
+                model=_UNMAPPED_BACKEND, api_base="https://unknown-model.test/v1", api_key="fake-key"
+            ),
+            model_info=ModelInfo(id=model_id, max_output_tokens=max_output_tokens),
         )
 
-        assert (litellm.model_cost.get(backend_model) or {}).get("max_output_tokens") == 1500
+    try:
+        router: Final = Router(model_list=[deployment(999).to_json()])
+        router.apply(ChangeSet(upsert=[deployment(1500)]))
+        litellm.get_model_info.cache_clear()
+
+        assert (
+            router.registry().router_model_info(
+                deployment=None, received_model_name="unmapped-token-limit-update", id=model_id
+            )["max_output_tokens"]
+            == 1500
+        )
+        assert litellm.get_model_info(_UNMAPPED_BACKEND)["max_output_tokens"] is None
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+def test_deleting_one_of_two_unmapped_deployments_leaves_no_limit_on_the_shared_key() -> None:
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (_UNMAPPED_BACKEND, "unmapped-deleted-deployment", "unmapped-kept-deployment")
+    }
+    try:
+        router: Final = Router(
+            model_list=[
+                _unmapped_deployment("unmapped-deleted", "unmapped-deleted-deployment", max_output_tokens=777),
+                _unmapped_deployment("unmapped-kept", "unmapped-kept-deployment"),
+            ]
+        )
+        router.apply(ChangeSet(delete=["unmapped-deleted-deployment"]))
+        litellm.get_model_info.cache_clear()
+
+        assert litellm.get_max_tokens(_UNMAPPED_BACKEND) is None
+        assert (
+            router.registry().router_model_info(
+                deployment=None, received_model_name="unmapped-kept", id="unmapped-kept-deployment"
+            )["max_tokens"]
+            is None
+        )
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+@pytest.mark.parametrize("own_limit", [30, "30", 30.0, "3e1"], ids=["int", "quoted", "decimal", "exponent-string"])
+def test_modify_params_clamps_max_tokens_to_each_unmapped_deployments_own_limit(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, own_limit: object
+) -> None:
+    api_base: Final = "http://localhost:12362/v1"
+    route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-clamped",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "unmapped",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    monkeypatch.setattr(litellm, "modify_params", True)
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (_UNMAPPED_BACKEND, "unmapped-clamped-deployment", "unmapped-unclamped-deployment")
+    }
+    try:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "unmapped-clamped",
+                    "litellm_params": {"model": _UNMAPPED_BACKEND, "api_base": api_base, "api_key": "fake-key"},
+                    "model_info": {"id": "unmapped-clamped-deployment", "max_output_tokens": own_limit},
+                },
+                {
+                    "model_name": "unmapped-unclamped",
+                    "litellm_params": {"model": _UNMAPPED_BACKEND, "api_base": api_base, "api_key": "fake-key"},
+                    "model_info": {"id": "unmapped-unclamped-deployment"},
+                },
+            ]
+        )
+        messages: Final = [{"role": "user", "content": "hi"}]
+
+        router.completion(model="unmapped-clamped", messages=messages, max_tokens=4000)
+        router.completion(model="unmapped-unclamped", messages=messages, max_tokens=4000)
+
+        assert [json.loads(call.request.content)["max_tokens"] for call in route.calls] == [30, 4000]
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+@pytest.mark.parametrize("own_limit", [None, 30], ids=["no-own-limit", "own-limit"])
+def test_modify_params_clamps_a_self_hosted_namesake_of_a_catalog_model_by_the_catalog(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, own_limit: int | None
+) -> None:
+    api_base: Final = "http://localhost:12364/v1"
+    backend_model: Final = "hosted_vllm/gpt-4.1-mini"
+    catalog_max_output_tokens: Final = litellm.get_max_tokens("gpt-4.1-mini")
+    assert catalog_max_output_tokens is not None
+    route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-namesake",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "gpt-4.1-mini",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    monkeypatch.setattr(litellm, "modify_params", True)
+    namesake: Final = {
+        "model_name": "namesake",
+        "litellm_params": {"model": backend_model, "api_base": api_base, "api_key": "fake-key"},
+        "model_info": {"id": "namesake-deployment"}
+        if own_limit is None
+        else {"id": "namesake-deployment", "max_output_tokens": own_limit},
+    }
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in (backend_model, "namesake-deployment")
+    }
+    try:
+        router: Final = Router(model_list=[namesake])
+
+        router.completion(
+            model="namesake", messages=[{"role": "user", "content": "hi"}], max_tokens=catalog_max_output_tokens * 2
+        )
+
+        assert json.loads(route.calls[0].request.content)["max_tokens"] == catalog_max_output_tokens
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+def test_modify_params_clamps_an_unmapped_hugging_face_deployment_to_its_own_limit_over_the_hub_context_size(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api_base: Final = "http://localhost:12366"
+    hub_model: Final = "litellm-test/unmapped-hf-routing-model"
+    backend_model: Final = f"huggingface/{hub_model}"
+    respx_mock.get(f"https://huggingface.co/{hub_model}/raw/main/config.json").mock(
+        return_value=httpx.Response(status_code=200, json={"max_position_embeddings": 131072})
+    )
+    route: Final = respx_mock.post(url__regex=rf"{api_base}.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-hf",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": hub_model,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    monkeypatch.setattr(litellm, "modify_params", True)
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in (backend_model, "hf-own-deployment")
+    }
+    try:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "hf-own",
+                    "litellm_params": {"model": backend_model, "api_base": api_base, "api_key": "fake-key"},
+                    "model_info": {"id": "hf-own-deployment", "max_output_tokens": 45},
+                }
+            ]
+        )
+
+        router.completion(model="hf-own", messages=[{"role": "user", "content": "hi"}], max_tokens=200000)
+
+        assert json.loads(route.calls[0].request.content)["max_tokens"] == 45
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "own_limits",
+    [{"max_output_tokens": 300}, {"max_input_tokens": 8000, "max_output_tokens": 300}],
+    ids=["output-limit", "input-and-output-limits"],
+)
+@pytest.mark.parametrize(
+    "litellm_params, model_name, requested, same_name_deployment",
+    [
+        ({"model": "hosted_vllm/*"}, "hosted_vllm/*", "hosted_vllm/acme-wild-routing-model", None),
+        (
+            {"model": "hosted_vllm/*"},
+            "hosted_vllm/*",
+            "hosted_vllm/acme-wild-routing-model",
+            "hosted_vllm/acme-wild-routing-model",
+        ),
+        (
+            {"model": "acme-unmapped-compat-routing-model", "custom_llm_provider": "openai"},
+            "compat-capped",
+            "compat-capped",
+            None,
+        ),
+    ],
+    ids=["wildcard", "wildcard-beside-a-plain-same-name-deployment", "provider-set-apart-from-the-name"],
+)
+def test_modify_params_clamps_a_wildcard_or_provider_set_deployment_to_its_own_limit(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    own_limits: dict[str, int],
+    litellm_params: dict[str, str],
+    model_name: str,
+    requested: str,
+    same_name_deployment: str | None,
+) -> None:
+    api_base: Final = "http://localhost:12367/v1"
+    route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-own-limit",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "unmapped",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    monkeypatch.setattr(litellm, "modify_params", True)
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (
+            "hosted_vllm/*",
+            "hosted_vllm/acme-wild-routing-model",
+            "openai/acme-unmapped-compat-routing-model",
+            "acme-unmapped-compat-routing-model",
+            "own-limit-deployment",
+            "same-name-deployment",
+        )
+    }
+    same_name: Final = (
+        []
+        if same_name_deployment is None
+        else [
+            {
+                "model_name": "same-name-plain",
+                "litellm_params": {"model": same_name_deployment, "api_base": api_base, "api_key": "fake-key"},
+                "model_info": {"id": "same-name-deployment"},
+            }
+        ]
+    )
+    try:
+        router: Final = Router(
+            model_list=[
+                *same_name,
+                {
+                    "model_name": model_name,
+                    "litellm_params": {**litellm_params, "api_base": api_base, "api_key": "fake-key"},
+                    "model_info": {"id": "own-limit-deployment", **own_limits},
+                },
+            ]
+        )
+
+        router.completion(model=requested, messages=[{"role": "user", "content": "hi"}], max_tokens=5000)
+
+        assert json.loads(route.calls[0].request.content)["max_tokens"] == 300
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+def test_modify_params_clamps_to_a_deployments_own_limit_on_a_listed_model_whose_row_has_only_an_input_window() -> None:
+    from litellm.litellm_core_utils.token_counter import get_modified_max_tokens
+
+    catalog_key: Final = "acme-window-routing-test-model"
+    model: Final = f"cohere_chat/{catalog_key}"
+    litellm.register_model(
+        {catalog_key: {"litellm_provider": "cohere_chat", "max_input_tokens": 128000, "mode": "chat"}}
+    )
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in (catalog_key, model, "window-deployment")
+    }
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "window",
+                    "litellm_params": {"model": model, "api_key": "fake-key"},
+                    "model_info": {"id": "window-deployment", "max_output_tokens": 4096},
+                }
+            ]
+        )
+
+        assert (
+            get_modified_max_tokens(
+                model=model,
+                base_model=model,
+                messages=[{"role": "user", "content": "hi"}],
+                user_max_tokens=100000,
+                buffer_perc=None,
+                buffer_num=None,
+                deployment_model_info={"id": "window-deployment", "max_output_tokens": 4096},
+            )
+            == 4096
+        )
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+def test_modify_params_keeps_the_limit_main_found_under_the_bare_name_for_a_deployment_served_by_another_provider() -> (
+    None
+):
+    from litellm.litellm_core_utils.token_counter import get_modified_max_tokens
+
+    catalog_key: Final = "acme-resolved-routing-test-model"
+    model: Final = f"openai/{catalog_key}"
+    litellm.register_model({catalog_key: {"litellm_provider": "openai", "max_output_tokens": 16384, "mode": "chat"}})
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (catalog_key, model, f"replicate/{model}", "resolved-deployment")
+    }
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "resolved",
+                    "litellm_params": {"model": model, "custom_llm_provider": "replicate", "api_key": "fake-key"},
+                    "model_info": {"id": "resolved-deployment", "max_output_tokens": 500000},
+                }
+            ]
+        )
+
+        assert (
+            get_modified_max_tokens(
+                model=model,
+                base_model=model,
+                messages=[{"role": "user", "content": "hi"}],
+                user_max_tokens=10000000,
+                buffer_perc=None,
+                buffer_num=None,
+                deployment_model_info={"id": "resolved-deployment", "max_output_tokens": 500000},
+                custom_llm_provider="replicate",
+            )
+            == 16384
+        )
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+@pytest.mark.parametrize("custom_llm_provider", [None, "gmi"], ids=["chat-route", "route-passing-the-provider"])
+def test_modify_params_clamps_to_a_deployments_own_limit_where_its_listed_row_has_none_and_a_bare_name_does(
+    custom_llm_provider: str | None,
+) -> None:
+    from litellm.litellm_core_utils.token_counter import get_modified_max_tokens
+
+    bare_key: Final = "acme-vendor/acme-bare-limit-routing-model"
+    model: Final = f"gmi/{bare_key}"
+    litellm.register_model(
+        {
+            bare_key: {"litellm_provider": "openai", "max_output_tokens": 64000, "mode": "chat"},
+            model: {"litellm_provider": "gmi", "max_input_tokens": 128000, "mode": "chat"},
+        }
+    )
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in (bare_key, model, "bare-limit-deployment")
+    }
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "bare-limit",
+                    "litellm_params": {"model": model, "api_key": "fake-key"},
+                    "model_info": {"id": "bare-limit-deployment", "max_output_tokens": 77},
+                }
+            ]
+        )
+
+        assert (
+            get_modified_max_tokens(
+                model=model,
+                base_model=model,
+                messages=[{"role": "user", "content": "hi"}],
+                user_max_tokens=10000000,
+                buffer_perc=None,
+                buffer_num=None,
+                deployment_model_info={"id": "bare-limit-deployment", "max_output_tokens": 77},
+                custom_llm_provider=custom_llm_provider,
+            )
+            == 77
+        )
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+def test_modify_params_leaves_max_tokens_alone_where_main_found_no_catalog_limit_to_clamp_to() -> None:
+    from litellm.litellm_core_utils.token_counter import get_modified_max_tokens
+
+    model: Final = "bedrock/converse/us.anthropic.claude-3-7-sonnet-20250219-v1:0"
+
+    assert (
+        get_modified_max_tokens(
+            model=model,
+            base_model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            user_max_tokens=16000,
+            buffer_perc=None,
+            buffer_num=None,
+        )
+        == 16000
+    )
+
+
+@pytest.mark.parametrize("own_limit", [0, -5], ids=["zero", "negative"])
+def test_drop_params_ignores_a_zai_deployments_own_limit_of_zero_or_below(
+    respx_mock: respx.MockRouter, own_limit: int
+) -> None:
+    api_base: Final = "http://localhost:12369/api/paas/v4"
+    backend_model: Final = "zai/glm-nonpositive-routing-test-model"
+    route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-zai-nonpositive",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "glm-nonpositive-routing-test-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    model_keys: Final = {key: copy.deepcopy(litellm.model_cost.get(key)) for key in (backend_model, "zai-nonpositive")}
+    try:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "zai-nonpositive",
+                    "litellm_params": {"model": backend_model, "api_base": api_base, "api_key": "fake-key"},
+                    "model_info": {"id": "zai-nonpositive", "max_output_tokens": own_limit},
+                }
+            ]
+        )
+
+        router.completion(
+            model="zai-nonpositive",
+            messages=[{"role": "user", "content": "hi"}],
+            max_completion_tokens=500,
+            drop_params=True,
+        )
+
+        assert json.loads(route.calls[0].request.content)["max_tokens"] == 500
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+def test_drop_params_drops_an_oversized_max_completion_tokens_on_a_zai_wildcard_with_its_own_limit(
+    respx_mock: respx.MockRouter,
+) -> None:
+    api_base: Final = "http://localhost:12368/api/paas/v4"
+    route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-zai-wildcard",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "glm-wildcard-routing-test-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in ("zai/*", "zai/glm-wildcard-routing-test-model", "zai-wildcard-deployment")
+    }
+    try:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "zai/*",
+                    "litellm_params": {"model": "zai/*", "api_base": api_base, "api_key": "fake-key"},
+                    "model_info": {"id": "zai-wildcard-deployment", "max_output_tokens": 1024},
+                }
+            ]
+        )
+
+        router.completion(
+            model="zai/glm-wildcard-routing-test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            max_completion_tokens=100000,
+            drop_params=True,
+        )
+
+        assert "max_tokens" not in json.loads(route.calls[0].request.content)
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+@pytest.mark.parametrize("with_plain_sibling", [False, True], ids=["alone", "beside-a-plain-sibling"])
+def test_drop_params_keeps_an_oversized_max_completion_tokens_off_an_unmapped_zai_deployment_with_its_own_limit(
+    respx_mock: respx.MockRouter, with_plain_sibling: bool
+) -> None:
+    api_base: Final = "http://localhost:12365/api/paas/v4"
+    backend_model: Final = "zai/glm-unmapped-routing-test-model"
+    route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-zai",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "glm-unmapped-routing-test-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    capped: Final = {
+        "model_name": "zai-capped",
+        "litellm_params": {"model": backend_model, "api_base": api_base, "api_key": "fake-key"},
+        "model_info": {"id": "zai-capped-deployment", "max_output_tokens": 32768},
+    }
+    plain: Final = {
+        "model_name": "zai-plain",
+        "litellm_params": {"model": backend_model, "api_base": api_base, "api_key": "fake-key"},
+        "model_info": {"id": "zai-plain-deployment"},
+    }
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (backend_model, "zai-capped-deployment", "zai-plain-deployment")
+    }
+    try:
+        router: Final = Router(model_list=[capped, plain] if with_plain_sibling else [capped])
+
+        router.completion(
+            model="zai-capped",
+            messages=[{"role": "user", "content": "hi"}],
+            max_completion_tokens=200000,
+            drop_params=True,
+        )
+
+        assert "max_tokens" not in json.loads(route.calls[0].request.content)
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+_SHARED_BACKEND: Final = "openai/gpt-6-astra-law"
+
+
+def _ratelimit_headers(response: litellm.ModelResponse) -> Mapping[str, object]:
+    sent: Final = response._hidden_params.get("additional_headers") or {}
+    return {name: value for name, value in sent.items() if name.startswith("x-ratelimit-limit")}
+
+
+@pytest.mark.parametrize("team_model_first", [True, False], ids=["team-first", "team-last"])
+async def test_a_team_models_rate_limits_leave_another_group_on_its_backend_model_alone(team_model_first: bool) -> None:
+    team_model: Final = {
+        "model_name": "team-astra",
+        "litellm_params": {"model": _SHARED_BACKEND, "api_key": "fake-key", "mock_response": "hi"},
+        "model_info": {"id": "team-astra-deployment", "team_id": "team-a", "tpm": 1234, "rpm": 56},
+    }
+    admin_model: Final = {
+        "model_name": "admin-astra",
+        "litellm_params": {"model": _SHARED_BACKEND, "api_key": "fake-key", "mock_response": "hi"},
+        "model_info": {"id": "admin-astra-deployment"},
+    }
+    catalog_rate_limits: Final = {
+        field: litellm.get_model_info(_SHARED_BACKEND).get(field) for field in ("tpm", "rpm")
+    }
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (_SHARED_BACKEND, "gpt-6-astra-law", "team-astra-deployment", "admin-astra-deployment")
+    }
+    try:
+        router: Final = Router(model_list=[team_model, admin_model] if team_model_first else [admin_model])
+        if not team_model_first:
+            router.apply(ChangeSet(upsert=[Deployment(**team_model)]))
+        litellm.get_model_info.cache_clear()
+        messages: Final = [{"role": "user", "content": "hi"}]
+
+        admin_group: Final = router.registry().group("admin-astra")
+        team_group: Final = router.registry().group("team-astra")
+        assert admin_group is not None and team_group is not None
+        assert (admin_group.tpm, admin_group.rpm) == (None, None)
+        assert (team_group.tpm, team_group.rpm) == (1234, 56)
+        assert _ratelimit_headers(await router.acompletion(model="admin-astra", messages=messages)) == {}
+        team_call: Final = await router.acompletion(
+            model="team-astra", messages=messages, metadata={"user_api_key_team_id": "team-a"}
+        )
+        assert _ratelimit_headers(team_call) == {
+            "x-ratelimit-limit-tokens": 1234,
+            "x-ratelimit-limit-requests": 56,
+        }
+        assert {field: litellm.get_model_info(_SHARED_BACKEND).get(field) for field in ("tpm", "rpm")} == (
+            catalog_rate_limits
+        )
     finally:
         _restore_model_cost_entries(model_keys)
         litellm.get_model_info.cache_clear()
@@ -4840,12 +5526,12 @@ def test_a_served_id_deployments_window_stays_off_the_wildcard_request_for_that_
     )
 
 
-@pytest.mark.parametrize("pins", [("chat", "responses"), ("responses", "chat")], ids=["chat first", "responses first"])
-def test_an_unmapped_model_routes_the_same_whichever_pin_registers_first(
-    monkeypatch: pytest.MonkeyPatch, pins: tuple[str, str]
+@pytest.mark.parametrize("pins", list(itertools.permutations(("chat", "responses", None))), ids=str)
+def test_an_unmapped_model_routes_each_deployment_by_its_own_pin_whichever_registers_first(
+    monkeypatch: pytest.MonkeyPatch, pins: tuple[str | None, ...]
 ) -> None:
-    """A model missing from the cost map gets its shared row from the router, so conflicting pins must not
-    leave a row that depends on deployment order, and a ``responses`` pin keeps opting the model in."""
+    """A model missing from the cost map takes no routing mode from any deployment's pin, so each deployment
+    routes by its own pin and one with no pin stays off the Responses API, in any registration order."""
     from litellm.main import responses_api_bridge_check
 
     monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
@@ -4854,14 +5540,23 @@ def test_an_unmapped_model_routes_the_same_whichever_pin_registers_first(
             {
                 "model_name": f"pinned-{mode}",
                 "litellm_params": {"model": "openai/unmapped-routing-test-model", "api_key": "sk-test"},
-                "model_info": {"id": f"pinned-{mode}", "mode": mode},
+                "model_info": {"id": f"pinned-{mode}"} if mode is None else {"id": f"pinned-{mode}", "mode": mode},
             }
             for mode in pins
         ]
     )
 
-    shared_info, _ = responses_api_bridge_check(model="unmapped-routing-test-model", custom_llm_provider="openai")
-    assert shared_info.get("mode") == "responses"
+    def routed_to_responses(pin: str | None) -> bool:
+        return (
+            responses_api_bridge_check(
+                model="unmapped-routing-test-model",
+                custom_llm_provider="openai",
+                deployment_model_info=None if pin is None else {"mode": pin},
+            )[0].get("mode")
+            == "responses"
+        )
+
+    assert {pin: routed_to_responses(pin) for pin in pins} == {"chat": False, "responses": True, None: False}
 
 
 _FINE_TUNE: Final = "openai/ft:gpt-4o-mini-2024-07-18:routing-test::abc123"
@@ -4924,6 +5619,29 @@ def test_a_non_routing_mode_pin_still_reaches_the_shared_row(monkeypatch: pytest
     assert litellm.get_model_info(model="routing-test-model", custom_llm_provider="openai")["mode"] == (
         "audio_transcription"
     )
+
+
+@pytest.mark.parametrize(
+    "backend_model", ["bedrock_mantle/openai.unmapped-routing-test-model", "perplexity/unmapped-routing-test-model"]
+)
+def test_a_responses_pin_still_reaches_providers_that_read_it_by_model_name(
+    monkeypatch: pytest.MonkeyPatch, backend_model: str
+) -> None:
+    """Bedrock Mantle and Perplexity read a model's Responses API support off its shared row by name, so a
+    ``responses`` pin on the only deployment of such a model missing from the cost map still opts that model in."""
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    Router(
+        model_list=[
+            {
+                "model_name": "pinned-responses",
+                "litellm_params": {"model": backend_model, "api_key": "sk-test"},
+                "model_info": {"id": "pinned-responses-id", "mode": "responses"},
+            }
+        ]
+    )
+    litellm.get_model_info.cache_clear()
+
+    assert litellm.get_model_info(backend_model)["mode"] == "responses"
 
 
 def test_a_non_routing_mode_pin_leaves_a_responses_row_on_the_responses_api(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -5192,7 +5910,7 @@ def test_register_deployment_in_model_cost_writes_both_key_families():
     """
     A deployment contributes its full model_info under its unique id and the
     cost-map subset under the shared backend key, and the shared key must not
-    pick up the deployment's private metadata.
+    pick up the deployment's private metadata or its limits.
     """
     model_keys = {
         "both-families-id": copy.deepcopy(litellm.model_cost.get("both-families-id")),
@@ -5204,14 +5922,19 @@ def test_register_deployment_in_model_cost_writes_both_key_families():
                 {
                     "model_name": "both-families",
                     "litellm_params": {"model": "hosted_vllm/both-families-backend"},
-                    "model_info": {"id": "both-families-id", "max_input_tokens": 999},
+                    "model_info": {
+                        "id": "both-families-id",
+                        "max_input_tokens": 999,
+                        "supported_endpoints": ["/v1/chat/completions"],
+                    },
                 }
             ]
         )
 
         assert litellm.model_cost["both-families-id"]["max_input_tokens"] == 999
         shared = litellm.model_cost["hosted_vllm/both-families-backend"]
-        assert shared["max_input_tokens"] == 999
+        assert shared["supported_endpoints"] == ["/v1/chat/completions"]
+        assert shared.get("max_input_tokens") is None
         assert "id" not in shared
     finally:
         _restore_model_cost_entries(model_keys)
@@ -6679,3 +7402,71 @@ def test_a_price_removed_from_a_deployment_is_not_billed_after_the_update(price_
 
     assert with_the_output_price == pytest.approx(3 * 0.02)
     assert billed() == pytest.approx(100 * 0.01), "the removed output price is still billed"
+
+
+@pytest.mark.parametrize(
+    "own_limit, own_value, requested, sent",
+    [
+        ("max_output_tokens", lambda limit: limit // 4, lambda limit: limit // 2, lambda limit: limit // 2),
+        ("max_output_tokens", lambda limit: limit * 2, lambda limit: limit + limit // 4, lambda limit: limit),
+        ("max_input_tokens", lambda limit: limit, lambda limit: limit - 1, lambda limit: limit - 1),
+    ],
+    ids=["own-output-below-catalog", "own-output-above-catalog", "own-input-equal-to-catalog-output"],
+)
+def test_modify_params_keeps_the_catalog_clamp_for_a_mapped_deployment_with_its_own_limit(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    own_limit: str,
+    own_value: Callable[[int], int],
+    requested: Callable[[int], int],
+    sent: Callable[[int], int],
+) -> None:
+    api_base: Final = "http://localhost:12363/v1"
+    backend_model: Final = "openai/gpt-4.1-mini"
+    catalog_max_output_tokens: Final = litellm.get_max_tokens(backend_model)
+    assert catalog_max_output_tokens is not None
+    route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-catalog-clamp",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "gpt-4.1-mini",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    monkeypatch.setattr(litellm, "modify_params", True)
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (backend_model, "gpt-4.1-mini", "mapped-own-limit-deployment")
+    }
+    try:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "mapped-own-limit",
+                    "litellm_params": {"model": backend_model, "api_base": api_base, "api_key": "fake-key"},
+                    "model_info": {
+                        "id": "mapped-own-limit-deployment",
+                        own_limit: own_value(catalog_max_output_tokens),
+                    },
+                }
+            ]
+        )
+
+        router.completion(
+            model="mapped-own-limit",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=requested(catalog_max_output_tokens),
+        )
+
+        assert json.loads(route.calls[0].request.content)["max_tokens"] == sent(catalog_max_output_tokens)
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
+_SHARED_BACKEND: Final = "openai/gpt-6-astra-law"
