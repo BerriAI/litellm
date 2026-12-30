@@ -300,7 +300,6 @@ async def test_acompletion_stream_keeps_unicode_line_separators_inside_a_delta(r
     assert chunks == [(separated_text, None), (None, "stop")]
 
 
-
 _CITED_ANSWER: Final = "Lit on 14 March 1887【4:0†notes.txt】[1], rows in sandbox:/mnt/data/rows.csv"
 _URL_CITATION: Final = {
     "type": "url_citation",
