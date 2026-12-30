@@ -163,6 +163,7 @@ from litellm.utils import (
 
 from ..common_utils import (
     EFFORT_CAPABILITY_KEYS,
+    RESUMPTION_FIELDS,
     STOP_REASON_FIELDS,
     AnthropicError,
     AnthropicModelInfo,
@@ -3327,6 +3328,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         if isinstance(admitted, AnthropicError):
             raise admitted
         return {**request_body, **admitted}
+
+    def fields_read_from_extra_body(self, extra_body: Mapping[str, object]) -> Mapping[str, object]:
+        fields: Final = as_str_mapping(extra_body) or {}
+        return {key: value for key, value in fields.items() if key in RESUMPTION_FIELDS}
 
     def transform_extra_body(
         self,

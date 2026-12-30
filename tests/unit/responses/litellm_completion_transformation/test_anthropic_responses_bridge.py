@@ -2586,7 +2586,7 @@ async def test_bridged_responses_refuse_resumption_fields_whose_token_the_reply_
         await litellm.aresponses(
             model=_MODEL,
             input="Write a long story.",
-            api_key="sk-ant-fake",
+            api_key="<API_KEY>",
             num_retries=0,
             client=AsyncHTTPHandler(transport=httpx.MockTransport(anthropic)),
             **fields,
@@ -2635,7 +2635,7 @@ async def test_bridged_responses_drop_resumption_fields_under_drop_params(monkey
     await litellm.aresponses(
         model=_MODEL,
         input="Write a long story.",
-        api_key="sk-ant-fake",
+        api_key="<API_KEY>",
         drop_params=True,
         client=AsyncHTTPHandler(transport=httpx.MockTransport(anthropic)),
         resumption={"type": "enabled"},
@@ -2661,7 +2661,7 @@ async def test_bridged_responses_refuse_resumption_fields_sent_in_extra_body(
         await litellm.aresponses(
             model=_MODEL,
             input="Write a long story.",
-            api_key="sk-ant-fake",
+            api_key="<API_KEY>",
             num_retries=0,
             client=AsyncHTTPHandler(transport=httpx.MockTransport(anthropic)),
             extra_body=dict(fields),
@@ -2680,7 +2680,7 @@ async def test_bridged_responses_drop_resumption_fields_sent_in_extra_body_under
     await litellm.aresponses(
         model=_MODEL,
         input="Write a long story.",
-        api_key="sk-ant-fake",
+        api_key="<API_KEY>",
         drop_params=True,
         client=AsyncHTTPHandler(transport=httpx.MockTransport(anthropic)),
         extra_body={"resumption": {"type": "enabled"}, "server_timeout_minutes": 15, "metadata": {"user_id": "u-1"}},

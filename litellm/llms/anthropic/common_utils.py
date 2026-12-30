@@ -505,6 +505,9 @@ def requires_native_compaction_beta(
     )
 
 
+RESUMPTION_FIELDS: Final = frozenset({"resumption", "server_timeout_minutes"})
+
+
 def _resumption_sources(optional_params: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
     extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
     return (optional_params,) if extra_body is None else (optional_params, extra_body)

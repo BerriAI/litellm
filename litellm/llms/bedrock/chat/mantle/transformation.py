@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Final
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.image_handling import async_inline_remote_media
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig, JsonModeRequest
-from litellm.llms.anthropic.common_utils import requests_resumption
+from litellm.llms.anthropic.common_utils import RESUMPTION_FIELDS, requests_resumption
 from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeConfig,
 )
@@ -36,9 +36,6 @@ if TYPE_CHECKING:
     LiteLLMLoggingObj = _LiteLLMLoggingObj
 else:
     LiteLLMLoggingObj = Any
-
-
-_RESUMPTION_FIELDS: Final = frozenset({"resumption", "server_timeout_minutes"})
 
 
 def mantle_serves_resumption(url: str, params: Mapping[str, object]) -> bool:
@@ -198,7 +195,7 @@ class AmazonMantleConfig(AmazonAnthropicClaudeConfig):
     ) -> dict[str, str]:  # mutable-ok: overrides AnthropicConfig's dict return
         return super().update_headers_with_optional_anthropic_beta(
             headers,
-            {key: value for key, value in optional_params.items() if key not in _RESUMPTION_FIELDS},
+            {key: value for key, value in optional_params.items() if key not in RESUMPTION_FIELDS},
             messages,
         )
 
@@ -211,7 +208,7 @@ class AmazonMantleConfig(AmazonAnthropicClaudeConfig):
             or self._serves_mantle_resumption(model, params)
         ):
             return dict(request)
-        return {key: value for key, value in request.items() if key not in _RESUMPTION_FIELDS}
+        return {key: value for key, value in request.items() if key not in RESUMPTION_FIELDS}
 
     def _serves_mantle_resumption(self, model: str, params: Mapping[str, object]) -> bool:
         api_base: Final = params.get("api_base")

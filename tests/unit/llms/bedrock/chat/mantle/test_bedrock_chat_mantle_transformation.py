@@ -13,7 +13,6 @@ import litellm
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.utils import bedrock_native_output_default
 
-
 ONE_PIXEL_PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
 )
@@ -677,3 +676,56 @@ def test_mantle_claude_completion_sends_resumption_outside_govcloud_whatever_the
 
     assert "resumption-2026-10-08" in _sent_betas(sent)
     assert json.loads(sent.content)["resumption"] == {"type": "enabled"}
+
+
+_PAUSED_TOOL_CALL_TURNS: Final = (
+    {"role": "user", "content": "What is the weather in Paris?"},
+    {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {"id": "toolu_01", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}
+        ],
+    },
+)
+_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
+}
+
+
+@pytest.mark.parametrize("model", MANTLE_CLAUDE_ROUTES)
+@pytest.mark.parametrize(
+    ("resumption_fields", "keeps_the_tool_call_unanswered"),
+    (
+        ({}, False),
+        ({"resumption": {"type": "enabled", "token": "paused-answer"}}, True),
+        ({"extra_body": {"resumption": {"type": "enabled", "token": "paused-answer"}}}, True),
+    ),
+    ids=("no_token", "top_level_token", "extra_body_token"),
+)
+def test_mantle_claude_resume_under_modify_params_keeps_the_paused_tool_call_unanswered(
+    model: str,
+    resumption_fields: dict[str, object],
+    keeps_the_tool_call_unanswered: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", True)
+    respond: Final = MagicMock(wraps=_text_message)
+
+    litellm.completion(
+        model=model,
+        messages=list(_PAUSED_TOOL_CALL_TURNS),
+        tools=[_WEATHER_TOOL],
+        max_tokens=2048,
+        aws_access_key_id="test-access-key-id",
+        aws_secret_access_key="test-secret",
+        aws_region_name="us-east-1",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+        **resumption_fields,
+    )
+
+    last_turn: Final = json.loads(respond.call_args.args[0].content)["messages"][-1]
+    assert (last_turn["role"], last_turn["content"][-1]["type"]) == (
+        ("assistant", "tool_use") if keeps_the_tool_call_unanswered else ("user", "tool_result")
+    )

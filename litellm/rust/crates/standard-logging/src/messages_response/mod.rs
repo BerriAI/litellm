@@ -182,11 +182,12 @@ const REFUSAL: &str = "refusal";
 fn finish_reason(stop_reason: Option<&str>) -> &'static str {
     match stop_reason {
         Some(
-            "max_tokens" | "compaction" | "pause_turn" | "server_timeout"
+            "max_tokens"
+            | "compaction"
+            | "pause_turn"
+            | "server_timeout"
             | "model_context_window_exceeded",
-        ) => {
-            "length"
-        }
+        ) => "length",
         Some("tool_use") => "tool_calls",
         Some(REFUSAL) => "content_filter",
         _ => STOP,
