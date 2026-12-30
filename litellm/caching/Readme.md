@@ -29,7 +29,7 @@ litellm/caching/
 
 ## Tokenized embedding inputs
 
-The async cache treats a flat list of token IDs such as `[11, 22]` as one document. The batch `[[11, 22], [33]]` holds two documents. A cached vector for `[11, 22]` works both alone and in a batch.
+The async cache treats a flat list of token IDs such as `[11, 22]` as one document. The batch `[[11, 22], [33]]` holds two documents. A cached vector for `[11, 22]` works both alone and in a batch. If a provider reports only a batch total, the cache uses the individual token counts when they add up to that total. Provider-supplied per-document counts take precedence.
 
 ## Embeddings and shared Redis memory
 

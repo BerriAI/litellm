@@ -3353,6 +3353,79 @@ async def test_async_embedding_cache_keeps_a_token_array_whole(
 
 
 @pytest.mark.asyncio
+async def test_embedding_cache_keeps_a_token_array_whole_for_integer_subclasses(
+    length_embedder: _LengthEmbedder,
+) -> None:
+    from enum import IntEnum
+
+    class Token(IntEnum):
+        A = 51
+        B = 52
+        C = 53
+
+    await litellm.aembedding(model=_EMBEDDER_MODEL, input=[Token.A])
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    tokens: Final = [Token.A, Token.B, Token.C]
+    first: Final = await litellm.aembedding(model=_EMBEDDER_MODEL, input=tokens)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    hit: Final = litellm.embedding(model=_EMBEDDER_MODEL, input=tokens)
+
+    assert [item["embedding"] for item in first.data] == [[3.0]]
+    assert [item["embedding"] for item in hit.data] == [[3.0]]
+    assert length_embedder.provider_calls == ([Token.A], tokens)
+
+
+@pytest.mark.asyncio
+async def test_embedding_cache_keeps_individual_token_counts_on_single_and_partial_hits(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        value: Final = json.loads(request.content)["input"]
+        batch: Final = [value] if isinstance(value[0], int) else value
+        count: Final = sum(len(tokens) for tokens in batch)
+        rows: Final = [
+            {"object": "embedding", "index": i, "embedding": [float(len(tokens))]} for i, tokens in enumerate(batch)
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "model": "m",
+                "data": rows,
+                "usage": {"prompt_tokens": count, "total_tokens": count},
+            },
+        )
+
+    route: Final = respx_mock.post("https://example.test/v1/embeddings").mock(side_effect=respond)
+
+    async def embed(value: list[int] | list[list[int]]) -> EmbeddingResponse:
+        result: Final = await aembedding(
+            model="openai_like/m", input=value, api_base="https://example.test/v1", api_key="<API_KEY>"
+        )
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        return result
+
+    short: Final = [7]
+    long: Final = [8, 9, 10, 11, 12]
+    original: Final = await embed([short, long])
+    one: Final = await embed(short)
+    five: Final = await embed(long)
+    mixed: Final = await embed([short, [13, 14]])
+
+    assert [(r.usage.prompt_tokens, r.usage.total_tokens) for r in (original, one, five, mixed)] == [
+        (6, 6),
+        (1, 1),
+        (5, 5),
+        (3, 3),
+    ]
+    assert [json.loads(call.request.content)["input"] for call in route.calls] == [[short, long], [[13, 14]]]
+
+
+@pytest.mark.asyncio
 async def test_embedding_cache_reuses_a_token_array_alone_and_in_a_batch(length_embedder: _LengthEmbedder) -> None:
     await litellm.aembedding(model=_EMBEDDER_MODEL, input=[[1, 2, 3], [4, 5]])
     await asyncio.gather(*_PENDING_CACHE_WRITES)

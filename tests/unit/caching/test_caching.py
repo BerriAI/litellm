@@ -218,6 +218,35 @@ async def test_an_upstream_item_usage_key_still_caches_each_embedding_input(
     assert hit.usage.prompt_tokens == 2
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "total, items, expected",
+    [
+        pytest.param(6, (), [1, 5], id="token-counts-match"),
+        pytest.param(7, (), [4, 3], id="different-provider-total"),
+        pytest.param(6, (2, 4), [2, 4], id="explicit-item-usage"),
+    ],
+)
+async def test_token_array_usage_respects_provider_totals_and_item_usage(
+    total: int, items: tuple[int, ...], expected: list[int]
+) -> None:
+    cache: Final = Cache(type="local")
+    model: Final = "text-embedding-3-small"
+    inputs: Final = [[7], [8, 9, 10, 11, 12]]
+    response: Final = EmbeddingResponse(
+        model=model,
+        data=[Embedding(embedding=[float(i)], index=i, object="embedding") for i in range(2)],
+        usage=Usage(prompt_tokens=total, total_tokens=total),
+        item_usage=tuple(Usage(prompt_tokens=n, total_tokens=n) for n in items),
+    )
+
+    await cache.async_add_cache_pipeline(response, model=model, input=inputs)
+    cached: Final = [await cache.async_get_cache(model=model, input=tokens) for tokens in inputs]
+
+    assert [entry["prompt_tokens"] for entry in cached] == expected
+    assert tuple(usage.prompt_tokens for usage in response.item_usage) == items
+
+
 def _semantic_cache(**cache_kwargs):
     return Cache(
         type=LiteLLMCacheType.VALKEY_SEMANTIC,

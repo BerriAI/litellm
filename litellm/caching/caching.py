@@ -529,9 +529,28 @@ def has_per_input_extra_body(kwargs: Mapping[str, object]) -> bool:
     return provider in _PER_INPUT_EXTRA_BODY_PROVIDERS
 
 
-def is_embedding_token_array(value: object) -> bool:
+def _token_array_length(value: object) -> int | None:
     items: Final = as_object_list(value)
-    return items is not None and len(items) > 0 and all(type(item) is int for item in items)
+    if not items or not all(isinstance(item, int) and not isinstance(item, bool) for item in items):
+        return None
+    return len(items)
+
+
+def is_embedding_token_array(value: object) -> bool:
+    return _token_array_length(value) is not None
+
+
+def _with_token_array_usage(result: EmbeddingResponse, inputs: Sequence[object]) -> EmbeddingResponse:
+    """Split an aggregate count exactly when every input is a token array and the provider total agrees."""
+    if len(inputs) <= 1 or result.item_usage or result.usage is None:
+        return result
+    lengths: Final = tuple(size for value in inputs if (size := _token_array_length(value)) is not None)
+    if len(lengths) != len(inputs) or sum(lengths) != result.usage.prompt_tokens:
+        return result
+    return result.with_embedding_rows(
+        rows=[_embedding_item(result, index) for index in range(len(inputs))],
+        item_usage=tuple(Usage(prompt_tokens=size, total_tokens=size) for size in lengths),
+    )
 
 
 def kwargs_for_input(
@@ -1583,12 +1602,13 @@ class Cache:
 
                 cache_list: Final = []
                 if inputs is not None:
+                    counted: Final = _with_token_array_usage(result, inputs)
                     for idx, i in enumerate(inputs):
                         (
                             cache_key,
                             cached_data,
                             kwargs,
-                        ) = self.add_embedding_response_to_cache(result, i, kwargs, idx)
+                        ) = self.add_embedding_response_to_cache(counted, i, kwargs, idx)
                         cache_list.append((cache_key, cached_data))
                 elif isinstance(kwargs["input"], str):
                     cache_key, cached_data, kwargs = self.add_embedding_response_to_cache(
