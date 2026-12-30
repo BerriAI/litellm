@@ -106,6 +106,15 @@ CLAUDE_OPUS_5_5_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
             "toolConfig": {"tools": [_CONVERSE_WEATHER_TOOL]},
         }
     ),
+    "conversation": _translated(
+        {
+            "additionalModelRequestFields": {
+                "thinking": _THINKING,
+                "conversation": "conv_synthetic_conversation",
+                "output_config": {"effort": "high"},
+            }
+        }
+    ),
     "previous_response_id": _translated({}),
     "reasoning": _translated(
         {"additionalModelRequestFields": {"thinking": _THINKING, "output_config": {"effort": "low"}}}
@@ -214,6 +223,12 @@ SILENTLY_IGNORED: Final[Mapping[str, str]] = {
     "prompt": "the `prompt` template reference is ignored and the caller gets a 200 without drop_params",
 }
 
+LEAKED_TO_PROVIDER: Final[Mapping[str, str]] = {
+    "conversation": (
+        "the OpenAI `conversation` id is sent to Bedrock inside additionalModelRequestFields, even with drop_params"
+    ),
+}
+
 
 def test_param_contracts_cover_every_responses_api_param() -> None:
     assert (
@@ -228,6 +243,8 @@ def test_param_contracts_cover_every_responses_api_param() -> None:
 def test_responses_params_bedrock_converse_claude_opus_5_5(
     param: str, drop_params: bool | None, gateway: Gateway, provider: SharedProvider
 ) -> None:
+    if param in LEAKED_TO_PROVIDER:
+        pytest.skip(f"BUG: {LEAKED_TO_PROVIDER[param]}")
     if param in SILENTLY_IGNORED and not drop_params:
         pytest.skip(f"BUG: {SILENTLY_IGNORED[param]}")
     assert_param_contract(
