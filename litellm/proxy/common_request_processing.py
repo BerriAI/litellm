@@ -113,6 +113,7 @@ from litellm.litellm_core_utils.cloud_storage_security import (
 )
 from litellm.litellm_core_utils.core_helpers import (
     FinishEvidence,
+    as_str_mapping,
     attribute_or_none,
     finish_evidence_of,
     finite_cost,
@@ -1189,7 +1190,7 @@ _STREAM_USAGE_FLAGS: Final = ("_litellm_strip_stream_usage", STREAM_USAGE_INJECT
 _STREAM_USAGE_TRACKED_ROUTES: Final = frozenset({"acompletion", "atext_completion"})
 
 
-def stream_usage_tracking_updates(
+def sent_body_stream_usage_updates(
     data: Mapping[str, object],
     general_settings: Mapping[str, object],
     route_type: str,
@@ -1224,6 +1225,23 @@ def stream_usage_tracking_updates(
         "_litellm_strip_stream_usage": True,
         STREAM_USAGE_INJECTED_FIELD: True,
     }
+
+
+def stream_usage_tracking_updates(
+    data: Mapping[str, object],
+    general_settings: Mapping[str, object],
+    route_type: str,
+    supports_stream_options: Callable[[], bool],
+) -> Mapping[str, object]:
+    extra_body: Final = as_str_mapping(data.get("extra_body"))
+    if extra_body is None or "stream_options" not in extra_body:
+        return sent_body_stream_usage_updates(data, general_settings, route_type, supports_stream_options)
+    updates: Final = sent_body_stream_usage_updates(
+        {**data, "stream_options": extra_body["stream_options"]}, general_settings, route_type, supports_stream_options
+    )
+    if "stream_options" not in updates:
+        return updates
+    return {**updates, "extra_body": {**extra_body, "stream_options": updates["stream_options"]}}
 
 
 @runtime_checkable

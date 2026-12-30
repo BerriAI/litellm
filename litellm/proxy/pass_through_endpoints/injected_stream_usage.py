@@ -8,7 +8,7 @@ from typing import Final
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
-from litellm.proxy.common_request_processing import stream_usage_tracking_updates
+from litellm.proxy.common_request_processing import sent_body_stream_usage_updates
 from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.utils import CallTypes
@@ -109,7 +109,7 @@ def stream_usage_relay(
 ) -> StreamUsageRelay:
     if not _relays_usage_frames(endpoint) or _forwards_stream_options_as_sent(request_body):
         return StreamUsageRelay(body=request_body, strips_usage=False)
-    updates: Final = stream_usage_tracking_updates(
+    updates: Final = sent_body_stream_usage_updates(
         data=request_body,
         general_settings=_relay_settings(general_settings),
         route_type=CallTypes.acompletion.value,

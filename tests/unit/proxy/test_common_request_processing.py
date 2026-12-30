@@ -15035,6 +15035,98 @@ class TestApplyStreamUsageTracking:
 
         assert data["_litellm_strip_stream_usage"] is False
 
+    @pytest.mark.parametrize(
+        ("general_settings", "request_fields", "provider_receives", "strips_usage"),
+        [
+            pytest.param(
+                {},
+                {"stream": True, "extra_body": {"stream_options": {"include_usage": False}}},
+                {"stream_options": {"include_usage": True}},
+                True,
+                id="extra-body-turns-usage-off",
+            ),
+            pytest.param(
+                {},
+                {"stream": True, "extra_body": {"stream_options": None}},
+                {"stream_options": {"include_usage": True}},
+                True,
+                id="extra-body-nulls-stream-options",
+            ),
+            pytest.param(
+                {"always_include_stream_usage": True},
+                {"stream": True, "extra_body": {"stream_options": {}}},
+                {"stream_options": {"include_usage": True}},
+                False,
+                id="always-include-fills-extra-body-stream-options",
+            ),
+            pytest.param(
+                {},
+                {
+                    "stream": True,
+                    "stream_options": {"include_usage": True},
+                    "extra_body": {"stream_options": {"include_usage": False}},
+                },
+                {"stream_options": {"include_usage": True}},
+                True,
+                id="extra-body-overrides-top-level-usage-request",
+            ),
+            pytest.param(
+                {},
+                {"stream": True, "extra_body": {"stream_options": {"include_usage": True}}},
+                {"stream_options": {"include_usage": True}},
+                False,
+                id="extra-body-asks-for-usage",
+            ),
+            pytest.param(
+                {},
+                {
+                    "stream": True,
+                    "extra_body": {
+                        "stream_options": {"include_usage": False, "continuous_usage_stats": True},
+                        "top_k": 5,
+                    },
+                },
+                {"stream_options": {"include_usage": True, "continuous_usage_stats": True}, "top_k": 5},
+                True,
+                id="extra-body-other-keys-kept",
+            ),
+            pytest.param(
+                {"always_include_stream_usage": False},
+                {"stream": True, "extra_body": {"stream_options": {"include_usage": False}}},
+                {"stream_options": {"include_usage": False}},
+                False,
+                id="usage-tracking-off",
+            ),
+            pytest.param(
+                {},
+                {"extra_body": {"stream_options": {"include_usage": False}}},
+                {"stream_options": {"include_usage": False}},
+                False,
+                id="not-streaming",
+            ),
+        ],
+    )
+    def test_the_provider_is_asked_for_the_usage_the_proxy_bills_even_when_extra_body_sets_stream_options(
+        self,
+        general_settings: dict[str, bool],
+        request_fields: dict[str, object],
+        provider_receives: dict[str, object],
+        strips_usage: bool,
+    ):
+        data: Final = dict(request_fields)
+
+        _apply_stream_usage_tracking(data=data, general_settings=general_settings, route_type="acompletion")
+
+        assert _json_fields_the_openai_sdk_sends(data) == provider_receives
+        assert (data.get("_litellm_strip_stream_usage") is True) is strips_usage
+
+
+def _json_fields_the_openai_sdk_sends(data: Mapping[str, object]) -> Mapping[str, object]:
+    # openai-python 2.33.0 _base_client._merge_mappings lays extra_body over the body, top-level keys first (2026-12-30)
+    top_level: Final = {"stream_options": data["stream_options"]} if "stream_options" in data else {}
+    extra_body: Final = data.get("extra_body")
+    return {**top_level, **(extra_body if isinstance(extra_body, dict) else {})}
+
 
 class TestModelDeploymentsSupportStreamOptions:
     def _support(self, model, llm_router=None, team_id=None) -> bool:

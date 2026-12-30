@@ -135,6 +135,24 @@ class TestStreamUsageRelay:
         assert relay.body == {**body, "stream_options": {"include_usage": True}}
         assert relay.strips_usage is True
 
+    @pytest.mark.parametrize("extra_body_stream_options", [{"include_usage": True}, {"include_usage": False}, None])
+    def test_a_literal_extra_body_field_in_a_raw_body_does_not_change_the_usage_relay(self, extra_body_stream_options):
+        body = {"model": MODEL, "messages": [], "stream": True}
+        extra_body = {"stream_options": extra_body_stream_options}
+
+        without_extra_body = stream_usage_relay(
+            endpoint="chat/completions", request_body=body, general_settings={}, supports_stream_options=lambda: True
+        )
+        with_extra_body = stream_usage_relay(
+            endpoint="chat/completions",
+            request_body={**body, "extra_body": extra_body},
+            general_settings={},
+            supports_stream_options=lambda: True,
+        )
+
+        assert with_extra_body.body == {**without_extra_body.body, "extra_body": extra_body}
+        assert with_extra_body.strips_usage is without_extra_body.strips_usage is True
+
     def test_a_non_completion_endpoint_is_relayed_untouched(self):
         body = {"model": MODEL, "input": "Hi", "stream": True}
 

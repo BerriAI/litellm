@@ -9,11 +9,21 @@ Pins (PR2):
 
 from __future__ import annotations
 
+import asyncio
 import json
+from collections.abc import Callable, Mapping
+from queue import SimpleQueue
+from types import MappingProxyType
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+import respx
 
+import litellm
+from litellm import Router
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy import common_request_processing, proxy_server
 
 from .conftest import normalize  # type: ignore[import-not-found]
@@ -139,3 +149,99 @@ def test_chat_completion_pipeline_error(client, auth_as, patched_chat_error, pat
         response = client.post(path, json=payload)
     assert response.status_code == 400
     assert "error" in response.json() or response.text != ""
+
+
+_USAGE_API_BASE: Final = "https://stream-usage.openai.example/v1"
+_PROVIDER_USAGE: Final = MappingProxyType({"prompt_tokens": 50, "completion_tokens": 87, "total_tokens": 137})
+
+
+def _provider_stream(sent: SimpleQueue[Mapping[str, object]]) -> Callable[[httpx.Request], httpx.Response]:
+    def respond(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        sent.put(body)
+        stream_options: Final = body.get("stream_options") or {}
+        chunk: Final = {"id": "chatcmpl-usage", "object": "chat.completion.chunk", "created": 0, "model": "gpt-4o"}
+        deltas: Final = (
+            {
+                **chunk,
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": None}],
+            },
+            {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        )
+        usage: Final = ({**chunk, "choices": [], "usage": dict(_PROVIDER_USAGE)},)
+        frames: Final = deltas + usage if stream_options.get("include_usage") is True else deltas
+        sse: Final = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+
+    return respond
+
+
+class _BilledTokensLogger(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.billed: Final = SimpleQueue[tuple[object, object]]()
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        logged: Final = kwargs.get("standard_logging_object")
+        assert isinstance(logged, dict)
+        self.billed.put((logged.get("prompt_tokens"), logged.get("completion_tokens")))
+        self.logged.set()
+
+
+@pytest.mark.parametrize(
+    "stream_fields",
+    [
+        pytest.param({"extra_body": {"stream_options": {"include_usage": False}}}, id="extra-body-turns-usage-off"),
+        pytest.param({"extra_body": {"stream_options": None}}, id="extra-body-nulls-stream-options"),
+        pytest.param(
+            {"stream_options": {"include_usage": True}, "extra_body": {"stream_options": {"include_usage": False}}},
+            id="extra-body-overrides-top-level-usage-request",
+        ),
+    ],
+)
+async def test_a_chat_stream_whose_extra_body_turns_usage_off_still_bills_the_usage_the_provider_reports(
+    app, auth_as, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, stream_fields: dict[str, object]
+) -> None:
+    sent: Final = SimpleQueue[Mapping[str, object]]()
+    respx_mock.post(f"{_USAGE_API_BASE}/chat/completions").mock(side_effect=_provider_stream(sent))
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-4",
+                "litellm_params": {"model": "openai/gpt-4o", "api_base": _USAGE_API_BASE, "api_key": "usage-key"},
+            }
+        ]
+    )
+    logger: Final = _BilledTokensLogger()
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    for name, value in (
+        ("llm_router", router),
+        ("llm_model_list", router.registry().all()),
+        ("prisma_client", None),
+        ("general_settings", {}),
+        ("user_model", None),
+    ):
+        monkeypatch.setattr(proxy_server, name, value)
+    payload: Final = {
+        "model": "gpt-4",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": True,
+        **stream_fields,
+    }
+
+    with auth_as():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy") as proxy:
+            response: Final = await proxy.post("/v1/chat/completions", json=payload)
+    await asyncio.wait_for(logger.logged.wait(), timeout=5)
+
+    frames: Final = [
+        json.loads(line.removeprefix("data: ")) for line in response.text.splitlines() if line.startswith("data: {")
+    ]
+    assert response.status_code == 200
+    assert sent.get_nowait()["stream_options"] == {"include_usage": True}
+    assert logger.billed.get_nowait() == (_PROVIDER_USAGE["prompt_tokens"], _PROVIDER_USAGE["completion_tokens"])
+    assert [frame["usage"] for frame in frames if frame.get("usage")] == []
