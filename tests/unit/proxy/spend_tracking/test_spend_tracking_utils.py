@@ -2178,6 +2178,43 @@ def test_stored_response_masks_a_token_in_a_tool_call_argument(monkeypatch: pyte
     assert stored["content"][1]["input"]["cmd"] == "git clone https://REDACTED_BY_LITELM@github.com/o/r"
 
 
+def _logprob_entries(tokens: Sequence[str]) -> list[dict[str, object]]:
+    return [{"token": token, "logprob": -0.1, "bytes": list(token.encode()), "top_logprobs": []} for token in tokens]
+
+
+@pytest.mark.parametrize(
+    "logprobs_of",
+    (
+        lambda tokens: {"content": _logprob_entries(tokens), "refusal": None},
+        lambda tokens: {"content": None, "refusal": _logprob_entries(tokens)},
+        lambda tokens: {"tokens": list(tokens), "token_logprobs": [-0.1] * len(tokens)},
+        _logprob_entries,
+    ),
+    ids=("chat_content", "chat_refusal", "text_completion", "responses"),
+)
+def test_stored_response_drops_logprobs_only_when_they_spell_a_masked_token(
+    monkeypatch: pytest.MonkeyPatch, logprobs_of: Callable[[Sequence[str]], object]
+) -> None:
+    from litellm.proxy import proxy_server
+
+    secret_tokens: Final = ("Your", " key", " is", " ", *(_GITHUB_TOKEN[i : i + 3] for i in range(0, 40, 3)))
+    spelled: Final = logprobs_of(secret_tokens)
+    harmless: Final = logprobs_of(("No", " key", " here"))
+    response: Final = {"choices": [{"index": 0, "logprobs": spelled}, {"index": 1, "logprobs": harmless}]}
+
+    def stored(redact: bool) -> object:
+        monkeypatch.setattr(
+            proxy_server,
+            "general_settings",
+            {"store_prompts_in_spend_logs": True, "redact_tokens_in_spend_logs": redact},
+        )
+        payload: Final = cast(StandardLoggingPayload, {"response": response})
+        return json.loads(_get_response_for_spend_logs_payload(payload))
+
+    assert stored(redact=True) == {"choices": [{"index": 0, "logprobs": None}, {"index": 1, "logprobs": harmless}]}
+    assert stored(redact=False) == response
+
+
 def test_stored_request_masks_a_token_kept_in_the_head_of_a_truncated_string(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy import proxy_server
 

@@ -2981,7 +2981,6 @@ class RealTimeStreaming:
                 if not replayed and self.provider_config is not None:
                     self.provider_config.note_client_message()
 
-                ## GUARDRAIL: intercept conversation.item.create and instructions for text-based injection.
                 guardrail_turn_detection_injected = False
                 msg_type: object = None
                 starts_response = False
