@@ -1237,27 +1237,63 @@ async def test_a_passthrough_live_create_naming_a_customer_member_bills_that_mem
     }
 
 
-@pytest.fixture
-def generation_name_enforced(passthrough_proxy: _BilledSessions, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enforced_by", ["proxy", "key"])
+@pytest.mark.parametrize(
+    "metadata", [{"generation_name": "front-desk"}, None], ids=["carries-the-param", "does-not-carry-the-param"]
+)
+async def test_a_passthrough_live_create_on_a_key_with_enforced_params_is_answered_unchanged_and_billed(
+    passthrough_proxy: _BilledSessions,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    enforced_by: str,
+    metadata: dict[str, object] | None,
+) -> None:
     from litellm.proxy import proxy_server
 
-    monkeypatch.setattr(proxy_server, "general_settings", {"enforced_params": ["metadata.generation_name"]})
+    enforced: Final = ["metadata.generation_name"]
+    caller: Final = UserAPIKeyAuth(
+        api_key="caller-key-hash",
+        token="caller-key-hash",
+        metadata={"enforced_params": enforced} if enforced_by == "key" else {},
+    )
+    monkeypatch.setitem(proxy_server.app.dependency_overrides, user_api_key_auth, lambda: caller)
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"enforced_params": enforced} if enforced_by == "proxy" else {}
+    )
     monkeypatch.setattr(proxy_server, "premium_user", True)
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("generation_name_enforced")
-async def test_a_passthrough_live_create_carrying_an_enforced_param_is_billed(
-    passthrough_proxy: _BilledSessions, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
-) -> None:
     respx_mock.post("https://api.openai.com/v1/live/sessions").mock(
         return_value=httpx.Response(201, json=_passthrough_created())
     )
     monkeypatch.setattr("websockets.connect", _ProviderReportsTheSession())
 
     response: Final = await _create(
-        {**_passthrough_create_body(), "metadata": {"generation_name": "front-desk"}}, "/openai/v1/live/sessions"
+        {**_passthrough_create_body(), **({} if metadata is None else {"metadata": metadata})},
+        "/openai/v1/live/sessions",
     )
+    await asyncio.wait_for(passthrough_proxy.logged.wait(), 5)
+
+    assert response.status_code == 201, response.text
+    assert response.json() == _passthrough_created(), "the pass-through create never enforced these params"
+    assert passthrough_proxy.billed == [("caller-key-hash", pytest.approx(_seconds_cost(15)))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "metadata", ["not an object", ["a list"], '{"a json": "string"}'], ids=["text", "list", "json-string"]
+)
+async def test_a_passthrough_live_create_with_malformed_metadata_is_still_billed_to_its_key(
+    passthrough_proxy: _BilledSessions,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    metadata: object,
+) -> None:
+    respx_mock.post("https://api.openai.com/v1/live/sessions").mock(
+        return_value=httpx.Response(201, json=_passthrough_created())
+    )
+    monkeypatch.setattr("websockets.connect", _ProviderReportsTheSession())
+
+    response: Final = await _create({**_passthrough_create_body(), "metadata": metadata}, "/openai/v1/live/sessions")
     await asyncio.wait_for(passthrough_proxy.logged.wait(), 5)
 
     assert response.status_code == 201, response.text
@@ -1265,8 +1301,7 @@ async def test_a_passthrough_live_create_carrying_an_enforced_param_is_billed(
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("generation_name_enforced")
-async def test_a_passthrough_live_create_missing_an_enforced_param_is_hung_up_and_answered_503(
+async def test_a_passthrough_live_create_naming_a_url_valued_model_is_hung_up_and_answered_503(
     passthrough_proxy: _BilledSessions,
     passthrough_session_ended: asyncio.Event,
     respx_mock: respx.MockRouter,
@@ -1283,13 +1318,16 @@ async def test_a_passthrough_live_create_missing_an_enforced_param_is_hung_up_an
     provider: Final = _ProviderReportsTheSession()
     monkeypatch.setattr("websockets.connect", provider)
 
-    response: Final = await _create(_passthrough_create_body(), "/openai/v1/live/sessions")
+    response: Final = await _create(
+        {"session": {"model": "https://models.internal.example/gpt-live"}, "transport": dict(_WEBRTC_TRANSPORT)},
+        "/openai/v1/live/sessions",
+    )
     await asyncio.wait_for(passthrough_session_ended.wait(), 5)
     await GLOBAL_LOGGING_WORKER.clear_queue()
 
     assert response.status_code == 503, response.text
     assert "v=0 answer" not in response.text
-    assert hangup.call_count == 1, "a session the caller's own request data keeps from being metered must be ended"
+    assert hangup.call_count == 1, "a session the caller's own request data keeps from being priced must be ended"
     assert provider.attaches == []
     assert passthrough_proxy.billed == []
 

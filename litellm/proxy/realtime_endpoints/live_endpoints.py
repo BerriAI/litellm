@@ -449,6 +449,7 @@ async def _meter_attribution(
                 version=version,
                 proxy_config=proxy_config,
                 route_type="_arealtime",
+                checks_enforced_params=False,
             )
         )
         or {}
