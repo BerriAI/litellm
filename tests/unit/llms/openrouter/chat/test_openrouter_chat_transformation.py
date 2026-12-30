@@ -1329,6 +1329,30 @@ async def test_openrouter_sdk_retry_bills_the_failed_attempt() -> None:
     assert payload["response_cost"] == pytest.approx(0.003)
 
 
+@pytest.mark.asyncio
+async def test_openrouter_async_sdk_retry_bills_the_failed_attempt() -> None:
+    bodies: Final = _failed_then_recovered_bodies()
+    recorder: Final = _SuccessUsageRecorder()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=next(bodies)))
+    ) as async_client:
+        response: Final = await litellm.acompletion(
+            model="openrouter/openai/gpt-4o",
+            messages=[{"role": "user", "content": "hi"}],
+            api_key="sk-test",
+            num_retries=1,
+            callbacks=[recorder],
+            client=AsyncHTTPHandler(client=async_client),
+        )
+
+    assert response.choices[0].message.content == "full answer"
+    payload: Final = await asyncio.wrap_future(recorder.payload)
+    assert payload["status"] == "success"
+    assert payload["prompt_tokens"] == 17
+    assert payload["completion_tokens"] == 8
+    assert payload["response_cost"] == pytest.approx(0.003)
+
+
 def test_mid_stream_error_chunk_keeps_the_provider_fields() -> None:
     from litellm.litellm_core_utils.exception_mapping_utils import exception_type
     from litellm.proxy.common_utils.openai_error_payload import relayed_provider_specific_fields

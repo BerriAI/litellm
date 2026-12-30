@@ -16416,6 +16416,25 @@ async def test_completion_num_retries_waits_for_provider_retry_after(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("retry_strategy", [None, "constant_retry"])
+async def test_completion_num_retries_waits_for_provider_retry_after_ms(
+    retry_upstream: respx.MockRouter, sync_mode: bool, retry_strategy: str | None
+):
+    route: Final = retry_upstream.post(_ANTHROPIC.url).mock(
+        side_effect=[_provider_error(429, {"retry-after-ms": "3500"}), httpx.Response(200, json=_ANTHROPIC.ok_body)]
+    )
+    strategy: Final = {} if retry_strategy is None else {"retry_strategy": retry_strategy}
+
+    with patch("time.sleep") as sync_sleep, patch("asyncio.sleep", new_callable=AsyncMock) as async_sleep:
+        await _completion_with_retries_kwargs(sync_mode, _ANTHROPIC, num_retries=1, **strategy)
+
+    waits: Final = [call.args[0] for call in (*sync_sleep.call_args_list, *async_sleep.call_args_list) if call.args[0]]
+    assert route.call_count == 2
+    assert waits == [3.5]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.parametrize(("status_code", "backs_off"), [(429, True), (500, False)], ids=["429", "500"])
 async def test_constant_retry_backs_off_on_a_429_that_sends_no_retry_after(
     retry_upstream: respx.MockRouter, sync_mode: bool, status_code: int, backs_off: bool

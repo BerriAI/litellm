@@ -5992,6 +5992,17 @@ class _RetryState(Protocol):
     def outcome(self) -> _RetryOutcome | None: ...
 
 
+def _retry_after_ms_wait(headers: httpx.Headers | None) -> float | None:
+    raw: Final = headers.get("retry-after-ms") if headers is not None else None
+    if raw is None:
+        return None
+    try:
+        seconds: Final = float(raw) / 1000
+    except ValueError:
+        return None
+    return seconds if 0 < seconds <= 60 else None
+
+
 def _compute_retry_wait(
     exc: BaseException | None,
     retries_sent: int,
@@ -5999,6 +6010,9 @@ def _compute_retry_wait(
     retry_strategy: str,
 ) -> float:
     headers: Final[httpx.Headers | None] = _get_response_headers(exc) if isinstance(exc, Exception) else None
+    retry_after_ms: Final = _retry_after_ms_wait(headers)
+    if retry_after_ms is not None:
+        return retry_after_ms
     if retry_strategy == "exponential_backoff_retry" or isinstance(exc, openai.RateLimitError):
         return float(
             calculate_retry_after(

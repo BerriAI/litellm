@@ -2248,6 +2248,18 @@ _RETRY_ATTEMPT_KWARG: Final = "_litellm_wrapper_retry_attempt"
 _RETRY_ATTEMPT_MARKER: Final = object()
 
 
+_SETUP_CALLBACK_KWARGS: Final = frozenset({"callbacks", "success_callback", "failure_callback"})
+
+
+def _retry_request_kwargs(request_kwargs: Mapping[str, object], logging_obj: object) -> Mapping[str, object]:
+    if logging_obj is None:
+        return request_kwargs
+    return {
+        **{key: value for key, value in request_kwargs.items() if key not in _SETUP_CALLBACK_KWARGS},
+        "litellm_logging_obj": logging_obj,
+    }
+
+
 def _with_retry_policy_spent(kwargs: Mapping[str, object]) -> Mapping[str, object]:
     if not kwargs.get("retry_policy"):
         return {**kwargs}
@@ -3372,7 +3384,7 @@ def client(original_function):
                         *args,
                         original_function=public_acompletion,
                         **{
-                            **request_kwargs,
+                            **_retry_request_kwargs(request_kwargs, logging_obj),  # pyright: ignore[reportUnknownArgumentType]  # request_kwargs is the untyped request dict
                             "litellm_trace_id": (
                                 request_kwargs.get("litellm_trace_id")
                                 if logging_obj is None
