@@ -2,7 +2,7 @@
 apiVersion: v1
 kind: Pod
 metadata:
-  name: {{ include "litellm.suffixedName" (dict "name" (include "litellm.fullname" .) "suffix" "-test-connection") }}
+  name: {{ include "litellm.fullname" . }}-test-connection
   labels:
     {{- include "litellm.commonLabels" . | nindent 4 }}
     app.kubernetes.io/component: test
