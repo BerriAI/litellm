@@ -385,6 +385,29 @@ async def test_a_guardrail_reading_the_request_prompt_sees_the_text_it_scans(
     assert guardrail.prompts == ["card for jane@example.com"]
 
 
+class _LoggingThenBlockingGuardrail(CustomGuardrail):
+    async def apply_guardrail(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, inputs: Mapping[str, list[str]], request_data: dict[str, object], **_: object
+    ) -> dict[str, list[str]]:
+        request_data["block_log"] = "blocked"  # rebind-ok: a guardrail may write into the request it is given
+        raise ValueError("blocked")
+
+
+@pytest.mark.asyncio
+async def test_a_key_a_blocking_guardrail_writes_reaches_the_live_request() -> None:
+    data: Final[dict[str, object]] = {
+        "prompt": _TEXT_PARTS_PROMPT,
+        "messages": [{"role": "user", "content": _TEXT_PARTS_PROMPT}],
+    }
+
+    with pytest.raises(ValueError, match="blocked"):
+        await OpenAIImageGenerationHandler().process_input_messages(
+            data, _LoggingThenBlockingGuardrail(guardrail_name="block-and-log")
+        )
+
+    assert data["block_log"] == "blocked"
+
+
 @pytest.mark.asyncio
 async def test_a_logged_image_request_without_a_prompt_is_not_scanned() -> None:
     guardrail: Final = _RecordingGuardrail(guardrail_name="log-scan")

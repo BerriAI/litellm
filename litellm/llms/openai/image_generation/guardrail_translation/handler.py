@@ -120,20 +120,22 @@ class OpenAIImageGenerationHandler(BaseTranslation):
         inputs: Final = GenericGuardrailAPIInputs(texts=[text])
         if isinstance(model, str) and model:
             inputs["model"] = model
-        guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
-            inputs=inputs,
-            request_data=guarded_request,
-            input_type="request",
-            logging_obj=litellm_logging_obj,
-        )
-        if guarded_request is not data:
-            data.update(
-                {
-                    key: value
-                    for key, value in guarded_request.items()
-                    if key != "messages" and (key not in request_before or request_before[key] is not value)
-                }
+        try:
+            guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
+                inputs=inputs,
+                request_data=guarded_request,
+                input_type="request",
+                logging_obj=litellm_logging_obj,
             )
+        finally:
+            if guarded_request is not data:
+                data.update(
+                    {
+                        key: value
+                        for key, value in guarded_request.items()
+                        if key != "messages" and (key not in request_before or request_before[key] is not value)
+                    }
+                )
         guardrailed_texts: Final = guardrailed_inputs.get("texts", [])
         guardrailed_prompt: Final = guardrailed_texts[0] if guardrailed_texts else text
         mirrored_messages: Final = (
