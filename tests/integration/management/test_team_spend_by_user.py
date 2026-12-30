@@ -887,6 +887,7 @@ def test_days_after_the_upgrade_keep_shared_usage_under_the_key_owner_next_to_ol
     owner: Final = _member(scenario, team)
     owner_without_old_days: Final = _member(scenario, team_without_old_days)
     user: Final = _member(scenario, team)
+    seen_only_on_the_new_day: Final = _member(scenario, team)
     insert_daily_rows(
         (
             _daily_total(team, owner.stored_key, OLD_DAY, 2),
@@ -906,7 +907,7 @@ def test_days_after_the_upgrade_keep_shared_usage_under_the_key_owner_next_to_ol
     _log_requests(team, owner.stored_key, OLD_DAY, {user.user: 2})
     _log_requests(team, "", OLD_DAY, {user.user: 6})
     _log_requests(team_without_old_days, "", OLD_DAY, {user.user: 7})
-    _log_requests(team, owner.stored_key, NEW_DAY, {user.user: 4})
+    _log_requests(team, owner.stored_key, NEW_DAY, {seen_only_on_the_new_day.user: 4})
     _log_requests(team_without_old_days, owner_without_old_days.stored_key, OLD_DAY, {user.user: 3})
     teams: Final = (team, team_without_old_days, team_rolled_back)
     answer: Final = _spend_by_user(gateway, teams, OLD_DAY, NEW_DAY)
@@ -926,9 +927,7 @@ def test_a_day_only_the_new_release_wrote_reads_the_same_in_every_range(gateway:
     first: Final = _member(scenario, team)
     second: Final = _member(scenario, team)
     insert_daily_rows((_daily_total(team, owner.stored_key, OLD_DAY, 3),))
-    _insert_rows_storing_a_user(
-        (_daily_total(team, owner.stored_key, NEW_DAY, 2), _daily_total(team, "", NEW_DAY, 4))
-    )
+    _insert_rows_storing_a_user((_daily_total(team, owner.stored_key, NEW_DAY, 2), _daily_total(team, "", NEW_DAY, 4)))
     _log_requests(team, owner.stored_key, OLD_DAY, {first.user: 3})
     _log_requests(team, owner.stored_key, NEW_DAY, {first.user: 1, second.user: 1})
     alone, with_old_days = (
