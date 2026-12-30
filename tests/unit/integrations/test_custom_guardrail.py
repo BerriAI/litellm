@@ -3235,6 +3235,47 @@ class TestFallbackModelLevelGuardrailRunsOnEveryEndpoint:
         assert guardrail.runs == 2
 
 
+    @pytest.mark.asyncio
+    async def test_a_bridged_call_skips_a_guardrail_the_proxy_already_ran_on_the_same_call(self):
+        """/v1/messages to an OpenAI model is bridged into a Responses call that shares the request's logging
+        object but not the metadata the proxy marked, and a second run of a restoring guardrail leaves a
+        placeholder the reply cannot undo."""
+        guardrail: Final = _EmailMaskingGuardrail()
+        proxy_logging_obj: Final = _call_logging_obj()
+        guardrail.mark_pre_call_hook_ran({"metadata": {}, "litellm_logging_obj": proxy_logging_obj})
+        bridged: Final[dict[str, object]] = {
+            "model": "gpt-5.4-nano",
+            "input": _PROMPT,
+            "guardrails": ["mask-email"],
+            "litellm_metadata": {},
+            "litellm_logging_obj": proxy_logging_obj,
+        }
+        fallback_attempt: Final[dict[str, object]] = {
+            **bridged,
+            "litellm_metadata": {},
+            "litellm_logging_obj": _call_logging_obj(),
+        }
+
+        await guardrail.async_pre_call_deployment_hook(bridged, CallTypes.aresponses)
+        await guardrail.async_pre_call_deployment_hook(fallback_attempt, CallTypes.aresponses)
+
+        assert bridged["input"] == _PROMPT
+        assert _EMAIL not in json.dumps(fallback_attempt["input"])
+        assert guardrail.runs == 1
+
+
+def _call_logging_obj() -> Logging:
+    return Logging(
+        model="gpt-5.4-nano",
+        messages=[{"role": "user", "content": _PROMPT}],
+        stream=False,
+        call_type=CallTypes.aresponses.value,
+        start_time=dt.datetime.now(),
+        litellm_call_id="call-1",
+        function_id="fn-1",
+    )
+
+
 class _EmailRestoringGuardrail(CustomGuardrail):
     def __init__(self) -> None:
         super().__init__(

@@ -547,7 +547,8 @@ def _call_type_literal(call_type: CallTypes) -> CallTypesLiteral | None:
         return None
 
 
-_DEPLOYMENT_SCANS: Final["weakref.WeakKeyDictionary[LiteLLMLoggingObj, frozenset[tuple[str, CallTypesLiteral]]]"] = (
+_GuardrailScan: TypeAlias = tuple[str, CallTypesLiteral | None]
+_SCANS_BY_CALL: Final["weakref.WeakKeyDictionary[LiteLLMLoggingObj, frozenset[_GuardrailScan]]"] = (
     weakref.WeakKeyDictionary()
 )
 
@@ -1360,6 +1361,8 @@ class CustomGuardrail(CustomLogger):
         step the pipeline then moved past. The deployment-level hook still runs it.
         """
         _record_guardrail_marker(data, self._pre_call_marker(raised=raised))
+        if not raised:
+            self._record_scan(data, None)
 
     def pre_call_hook_ran_or_raised(self, data: Mapping[str, object]) -> bool:
         """Whether this guardrail's ``async_pre_call_hook`` ran for this request, whatever it decided."""
@@ -1477,7 +1480,7 @@ class CustomGuardrail(CustomLogger):
         finally:
             self._record_deployment_hook_run(kwargs)
 
-        self._record_deployment_scan(kwargs, guardrail_call_type)
+        self._record_scan(kwargs, guardrail_call_type)
         if isinstance(result, dict):
             kwargs.update(
                 {
@@ -1489,24 +1492,24 @@ class CustomGuardrail(CustomLogger):
         return kwargs
 
     def _ran_for_bridging_call(self, data: Mapping[str, object], call_type: CallTypesLiteral) -> bool:
-        """Whether this call's deployment hook of another API already ran this guardrail, so this call is that
-        one bridged into a second API and its request was scanned. A retry or fallback attempt gets its own
-        logging object, so it scans its own request again."""
+        """Whether the proxy's pre-call step, or this call's deployment hook of another API, already ran this
+        guardrail, so this call is one bridged into a second API and its request was scanned. A retry or
+        fallback attempt gets its own logging object, so it scans its own request again."""
         logging_obj: Final = _call_logging_obj(data)
         if logging_obj is None:
             return False
         return any(
             name == self.guardrail_name and ran_for != call_type
-            for name, ran_for in _DEPLOYMENT_SCANS.get(logging_obj, frozenset())
+            for name, ran_for in _SCANS_BY_CALL.get(logging_obj, frozenset())
         )
 
-    def _record_deployment_scan(self, data: Mapping[str, object], call_type: CallTypesLiteral) -> None:
+    def _record_scan(self, data: Mapping[str, object], call_type: CallTypesLiteral | None) -> None:
         logging_obj: Final = _call_logging_obj(data)
         name: Final = self.guardrail_name
         if logging_obj is None or not name:
             return
-        scan: Final[tuple[str, CallTypesLiteral]] = (name, call_type)
-        _DEPLOYMENT_SCANS[logging_obj] = _DEPLOYMENT_SCANS.get(logging_obj, frozenset()) | {scan}
+        scan: Final[_GuardrailScan] = (name, call_type)
+        _SCANS_BY_CALL[logging_obj] = _SCANS_BY_CALL.get(logging_obj, frozenset()) | {scan}
 
     async def async_pre_call_hook_on_messages(
         self,
