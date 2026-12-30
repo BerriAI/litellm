@@ -1518,6 +1518,76 @@ async def test_emulated_file_search_retry_on_the_same_deployment_counts_the_fail
     assert anthropic.call_count == 4
 
 
+_GEMINI_MODEL: Final = "gemini/gemini-3.8-flash"
+_GEMINI_API_BASE: Final = "https://fs-early-end-gemini.example.com"
+
+
+def _gemini_answer(parts: list[dict[str, object]], finish_reason: str, usage: tuple[int, int]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": finish_reason}],
+            "usageMetadata": {
+                "promptTokenCount": usage[0],
+                "candidatesTokenCount": usage[1],
+                "totalTokenCount": sum(usage),
+            },
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_emulated_file_search_on_gemini_bills_both_paid_rounds_when_the_follow_up_answer_is_malformed(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _serve_early_end(respx_mock, monkeypatch, [])
+    gemini: Final = respx_mock.post(url__startswith=_GEMINI_API_BASE).mock(
+        side_effect=[
+            _gemini_answer(
+                [{"functionCall": {"name": "litellm_file_search", "args": {"queries": ["Zephyr warehouse code"]}}}],
+                "STOP",
+                (610, 71),
+            ),
+            _gemini_answer([], "MALFORMED_RESPONSE", (900, 40)),
+        ]
+    )
+    logging_obj: Final = Logging(
+        model=_GEMINI_MODEL,
+        messages=[{"role": "user", "content": "What is Zephyr's warehouse code?"}],
+        stream=False,
+        call_type="aresponses",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="fs-early-end-gemini-malformed",
+        function_id="fs-early-end-gemini-malformed",
+    )
+
+    with pytest.raises(litellm.InternalServerError):
+        await litellm.aresponses(
+            model=_GEMINI_MODEL,
+            input="What is Zephyr's warehouse code?",
+            tools=[{"type": "file_search", "vector_store_ids": [_EARLY_END_STORE]}],
+            api_base=_GEMINI_API_BASE,
+            api_key="fs-early-end-gemini",
+            litellm_logging_obj=logging_obj,
+        )
+
+    assert gemini.call_count == 2
+    billed_tokens, billed_cost = _billed_on_failure(logging_obj)
+    assert billed_tokens == (610 + 900, 71 + 40)
+    assert billed_cost == pytest.approx(
+        sum(
+            litellm.completion_cost(
+                completion_response=ModelResponse(
+                    model="gemini-3.8-flash",
+                    usage=Usage(prompt_tokens=usage[0], completion_tokens=usage[1], total_tokens=sum(usage)),
+                ),
+                model=_GEMINI_MODEL,
+            )
+            for usage in ((610, 71), (900, 40))
+        )
+    )
+
+
 @pytest.mark.asyncio
 async def test_emulated_file_search_bills_nothing_for_a_first_round_served_from_the_response_cache(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch

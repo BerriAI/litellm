@@ -386,8 +386,8 @@ def _first_round_billed_on_failure(logging_obj: object, first_response: Response
         yield
     except (Exception, CancelledError):
         if isinstance(logging_obj, LiteLLMLoggingObj) and not served_from_cache(first_response):
-            served: Final = logging_obj.served_round(first_response)
-            logging_obj.record_served_rounds_for_failure(() if served is None else (served,))
+            rounds: Final = (logging_obj.served_round(first_response), logging_obj.round_recorded_for_failure())
+            logging_obj.record_served_rounds_for_failure(tuple(served for served in rounds if served is not None))
         raise
 
 

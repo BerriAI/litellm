@@ -4579,6 +4579,13 @@ class Logging(LiteLLMLoggingBaseClass):
     def failed_attempts_owed_on_success(self) -> tuple[ServedRound, ...]:
         return self._failed_attempts_owed_on_success
 
+    def round_recorded_for_failure(self) -> ServedRound | None:
+        usage: Final = self._model_call_details_view.get("combined_usage_object")
+        response_cost: Final = self._model_call_details_view.get("response_cost")
+        if not isinstance(usage, Usage):
+            return None
+        return usage, float(response_cost) if isinstance(response_cost, (int, float)) else 0.0
+
     def record_served_rounds_for_failure(self, served_rounds: tuple[ServedRound, ...]) -> None:
         if not served_rounds:
             return
