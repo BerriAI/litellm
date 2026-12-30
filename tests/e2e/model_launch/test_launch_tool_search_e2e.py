@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Final
 
+import openai
 import pytest
 from anthropic.types.beta import BetaMessage, BetaToolUseBlock
 from e2e_metadata import Capability, Mode, Route
@@ -89,6 +90,14 @@ OTHER_TOOLS: Final = (
     "rent_bike",
 )
 CLAUDE_SEARCH: Final[JsonObject] = {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}
+INVOKE_SEARCH_REPLAY_BUG: Final = KnownBug(
+    reason=(
+        "when Claude thinks after its tool search, the Bedrock Invoke chat replay puts the thinking block first, so "
+        "Claude answers 400 for a thinking block bound to a different conversation"
+    ),
+    error=openai.BadRequestError,
+    says="bound to a different conversation",
+)
 CLAUDE_CODE_TOOL_SEARCH: Final = "ToolSearch"
 
 
@@ -191,7 +200,13 @@ def _bedrock_invoke(model: str, provider_route: LaunchRoute) -> LiteLLMParamsBod
 
 
 class TestToolSearchWithDeferredTools:
-    @launch_legs(Route.CHAT_COMPLETIONS, Mode.NONSTREAM, frozenset({"bedrock"}), CAPABILITIES)
+    @launch_legs(
+        Route.CHAT_COMPLETIONS,
+        Mode.NONSTREAM,
+        frozenset({"bedrock"}),
+        CAPABILITIES,
+        bugs={"bedrock": INVOKE_SEARCH_REPLAY_BUG.on_some_runs()},
+    )
     def test_chat_on_bedrock_invoke_drops_the_search_result_for_a_tool_it_no_longer_sends(
         self,
         proxy: ProxyClient,

@@ -4,7 +4,7 @@ on the fourth, which it can only learn from the summary.
 The third turn carries a long transport report that pushes the history past the provider's lowest compaction trigger,
 50,000 input tokens on Claude. LiteLLM keeps Claude's compaction block in `provider_specific_fields` on chat, turns it
 into a `compaction` output item on /v1/responses, sends the block back first on replay, and adds the compaction beta on
-Bedrock and Azure when the history holds one."""
+Bedrock when the history holds one."""
 
 from __future__ import annotations
 
@@ -163,7 +163,7 @@ class TestCompactionMidConversation:
     ) -> None:
         self._hold_responses(proxy, resources, sdk, model, provider_route, bug, stream=True)
 
-    @launch_legs(Route.MESSAGES, Mode.NONSTREAM, frozenset({"azure_ai"}), CAPABILITIES)
+    @launch_legs(Route.MESSAGES, Mode.NONSTREAM, CLAUDE_VERTEX, CAPABILITIES, among=CLAUDE_MODELS)
     def test_messages_conversation_that_compacts(
         self,
         proxy: ProxyClient,

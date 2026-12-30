@@ -49,6 +49,7 @@ from openai.types.responses import (
     ResponseFunctionToolCall,
     ResponseIncompleteEvent,
     ResponseInputItemParam,
+    ResponseOutputMessage,
     ToolParam,
 )
 from openai.types.shared_params import Reasoning, ReasoningEffort
@@ -389,6 +390,14 @@ def _responses_reply(
     return last.response
 
 
+def _responses_refused(reply: Response) -> bool:
+    filtered: Final = reply.incomplete_details is not None and reply.incomplete_details.reason == "content_filter"
+    parts: Final = tuple(
+        part for item in reply.output if isinstance(item, ResponseOutputMessage) for part in item.content
+    )
+    return filtered or any(part.type == "refusal" for part in parts)
+
+
 @step("Hold a /v1/responses conversation with {model}, stream: {stream}")
 def hold_responses(
     client: openai.OpenAI,
@@ -408,7 +417,7 @@ def hold_responses(
         replies: tuple[Response, ...] = ()  # rebind-ok: this turn's replies, one per request
         for _ in range(MAX_REQUESTS_PER_TURN):
             reply = _responses_reply(patient, model, (*history, *pending), turn, stream=stream, reasoning=reasoning)
-            if reply.incomplete_details is not None and reply.incomplete_details.reason == "content_filter":
+            if _responses_refused(reply):
                 raise ModelRefused(repr(reply.output))
             assert reply.status == "completed", f"response did not complete: {reply!r}"
             calls = tuple(item for item in reply.output if isinstance(item, ResponseFunctionToolCall))

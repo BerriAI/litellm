@@ -57,6 +57,14 @@ RECALL: Final = "Thanks. Now tell me only the number of units the stock table do
 STOCK_TABLE_TOOL: Final = "get_stock_table"
 STOCK_TABLE_URL: Final = "https://example.com/stock-table"
 CLAUDE_VERTEX: Final = frozenset[LaunchRoute]({"vertex_ai"})
+BEDROCK_TEXT_DOCUMENT_BUG: Final = KnownBug(
+    reason=(
+        "Bedrock Converse answers 500 for a text document source instead of sending it as text, and the base64 form "
+        "drops its citations switch"
+    ),
+    error=openai.InternalServerError,
+    says="only supports base64-encoded document sources",
+)
 RESPONSES_TEXT_FILE_BUG: Final = KnownBug(
     reason=(
         "Claude routes answer 400 for a text/plain input_file, since LiteLLM sends every file as base64, which "
@@ -167,6 +175,24 @@ class TestDocumentCitations:
         bug: KnownBug | None,
     ) -> None:
         self._hold_chat_on_document(proxy, resources, sdk, model, provider_route, bug, stream=True)
+
+    @launch_legs(
+        Route.CHAT_COMPLETIONS,
+        Mode.NONSTREAM,
+        frozenset({"bedrock"}),
+        CAPABILITIES,
+        bugs={"bedrock": BEDROCK_TEXT_DOCUMENT_BUG},
+    )
+    def test_chat_conversation_on_bedrock_that_cites_a_document(
+        self,
+        proxy: ProxyClient,
+        resources: ResourceManager,
+        sdk: SdkClients,
+        model: str,
+        provider_route: LaunchRoute,
+        bug: KnownBug | None,
+    ) -> None:
+        self._hold_chat_on_document(proxy, resources, sdk, model, provider_route, bug, stream=False)
 
     @launch_legs(Route.CHAT_COMPLETIONS, Mode.NONSTREAM, frozenset({"bedrock"}), CAPABILITIES)
     def test_chat_conversation_on_bedrock_that_cites_a_tool_search_result(
