@@ -28,7 +28,7 @@ from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
-from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, metadata_variable_name_for_route
 from litellm.proxy.openai_files_endpoints.common_utils import (
     LITELLM_EXECUTED_BATCH_ID_PREFIX,
     router_default_drop_params,
@@ -496,6 +496,15 @@ def _with_region(
     return {**body, "extra_body": {**configured_extra_body, **_extra_body_of(body), **region}}
 
 
+def _with_row_metadata(
+    endpoint: BatchEndpoint, body: Mapping[str, object], row_metadata: Mapping[str, object]
+) -> Mapping[str, object]:
+    key: Final = metadata_variable_name_for_route(endpoint)
+    if key == "metadata":
+        return {**body, "metadata": row_metadata}
+    return {**body, key: {**(as_str_mapping(body.get(key)) or _NO_FIELDS), **row_metadata}}
+
+
 def _forget_batch(task: asyncio.Task[None]) -> None:
     _RUNNING_BATCHES.pop(task, None)
 
@@ -863,14 +872,14 @@ class LiteLLMExecutedBatchRunner:
         return RowOutcome(custom_id=line.custom_id, status_code=200, body=body, succeeded=True)
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
+        body: Final = _with_region(
+            run.endpoint, _without_proxy_owned_metadata(line.body), run.line_params, run.configured_extra_body
+        )
         params: Final = MappingProxyType(
             {
                 **run.withheld_config,
-                **_with_region(
-                    run.endpoint, _without_proxy_owned_metadata(line.body), run.line_params, run.configured_extra_body
-                ),
+                **_with_row_metadata(run.endpoint, body, self._row_metadata(run)),
                 "model": run.model,
-                "metadata": self._row_metadata(run),
                 "disable_fallbacks": True,
             }
         )

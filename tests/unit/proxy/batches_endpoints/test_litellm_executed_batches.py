@@ -816,6 +816,24 @@ async def test_create_dispatches_each_row_with_the_batch_model_and_the_key_metad
         assert metadata["user_api_key_user_email"] == "user@example.com"
 
 
+async def test_responses_batch_sends_the_key_metadata_where_the_responses_path_reads_it() -> None:
+    harness = make_runner(
+        content=jsonl(
+            responses_row(metadata={"purpose": "eval"}, litellm_metadata={"user_api_key": "spoofed", "note": "kept"})
+        )
+    )
+
+    created = await harness.create(endpoint="/v1/responses")
+    await asyncio.gather(*list(litellm_executed_batches._RUNNING_BATCHES))
+
+    kwargs = harness.router.aresponses.await_args.kwargs
+    assert kwargs["metadata"] == {"purpose": "eval"}
+    assert kwargs["litellm_metadata"]["user_api_key"] == harness.user.api_key
+    assert kwargs["litellm_metadata"]["batch_id"] == created.id
+    assert kwargs["litellm_metadata"]["user_api_key_team_id"] == "team-1"
+    assert kwargs["litellm_metadata"]["note"] == "kept"
+
+
 async def test_create_dispatches_each_row_with_the_key_team_and_project_tags_as_inherited_tags() -> None:
     user = UserAPIKeyAuth(
         api_key="sk-batch-key",
