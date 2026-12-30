@@ -39,6 +39,38 @@ def test_a_save_reaches_every_hard_link_of_the_config_file(tmp_path: Path) -> No
     assert config_file.stat().st_ino == linked.stat().st_ino
 
 
+@pytest.mark.skipif(not hasattr(os, "setxattr"), reason="this platform has no extended attribute calls")
+def test_a_save_keeps_the_config_files_extended_attributes(tmp_path: Path) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    _write_original(config_file)
+    try:
+        os.setxattr(config_file, "user.litellm-test", b"kept")
+    except OSError as error:
+        pytest.skip(f"{tmp_path} does not take user extended attributes: {error}")
+
+    write_config_file(str(config_file), _SAVED)
+
+    assert os.getxattr(config_file, "user.litellm-test") == b"kept"
+    assert yaml.safe_load(config_file.read_text()) == _SAVED
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="root and Windows ignore the directory's write permission"
+)
+def test_a_save_still_writes_a_config_file_whose_directory_takes_no_new_files(tmp_path: Path) -> None:
+    directory: Final = tmp_path / "configs"
+    directory.mkdir()
+    config_file: Final = directory / "config.yaml"
+    _write_original(config_file)
+    directory.chmod(0o555)
+    try:
+        write_config_file(str(config_file), _SAVED)
+    finally:
+        directory.chmod(0o755)
+
+    assert yaml.safe_load(config_file.read_text()) == _SAVED
+
+
 def test_a_save_through_a_symlinked_config_file_keeps_the_link(tmp_path: Path) -> None:
     real_file: Final = tmp_path / "real.yaml"
     _write_original(real_file)
