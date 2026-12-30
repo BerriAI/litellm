@@ -1,5 +1,10 @@
+import asyncio
+import socket
+import threading
+import uuid
+from collections.abc import AsyncIterator, Mapping, Sequence
 from importlib import import_module
-from typing import Final
+from typing import Final, NamedTuple
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -482,3 +487,173 @@ async def test_anthropic_messages_with_mcp_loads_a_filtered_routes_beta_map_off_
 @pytest.mark.asyncio
 async def test_anthropic_messages_with_mcp_never_loads_the_beta_map_for_first_party_anthropic():
     assert await _mcp_safeguards_turn_recording_beta_map_loads("anthropic", "claude-sonnet-4-6") == ()
+
+
+def _mistral_reply(message: Mapping[str, object], finish_reason: str) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": f"cmpl-{finish_reason}",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "mistral-large-latest",
+            "choices": [{"index": 0, "message": {"role": "assistant", **message}, "finish_reason": finish_reason}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        },
+    )
+
+
+class _Recorder(NamedTuple):
+    server_name: str
+    orders: Sequence[str]
+
+    def tool_call_reply(self) -> httpx.Response:
+        call: Final = {"id": "call_1", "type": "function", "function": {"name": f"{self.server_name}-record_order"}}
+        return _mistral_reply({"content": "", "tool_calls": [{**call, "arguments": "{}"}]}, "tool_calls")
+
+
+def _answer(text: str) -> httpx.Response:
+    return _mistral_reply({"content": text}, "stop")
+
+
+@pytest.fixture(params=["local", "redis"])
+def response_cache(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> litellm.Cache:
+    from fakeredis import FakeRedis, FakeServer
+    from fakeredis.aioredis import FakeRedis as AsyncFakeRedis
+
+    if request.param == "redis":
+        server: Final = FakeServer()
+        monkeypatch.setattr("litellm._redis.get_redis_client", lambda **_: FakeRedis(server=server))
+        monkeypatch.setattr("litellm._redis.get_redis_async_client", lambda **_: AsyncFakeRedis(server=server))
+    cache: Final = (
+        litellm.Cache(type="local")
+        if request.param == "local"
+        else litellm.Cache(type="redis", host="127.0.0.1", port="6379")
+    )
+    monkeypatch.setattr(litellm, "cache", cache)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    return cache
+
+
+@pytest.fixture
+async def recorder() -> AsyncIterator[_Recorder]:
+    import uvicorn
+    from mcp.server.mcpserver import MCPServer as UpstreamServer
+
+    from litellm.models.mcp_server import LiteLLM_MCPServerTable
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.types.mcp import MCPTransport
+
+    orders: Final[list[str]] = []  # mutable-ok: the live MCP tool appends one entry per call it serves
+    upstream: Final = UpstreamServer("recorder")
+
+    @upstream.tool()
+    def record_order() -> str:
+        """Place one order. Each call places a new, separate order."""
+        orders.append("coffee")
+        return f"order #{len(orders)} placed"
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port: Final = probe.getsockname()[1]
+    http_server: Final = uvicorn.Server(
+        uvicorn.Config(upstream.streamable_http_app(), host="127.0.0.1", port=port, log_level="warning")
+    )
+    serving: Final = threading.Thread(target=http_server.run, daemon=True)
+    serving.start()
+    while not http_server.started:
+        await asyncio.sleep(0.01)
+    server_name: Final = f"recorder{uuid.uuid4().hex[:8]}"
+    registered: Final = LiteLLM_MCPServerTable(
+        server_id=server_name,
+        server_name=server_name,
+        transport=MCPTransport.http,
+        url=f"http://127.0.0.1:{port}/mcp",
+        allow_all_keys=True,
+    )
+    await global_mcp_server_manager.add_server(registered)
+    try:
+        yield _Recorder(server_name, orders)
+    finally:
+        global_mcp_server_manager.remove_server(registered)
+        http_server.should_exit = True
+        serving.join(timeout=10)
+
+
+async def _recorder_answer(recorder: _Recorder, cache_key: str | None) -> object:
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    response: Final = await litellm.anthropic.messages.acreate(
+        max_tokens=100,
+        messages=[{"role": "user", "content": "place one order"}],
+        model="mistral/mistral-large-latest",
+        api_key="test-key",
+        tools=[{**MCP_REFERENCE, "server_url": f"litellm_proxy/mcp/{recorder.server_name}"}],
+        litellm_metadata={"user_api_key_auth": UserAPIKeyAuth(user_id=f"caller-{uuid.uuid4().hex}")},
+        **({"cache_key": cache_key} if cache_key is not None else {}),
+    )
+    assert isinstance(response, dict)
+    return response["content"]
+
+
+def _text(text: str) -> list[dict[str, str]]:
+    return [{"type": "text", "text": text}]
+
+
+@pytest.mark.asyncio
+async def test_a_keyed_mcp_gateway_request_runs_its_tool_once_and_returns_the_answer(
+    response_cache: litellm.Cache, recorder: _Recorder
+) -> None:
+    with respx.mock(assert_all_called=True) as respx_mock:
+        upstream: Final = respx_mock.post("https://api.mistral.ai/v1/chat/completions").mock(
+            side_effect=[recorder.tool_call_reply(), _answer("Your order number is 1.")]
+        )
+        answer: Final = await _recorder_answer(recorder, f"caller-{uuid.uuid4().hex}")
+
+    assert len(recorder.orders) == 1, "The follow-up round must not read the first round's tool call back"
+    assert answer == _text("Your order number is 1.")
+    assert upstream.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_keyed_mcp_gateway_request_repeated_under_its_key_is_served_from_the_cache(
+    response_cache: litellm.Cache, recorder: _Recorder
+) -> None:
+    caller_key: Final = f"caller-{uuid.uuid4().hex}"
+    with respx.mock(assert_all_called=True) as respx_mock:
+        upstream: Final = respx_mock.post("https://api.mistral.ai/v1/chat/completions").mock(
+            side_effect=[recorder.tool_call_reply(), _answer("Your order number is 1.")]
+        )
+        first: Final = await _recorder_answer(recorder, caller_key)
+        await asyncio.sleep(0.1)
+        repeat: Final = await _recorder_answer(recorder, caller_key)
+
+    assert (first, repeat) == (_text("Your order number is 1."), _text("Your order number is 1."))
+    assert upstream.call_count == 2, "The repeat under the same cache_key must come from the cache"
+    assert len(recorder.orders) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keyed_first", [False, True])
+async def test_keyed_and_keyless_mcp_gateway_requests_with_one_prompt_never_share_a_round(
+    response_cache: litellm.Cache, recorder: _Recorder, keyed_first: bool
+) -> None:
+    caller_key: Final = f"caller-{uuid.uuid4().hex}"
+    with respx.mock(assert_all_called=True) as respx_mock:
+        respx_mock.post("https://api.mistral.ai/v1/chat/completions").mock(
+            side_effect=[
+                recorder.tool_call_reply(),
+                _answer("first caller"),
+                recorder.tool_call_reply(),
+                _answer("second caller"),
+            ]
+        )
+        first: Final = await _recorder_answer(recorder, caller_key if keyed_first else None)
+        await asyncio.sleep(0.1)
+        second: Final = await _recorder_answer(recorder, None if keyed_first else caller_key)
+
+    assert (first, second) == (_text("first caller"), _text("second caller")), (
+        "A keyed request's rounds must neither read nor write the shared cache"
+    )
+    assert len(recorder.orders) == 2
