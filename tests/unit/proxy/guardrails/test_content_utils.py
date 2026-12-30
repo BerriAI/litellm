@@ -1245,7 +1245,7 @@ def test_walk_user_text_rewrites_the_speech_style_but_not_the_speaker():
     ]
 
 
-def _assistant_output(order: str) -> list[dict[str, object]]:
+def _assistant_output(text: str) -> list[dict[str, object]]:
     return [
         {
             "id": "msg_1",
@@ -1255,31 +1255,25 @@ def _assistant_output(order: str) -> list[dict[str, object]]:
             "content": [
                 {
                     "type": "output_text",
-                    "text": f"Order {order} ships today",
+                    "text": text,
                     "annotations": [
-                        {"type": "url_citation", "url": f"https://shop.example.com/{order}", "title": order}
+                        {"type": "url_citation", "url": "https://shop.example.com/4411", "title": "Order 4411"}
                     ],
-                    "logprobs": [{"token": order, "logprob": -0.5, "bytes": [52]}],
+                    "logprobs": [{"token": "4411", "logprob": -0.5, "bytes": [52]}],
                 }
             ],
         }
     ]
 
 
-def test_the_annotations_and_logprobs_of_an_output_text_part_are_read_and_rewritten():
-    data: Final[dict[str, object]] = {"model": "gpt-6-luna", "input": _assistant_output("4411")}
+def test_an_output_text_part_is_read_and_rewritten_by_its_text_alone():
+    data: Final[dict[str, object]] = {"model": "gpt-6-luna", "input": _assistant_output("Order 4411 ships today")}
 
-    assert list(iter_message_text(data)) == [
-        "Order 4411 ships today",
-        "url_citation",
-        "https://shop.example.com/4411",
-        "4411",
-        "4411",
-    ]
+    assert list(iter_message_text(data)) == ["Order 4411 ships today"]
 
     walk_user_text(data, lambda text: text.replace("4411", "[MASKED]"))
 
-    assert data["input"] == _assistant_output("[MASKED]")
+    assert data["input"] == _assistant_output("Order [MASKED] ships today")
 
 
 _FIELDS_OUTSIDE_THE_CONVERSATION: Final[Mapping[str, object]] = {

@@ -370,7 +370,7 @@ async def test_an_image_in_a_tool_call_output_reaches_the_guardrail() -> None:
     assert guardrail.seen_images == (image,)
 
 
-def _responses_output_message(order: str) -> Mapping[str, object]:
+def _responses_output_message(text: str) -> Mapping[str, object]:
     return {
         "id": "msg_1",
         "type": "message",
@@ -379,35 +379,29 @@ def _responses_output_message(order: str) -> Mapping[str, object]:
         "content": [
             {
                 "type": "output_text",
-                "text": f"Order {order} ships today",
-                "annotations": [{"type": "url_citation", "url": f"https://shop.example.com/{order}", "title": order}],
-                "logprobs": [{"token": order, "logprob": -0.5}],
+                "text": text,
+                "annotations": [{"type": "url_citation", "url": "https://shop.example.com/4411", "title": "Order"}],
+                "logprobs": [{"token": "Order", "logprob": -0.5, "bytes": [79], "top_logprobs": []}],
             }
         ],
     }
 
 
 @pytest.mark.asyncio
-async def test_the_annotations_and_logprobs_of_an_assistant_message_are_scanned_and_masked() -> None:
-    guardrail: Final = _RecordingGuardrail(masked="4411")
+@pytest.mark.parametrize("masked", ("token", "0.5"), ids=("key_inside_logprobs", "number_inside_logprobs"))
+async def test_a_masking_guardrail_rewrites_only_the_text_of_a_part_with_annotations_and_logprobs(masked: str) -> None:
+    text: Final = "Order token 0.5 ships today"
 
     result: Final = await DecisionsHandler().process_input_messages(
         {
             "model": "decider",
-            "input": [_responses_output_message("4411")],
+            "input": [_responses_output_message(text)],
             "questions": [{"type": "predicate", "name": "shipped", "instructions": "Shipped?"}],
         },
-        guardrail,
+        _RecordingGuardrail(masked=masked),
     )
 
-    assert guardrail.seen_texts is not None
-    assert [text for text in guardrail.seen_texts if "4411" in text] == [
-        "Order 4411 ships today",
-        "https://shop.example.com/4411",
-        "4411",
-        "4411",
-    ]
-    assert _without_metadata(result)["input"] == [_responses_output_message("[MASKED]")]
+    assert _without_metadata(result)["input"] == [_responses_output_message(text.replace(masked, "[MASKED]"))]
 
 
 _QUESTION_IMAGE: Final = "data:image/png;base64,iVBORw0KGgo4411"

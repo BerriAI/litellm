@@ -33,7 +33,6 @@ if TYPE_CHECKING:
 
 _SCANNED_REQUEST_FIELDS: Final = ("state", "input", "questions")
 _QUESTION_STRUCTURE_FIELDS: Final = frozenset(("type", "name"))
-_FREE_FORM_PART_FIELDS: Final = ("data", "annotations", "logprobs")
 _IMAGE_SUBTYPE_BY_ASSET_FORMAT: Final[Mapping[str, str]] = {"jpg": "jpeg"}
 _ITEM_TEXT_FIELDS: Final[Mapping[str, str]] = MappingProxyType(
     {
@@ -80,7 +79,7 @@ def _part_scan(part: object, path: JSONLeafPath) -> _Scan:
     return _merged(
         (
             _Scan(leaves=(((*path, field), text),)) if isinstance(text, str) and text else _Scan(),
-            *(_free_form_scan(entries.get(name), (*path, name)) for name in _FREE_FORM_PART_FIELDS),
+            _free_form_scan(entries.get("data"), (*path, "data")),
         )
     )
 

@@ -305,15 +305,6 @@ def _is_json_part(part: Mapping[str, object]) -> bool:
     return part.get("type") == "input_json" and "data" in part
 
 
-_OUTPUT_TEXT_METADATA_FIELDS: Final = ("annotations", "logprobs")
-
-
-def _output_text_metadata(part: Mapping[str, object]) -> Mapping[str, object]:
-    if part.get("type") != "output_text":
-        return {}
-    return {name: part[name] for name in _OUTPUT_TEXT_METADATA_FIELDS if name in part}
-
-
 def _iter_text_parts_in_content(content: object) -> Iterator[str]:
     """Yield text fragments from a ``message.content`` value (string or
     multimodal list). Non-text parts (images, audio, …) are skipped."""
@@ -338,7 +329,6 @@ def _iter_text_parts_in_content(content: object) -> Iterator[str]:
             if text is not None:
                 yield text
             yield from _refusal_texts(fields)
-            yield from iter_tool_json_text(_output_text_metadata(fields))
             style = speech_style(fields)
             if style is not None:
                 yield style
@@ -634,8 +624,7 @@ def walk_user_text(
             return {**rewritten, "input": _rewrite_tool(part["input"])}
         if native and _is_json_part(part):
             return {**rewritten, "data": _rewrite_json(part["data"])}
-        metadata: Final = _output_text_metadata(part)
-        return {**rewritten, **(_text_object(_rewrite_tool(metadata)) or {})} if metadata else rewritten
+        return rewritten
 
     def _rewrite_content(content: object, native: bool = True) -> object:
         nonlocal visited
