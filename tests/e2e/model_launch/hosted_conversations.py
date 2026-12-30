@@ -50,6 +50,8 @@ from openai.types.responses import (
     ResponseIncompleteEvent,
     ResponseInputItemParam,
     ResponseOutputMessage,
+    ResponseOutputRefusal,
+    ResponseOutputText,
     ToolParam,
 )
 from openai.types.shared_params import Reasoning, ReasoningEffort
@@ -392,10 +394,14 @@ def _responses_reply(
 
 def _responses_refused(reply: Response) -> bool:
     filtered: Final = reply.incomplete_details is not None and reply.incomplete_details.reason == "content_filter"
-    parts: Final = tuple(
-        part for item in reply.output if isinstance(item, ResponseOutputMessage) for part in item.content
-    )
-    return filtered or any(part.type == "refusal" for part in parts)
+    messages: Final = tuple(item for item in reply.output if isinstance(item, ResponseOutputMessage))
+    return filtered or any(_refusal_part(message) for message in messages)
+
+
+def _refusal_part(message: ResponseOutputMessage) -> bool:
+    """A persistent reasoning item can arrive parsed as a message whose content is None."""
+    content: Final = cast("list[ResponseOutputText | ResponseOutputRefusal] | None", message.content) or []
+    return any(part.type == "refusal" for part in content)
 
 
 @step("Hold a /v1/responses conversation with {model}, stream: {stream}")
