@@ -313,8 +313,35 @@ async def aclaude_model_behind_profile(
             return _claude_only(model_id)
 
 
-async def aclaude_model_from_own_profile_lookup(model: str, aws_params: Mapping[str, object]) -> str | None:
-    return await aclaude_model_behind_profile(model, aws_params, found_models=InMemoryCache(max_size_in_memory=1))
+@dataclass(frozen=True, slots=True)
+class _ReportsOnlyFoundModels:
+    shared: ProfileLookupCache
+
+    def get_cache(self, key: str) -> object:
+        return None
+
+    def set_cache(self, key: str, value: object, *, ttl: float) -> None:
+        self.shared.set_cache(key, value, ttl=ttl)
+
+
+_DEPLOYMENT_LOOKUP_PARAMS: Final = frozenset({"api_key", "api_base", "metadata", "litellm_metadata"})
+
+
+async def aclaude_model_behind_deployment_profile(
+    model: str, litellm_params: Mapping[str, object], found_models: ProfileLookupCache = FOUND_PROFILE_MODELS
+) -> str | None:
+    _, arn_marker, arn_rest = model.partition("arn:")
+    if not arn_marker:
+        return None
+    return await aclaude_model_behind_profile(
+        f"arn:{arn_rest}",
+        {
+            key: value
+            for key, value in litellm_params.items()
+            if (key in AWS_CREDENTIAL_KWARGS_KEYS or key in _DEPLOYMENT_LOOKUP_PARAMS) and value is not None
+        },
+        found_models=_ReportsOnlyFoundModels(found_models),
+    )
 
 
 def _look_up(

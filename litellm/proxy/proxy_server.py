@@ -216,6 +216,7 @@ from litellm.proxy.common_utils.token_count_settings import (
     ProviderCountFailure,
     TokenCountSettings,
     configured_custom_tokenizer,
+    configures_token_count,
     cost_map_entry,
     custom_tokenizer_not_loaded,
     resolve_token_count_settings,
@@ -17332,29 +17333,11 @@ def _tokenizer_base_model(deployment: _TokenCountDeployment) -> str | None:
     return base_model.split("/", 1)[-1]
 
 
-_PROFILE_LOOKUP_PARAMS: Final = frozenset({"api_key", "api_base", "metadata", "litellm_metadata"})
-
-
-async def _claude_model_behind_profile(model: str, params: Mapping[str, object]) -> str | None:
-    _, arn_marker, arn_rest = model.partition("arn:")
-    if not arn_marker:
-        return None
-    from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
-    from litellm.llms.bedrock.application_inference_profile import aclaude_model_from_own_profile_lookup
-
-    return await aclaude_model_from_own_profile_lookup(
-        f"arn:{arn_rest}",
-        {
-            key: value
-            for key, value in params.items()
-            if (key in AWS_CREDENTIAL_KWARGS_KEYS or key in _PROFILE_LOOKUP_PARAMS) and value is not None
-        },
-    )
-
-
 async def _token_count_settings_model(
     deployment: _TokenCountDeployment, request_model: str, xai_model: str | None, counts_on_provider: bool
 ) -> tuple[str, str | None]:
+    from litellm.llms.bedrock.application_inference_profile import aclaude_model_behind_deployment_profile
+
     params: Final = deployment.get("litellm_params", {})
     if xai_model is not None:
         return xai_model, None
@@ -17364,7 +17347,11 @@ async def _token_count_settings_model(
     model: Final = _non_empty_str(params.get("model"))
     if model is None:
         return request_model, None
-    profile_model: Final = await _claude_model_behind_profile(model, params) if counts_on_provider else None
+    profile_model: Final = (
+        await aclaude_model_behind_deployment_profile(model, params)
+        if counts_on_provider and not configures_token_count(deployment.get("model_info", {}))
+        else None
+    )
     if profile_model is not None:
         return profile_model, None
     return model, _non_empty_str(params.get("custom_llm_provider"))

@@ -6797,6 +6797,31 @@ async def test_a_profile_deployment_that_cannot_look_up_its_profile_estimates_ev
     assert (resolved.count_source, private.count_source) == ("token_count_model", "local_estimate")
 
 
+@pytest.mark.parametrize(
+    ("model_info", "count_source"),
+    [
+        (
+            {"token_count_model": {"model": "anthropic.claude-haiku-4-5-20251001-v1:0", "litellm_provider": "bedrock"}},
+            "token_count_model",
+        ),
+        ({"token_count_framing": 8}, "local_estimate"),
+    ],
+    ids=["token_count_model", "token_count_framing"],
+)
+@pytest.mark.asyncio
+async def test_a_profile_deployment_with_its_own_count_settings_counts_by_them_without_a_lookup(
+    monkeypatch: pytest.MonkeyPatch, model_info: Mapping[str, object], count_source: str
+):
+    arn: Final = _profile_arn(f"own count settings {sorted(model_info)}")
+    bedrock: Final = _BedrockWithProfiles({arn: "anthropic.claude-haiku-5-5"})
+    _serve_profile_deployments(monkeypatch, {"configured": (f"bedrock/{arn}", model_info)})
+
+    with _serving_bedrock(bedrock):
+        counted: Final = await _count_on("configured")
+
+    assert (counted.count_source, bedrock.lookups) == (count_source, 0)
+
+
 @pytest.mark.asyncio
 async def test_a_local_only_count_on_an_application_inference_profile_never_waits_on_its_lookup(
     monkeypatch: pytest.MonkeyPatch,
