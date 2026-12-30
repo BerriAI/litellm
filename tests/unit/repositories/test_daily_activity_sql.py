@@ -340,7 +340,8 @@ def test_entity_rollup_bounds_keys_and_reuses_scope_filters() -> None:
 def test_entity_rollup_keeps_every_entity_unless_a_limit_is_passed() -> None:
     query = build_entity_rollup_sql(_scope(table=DailyActivityTable.TEAM), api_key_limit=3)
 
-    assert query.params[-1] is None
+    assert "top_entities" not in query.sql
+    assert query.params[-2:] == (PTU_SENTINEL_API_KEY, 3)
 
 
 @pytest.mark.parametrize("entity_limit", [0, constants.USAGE_TOP_ENTITIES_MAX + 1])

@@ -916,6 +916,22 @@ def test_search_folds_each_entity_key_across_days(
     }
 
 
+def test_only_the_tag_route_caps_entities_by_default(
+    daily_activity_client: tuple[TestClient, _FakeRepository],
+) -> None:
+    client, repository = daily_activity_client
+    window: Final = {"start_date": "2026-01-01", "end_date": "2026-01-02"}
+
+    assert client.get("/tag/daily/activity/aggregated", params=window).status_code == 200
+    assert repository.aggregated.call_args.kwargs["entity_limit"] == constants.USAGE_TOP_TAGS_DEFAULT
+
+    assert client.get("/team/daily/activity/aggregated", params=window).status_code == 200
+    assert repository.aggregated.call_args.kwargs["entity_limit"] is None
+
+    assert client.get("/team/daily/activity/aggregated", params={**window, "entity_limit": 7}).status_code == 200
+    assert repository.aggregated.call_args.kwargs["entity_limit"] == 7
+
+
 def test_search_finds_keys_outside_the_top_keys_limit_and_skips_empty_aggregate(
     daily_activity_client: tuple[TestClient, _FakeRepository],
 ) -> None:

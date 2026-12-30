@@ -380,29 +380,38 @@ def build_entity_rollup_sql(
     _validate_entity_limit(entity_limit)
     sentinel_param: Final = len(where_params) + 1
     top_keys_limit_param: Final = len(where_params) + 2
-    top_entities_limit_param: Final = len(where_params) + 3
+    capped: Final = entity_limit is not None
+    top_entities_limit_param: Final = top_keys_limit_param + 1
     top_api_keys: Final = _top_api_keys_sql(
         pg_table, where_clause, sentinel_param=sentinel_param, limit_param=top_keys_limit_param
     )
     metric_select: Final = _rollup_metric_select(scope.table)
-    page_filter: Final = _aggregate_page_filter(page_dates, next_param=top_entities_limit_param + 1)
+    page_filter: Final = _aggregate_page_filter(
+        page_dates, next_param=top_entities_limit_param + 1 if capped else top_entities_limit_param
+    )
     entity_id: Final = f"COALESCE(\"{scope.entity_id_field}\", '')"
-    sql: Final = f"""
-        WITH top_api_keys AS (
-            {top_api_keys}
-        ),
+    top_entities: Final = (
+        f"""
         top_entities AS (
             SELECT {entity_id} AS entity_id
             FROM "{pg_table}"
             WHERE {where_clause}
             GROUP BY {entity_id}
             ORDER BY SUM(spend) DESC, SUM(api_requests) DESC, {entity_id}
-            LIMIT ${top_entities_limit_param}::bigint
-        ),
+            LIMIT ${top_entities_limit_param}
+        ),"""
+        if capped
+        else ""
+    )
+    in_top_entities: Final = f" JOIN top_entities ON top_entities.entity_id = {entity_id}" if capped else ""
+    sql: Final = f"""
+        WITH top_api_keys AS (
+            {top_api_keys}
+        ),{top_entities}
         entity_api_keys AS (
             SELECT {entity_id} AS entity_id,
                    COUNT(DISTINCT api_key)::bigint AS distinct_api_keys
-            FROM "{pg_table}" JOIN top_entities ON top_entities.entity_id = {entity_id}
+            FROM "{pg_table}"{in_top_entities}
             WHERE {where_clause} AND api_key <> ${sentinel_param}
             GROUP BY {entity_id}
         )
@@ -412,7 +421,7 @@ def build_entity_rollup_sql(
                     date,
                     NULL::text AS api_key,
                     1 AS api_key_rolled,{metric_select}
-             FROM "{pg_table}" JOIN top_entities ON top_entities.entity_id = {entity_id}
+             FROM "{pg_table}"{in_top_entities}
              WHERE {where_clause}{page_filter}
              GROUP BY date, {entity_id}
          ) e
@@ -423,14 +432,20 @@ def build_entity_rollup_sql(
                 api_key,
                 0 AS api_key_rolled,{metric_select},
                 NULL::bigint AS distinct_api_keys
-         FROM "{pg_table}"
-         JOIN top_entities ON top_entities.entity_id = {entity_id}
+         FROM "{pg_table}"{in_top_entities}
          JOIN top_api_keys USING (api_key)
          WHERE {where_clause}{page_filter}
          GROUP BY date, {entity_id}, api_key)
     """
     return SqlQuery(
-        sql=sql, params=(*where_params, PTU_SENTINEL_API_KEY, api_key_limit, entity_limit, *(page_dates or ()))
+        sql=sql,
+        params=(
+            *where_params,
+            PTU_SENTINEL_API_KEY,
+            api_key_limit,
+            *((entity_limit,) if entity_limit is not None else ()),
+            *(page_dates or ()),
+        ),
     )
 
 

@@ -561,6 +561,11 @@ async def test_tag_entity_rollups_return_only_the_highest_spend_tags_and_keep_fu
         )
 
         assert {tag for day in response.results for tag in day.breakdown.entities} == {row.tag for row in tag_spend[:2]}
+
+        uncapped: Final = await get_daily_activity_aggregated(
+            _repository(database), scope, include_entity_breakdown=True, api_key_limit=3
+        )
+        assert {tag for day in uncapped.results for tag in day.breakdown.entities} == {row.tag for row in tag_spend}
         assert isclose(response.metadata.total_spend, sum(row.spend for row in tag_spend), rel_tol=1e-9)
         assert response.metadata.total_api_requests == sum(row.api_requests for row in tag_spend)
 
