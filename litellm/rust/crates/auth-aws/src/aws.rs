@@ -2542,114 +2542,166 @@ region = us-east-1
         ))
     }
 
+    #[derive(Clone, Copy, Debug)]
     enum LookupEnd {
-        Nothing(Error),
-        Outage(Error),
+        EmptyDefaultChain,
+        InstanceMetadataAbsent,
+        RoleSourceFoundNothing,
+        ContainerOutage,
+        InstanceMetadataOutage,
+        UnreachableProfileEndpoint,
+        RoleSourceOutage,
+        StsRefused,
+        StsUnreachable,
     }
 
-    async fn lookup_ends() -> Vec<(ProfileSelection, LookupEnd)> {
-        vec![
-            (
-                ProfileSelection::DefaultChain,
-                LookupEnd::Nothing(empty_default_chain()),
-            ),
-            (
-                ProfileSelection::DefaultChain,
-                LookupEnd::Nothing(instance_metadata_failure(405).await),
-            ),
-            (
-                ProfileSelection::RoleSource,
-                LookupEnd::Nothing(role_source_found_nothing()),
-            ),
-            (
-                ProfileSelection::DefaultChain,
-                LookupEnd::Outage(container_outage()),
-            ),
-            (
-                ProfileSelection::DefaultChain,
-                LookupEnd::Outage(instance_metadata_failure(500).await),
-            ),
-            (
-                ProfileSelection::DefaultChain,
-                LookupEnd::Outage(profile_provider_failure(
-                    CredentialFlow::DefaultChain,
-                    unreachable_endpoint(),
-                )),
-            ),
-            (
-                ProfileSelection::RoleSource,
-                LookupEnd::Outage(role_source_outage()),
-            ),
-            (
-                ProfileSelection::RoleSource,
-                LookupEnd::Outage(sts_refused()),
-            ),
-            (
-                ProfileSelection::RoleSource,
-                LookupEnd::Outage(sts_unreachable()),
-            ),
-        ]
-    }
-
-    async fn named_for_each_lookup_end(
-        call_keys: KeyHalves,
-        environment_keys: KeyHalves,
-        env: &Env,
-        message: &str,
-    ) {
-        for (selection, end) in lookup_ends().await {
-            let (failure, found_nothing) = match end {
-                LookupEnd::Nothing(failure) => (failure, true),
-                LookupEnd::Outage(failure) => (failure, false),
-            };
-            let named = named_credential_failure(
-                failure.clone(),
-                selection,
-                call_keys,
-                environment_keys,
-                &Fs::real(),
-                env,
-            )
-            .await;
-            match found_nothing {
-                true => {
-                    assert_eq!(named.to_string(), message, "{failure}");
-                    assert!(named.is_unusable_caller_credentials());
+    impl LookupEnd {
+        async fn failure(self) -> (ProfileSelection, Error) {
+            match self {
+                Self::EmptyDefaultChain => (ProfileSelection::DefaultChain, empty_default_chain()),
+                Self::InstanceMetadataAbsent => (
+                    ProfileSelection::DefaultChain,
+                    instance_metadata_failure(405).await,
+                ),
+                Self::RoleSourceFoundNothing => {
+                    (ProfileSelection::RoleSource, role_source_found_nothing())
                 }
-                false => assert_eq!(named, failure),
+                Self::ContainerOutage => (ProfileSelection::DefaultChain, container_outage()),
+                Self::InstanceMetadataOutage => (
+                    ProfileSelection::DefaultChain,
+                    instance_metadata_failure(500).await,
+                ),
+                Self::UnreachableProfileEndpoint => (
+                    ProfileSelection::DefaultChain,
+                    profile_provider_failure(CredentialFlow::DefaultChain, unreachable_endpoint()),
+                ),
+                Self::RoleSourceOutage => (ProfileSelection::RoleSource, role_source_outage()),
+                Self::StsRefused => (ProfileSelection::RoleSource, sts_refused()),
+                Self::StsUnreachable => (ProfileSelection::RoleSource, sts_unreachable()),
             }
         }
     }
 
+    async fn named_at(
+        end: LookupEnd,
+        call_keys: KeyHalves,
+        environment_keys: KeyHalves,
+        env: &Env,
+    ) -> (Error, Error) {
+        let (selection, failure) = end.failure().await;
+        let named = named_credential_failure(
+            failure.clone(),
+            selection,
+            call_keys,
+            environment_keys,
+            &Fs::real(),
+            env,
+        )
+        .await;
+        (failure, named)
+    }
+
+    const ENVIRONMENT_ACCESS_KEY_ONLY: KeyHalves = KeyHalves {
+        access_key_id: true,
+        secret_access_key: false,
+    };
+
     #[rstest::rstest]
     #[tokio::test]
-    async fn an_aws_profile_no_file_defines_is_named_only_when_the_lookup_found_nothing(
+    async fn an_aws_profile_no_file_defines_is_named_when_the_lookup_found_nothing(
         profile_dir: tempfile::TempDir,
+        #[values(
+            LookupEnd::EmptyDefaultChain,
+            LookupEnd::InstanceMetadataAbsent,
+            LookupEnd::RoleSourceFoundNothing
+        )]
+        end: LookupEnd,
     ) {
-        named_for_each_lookup_end(
+        let (_, named) = named_at(
+            end,
             NO_KEYS,
             NO_KEYS,
             &profile_env(&profile_dir, Some("absent")),
-            "the AWS profile absent that AWS_PROFILE selects is not in the AWS config or credentials files",
         )
         .await;
+        assert_eq!(
+            named.to_string(),
+            "the AWS profile absent that AWS_PROFILE selects is not in the AWS config or credentials files"
+        );
+        assert!(named.is_unusable_caller_credentials());
     }
 
     #[rstest::rstest]
     #[tokio::test]
-    async fn an_environment_access_key_without_its_secret_is_named_only_when_the_lookup_found_nothing(
+    async fn an_aws_profile_no_file_defines_leaves_an_outage_its_own_error(
         profile_dir: tempfile::TempDir,
+        #[values(
+            LookupEnd::ContainerOutage,
+            LookupEnd::InstanceMetadataOutage,
+            LookupEnd::UnreachableProfileEndpoint,
+            LookupEnd::RoleSourceOutage,
+            LookupEnd::StsRefused,
+            LookupEnd::StsUnreachable
+        )]
+        end: LookupEnd,
     ) {
-        named_for_each_lookup_end(
+        let (failure, named) = named_at(
+            end,
             NO_KEYS,
-            KeyHalves {
-                access_key_id: true,
-                secret_access_key: false,
-            },
-            &profile_env(&profile_dir, None),
-            "the environment sets AWS_ACCESS_KEY_ID without AWS_SECRET_ACCESS_KEY, set both or neither",
+            NO_KEYS,
+            &profile_env(&profile_dir, Some("absent")),
         )
         .await;
+        assert_eq!(named, failure);
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn an_environment_access_key_without_its_secret_is_named_when_the_lookup_found_nothing(
+        profile_dir: tempfile::TempDir,
+        #[values(
+            LookupEnd::EmptyDefaultChain,
+            LookupEnd::InstanceMetadataAbsent,
+            LookupEnd::RoleSourceFoundNothing
+        )]
+        end: LookupEnd,
+    ) {
+        let (_, named) = named_at(
+            end,
+            NO_KEYS,
+            ENVIRONMENT_ACCESS_KEY_ONLY,
+            &profile_env(&profile_dir, None),
+        )
+        .await;
+        assert_eq!(
+            named.to_string(),
+            "the environment sets AWS_ACCESS_KEY_ID without AWS_SECRET_ACCESS_KEY, set both or neither"
+        );
+        assert!(named.is_unusable_caller_credentials());
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn an_environment_access_key_without_its_secret_leaves_an_outage_its_own_error(
+        profile_dir: tempfile::TempDir,
+        #[values(
+            LookupEnd::ContainerOutage,
+            LookupEnd::InstanceMetadataOutage,
+            LookupEnd::UnreachableProfileEndpoint,
+            LookupEnd::RoleSourceOutage,
+            LookupEnd::StsRefused,
+            LookupEnd::StsUnreachable
+        )]
+        end: LookupEnd,
+    ) {
+        let (failure, named) = named_at(
+            end,
+            NO_KEYS,
+            ENVIRONMENT_ACCESS_KEY_ONLY,
+            &profile_env(&profile_dir, None),
+        )
+        .await;
+        assert_eq!(named, failure);
     }
 
     #[rstest::rstest]
@@ -2662,22 +2714,57 @@ region = us-east-1
         "this call's AWS settings give a secret access key without an access key ID, set both or neither"
     )]
     #[tokio::test]
-    async fn half_a_key_pair_the_call_set_is_named_only_when_the_lookup_found_nothing(
+    async fn half_a_key_pair_the_call_set_is_named_when_the_lookup_found_nothing(
         profile_dir: tempfile::TempDir,
         #[case] call_keys: KeyHalves,
         #[case] message: &str,
         #[values(None, Some("absent"))] aws_profile: Option<&str>,
+        #[values(
+            LookupEnd::EmptyDefaultChain,
+            LookupEnd::InstanceMetadataAbsent,
+            LookupEnd::RoleSourceFoundNothing
+        )]
+        end: LookupEnd,
     ) {
-        named_for_each_lookup_end(
+        let (_, named) = named_at(
+            end,
             call_keys,
-            KeyHalves {
-                access_key_id: true,
-                secret_access_key: false,
-            },
+            ENVIRONMENT_ACCESS_KEY_ONLY,
             &profile_env(&profile_dir, aws_profile),
-            message,
         )
         .await;
+        assert_eq!(named.to_string(), message);
+        assert!(named.is_unusable_caller_credentials());
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn half_a_key_pair_the_call_set_leaves_an_outage_its_own_error(
+        profile_dir: tempfile::TempDir,
+        #[values(
+            KeyHalves { access_key_id: true, secret_access_key: false },
+            KeyHalves { access_key_id: false, secret_access_key: true }
+        )]
+        call_keys: KeyHalves,
+        #[values(None, Some("absent"))] aws_profile: Option<&str>,
+        #[values(
+            LookupEnd::ContainerOutage,
+            LookupEnd::InstanceMetadataOutage,
+            LookupEnd::UnreachableProfileEndpoint,
+            LookupEnd::RoleSourceOutage,
+            LookupEnd::StsRefused,
+            LookupEnd::StsUnreachable
+        )]
+        end: LookupEnd,
+    ) {
+        let (failure, named) = named_at(
+            end,
+            call_keys,
+            ENVIRONMENT_ACCESS_KEY_ONLY,
+            &profile_env(&profile_dir, aws_profile),
+        )
+        .await;
+        assert_eq!(named, failure);
     }
 
     #[rstest::rstest]
