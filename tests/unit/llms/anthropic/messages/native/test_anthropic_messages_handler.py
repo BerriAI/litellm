@@ -895,19 +895,27 @@ def _weather_round(*thinking: dict[str, object]) -> list[dict[str, object]]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "unsigned",
+    ("unsigned", "api_base"),
     [
-        pytest.param({"type": "thinking", "thinking": "Look up Paris.", "signature": ""}, id="empty-signature"),
-        pytest.param({"type": "thinking", "thinking": "Look up Paris."}, id="no-signature"),
         pytest.param(
-            {"type": "thinking", "thinking": "Look up Paris.", "signature": "c5" * 32}, id="minimax-hex-digest"
+            {"type": "thinking", "thinking": "Look up Paris.", "signature": ""},
+            "http://gateway.test",
+            id="empty-signature",
+        ),
+        pytest.param({"type": "thinking", "thinking": "Look up Paris."}, "http://gateway.test", id="no-signature"),
+        pytest.param(
+            {"type": "thinking", "thinking": "Look up Paris.", "signature": "c5" * 32},
+            "https://api.anthropic.com",
+            id="minimax-hex-digest",
         ),
         pytest.param(
             {"type": "thinking", "thinking": "Look up Paris.", "signature": str(uuid.uuid5(uuid.NAMESPACE_DNS, "x"))},
+            "https://api.anthropic.com",
             id="deepseek-uuid",
         ),
         pytest.param(
             {"type": "thinking", "thinking": "Look up Paris.", "signature": MISTRAL_THINKING_SIGNATURE},
+            "https://api.anthropic.com",
             id="mistral-placeholder",
         ),
     ],
@@ -920,11 +928,11 @@ def _weather_round(*thinking: dict[str, object]) -> list[dict[str, object]]:
     ],
 )
 async def test_a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_once_more_without_thinking(
-    monkeypatch: pytest.MonkeyPatch, unsigned: dict[str, object], prefill: list[dict[str, object]]
+    monkeypatch: pytest.MonkeyPatch, unsigned: dict[str, object], api_base: str, prefill: list[dict[str, object]]
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     with respx.mock(assert_all_called=True) as upstream:
-        route: Final = upstream.post("http://gateway.test/v1/messages").mock(
+        route: Final = upstream.post(f"{api_base}/v1/messages").mock(
             side_effect=[
                 _anthropic_rejection(_MUST_START_WITH_THINKING_REJECTION),
                 httpx.Response(200, json=_ANTHROPIC_MESSAGE),
@@ -934,7 +942,7 @@ async def test_a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_o
             max_tokens=4096,
             messages=[*_weather_round(unsigned), *prefill],
             model="anthropic/claude-opus-4-1",
-            api_base="http://gateway.test",
+            api_base=api_base,
             api_key="<API_KEY>",
             thinking=_THINKING_ON,
         )
