@@ -9,6 +9,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.llms.anthropic.messages.deferred_tools import usable_deferred_tools_mode
 from litellm.llms.anthropic.messages.native import handler as main
 from litellm.llms.anthropic.messages.native.utils import provider_messages_config
+from litellm.llms.claude_subscription_preference import subscription_with_api_key
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.rust_bridge import catalog, detectors
 from litellm.rust_bridge.catalog import Feature, Route, RouteContext, Target
@@ -257,6 +258,48 @@ def _positionals_as_keywords(
     return (), {**legacy.bind_partial(*args).arguments, **kwargs}
 
 
+def _subscription_credentials(request: Mapping[str, object], *, refused_by_logged_call: bool) -> Mapping[str, object]:
+    if not request.get("litellm_credential_name") and request.get("anthropic_auth_type") is None:
+        return request
+    from litellm.litellm_core_utils.core_helpers import as_str_mapping
+    from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_headers
+    from litellm.llms.claude_subscription import (
+        subscription_token,
+        subscription_url,
+        validate_anthropic_auth_type,
+        with_subscription_billing_attribution,
+    )
+    from litellm.utils import with_named_credential
+
+    try:
+        params: Final = with_named_credential(request) if request.get("litellm_credential_name") else request
+    except BadRequestError:
+        if not refused_by_logged_call:
+            raise
+        # An unavailable named credential is left for the logged call to refuse, so the failure is recorded
+        return request
+    mode: Final = params.get("anthropic_auth_type")
+    if mode is None:
+        return request
+    model: Final = str(params.get("model"))
+    _, provider = _resolved_model(model, optional_str(params.get("custom_llm_provider")))
+    validate_anthropic_auth_type(mode, model, provider)
+    if mode != "claude_subscription":
+        return request
+    return {
+        **request,
+        "anthropic_auth_type": "claude_subscription",
+        "api_base": subscription_url(optional_str(params.get("api_base")), model),
+        "api_key": subscription_token(optional_str(params.get("api_key")), model),
+        "system": with_subscription_billing_attribution(params.get("system")),
+        **{
+            key: oauth_credential_free_headers(as_str_mapping(params.get(key)))
+            for key in ("headers", "extra_headers")
+            if key in params
+        },
+    }
+
+
 def anthropic_messages_handler(
     *args: object,
     **kwargs: object,  # kwargs-ok: preserve the public Anthropic Messages call shape
@@ -265,25 +308,35 @@ def anthropic_messages_handler(
         return anthropic_messages(**_FLAG.keywords(args, kwargs))
     apply_best_effort_alias(kwargs)
     call_args, call_kwargs = _positionals_as_keywords(_MESSAGES, args, _FLAG.dropped(kwargs))
-    return _DISPATCH.run(
-        call_args,
-        call_kwargs,
-        python=_python_messages_handler,
-        binding=NATIVE_MESSAGES,
-        native=native_call_hook,
-    )
+
+    def dispatched(request: Mapping[str, object]) -> MessagesResult | Coroutine[object, object, MessagesResult]:
+        return _DISPATCH.run(
+            call_args,
+            _subscription_credentials(request, refused_by_logged_call=False),
+            python=_python_messages_handler,
+            binding=NATIVE_MESSAGES,
+            native=native_call_hook,
+        )
+
+    subscription_first: Final = subscription_with_api_key(call_kwargs, call_kwargs.get("model"))
+    return dispatched(call_kwargs) if subscription_first is None else subscription_first.run(dispatched)
 
 
 async def anthropic_messages(*args: object, **kwargs: object) -> MessagesResult:  # kwargs-ok: public call shape
     apply_best_effort_alias(kwargs)
     call_args, call_kwargs = _positionals_as_keywords(_AMESSAGES, args, _FLAG.dropped(kwargs))
-    return await _ADISPATCH.arun(
-        call_args,
-        call_kwargs,
-        python=_python_anthropic_messages,
-        binding=NATIVE_AMESSAGES,
-        native=native_acall_hook,
-    )
+
+    async def dispatched(request: Mapping[str, object]) -> MessagesResult:
+        return await _ADISPATCH.arun(
+            call_args,
+            _subscription_credentials(request, refused_by_logged_call=True),
+            python=_python_anthropic_messages,
+            binding=NATIVE_AMESSAGES,
+            native=native_acall_hook,
+        )
+
+    subscription_first: Final = subscription_with_api_key(call_kwargs, call_kwargs.get("model"))
+    return await (dispatched(call_kwargs) if subscription_first is None else subscription_first.arun(dispatched))
 
 
 anthropic_messages_handler.__doc__ = _PYTHON_MESSAGES.__doc__

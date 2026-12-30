@@ -11,11 +11,16 @@ If given, generate a unique model_id for the deployment.
 Ensures cooldowns are applied correctly.
 """
 
+import re
 from collections.abc import Mapping, MutableMapping
+from types import MappingProxyType
 from typing import Final, cast  # noqa: TID251  # narrows the untyped request dict for mutation
+
+from pydantic import TypeAdapter
 
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, sends_api_key_secret_reference
+from litellm.types.router import CredentialLiteLLMParams
 from litellm.types.utils import LlmProviders, server_owned_wif_litellm_params
 
 clientside_credential_keys: Final = ["api_key", "api_base", "base_url"]
@@ -70,6 +75,7 @@ def _admin_config_fields_to_clear_on_base_override() -> list[str]:
         # ``api_base`` for the same reason as the OCI entries above.
         "nvcf_function_id",
         "use_ssl",
+        "gigachat_access_token",
         # Server-owned federation and OAuth token-exchange fields, restated here from
         # server_owned_wif_litellm_params the same way azure_ad_token above is restated
         # despite also being declared on CredentialLiteLLMParams (hence covered by
@@ -89,7 +95,109 @@ def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:
     """
     Check if the credential is a clientside credential.
     """
-    return any(key in request_kwargs for key in clientside_credential_keys)
+    return any(not is_blank_credential(request_kwargs.get(key)) for key in clientside_credential_keys)
+
+
+AWS_CREDENTIAL_KEYS: Final = frozenset(
+    field for field in CredentialLiteLLMParams.model_fields if field.startswith(("aws_", "s3_"))
+)
+CONFIGURABLE_CREDENTIAL_KEYS: Final = (
+    *clientside_credential_keys,
+    "litellm_credential_name",
+    "organization",
+    *AWS_CREDENTIAL_KEYS,
+)
+_AWS_IDENTITY_KEYS_A_CALLER_KEY_PAIR_CLEARS: Final = frozenset(
+    (
+        "aws_session_token",
+        "aws_session_name",
+        "aws_profile_name",
+        "aws_role_name",
+        "aws_web_identity_token",
+        "aws_external_id",
+        "aws_session_tags",
+    )
+)
+_ENDPOINT_KEYS: Final = ("api_base", "base_url")
+
+
+def is_blank_credential(value: object) -> bool:
+    return value is None or value == ""
+
+
+def is_blank_configurable_credential(key: str, value: object) -> bool:
+    return key in CONFIGURABLE_CREDENTIAL_KEYS and is_blank_credential(value)
+
+
+def is_whitespace_only(value: object) -> bool:
+    return isinstance(value, str) and value != "" and not value.strip()
+
+
+def is_credential_string(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _named_credential_values(
+    request: Mapping[str, object], configured: tuple[Mapping[str, object], ...]
+) -> Mapping[str, object]:
+    names: Final = (
+        request.get("litellm_credential_name"),
+        *(params.get("litellm_credential_name") for params in configured),
+    )
+    name: Final = next((name for name in names if isinstance(name, str) and not is_blank_credential(name)), None)
+    credential: Final = CredentialAccessor.find_credential(name) if name is not None else None
+    return credential.credential_values if credential is not None else MappingProxyType({})
+
+
+def blank_request_credentials_over_configured(
+    request: Mapping[str, object], *configured: Mapping[str, object]
+) -> frozenset[str]:
+    blank: Final = tuple(
+        key for key in CONFIGURABLE_CREDENTIAL_KEYS if key in request and is_blank_credential(request[key])
+    )
+    if not blank:
+        return frozenset()
+    caller_sends_key_pair: Final = _sends_aws_key_pair(request)
+    return frozenset(
+        key
+        for key in blank
+        if not (caller_sends_key_pair and key in _AWS_IDENTITY_KEYS_A_CALLER_KEY_PAIR_CLEARS)
+        and configures_credential(key, request, *configured)
+    )
+
+
+def aws_identity_fields_a_caller_key_pair_clears(request: Mapping[str, object]) -> frozenset[str]:
+    if not _sends_aws_key_pair(request):
+        return frozenset()
+    return frozenset(
+        key
+        for key in _AWS_IDENTITY_KEYS_A_CALLER_KEY_PAIR_CLEARS
+        if key in request and is_blank_credential(request[key])
+    )
+
+
+def _sends_aws_key_pair(request: Mapping[str, object]) -> bool:
+    return not is_blank_credential(request.get("aws_access_key_id")) and not is_blank_credential(
+        request.get("aws_secret_access_key")
+    )
+
+
+def configures_credential(key: str, request: Mapping[str, object], *configured: Mapping[str, object]) -> bool:
+    sources: Final = (*configured, _named_credential_values(request, configured))
+    return any(_sets(source, key) for source in sources)
+
+
+def _sets(params: Mapping[str, object], key: str) -> bool:
+    names: Final = _ENDPOINT_KEYS if key in _ENDPOINT_KEYS else (key,)
+    return any(params.get(name) is not None for name in names)
+
+
+def uses_claude_subscription(params: Mapping[str, object]) -> bool:
+    if params.get("anthropic_auth_type") == "claude_subscription":
+        return True
+    name: Final = params.get("litellm_credential_name")
+    stored: Final = CredentialAccessor.find_credential(name) if isinstance(name, str) and name else None
+    return stored is not None and stored.credential_values.get("anthropic_auth_type") == "claude_subscription"
 
 
 def _uses_provider_oauth(params: Mapping[str, object]) -> bool:
@@ -98,6 +206,33 @@ def _uses_provider_oauth(params: Mapping[str, object]) -> bool:
     name: Final = params.get("litellm_credential_name")
     credential: Final = CredentialAccessor.find_credential(name) if isinstance(name, str) and name else None
     return credential is not None and credential.credential_values.get("oauth_client_credentials") is True
+
+
+_ENDPOINT_PINS: Final[TypeAdapter[tuple[str | Mapping[str, str], ...] | None]] = TypeAdapter(
+    tuple[str | Mapping[str, str], ...] | None
+)
+
+
+def _admin_pins_endpoint(litellm_params: Mapping[str, object], endpoint: str) -> bool:
+    pins: Final = _ENDPOINT_PINS.validate_python(litellm_params.get("configurable_clientside_auth_params"))
+    patterns: Final = (pin.get("api_base") for pin in pins or () if isinstance(pin, Mapping))
+    return any(pattern is not None and (re.match(pattern, endpoint) or pattern == endpoint) for pattern in patterns)
+
+
+def _request_chooses_endpoint(litellm_params: Mapping[str, object], key: str, endpoint: object) -> bool:
+    if is_blank_credential(endpoint) or endpoint in (litellm_params.get("api_base"), litellm_params.get("base_url")):
+        return False
+    return not (key == "api_base" and isinstance(endpoint, str) and _admin_pins_endpoint(litellm_params, endpoint))
+
+
+def _sends_pinned_gigachat_token_to_request_endpoint(
+    litellm_params: Mapping[str, object], request_kwargs: Mapping[str, object]
+) -> bool:
+    return (
+        not is_credential_string(request_kwargs.get("gigachat_access_token"))
+        and configures_credential("gigachat_access_token", request_kwargs, litellm_params)
+        and any(_request_chooses_endpoint(litellm_params, key, request_kwargs.get(key)) for key in _ENDPOINT_KEYS)
+    )
 
 
 def get_dynamic_litellm_params(litellm_params: dict, request_kwargs: Mapping[str, object]) -> dict[str, object]:
@@ -127,6 +262,12 @@ def get_dynamic_litellm_params(litellm_params: dict, request_kwargs: Mapping[str
                 llm_provider=LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value,
                 model=model if isinstance(model, str) else None,
             )
+    if is_clientside_credential(request_kwargs) and uses_claude_subscription(app_params):
+        raise BadRequestError(
+            message="Claude subscriptions do not accept credential or endpoint overrides.",
+            llm_provider="anthropic",
+            model=None,
+        )
     if is_clientside_credential(request_kwargs) and _uses_provider_oauth(app_params):
         raise BadRequestError(
             message="OAuth client credentials deployments do not accept client-side credential or endpoint overrides.",
@@ -137,6 +278,15 @@ def get_dynamic_litellm_params(litellm_params: dict, request_kwargs: Mapping[str
         raise BadRequestError(
             message="GitHub App deployments do not accept client-side credential or endpoint overrides.",
             llm_provider="github_copilot",
+            model=None,
+        )
+    if _sends_pinned_gigachat_token_to_request_endpoint(app_params, request_kwargs):
+        raise BadRequestError(
+            message=(
+                "This GigaChat deployment uses its own gigachat_access_token, so a request that sets its own "
+                "api_base or base_url must also send its own gigachat_access_token."
+            ),
+            llm_provider=LlmProviders.GIGACHAT.value,
             model=None,
         )
 

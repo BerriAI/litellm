@@ -1,17 +1,27 @@
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from threading import Event
+from functools import partial
+from threading import Event, Thread, current_thread
 from typing import Final
 
 import pytest
 import time_machine
 
 import litellm
+from litellm.constants import RUNTIME_MODEL_INFO_LATE_ANSWER_MAX_RUNNING
 from litellm.cost.dispatch import cost_per_token
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
-from litellm.litellm_core_utils.model_cost_table import VersionCached, changed_in_place, publish, write
+from litellm.litellm_core_utils.model_cost_table import (
+    AnsweredLate,
+    FailedLookup,
+    LookupUnanswered,
+    VersionCached,
+    changed_in_place,
+    publish,
+    write,
+)
 from litellm.types.utils import CompletionTokensDetailsWrapper, Usage
 
 pytestmark = pytest.mark.usefixtures("local_model_cost_map")
@@ -867,3 +877,144 @@ def test_clearing_cache_prevents_an_older_lookup_from_serving_later_reads() -> N
 
     assert cached() == 2000
     assert cached() == 2000
+
+
+def test_a_lookup_answered_after_its_caller_stopped_waiting_replaces_the_failure_kept_for_it() -> None:
+    answered: Final = Event()
+    sent: Final = list[str]()
+
+    def ask(server: str) -> int:
+        sent.append(server)
+        assert answered.wait(timeout=30), "Lookup was not released"
+        return 4096
+
+    with ThreadPoolExecutor(max_workers=1) as slow_lookups:
+        lookups: Final = AnsweredLate[int](0.0, slow_lookups)
+
+        def limit(server: str) -> int | None | FailedLookup[int | None]:
+            try:
+                return lookups.result(server, lambda: ask(server))
+            except LookupUnanswered:
+                return FailedLookup(None)
+
+        cached: Final = VersionCached(limit)
+        try:
+            while_unanswered: Final = (cached("slow"), cached("slow"))
+        finally:
+            answered.set()
+
+    assert (while_unanswered, cached("slow"), cached("slow"), sent) == ((None, None), 4096, 4096, ["slow"])
+
+
+def test_a_lookup_that_fails_after_its_caller_stopped_waiting_is_not_asked_again_inside_the_retry_pause() -> None:
+    answered: Final = Event()
+    sent: Final = list[str]()
+
+    def ask(server: str) -> FailedLookup[None]:
+        sent.append(server)
+        assert answered.wait(timeout=30), "Lookup was not released"
+        return FailedLookup(None)
+
+    with ThreadPoolExecutor(max_workers=1) as slow_lookups:
+        lookups: Final = AnsweredLate[FailedLookup[None]](0.0, slow_lookups)
+
+        def limit(server: str) -> FailedLookup[None]:
+            try:
+                return lookups.result(server, lambda: ask(server))
+            except LookupUnanswered:
+                return FailedLookup(None)
+
+        cached: Final = VersionCached(limit)
+        try:
+            while_unanswered: Final = cached("slow")
+        finally:
+            answered.set()
+
+    assert (while_unanswered, cached("slow"), sent) == (None, None, ["slow"])
+
+
+def test_a_lookup_sent_before_the_cache_was_cleared_does_not_answer_a_call_made_after_it() -> None:
+    answered: Final = Event()
+    limits: Final = iter((4096, 8192))
+    sent: Final = list[int]()
+
+    def ask() -> int:
+        limit: Final = next(limits)
+        sent.append(limit)
+        assert answered.wait(timeout=30), "Lookup was not released"
+        return limit
+
+    with ThreadPoolExecutor(max_workers=1) as slow_lookups:
+        lookups: Final = AnsweredLate[int](0.0, slow_lookups)
+        try:
+            with pytest.raises(LookupUnanswered):
+                lookups.result("slow", ask)
+            VersionCached(ask).cache_clear()
+        finally:
+            answered.set()
+        slow_lookups.submit(lambda: None).result(timeout=30)
+        try:
+            after_the_clear: Final = lookups.result("slow", ask)
+        except LookupUnanswered:
+            after_the_clear = None  # rebind-ok: the second lookup may not have answered yet
+
+    assert after_the_clear in (None, 8192)
+    assert sent == [4096, 8192]
+
+
+def _unanswered(lookups: AnsweredLate[int], key: str, ask: Callable[[], int]) -> bool:
+    try:
+        lookups.result(key, ask)
+    except LookupUnanswered:
+        return True
+    return False
+
+
+def test_lookups_a_server_never_answers_do_not_hold_back_a_lookup_another_server_answers() -> None:
+    answered: Final = Event()
+
+    def never_answered() -> int:
+        assert answered.wait(timeout=60), "Lookup was not released"
+        return 0
+
+    try:
+        unanswered: Final = [_unanswered(AnsweredLate[int](0.0), f"silent-{i}", never_answered) for i in range(40)]
+        limit: Final = AnsweredLate[int](30.0).result("answers", lambda: 4096)
+    finally:
+        answered.set()
+
+    assert (unanswered, limit) == ([True] * 40, 4096)
+
+
+def test_a_lookup_that_cannot_be_sent_is_unanswered_instead_of_an_error() -> None:
+    stopped: Final = ThreadPoolExecutor(max_workers=1)
+    stopped.shutdown()
+
+    with pytest.raises(LookupUnanswered):
+        AnsweredLate[int](30.0, stopped).result("slow", lambda: 4096)
+
+
+def test_more_unanswered_lookups_than_the_limit_are_unanswered_without_being_sent() -> None:
+    answered: Final = Event()
+    keys: Final = [f"silent-{i}" for i in range(RUNTIME_MODEL_INFO_LATE_ANSWER_MAX_RUNNING)]
+    started: Final = {key: Event() for key in (*keys, "one-more")}
+    # Written by each lookup's own thread: only the thread can say it ran, and the test joins it before returning
+    sent: Final = dict[str, Thread]()
+
+    def never_answered(key: str) -> int:
+        sent[key] = current_thread()
+        started[key].set()
+        assert answered.wait(timeout=60), "Lookup was not released"
+        return 0
+
+    lookups: Final = AnsweredLate[int](0.0)
+    try:
+        unanswered: Final = [_unanswered(lookups, key, partial(never_answered, key)) for key in keys]
+        all_sent: Final = [started[key].wait(timeout=60) for key in keys]
+        over_the_limit: Final = _unanswered(AnsweredLate[int](30.0), "one-more", partial(never_answered, "one-more"))
+    finally:
+        answered.set()
+        for thread in list(sent.values()):
+            thread.join()
+
+    assert (all(unanswered), all(all_sent), over_the_limit, sorted(sent)) == (True, True, True, sorted(keys))

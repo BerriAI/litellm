@@ -37,6 +37,7 @@ const EXPIRY_BUFFER: Duration = Duration::from_secs(60);
 /// Container providers such as EKS Pod Identity keep serving the same credentials until shortly
 /// before they expire, so asking on every request in that window only adds load.
 const NEAR_EXPIRY_RECHECK: Duration = Duration::from_secs(5);
+const LONG_TERM_ACCESS_KEY_ID_PREFIX: &str = "AKIA";
 
 pub type WebIdentityTokenFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<SecretValue>, litellm_error::Source>> + Send + 'a>>;
@@ -234,16 +235,23 @@ pub struct AwsAuthConfig {
 
 impl AwsAuthConfig {
     fn with_environment(self, env_lookup: &(dyn Fn(&str) -> Option<String> + Sync)) -> Self {
+        let access_key_id = self
+            .access_key_id
+            .or_else(|| env_lookup(AWS_ACCESS_KEY_ID).map(SecretValue::new));
+        let secret_access_key = self
+            .secret_access_key
+            .or_else(|| env_lookup(AWS_SECRET_ACCESS_KEY).map(SecretValue::new));
+        let session_token = self.session_token.or_else(|| {
+            env_session_token_for_key_pair(
+                access_key_id.as_ref(),
+                secret_access_key.as_ref(),
+                env_lookup,
+            )
+        });
         Self {
-            access_key_id: self
-                .access_key_id
-                .or_else(|| env_lookup(AWS_ACCESS_KEY_ID).map(SecretValue::new)),
-            secret_access_key: self
-                .secret_access_key
-                .or_else(|| env_lookup(AWS_SECRET_ACCESS_KEY).map(SecretValue::new)),
-            session_token: self
-                .session_token
-                .or_else(|| env_lookup(AWS_SESSION_TOKEN).map(SecretValue::new)),
+            access_key_id,
+            secret_access_key,
+            session_token,
             region_name: self.region_name.or_else(|| env_lookup(AWS_REGION_NAME)),
             session_name: self.session_name.or_else(|| env_lookup(AWS_SESSION_NAME)),
             profile_name: self.profile_name.or_else(|| env_lookup(AWS_PROFILE_NAME)),
@@ -293,7 +301,7 @@ pub enum AwsAuthFlow {
     SessionToken {
         access_key_id: SecretValue,
         secret_access_key: SecretValue,
-        session_token: SecretValue,
+        session_token: Option<SecretValue>,
     },
     StaticKeys {
         access_key_id: SecretValue,
@@ -346,6 +354,8 @@ pub fn classify_auth(
         .filter(|token_file| !token_file.is_empty())
         .and_then(|token_file| Some((env_lookup(AWS_ROLE_ARN)?, token_file)));
     let (web_identity_role, web_identity_token_file) = web_identity.unzip();
+    let session_token_set =
+        config.session_token.is_some() || env_lookup(AWS_SESSION_TOKEN).is_some();
     let config = config.with_environment(env_lookup);
     let sts_region = config.sts_region(env_lookup);
     if let (Some(token), Some(role), Some(session_name)) = (
@@ -372,15 +382,16 @@ pub fn classify_auth(
     if let Some(name) = config.profile_name {
         return AwsAuthFlow::Profile { name };
     }
-    if let (Some(access_key_id), Some(secret_access_key), Some(session_token)) = (
-        config.access_key_id.clone(),
-        config.secret_access_key.clone(),
-        config.session_token,
-    ) {
+    if session_token_set
+        && let (Some(access_key_id), Some(secret_access_key)) = (
+            config.access_key_id.clone(),
+            config.secret_access_key.clone(),
+        )
+    {
         return AwsAuthFlow::SessionToken {
             access_key_id,
             secret_access_key,
-            session_token,
+            session_token: config.session_token,
         };
     }
     if let (Some(access_key_id), Some(secret_access_key), Some(region_name)) = (
@@ -582,7 +593,7 @@ async fn build_provider(
         } => Ok(SharedCredentialsProvider::new(Credentials::new(
             access_key_id.expose(),
             secret_access_key.expose(),
-            Some(session_token.expose().to_owned()),
+            session_token.map(|token| token.expose().to_owned()),
             None,
             "litellm-static-session",
         ))),
@@ -633,7 +644,10 @@ async fn build_provider(
                     .session_tags
                     .as_ref()
                     .is_some_and(|tags| !tags.is_empty());
-            if !attributed && running_as.is_target(web_identity_role.as_deref()).await {
+            if !attributed
+                && session_name.is_none()
+                && running_as.is_target(web_identity_role.as_deref()).await
+            {
                 return Ok(loader.ambient().await);
             }
             let sdk_config = loader.sts_config(&resolved, sts_region).await;
@@ -643,14 +657,19 @@ async fn build_provider(
                 &resolved.access_key_id,
                 &resolved.secret_access_key,
             ) {
-                return Ok(SharedCredentialsProvider::new(IrsaCrossAccount {
-                    sdk_config,
-                    token_file,
-                    irsa_role: irsa_role.clone(),
-                    role,
-                    session_name,
-                    external_id: resolved.external_id,
-                    session_tags: resolved.session_tags,
+                let same_role = same_role_arns(&role, irsa_role);
+                return Ok(SharedCredentialsProvider::new(AssumedRole {
+                    provider: SharedCredentialsProvider::new(IrsaCrossAccount {
+                        sdk_config,
+                        token_file,
+                        irsa_role: irsa_role.clone(),
+                        role,
+                        session_name,
+                        external_id: resolved.external_id,
+                        session_tags: resolved.session_tags,
+                    }),
+                    fallback: (same_role && !attributed).then_some(running_as),
+                    web_identity_role: web_identity_role.clone(),
                 }));
             }
             let builder = aws_config::sts::AssumeRoleProvider::builder(role)
@@ -664,8 +683,11 @@ async fn build_provider(
                 None => builder,
             };
             Ok(SharedCredentialsProvider::new(AssumedRole {
-                provider: builder.configure(&sdk_config).build().await,
+                provider: SharedCredentialsProvider::new(
+                    builder.configure(&sdk_config).build().await,
+                ),
                 fallback: (web_identity_role.is_none() && !attributed).then_some(running_as),
+                web_identity_role: None,
             }))
         }
         AwsAuthFlow::WebIdentity {
@@ -724,10 +746,13 @@ impl RunningAs {
     }
 }
 
+/// An AssumeRole provider that, when STS denies a role the gateway already runs as and nothing
+/// requires the session to be attributed, signs with the ambient credentials instead.
 #[derive(Debug)]
 struct AssumedRole {
-    provider: aws_config::sts::AssumeRoleProvider,
+    provider: SharedCredentialsProvider,
     fallback: Option<RunningAs>,
+    web_identity_role: Option<String>,
 }
 
 impl ProvideCredentials for AssumedRole {
@@ -745,8 +770,14 @@ impl ProvideCredentials for AssumedRole {
             match &self.fallback {
                 Some(running_as)
                     if format!("{error:?}").contains("AccessDenied")
-                        && running_as.is_target(None).await =>
+                        && running_as
+                            .is_target(self.web_identity_role.as_deref())
+                            .await =>
                 {
+                    tracing::warn!(
+                        role = %running_as.role,
+                        "AssumeRole was denied for the role the gateway already runs as, so the request is signed with the ambient credentials"
+                    );
                     running_as
                         .loader
                         .ambient()
@@ -1169,16 +1200,54 @@ fn lookup_setting(
         .or_else(|| spec.env.iter().find_map(|name| env_lookup(name)))
 }
 
+fn env_session_token_for_key_pair(
+    access_key_id: Option<&SecretValue>,
+    secret_access_key: Option<&SecretValue>,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<SecretValue> {
+    if access_key_id.is_some_and(|key| key.expose().starts_with(LONG_TERM_ACCESS_KEY_ID_PREFIX)) {
+        return None;
+    }
+    let belongs_to_the_pair = env_lookup(AWS_ACCESS_KEY_ID)
+        .filter(|key| !key.is_empty())
+        .is_none_or(|env_access_key_id| {
+            access_key_id.map(SecretValue::expose) == Some(env_access_key_id.as_str())
+                && env_lookup(AWS_SECRET_ACCESS_KEY)
+                    .filter(|secret| !secret.is_empty())
+                    .is_none_or(|env_secret_access_key| {
+                        secret_access_key.map(SecretValue::expose)
+                            == Some(env_secret_access_key.as_str())
+                    })
+        });
+    belongs_to_the_pair
+        .then(|| env_lookup(AWS_SESSION_TOKEN).map(SecretValue::new))
+        .flatten()
+}
+
 pub fn aws_auth_config(
     params: &AwsParams,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> AwsAuthConfig {
     let secret = |spec: &ParamSpec| lookup_setting(params, spec, env_lookup).map(SecretValue::new);
     let setting = |spec: &ParamSpec| lookup_setting(params, spec, env_lookup);
+    let access_key_id = secret(&AwsParams::ACCESS_KEY_ID);
+    let secret_access_key = secret(&AwsParams::SECRET_ACCESS_KEY);
+    let session_token = AwsParams::SESSION_TOKEN
+        .wire
+        .iter()
+        .find_map(|name| params.get(name))
+        .map(SecretValue::new)
+        .or_else(|| {
+            env_session_token_for_key_pair(
+                access_key_id.as_ref(),
+                secret_access_key.as_ref(),
+                env_lookup,
+            )
+        });
     AwsAuthConfig {
-        access_key_id: secret(&AwsParams::ACCESS_KEY_ID),
-        secret_access_key: secret(&AwsParams::SECRET_ACCESS_KEY),
-        session_token: secret(&AwsParams::SESSION_TOKEN),
+        access_key_id,
+        secret_access_key,
+        session_token,
         region_name: setting(&AwsParams::REGION),
         session_name: setting(&AwsParams::SESSION_NAME),
         profile_name: setting(&AwsParams::PROFILE_NAME),
@@ -2033,7 +2102,7 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::session(AwsAuthFlow::SessionToken { access_key_id: "credential-value".into(), secret_access_key: "credential-value".into(), session_token: "credential-value".into() })]
+    #[case::session(AwsAuthFlow::SessionToken { access_key_id: "credential-value".into(), secret_access_key: "credential-value".into(), session_token: Some("credential-value".into()) })]
     #[case::static_keys(AwsAuthFlow::StaticKeys { access_key_id: "credential-value".into(), secret_access_key: "credential-value".into(), region_name: "region".into() })]
     #[case::web_identity(AwsAuthFlow::WebIdentity { token: "credential-value".into(), role: "role".into(), session_name: "session".into(), sts_region: None })]
     fn auth_flow_debug_never_discloses_credentials(#[case] flow: AwsAuthFlow) {
@@ -2231,6 +2300,7 @@ mod tests {
     struct StsRequest {
         host: String,
         authorization: Option<String>,
+        security_token: Option<String>,
         form: std::collections::BTreeMap<String, String>,
     }
 
@@ -2303,6 +2373,10 @@ mod tests {
                     .unwrap()
                     .to_string(),
                 authorization: request.headers().get("authorization").map(str::to_string),
+                security_token: request
+                    .headers()
+                    .get("x-amz-security-token")
+                    .map(str::to_string),
                 form: url::form_urlencoded::parse(request.body().bytes().unwrap_or_default())
                     .into_owned()
                     .collect(),
@@ -2443,6 +2517,55 @@ mod tests {
         );
     }
 
+    const TEMPORARY_ENVIRONMENT_CREDENTIALS: &[(&str, &str)] = &[
+        (AWS_ACCESS_KEY_ID, "ambient-access"),
+        (AWS_SECRET_ACCESS_KEY, "ambient-secret"),
+        (AWS_SESSION_TOKEN, "ambient-token"),
+    ];
+
+    #[rstest::rstest]
+    #[case::params_keys(Some(("source-access", "source-secret")), "source-access", None)]
+    #[case::params_keys_naming_the_environment_pair(
+        Some(("ambient-access", "ambient-secret")),
+        "ambient-access",
+        Some("ambient-token")
+    )]
+    #[case::environment_keys(None, "ambient-access", Some("ambient-token"))]
+    #[tokio::test]
+    async fn a_role_source_signs_assume_role_with_only_the_session_token_of_its_keys(
+        #[case] keys: Option<(&str, &str)>,
+        #[case] signing_key: &str,
+        #[case] expected_session_token: Option<&str>,
+    ) {
+        let sts = Sts::default();
+        let environment = lookup(TEMPORARY_ENVIRONMENT_CREDENTIALS);
+        let params = AwsParams {
+            aws_access_key_id: keys.map(|(key, _)| key.to_string()),
+            aws_secret_access_key: keys.map(|(_, secret)| secret.to_string()),
+            aws_role_name: Some(TARGET_ROLE.into()),
+            ..AwsParams::default()
+        };
+
+        AwsCredentialSource::from_params(&params, &environment)
+            .resolve(
+                &sts_service(&sts, None),
+                "us-east-1",
+                BEDROCK_SERVICE,
+                &environment,
+            )
+            .await
+            .unwrap();
+
+        let [request] = sts.sent().try_into().unwrap();
+        assert!(
+            request
+                .authorization
+                .unwrap()
+                .contains(&format!("Credential={signing_key}/"))
+        );
+        assert_eq!(request.security_token.as_deref(), expected_session_token);
+    }
+
     #[rstest::rstest]
     #[case::caller_is_the_target_role(
         vec![None, Some("arn:aws:sts::123456789012:assumed-role/target/i-1")],
@@ -2535,6 +2658,89 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["AssumeRole"]
         );
+    }
+
+    #[rstest::rstest]
+    #[case::allowed(false, "role-access", &["AssumeRole"])]
+    #[case::denied(true, "ambient-access", &["AssumeRole", "GetCallerIdentity"])]
+    #[tokio::test]
+    async fn an_explicit_session_name_assumes_the_role_the_gateway_runs_as_and_falls_back_when_denied(
+        #[case] denied: bool,
+        #[case] expected_key: &str,
+        #[case] expected_actions: &[&str],
+    ) {
+        let sts = Sts {
+            deny_assume_role: denied,
+            caller_arns: Arc::new(std::sync::Mutex::new(vec![Some(
+                "arn:aws:sts::123456789012:assumed-role/target/gateway",
+            )])),
+            ..Sts::default()
+        };
+        let source = AwsCredentialSource::Chain(Box::new(AwsAuthConfig {
+            role_name: Some(TARGET_ROLE.into()),
+            session_name: Some("named".into()),
+            ..AwsAuthConfig::default()
+        }));
+
+        let credentials = source
+            .resolve(
+                &sts_service(&sts, None),
+                "us-east-1",
+                BEDROCK_SERVICE,
+                &no_env,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(credentials.access_key_id(), expected_key);
+        let sent = sts.sent();
+        assert_eq!(
+            sent.iter().map(StsRequest::action).collect::<Vec<_>>(),
+            expected_actions
+        );
+        assert_eq!(sent[0].form["RoleSessionName"], "named");
+    }
+
+    #[rstest::rstest]
+    #[case::allowed(false, "role-access")]
+    #[case::denied(true, "ambient-access")]
+    #[tokio::test]
+    async fn an_explicit_session_name_on_the_irsa_role_assumes_it_and_falls_back_when_denied(
+        #[case] denied: bool,
+        #[case] expected_key: &str,
+    ) {
+        let token_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(token_file.path(), "irsa.jwt.value").unwrap();
+        let token_path = token_file.path().to_str().unwrap().to_owned();
+        let sts = Sts {
+            deny_assume_role: denied,
+            caller_arns: Arc::new(std::sync::Mutex::new(vec![None])),
+            ..Sts::default()
+        };
+        let source = AwsCredentialSource::Chain(Box::new(AwsAuthConfig {
+            role_name: Some(TARGET_ROLE.into()),
+            session_name: Some("named".into()),
+            ..AwsAuthConfig::default()
+        }));
+
+        let credentials = source
+            .resolve(
+                &sts_service(&sts, None),
+                "us-east-1",
+                BEDROCK_SERVICE,
+                &|name: &str| match name {
+                    AWS_WEB_IDENTITY_TOKEN_FILE => Some(token_path.clone()),
+                    AWS_ROLE_ARN => Some(TARGET_ROLE.to_owned()),
+                    _ => None,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(credentials.access_key_id(), expected_key);
+        let [web, _, assume] = sts.sent().try_into().unwrap();
+        assert_eq!(web.form["RoleSessionName"], "named");
+        assert_eq!(assume.form["RoleSessionName"], "named");
     }
 
     #[rstest::rstest]
@@ -2823,10 +3029,45 @@ mod tests {
         &[],
         AwsAuthFlow::StaticKeys { access_key_id: "params-access".into(), secret_access_key: "params-secret".into(), region_name: "eu-central-1".into() }
     )]
-    #[case::keys_pick_up_an_ambient_session_token(
+    #[case::keys_pick_up_the_session_token_the_environment_holds_alone(
         params_keys(AwsParams::default()),
         &[(AWS_SESSION_TOKEN, "ambient-token")],
-        AwsAuthFlow::SessionToken { access_key_id: "params-access".into(), secret_access_key: "params-secret".into(), session_token: "ambient-token".into() }
+        AwsAuthFlow::SessionToken { access_key_id: "params-access".into(), secret_access_key: "params-secret".into(), session_token: Some("ambient-token".into()) }
+    )]
+    #[case::keys_beside_a_blank_environment_key_id_pick_up_its_session_token(
+        params_keys(AwsParams::default()),
+        &[(AWS_ACCESS_KEY_ID, ""), (AWS_SESSION_TOKEN, "ambient-token")],
+        AwsAuthFlow::SessionToken { access_key_id: "params-access".into(), secret_access_key: "params-secret".into(), session_token: Some("ambient-token".into()) }
+    )]
+    #[case::keys_beside_environment_temporary_credentials_sign_without_their_token(
+        params_keys(AwsParams::default()),
+        &[(AWS_ACCESS_KEY_ID, "ambient-access"), (AWS_SECRET_ACCESS_KEY, "ambient-secret"), (AWS_SESSION_TOKEN, "ambient-token")],
+        AwsAuthFlow::SessionToken { access_key_id: "params-access".into(), secret_access_key: "params-secret".into(), session_token: None }
+    )]
+    #[case::keys_naming_the_environment_pair_keep_its_session_token(
+        params_keys(AwsParams::default()),
+        &[(AWS_ACCESS_KEY_ID, "params-access"), (AWS_SECRET_ACCESS_KEY, "params-secret"), (AWS_SESSION_TOKEN, "ambient-token")],
+        AwsAuthFlow::SessionToken { access_key_id: "params-access".into(), secret_access_key: "params-secret".into(), session_token: Some("ambient-token".into()) }
+    )]
+    #[case::keys_naming_the_environment_key_with_another_secret_sign_without_its_token(
+        params_keys(AwsParams::default()),
+        &[(AWS_ACCESS_KEY_ID, "params-access"), (AWS_SECRET_ACCESS_KEY, "ambient-secret"), (AWS_SESSION_TOKEN, "ambient-token")],
+        AwsAuthFlow::SessionToken { access_key_id: "params-access".into(), secret_access_key: "params-secret".into(), session_token: None }
+    )]
+    #[case::keys_naming_the_environment_key_whose_secret_lives_elsewhere_keep_its_session_token(
+        params_keys(AwsParams::default()),
+        &[(AWS_ACCESS_KEY_ID, "params-access"), (AWS_SECRET_ACCESS_KEY, ""), (AWS_SESSION_TOKEN, "ambient-token")],
+        AwsAuthFlow::SessionToken { access_key_id: "params-access".into(), secret_access_key: "params-secret".into(), session_token: Some("ambient-token".into()) }
+    )]
+    #[case::keys_beside_another_environment_key_with_no_secret_sign_without_its_token(
+        params_keys(AwsParams::default()),
+        &[(AWS_ACCESS_KEY_ID, "ambient-access"), (AWS_SESSION_TOKEN, "ambient-token")],
+        AwsAuthFlow::SessionToken { access_key_id: "params-access".into(), secret_access_key: "params-secret".into(), session_token: None }
+    )]
+    #[case::keys_with_their_own_session_token_keep_it(
+        params_keys(AwsParams { aws_session_token: Some("params-token".into()), ..AwsParams::default() }),
+        &[(AWS_ACCESS_KEY_ID, "ambient-access"), (AWS_SECRET_ACCESS_KEY, "ambient-secret"), (AWS_SESSION_TOKEN, "ambient-token")],
+        AwsAuthFlow::SessionToken { access_key_id: "params-access".into(), secret_access_key: "params-secret".into(), session_token: Some("params-token".into()) }
     )]
     #[case::keys_with_a_role_assume_it(
         params_keys(AwsParams { aws_role_name: Some(TARGET_ROLE.into()), ..AwsParams::default() }),
@@ -2864,6 +3105,30 @@ mod tests {
             Some("params-access")
         );
         assert_eq!(config.region_name.as_deref(), Some("eu-central-1"));
+    }
+
+    #[rstest::rstest]
+    #[case::params_keys_beside_an_environment_token_alone(
+        AwsParams { aws_access_key_id: Some("AKIAPARAMS".into()), aws_secret_access_key: Some("params-secret".into()), ..AwsParams::default() },
+        &[(AWS_SESSION_TOKEN, "ambient-token")],
+        AwsAuthFlow::SessionToken { access_key_id: "AKIAPARAMS".into(), secret_access_key: "params-secret".into(), session_token: None }
+    )]
+    #[case::environment_keys_beside_a_stray_token(
+        AwsParams::default(),
+        &[(AWS_ACCESS_KEY_ID, "AKIAAMBIENT"), (AWS_SECRET_ACCESS_KEY, "ambient-secret"), (AWS_SESSION_TOKEN, "ambient-token")],
+        AwsAuthFlow::SessionToken { access_key_id: "AKIAAMBIENT".into(), secret_access_key: "ambient-secret".into(), session_token: None }
+    )]
+    fn long_term_keys_sign_without_a_session_token(
+        #[case] params: AwsParams,
+        #[case] environment: &'static [(&'static str, &'static str)],
+        #[case] expected: AwsAuthFlow,
+    ) {
+        let (_, flow) = recorded_flow(
+            AwsCredentialSource::from_params(&params, &no_env),
+            environment,
+        );
+
+        assert_eq!(flow, expected);
     }
 
     #[rstest::rstest]

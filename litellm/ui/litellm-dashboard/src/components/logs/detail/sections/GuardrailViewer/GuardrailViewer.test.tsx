@@ -111,6 +111,55 @@ describe("GuardrailViewer", () => {
     expect(screen.queryByText("FAILED")).not.toBeInTheDocument();
   });
 
+  it("shows no risk badge for a guardrail that reports no score, and keeps a reported score of 0", () => {
+    const data = [
+      makeGuardrailInformation({ guardrail_name: "model-armor-rail", guardrail_provider: "model_armor" }),
+      makeGuardrailInformation({
+        guardrail_name: "cf-rail",
+        guardrail_provider: "litellm_content_filter",
+        risk_score: 0,
+      }),
+    ];
+    renderWithProviders(<GuardrailViewer data={data} />);
+
+    expect(screen.getAllByText("Risk 0/10")).toHaveLength(1);
+  });
+
+  it("shows only a backend risk score on intervened and flagged rows, and none on a provider error", () => {
+    const contentFilterBlock: Partial<GuardrailInformation> = {
+      guardrail_name: "cf-block",
+      guardrail_status: "guardrail_intervened",
+      guardrail_provider: "litellm_content_filter",
+      risk_score: 10,
+    };
+    const codeExecutionBlock: Partial<GuardrailInformation> = {
+      guardrail_name: "code-block",
+      guardrail_status: "guardrail_intervened",
+      guardrail_provider: "block_code_execution",
+      confidence_score: 0.9,
+    };
+    const customCodeFlag: Partial<GuardrailInformation> = {
+      guardrail_name: "cc-flag",
+      guardrail_status: "guardrail_flagged",
+      guardrail_provider: "custom_code",
+      risk_score: 7,
+    };
+    const contentFilterError: Partial<GuardrailInformation> = {
+      guardrail_name: "cf-error",
+      guardrail_status: "guardrail_failed_to_respond",
+      guardrail_provider: "litellm_content_filter",
+      risk_score: 0,
+    };
+    const data = [contentFilterBlock, codeExecutionBlock, customCodeFlag, contentFilterError].map(
+      makeGuardrailInformation,
+    );
+    renderWithProviders(<GuardrailViewer data={data} />);
+
+    expect(screen.getAllByText(/^Risk \d/).map((badge) => badge.textContent)).toEqual(["Risk 10/10", "Risk 7/10"]);
+    expect(screen.getAllByText("INTERVENED")).toHaveLength(2);
+    expect(screen.getByText("FAILED")).toBeInTheDocument();
+  });
+
   it("renders not_run as NOT RUN (muted) and keeps it out of the evaluated and passed counts", async () => {
     const user = userEvent.setup();
     const data = makeGuardrailInformation(skippedPreCall);

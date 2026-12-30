@@ -9,6 +9,7 @@ from typing import Final, Protocol
 from litellm._logging import verbose_router_logger
 from litellm.caching.redis_cache import RedisTimeoutLogThrottle
 from litellm.litellm_core_utils.redact_messages import (
+    is_redacted_no_log_call,
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped dict
 )
 from litellm.router_strategy.emissary_router.breaker import ConsecutiveFailureBreaker
@@ -62,7 +63,7 @@ def _outcome(state: EmissaryRouteState) -> StandardLoggingRoutingDecision:
 
 
 def _message_logging_off(request_kwargs: Mapping[str, object]) -> bool:
-    return should_redact_message_logging(
+    return is_redacted_no_log_call(request_kwargs) or should_redact_message_logging(
         {
             "litellm_params": request_kwargs,
             "standard_callback_dynamic_params": request_kwargs.get("standard_callback_dynamic_params"),
