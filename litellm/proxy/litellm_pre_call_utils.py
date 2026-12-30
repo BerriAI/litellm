@@ -1091,6 +1091,14 @@ def client_pricing_metadata_fields_stripped_for(user_api_key_dict: UserAPIKeyAut
     )
 
 
+def without_client_callback_credentials(body: Mapping[str, object]) -> Mapping[str, object]:
+    cleaned: Final[dict[str, object]] = copy.deepcopy(  # mutable-ok: _strip_client_callback_credentials strips in place
+        dict(body)
+    )
+    _strip_client_callback_credentials(cleaned)
+    return MappingProxyType(cleaned)
+
+
 def _opts_out_of_message_redaction(fields: Mapping[str, object]) -> bool:
     return "turn_off_message_logging" in fields and _is_false_like(fields["turn_off_message_logging"])
 
@@ -1113,7 +1121,7 @@ def _strip_client_message_redaction_opt_out(data: dict[str, object]) -> None:
         )
 
 
-def strip_client_callback_credentials(
+def _strip_client_callback_credentials(
     data: dict[str, object],  # mutable-ok: strips in place on the request body the pre-call pipeline threads through
 ) -> None:
     """Drop callback credentials and destinations supplied by the caller.
@@ -4097,7 +4105,7 @@ async def add_litellm_data_to_request(
 
     # Same reason as the strips above: runs after the metadata string-to-dict parse
     # so JSON-string metadata cannot smuggle callback credentials past the dict guard.
-    strip_client_callback_credentials(data)
+    _strip_client_callback_credentials(data)
 
     if not _allow_client_message_redaction_opt_out and litellm.turn_off_message_logging is True:
         _strip_client_message_redaction_opt_out(data)

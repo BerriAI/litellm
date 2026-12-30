@@ -1,5 +1,4 @@
 import asyncio
-import copy
 import json
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -44,7 +43,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     client_pricing_metadata_fields_stripped_for,
     metadata_variable_name_for_route,
     normalized_metadata_object,
-    strip_client_callback_credentials,
+    without_client_callback_credentials,
 )
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
@@ -142,14 +141,6 @@ def _without_proxy_owned_metadata(body: Mapping[str, object]) -> Mapping[str, ob
     if claimed is None:
         return body
     return {**body, "litellm_metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(claimed))}
-
-
-def _without_client_callback_credentials(body: Mapping[str, object]) -> Mapping[str, object]:
-    cleaned: Final[dict[str, object]] = copy.deepcopy(  # mutable-ok: strip_client_callback_credentials strips in place
-        dict(body)
-    )
-    strip_client_callback_credentials(cleaned)
-    return MappingProxyType(cleaned)
 
 
 def _row_metadata_object(slot: str, value: object) -> Mapping[str, object]:
@@ -747,7 +738,7 @@ class LiteLLMExecutedBatchRunner:
         return RowOutcome(custom_id=line.custom_id, status_code=200, body=body, succeeded=True)
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
-        body: Final = _without_client_callback_credentials(_without_client_pricing(line.body, run.user_api_key_dict))
+        body: Final = without_client_callback_credentials(_without_client_pricing(line.body, run.user_api_key_dict))
         params: Final = MappingProxyType(
             {
                 **_without_proxy_owned_metadata(body),

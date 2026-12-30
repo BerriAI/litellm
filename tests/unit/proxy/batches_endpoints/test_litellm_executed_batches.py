@@ -1078,15 +1078,15 @@ async def test_running_batch_stops_and_writes_nothing_once_a_retriever_marked_it
     assert harness.uploads.calls == []
 
 
-@pytest.mark.parametrize(
-    ("endpoint", "body", "method"),
-    [
-        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}, "acompletion"),
-        ("/v1/completions", {"prompt": "hi"}, "atext_completion"),
-        ("/v1/embeddings", {"input": "hi"}, "aembedding"),
-        ("/v1/responses", {"input": "hi"}, "aresponses"),
-    ],
+EVERY_ENDPOINT_ROW: Final = (
+    ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}, "acompletion"),
+    ("/v1/completions", {"prompt": "hi"}, "atext_completion"),
+    ("/v1/embeddings", {"input": "hi"}, "aembedding"),
+    ("/v1/responses", {"input": "hi"}, "aresponses"),
 )
+
+
+@pytest.mark.parametrize(("endpoint", "body", "method"), EVERY_ENDPOINT_ROW)
 async def test_each_endpoint_awaits_only_its_router_method(
     endpoint: BatchEndpoint, body: Mapping[str, object], method: str
 ) -> None:
@@ -1772,6 +1772,8 @@ CALLER_TRUSTED_CALLBACK_VARS: Final = MappingProxyType(
         "signoz_ingestion_key": "caller-signoz-value",
         "mixpanel_project_token": "caller-mixpanel-value",
         "mixpanel_region": "eu",
+        "dd_api_key": "caller-datadog-value",
+        "dd_site": "caller.example",
     }
 )
 
@@ -1823,3 +1825,21 @@ async def test_chat_rows_keep_the_callback_params_a_client_may_set(monkeypatch: 
     logged: Final = await chat_row_logged_callback_params(monkeypatch, langsmith_sampling_rate=0.25)
 
     assert logged.get("langsmith_sampling_rate") == 0.25
+
+
+@pytest.mark.parametrize(("endpoint", "body", "method"), EVERY_ENDPOINT_ROW)
+async def test_rows_on_every_endpoint_hand_the_router_none_of_the_trusted_callback_vars_a_row_sent(
+    endpoint: BatchEndpoint, body: Mapping[str, object], method: str
+) -> None:
+    row: Final = {
+        "custom_id": "a",
+        "method": "POST",
+        "url": endpoint,
+        "body": {"model": "row-model", **body, "litellm_trusted_callback_vars": dict(CALLER_TRUSTED_CALLBACK_VARS)},
+    }
+    harness: Final = make_runner(content=jsonl(row))
+
+    _, finished = await harness.create_and_finish(endpoint)
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert "litellm_trusted_callback_vars" not in getattr(harness.router, method).await_args.kwargs
