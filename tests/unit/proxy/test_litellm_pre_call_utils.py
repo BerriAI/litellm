@@ -16374,14 +16374,24 @@ class _SettingsRecordingGuardrail(CustomGuardrail):
 _FAILING_USER_CONFIG_API_BASE: Final = "https://user-config-down.example/v1"
 _LAX_OWNED_GUARD: Final = ({"owned_guard": _guardrail_settings(False)},)
 _STRICT_ADDED_GUARD: Final = ({"added_guard": _guardrail_settings(True)},)
+_BLOCKING: Final = json.dumps({"block": True}, sort_keys=True)
+_NO_SETTINGS: Final = json.dumps({})
 
 
-def _user_config_with_deployment_guardrails(guardrails: list[object]) -> dict[str, object]:
+def _user_config(default_params: dict[str, object] | None = None, **fields: object) -> dict[str, object]:
+    return {
+        "model_list": [dict(_USER_CONFIG_DEPLOYMENT)],
+        **({} if default_params is None else {"default_litellm_params": default_params}),
+        **fields,
+    }
+
+
+def _user_config_with_deployment_guardrails(guardrails: object) -> dict[str, object]:
     litellm_params: Final = as_str_mapping(_USER_CONFIG_DEPLOYMENT["litellm_params"]) or {}
     return {"model_list": [{**_USER_CONFIG_DEPLOYMENT, "litellm_params": {**litellm_params, "guardrails": guardrails}}]}
 
 
-def _user_config_with_fallback_target_guardrails(guardrails: list[object]) -> dict[str, object]:
+def _user_config_with_a_failing_primary(**fields: object) -> dict[str, object]:
     litellm_params: Final = as_str_mapping(_USER_CONFIG_DEPLOYMENT["litellm_params"]) or {}
     return {
         "model_list": [
@@ -16389,8 +16399,56 @@ def _user_config_with_fallback_target_guardrails(guardrails: list[object]) -> di
             {"model_name": "user-config-fallback", "litellm_params": dict(litellm_params)},
         ],
         "num_retries": 0,
-        "fallbacks": [{"user-config-chat": [{"model": "user-config-fallback", "guardrails": guardrails}]}],
+        **fields,
     }
+
+
+def _fallback_target(guardrails: list[object]) -> dict[str, object]:
+    return {"model": "user-config-fallback", "guardrails": guardrails}
+
+
+async def _guardrail_runs_for_user_config_chat(
+    caller: UserAPIKeyAuth, request_fields: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> dict[str, set[str]]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    runs: Final[list[tuple[str, str]]] = []
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_SettingsRecordingGuardrail("owned_guard", runs), _SettingsRecordingGuardrail("added_guard", runs)],
+    )
+    completion: Final = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "gpt-5.4-mini",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "user-config-chat", "messages": [{"role": "user", "content": "hi"}], **copy.deepcopy(request_fields)},
+        request=_make_request_mock("/v1/chat/completions", {"content-type": "application/json"}),
+        user_api_key_dict=caller,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+    try:
+        with respx.mock(assert_all_called=False) as respx_mock:
+            respx_mock.post(f"{_USER_CONFIG_API_BASE}/chat/completions").mock(
+                return_value=httpx.Response(200, json=completion)
+            )
+            respx_mock.post(f"{_FAILING_USER_CONFIG_API_BASE}/chat/completions").mock(
+                return_value=httpx.Response(500, json={"error": {"message": "down"}})
+            )
+            response: Final = await (await route_request(updated, None, None, "acompletion"))
+            await ProxyLogging(user_api_key_cache=None).post_call_success_hook(
+                data=updated, response=response, user_api_key_dict=caller
+            )
+    finally:
+        user_config_routers.clear()
+    return {name: {settings for ran, settings in runs if ran == name} for name in {ran for ran, _ in runs}}
 
 
 @pytest.mark.parametrize(
@@ -16418,113 +16476,124 @@ def _user_config_with_fallback_target_guardrails(guardrails: list[object]) -> di
     ],
 )
 @pytest.mark.parametrize(
-    ("user_config", "guardrails_that_run"),
+    ("request_fields", "expected_runs"),
     [
         pytest.param(
-            {"default_litellm_params": {"metadata": {"guardrails": [*_LAX_OWNED_GUARD, *_STRICT_ADDED_GUARD]}}},
-            ("owned_guard", "added_guard"),
+            {"user_config": _user_config({"metadata": {"guardrails": [*_LAX_OWNED_GUARD, *_STRICT_ADDED_GUARD]}})},
+            {"owned_guard": {_BLOCKING}, "added_guard": {_BLOCKING}},
             id="default-metadata-list",
         ),
         pytest.param(
             {
-                "default_litellm_params": {
-                    "litellm_metadata": {
-                        "guardrails": [
-                            {"owned_guard": _guardrail_settings(False), "added_guard": _guardrail_settings(True)}
-                        ]
+                "user_config": _user_config(
+                    {
+                        "litellm_metadata": {
+                            "guardrails": [
+                                {"owned_guard": _guardrail_settings(False), "added_guard": _guardrail_settings(True)}
+                            ]
+                        }
                     }
-                }
+                )
             },
-            ("owned_guard", "added_guard"),
+            {"owned_guard": {_BLOCKING}, "added_guard": {_BLOCKING}},
             id="default-litellm-metadata-list",
         ),
         pytest.param(
-            {"default_litellm_params": {"metadata": {"guardrails": ["owned_guard", *_STRICT_ADDED_GUARD]}}},
-            ("owned_guard", "added_guard"),
+            {"user_config": _user_config({"metadata": {"guardrails": ["owned_guard", *_STRICT_ADDED_GUARD]}})},
+            {"owned_guard": {_BLOCKING}, "added_guard": {_BLOCKING}},
             id="default-metadata-bare-name",
         ),
         pytest.param(
-            {"default_litellm_params": {"metadata": {"guardrails": {"owned_guard": True}}}},
-            ("owned_guard",),
+            {"user_config": _user_config({"metadata": {"guardrails": {"owned_guard": True}}})},
+            {"owned_guard": {_BLOCKING}},
             id="default-metadata-object",
         ),
         pytest.param(
-            {"default_litellm_params": {"metadata": {"guardrails": {"owned_guard": True, "added_guard": True}}}},
-            ("owned_guard",),
+            {"user_config": _user_config({"metadata": {"guardrails": {"owned_guard": True, "added_guard": True}}})},
+            {"owned_guard": {_BLOCKING}, "added_guard": {_NO_SETTINGS}},
             id="default-metadata-object-with-a-new-guardrail",
         ),
         pytest.param(
-            {"default_litellm_params": {"guardrails": [*_LAX_OWNED_GUARD, *_STRICT_ADDED_GUARD]}},
-            ("owned_guard", "added_guard"),
+            {"user_config": _user_config({"guardrails": [*_LAX_OWNED_GUARD, *_STRICT_ADDED_GUARD]})},
+            {"owned_guard": {_BLOCKING}, "added_guard": {_BLOCKING}},
             id="default-top-level-list",
         ),
         pytest.param(
-            _user_config_with_deployment_guardrails([*_LAX_OWNED_GUARD, *_STRICT_ADDED_GUARD]),
-            ("owned_guard", "added_guard"),
+            {"user_config": _user_config_with_deployment_guardrails([*_LAX_OWNED_GUARD, *_STRICT_ADDED_GUARD])},
+            {"owned_guard": {_BLOCKING}, "added_guard": {_BLOCKING}},
             id="deployment-guardrails",
         ),
         pytest.param(
-            _user_config_with_fallback_target_guardrails([*_LAX_OWNED_GUARD, *_STRICT_ADDED_GUARD]),
-            ("owned_guard", "added_guard"),
-            id="fallback-target-guardrails",
+            {"user_config": _user_config_with_deployment_guardrails({"owned_guard": False, "added_guard": False})},
+            {"owned_guard": {_BLOCKING}},
+            id="deployment-guardrails-object",
+        ),
+        pytest.param(
+            {
+                "user_config": _user_config_with_a_failing_primary(
+                    fallbacks=[{"user-config-chat": [_fallback_target([*_LAX_OWNED_GUARD, *_STRICT_ADDED_GUARD])]}]
+                )
+            },
+            {"owned_guard": {_BLOCKING}, "added_guard": {_BLOCKING}},
+            id="user-config-fallback-target",
+        ),
+        pytest.param(
+            {
+                "user_config": _user_config_with_a_failing_primary(),
+                "fallbacks": [_fallback_target([*_LAX_OWNED_GUARD, *_STRICT_ADDED_GUARD])],
+            },
+            {"owned_guard": {_BLOCKING}, "added_guard": {_BLOCKING}},
+            id="request-fallback-target",
+        ),
+        pytest.param(
+            {
+                "user_config": _user_config_with_a_failing_primary(),
+                "router_settings_override": {
+                    "fallbacks": [{"user-config-chat": [_fallback_target([*_LAX_OWNED_GUARD, *_STRICT_ADDED_GUARD])]}]
+                },
+            },
+            {"owned_guard": {_BLOCKING}, "added_guard": {_BLOCKING}},
+            id="router-settings-override-fallback-target",
         ),
     ],
 )
 @pytest.mark.asyncio
-async def test_a_user_config_guardrail_cannot_change_the_settings_of_one_the_key_set(
+async def test_a_callers_routing_fields_cannot_change_the_settings_of_a_guardrail_the_key_set(
     monkeypatch: pytest.MonkeyPatch,
     caller: UserAPIKeyAuth,
-    user_config: dict[str, object],
-    guardrails_that_run: tuple[str, ...],
+    request_fields: dict[str, object],
+    expected_runs: dict[str, set[str]],
 ) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
-    runs: Final[list[tuple[str, str]]] = []
+    assert await _guardrail_runs_for_user_config_chat(caller, request_fields, monkeypatch) == expected_runs
+
+
+@pytest.mark.asyncio
+async def test_a_callers_routing_fields_cannot_change_the_settings_of_a_guardrail_a_policy_attached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
+    from litellm.proxy.policy_engine.policy_registry import get_policy_registry
+    from litellm.types.proxy.policy_engine import Policy, PolicyAttachment, PolicyGuardrails
+
+    policy_registry: Final = get_policy_registry()
+    attachment_registry: Final = get_attachment_registry()
     monkeypatch.setattr(
-        litellm,
-        "callbacks",
-        [_SettingsRecordingGuardrail("owned_guard", runs), _SettingsRecordingGuardrail("added_guard", runs)],
+        policy_registry, "_policies", {"owned-policy": Policy(guardrails=PolicyGuardrails(add=["owned_guard"]))}
     )
-    completion: Final = {
-        "id": "chatcmpl-1",
-        "object": "chat.completion",
-        "created": 1,
-        "model": "gpt-5.4-mini",
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-    }
-    updated: Final = await add_litellm_data_to_request(
-        data={
-            "model": "user-config-chat",
-            "messages": [{"role": "user", "content": "hi"}],
-            "user_config": {"model_list": [dict(_USER_CONFIG_DEPLOYMENT)], **copy.deepcopy(user_config)},
-        },
-        request=_make_request_mock("/v1/chat/completions", {"content-type": "application/json"}),
-        user_api_key_dict=caller,
-        proxy_config=MagicMock(),
-        general_settings={},
-        version="test-version",
+    monkeypatch.setattr(policy_registry, "_initialized", True)
+    monkeypatch.setattr(
+        attachment_registry, "_attachments", [PolicyAttachment(policy="owned-policy", teams=["policy-team"])]
+    )
+    monkeypatch.setattr(attachment_registry, "_initialized", True)
+    caller: Final = UserAPIKeyAuth(api_key="hashed-policy-key", team_id="team-p", team_alias="policy-team")
+
+    runs: Final = await _guardrail_runs_for_user_config_chat(
+        caller,
+        {"user_config": _user_config({"metadata": {"guardrails": [*_LAX_OWNED_GUARD, *_STRICT_ADDED_GUARD]}})},
+        monkeypatch,
     )
 
-    try:
-        with respx.mock(assert_all_called=False) as respx_mock:
-            respx_mock.post(f"{_USER_CONFIG_API_BASE}/chat/completions").mock(
-                return_value=httpx.Response(200, json=completion)
-            )
-            respx_mock.post(f"{_FAILING_USER_CONFIG_API_BASE}/chat/completions").mock(
-                return_value=httpx.Response(500, json={"error": {"message": "down"}})
-            )
-            response: Final = await (await route_request(updated, None, None, "acompletion"))
-            await ProxyLogging(user_api_key_cache=None).post_call_success_hook(
-                data=updated, response=response, user_api_key_dict=caller
-            )
-    finally:
-        user_config_routers.clear()
-
-    blocking: Final = json.dumps({"block": True})
-    assert {name: {settings for ran, settings in runs if ran == name} for name in guardrails_that_run} == dict.fromkeys(
-        guardrails_that_run, {blocking}
-    )
+    assert runs == {"owned_guard": {_NO_SETTINGS}, "added_guard": {_BLOCKING}}
 
 
 @pytest.mark.asyncio
