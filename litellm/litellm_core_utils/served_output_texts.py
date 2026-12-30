@@ -12,7 +12,14 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.utils import EmbeddingResponse, ModelResponse, ModelResponseStream, TextCompletionResponse
+from litellm.types.utils import (
+    Delta,
+    EmbeddingResponse,
+    ModelResponse,
+    ModelResponseStream,
+    StreamingChoices,
+    TextCompletionResponse,
+)
 
 SERVED_OUTPUT_TEXTS_KEY: Final = "served_output_texts"
 
@@ -178,12 +185,14 @@ def _chat_stream_texts(chunks: Sequence[ModelResponseStream]) -> ServedTexts | N
     )
 
     indexed_texts: Final = tuple(chain.from_iterable(_chat_chunk_texts(chunk) for chunk in chunks))
-    tool_calls: Final = combined_tool_calls_by_choice(chunks)
     choice_count: Final = max((index + 1 for index, _ in indexed_texts), default=0)
     return _served_or_none(
         tuple(
             _joined_choice_text(indexed_texts, index)._replace(
-                tool_calls=tuple(call.model_dump() for call in tool_calls.get(index, ())),
+                tool_calls=tuple(
+                    call.model_dump()
+                    for call in combined_tool_calls_by_choice(_final_round(chunks, index)).get(index, ())
+                ),
                 finish_reason=_last_finish_reason(chunks, index),
             )
             for index in range(choice_count)
@@ -191,11 +200,45 @@ def _chat_stream_texts(chunks: Sequence[ModelResponseStream]) -> ServedTexts | N
     )
 
 
+def _choice_deltas(chunk: ModelResponseStream, index: int) -> tuple[StreamingChoices, ...]:
+    return tuple(choice for choice in chunk.choices if (choice.index or 0) == index)
+
+
+def _delta_carries_output(delta: Delta) -> bool:
+    texts: Final = _payload_texts(delta)
+    return bool(texts.content or texts.refusal or delta.tool_calls)
+
+
+def _carries_round_output(chunk: ModelResponseStream, index: int) -> bool:
+    return any(_delta_carries_output(choice.delta) for choice in _choice_deltas(chunk, index))
+
+
+def _finishes_round(chunk: ModelResponseStream, index: int) -> bool:
+    return any(choice.finish_reason is not None for choice in _choice_deltas(chunk, index))
+
+
+def _final_round(chunks: Sequence[ModelResponseStream], index: int) -> Sequence[ModelResponseStream]:
+    """A proxy that runs a tool itself (MCP auto-execution) streams each model call as its own round ending in a
+    finish reason, while the logged reply holds only the last call, so tool calls come from the last round alone."""
+    last_output: Final = max(
+        (position for position, chunk in enumerate(chunks) if _carries_round_output(chunk, index)), default=-1
+    )
+    start: Final = max(
+        (
+            position + 1
+            for position, chunk in enumerate(chunks)
+            if position < last_output and _finishes_round(chunk, index)
+        ),
+        default=0,
+    )
+    return chunks[start:]
+
+
 def _last_finish_reason(chunks: Sequence[ModelResponseStream], index: int) -> str | None:
     reasons: Final = tuple(
         choice.finish_reason
-        for choice in chain.from_iterable(chunk.choices for chunk in chunks)
-        if (choice.index or 0) == index and choice.finish_reason is not None
+        for choice in chain.from_iterable(_choice_deltas(chunk, index) for chunk in chunks)
+        if choice.finish_reason is not None
     )
     return reasons[-1] if reasons else None
 

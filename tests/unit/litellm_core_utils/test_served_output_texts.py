@@ -447,3 +447,58 @@ def test_a_non_streamed_record_never_rewrites_the_logged_tool_calls():
 
     assert choice["message"]["tool_calls"] == logged_choice["message"]["tool_calls"]
     assert choice["finish_reason"] == "tool_calls"
+
+
+def _finished_round(finish_reason: str) -> ModelResponseStream:
+    return ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason=finish_reason)])
+
+
+def _proxy_run_tool_round() -> tuple[ModelResponseStream, ...]:
+    return (*_tool_call_chunks('{"key": "alpha"}', call_id="call_proxy_run")[:-1], _finished_round("tool_calls"))
+
+
+def _logged_choice(tool_calls: list[object] | None, content: str | None, finish_reason: str) -> dict[str, object]:
+    return {
+        "index": 0,
+        "finish_reason": finish_reason,
+        "message": {"role": "assistant", "content": content, "tool_calls": tool_calls},
+    }
+
+
+def _logged_shell_call(arguments: str) -> dict[str, object]:
+    return {
+        "id": "call_client_run",
+        "type": "function",
+        "function": {"name": "run_shell", "arguments": arguments},
+    }
+
+
+@pytest.mark.parametrize(
+    ("final_round", "logged_choice"),
+    (
+        (
+            _tool_call_chunks(SECRET_ARGUMENTS, call_id="call_client_run"),
+            _logged_choice([_logged_shell_call(SECRET_ARGUMENTS)], None, "tool_calls"),
+        ),
+        ((_stream_chunk("alpha is 7731"), _finished_round("stop")), _logged_choice(None, "alpha is 7731", "stop")),
+    ),
+    ids=("a-client-tool-call-follows", "an-answer-follows"),
+)
+def test_a_tool_the_proxy_ran_in_an_earlier_round_of_the_stream_stays_out_of_the_logged_choice(
+    final_round: tuple[ModelResponseStream, ...], logged_choice: dict[str, object]
+) -> None:
+    served: Final = served_stream_output_texts((*_proxy_run_tool_round(), *final_round))
+
+    assert _overlaid_choices([logged_choice], served) == [logged_choice]
+
+
+def test_a_masked_tool_call_in_the_last_round_of_the_stream_masks_the_logged_call():
+    served: Final = served_stream_output_texts(
+        (*_proxy_run_tool_round(), *_tool_call_chunks(MASKED_ARGUMENTS, call_id="call_client_run"))
+    )
+
+    (choice,) = _overlaid_choices(
+        [_logged_choice([_logged_shell_call(SECRET_ARGUMENTS)], None, "tool_calls")], served
+    )
+
+    assert choice["message"]["tool_calls"] == [_logged_shell_call(MASKED_ARGUMENTS)]
