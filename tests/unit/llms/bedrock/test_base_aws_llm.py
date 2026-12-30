@@ -1,5 +1,6 @@
 import asyncio, importlib
 import json
+import logging
 from concurrent.futures import ThreadPoolExecutor
 import os
 import threading
@@ -22,9 +23,11 @@ from typing import Any, Dict, Final, Optional
 from unittest.mock import MagicMock, Mock, patch
 
 from botocore.awsrequest import AWSPreparedRequest, AWSRequest
+from botocore.client import BaseClient
 from botocore.auth import SigV4Auth
 from botocore.credentials import Credentials
 from botocore.exceptions import ClientError, NoCredentialsError
+from botocore.stub import ANY, Stubber
 
 import litellm
 from litellm.llms.bedrock.base_aws_llm import (
@@ -2408,7 +2411,6 @@ def test_auth_with_aws_role_same_role_irsa():
                 aws_access_key_id=None,
                 aws_secret_access_key=None,
                 aws_role_name="arn:aws:iam::111111111111:role/LitellmRole",  # Same as AWS_ROLE_ARN
-                aws_session_name="test-session",
                 aws_region_name="us-east-1",
             )
 
@@ -3897,6 +3899,43 @@ def test_attributed_same_role_never_uses_ambient_credentials(
     assert sts.get_caller_identity.call_count == 0
 
 
+@pytest.mark.parametrize("runtime", ["ecs", "irsa"])
+@pytest.mark.parametrize("denied", [False, True])
+def test_explicit_session_name_on_own_role_signs_as_that_session_or_falls_back_with_a_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, runtime: str, denied: bool
+) -> None:
+    from litellm.types.llms.bedrock import AwsAuthParams
+
+    role: Final = "arn:aws:iam::123456789012:role/litellm-target"
+    sts: Final = _recording_boto3_client({})("sts")
+    sts.get_caller_identity.return_value = {"Arn": "arn:aws:sts::123456789012:assumed-role/litellm-target/gateway"}
+    if denied:
+        sts.assume_role.side_effect = ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": f"not authorized to perform: sts:AssumeRole on {role}"}},
+            "AssumeRole",
+        )
+    ambient: Final = Credentials(access_key="ASIAAMBIENT", secret_key="ambient-secret", token="ambient-token")
+    runtime_env: Final = (
+        {"AWS_ROLE_ARN": role, "AWS_WEB_IDENTITY_TOKEN_FILE": str(tmp_path / "token")} if runtime == "irsa" else {}
+    )
+    with (
+        patch.dict(os.environ, {**_os_environ_without_aws_keys(), **runtime_env}, clear=True),
+        patch("boto3.client", return_value=sts),
+        patch("boto3.Session", return_value=MagicMock(get_credentials=MagicMock(return_value=ambient))),
+        caplog.at_level(logging.WARNING, logger="LiteLLM"),
+    ):
+        credentials: Final = BaseAWSLLM().resolve_credentials(
+            AwsAuthParams(aws_role_name=role, aws_session_name="litellm-qa-named"), "us-east-1"
+        )
+
+    sts.assume_role.assert_called_once_with(RoleArn=role, RoleSessionName="litellm-qa-named")
+    fallback_warnings: Final = [
+        r.getMessage() for r in caplog.records if "falling back to ambient credentials" in r.getMessage()
+    ]
+    assert credentials.access_key == ("ASIAAMBIENT" if denied else "ASIAASSUMED")
+    assert len(fallback_warnings) == (1 if denied else 0)
+
+
 def test_resolve_credentials_forwards_static_keys_role_session_and_external_id():
     """Every field the role-assumption route reads must reach STS, so a dropped struct field fails here."""
     from litellm.types.llms.bedrock import AwsAuthParams
@@ -3931,6 +3970,135 @@ def test_resolve_credentials_forwards_static_keys_role_session_and_external_id()
         {"Key": "team", "Value": "genai"},
     )
     assert credentials.access_key == "ASIAASSUMED"
+
+
+_WEB_IDENTITY_ROLE_ARN: Final = "arn:aws:iam::123456789012:role/litellm-web-identity"
+
+
+def _stubbed_sts_client() -> tuple[BaseClient, Stubber]:
+    sts: Final = boto3.client(
+        "sts", region_name="us-east-1", aws_access_key_id="unused", aws_secret_access_key="unused"
+    )
+    return sts, Stubber(sts)
+
+
+def _web_identity_login(
+    sts: BaseClient, external_id_param: str | None, external_id_env: str | None
+) -> Credentials:
+    from litellm.types.llms.bedrock import AwsAuthParams
+
+    env_external_id: Final = {} if external_id_env is None else {"AWS_EXTERNAL_ID": external_id_env}
+    env: Final = {
+        **_os_environ_without_aws_keys(),
+        "LITELLM_TEST_OIDC_TOKEN": "header.payload.signature",
+        **env_external_id,
+    }
+    auth_params: Final = AwsAuthParams(
+        aws_web_identity_token="oidc/env/LITELLM_TEST_OIDC_TOKEN",
+        aws_role_name=_WEB_IDENTITY_ROLE_ARN,
+        aws_session_name="litellm-session",
+        aws_external_id=external_id_param,
+    )
+    with patch.dict(os.environ, env, clear=True), patch("boto3.client", return_value=sts):
+        return BaseAWSLLM().resolve_credentials(auth_params, "us-east-1")
+
+
+@pytest.mark.parametrize(
+    ("deployment_external_id", "env_external_id", "warns"),
+    [
+        ("litellm-external-id", None, True),
+        (None, "litellm-external-id-from-env", True),
+        (None, "", False),
+        ("", "litellm-external-id-from-env", False),
+    ],
+    ids=["deployment-param", "env-var", "empty-env-var", "empty-param-over-env-var"],
+)
+def test_web_identity_login_succeeds_and_warns_only_for_a_real_external_id(
+    deployment_external_id: str | None, env_external_id: str | None, warns: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """STS AssumeRoleWithWebIdentity has no ExternalId, so a configured one must not stop the login before STS."""
+    sts, stubber = _stubbed_sts_client()
+    stubber.add_response(
+        "assume_role_with_web_identity",
+        {
+            "Credentials": {
+                "AccessKeyId": "web-identity-key",
+                "SecretAccessKey": "web-identity-secret",
+                "SessionToken": "web-identity-session",
+                "Expiration": datetime.now(timezone.utc) + timedelta(hours=1),
+            },
+            "PackedPolicySize": 10,
+        },
+        {
+            "RoleArn": _WEB_IDENTITY_ROLE_ARN,
+            "RoleSessionName": "litellm-session",
+            "WebIdentityToken": "header.payload.signature",
+            "DurationSeconds": 3600,
+            "Policy": ANY,
+        },
+    )
+
+    with stubber, caplog.at_level("WARNING"):
+        credentials: Final = _web_identity_login(sts, deployment_external_id, env_external_id)
+
+    stubber.assert_no_pending_responses()
+    assert credentials.access_key == "web-identity-key"
+    assert any("AWS_EXTERNAL_ID" in record.getMessage() for record in caplog.records) is warns
+
+
+@pytest.mark.parametrize(
+    ("deployment_external_id", "env_external_id"),
+    [("litellm-external-id", None), (None, "litellm-external-id-from-env")],
+    ids=["deployment-param", "env-var"],
+)
+def test_web_identity_access_denied_names_the_unsendable_external_id(
+    deployment_external_id: str | None, env_external_id: str | None
+) -> None:
+    """A trust policy requiring sts:ExternalId can never pass a web identity login, so the denial must say so."""
+    sts, stubber = _stubbed_sts_client()
+    stubber.add_client_error(
+        "assume_role_with_web_identity",
+        service_error_code="AccessDenied",
+        service_message="Not authorized to perform sts:AssumeRoleWithWebIdentity",
+        http_status_code=403,
+        response_meta={"RequestId": "sts-request-id"},
+    )
+
+    with stubber, pytest.raises(ClientError) as raised:
+        _web_identity_login(sts, deployment_external_id, env_external_id)
+
+    assert raised.value.response["Error"]["Code"] == "AccessDenied"
+    assert raised.value.response["ResponseMetadata"]["RequestId"] == "sts-request-id"
+    assert raised.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+    assert "Not authorized to perform sts:AssumeRoleWithWebIdentity. An external id is set" in str(raised.value)
+    assert "AWS_EXTERNAL_ID" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("error_code", "deployment_external_id", "env_external_id"),
+    [
+        ("AccessDenied", None, None),
+        ("AccessDenied", None, ""),
+        ("IDPRejectedClaim", "litellm-external-id", None),
+    ],
+    ids=["no-external-id", "empty-env-var", "other-sts-error"],
+)
+def test_web_identity_denial_keeps_the_bare_sts_error_when_no_external_id_applies(
+    error_code: str, deployment_external_id: str | None, env_external_id: str | None
+) -> None:
+    sts, stubber = _stubbed_sts_client()
+    stubber.add_client_error(
+        "assume_role_with_web_identity",
+        service_error_code=error_code,
+        service_message="STS refused the login",
+        http_status_code=403,
+    )
+
+    with stubber, pytest.raises(ClientError) as raised:
+        _web_identity_login(sts, deployment_external_id, env_external_id)
+
+    assert raised.value.response["Error"]["Code"] == error_code
+    assert "AWS_EXTERNAL_ID" not in str(raised.value)
 
 
 @pytest.mark.parametrize(

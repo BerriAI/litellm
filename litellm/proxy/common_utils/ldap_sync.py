@@ -154,9 +154,9 @@ class LDAPSync:
         self.proxy_logging_obj = proxy_logging_obj
         self.teams = TeamRepository(prisma_client, use_writer=True)
         self.users = UserRepository(prisma_client, use_writer=True)
-        # The run in which each still-active user was last skipped: its identity is shared with an enabled directory
-        # account, or the directory could not answer for it.
-        self.shared_last_seen: Mapping[str, int] = {}
+        # The run in which each still-active user was last left active: its identity is shared with an enabled
+        # directory account, the directory could not answer for it, or a dry run only listed it.
+        self.left_active_last_run: Mapping[str, int] = {}
         self.deprovision_runs = 0
 
     async def sync_group(self, group: DirectoryGroup, deadline: float) -> None:
@@ -272,14 +272,14 @@ class LDAPSync:
                 len(unambiguous),
                 DEACTIVATIONS_PER_RUN,
             )
-        # Skipped users go to the back, so they cannot keep later users out of every run.
-        candidates: Final = sorted(unambiguous, key=lambda pair: self.shared_last_seen.get(pair[1].user_id, 0))[
+        # Users left active go to the back, so they cannot keep later users out of every run or every dry run.
+        candidates: Final = sorted(unambiguous, key=lambda pair: self.left_active_last_run.get(pair[1].user_id, 0))[
             :DEACTIVATIONS_PER_RUN
         ]
         self.deprovision_runs += 1
         still_pending: Final = frozenset(user.user_id for _, user in unambiguous)
-        self.shared_last_seen = {
-            user_id: run for user_id, run in self.shared_last_seen.items() if user_id in still_pending
+        self.left_active_last_run = {
+            user_id: run for user_id, run in self.left_active_last_run.items() if user_id in still_pending
         }
         # Small batches, so a slow directory still deactivates the users it already answered for.
         for start in range(0, len(candidates), SHARED_CHECK_BATCH):
@@ -298,9 +298,13 @@ class LDAPSync:
         if checked is None:
             return False
         skipped: Final = checked.shared | checked.unanswered
-        self.shared_last_seen = {
-            **self.shared_last_seen,
-            **{user.user_id: self.deprovision_runs for identity, user in batch if identity in skipped},
+        self.left_active_last_run = {
+            **self.left_active_last_run,
+            **{
+                user.user_id: self.deprovision_runs
+                for identity, user in batch
+                if self.settings.dry_run or identity in skipped
+            },
         }
         for identity, user in batch:
             if identity in checked.unanswered:
