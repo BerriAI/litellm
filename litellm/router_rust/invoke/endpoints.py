@@ -1158,7 +1158,7 @@ def _attempt_call(
                 "caching": caching,
                 "client": model_client(core, plan, deployment, kwargs),
                 **kwargs,
-                "custom_llm_provider": _provider(core, data),
+                "custom_llm_provider": _routed_provider(lambda: _provider(core, data), deployment, kwargs),
             }
             return AttemptCall(plan.host_op, final, kwargs, str(data.get("model")), group)
         case "generic":
@@ -1178,12 +1178,11 @@ def _attempt_call(
             if endpoint and isinstance(endpoint, str):
                 kwargs["endpoint"] = endpoint.replace(requested, model_name)
             kwargs["model"] = model_name
-            provider: Final = _generic_provider(data)
             final = {  # rebind-ok: rebound as the Python router rebinds it
                 **data,
                 "caching": caching,
                 **kwargs,
-                "custom_llm_provider": kwargs.get("custom_llm_provider") if provider is None else provider,
+                "custom_llm_provider": _routed_provider(lambda: _generic_provider(data), deployment, kwargs),
             }
             return AttemptCall(plan.host_op, final, kwargs, model_name, group)
         case "moderation":
@@ -1471,6 +1470,30 @@ def _cached_client(core: EndpointCore, key: str, span: object, *, local_only: bo
         if local_only:
             return cache.get_cache(key=key, local_only=True, parent_otel_span=span)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportArgumentType]  # the cache holds untyped values
         return cache.get_cache(key=key, parent_otel_span=span)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportArgumentType]  # see above
+
+
+def _routed_provider(
+    deployment_provider: Callable[[], object], deployment: Mapping[str, object], kwargs: Mapping[str, object]
+) -> object:
+    """The provider a routed call runs on: the deployment's, unless the deployment is a wildcard whose
+    params name no provider, which leaves the choice to the caller's ``custom_llm_provider``."""
+    requested: Final = kwargs.get("custom_llm_provider")
+    if requested and _leaves_provider_to_caller(deployment):
+        return requested
+    provider: Final = deployment_provider()
+    return requested if provider is None else provider
+
+
+def _leaves_provider_to_caller(deployment: Mapping[str, object]) -> bool:
+    import litellm
+
+    params: Final = as_dict(deployment.get("litellm_params"))
+    prefix, separator, _ = str(params.get("model")).partition("/")
+    return (
+        "*" in str(deployment.get("model_name"))
+        and not params.get("custom_llm_provider")
+        and not (separator and prefix in litellm.provider_list)
+    )
 
 
 def _provider(core: EndpointCore, data: Mapping[str, object]) -> object:
@@ -2922,7 +2945,10 @@ class RustEndpoints:
                 kwargs, params, self._core.shaping.default_litellm_params
             )
             try:
-                return await self._direct("alist_batches", {**params, **without(kwargs, *blank)})
+                provider: Final = _routed_provider(lambda: _provider(self._core, params), deployment, kwargs)
+                return await self._direct(
+                    "alist_batches", {**params, **without(kwargs, *blank), "custom_llm_provider": provider}
+                )
             except Exception:  # noqa: BLE001  # a failing deployment is left out, as the Python router does
                 return None
 
@@ -3034,7 +3060,7 @@ class RustEndpoints:
                         "caching": self._cache_responses,
                         "client": model_client(self._core, PLANS["acreate_file"], deployment, kwargs_copy),  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values
                         **kwargs_copy,
-                        "custom_llm_provider": provider,
+                        "custom_llm_provider": _routed_provider(lambda: provider, deployment, request),
                     },  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values
                 )
             self.counters.success_calls[model_name] += 1

@@ -420,6 +420,30 @@ async def test_routed_batch_and_file_calls_run_on_the_deployments_provider_over_
     assert (call.op, call.deployment_id, call.kwargs["custom_llm_provider"]) == (endpoint, "d1", "azure"), call.kwargs
 
 
+@pytest.mark.parametrize(
+    ("pattern", "model", "expected"),
+    [("*", "gpt-4o", "azure"), ("openai/*", "openai/gpt-4o", "openai")],
+    ids=["wildcard naming no provider", "wildcard naming its provider"],
+)
+@pytest.mark.parametrize("endpoint", sorted(ROUTED_BATCH_AND_FILE_REQUESTS))
+async def test_routed_batch_and_file_calls_on_a_wildcard_keep_the_callers_provider_only_when_it_names_none(
+    make_core: MakeCore, host: EndpointHost, endpoint: str, pattern: str, model: str, expected: str
+):
+    core: Final = make_core(model_list=[deployment(pattern, "d1", model=pattern)])
+    await getattr(core, endpoint)(model=model, custom_llm_provider="azure", **ROUTED_BATCH_AND_FILE_REQUESTS[endpoint]())
+    assert host.calls[0].kwargs["custom_llm_provider"] == expected, host.calls[0].kwargs
+
+
+@pytest.mark.parametrize("requested", [{"custom_llm_provider": "openai"}, {}], ids=["caller names openai", "none"])
+async def test_alist_batches_runs_each_deployment_on_its_own_provider(
+    make_core: MakeCore, host: EndpointHost, requested: Mapping[str, object]
+):
+    host.answer("*", SimpleNamespace(first_id=None, last_id=None, data=[], has_more=False))
+    core: Final = make_core(model_list=[deployment("g", "d1", model="anthropic/claude-haiku-5-5")])
+    await core.alist_batches(model="g", **requested)
+    assert host.calls[0].kwargs["custom_llm_provider"] == "anthropic", host.calls[0].kwargs
+
+
 async def test_alist_batches_merges_the_lists_of_every_deployment(make_core: MakeCore, host: EndpointHost):
     host.answer("openai/d1", SimpleNamespace(first_id="a", last_id="b", data=[1, 2], has_more=False))
     host.answer("openai/d2", SimpleNamespace(first_id="c", last_id="d", data=[3], has_more=True))

@@ -1475,6 +1475,14 @@ def test_sync_generic_call_runs_on_the_deployments_provider_over_the_callers(mak
     assert (call.op, call.deployment_id, call.kwargs["custom_llm_provider"]) == ("vs.search", "d1", "azure")
 
 
+def test_sync_generic_call_on_a_wildcard_keeps_the_callers_provider_for_a_known_model(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=[deployment("*", "d1", model="*")])
+    core.vector_store_search(model="gpt-4o", vector_store_id="v", query="q", custom_llm_provider="azure")
+    assert host.calls[0].kwargs["custom_llm_provider"] == "azure", host.calls[0].kwargs
+
+
 def test_sync_generic_call_keeps_the_callers_provider_when_the_deployment_names_none(
     make_core: MakeCore, host: EndpointHost
 ):
