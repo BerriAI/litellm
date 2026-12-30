@@ -553,6 +553,7 @@ def _clientside_deployment(
 _DATABRICKS_PROVIDERS: Final = frozenset({LlmProviders.DATABRICKS.value, LlmProviders.DATABRICKS_AGENT.value})
 _NO_OVERRIDES: Final[Mapping[str, object]] = MappingProxyType({})
 _CONFIGURED_DATABRICKS_AUTH_KEYS: Final = frozenset({*DATABRICKS_OAUTH_KWARGS_KEYS, "api_key"})
+DEPLOYMENT_HOP_ONLY_DEFAULTS: Final = DATABRICKS_OAUTH_KWARGS_KEYS
 
 
 def configured_databricks_auth_a_caller_overrides(
@@ -564,14 +565,14 @@ def configured_databricks_auth_a_caller_overrides(
     other values only when the caller kept the configured endpoint."""
     if deployment_provider(deployment_params) not in _DATABRICKS_PROVIDERS:
         return _NO_OVERRIDES
-    caller_base: Final = any(kwargs.get(key) not in (None, "") for key in ("api_base", "base_url"))
-    caller_pair: Final = _caller_sent_a_pair(defaults, kwargs)
+    caller_base: Final = any(_caller_chose_endpoint(key, defaults, kwargs) for key in ("api_base", "base_url"))
+    caller_pair: Final = any(kwargs.get(key) for key in DATABRICKS_OAUTH_KWARGS_KEYS)
     if not (caller_base or caller_pair):
         return _NO_OVERRIDES
     pair: Final = tuple(
         key
         for key in sorted(DATABRICKS_OAUTH_KWARGS_KEYS)
-        if _configured_not_sent(key, deployment_params, defaults, kwargs, caller_pair=caller_pair)
+        if key not in kwargs and configures_credential(key, kwargs, deployment_params, defaults)
     )
     replaces_key: Final = (
         caller_pair
@@ -610,23 +611,10 @@ def _named_credential_values(
     return CredentialAccessor.get_credential_values(name) if name is not None else _NO_OVERRIDES
 
 
-def _caller_sent_a_pair(defaults: Mapping[str, object], kwargs: Mapping[str, object]) -> bool:
-    """Prompt deployments and ``Router.chat.completions`` merge the router defaults into the request before shaping,
-    so a request pair whose every key matches them is read as those defaults."""
-    return any(bool(kwargs.get(key)) and kwargs.get(key) != defaults.get(key) for key in DATABRICKS_OAUTH_KWARGS_KEYS)
-
-
-def _configured_not_sent(
-    key: str,
-    deployment_params: Mapping[str, object],
-    defaults: Mapping[str, object],
-    kwargs: Mapping[str, object],
-    *,
-    caller_pair: bool,
-) -> bool:
-    if key not in kwargs:
-        return configures_credential(key, kwargs, deployment_params, defaults)
-    return not caller_pair and bool(defaults.get(key)) and kwargs.get(key) == defaults.get(key)
+def _caller_chose_endpoint(key: str, defaults: Mapping[str, object], kwargs: Mapping[str, object]) -> bool:
+    """A prompt deployment's request carries the router defaults into its routed call, so an endpoint equal to the
+    router default is the admin's, not the caller's."""
+    return bool(kwargs.get(key)) and kwargs.get(key) != defaults.get(key)
 
 
 # --- the deployment --------------------------------------------------------------------------

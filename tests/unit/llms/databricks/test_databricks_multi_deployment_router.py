@@ -927,6 +927,28 @@ def test_router_chat_completions_keep_the_deployment_api_key_over_a_router_defau
 
 
 @responses.activate
+def test_router_chat_completions_never_mix_a_caller_half_pair_with_the_router_default_pair(
+    respx_mock: respx.MockRouter,
+) -> None:
+    _token_endpoint_accepting(("configured-id", "configured-secret"))
+    respx_mock.post(_CHAT_URL_A).respond(json=_CHAT_RESPONSE_A)
+    router: Final = Router(
+        model_list=[
+            {"model_name": "oauth-model", "litellm_params": {"model": "databricks/dbrx-instruct", "api_base": _BASE_A}}
+        ],
+        default_litellm_params=dict(_CONFIGURED_PAIR),
+    )
+
+    with pytest.raises(litellm.BadRequestError):
+        router.chat.completions.create(  # pyright: ignore[reportAttributeAccessIssue]  # served by Router.__getattr__
+            model="oauth-model",
+            messages=[{"role": "user", "content": "hi"}],
+            databricks_client_id="caller-id",
+            num_retries=0,
+        )
+
+
+@responses.activate
 @pytest.mark.asyncio
 async def test_prompt_deployment_target_keeps_its_api_key_over_a_router_default_pair(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
@@ -950,16 +972,32 @@ async def test_prompt_deployment_target_keeps_its_api_key_over_a_router_default_
 @responses.activate
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("prompt_params", "router_kwargs"),
+    ("prompt_params", "router_kwargs", "request_kwargs"),
     [
-        ({"model": "dotprompt/pat-model"}, {"default_litellm_params": dict(_CONFIGURED_PAIR)}),
-        ({"model": "dotprompt/databricks/dbrx-instruct", "api_base": _BASE_A, **_CONFIGURED_PAIR}, {}),
+        ({"model": "dotprompt/pat-model"}, {"default_litellm_params": dict(_CONFIGURED_PAIR)}, {}),
+        (
+            {"model": "dotprompt/pat-model"},
+            {"default_litellm_params": dict(_CONFIGURED_PAIR)},
+            {"databricks_client_id": "caller-id"},
+        ),
+        (
+            {"model": "dotprompt/pat-model"},
+            {"default_litellm_params": dict(_CONFIGURED_PAIR)},
+            {"databricks_client_secret": "caller-secret"},
+        ),
+        ({"model": "dotprompt/databricks/dbrx-instruct", "api_base": _BASE_A, **_CONFIGURED_PAIR}, {}, {}),
     ],
-    ids=["routed_target_with_router_default_pair", "direct_call_with_prompt_deployment_pair"],
+    ids=[
+        "routed_target_with_router_default_pair",
+        "routed_target_with_a_caller_client_id_alone",
+        "routed_target_with_a_caller_client_secret_alone",
+        "direct_call_with_prompt_deployment_pair",
+    ],
 )
 async def test_prompt_deployment_never_sends_a_configured_pair_to_a_caller_api_base(
     prompt_params: dict[str, object],
     router_kwargs: dict[str, object],
+    request_kwargs: dict[str, object],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
@@ -968,7 +1006,7 @@ async def test_prompt_deployment_never_sends_a_configured_pair_to_a_caller_api_b
     respx_mock.post(f"{_CALLER_BASE}/chat/completions").respond(json=_CHAT_RESPONSE_A)
     router: Final = _prompt_router(tmp_path, monkeypatch, prompt_params, **router_kwargs)
 
-    with contextlib.suppress(litellm.APIConnectionError):
+    with contextlib.suppress(litellm.APIConnectionError, litellm.BadRequestError):
         await router.acompletion(
             model="prompt-model",
             messages=[{"role": "user", "content": "hi"}],
@@ -976,9 +1014,42 @@ async def test_prompt_deployment_never_sends_a_configured_pair_to_a_caller_api_b
             litellm_logging_obj=_proxy_logging_obj(),
             api_base=_CALLER_BASE,
             num_retries=0,
+            **request_kwargs,
         )
 
     assert caller_token.call_count == 0
+
+
+@responses.activate
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prompt_params", "router_defaults"),
+    [
+        ({"model": "dotprompt/databricks/dbrx-instruct", **_CONFIGURED_PAIR}, {"api_base": _BASE_A}),
+        ({"model": "dotprompt/databricks/dbrx-instruct", "api_base": _BASE_A}, dict(_CONFIGURED_PAIR)),
+    ],
+    ids=["deployment_pair_with_router_default_api_base", "router_default_pair"],
+)
+async def test_prompt_deployment_direct_call_authenticates_with_the_configured_pair(
+    prompt_params: dict[str, object],
+    router_defaults: dict[str, object],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    _token_endpoint_accepting(("configured-id", "configured-secret"))
+    chat: Final = respx_mock.post(_CHAT_URL_A).respond(json=_CHAT_RESPONSE_A)
+    router: Final = _prompt_router(tmp_path, monkeypatch, prompt_params, default_litellm_params=router_defaults)
+
+    response: Final = await router.acompletion(
+        model="prompt-model",
+        messages=[{"role": "user", "content": "hi"}],
+        prompt_variables={"question": "hi"},
+        litellm_logging_obj=_proxy_logging_obj(),
+    )
+
+    assert response.choices[0].message.content == "from workspace a"
+    assert chat.calls.last.request.headers["Authorization"] == "Bearer token-a"
 
 
 @responses.activate
