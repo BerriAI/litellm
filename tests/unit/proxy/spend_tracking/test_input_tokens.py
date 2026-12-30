@@ -719,3 +719,137 @@ def test_input_audio_requests_reserve_at_least_the_serialised_fallback() -> None
     )
     assert text_count is not None
     assert text_count < fallback, "a text-only request must not be floored"
+
+
+_OPAQUE_REASONING_BLOB: Final = "rsn_" + "Q9xZ7bK2mP4wN8vL" * 500
+
+
+@pytest.mark.parametrize(
+    "encrypted_content",
+    [
+        pytest.param(_OPAQUE_REASONING_BLOB, id="raw-opaque"),
+        pytest.param(
+            f"litellm_enc:{base64.b64encode(b'model_id:dep-1').decode()};{_OPAQUE_REASONING_BLOB}",
+            id="affinity-wrapped-opaque",
+        ),
+    ],
+)
+@pytest.mark.parametrize("model", ["gpt-4o", CL100K_MODEL, "claude-sonnet-5-5"])
+@pytest.mark.asyncio
+async def test_opaque_reasoning_encrypted_content_in_responses_input_is_not_counted(
+    model: str, encrypted_content: str
+) -> None:
+    summary: Final = [{"type": "summary_text", "text": "Check the billing path first."}]
+    without_encrypted: Final = {
+        "model": model,
+        "input": [
+            {"role": "user", "content": "Why did this fail?"},
+            {"type": "reasoning", "id": "rs_1", "summary": summary},
+        ],
+    }
+    with_encrypted: Final = {
+        "model": model,
+        "input": [
+            {"role": "user", "content": "Why did this fail?"},
+            {"type": "reasoning", "id": "rs_1", "summary": summary, "encrypted_content": encrypted_content},
+        ],
+    }
+
+    expected: Final = count_input_tokens_for_model(request_body=without_encrypted, model=model)
+    python_counted: Final = count_input_tokens_for_model(request_body=with_encrypted, model=model)
+    async_counted: Final = await count_input_tokens(
+        request_body=with_encrypted, raw_body=json.dumps(with_encrypted).encode(), models=(model,)
+    )
+
+    assert expected is not None
+    assert python_counted == expected
+    assert async_counted[model] == expected
+
+
+@pytest.mark.parametrize("model", ["gpt-4o", "claude-sonnet-5-5"])
+@pytest.mark.asyncio
+async def test_minted_reasoning_encrypted_content_counts_thinking_and_hosted_tool_results_only(model: str) -> None:
+    thinking_text: Final = "Compare the two totals before replying. " * 40
+    hosted_result: Final = {
+        "type": "web_search_tool_result",
+        "tool_use_id": "srvtoolu_1",
+        "content": [{"type": "web_search_result", "title": "Docs", "url": "https://example.com"}],
+    }
+    plain_blocks: Final = json.dumps(
+        [
+            {"type": "thinking", "thinking": thinking_text, "signature": "sig"},
+            {"type": "redacted_thinking", "data": "d"},
+            hosted_result,
+        ],
+        separators=(",", ":"),
+    )
+    padded_blocks: Final = json.dumps(
+        [
+            {"type": "thinking", "thinking": thinking_text, "signature": "S" * 6_000},
+            {"type": "redacted_thinking", "data": "R" * 6_000},
+            hosted_result,
+        ],
+        separators=(",", ":"),
+    )
+    plain_body: Final = {
+        "model": model,
+        "input": [{"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": plain_blocks}],
+    }
+    padded_body: Final = {
+        "model": model,
+        "input": [{"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": padded_blocks}],
+    }
+    empty_reasoning_body: Final = {
+        "model": model,
+        "input": [{"type": "reasoning", "id": "rs_1", "summary": []}],
+    }
+
+    plain_count: Final = await count_input_tokens(
+        request_body=plain_body, raw_body=json.dumps(plain_body).encode(), models=(model,)
+    )
+    padded_count: Final = await count_input_tokens(
+        request_body=padded_body, raw_body=json.dumps(padded_body).encode(), models=(model,)
+    )
+    empty_count: Final = count_input_tokens_for_model(request_body=empty_reasoning_body, model=model)
+
+    assert empty_count is not None
+    assert padded_count[model] == plain_count[model]
+    assert plain_count[model] > empty_count
+
+
+def test_encrypted_content_outside_top_level_reasoning_items_is_still_counted() -> None:
+    payload: Final = "opaque text " * 200
+    plain_tool_body: Final = {
+        "model": "gpt-4o",
+        "input": [{"type": "function_call_output", "call_id": "c1", "output": "ok"}],
+    }
+    nested_reasoning_tool_body: Final = {
+        "model": "gpt-4o",
+        "input": [
+            {
+                "type": "function_call_output",
+                "call_id": "c1",
+                "output": [{"type": "reasoning", "encrypted_content": payload}],
+            }
+        ],
+    }
+    message_encrypted_part_body: Final = {
+        "model": "gpt-4o",
+        "input": [
+            {
+                "role": "user",
+                "content": [{"type": "encrypted_content", "encrypted_content": payload}],
+            }
+        ],
+    }
+    empty_message_body: Final = {"model": "gpt-4o", "input": [{"role": "user", "content": []}]}
+
+    plain_tool_count: Final = count_input_tokens_for_model(request_body=plain_tool_body, model="gpt-4o")
+    nested_tool_count: Final = count_input_tokens_for_model(request_body=nested_reasoning_tool_body, model="gpt-4o")
+    encrypted_part_count: Final = count_input_tokens_for_model(request_body=message_encrypted_part_body, model="gpt-4o")
+    empty_message_count: Final = count_input_tokens_for_model(request_body=empty_message_body, model="gpt-4o")
+
+    assert plain_tool_count is not None and nested_tool_count is not None
+    assert encrypted_part_count is not None and empty_message_count is not None
+    assert nested_tool_count - plain_tool_count > 100
+    assert encrypted_part_count - empty_message_count > 100

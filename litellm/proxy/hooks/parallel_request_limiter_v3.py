@@ -121,6 +121,9 @@ from litellm.redis.stores.rate_limits import (
     RateLimitStore,
 )
 from litellm.responses.litellm_completion_transformation.compaction_items import billable_input_since_newest_compaction
+from litellm.responses.litellm_completion_transformation.reasoning_items import (
+    without_opaque_reasoning_encrypted_content,
+)
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
 from litellm.types.proxy.auth.customer_hierarchy import CustomerScopeAuth
@@ -3103,7 +3106,9 @@ def estimate_tokens_and_unpriced_media(
     )
     messages, prompt, raw_input = selected_fields
     original_input: Final = (
-        without_gemini_web_search_calls(billable_input_since_newest_compaction(raw_input))
+        without_opaque_reasoning_encrypted_content(
+            without_gemini_web_search_calls(billable_input_since_newest_compaction(raw_input))
+        )
         if call_type in RESPONSES_API_CALL_TYPES
         else raw_input
     )

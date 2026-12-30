@@ -294,6 +294,24 @@ PARITY_REQUESTS: Final[tuple[dict[str, object], ...]] = (
             {"role": "assistant", "content": "Sure."},
         ],
     },
+    {
+        "model": MODEL,
+        "input": [
+            {"role": "user", "content": "Why did it fail?"},
+            {
+                "type": "reasoning",
+                "id": "rs_1",
+                "summary": [{"type": "summary_text", "text": "Check budget."}],
+                "encrypted_content": "rsn_opaque_blob_1234567890",
+            },
+            {
+                "type": "reasoning",
+                "id": "rs_2",
+                "summary": [],
+                "encrypted_content": "litellm_enc:bW9kZWxfaWQ6ZGVwLTE=;rsn_wrapped_opaque_blob",
+            },
+        ],
+    },
     {"model": MODEL, "input": "a single embedding string"},
     {"model": MODEL, "input": [[101, 2023, 5], [7]], "encoding_format": "float"},
     {"model": MODEL, "query": "best harbour", "documents": ["doc one", {"text": "doc two", "title": "T", "n": 3}]},
@@ -354,6 +372,28 @@ DECLINED_REQUESTS: Final[tuple[dict[str, object], ...]] = (
     {"model": MODEL, "prompt": 1.5},
     {"model": MODEL, "documents": [{"score": 0.5}]},
     {"model": MODEL, "file": "audio.mp3"},
+    {
+        "model": MODEL,
+        "input": [
+            {
+                "type": "reasoning",
+                "id": "rs_1",
+                "summary": [],
+                "encrypted_content": '[{"type":"thinking","thinking":"step one","signature":"sig"}]',
+            }
+        ],
+    },
+    {
+        "model": MODEL,
+        "input": [
+            {
+                "type": "reasoning",
+                "id": "rs_1",
+                "summary": [],
+                "encrypted_content": 'litellm_enc:bW9kZWxfaWQ6ZGVwLTE=;[{"type":"thinking","thinking":"step one","signature":"sig"}]',
+            }
+        ],
+    },
 )
 
 

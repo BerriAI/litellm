@@ -48,7 +48,7 @@ impl TokenCounter {
         } else if let Some(prompt) = &request.prompt {
             self.count_text_value(prompt)?
         } else if let Some(input) = &request.input {
-            self.count_text_value(input)?
+            self.count_input_value(input)?
         } else if request.query.is_some() || request.documents.is_some() {
             self.count_optional_text_value(request.query.as_ref())?
                 + self.count_optional_text_value(request.documents.as_ref())?
@@ -79,6 +79,38 @@ impl TokenCounter {
             includes_system_message,
         )?;
         Ok(message_tokens + extra_tokens)
+    }
+
+    fn count_input_value(&self, value: &TextValue) -> Result<usize, Error> {
+        match value {
+            TextValue::List(items) => items
+                .iter()
+                .map(|item| self.count_input_item(item))
+                .sum::<Result<usize, _>>(),
+            _ => self.count_text_value(value),
+        }
+    }
+
+    fn count_input_item(&self, item: &TextValue) -> Result<usize, Error> {
+        let TextValue::Object(entries) = item else {
+            return self.count_text_value(item);
+        };
+        if !matches!(entries.get("type"), Some(TextValue::Text(kind)) if kind == "reasoning") {
+            return self.count_text_value(item);
+        }
+        let Some(TextValue::Text(encrypted_content)) = entries.get("encrypted_content") else {
+            return self.count_text_value(item);
+        };
+        if encrypted_content.is_empty() {
+            return self.count_text_value(item);
+        }
+        if may_be_minted_reasoning_json(encrypted_content) {
+            return Err(Unsupported::ReasoningEncryptedContent.into());
+        }
+        self.count_text(&python_json::dumps_object_without_key(
+            entries,
+            "encrypted_content",
+        )?)
     }
 
     fn count_optional_text_value(&self, value: Option<&TextValue>) -> Result<usize, Error> {
@@ -176,4 +208,12 @@ impl TokenCounter {
         };
         Ok(REPLY_PRIMING_TOKENS + tool_tokens + choice_tokens)
     }
+}
+
+fn may_be_minted_reasoning_json(encrypted_content: &str) -> bool {
+    let unwrapped = encrypted_content
+        .strip_prefix("litellm_enc:")
+        .and_then(|rest| rest.split_once(';'))
+        .map_or(encrypted_content, |(_, original)| original);
+    encrypted_content.trim_start().starts_with('[') || unwrapped.trim_start().starts_with('[')
 }

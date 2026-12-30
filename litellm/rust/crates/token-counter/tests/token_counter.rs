@@ -104,6 +104,7 @@ mod json {
                 Unsupported::MissingInput
                     | Unsupported::FloatText
                     | Unsupported::ContentBlock
+                    | Unsupported::ReasoningEncryptedContent
                     | Unsupported::ArrayItems
             ))
         ));
@@ -203,8 +204,40 @@ mod json {
             #[case::array_without_items(
                 br#"{"model":"m","messages":[],"tools":[{"name":"f","input_schema":{"type":"object","properties":{"x":{"type":"array"}}}}]}"#
             )]
+            #[case::minted_reasoning_json_array(
+                br#"{"model":"m","input":[{"type":"reasoning","id":"rs_1","encrypted_content":"[{\"type\":\"thinking\",\"thinking\":\"hi\",\"signature\":\"s\"}]"}]}"#
+            )]
+            #[case::wrapped_minted_reasoning_json_array(
+                br#"{"model":"m","input":[{"type":"reasoning","id":"rs_1","encrypted_content":"litellm_enc:bW9kZWxfaWQ6ZGVwLTE=;[{\"type\":\"thinking\",\"thinking\":\"hi\",\"signature\":\"s\"}]"}]}"#
+            )]
             fn shapes_outside_the_mirror_are_declined_at_count(#[case] body: &[u8]) {
                 super::assert_shapes_outside_the_mirror_are_declined_at_count($loader, body);
+            }
+
+            #[rstest]
+            #[case::raw_opaque("rsn_opaque_payload_without_brackets_1234567890")]
+            #[case::affinity_wrapped_opaque(
+                "litellm_enc:bW9kZWxfaWQ6ZGVwLTE=;rsn_opaque_payload_without_brackets_1234567890"
+            )]
+            fn opaque_reasoning_encrypted_content_in_responses_input_is_excluded(
+                #[case] encrypted_content: &str,
+            ) {
+                let counter = super::counter($loader);
+                let without = format!(
+                    r#"{{"model":"m","input":[{{"role":"user","content":"hi"}},{{"type":"reasoning","id":"rs_1","summary":[{{"type":"summary_text","text":"Check first."}}]}}]}}"#,
+                );
+                let with = format!(
+                    r#"{{"model":"m","input":[{{"role":"user","content":"hi"}},{{"type":"reasoning","id":"rs_1","summary":[{{"type":"summary_text","text":"Check first."}}],"encrypted_content":"{encrypted_content}"}}]}}"#,
+                );
+                let without_count = counter
+                    .count_request(&CountableRequest::parse(without.as_bytes()).expect("parses"))
+                    .expect("counts")
+                    .input_tokens;
+                let with_count = counter
+                    .count_request(&CountableRequest::parse(with.as_bytes()).expect("parses"))
+                    .expect("counts")
+                    .input_tokens;
+                assert_eq!(with_count, without_count);
             }
 
             #[test]

@@ -2694,6 +2694,29 @@ _ESTIMATE_INPUTS: Final[tuple[object, ...]] = (
     [{"type": "message", "role": "user", "content": "hi"}, {"type": "function_call_output", "output": "ok"}],
     [{"type": "compaction", "encrypted_content": "x"}, {"role": "user", "content": "after"}],
     [
+        {"role": "user", "content": "q"},
+        {
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [{"type": "summary_text", "text": "plan"}],
+            "encrypted_content": "rsn_opaque_payload_1234567890",
+        },
+        {
+            "type": "reasoning",
+            "id": "rs_2",
+            "summary": [],
+            "encrypted_content": "litellm_enc:bW9kZWxfaWQ6ZGVwLTE=;rsn_wrapped_opaque_payload",
+        },
+    ],
+    [
+        {
+            "type": "reasoning",
+            "id": "rs_3",
+            "summary": [],
+            "encrypted_content": '[{"type":"thinking","thinking":"step one","signature":"sig"}]',
+        }
+    ],
+    [
         {"type": "web_search_call", "id": "ws_gsearch_resp_1_0123abcd", "status": "completed"},
         {"type": "web_search_call", "id": "ws_67f0a1b2", "status": "completed"},
         {"role": "user", "content": "q"},

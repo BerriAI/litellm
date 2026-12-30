@@ -3,7 +3,9 @@
 
 use std::io::{self, Write};
 
-use serde::Serialize;
+use indexmap::IndexMap;
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer as SerdeSerializer};
 use serde_json::ser::{Formatter, Serializer};
 
 use super::types::TextValue;
@@ -19,6 +21,66 @@ pub(super) fn dumps(value: &TextValue) -> Result<String, Error> {
         .map_err(Unsupported::JsonSerialization)?;
     debug_assert_eq!(output.len(), output.capacity());
     String::from_utf8(output).map_err(|error| Unsupported::JsonUtf8(error).into())
+}
+
+pub(super) fn dumps_object_without_key(
+    entries: &IndexMap<String, TextValue>,
+    excluded_key: &str,
+) -> Result<String, Error> {
+    let len = object_len_without_key(entries, excluded_key)?;
+    let mut output = Vec::with_capacity(len);
+    ObjectWithoutKey {
+        entries,
+        excluded_key,
+    }
+    .serialize(&mut Serializer::with_formatter(
+        &mut output,
+        PythonFormatter,
+    ))
+    .map_err(Unsupported::JsonSerialization)?;
+    debug_assert_eq!(output.len(), output.capacity());
+    String::from_utf8(output).map_err(|error| Unsupported::JsonUtf8(error).into())
+}
+
+struct ObjectWithoutKey<'a> {
+    entries: &'a IndexMap<String, TextValue>,
+    excluded_key: &'a str,
+}
+
+impl Serialize for ObjectWithoutKey<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: SerdeSerializer,
+    {
+        let count = self
+            .entries
+            .keys()
+            .filter(|key| key.as_str() != self.excluded_key)
+            .count();
+        let mut map = serializer.serialize_map(Some(count))?;
+        for (key, value) in self.entries {
+            if key.as_str() != self.excluded_key {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
+}
+
+fn object_len_without_key(
+    entries: &IndexMap<String, TextValue>,
+    excluded_key: &str,
+) -> Result<usize, Error> {
+    let count = entries
+        .keys()
+        .filter(|key| key.as_str() != excluded_key)
+        .count();
+    entries
+        .iter()
+        .filter(|(key, _)| key.as_str() != excluded_key)
+        .try_fold(2 + count.saturating_sub(1) * 2, |len, (key, value)| {
+            Ok(len + quoted_len(key) + 2 + serialized_len(value)?)
+        })
 }
 
 fn serialized_len(value: &TextValue) -> Result<usize, Error> {
@@ -151,5 +213,35 @@ mod tests {
             error,
             crate::Error::Unsupported(crate::Unsupported::FloatText)
         ));
+    }
+
+    #[rstest]
+    #[case::only_key(r#"{"encrypted_content":"abc"}"#, "{}")]
+    #[case::first_key(
+        r#"{"encrypted_content":"abc","type":"reasoning"}"#,
+        r#"{"type": "reasoning"}"#
+    )]
+    #[case::middle_key(
+        r#"{"type":"reasoning","encrypted_content":"abc","id":"rs_1"}"#,
+        r#"{"type": "reasoning", "id": "rs_1"}"#
+    )]
+    #[case::last_key(
+        r#"{"type":"reasoning","summary":[{"type":"summary_text","text":"ok"}],"encrypted_content":"abc"}"#,
+        r#"{"type": "reasoning", "summary": [{"type": "summary_text", "text": "ok"}]}"#
+    )]
+    fn dumps_object_without_key_preserves_order_and_matches_python(
+        #[case] input: &str,
+        #[case] expected: &str,
+    ) {
+        let crate::types::TextValue::Object(entries) =
+            serde_json::from_str(input).expect("fixture parses")
+        else {
+            panic!("fixture must be a JSON object");
+        };
+
+        assert_eq!(
+            super::dumps_object_without_key(&entries, "encrypted_content").expect("fixture dumps"),
+            expected
+        );
     }
 }
