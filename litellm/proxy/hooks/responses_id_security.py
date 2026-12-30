@@ -5,6 +5,7 @@ This hook uses the DBSpendUpdateWriter to batch-write response IDs to the databa
 instead of writing immediately on each request.
 """
 
+import functools
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeVar
@@ -39,6 +40,7 @@ from litellm.types.utils import (
 if TYPE_CHECKING:
     from litellm.caching.caching import DualCache
     from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.utils import ProxyLogging
 
 
 _RESPONSES_API_PROVIDER_PREFIX: Final = "/openai"
@@ -513,3 +515,13 @@ def decrypted_response_id(response_id: str) -> str:
     """The id a client-facing response id stands for, the same for every encryption of one response."""
     original_response_id, _, _ = ResponsesIDSecurity()._decrypt_response_id(response_id)
     return original_response_id
+
+
+def response_id_refuser(
+    proxy_logging_obj: "ProxyLogging", user_api_key_dict: "UserAPIKeyAuth"
+) -> Callable[[str], str | None] | None:
+    """The live hook's refusal for one caller, remembered per id since a batch file names the same ids line after line."""
+    hook: Final = proxy_logging_obj.get_proxy_hook("responses_id_security")
+    if not isinstance(hook, ResponsesIDSecurity):
+        return None
+    return functools.cache(functools.partial(hook.response_id_refusal, user_api_key_dict=user_api_key_dict))

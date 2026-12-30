@@ -36,6 +36,7 @@ from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
 from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
+from litellm.proxy.hooks.responses_id_security import response_id_refuser
 from litellm.proxy.litellm_pre_call_utils import (
     ROUTER_RESERVED_METADATA_FIELDS,
     LiteLLMProxyRequestSetup,
@@ -44,6 +45,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     metadata_variable_name_for_route,
     normalized_metadata_object,
 )
+from litellm.proxy.openai_files_endpoints.batch_file_validation import response_id_refusal_in
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
 from litellm.proxy.utils import PrismaClient, ProxyLogging
@@ -543,7 +545,7 @@ class LiteLLMExecutedBatchRunner:
     ) -> LiteLLMBatch:
         endpoint: Final = _validate_endpoint(create_request.get("endpoint"))
         content: Final = await self._download_input(unified_input_file_id, user_api_key_dict)
-        parsed: Final = parse_batch_input(content, endpoint, self._body_rejection(model, user_api_key_dict.team_id))
+        parsed: Final = parse_batch_input(content, endpoint, self._body_rejection(model, user_api_key_dict))
         if isinstance(parsed, InvalidBatchInput):
             raise batch_error(400, f"Invalid batch input file: {parsed.describe()}")
         llm_batch_id: Final = f"{LITELLM_EXECUTED_BATCH_ID_PREFIX}{uuid_module.uuid4().hex}"
@@ -625,7 +627,9 @@ class LiteLLMExecutedBatchRunner:
             return failed
         return await self.batches.load_batch(batch.id) or batch
 
-    def _body_rejection(self, model: str, team_id: str | None) -> BodyRejection:
+    def _body_rejection(self, model: str, user_api_key_dict: UserAPIKeyAuth) -> BodyRejection:
+        refuse_response_id: Final = response_id_refuser(self.proxy_logging_obj, user_api_key_dict)
+
         def reject(body: Mapping[str, object]) -> str | None:
             try:
                 is_request_body_safe(
@@ -633,11 +637,12 @@ class LiteLLMExecutedBatchRunner:
                     general_settings=dict(self.general_settings),
                     llm_router=self.llm_router,
                     model=model,
-                    team_id=team_id,
+                    team_id=user_api_key_dict.team_id,
                 )
             except ValueError as e:
                 return str(e)
-            return None
+            refusal: Final = None if refuse_response_id is None else response_id_refusal_in(body, refuse_response_id)
+            return None if refusal is None else f"names a response id this key may not use. {refusal}"
 
         return reject
 

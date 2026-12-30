@@ -122,14 +122,16 @@ def _addressed_response_ids(body: Mapping[str, object]) -> tuple[str, ...]:
     return tuple(candidate for candidate in candidates if isinstance(candidate, str) and candidate)
 
 
+def response_id_refusal_in(body: Mapping[str, object], refuse_response_id: ResponseIdRefuser) -> str | None:
+    refusals: Final = (refuse_response_id(response_id) for response_id in _addressed_response_ids(body))
+    return next((refusal for refusal in refusals if refusal is not None), None)
+
+
 def _refused_response_id(
     line_number: int, parsed: Mapping[str, object], refuse_response_id: ResponseIdRefuser
 ) -> BatchFileResponseIdRefused | None:
     body: Final = as_str_mapping(parsed.get("body"))
-    refusals: Final = (
-        refuse_response_id(response_id) for response_id in (() if body is None else _addressed_response_ids(body))
-    )
-    detail: Final = next((refusal for refusal in refusals if refusal is not None), None)
+    detail: Final = None if body is None else response_id_refusal_in(body, refuse_response_id)
     return None if detail is None else BatchFileResponseIdRefused(line_number=line_number, detail=detail)
 
 
