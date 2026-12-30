@@ -158,9 +158,9 @@ def test_a_caller_api_base_receives_only_the_callers_own_key(
     owned: OwnedProxy, peer: Wire, model: str, path: str, expected: tuple[str | None, ...]
 ) -> None:
     status, text = _chat(owned, model, api_base=f"{peer.url}{path}", api_key=_CALLER_KEY)
+    received: Final = _auth_headers(peer.drain())
 
-    assert status == 200, text
-    assert _auth_headers(peer.drain()) == (expected,)
+    assert (status, received) == (200, (expected,)), text
 
 
 @pytest.mark.parametrize(
@@ -175,9 +175,9 @@ def test_a_caller_api_base_without_a_key_is_refused_before_it_reaches_the_caller
     owned: OwnedProxy, peer: Wire, model: str, path: str
 ) -> None:
     status, text = _chat(owned, model, api_base=f"{peer.url}{path}")
+    received: Final = _auth_headers(peer.drain())
 
-    assert (status, "never sent to an api_base" in text) == (400, True), text
-    assert _auth_headers(peer.drain()) == ()
+    assert (status, "never sent to an api_base" in text, received) == (400, True, ()), text
 
 
 @pytest.mark.parametrize(
@@ -191,6 +191,6 @@ def test_an_api_base_the_admin_chose_receives_the_deployments_credentials(
     owned: OwnedProxy, peer: Wire, model: str, path: str
 ) -> None:
     status, text = _chat(owned, model, api_base=f"{peer.url}{path}")
+    received: Final = _auth_headers(peer.drain())
 
-    assert status == 200, text
-    assert _auth_headers(peer.drain()) == ((f"Bearer {_DEPLOYMENT_KEY}", None, _GATEWAY_HEADER, _ORGANIZATION),)
+    assert (status, received) == (200, ((f"Bearer {_DEPLOYMENT_KEY}", None, _GATEWAY_HEADER, _ORGANIZATION),)), text
