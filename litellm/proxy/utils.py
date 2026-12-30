@@ -1733,25 +1733,36 @@ def _timed_out_earlier_records(
 
 
 def _record_pricing(
-    model_call_details: Mapping[str, object], record: Mapping[str, object], base_model: str | None
+    model_call_details: Mapping[str, object],
+    record: Mapping[str, object],
+    base_model: str | None,
+    final_deployment_id: str | None,
 ) -> tuple[Mapping[str, object], str | None]:
     """The ``(model_call_details, base_model)`` to price one earlier attempt with: the record's own
     deployment model and ``base_model`` when it served a different model than the final attempt
-    (the provider is then inferred from that model), else the final attempt's."""
+    (the provider is then inferred from that model), else the final attempt's, and the ``model_id``
+    of the record's own deployment whenever that deployment is not the final attempt's."""
+    record_deployment: Final = _record_deployment_id(record)
+    attempt_details: Final = (
+        model_call_details
+        if record_deployment is not None and record_deployment == final_deployment_id
+        else _with_deployment_model_id(model_call_details, _deployment_model_id(record_deployment))
+    )
     record_model: Final = record.get("model")
     if not isinstance(record_model, str) or record_model == model_call_details.get("model"):
-        return model_call_details, base_model
+        return (model_call_details if record_deployment is None else attempt_details), base_model
     record_base_model: Final = record.get("base_model")
-    record_model_id: Final = _deployment_model_id(_record_deployment_id(record))
     return (
-        {
-            **{key: value for key, value in model_call_details.items() if key != "model_id"},
-            "model": record_model,
-            "custom_llm_provider": None,
-            "optional_params": _with_model_id(model_call_details.get("optional_params"), record_model_id),
-        },
+        {**attempt_details, "model": record_model, "custom_llm_provider": None},
         record_base_model if isinstance(record_base_model, str) else None,
     )
+
+
+def _with_deployment_model_id(details: Mapping[str, object], model_id: str | None) -> Mapping[str, object]:
+    return {
+        **{key: value for key, value in details.items() if key != "model_id"},
+        "optional_params": _with_model_id(details.get("optional_params"), model_id),
+    }
 
 
 def _deployment_model_id(deployment_id: str | None) -> str | None:
@@ -1775,8 +1786,9 @@ def _billed_earlier_attempt(
     index: int,
     estimated_usage: Usage,
     base_model: str | None,
+    final_deployment_id: str | None,
 ) -> BilledFailedAttempt:
-    pricing_details, pricing_base_model = _record_pricing(model_call_details, record, base_model)
+    pricing_details, pricing_base_model = _record_pricing(model_call_details, record, base_model, final_deployment_id)
     return BilledFailedAttempt(
         attempted_retries=_attempt_number(record, index),
         deployment_id=_record_deployment_id(record),
@@ -1847,7 +1859,7 @@ def _billed_earlier_attempts(
     connect timeout is billed too; any other failure class is not."""
     final_identity: Final = _final_attempt_identity(litellm_params, deployment_id)
     return tuple(
-        _billed_earlier_attempt(model_call_details, record, index, estimated_usage, base_model)
+        _billed_earlier_attempt(model_call_details, record, index, estimated_usage, base_model, deployment_id)
         for index, record in enumerate(_timed_out_earlier_records(litellm_params, final_identity))
     )
 
@@ -2568,7 +2580,7 @@ def _failure_fields_to_lift(
     _row_pricing_details, _row_base_model = (
         (_model_call_details, _base_model)
         if _client_seen is None
-        else _record_pricing(_model_call_details, _client_seen, _base_model)
+        else _record_pricing(_model_call_details, _client_seen, _base_model, _deployment_id)
     )
     _usage_to_lift: Final = (
         _usage_the_success_left_unbilled(_logging_obj)
