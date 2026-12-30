@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from itertools import chain
 from math import ceil, isfinite
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
 
 from pydantic import Field, TypeAdapter, ValidationError
 
@@ -15,7 +15,9 @@ import litellm
 from litellm import ModelResponse, verbose_logger
 from litellm._internal_context import with_service_target
 from litellm.caching.caching import DualCache
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache
+from litellm.constants import LATENCY_ROUTING_IN_FLIGHT_METADATA_KEY
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
 from litellm.litellm_core_utils.core_helpers import (
@@ -28,6 +30,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.token_counter import deployment_input_tokens, deployment_input_tokens_async
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET
 from litellm.responses.utils import ResponseAPILoggingUtils
+from litellm.router_strategy.least_busy import LeastBusyLoggingHandler
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import response_tpm_tokens
 from litellm.types.caching import RedisPipelineIncrementOperation
 from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponsesAPIResponse
@@ -35,6 +38,8 @@ from litellm.types.utils import LiteLLMPydanticObjectBase
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
+
+    from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
     Span = _Span
 else:
@@ -48,7 +53,7 @@ class RoutingArgs(LiteLLMPydanticObjectBase):
     ttft_percentile: float | None = Field(default=None, gt=0, le=1)
 
 
-def _average_latency(samples: Sequence[float]) -> float:
+def _average(samples: Sequence[float]) -> float:
     if not samples:
         return 0.0
     return sum(samples) / len(samples)
@@ -68,6 +73,27 @@ def _usable_latency_samples(samples: Sequence[float]) -> tuple[float, ...]:
     leaving the deployment filter empty.
     """
     return tuple(sample for sample in samples if isfinite(sample) and sample >= 0)
+
+
+class _Candidate(NamedTuple):
+    deployment: Mapping[str, object]
+    deployment_id: str
+    latency: float
+    sampled_in_flight: float
+
+
+def _expected_latency(candidate: _Candidate, in_flight: int, fastest: float) -> float:
+    """The sampled latency already includes the load its requests met, so it is scaled only by how much busier or
+    idler the deployment is now. A deployment without samples is tried while idle, then ranked as the fastest one."""
+    if candidate.latency == 0 and in_flight == 0:
+        return 0.0
+    return (candidate.latency or fastest) * (1 + in_flight) / (1 + candidate.sampled_in_flight)
+
+
+def _in_flight_at_pick(metadata: object, deployment_id: str) -> int | None:
+    counts: Final = as_str_mapping(require_get(metadata).get(LATENCY_ROUTING_IN_FLIGHT_METADATA_KEY)) or {}
+    count: Final = counts.get(deployment_id)
+    return count if isinstance(count, int) else None
 
 
 def _ttft_seconds(elapsed: timedelta | float) -> float:
@@ -174,6 +200,7 @@ local function merged_with(saved)
     if type(deployment) ~= 'table' then deployment = {} end
     append(deployment, 'latency_normalized', tonumber(ARGV[4]))
     append(deployment, 'time_to_first_token_seconds', tonumber(ARGV[5]))
+    append(deployment, 'in_flight_at_pick', tonumber(ARGV[6]))
     latency_map[ARGV[1]] = deployment
     return cjson.encode(latency_map)
 end
@@ -182,14 +209,14 @@ local remaining = redis.call('PTTL', KEYS[1])
 -- a map in its last millisecond has aged out, so its samples are not carried into a new window
 local saved = remaining ~= 0 and redis.call('GET', KEYS[1]) or '{}'
 local readable, merged = pcall(merged_with, saved)
-if not readable and ARGV[6] ~= '' then readable, merged = pcall(merged_with, ARGV[6]) end
+if not readable and ARGV[7] ~= '' then readable, merged = pcall(merged_with, ARGV[7]) end
 if not readable then return redis.error_reply('unreadable latency map') end
 if remaining <= 0 or remaining > window then remaining = window end
 redis.call('SET', KEYS[1], merged, 'PX', remaining)
 local now = redis.call('TIME')
 return {merged, now[1], now[2]}
 """
-_SAMPLE_FIELDS: Final = ("latency_normalized", "time_to_first_token_seconds")
+_SAMPLE_FIELDS: Final = ("latency_normalized", "time_to_first_token_seconds", "in_flight_at_pick")
 _SHARED_LATENCY_MAP: Final = TypeAdapter(Mapping[str, Mapping[str, object]])
 _MERGE_REPLY: Final = TypeAdapter(tuple[str | bytes, int, int])
 _SAMPLES: Final = TypeAdapter(Sequence[float])
@@ -273,11 +300,35 @@ class LowestLatencyLoggingHandler(CustomLogger):
         router_cache: DualCache,
         routing_args: Mapping[str, object] = {},
         clock: Callable[[], datetime] = _local_now,
+        reservation_store: InMemoryCache | None = None,
     ):
         self.router_cache = router_cache
         self.routing_args = RoutingArgs.model_validate(routing_args)
         self.clock: Final = clock
+        self._in_flight: Final = LeastBusyLoggingHandler(router_cache, reservation_store=reservation_store)
         self._adopted_at: Final[dict[str, tuple[int, int]]] = {}  # mutable-ok: newest merge adopted per map
+
+    @with_service_target(ROUTER_USAGE_TARGET)
+    def log_pre_api_call(self, model: str, messages: object, kwargs: Mapping[str, object]) -> None:
+        self._in_flight.log_pre_api_call(model, messages, kwargs)
+
+    @with_service_target(ROUTER_USAGE_TARGET)
+    def log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self._in_flight.log_failure_event(kwargs, response_obj, start_time, end_time)
+
+    @with_service_target(ROUTER_USAGE_TARGET)
+    async def async_post_call_failure_hook(
+        self,
+        request_data: Mapping[str, object],
+        original_exception: Exception,
+        user_api_key_dict: "UserAPIKeyAuth",
+        traceback_str: str | None = None,
+    ) -> None:
+        await self._in_flight.async_post_call_failure_hook(
+            request_data, original_exception, user_api_key_dict, traceback_str
+        )
 
     def _increment_shared_usage(
         self, model_group: object, deployment_id: object, minute: str, total_tokens: int
@@ -305,7 +356,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
             verbose_logger.debug("lowest_latency: shared usage was not recorded - %s", e)
 
     def _shared_sample_args(
-        self, deployment_id: str, latency: str, time_to_first_token: float | None
+        self, deployment_id: str, latency: str, time_to_first_token: float | None, in_flight_at_pick: int | None
     ) -> tuple[str | int, ...]:
         return (
             deployment_id,
@@ -313,6 +364,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
             max(1, int(self.routing_args.ttl * 1000)),
             latency,
             "" if time_to_first_token is None else f"{time_to_first_token}",
+            "" if in_flight_at_pick is None else in_flight_at_pick,
         )
 
     def _adopt_shared_samples(
@@ -336,6 +388,21 @@ class LowestLatencyLoggingHandler(CustomLogger):
             for field in _SAMPLE_FIELDS:
                 latency_map[deployment_id].pop(field, None)
 
+    def _append_in_flight(
+        self,
+        latency_map: dict[str, dict[str, object]],  # mutable-ok: see _adopt_shared_samples
+        deployment_id: str,
+        in_flight_at_pick: int | None,
+    ) -> None:
+        if in_flight_at_pick is None:
+            return
+        recorded: Final = _SAMPLES.validate_python(latency_map[deployment_id].get("in_flight_at_pick") or ())
+        window: Final = max(1, self.routing_args.max_latency_list_size)
+        latency_map[deployment_id]["in_flight_at_pick"] = [  # rebind-ok: a copy would lose concurrent samples
+            *recorded,
+            in_flight_at_pick,
+        ][-window:]
+
     def _record_samples(
         self,
         latency_key: str,
@@ -343,12 +410,14 @@ class LowestLatencyLoggingHandler(CustomLogger):
         deployment_id: str,
         latency: str,
         time_to_first_token: float | None,
+        in_flight_at_pick: int | None,
     ) -> None:
+        self._append_in_flight(latency_map, deployment_id, in_flight_at_pick)
         self.router_cache.set_cache(key=latency_key, value=latency_map, local_only=True, ttl=self.routing_args.ttl)
         redis_cache: Final = self.router_cache.redis_cache
         if redis_cache is None:
             return
-        sample: Final = self._shared_sample_args(deployment_id, latency, time_to_first_token)
+        sample: Final = self._shared_sample_args(deployment_id, latency, time_to_first_token, in_flight_at_pick)
         try:
             self._adopt_shared_samples(latency_key, latency_map, _merged_sample(redis_cache, latency_key, sample))
         except Exception as e:  # noqa: BLE001  # a sample that cannot be shared must not fail the request it timed
@@ -366,14 +435,16 @@ class LowestLatencyLoggingHandler(CustomLogger):
         deployment_id: str,
         latency: str,
         time_to_first_token: float | None,
+        in_flight_at_pick: int | None,
     ) -> None:
+        self._append_in_flight(latency_map, deployment_id, in_flight_at_pick)
         await self.router_cache.async_set_cache(
             key=latency_key, value=latency_map, local_only=True, ttl=self.routing_args.ttl
         )
         redis_cache: Final = self.router_cache.redis_cache
         if redis_cache is None:
             return
-        sample: Final = self._shared_sample_args(deployment_id, latency, time_to_first_token)
+        sample: Final = self._shared_sample_args(deployment_id, latency, time_to_first_token, in_flight_at_pick)
         try:
             self._adopt_shared_samples(
                 latency_key, latency_map, await _async_merged_sample(redis_cache, latency_key, sample)
@@ -428,6 +499,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
 
     @with_service_target(ROUTER_USAGE_TARGET)
     def log_success_event(self, kwargs: Mapping[str, object], response_obj: object, start_time, end_time):
+        self._in_flight.log_success_event(kwargs, response_obj, start_time, end_time)
         if is_batch_retrieve_call_type(kwargs.get("call_type")) or kwargs.get("cache_hit") is True:
             return
         try:
@@ -559,6 +631,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                     f"{id}",
                     "" if caller_hung_up else f"{final_value}",
                     time_to_first_token,
+                    None if caller_hung_up else _in_flight_at_pick(subscript(litellm_params, metadata_field), f"{id}"),
                 )
                 self._increment_shared_usage(model_group, id, _shared_minute(now), total_tokens)
 
@@ -577,6 +650,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
         """
         Check if Timeout Error, if timeout set deployment latency -> 100
         """
+        await self._in_flight.async_log_failure_event(kwargs, response_obj, start_time, end_time)
         if is_batch_retrieve_call_type(kwargs.get("call_type")):
             return
         try:
@@ -627,7 +701,14 @@ class LowestLatencyLoggingHandler(CustomLogger):
                             1:
                         ] + [1000.0]
 
-                    await self._async_record_samples(latency_key, request_count_dict, f"{id}", "1000.0", None)
+                    await self._async_record_samples(
+                        latency_key,
+                        request_count_dict,
+                        f"{id}",
+                        "1000.0",
+                        None,
+                        _in_flight_at_pick(subscript(litellm_params, metadata_field), f"{id}"),
+                    )
             else:
                 # do nothing if it's not a timeout error
                 return
@@ -638,6 +719,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
 
     @with_service_target(ROUTER_USAGE_TARGET)
     async def async_log_success_event(self, kwargs: Mapping[str, object], response_obj: object, start_time, end_time):
+        await self._in_flight.async_log_success_event(kwargs, response_obj, start_time, end_time)
         if is_batch_retrieve_call_type(kwargs.get("call_type")) or kwargs.get("cache_hit") is True:
             return
         try:
@@ -773,6 +855,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                     f"{id}",
                     "" if caller_hung_up else f"{final_value}",
                     time_to_first_token,
+                    None if caller_hung_up else _in_flight_at_pick(subscript(litellm_params, metadata_field), f"{id}"),
                 )
                 await self._async_increment_shared_usage(model_group, id, _shared_minute(now), total_tokens)
 
@@ -784,59 +867,24 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 "litellm.router_strategy.lowest_latency.py::async_log_success_event(): Exception occured - %s", e
             )
 
-    def _get_available_deployments(
+    def _candidates(
         self,
-        model_group: str,
         healthy_deployments: Sequence[Mapping[str, Any]],
         input_tokens: Callable[[object], int],
-        request_kwargs: dict | None = None,
-        request_count_dict: dict | None = None,
+        request_kwargs: dict | None,
+        latency_map: Mapping[str, Mapping[str, Any]],
         *,
         now: datetime,
-        shared_usage: Mapping[str, tuple[int, int]] = _NO_SHARED_USAGE,
-    ):
-        """Common logic for both sync and async get_available_deployments"""
-
-        # -----------------------
-        # Find lowest used model
-        # ----------------------
+        shared_usage: Mapping[str, tuple[int, int]],
+    ) -> tuple[_Candidate, ...]:
+        """The deployments with tpm/rpm left for this request, for both the sync and the async pick"""
         _latency_per_deployment: Final = {}
-        lowest_latency = float("inf")
-
         precise_minute: Final = _precise_minute(now)
 
-        deployment = None
-
-        if request_count_dict is None:  # base case
-            return
-
-        all_deployments = request_count_dict
-        for d in healthy_deployments:
-            ## if healthy deployment not yet used
-            if d["model_info"]["id"] not in all_deployments:
-                all_deployments[d["model_info"]["id"]] = {
-                    "latency_normalized": [0],
-                    precise_minute: {"tpm": 0, "rpm": 0},
-                }
-
-        # randomly sample from all_deployments, incase all deployments have latency=0.0
-        _items: Final = all_deployments.items()
-
-        _all_deployments: Final = random.sample(list(_items), len(_items))
-        all_deployments = dict(_all_deployments)
-        ### GET AVAILABLE DEPLOYMENTS ### filter out any deployments > tpm/rpm limits
-
         potential_deployments: Final = []
-        for item, item_map in all_deployments.items():
-            ## get the item from model list
-            _deployment = None
-            for m in healthy_deployments:
-                if item == m["model_info"]["id"]:
-                    _deployment = m
-
-            if _deployment is None:
-                continue  # skip to next one
-
+        for _deployment in healthy_deployments:
+            item = _deployment["model_info"]["id"]
+            item_map = latency_map.get(item, {})
             _deployment_tpm = _configured_limit(_deployment, "tpm")
             _deployment_rpm = _configured_limit(_deployment, "rpm")
             if _deployment_tpm <= 0 or _deployment_rpm <= 0:
@@ -857,7 +905,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
             selected_latency = (
                 _percentile_latency(ttft_samples, self.routing_args.ttft_percentile)
                 if use_ttft and self.routing_args.ttft_percentile is not None
-                else _average_latency(ttft_samples if use_ttft else _usable_latency_samples(item_latency))
+                else _average(ttft_samples if use_ttft else _usable_latency_samples(item_latency))
             )
 
             # -------------- #
@@ -881,28 +929,38 @@ class LowestLatencyLoggingHandler(CustomLogger):
             ):  # if user passed in tpm / rpm in the model_list
                 continue
             else:
-                potential_deployments.append((_deployment, selected_latency))
+                potential_deployments.append(
+                    _Candidate(
+                        _deployment, f"{item}", selected_latency, _average(item_map.get("in_flight_at_pick", []))
+                    )
+                )
 
-        if len(potential_deployments) == 0:
-            return None
-
-        # Sort potential deployments by latency
-        sorted_deployments: Final = sorted(potential_deployments, key=lambda x: x[1])
-
-        # Find lowest latency deployment
-        lowest_latency = sorted_deployments[0][1]
-
-        # Find deployments within buffer of lowest latency
-        buffer: Final = self.routing_args.lowest_latency_buffer * lowest_latency
-
-        valid_deployments: Final = tuple(x for x in sorted_deployments if x[1] <= lowest_latency + buffer)
-
-        random_valid_deployment: Final = random.choice(valid_deployments or sorted_deployments)
-        deployment = random_valid_deployment[0]
         metadata_field: Final = self._select_metadata_field(request_kwargs)
-        if request_kwargs is not None and metadata_field in request_kwargs:
+        if potential_deployments and request_kwargs is not None and metadata_field in request_kwargs:
             request_kwargs[metadata_field]["_latency_per_deployment"] = _latency_per_deployment
-        return deployment
+        return tuple(potential_deployments)
+
+    def _lowest_expected_latency(
+        self, candidates: Sequence[_Candidate], request_kwargs: dict | None
+    ) -> Callable[[tuple[int, ...]], int]:
+        metadata_field: Final = self._select_metadata_field(request_kwargs)
+
+        def choose(in_flight: tuple[int, ...]) -> int:
+            fastest: Final = min((c.latency for c in candidates if c.latency > 0), default=1.0)
+            expected: Final = tuple(
+                _expected_latency(candidate, count, fastest)
+                for candidate, count in zip(candidates, in_flight, strict=True)
+            )
+            limit: Final = min(expected) * (1 + self.routing_args.lowest_latency_buffer)
+            within_buffer: Final = tuple(index for index, latency in enumerate(expected) if latency <= limit)
+            picked: Final = random.choice(within_buffer or range(len(expected)))
+            if request_kwargs is not None and metadata_field in request_kwargs:
+                request_kwargs[metadata_field][LATENCY_ROUTING_IN_FLIGHT_METADATA_KEY] = {
+                    candidates[picked].deployment_id: in_flight[picked]
+                }
+            return picked
+
+        return choose
 
     @with_service_target(ROUTER_USAGE_TARGET)
     async def async_get_available_deployments(
@@ -912,6 +970,8 @@ class LowestLatencyLoggingHandler(CustomLogger):
         messages: list[dict[str, str]] | None = None,
         input: str | list[str] | None = None,
         request_kwargs: dict[str, object] | None = None,
+        reserve: bool = False,
+        call_id: str | None = None,
     ):
         # get list of potential deployments
         latency_key: Final = f"{model_group}_map"
@@ -922,14 +982,20 @@ class LowestLatencyLoggingHandler(CustomLogger):
         )
         now: Final = self.clock()
 
-        return self._get_available_deployments(
-            model_group,
-            list(healthy_deployments),
+        candidates: Final = self._candidates(
+            healthy_deployments,
             await deployment_input_tokens_async(messages, input, healthy_deployments),
             request_kwargs,
             request_count_dict,
             now=now,
             shared_usage=await self._async_shared_usage(model_group, healthy_deployments, now),
+        )
+        return await self._in_flight.async_get_available_deployments(
+            model_group,
+            tuple(candidate.deployment for candidate in candidates),
+            reserve=reserve,
+            call_id=call_id,
+            choose=self._lowest_expected_latency(candidates, request_kwargs),
         )
 
     @with_service_target(ROUTER_USAGE_TARGET)
@@ -940,6 +1006,8 @@ class LowestLatencyLoggingHandler(CustomLogger):
         messages: list[dict[str, str]] | None = None,
         input: str | list[str] | None = None,
         request_kwargs: dict[str, object] | None = None,
+        reserve: bool = False,
+        call_id: str | None = None,
     ):
         """
         Returns a deployment with the lowest latency
@@ -951,12 +1019,18 @@ class LowestLatencyLoggingHandler(CustomLogger):
         request_count_dict = self.router_cache.get_cache(key=latency_key, parent_otel_span=parent_otel_span) or {}
         now: Final = self.clock()
 
-        return self._get_available_deployments(
-            model_group,
-            list(healthy_deployments),
+        candidates: Final = self._candidates(
+            healthy_deployments,
             deployment_input_tokens(messages, input, healthy_deployments),
             request_kwargs,
             request_count_dict,
             now=now,
             shared_usage=self._shared_usage(model_group, healthy_deployments, now),
+        )
+        return self._in_flight.get_available_deployments(
+            model_group,
+            tuple(candidate.deployment for candidate in candidates),
+            reserve=reserve,
+            call_id=call_id,
+            choose=self._lowest_expected_latency(candidates, request_kwargs),
         )

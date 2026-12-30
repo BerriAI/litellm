@@ -15,6 +15,7 @@ from pydantic import JsonValue, TypeAdapter
 import litellm
 from litellm.constants import (
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
+    LATENCY_ROUTING_IN_FLIGHT_METADATA_KEY,
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
     USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
 )
@@ -259,6 +260,7 @@ async def test_custom_request_metadata_is_redacted_before_clickhouse_logging(
                 "user_api_key_budget_reservation": {"token": "internal-token"},
                 "proxy_server_request": {"headers": {"authorization": "internal-auth"}},
                 "parent_otel_span": object(),
+                LATENCY_ROUTING_IN_FLIGHT_METADATA_KEY: {"dep-1": 3},
                 ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY: 35,
                 USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY: 35,
             },
@@ -290,6 +292,7 @@ async def test_custom_request_metadata_is_redacted_before_clickhouse_logging(
     assert "user_api_key_auth" not in metadata
     assert "user_api_key_budget_reservation" not in metadata
     assert "proxy_server_request" not in metadata
+    assert LATENCY_ROUTING_IN_FLIGHT_METADATA_KEY not in metadata
     assert ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY not in metadata
     assert USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY not in metadata
     litellm_params: Final = cast(Mapping[str, object], kwargs["litellm_params"])

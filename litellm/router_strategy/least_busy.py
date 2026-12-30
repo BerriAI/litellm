@@ -7,6 +7,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextvars import ContextVar
+from datetime import datetime
 from itertools import chain
 from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypeAlias
 
@@ -17,9 +18,15 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_router_logger
 from litellm.caching.caching import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
-from litellm.caching.redis_cache import log_redis_failure
-from litellm.constants import LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL
+from litellm.caching.redis_cache import (
+    RedisCache,
+    RedisCircuitBreakerOpenError,
+    RedisTimeoutLogThrottle,
+    log_redis_failure,
+)
+from litellm.constants import LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL, REDIS_TIMEOUT_LOG_INTERVAL
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.asyncify import is_event_loop_running
 from litellm.litellm_core_utils.attempt_settlement import current_attempt_id, release_in_background, released
 from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET
@@ -35,6 +42,7 @@ _SHARED_KEYS_PER_DEPLOYMENT: Final = _LIVE_BUCKETS_BEHIND + 3
 SELECTION_RESERVATION_TTL_SECONDS: Final = 30.0
 SELECTION_RESERVATION_MAX_KEYS: Final = 20_000
 _RESERVATIONS_LOCK: Final = threading.Lock()
+_UNWRITABLE_LOG: Final = RedisTimeoutLogThrottle(REDIS_TIMEOUT_LOG_INTERVAL)
 _PICK_RESERVES: Final[ContextVar[bool]] = ContextVar("least_busy_pick_reserves")
 _PICK_OWNER: Final[ContextVar[str | None]] = ContextVar("least_busy_pick_owner", default=None)
 
@@ -96,8 +104,15 @@ class _Start(NamedTuple):
     attempt_id: str | None
     pass_through: bool
     bucket: int
+    called_at: datetime | None
 
 
+class _Writer(NamedTuple):
+    loop: asyncio.AbstractEventLoop
+    behind: int
+
+
+_WRITERS: Final[dict[tuple[int, str], _Writer]] = {}  # mutable-ok: holds a counter only while a task writes it
 _STARTS: Final[TypeAdapter[tuple[_Start, ...] | None]] = TypeAdapter(tuple[_Start, ...] | None)
 _STARTED_ATTEMPT: Final[TypeAdapter[tuple[str, str, str] | None]] = TypeAdapter(tuple[str, str, str] | None)
 _Pick: TypeAlias = tuple[float, str | None]
@@ -258,19 +273,22 @@ def _warn_unreadable(model_group: str, error: Exception) -> None:
     log_redis_failure(
         verbose_router_logger,
         logging.WARNING,
-        f"least-busy routing could not read the shared in-flight counts for {model_group}, "
+        f"routing could not read the shared in-flight counts for {model_group}, "
         "falling back to this worker's own counts",
         error,
     )
 
 
 def _warn_unwritable(key: str, error: Exception) -> None:
-    log_redis_failure(
-        verbose_router_logger,
-        logging.WARNING,
-        f"least-busy routing could not update the in-flight count under {key}",
-        error,
-    )
+    """A Redis that refuses the counter script refuses it on every request and never opens the circuit breaker,
+    so this warns once per interval and leaves the rest at DEBUG."""
+    message: Final = f"routing could not update the in-flight count under {key}, other workers may not see it"
+    suppressed: Final = None if isinstance(error, RedisCircuitBreakerOpenError) else _UNWRITABLE_LOG.admit()
+    if suppressed is None:
+        verbose_router_logger.debug("%s: %s", message, error)
+        return
+    repeated: Final = f" ({suppressed} more since the previous warning were logged at DEBUG)" if suppressed else ""
+    log_redis_failure(verbose_router_logger, logging.WARNING, message + repeated, error)
 
 
 class _ReservationStore(Protocol):
@@ -359,15 +377,55 @@ def _count_locally(cache: DualCache, key: str, delta: int) -> None:
         _warn_unwritable(key, e)
 
 
-@with_service_target(ROUTER_USAGE_TARGET)
-async def _async_count_shared(cache: DualCache, key: str, delta: int) -> None:
-    redis_cache: Final = cache.redis_cache
-    if redis_cache is None:
-        return
+def _joins_running_write(redis_cache: RedisCache, key: str, delta: int, *, or_starts_one: bool) -> bool:
+    """Leave ``delta`` to the task already writing ``key``, if there is one.
+
+    The counter is clamped at zero, so a call's end written before its start would leave the start counted
+    until the counter expires. One write at a time per counter keeps them in order, and merges what piles up
+    behind a slow Redis into one write. A writer whose event loop closed never finishes, so the next one takes
+    over what it left."""
+    counter: Final = (id(redis_cache), key)
+    with _RESERVATIONS_LOCK:
+        writer: Final = _WRITERS.get(counter)
+        if writer is not None and not writer.loop.is_closed():
+            _WRITERS[counter] = writer._replace(behind=writer.behind + delta)
+            return True
+        if or_starts_one:
+            _WRITERS[counter] = _Writer(asyncio.get_running_loop(), 0 if writer is None else writer.behind)
+        return False
+
+
+def _take_behind_write(redis_cache: RedisCache, key: str) -> int:
+    """What piled up during the write that just ended. When nothing did, the counter has no writer any more."""
+    counter: Final = (id(redis_cache), key)
+    with _RESERVATIONS_LOCK:
+        writer: Final = _WRITERS.pop(counter, None)
+        if writer is None or not writer.behind:
+            return 0
+        _WRITERS[counter] = writer._replace(behind=0)
+        return writer.behind
+
+
+async def _async_write_count(redis_cache: RedisCache, key: str, delta: int) -> None:
     try:
         await redis_cache.async_increment_with_floor(key, delta, IN_FLIGHT_COUNT_TTL_SECONDS)
     except Exception as e:
         _warn_unwritable(key, e)
+    except BaseException:
+        with _RESERVATIONS_LOCK:
+            _ = _WRITERS.pop((id(redis_cache), key), None)
+        raise
+    behind: Final = _take_behind_write(redis_cache, key)
+    if behind:
+        _ = release_in_background(_async_write_count(redis_cache, key, behind))
+
+
+@with_service_target(ROUTER_USAGE_TARGET)
+async def _async_count_shared(cache: DualCache, key: str, delta: int) -> None:
+    redis_cache: Final = cache.redis_cache
+    if redis_cache is None or _joins_running_write(redis_cache, key, delta, or_starts_one=True):
+        return
+    await _async_write_count(redis_cache, key, delta)
 
 
 async def _async_uncount_shared(cache: DualCache, ref: tuple[str, str], buckets: tuple[int, ...]) -> None:
@@ -452,6 +510,7 @@ class LeastBusyLoggingHandler(CustomLogger):
         shared: tuple[int, ...] | None,
         reserve: bool,
         call_id: str | None,
+        choose: Callable[[tuple[int, ...]], int],
     ) -> Mapping[str, object] | None:
         if not healthy_deployments:
             return None
@@ -461,7 +520,7 @@ class LeastBusyLoggingHandler(CustomLogger):
                 self._this_workers_counts(keys) if shared is None else self._at_least_this_workers(keys, shared)
             )
             live: Final = tuple(self._live_reservations(deployment_id, now) for deployment_id in deployment_ids)
-            index: Final = _least_busy_index(tuple(count + len(r) for count, r in zip(counts, live, strict=True)))
+            index: Final = choose(tuple(count + len(r) for count, r in zip(counts, live, strict=True)))
             if reserve:
                 tag: Final = call_id if call_id is not None else _PICK_OWNER.get()
                 self._store_reservations(deployment_ids[index], (*live[index], (now, tag)))
@@ -472,16 +531,22 @@ class LeastBusyLoggingHandler(CustomLogger):
     def _bucket(self) -> int:
         return int(self._wall_clock() // IN_FLIGHT_BUCKET_SECONDS)
 
-    def _start_attempt(self, ref: tuple[str, str], call_id: str | None, pass_through: bool, bucket: int) -> None:
+    def _start_attempt(
+        self, ref: tuple[str, str], call_id: str | None, pass_through: bool, bucket: int, called_at: datetime | None
+    ) -> bool:
+        """Count one start. ``False`` when another selector of this router already counted it."""
         attempt_id: Final = current_attempt_id()
+        key: Final = None if call_id is None else _started_attempts_key(call_id, ref)
         with _RESERVATIONS_LOCK:
+            started: Final = () if key is None else _starts(self._reservations, key)
+            if called_at is not None and any(start.called_at == called_at for start in started):
+                return False
             now: Final = self._clock()
             self._take_reservation(ref[1], call_id, now)
             _count_locally(self.router_cache, _request_count_key(*ref), 1)
-            if call_id is not None:
-                key: Final = _started_attempts_key(call_id, ref)
-                started: Final = (*_starts(self._reservations, key), _Start(now, attempt_id, pass_through, bucket))
-                _put(self._reservations, key, started, IN_FLIGHT_COUNT_TTL_SECONDS)
+            if key is not None:
+                start: Final = _Start(now, attempt_id, pass_through, bucket, called_at)
+                _put(self._reservations, key, (*started, start), IN_FLIGHT_COUNT_TTL_SECONDS)
                 if attempt_id is not None:
                     _put(
                         self._reservations,
@@ -489,6 +554,7 @@ class LeastBusyLoggingHandler(CustomLogger):
                         (call_id, *ref),
                         IN_FLIGHT_COUNT_TTL_SECONDS,
                     )
+        return True
 
     def _end_attempt(self, ref: tuple[str, str], call_id: str | None) -> str | None:
         """End one start of the call on this worker and return the shared counter it counted in."""
@@ -518,8 +584,15 @@ class LeastBusyLoggingHandler(CustomLogger):
             return
         call_id: Final = call_id_of(kwargs)
         bucket: Final = self._bucket()
-        self._start_attempt(ref, call_id, kwargs.get("call_type") == CallTypes.pass_through.value, bucket)
-        self._count_shared(_shared_count_key(ref, None if call_id is None else bucket), 1)
+        called_at: Final = kwargs.get("api_call_start_time")
+        if self._start_attempt(
+            ref,
+            call_id,
+            kwargs.get("call_type") == CallTypes.pass_through.value,
+            bucket,
+            called_at if isinstance(called_at, datetime) else None,
+        ):
+            self._count_shared(_shared_count_key(ref, None if call_id is None else bucket), 1)
 
     @with_service_target(ROUTER_USAGE_TARGET)
     def log_success_event(
@@ -583,12 +656,13 @@ class LeastBusyLoggingHandler(CustomLogger):
         healthy_deployments: Sequence[Mapping[str, object]],
         reserve: bool = False,
         call_id: str | None = None,
+        choose: Callable[[tuple[int, ...]], int] = _least_busy_index,
     ) -> Mapping[str, object] | None:
         refs: Final = _deployment_refs(model_group, healthy_deployments)
         deployment_ids: Final = tuple(deployment_id for _, deployment_id in refs)
         keys: Final = tuple(_request_count_key(*ref) for ref in refs)
         redis_cache: Final = self.router_cache.redis_cache
-        if redis_cache is not None:
+        if redis_cache is not None and len(refs) > 1:
             try:
                 shared: Final = _deployment_totals(
                     redis_cache.batch_get_counts(list(self._shared_keys(refs))), len(refs)
@@ -596,8 +670,8 @@ class LeastBusyLoggingHandler(CustomLogger):
             except Exception as e:
                 _warn_unreadable(model_group, e)
             else:
-                return self._select(healthy_deployments, deployment_ids, keys, shared, reserve, call_id)
-        return self._select(healthy_deployments, deployment_ids, keys, None, reserve, call_id)
+                return self._select(healthy_deployments, deployment_ids, keys, shared, reserve, call_id, choose)
+        return self._select(healthy_deployments, deployment_ids, keys, None, reserve, call_id, choose)
 
     @with_service_target(ROUTER_USAGE_TARGET)
     async def async_get_available_deployments(
@@ -606,12 +680,13 @@ class LeastBusyLoggingHandler(CustomLogger):
         healthy_deployments: Sequence[Mapping[str, object]],
         reserve: bool = False,
         call_id: str | None = None,
+        choose: Callable[[tuple[int, ...]], int] = _least_busy_index,
     ) -> Mapping[str, object] | None:
         refs: Final = _deployment_refs(model_group, healthy_deployments)
         deployment_ids: Final = tuple(deployment_id for _, deployment_id in refs)
         keys: Final = tuple(_request_count_key(*ref) for ref in refs)
         redis_cache: Final = self.router_cache.redis_cache
-        if redis_cache is not None:
+        if redis_cache is not None and len(refs) > 1:
             try:
                 shared: Final = _deployment_totals(
                     await redis_cache.async_batch_get_counts(list(self._shared_keys(refs))), len(refs)
@@ -619,8 +694,8 @@ class LeastBusyLoggingHandler(CustomLogger):
             except Exception as e:
                 _warn_unreadable(model_group, e)
             else:
-                return self._select(healthy_deployments, deployment_ids, keys, shared, reserve, call_id)
-        return self._select(healthy_deployments, deployment_ids, keys, None, reserve, call_id)
+                return self._select(healthy_deployments, deployment_ids, keys, shared, reserve, call_id, choose)
+        return self._select(healthy_deployments, deployment_ids, keys, None, reserve, call_id, choose)
 
     def _shared_keys(self, refs: tuple[tuple[str, str], ...]) -> tuple[str, ...]:
         buckets: Final = _live_buckets(self._bucket())
@@ -647,6 +722,11 @@ class LeastBusyLoggingHandler(CustomLogger):
     def _count_shared(self, key: str, delta: int) -> None:
         redis_cache: Final = self.router_cache.redis_cache
         if redis_cache is None:
+            return
+        if is_event_loop_running():
+            _ = release_in_background(_async_count_shared(self.router_cache, key, delta))
+            return
+        if _joins_running_write(redis_cache, key, delta, or_starts_one=False):
             return
         try:
             redis_cache.increment_with_floor(key, delta, IN_FLIGHT_COUNT_TTL_SECONDS)

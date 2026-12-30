@@ -5,7 +5,7 @@ import datetime
 import json
 import logging
 import threading
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Coroutine, Generator
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Final
 
@@ -13,17 +13,19 @@ import httpx
 import openai
 import pytest
 import respx
+from redis.exceptions import ResponseError
 
 import litellm
 from litellm import Router
 from litellm.caching.caching import DualCache
 from litellm.caching.in_memory_cache import DEFAULT_MAX_SIZE_IN_MEMORY, InMemoryCache
-from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
+from litellm.caching.redis_cache import RedisCircuitBreakerOpenError, RedisTimeoutLogThrottle
 from litellm.constants import LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.attempt_settlement import routed_attempt
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.router_strategy import least_busy
 from litellm.router_strategy.least_busy import (
     IN_FLIGHT_BUCKET_SECONDS,
     IN_FLIGHT_COUNT_TTL_SECONDS,
@@ -552,10 +554,13 @@ async def test_router_spreads_open_text_completion_streams_across_least_busy_dep
     route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(side_effect=_chat_stream)
     router: Final = _least_busy_router()
 
-    for _ in ROUTER_DEPLOYMENT_IDS:
+    streams: Final = [
         await router.atext_completion(model=ROUTER_GROUP, prompt="write a poem", stream=True)
+        for _ in ROUTER_DEPLOYMENT_IDS
+    ]
 
     assert _router_counts(router) == {"1": 1, "2": 1, "3": 1}
+    assert len(streams) == len(ROUTER_DEPLOYMENT_IDS)
     assert sorted(call.request.headers["authorization"] for call in route.calls) == [
         "Bearer key-1",
         "Bearer key-2",
@@ -1388,6 +1393,136 @@ async def test_a_failure_callback_cancelled_mid_decrement_still_frees_the_shared
     await asyncio.sleep(0)
 
     assert shared.in_flight("dep-a") == 0
+
+
+class _HeldRedis(SharedRedisCounters):
+    """Records every write and answers none until ``release`` is set."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        super().__init__()
+        self.release = asyncio.Event()
+        self.writes: Final[list[int]] = []
+        self._error = error
+
+    def increment_with_floor(self, key: str, value: int, ttl: int) -> int:
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()
+        return super().increment_with_floor(key, value, ttl)
+
+    async def async_increment_with_floor(self, key: str, value: int, ttl: int) -> int:
+        self.writes.append(value)
+        await self.release.wait()
+        if self._error is not None:
+            raise self._error
+        return super().increment_with_floor(key, value, ttl)
+
+
+async def _until_written() -> None:
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_a_slow_redis_never_holds_up_the_event_loop_and_gets_one_write_for_what_piled_up() -> None:
+    shared: Final = _HeldRedis()
+    worker: Final = _worker(shared)
+
+    for index in range(10):
+        worker.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-a", f"call-{index}"))
+    await asyncio.sleep(0)
+    assert shared.writes == [1]
+    shared.release.set()
+    await _until_written()
+
+    assert shared.writes == [1, 9]
+    assert shared.in_flight("dep-a") == 10
+
+
+@pytest.mark.parametrize("ending", ["async callback", "callback on another thread", "attempt released"])
+@pytest.mark.asyncio
+async def test_a_call_that_ends_before_its_start_reached_redis_leaves_nothing_counted(ending: str) -> None:
+    shared: Final = _HeldRedis()
+    reservations: Final = InMemoryCache()
+    cache: Final = DualCache(in_memory_cache=InMemoryCache(), redis_cache=shared)  # pyright: ignore[reportArgumentType]  # duck-typed Redis double
+    worker: Final = LeastBusyLoggingHandler(router_cache=cache, reservation_store=reservations)
+    call: Final = _call_kwargs("dep-a")
+
+    with routed_attempt() as attempt:
+        worker.log_pre_api_call(model="m", messages=[], kwargs=call)
+        await asyncio.sleep(0)
+        match ending:
+            case "async callback":
+                await asyncio.wait_for(worker.async_log_failure_event(call, None, None, None), timeout=5)
+            case "callback on another thread":
+                await asyncio.to_thread(worker.log_failure_event, call, None, None, None)
+            case _:
+                _ = release_started_attempt(reservations, cache, attempt.attempt_id)
+    await asyncio.sleep(0)
+    assert shared.writes == [1]
+    shared.release.set()
+    await _until_written()
+
+    assert shared.writes == [1, -1]
+    assert shared.in_flight("dep-a") == 0
+
+
+def _run_and_close(start: Coroutine[object, object, None]) -> None:
+    loop: Final = asyncio.new_event_loop()
+    loop.run_until_complete(start)
+    loop.close()
+
+
+@pytest.mark.parametrize(
+    ("run", "counted"),
+    [(asyncio.run, 1), (_run_and_close, 2)],
+    ids=["its tasks cancelled", "its tasks left behind, the queued count taken over"],
+)
+def test_counting_goes_on_after_an_event_loop_stopped_during_a_write(
+    run: Callable[[Coroutine[object, object, None]], None], counted: int
+) -> None:
+    shared: Final = _HeldRedis()
+    worker: Final = _worker(shared)
+
+    async def start(*call_ids: str) -> None:
+        for call_id in call_ids:
+            worker.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-a", call_id))
+        await _until_written()
+
+    run(start("cut off", "queued behind it"))
+    shared.release = asyncio.Event()
+    shared.release.set()
+    run(start("next"))
+
+    assert shared.in_flight("dep-a") == counted
+
+
+@pytest.mark.asyncio
+async def test_a_redis_that_refuses_the_counter_script_is_reported_once_per_interval(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now: Final = [1_000.0]
+    monkeypatch.setattr(least_busy, "_UNWRITABLE_LOG", RedisTimeoutLogThrottle(interval=5.0, clock=lambda: now[0]))
+    shared: Final = _HeldRedis(error=ResponseError("unknown command 'EVAL'"))
+    shared.release.set()
+    worker: Final = _worker(shared)
+
+    async def serve(requests: int) -> None:
+        for index in range(requests):
+            call = _call_kwargs("dep-a", f"call-{index}")
+            worker.log_pre_api_call(model="m", messages=[], kwargs=call)
+            await _until_written()
+            await worker.async_log_success_event(call, None, None, None)
+
+    with caplog.at_level(logging.DEBUG, logger="LiteLLM Router"):
+        await serve(20)
+        now[0] += 5
+        await serve(1)
+
+    warnings: Final = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 2
+    assert all("unknown command 'EVAL'" in warning for warning in warnings)
+    assert "39 more since the previous warning" in warnings[1]
+    assert sum("unknown command 'EVAL'" in r.getMessage() for r in caplog.records) == 42
 
 
 _CHAT_REPLY: Final = {

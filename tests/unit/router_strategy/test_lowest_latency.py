@@ -4,7 +4,10 @@
 #    the ModelResponse branch, so the raw timedelta used to leak into the
 #    latency list and break the Redis cache sync). Issue #33169.
 
+import asyncio
+import contextlib
 import copy
+import gc
 import json
 import sys
 from collections.abc import Mapping, Sequence
@@ -14,6 +17,7 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
+import respx
 from fakeredis import FakeRedis as FakeSyncRedis
 from fakeredis import FakeServer
 from fakeredis.aioredis import FakeRedis as FakeAsyncRedis
@@ -24,6 +28,7 @@ from litellm.caching.caching import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.router import Router
 from litellm.router_strategy.lowest_latency import LowestLatencyLoggingHandler, RoutingArgs
@@ -1536,17 +1541,13 @@ async def test_router_streaming_uses_lowest_latency_deployment() -> None:
 
     assert selected["model_info"]["id"] == "fast"
     assert response._hidden_params["model_id"] == "fast"
-    assert "".join(
-        chunk.choices[0].delta.content or "" for chunk in chunks
-    ) == "Hello world"
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "Hello world"
 
 
 def test_latency_cache_honors_custom_ttl() -> None:
     clock: Final = Mock(return_value=100.0)
     cache: Final = DualCache(in_memory_cache=InMemoryCache(clock=clock))
-    handler: Final = LowestLatencyLoggingHandler(
-        router_cache=cache, routing_args={"ttl": 3}
-    )
+    handler: Final = LowestLatencyLoggingHandler(router_cache=cache, routing_args={"ttl": 3})
 
     handler.log_success_event(
         kwargs={
@@ -1660,7 +1661,9 @@ async def test_responses_and_chat_latency_use_comparable_token_units(
         litellm.ModelResponse(),
         ResponsesAPIResponse(id="resp-missing", created_at=0, output=[], usage=None),
         ResponsesAPIResponse(
-            id="resp-zero", created_at=0, output=[],
+            id="resp-zero",
+            created_at=0,
+            output=[],
             usage=ResponseAPIUsage(input_tokens=10, output_tokens=0, total_tokens=10),
         ),
     ],
@@ -1698,7 +1701,9 @@ async def test_legacy_latency_does_not_starve_deployments_after_upgrade(
         {"model_name": "mixed", "model_info": {"id": name}, "litellm_params": {}} for name in ("native", "bridge")
     ]
     native: Final = ResponsesAPIResponse(
-        id="resp-upgrade", created_at=0, output=[],
+        id="resp-upgrade",
+        created_at=0,
+        output=[],
         usage=ResponseAPIUsage(input_tokens=10, output_tokens=100, total_tokens=110),
     )
     for iteration in range(2):
@@ -1779,7 +1784,9 @@ async def test_timeout_penalty_updates_normalized_latency_and_avoids_failed_depl
             "exception": litellm.Timeout(message="request timed out", model="test", llm_provider="openai"),
             "litellm_params": {"metadata": {"model_group": "mixed"}, "model_info": {"id": "native"}},
         },
-        response_obj=None, start_time=0.0, end_time=3.0,
+        response_obj=None,
+        start_time=0.0,
+        end_time=3.0,
     )
     recorded: Final = cache.get_cache(key="mixed_map")["native"]
     assert recorded["latency_normalized"] == [*existing_samples[-1:], 1000.0]
@@ -2168,10 +2175,392 @@ async def test_a_deployment_limited_to_zero_is_skipped_even_when_it_is_the_faste
     selected: Final = await handler.async_get_available_deployments(
         model_group="group",
         healthy_deployments=[
-            {**zero_limit["deployment"], "litellm_params": zero_limit["litellm_params"], "model_info": zero_limit["model_info"]},
+            {
+                **zero_limit["deployment"],
+                "litellm_params": zero_limit["litellm_params"],
+                "model_info": zero_limit["model_info"],
+            },
             {"litellm_params": {"model": "openai/gpt-4o"}, "model_info": {"id": "no-limit"}},
         ],
         messages=messages,
     )
     assert selected is not None
     assert selected["model_info"]["id"] == "no-limit"
+
+
+BUSY_GROUP: Final = "busy-group"
+BUSY_IDS: Final = ("fast", "slow")
+BUSY_DEPLOYMENTS: Final = tuple(
+    {"model_name": BUSY_GROUP, "litellm_params": {"model": "openai/gpt-4.1-mini"}, "model_info": {"id": deployment_id}}
+    for deployment_id in BUSY_IDS
+)
+
+
+def _busy_worker(
+    redis_cache: RedisCache | None = None, *, routing_args: Mapping[str, object] = {}, **seconds: float
+) -> LowestLatencyLoggingHandler:
+    cache: Final = DualCache(redis_cache=redis_cache, in_memory_cache=InMemoryCache())
+    cache.set_cache(
+        key=f"{BUSY_GROUP}_map",
+        value={
+            deployment_id: {"latency_normalized": [latency], "time_to_first_token_seconds": [latency]}
+            for deployment_id, latency in seconds.items()
+        },
+        local_only=True,
+    )
+    return LowestLatencyLoggingHandler(router_cache=cache, routing_args=routing_args)
+
+
+def _busy_call(deployment_id: str, call_id: str, metadata: Mapping[str, object] = {}) -> dict[str, object]:
+    return {
+        "litellm_params": {"metadata": {**metadata, "model_group": BUSY_GROUP}, "model_info": {"id": deployment_id}},
+        "litellm_call_id": call_id,
+    }
+
+
+def _start(handler: LowestLatencyLoggingHandler, *calls: dict[str, object]) -> None:
+    for call in calls:
+        handler.log_pre_api_call(model="gpt-4.1-mini", messages=[], kwargs=call)
+
+
+async def _busy_pick(
+    handler: LowestLatencyLoggingHandler, sync_mode: bool = False, *, stream: bool = False, reserve: bool = False
+) -> str:
+    request: Final[dict[str, object]] = {"stream": stream, "metadata": {}}
+    picked: Final = (
+        handler.get_available_deployments(BUSY_GROUP, list(BUSY_DEPLOYMENTS), request_kwargs=request, reserve=reserve)
+        if sync_mode
+        else await handler.async_get_available_deployments(
+            BUSY_GROUP, list(BUSY_DEPLOYMENTS), request_kwargs=request, reserve=reserve
+        )
+    )
+    return picked["model_info"]["id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "no-stream"])
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+@pytest.mark.parametrize("outcome", ["success", "failure"])
+async def test_a_deployment_busier_than_when_it_was_timed_gives_way_until_its_request_ends(
+    outcome: str, sync_mode: bool, stream: bool
+) -> None:
+    handler: Final = _busy_worker(fast=1.0, slow=1.5)
+    running: Final = _busy_call("fast", "running")
+    _start(handler, running)
+
+    assert await _busy_pick(handler, sync_mode, stream=stream) == "slow"
+
+    match (outcome, sync_mode):
+        case ("success", True):
+            handler.log_success_event(running, _chat_response(1), 0.0, 1.0)
+        case ("success", False):
+            await handler.async_log_success_event(running, _chat_response(1), 0.0, 1.0)
+        case (_, True):
+            handler.log_failure_event(running, None, 0.0, 1.0)
+        case _:
+            await handler.async_log_failure_event(running, None, 0.0, 1.0)
+
+    assert await _busy_pick(handler, sync_mode, stream=stream) == "fast"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_a_fast_deployment_keeps_its_traffic_at_the_load_it_was_timed_under(sync_mode: bool) -> None:
+    """Multiplying latency by the requests in flight would send traffic to the slower deployment here,
+    although the fast one answers sooner at exactly this load."""
+    handler: Final = _busy_worker(fast=1.0, slow=2.0)
+    steady: Final = tuple(_busy_call("fast", f"steady-{index}") for index in range(4))
+    _start(handler, *steady)
+    metadata: Final[dict[str, object]] = {}
+    only_fast: Final = [BUSY_DEPLOYMENTS[0]]
+    for index in range(10):
+        request: dict[str, object] = {"metadata": metadata}
+        if sync_mode:
+            handler.get_available_deployments(BUSY_GROUP, only_fast, request_kwargs=request)
+        else:
+            await handler.async_get_available_deployments(BUSY_GROUP, only_fast, request_kwargs=request)
+        timed = _busy_call("fast", f"timed-{index}", metadata)
+        _start(handler, timed)
+        if sync_mode:
+            handler.log_success_event(timed, _chat_response(1), 0.0, 1.0)
+        else:
+            await handler.async_log_success_event(timed, _chat_response(1), 0.0, 1.0)
+
+    assert await _busy_pick(handler, sync_mode) == "fast"
+
+    _start(handler, *(_busy_call("fast", f"extra-{index}") for index in range(8)))
+
+    assert await _busy_pick(handler, sync_mode) == "slow"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_requests_arriving_before_any_was_timed_spread_across_the_group(sync_mode: bool) -> None:
+    handler: Final = _busy_worker()
+
+    picks: Final = [await _busy_pick(handler, sync_mode, reserve=True) for _ in range(6)]
+
+    assert sorted(picks) == ["fast"] * 3 + ["slow"] * 3
+
+
+@pytest.mark.asyncio
+async def test_an_untimed_deployment_gets_one_trial_request_before_the_timed_one_is_used_again() -> None:
+    handler: Final = _busy_worker(fast=30.0)
+
+    assert [await _busy_pick(handler, reserve=True) for _ in range(2)] == ["slow", "fast"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_a_request_answered_from_the_response_cache_frees_the_deployment_picked_for_it(sync_mode: bool) -> None:
+    handler: Final = _busy_worker(fast=1.0, slow=1.5)
+    picked: Final = handler.get_available_deployments(
+        BUSY_GROUP, list(BUSY_DEPLOYMENTS), reserve=True, call_id="cached"
+    )
+    assert picked["model_info"]["id"] == "fast"
+    cached: Final = {**_busy_call("fast", "cached"), "cache_hit": True}
+
+    if sync_mode:
+        handler.log_success_event(cached, _chat_response(1), 0.0, 1.0)
+    else:
+        await handler.async_log_success_event(cached, _chat_response(1), 0.0, 1.0)
+
+    assert await _busy_pick(handler, sync_mode) == "fast"
+
+
+@pytest.mark.asyncio
+async def test_the_latency_buffer_widens_the_choice_only_to_deployments_that_are_as_free() -> None:
+    handler: Final = _busy_worker(routing_args={"lowest_latency_buffer": 0.6}, fast=1.0, slow=1.5)
+    assert {await _busy_pick(handler) for _ in range(60)} == {"fast", "slow"}
+
+    _start(handler, *(_busy_call("slow", f"running-{index}") for index in range(3)))
+
+    assert {await _busy_pick(handler) for _ in range(60)} == {"fast"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_a_redis_outage_still_routes_around_this_workers_own_running_requests(
+    outage_redis: tuple[RedisCache, FakeServer], sync_mode: bool
+) -> None:
+    redis_cache, server = outage_redis
+    handler: Final = _busy_worker(redis_cache, fast=1.0, slow=1.5)
+    server.connected = False
+    _start(handler, _busy_call("fast", "running"))
+
+    assert await _busy_pick(handler, sync_mode) == "slow"
+
+
+def _busy_router(**settings: object) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": BUSY_GROUP,
+                "litellm_params": {"model": "openai/gpt-4.1-mini", "api_key": f"key-{deployment_id}"},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in BUSY_IDS
+        ],
+        **{"routing_strategy": "latency-based-routing", "num_retries": 0, **settings},
+    )
+
+
+def _in_flight(router: Router) -> tuple[int, ...]:
+    return tuple(
+        router.cache.get_cache(key=f"{BUSY_GROUP}_request_count:{deployment_id}") or 0 for deployment_id in BUSY_IDS
+    )
+
+
+def _seed_latencies(router: Router, **seconds: float) -> None:
+    router.cache.set_cache(
+        key=f"{BUSY_GROUP}_map", value={key: {"latency_normalized": [value]} for key, value in seconds.items()}
+    )
+
+
+async def _drain_logging() -> None:
+    for _ in range(10):
+        await asyncio.sleep(0)
+        await GLOBAL_LOGGING_WORKER.flush()
+
+
+_BUSY_REPLY: Final = {
+    "id": "chatcmpl-busy",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "gpt-4.1-mini",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+_HI: Final = [{"role": "user", "content": "hi"}]
+
+
+@pytest.mark.asyncio
+async def test_router_spreads_a_burst_instead_of_queueing_it_on_the_fastest_deployment(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    all_started: Final = asyncio.Barrier(6)
+
+    async def reply_after_all_started(_: httpx.Request) -> httpx.Response:
+        await all_started.wait()
+        return httpx.Response(200, json=_BUSY_REPLY)
+
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=reply_after_all_started
+    )
+    router: Final = _busy_router()
+    _seed_latencies(router, fast=1.0, slow=1.1)
+
+    await asyncio.gather(*(router.acompletion(model=BUSY_GROUP, messages=_HI) for _ in range(6)))
+    await _drain_logging()
+
+    keys: Final = sorted(call.request.headers["authorization"] for call in route.calls)
+    assert keys == ["Bearer key-fast"] * 3 + ["Bearer key-slow"] * 3
+    assert _in_flight(router) == (0, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy", ["latency-based-routing", "least-busy"])
+@pytest.mark.parametrize("ending", ["closed", "dropped", "reader cancelled"])
+async def test_router_frees_a_deployment_when_the_caller_stops_reading_its_stream(
+    ending: str, strategy: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    chunk: Final = {
+        **_BUSY_REPLY,
+        "object": "chat.completion.chunk",
+        "choices": [{"index": 0, "delta": {"content": "a"}}],
+    }
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps(chunk)}\n\n" * 5
+        )
+    )
+    router: Final = _busy_router(routing_strategy=strategy)
+    reading: Final = asyncio.Event()
+
+    async def read_one_chunk() -> None:
+        stream: Final = await router.acompletion(model=BUSY_GROUP, messages=_HI, stream=True)
+        _ = await anext(aiter(stream))
+        reading.set()
+        await asyncio.sleep(0)
+        assert sorted(_in_flight(router)) == [0, 1]
+        match ending:
+            case "closed":
+                await stream.aclose()
+            case "reader cancelled":
+                await asyncio.Event().wait()
+            case _:
+                return
+
+    reader: Final = asyncio.create_task(read_one_chunk())
+    await reading.wait()
+    if ending == "reader cancelled":
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        reader.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await reader
+    gc.collect()
+    await _drain_logging()
+
+    assert _in_flight(router) == (0, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settings", "overrides"),
+    [
+        ({}, {}),
+        ({}, {"routing_strategy": "least-busy"}),
+        ({"routing_strategy": "simple-shuffle"}, {"routing_strategy": "latency-based-routing"}),
+        (
+            {
+                "routing_strategy": "least-busy",
+                "routing_groups": [
+                    {
+                        "group_name": "by-latency",
+                        "models": [BUSY_GROUP],
+                        "routing_strategy": "latency-based-routing",
+                    }
+                ],
+            },
+            {},
+        ),
+    ],
+    ids=["default", "least-busy-for-one-request", "latency-for-one-request", "beside-a-least-busy-default"],
+)
+async def test_router_counts_a_running_request_once_and_frees_it_when_it_is_cancelled(
+    settings: Mapping[str, object],
+    overrides: Mapping[str, object],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    reached_provider: Final = asyncio.Event()
+
+    async def never_reply(_: httpx.Request) -> httpx.Response:
+        reached_provider.set()
+        await asyncio.Event().wait()
+        return httpx.Response(200, json=_BUSY_REPLY)
+
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(side_effect=never_reply)
+    router: Final = _busy_router(**settings)
+    logging_obj, request = litellm.utils.function_setup(
+        original_function="acompletion",
+        rules_obj=litellm.utils.Rules(),
+        start_time=FROZEN_NOW,
+        model=BUSY_GROUP,
+        messages=_HI,
+        litellm_call_id="cancelled-call",
+    )
+    call: Final = asyncio.create_task(router.acompletion(**request, **overrides, litellm_logging_obj=logging_obj))
+    await reached_provider.wait()
+
+    assert sorted(_in_flight(router)) == [0, 1]
+
+    call.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await call
+    await _drain_logging()
+
+    assert _in_flight(router) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_router_retry_leaves_the_failed_deployment_idle(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    replies: Final = iter(
+        (httpx.Response(503, json={"error": {"message": "overloaded"}}), httpx.Response(200, json=_BUSY_REPLY))
+    )
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=lambda _: next(replies)
+    )
+    router: Final = _busy_router(num_retries=1, retry_after=0)
+
+    await router.acompletion(model=BUSY_GROUP, messages=_HI)
+    await _drain_logging()
+
+    assert route.call_count == 2
+    assert _in_flight(router) == (0, 0)
+
+
+def test_routers_share_one_latency_callback_however_many_are_created(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("callbacks", "input_callback"):
+        monkeypatch.setattr(litellm, name, [])
+    routers: Final = tuple(_busy_router() for _ in range(5))
+
+    assert len(routers) == 5
+    for registered in (litellm.callbacks, litellm.input_callback):
+        assert sum(isinstance(callback, LowestLatencyLoggingHandler) for callback in registered) == 1
+
+
+def test_a_router_that_outlives_another_is_still_told_when_calls_start() -> None:
+    first, survivor = _busy_router(), _busy_router()
+
+    first.discard()
+
+    assert any(callback is survivor.lowestlatency_logger for callback in litellm.input_callback)
+    survivor.discard()
