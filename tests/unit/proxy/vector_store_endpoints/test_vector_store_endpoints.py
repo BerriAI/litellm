@@ -4169,6 +4169,7 @@ async def _call_vector_store_route(
     registered_stores: Sequence[LiteLLM_ManagedVectorStore] = (),
     model_list: Sequence[DeploymentTypedDict] = _QA_MODEL_LIST,
     users: Sequence["LiteLLM_UserTable"] = (),
+    model_group_alias: Mapping[str, str] | None = None,
 ) -> tuple["httpx.Response", tuple["httpx.Request", ...]]:
     import httpx
     import respx
@@ -4191,7 +4192,11 @@ async def _call_vector_store_route(
     monkeypatch.delenv("OPENAI_API_BASE", raising=False)
     monkeypatch.setattr(litellm, "vector_store_registry", VectorStoreRegistry(list(registered_stores)))
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=list(model_list)))
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        litellm.Router(model_list=list(model_list), model_group_alias=dict(model_group_alias or {})),
+    )
     user_cache: Final = UserApiKeyCache()
     for user in users:
         await user_cache.async_set_cache(key=AuthObject.user(user.user_id), value=user)
@@ -4670,3 +4675,31 @@ async def test_a_team_key_runs_on_its_teams_own_openai_deployment_before_the_pro
 
     assert response.status_code == 200, response.text
     assert _bearer_tokens(upstream_requests) == ["team-byok-openai-key"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller", "model_group_alias"),
+    [
+        pytest.param(UserAPIKeyAuth(api_key="hashed-alias-key", models=["my-gpt"]), {"my-gpt": "gpt-qa"}, id="router"),
+        pytest.param(
+            UserAPIKeyAuth(
+                api_key="hashed-team-alias-key",
+                team_id="team-alias",
+                team_models=["my-gpt"],
+                team_model_aliases={"my-gpt": "gpt-qa"},
+            ),
+            None,
+            id="team",
+        ),
+    ],
+)
+async def test_a_key_allowed_openai_through_a_model_alias_reaches_its_vector_stores(
+    monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth, model_group_alias: Mapping[str, str] | None
+) -> None:
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch, caller, "GET", "/v1/vector_stores", None, model_group_alias=model_group_alias
+    )
+
+    assert response.status_code == 200, response.text
+    assert _bearer_tokens(upstream_requests) == [_GRANTED_OPENAI_DEPLOYMENT_KEY]

@@ -5635,31 +5635,6 @@ def _resolve_key_models_for_auth_check(valid_token: UserAPIKeyAuth) -> list[str]
     return models
 
 
-async def user_grant_limiting_personal_key(valid_token: UserAPIKeyAuth) -> "UserModelGrant | None":
-    from litellm.proxy.auth.resolvers.grants import UnrestrictedModelGrant, read_user_model_grant
-    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
-
-    if valid_token.team_id is not None or valid_token.user_id is None:
-        return None
-    if _is_dashboard_session(valid_token) and personal_key_team_model_access_applies(valid_token):
-        return None
-    try:
-        user_object: Final = await get_user_object(
-            user_id=valid_token.user_id,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            user_id_upsert=False,
-            parent_otel_span=valid_token.parent_otel_span,
-            proxy_logging_obj=proxy_logging_obj,
-        )
-    except Exception:  # noqa: BLE001  # the main auth path treats an unreadable user as no user
-        return None
-    if user_object is None:
-        return None
-    grant: Final = read_user_model_grant(user_object)
-    return None if isinstance(grant, UnrestrictedModelGrant) else grant
-
-
 def _model_access_groups_serving_model(
     model: str | Sequence[str],
     llm_router: Router,

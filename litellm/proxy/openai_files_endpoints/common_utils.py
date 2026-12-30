@@ -60,7 +60,6 @@ if TYPE_CHECKING:
     from prisma.models import LiteLLM_ManagedObjectTable, LiteLLM_SpendLogs
 
     from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.proxy.auth.resolvers.grants import UserModelGrant
     from litellm.proxy.utils import PrismaClient
     from litellm.router import Router
     from litellm.router_api import RouterRegistry
@@ -619,33 +618,49 @@ _A_MODEL_NO_LIST_NAMES: Final = "litellm-model-access-probe-0c6e4b1d"
 
 
 async def caller_has_a_model_limit(llm_router: Optional["Router"], user_api_key_dict: "UserAPIKeyAuth") -> bool:
-    return not await caller_may_use_model(_A_MODEL_NO_LIST_NAMES, llm_router, user_api_key_dict)
+    from litellm.proxy.auth.user_api_key_auth import is_model_allowed_for_key
+
+    return not await is_model_allowed_for_key(_A_MODEL_NO_LIST_NAMES, user_api_key_dict, llm_router)
+
+
+def _aliases_of(llm_router: "Router", user_api_key_dict: "UserAPIKeyAuth") -> Mapping[str, str]:
+    from litellm.proxy.auth.auth_checks import key_model_aliases_for_auth_check
+
+    router_aliases: Final = {
+        alias: target if isinstance(target, str) else target["model"]
+        for alias, target in llm_router.registry().aliases().items()
+    }
+    return MappingProxyType(
+        {
+            **router_aliases,
+            **(user_api_key_dict.team_model_aliases or {}),
+            **(key_model_aliases_for_auth_check(user_api_key_dict) or {}),
+        }
+    )
 
 
 async def provider_credentials_the_caller_may_use(
     llm_router: Optional["Router"],
     user_api_key_dict: "UserAPIKeyAuth",
     custom_llm_provider: str,
-    user_grant: "UserModelGrant | None" = None,
 ) -> Mapping[str, object] | None:
-    from litellm.proxy.auth.auth_checks import key_model_aliases_for_auth_check, user_grant_allows_model
+    from litellm.proxy.auth.user_api_key_auth import is_model_allowed_for_key
 
     if llm_router is None:
         return None
+    aliases: Final = _aliases_of(llm_router, user_api_key_dict)
+
+    async def caller_may_use_by(name: str) -> bool:
+        model: Final = await model_the_caller_may_use_team_deployment_by(
+            name, custom_llm_provider, llm_router, user_api_key_dict
+        )
+        return model is not None and await is_model_allowed_for_key(model, user_api_key_dict, llm_router)
 
     async def caller_may_use(model_name: str) -> bool:
-        model: Final = await model_the_caller_may_use_team_deployment_by(
-            model_name, custom_llm_provider, llm_router, user_api_key_dict
-        )
-        return model is not None and (
-            user_grant is None
-            or user_grant_allows_model(
-                model=model,
-                grant=user_grant,
-                llm_router=llm_router,
-                key_model_aliases=key_model_aliases_for_auth_check(user_api_key_dict),
-            )
-        )
+        for name in (model_name, *(alias for alias, target in aliases.items() if target == model_name)):
+            if await caller_may_use_by(name):
+                return True
+        return False
 
     registry: Final = llm_router.registry()
     team_id: Final = user_api_key_dict.team_id
