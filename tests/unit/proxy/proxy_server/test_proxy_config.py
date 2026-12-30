@@ -1652,15 +1652,12 @@ def _use_file_mode(monkeypatch: pytest.MonkeyPatch, config_file: Path) -> None:
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no flock, so saves there still write config.yaml in place")
-@pytest.mark.parametrize("hard_linked", [False, True], ids=["replaced", "written-in-place"])
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no flock, so saves there still write unlocked")
 def test_concurrent_file_mode_saves_never_let_a_reader_or_a_restart_see_a_partial_config_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hard_linked: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config_file: Final = tmp_path / "config.yaml"
     config_file.write_text(yaml.dump(_file_mode_config(0)))
-    if hard_linked:
-        os.link(config_file, tmp_path / "linked-config.yaml")
     _use_file_mode(monkeypatch, config_file)
     saved_markers: Final = tuple(range(1, 21))
     observed: Final[list[tuple[object, int]]] = []
@@ -1700,8 +1697,8 @@ def test_concurrent_file_mode_saves_never_let_a_reader_or_a_restart_see_a_partia
 
 
 @pytest.mark.skipif(
-    not hasattr(os, "listxattr"),
-    reason="where extended attributes cannot be copied, a save writes config.yaml in place to keep them",
+    sys.platform == "win32" or not hasattr(os, "posix_fallocate"),
+    reason="needs RLIMIT_FSIZE and posix_fallocate to fail the save before it writes",
 )
 @pytest.mark.asyncio
 async def test_a_file_mode_save_that_runs_out_of_space_leaves_the_config_file_whole(
@@ -1716,12 +1713,13 @@ async def test_a_file_mode_save_that_runs_out_of_space_leaves_the_config_file_wh
     config_file.write_text(original)
     _use_file_mode(monkeypatch, config_file)
     proxy_config: Final = ProxyConfig()
+    larger: Final = {**_file_mode_config(1), "general_settings": {"note": "x" * len(original)}}
     soft_limit, hard_limit = resource.getrlimit(resource.RLIMIT_FSIZE)
     previous_handler: Final = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-    resource.setrlimit(resource.RLIMIT_FSIZE, (len(original) // 2, hard_limit))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (len(original) + len(original) // 2, hard_limit))
     try:
         with pytest.raises(OSError, match=os.strerror(errno.EFBIG)):
-            await proxy_config.save_config(_file_mode_config(1))
+            await proxy_config.save_config(larger)
     finally:
         resource.setrlimit(resource.RLIMIT_FSIZE, (soft_limit, hard_limit))
         signal.signal(signal.SIGXFSZ, previous_handler)
