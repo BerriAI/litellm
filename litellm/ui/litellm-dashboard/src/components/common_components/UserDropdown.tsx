@@ -19,6 +19,12 @@ export const userOptionLabel = (user: Pick<UserInfo, "user_id" | "user_alias" | 
   return user.user_id;
 };
 
+const userOption = (user: Pick<UserInfo, "user_id" | "user_alias" | "user_email">): SearchSelectOption => ({
+  value: user.user_id,
+  label: userOptionLabel(user),
+  ...(user.user_alias && user.user_email ? { sublabel: user.user_email } : {}),
+});
+
 const UserDropdown: React.FC<UserDropdownProps> = ({ value, onChange, disabled, pageSize = 50, id }) => {
   const { t } = useTranslation();
   const [search, setSearch] = useState("");
@@ -32,7 +38,7 @@ const UserDropdown: React.FC<UserDropdownProps> = ({ value, onChange, disabled, 
     const byId = new Map<string, SearchSelectOption>();
     for (const user of (data?.pages ?? []).flatMap((page) => page.users)) {
       if (byId.has(user.user_id)) continue;
-      byId.set(user.user_id, { value: user.user_id, label: userOptionLabel(user) });
+      byId.set(user.user_id, userOption(user));
     }
     return Array.from(byId.values());
   }, [data]);
@@ -42,7 +48,7 @@ const UserDropdown: React.FC<UserDropdownProps> = ({ value, onChange, disabled, 
 
   const options = useMemo<SearchSelectOption[]>(() => {
     if (!value || selectedIsLoaded || !selectedUser) return loadedOptions;
-    return [{ value: selectedUser.user_id, label: userOptionLabel(selectedUser) }, ...loadedOptions];
+    return [userOption(selectedUser), ...loadedOptions];
   }, [value, selectedIsLoaded, selectedUser, loadedOptions]);
 
   return (

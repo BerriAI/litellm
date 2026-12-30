@@ -96,6 +96,17 @@ describe("UserDropdown", () => {
     expect(screen.getByText("user-3")).toBeInTheDocument();
   });
 
+  it("shows the email under the alias when a user has both, and adds no second line otherwise", async () => {
+    const user = userEvent.setup();
+    render(<UserDropdown onChange={vi.fn()} />);
+
+    await user.click(combobox());
+
+    expect(screen.getByRole("option", { name: /Alice Admin \(user-1\)/ })).toHaveTextContent("alice@example.com");
+    expect(screen.getByRole("option", { name: /bob@example.com/ })).toHaveTextContent(/^bob@example.com \(user-2\)$/);
+    expect(screen.getByRole("option", { name: /user-3/ })).toHaveTextContent(/^user-3$/);
+  });
+
   it("deduplicates a user that appears on more than one page", async () => {
     mockUseInfiniteUsers.mockReturnValue(
       mockUsersResult({
