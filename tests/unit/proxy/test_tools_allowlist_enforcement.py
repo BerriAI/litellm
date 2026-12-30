@@ -154,6 +154,28 @@ class TestExtractRequestToolNames:
         }
         assert extract_request_tool_names("/v1/chat/completions", data) == ["get_weather", "deepwiki"]
 
+    def test_openai_chat_nested_namespace_counts_only_its_leaf_tools(self) -> None:
+        data: Final = {
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": "outer",
+                    "tools": [
+                        {
+                            "type": "namespace",
+                            "name": "inner",
+                            "tools": [{"type": "function", "name": "spawn_agent", "parameters": {"type": "object"}}],
+                        }
+                    ],
+                }
+            ]
+        }
+        assert extract_request_tool_names("/v1/chat/completions", data) == ["spawn_agent"]
+
+    def test_openai_chat_function_tool_counts_under_function_name_over_a_stray_flat_name(self) -> None:
+        data: Final = {"tools": [{"type": "function", "name": "stray_label", "function": {"name": "run_sql"}}]}
+        assert extract_request_tool_names("/v1/chat/completions", data) == ["run_sql"]
+
     def test_openai_chat_typed_tools_keep_their_place_before_legacy_functions(self) -> None:
         data: Final = {
             "tools": [{"type": "bash_20250124", "name": "bash"}, {"type": "function", "function": {"name": "get_weather"}}],

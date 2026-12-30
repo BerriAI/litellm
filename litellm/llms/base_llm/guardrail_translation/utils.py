@@ -481,6 +481,9 @@ def _unnamed_tool_name(tool_type: str) -> str | None:
 
 
 def _namespace_member_names(member: object) -> tuple[str, ...]:
+    fields: Final = _dict_or_none(member)
+    if fields is not None and fields.get("type") == "namespace":
+        return chat_typed_tool_names(member)
     return tuple(dict.fromkeys((*anthropic_tool_names(member), *chat_typed_tool_names(member))))
 
 
@@ -517,10 +520,10 @@ def chat_tool_names(tool: object) -> tuple[str, ...]:
         return chat_typed_tool_names(tool)
     function: Final = _dict_or_none(fields.get("function"))
     function_name: Final = None if function is None else function.get("name")
+    if function_name:
+        return (str(function_name),)
     flat_name: Final = fields.get("name")
-    function_names: Final = (str(function_name),) if function_name else ()
-    flat_names: Final = (flat_name,) if isinstance(flat_name, str) and flat_name else ()
-    return tuple(dict.fromkeys((*function_names, *flat_names)))
+    return (flat_name,) if isinstance(flat_name, str) and flat_name else ()
 
 
 def _inline_tool_definition(block: object) -> object | None:
