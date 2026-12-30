@@ -960,12 +960,13 @@ async def vllm_proxy_route(
     [Docs](https://docs.litellm.ai/docs/pass_through/vllm)
     """
     from litellm.proxy.litellm_pre_call_utils import passthrough_request_headers
-    from litellm.proxy.proxy_server import llm_router
+    from litellm.proxy.proxy_server import llm_router, proxy_logging_obj
 
     request_body: Final = await get_request_body(request)
     is_router_model: Final = is_passthrough_request_using_router_model(request_body, llm_router)
     is_streaming_request: Final = is_passthrough_request_streaming(request_body)
-    if is_router_model and llm_router:
+    model_group: Final = _optional_str(request_body.get("model"))
+    if is_router_model and llm_router and model_group is not None:
         is_json_request: Final = is_json_content_type(request.headers.get("content-type", ""))
         relay: Final = stream_usage_relay(
             endpoint=endpoint,
@@ -977,11 +978,17 @@ async def vllm_proxy_route(
                 team_id=user_api_key_dict.team_id,
             ),
         )
+        litellm_call_id: Final = resolve_litellm_call_id(request.headers.get(LITELLM_CALL_ID_HEADER))
+        litellm_metadata: Final = get_passthrough_router_request_metadata(user_api_key_dict, request)
+        admitted_request: Final = await _admit_relay_call(
+            default_relay_admission(request_body), model_group, litellm_metadata, litellm_call_id, user_api_key_dict
+        )
+        release_slot: Final = partial(proxy_logging_obj.arelease_max_parallel_requests, user_api_key_dict)
         try:
             result: Final = cast(
                 httpx.Response,
                 await llm_router.allm_passthrough_route(
-                    model=request_body.get("model"),
+                    model=model_group,
                     method=request.method,
                     endpoint=endpoint,
                     request_query_params=request.query_params,
@@ -996,11 +1003,13 @@ async def vllm_proxy_route(
                     params=None,
                     headers=None,
                     cookies=None,
-                    litellm_metadata=get_passthrough_router_request_metadata(user_api_key_dict, request),
+                    litellm_metadata=litellm_metadata,
+                    litellm_call_id=litellm_call_id,
                 ),
             )
         except httpx.HTTPStatusError as upstream_error:
             if not is_provider_error(upstream_error):
+                await release_pre_call_hold(proxy_logging_obj, admitted_request, upstream_error, user_api_key_dict)
                 raise
             verbose_proxy_logger.warning(
                 "vLLM pass-through relayed status %s from the deployment for %s",
@@ -1008,9 +1017,12 @@ async def vllm_proxy_route(
                 endpoint,
             )
             return await _relay_upstream_response(upstream_error.response)
+        except Exception as error:
+            await release_pre_call_hold(proxy_logging_obj, admitted_request, error, user_api_key_dict)
+            raise
 
         if is_streaming_request:
-            upstream_bytes: Final = _relay_response_bytes(result)
+            upstream_bytes: Final = _relay_response_bytes(result, release_slot)
             return StreamingResponse(
                 content=(
                     without_injected_usage_frames(upstream_bytes)
@@ -1024,15 +1036,7 @@ async def vllm_proxy_route(
                 ),
             )
 
-        content: Final = await result.aread()
-        return Response(
-            content=content,
-            status_code=result.status_code,
-            headers=HttpPassThroughEndpointHelpers.get_response_headers(
-                headers=result.headers,
-                custom_headers=None,
-            ),
-        )
+        return await _relayed_then_released(result, release_slot)
 
     return await llm_passthrough_factory_proxy_route(
         endpoint=endpoint_under_api_base(endpoint, get_secret_str("VLLM_API_BASE")),
@@ -2988,12 +2992,17 @@ async def _relay_upstream_bytes(
             await release()
 
 
-async def _relay_response_bytes(upstream: httpx.Response) -> AsyncGenerator[bytes, None]:
+async def _relay_response_bytes(
+    upstream: httpx.Response, release: Callable[[], Awaitable[None]]
+) -> AsyncGenerator[bytes, None]:
     try:
         async for chunk in upstream.aiter_bytes():
             yield chunk
     finally:
-        await upstream.aclose()
+        try:
+            await upstream.aclose()
+        finally:
+            await release()
 
 
 async def _relay_upstream_response(upstream: httpx.Response) -> Response:

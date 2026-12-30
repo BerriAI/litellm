@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import itertools
 import json
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import Final
@@ -2197,3 +2198,281 @@ async def test_router_model_relay_refusal_reaches_the_failure_callbacks(
 
     assert len(recorder.failures) == 1
     assert "Limit type: tokens" in recorder.failures[0]
+
+
+_VLLM_BASE: Final = "http://relay-limits-vllm.local:8000/v1"
+_VLLM_CHAT_ANSWER: Final = {
+    "id": "chatcmpl-relay-limits",
+    "object": "chat.completion",
+    "model": "served-model",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+}
+_VLLM_STREAM_ANSWER: Final = (
+    b'data: {"id":"chatcmpl-relay-limits","object":"chat.completion.chunk","model":"served-model",'
+    b'"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}\n\n'
+    b"data: [DONE]\n\n"
+)
+
+
+def _vllm_deployment() -> Mapping[str, object]:
+    return {
+        "model_name": "vllm-chat",
+        "litellm_params": {"model": "hosted_vllm/served-model", "api_base": _VLLM_BASE, "api_key": "relay-limits-key"},
+    }
+
+
+def _vllm_answer(request: httpx.Request) -> httpx.Response:
+    sent: Final = json.loads(request.content)
+    if sent["messages"][0]["content"] == "too long":
+        return httpx.Response(400, json={"object": "error", "message": "max_tokens is too large", "code": 400})
+    if sent.get("stream"):
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_VLLM_STREAM_ANSWER)
+    return httpx.Response(200, json=_VLLM_CHAT_ANSWER)
+
+
+async def _relay_vllm_chat(
+    caller: UserAPIKeyAuth, stream: bool = False, content: str = "hi", max_tokens: int | None = None
+) -> object:
+    from fastapi import Response
+
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import vllm_proxy_route
+
+    chat: Final = {
+        "model": "vllm-chat",
+        "messages": [{"role": "user", "content": content}],
+        **({"stream": True} if stream else {}),
+        **({"max_tokens": max_tokens} if max_tokens is not None else {}),
+    }
+    body: Final = json.dumps(chat).encode()
+    scope: Final = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/vllm/chat/completions",
+        "raw_path": b"/vllm/chat/completions",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 51234),
+        "server": ("proxy.local", 4000),
+        "state": {},
+    }
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    return await vllm_proxy_route(
+        endpoint="chat/completions", request=Request(scope, receive), fastapi_response=Response(), user_api_key_dict=caller
+    )
+
+
+async def _stream_until(caller: UserAPIKeyAuth, streaming: asyncio.Event, finish: asyncio.Event) -> int | None:
+    from fastapi.responses import StreamingResponse
+
+    response: Final = await _relay_vllm_chat(caller, stream=True)
+    streaming.set()
+    await finish.wait()
+    assert isinstance(response, StreamingResponse)
+    async for _ in response.body_iterator:
+        pass
+    return response.status_code
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        pytest.param({"max_parallel_requests": 1}, id="key"),
+        pytest.param({"user_id": "relay-limits-user", "user_max_parallel_requests": 1}, id="internal-user"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_vllm_router_model_relay_refuses_a_call_while_a_stream_holds_the_only_parallel_slot(
+    respx_mock: respx.MockRouter,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    limits: Mapping[str, object],
+) -> None:
+    _relay_limited_proxy(monkeypatch, _vllm_deployment())
+    upstream: Final = respx_mock.post(url__startswith=_VLLM_BASE).mock(side_effect=_vllm_answer)
+    caller: Final = UserAPIKeyAuth(api_key=hash_token(f"relay-limits-{uuid4()}"), **limits)  # pyright: ignore[reportArgumentType]  # pydantic fields by keyword
+    streaming: Final = asyncio.Event()
+    finish: Final = asyncio.Event()
+
+    stream: Final = asyncio.create_task(_stream_until(caller, streaming, finish))
+    await streaming.wait()
+    with pytest.raises(ProxyException) as refused:
+        await asyncio.create_task(_relay_vllm_chat(caller))
+    finish.set()
+    streamed: Final = await stream
+    after_the_stream: Final = await asyncio.create_task(_relay_vllm_chat(caller))
+
+    assert refused.value.code == "429"
+    assert streamed == 200
+    assert getattr(after_the_stream, "status_code", None) == 200
+    assert upstream.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_vllm_router_model_relay_gives_the_parallel_slot_back_after_each_answer_and_relayed_error(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _relay_limited_proxy(monkeypatch, _vllm_deployment())
+    respx_mock.post(url__startswith=_VLLM_BASE).mock(side_effect=_vllm_answer)
+    caller: Final = _relay_caller(max_parallel_requests=1)
+
+    statuses: Final = [
+        getattr(await asyncio.create_task(_relay_vllm_chat(caller, content=content)), "status_code", None)
+        for content in ("too long", "hi", "hi")
+    ]
+
+    assert statuses == [400, 200, 200]
+
+
+@pytest.mark.asyncio
+async def test_vllm_router_model_relay_settles_its_reservation_to_the_billed_tokens(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import estimate_tokens_for_request
+
+    _relay_limited_proxy(monkeypatch, _vllm_deployment())
+    respx_mock.post(url__startswith=_VLLM_BASE).mock(side_effect=_vllm_answer)
+    reserved: Final = estimate_tokens_for_request(
+        {"model": "vllm-chat", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 50},
+        call_type="allm_passthrough_route",
+    )
+    billed: Final = _VLLM_CHAT_ANSWER["usage"]["total_tokens"]
+    caller: Final = _relay_caller(tpm_limit=billed + reserved)
+
+    first: Final = await asyncio.create_task(_relay_vllm_chat(caller, max_tokens=50))
+    await GLOBAL_LOGGING_WORKER.flush()
+    second: Final = await asyncio.create_task(_relay_vllm_chat(caller, max_tokens=50))
+
+    assert reserved > billed, "the second call fits only once the first is settled from its estimate to its bill"
+    assert [getattr(first, "status_code", None), getattr(second, "status_code", None)] == [200, 200]
+
+
+_RELAY_UPSTREAM: Final = "http://relay-upstream.local/v1"
+_RELAY_MESSAGES: Final = [{"role": "user", "content": "hi"}]
+_BEDROCK_CONVERSE_ANSWER: Final = {
+    "output": {"message": {"role": "assistant", "content": [{"text": "hi"}]}},
+    "stopReason": "end_turn",
+    "usage": {"inputTokens": 5, "outputTokens": 1, "totalTokens": 6},
+}
+_RELAY_ROUTES: Final = {
+    "vllm": (
+        {"model": "hosted_vllm/served-model", "api_base": _RELAY_UPSTREAM, "api_key": "relay-limits-key"},
+        "/vllm/chat/completions",
+        b"",
+        {"model": "relay-group", "messages": _RELAY_MESSAGES},
+    ),
+    "azure": (
+        {
+            "model": "azure/served-deployment",
+            "api_base": "http://relay-upstream.local",
+            "api_key": "relay-limits-key",
+            "api_version": "2025-04-01-preview",
+        },
+        "/azure/openai/deployments/relay-group/chat/completions",
+        b"api-version=2025-04-01-preview",
+        {"messages": _RELAY_MESSAGES},
+    ),
+    "nvidia_nim": (
+        {"model": "nvidia_nim/nvidia/served-model", "api_base": _RELAY_UPSTREAM, "api_key": "relay-limits-key"},
+        "/nvidia_nim/relay-group/v1/chat/completions",
+        b"",
+        {"model": "relay-group", "messages": _RELAY_MESSAGES},
+    ),
+    "bedrock": (
+        {
+            "model": "bedrock/anthropic.claude-served-v1:0",
+            "aws_region_name": "us-east-1",
+            "aws_access_key_id": "relay-limits-access-key-id",
+            "aws_secret_access_key": "relay-limits-secret-access-key",
+        },
+        "/bedrock/model/relay-group/converse",
+        b"",
+        {"messages": [{"role": "user", "content": [{"text": "hi"}]}]},
+    ),
+    "gigachat": (
+        {"model": "gigachat/GigaChat-2", "api_base": _RELAY_UPSTREAM},
+        "/gigachat/chat/completions",
+        b"",
+        {"model": "relay-group", "messages": _RELAY_MESSAGES},
+    ),
+}
+
+
+async def _call_relay_route(route: str, caller: UserAPIKeyAuth) -> int | None:
+    from fastapi import Response
+
+    from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints
+
+    _, path, query, payload = _RELAY_ROUTES[route]
+    prefix: Final = f"/{route}/"
+    body: Final = json.dumps(payload).encode()
+    scope: Final = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "query_string": query,
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 51234),
+        "server": ("proxy.local", 4000),
+        "state": {},
+    }
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    handler: Final = getattr(llm_passthrough_endpoints, f"{route}_proxy_route")
+    try:
+        answered: Final = await handler(
+            endpoint=path.removeprefix(prefix),
+            request=Request(scope, receive),
+            fastapi_response=Response(),
+            user_api_key_dict=caller,
+        )
+    except ProxyException as refused:
+        return int(refused.code)
+    return getattr(answered, "status_code", None)
+
+
+@pytest.mark.parametrize("route", list(_RELAY_ROUTES))
+@pytest.mark.asyncio
+async def test_router_model_relay_refuses_a_call_beyond_the_key_parallel_limit_while_another_is_in_flight(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    monkeypatch.setenv("GIGACHAT_ACCESS_TOKEN", "relay-limits-gigachat-token")
+    _relay_limited_proxy(monkeypatch, {"model_name": "relay-group", "litellm_params": _RELAY_ROUTES[route][0]})
+    in_flight: Final = asyncio.Event()
+    finish: Final = asyncio.Event()
+    calls: Final = itertools.count()
+
+    async def held_answer(request: httpx.Request) -> httpx.Response:
+        if next(calls) == 0:
+            in_flight.set()
+            await finish.wait()
+        if request.url.host.startswith("bedrock-runtime"):
+            return httpx.Response(200, json=_BEDROCK_CONVERSE_ANSWER)
+        return httpx.Response(200, json=_VLLM_CHAT_ANSWER)
+
+    upstream: Final = respx_mock.post(url__regex=r"^https?://(relay-upstream\.local|bedrock-runtime\.)").mock(
+        side_effect=held_answer
+    )
+    caller: Final = _relay_caller(max_parallel_requests=1)
+
+    first: Final = asyncio.create_task(_call_relay_route(route, caller))
+    await asyncio.wait_for(in_flight.wait(), timeout=10)
+    beyond_the_limit: Final = await asyncio.create_task(_call_relay_route(route, caller))
+    finish.set()
+
+    assert beyond_the_limit == 429
+    assert await first == 200
+    assert upstream.call_count == 1
