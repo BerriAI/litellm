@@ -100,6 +100,28 @@ def test_current_user_returns_the_saved_email_when_the_session_carries_none(
     }
 
 
+def test_current_user_ignores_whitespace_only_saved_email(caller: None, mocker: MockerFixture) -> None:
+    user_id: Final = "adfs-user-spaces"
+    authenticate_as(UserAPIKeyAuth(user_id=user_id, user_role=LitellmUserRoles.PROXY_ADMIN))
+    find_unique: Final = AsyncMock(
+        return_value=SimpleNamespace(user_id=user_id, user_email="   ", user_alias="opaque-subject")
+    )
+    mocker.patch(
+        "litellm.proxy.proxy_server.prisma_client",
+        SimpleNamespace(db=SimpleNamespace(litellm_usertable=SimpleNamespace(find_unique=find_unique))),
+    )
+
+    response: Final = client.get(USERS_ME_PATH)
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "user_id": user_id,
+        "user_role": "proxy_admin",
+        "user_email": None,
+        "user_alias": "opaque-subject",
+    }
+
+
 def test_current_user_keeps_the_session_email_without_reading_the_saved_row(
     caller: None, mocker: MockerFixture
 ) -> None:

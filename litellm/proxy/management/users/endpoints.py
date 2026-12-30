@@ -52,9 +52,10 @@ async def get_current_user(
         return CurrentUserResponse(user_id=caller.user_id, user_role=caller.user_role, user_email=caller.user_email)
 
     saved: Final = await _lookup_saved_identity(prisma_client, caller.user_id)
+    saved_email: Final = (saved.user_email or "").strip() or None
     return CurrentUserResponse(
         user_id=caller.user_id,
         user_role=caller.user_role,
-        user_email=saved.user_email or caller.user_email,
+        user_email=saved_email or caller.user_email,
         user_alias=saved.user_alias,
     )
