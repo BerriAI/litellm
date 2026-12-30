@@ -74,6 +74,7 @@ from litellm.integrations.otel.plumbing.context import (
     reset_request_destinations,
     set_request_destinations,
     set_request_metadata,
+    set_request_sampled_out,
     set_request_user_id,
 )
 from litellm.integrations.otel.plumbing.providers import (
@@ -85,6 +86,7 @@ from litellm.integrations.otel.plumbing.providers import (
     deliverable_destinations,
     operator_sink_scopes,
     register_exporter_factory,
+    sampled_out_destinations,
 )
 from litellm.integrations.otel.plumbing.routing import TenantTracerCache, get_tracer
 from litellm.integrations.otel.presets.arize import arize_preset
@@ -6852,3 +6854,127 @@ class TestMixpanelGetsTheCallersId:
         is_otel_v2_enabled.cache_clear()
         assert seeded("end-user", {}) is None
         is_otel_v2_enabled.cache_clear()
+
+
+class TestSamplingDecidedAtRequestStart:
+    """A destination whose rates drop a trace whether it succeeds or fails is known when the
+    request arrives, so the request does no span or content work for it."""
+
+    HALF: Final = {"arize_success_sampling_rate": "0.5", "arize_error_sampling_rate": "0.5"}
+
+    @staticmethod
+    def _decided_under(provider: TracerProvider, destinations: tuple[OtelDestination, ...]):
+        def run():
+            with get_tracer(provider, "litellm").start_as_current_span("POST /v1/chat/completions"):
+                return sampled_out_destinations(destinations, provider)
+
+        return in_fresh_context(run)
+
+    @pytest.mark.parametrize(
+        ("trace_id", "rates", "dropped"),
+        [
+            (DROPPED_AT_HALF, {"arize_success_sampling_rate": "0.5", "arize_error_sampling_rate": "0.5"}, True),
+            (KEPT_AT_HALF, {"arize_success_sampling_rate": "0.5", "arize_error_sampling_rate": "0.5"}, False),
+            (DROPPED_AT_HALF, {"arize_success_sampling_rate": "0.5"}, False),
+            (DROPPED_AT_HALF, {"arize_success_sampling_rate": "0.5", "arize_error_sampling_rate": "1.0"}, False),
+            (DROPPED_AT_HALF, {"arize_success_sampling_rate": "1.0", "arize_error_sampling_rate": "0.5"}, False),
+            (DROPPED_AT_HALF, {"arize_success_sampling_rate": "0.0", "arize_error_sampling_rate": "0.0"}, True),
+            (DROPPED_AT_HALF, {}, False),
+        ],
+    )
+    def test_only_a_trace_both_rates_drop_is_sampled_out_up_front(self, trace_id, rates, dropped):
+        provider: Final = TestTenantSampling._fan_out(InMemorySpanExporter(), trace_id=trace_id)
+        destination: Final = arize_destination(**rates)
+
+        decided: Final = self._decided_under(provider, (destination,))
+
+        assert decided == ((trace_id, (destination,)) if dropped else (trace_id, ()))
+
+    def test_nothing_is_decided_without_a_span_in_scope(self):
+        provider: Final = TestTenantSampling._fan_out(InMemorySpanExporter(), trace_id=DROPPED_AT_HALF)
+
+        decided: Final = in_fresh_context(sampled_out_destinations, (arize_destination(**self.HALF),), provider)
+
+        assert decided == (0, ())
+
+    def test_a_destination_naming_the_operators_account_is_never_sampled_out_up_front(self):
+        destination: Final = arize_destination(**self.HALF)
+        sink: Final = _sink_key(destination.endpoint, destination.headers)
+        provider: Final = TracerProvider(id_generator=_FixedTraceId(DROPPED_AT_HALF))
+        provider.add_span_processor(TenantFanOutSpanProcessor(operator_sinks={sink: "full"}))
+
+        assert self._decided_under(provider, (destination,)) == (DROPPED_AT_HALF, ())
+
+    def test_a_sampled_out_request_holds_no_tree_and_still_keeps_the_operator_out(self):
+        global_exporter, dest_exporter = InMemorySpanExporter(), InMemorySpanExporter()
+        provider: Final = TestTenantSampling._fan_out(
+            dest_exporter, trace_id=DROPPED_AT_HALF, global_exporter=global_exporter
+        )
+        fan_out: Final = next(
+            p for p in provider._active_span_processor._span_processors if isinstance(p, TenantFanOutSpanProcessor)
+        )
+        destinations: Final = (arize_destination(**self.HALF),)
+        held: list[int] = []
+
+        def run():
+            set_request_destinations(destinations)
+            tracer = get_tracer(provider, "litellm")
+            with tracer.start_as_current_span("POST /v1/chat/completions"):
+                set_request_sampled_out(*sampled_out_destinations(destinations, provider))
+                with tracer.start_as_current_span("auth /v1/chat/completions"):
+                    pass
+                held.append(len(fan_out._pending))
+            return destination_backends()
+
+        suppressed: Final = in_fresh_context(run)
+
+        assert held == [0]
+        assert dest_exporter.get_finished_spans() == ()
+        assert global_exporter.get_finished_spans() == ()
+        assert suppressed == frozenset({"arize"})
+
+    def test_a_span_of_another_trace_is_still_decided_on_its_own_trace_id(self):
+        dest_exporter: Final = InMemorySpanExporter()
+        provider: Final = TestTenantSampling._fan_out(dest_exporter, trace_id=KEPT_AT_HALF)
+        destinations: Final = (arize_destination(**self.HALF),)
+
+        def run():
+            set_request_destinations(destinations)
+            set_request_sampled_out(DROPPED_AT_HALF, destinations)
+            TestTenantSampling._tree(provider)
+
+        in_fresh_context(run)
+
+        assert {s.name for s in dest_exporter.get_finished_spans()} == TestTenantSampling.NAMES
+
+    def test_anchoring_again_forgets_the_earlier_decision(self):
+        dest_exporter: Final = InMemorySpanExporter()
+        provider: Final = TestTenantSampling._fan_out(dest_exporter, trace_id=KEPT_AT_HALF)
+        destinations: Final = (arize_destination(**self.HALF),)
+
+        def run():
+            set_request_destinations(destinations)
+            set_request_sampled_out(KEPT_AT_HALF, destinations)
+            set_request_destinations(destinations)
+            TestTenantSampling._tree(provider)
+
+        in_fresh_context(run)
+
+        assert {s.name for s in dest_exporter.get_finished_spans()} == TestTenantSampling.NAMES
+
+    def test_a_sampled_out_destination_no_longer_asks_for_message_content(self):
+        config: Final = OpenTelemetryV2Config(exporter="in_memory", capture_message_content="no_content")
+        logger: Final = OpenTelemetryV2(config=config, callback_name="arize")
+        provider: Final = TracerProvider(id_generator=_FixedTraceId(DROPPED_AT_HALF))
+        destinations: Final = (
+            arize_destination(**self.HALF).model_copy(update={"capture_message_content": "span_only"}),
+        )
+
+        def run():
+            set_request_destinations(destinations)
+            with get_tracer(provider, "litellm").start_as_current_span("chat gpt-4") as span:
+                before = logger._capture_span_content(span)
+                set_request_sampled_out(DROPPED_AT_HALF, destinations)
+                return before, logger._capture_span_content(span), logger._capture_span_content()
+
+        assert in_fresh_context(run) == (True, False, True)

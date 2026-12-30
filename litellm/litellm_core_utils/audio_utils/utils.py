@@ -444,8 +444,16 @@ def audio_duration_seconds(data: str) -> float | None:
         return None
     try:
         audio: Final = base64.b64decode(data, validate=True)
-        duration: Final = _mp3_duration(audio) or calculate_request_duration(audio) or _wav_duration(audio)
     except (ValueError, binascii.Error):
+        return None
+    return audio_bytes_duration_seconds(audio)
+
+
+def audio_bytes_duration_seconds(audio: bytes) -> float | None:
+    """How long the audio plays, or None when its container cannot be read."""
+    try:
+        duration: Final = _mp3_duration(audio) or calculate_request_duration(audio) or _wav_duration(audio)
+    except ValueError:
         return None
     return duration if duration is not None and math.isfinite(duration) and duration > 0 else None
 
