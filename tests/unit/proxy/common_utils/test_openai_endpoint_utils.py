@@ -107,23 +107,20 @@ def test_remove_sensitive_info_from_deployment_with_excluded_keys():
     }
 
     # Without excluded_keys, access_token should be masked (contains "token")
-    sanitized_config = remove_sensitive_info_from_deployment(copy.deepcopy(base_config))
+    sanitized_config = remove_sensitive_info_from_deployment(base_config)
     assert sanitized_config["litellm_params"]["access_token"] != "token-12345"
     assert "*" in sanitized_config["litellm_params"]["access_token"]
 
-    # With excluded_keys, litellm_credentials_name should NOT be masked.
-    # ``remove_sensitive_info_from_deployment`` mutates its input, so feed it
-    # a fresh copy rather than the already-sanitized one.
-    sanitized_config = remove_sensitive_info_from_deployment(
-        copy.deepcopy(base_config), excluded_keys={"litellm_credentials_name"}
-    )
+    # ``remove_sensitive_info_from_deployment`` returns a masked copy, so the same input can be sanitized again.
+    assert base_config["litellm_params"]["access_token"] == "token-12345"
+    sanitized_config = remove_sensitive_info_from_deployment(base_config, excluded_keys={"litellm_credentials_name"})
     assert sanitized_config["litellm_params"]["litellm_credentials_name"] == "my-credential-name"
 
     # access_token should still be masked (not in excluded_keys)
     assert sanitized_config["litellm_params"]["access_token"] != "token-12345"
     assert "*" in sanitized_config["litellm_params"]["access_token"]
 
-    # api_key should still be removed (popped) regardless of excluded_keys
+    # api_key should still be removed regardless of excluded_keys
     assert "api_key" not in sanitized_config["litellm_params"]
 
 
@@ -220,6 +217,48 @@ def test_model_info_masks_an_apikey_header_and_keeps_plain_headers_readable():
 
 
 @pytest.mark.parametrize("field", ["extra_headers", "headers"])
+@pytest.mark.parametrize(
+    "name", ["X-AuthToken", "X-AccessToken", "X-ApiToken", "X-AccessKey", "X-SecretKey", "accessToken"]
+)
+def test_model_info_masks_a_header_whose_name_joins_credential_words(field: str, name: str):
+    secret: Final = _probe()
+
+    sanitized: Final = remove_sensitive_info_from_deployment(
+        {
+            "model_name": "gpt",
+            "litellm_params": {"model": "openai/gpt-5.6", field: {name: secret, "X-Request-Source": "dashboard"}},
+        }
+    )
+
+    assert secret not in json.dumps(sanitized)
+    assert sanitized["litellm_params"][field]["X-Request-Source"] == "dashboard"
+
+
+@pytest.mark.parametrize("field", ["extra_headers", "headers"])
+def test_model_info_keeps_a_header_param_that_holds_no_headers_as_configured(field: str):
+    sanitized: Final = remove_sensitive_info_from_deployment(
+        {"model_name": "gpt", "litellm_params": {"model": "openai/gpt-5.6", field: None}}
+    )
+
+    assert sanitized["litellm_params"] == {"model": "openai/gpt-5.6", field: None}
+
+
+def test_model_info_keeps_a_camel_case_param_outside_headers_as_configured():
+    sanitized: Final = remove_sensitive_info_from_deployment(
+        {
+            "model_name": "gpt",
+            "litellm_params": {"model": "openai/gpt-5.6", "tokenLimit": 4096, "routing": {"keyFormat": "plain"}},
+        }
+    )
+
+    assert sanitized["litellm_params"] == {
+        "model": "openai/gpt-5.6",
+        "tokenLimit": 4096,
+        "routing": {"keyFormat": "plain"},
+    }
+
+
+@pytest.mark.parametrize("field", ["extra_headers", "headers"])
 def test_model_info_masks_headers_stored_as_json_text_whole(field: str):
     secret: Final = _probe()
     text: Final = json.dumps({"X-Api-Key": secret, "X-Request-Source": "dashboard"})
@@ -249,7 +288,7 @@ def test_restoring_reaches_the_deepest_masked_value_and_writes_deeper_values_as_
         "deep": _nested(12, {"note": "edited"}),
     }
 
-    restored: Final = litellm_params_with_stored_secrets(sent, stored)
+    restored: Final = litellm_params_with_stored_secrets(sent, stored, stored)
 
     assert shown_leaf["token"] != secret
     assert restored == {"routing": _nested(8, {"token": secret, "note": "edited"}), "deep": sent["deep"]}

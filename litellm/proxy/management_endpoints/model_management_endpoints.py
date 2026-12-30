@@ -107,7 +107,11 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     encrypt_value_helper,
 )
 from litellm.proxy.common_utils.model_listing_utils import CallerAliases
-from litellm.proxy.common_utils.openai_endpoint_utils import litellm_params_with_stored_secrets
+from litellm.proxy.common_utils.openai_endpoint_utils import (
+    MODEL_INFO_EXCLUDED_KEYS,
+    litellm_params_with_stored_secrets,
+    masked_litellm_params,
+)
 from litellm.proxy.common_utils.openai_error_payload import proxy_exception_for
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
@@ -342,11 +346,9 @@ class _ProxyModelRow(Protocol):
     def model_dump_json(self, *, exclude_none: bool = False) -> str: ...
 
 
-def _model_write_response(
-    row: _ProxyModelRow, member_write: MemberAutoRouterWrite | None
-) -> _ProxyModelRow | Mapping[str, object]:
-    if member_write is None:
-        return row
+def _row_with_litellm_params_view(
+    row: _ProxyModelRow, view: Callable[[Mapping[str, object]], Mapping[str, object]]
+) -> Mapping[str, object]:
     payload: Final = _STR_OBJECT_DICT.validate_json(row.model_dump_json())
     stored_params: Final = payload.get("litellm_params")
     params: Final = (
@@ -354,11 +356,31 @@ def _model_write_response(
         if isinstance(stored_params, str)
         else _STR_OBJECT_DICT.validate_python(stored_params)
     )
-    redacted: Final = redact_credentials_in_payload(params)
+    shown: Final = view(params)
     return {
         **payload,
-        "litellm_params": json.dumps(redacted) if isinstance(stored_params, str) else redacted,
+        "litellm_params": json.dumps(shown) if isinstance(stored_params, str) else shown,
     }
+
+
+def _model_write_response(
+    row: _ProxyModelRow, member_write: MemberAutoRouterWrite | None
+) -> _ProxyModelRow | Mapping[str, object]:
+    if member_write is None:
+        return row
+    return _row_with_litellm_params_view(row, redact_credentials_in_payload)
+
+
+def _model_info_view_of_stored(params: Mapping[str, object]) -> Mapping[str, object]:
+    return masked_litellm_params(_decrypted_param_values(params), MODEL_INFO_EXCLUDED_KEYS)
+
+
+def _model_update_response(
+    row: _ProxyModelRow, member_write: MemberAutoRouterWrite | None
+) -> _ProxyModelRow | Mapping[str, object]:
+    if member_write is not None:
+        return _model_write_response(row, member_write)
+    return _row_with_litellm_params_view(row, _model_info_view_of_stored)
 
 
 class _ProxyModelTable(Protocol):
@@ -717,10 +739,9 @@ WHERE model_id <> $1
 )
 
 
-def _effective_complexity_router_config(
-    incoming_params: GenericLiteLLMParams | None, existing_params: GenericLiteLLMParams | None
+def _complexity_router_config_written(
+    incoming: object, existing_params: GenericLiteLLMParams | None
 ) -> Mapping[str, object] | None:
-    incoming: Final = None if incoming_params is None else incoming_params.complexity_router_config
     existing: Final = None if existing_params is None else existing_params.complexity_router_config
     config_adapter: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
     return resolve_complexity_router_config_write(
@@ -728,14 +749,20 @@ def _effective_complexity_router_config(
     ).effective
 
 
+def _effective_complexity_router_config(
+    incoming_params: GenericLiteLLMParams | None, existing_params: GenericLiteLLMParams | None
+) -> Mapping[str, object] | None:
+    return _complexity_router_config_written(
+        None if incoming_params is None else incoming_params.complexity_router_config, existing_params
+    )
+
+
 def _encrypted_litellm_params(
-    dumped: Mapping[str, object],
-    incoming_params: GenericLiteLLMParams | None,
-    existing_params: GenericLiteLLMParams | None,
+    dumped: Mapping[str, object], existing_params: GenericLiteLLMParams | None
 ) -> Mapping[str, object]:
     return {
         name: (
-            _effective_complexity_router_config(incoming_params, existing_params)
+            _complexity_router_config_written(value, existing_params)
             if name == "complexity_router_config"
             else encrypt_value_helper(value)
         )
@@ -747,10 +774,7 @@ def _dump_without_none(model: BaseModel) -> Mapping[str, object]:
     return model.model_dump(exclude_none=True)
 
 
-def _decrypted_litellm_params(
-    litellm_params: GenericLiteLLMParams, *, exclude_unset: bool = False
-) -> Mapping[str, object]:
-    dumped: Final = litellm_params.model_dump(exclude_none=True, exclude_unset=exclude_unset)
+def _decrypted_param_values(params: Mapping[str, object]) -> Mapping[str, object]:
     return MappingProxyType(
         {
             name: (
@@ -758,9 +782,15 @@ def _decrypted_litellm_params(
                 if isinstance(value, str)
                 else value
             )
-            for name, value in dumped.items()
+            for name, value in params.items()
         }
     )
+
+
+def _decrypted_litellm_params(
+    litellm_params: GenericLiteLLMParams, *, exclude_unset: bool = False
+) -> Mapping[str, object]:
+    return _decrypted_param_values(litellm_params.model_dump(exclude_none=True, exclude_unset=exclude_unset))
 
 
 def _effective_model(
@@ -1676,8 +1706,8 @@ def update_db_model(
             litellm_params_with_stored_secrets(
                 updated_patch.litellm_params.model_dump(exclude_none=True, exclude_unset=True),
                 _decrypted_litellm_params(db_model.litellm_params),
+                _served_litellm_params(db_model, llm_router),
             ),
-            updated_patch.litellm_params,
             db_model.litellm_params,
         )
 
@@ -2260,7 +2290,7 @@ async def _patch_model_once(
             live_after=reload_outcome.live_after,
         )
 
-        return _model_write_response(updated_model, member_write)
+        return _model_update_response(updated_model, member_write)
 
     except Exception as e:
         verbose_proxy_logger.exception("Error in patch_model: %s", e)

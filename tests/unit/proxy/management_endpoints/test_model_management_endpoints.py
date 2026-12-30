@@ -2438,7 +2438,7 @@ class TestUpdateModel:
         existing_row.model_dump_json.return_value = "{}"
 
         updated_row = MagicMock()
-        updated_row.model_dump_json.return_value = "{}"
+        updated_row.model_dump_json.return_value = '{"litellm_params": {}}'
 
         mock_prisma = _join_transaction(MagicMock())
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
@@ -6616,7 +6616,7 @@ class TestPatchModelCredentialName:
             row: Final = update_db_model(db_model=kwargs["db_model"], updated_patch=kwargs["patch_data"])
             persisted.append(row)
             updated_row: Final = MagicMock()
-            updated_row.model_dump_json.return_value = "{}"
+            updated_row.model_dump_json.return_value = '{"litellm_params": {}}'
             return updated_row
 
         with (
@@ -6956,7 +6956,9 @@ class TestPatchModelBlockedAuthGate:
         }
         existing_row.model_dump_json.return_value = "{}"
         updated_row = MagicMock()
-        updated_row.model_dump_json.return_value = "{}"
+        updated_row.model_dump_json.return_value = json.dumps(
+            {"model_id": "m1", "blocked": True, "litellm_params": {"model": "openai/gpt-4o-mini"}}
+        )
 
         mock_prisma = _join_transaction(MagicMock())
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(
@@ -6987,7 +6989,7 @@ class TestPatchModelBlockedAuthGate:
                 patch_data=updateDeployment(blocked=True),
                 user_api_key_dict=admin,
             )
-            assert result is updated_row
+            assert (result["model_id"], result["blocked"]) == ("m1", True)
             mock_prisma.db.litellm_proxymodeltable.update.assert_awaited_once()
 
 
@@ -10108,10 +10110,15 @@ def _extra_headers_text(secret: str) -> Mapping[str, object]:
     return {"extra_headers": json.dumps({"X-Api-Key": secret})}
 
 
+def _joined_word_header(secret: str) -> Mapping[str, object]:
+    return {"headers": {"X-AuthToken": secret, "X-Request-Source": "dashboard"}}
+
+
 _STORED_CREDENTIAL_SHAPES: Final = (
     pytest.param(_watsonx_credentials, id="watsonx_credentials"),
     pytest.param(_extra_headers_dict, id="extra_headers_dict"),
     pytest.param(_extra_headers_text, id="extra_headers_text"),
+    pytest.param(_joined_word_header, id="joined_word_header"),
 )
 
 
@@ -11088,14 +11095,20 @@ class TestTeamMemberAutoRouterWrites:
         }
 
     async def _admin_saves(
-        self, row: LiteLLM_ProxyModelTable, sent: Mapping[str, object], endpoint: str
+        self, row: LiteLLM_ProxyModelTable, sent: Mapping[str, object], endpoint: str, router: Router | None = None
     ) -> Mapping[str, object]:
+        from litellm.proxy import proxy_server
+
         database: Final = self._database(self._team(), row)
         actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
         request: Final = updateDeployment(
             litellm_params=updateLiteLLMParams.model_validate(sent), model_info=ModelInfo(id=row.model_id)
         )
-        with self._environment(database, row):
+        serving: Final = self._catalog() if router is None else router
+        with (
+            self._environment(database, row),
+            patch.object(proxy_server, "llm_router", serving),  # test-quality-ok: [TQ008] inject the serving router
+        ):
             await (patch_model(row.model_id, request, actor) if endpoint == "patch" else update_model(request, actor))
         return self._saved_litellm_params(database)
 
@@ -11198,16 +11211,166 @@ class TestTeamMemberAutoRouterWrites:
         ]
 
     @pytest.mark.asyncio
-    async def test_a_data_source_list_whose_length_changed_is_written_as_sent(self) -> None:
-        row: Final = self._plain_row(
-            {"dataSources": [self._data_source("https://first.search.windows.net", _probe_secret())]}
-        )
+    async def test_adding_a_data_source_keeps_the_echoed_search_key_and_saves_the_added_one(self) -> None:
+        first: Final = self._data_source("https://first.search.windows.net", _probe_secret())
+        row: Final = self._plain_row({"dataSources": [first]})
         added: Final = self._data_source("https://added.search.windows.net", _probe_secret())
         sent: Final = {"dataSources": [*self._model_info_view(row)["dataSources"], added]}
 
         saved: Final = await self._admin_saves(row, sent, "patch")
 
-        assert saved["dataSources"] == sent["dataSources"]
+        assert saved["dataSources"] == [first, added]
+
+    @staticmethod
+    def _mcp_tool(label: str, authorization: str) -> Mapping[str, object]:
+        return {
+            "type": "mcp",
+            "server_label": label,
+            "server_url": f"https://{label}.example.com/mcp",
+            "headers": {"Authorization": authorization},
+        }
+
+    @pytest.mark.asyncio
+    async def test_removing_a_tool_keeps_the_masked_headers_of_the_remaining_tools_stored(self) -> None:
+        tools: Final = [self._mcp_tool(label, _probe_secret()) for label in ("wiki", "search", "tickets")]
+        row: Final = self._plain_row({"tools": tools})
+        _, *kept_shown = self._model_info_view(row)["tools"]
+
+        saved: Final = await self._admin_saves(row, {"tools": kept_shown}, "patch")
+
+        assert saved["tools"] == tools[1:]
+
+    @pytest.mark.asyncio
+    async def test_a_tool_echoed_twice_after_a_removal_restores_the_stored_tool_only_once(self) -> None:
+        tools: Final = [self._mcp_tool(label, _probe_secret()) for label in ("wiki", "search", "tickets")]
+        row: Final = self._plain_row({"tools": tools})
+        wiki_shown: Final = self._model_info_view(row)["tools"][0]
+
+        saved: Final = await self._admin_saves(row, {"tools": [wiki_shown, wiki_shown]}, "patch")
+
+        assert saved["tools"] == [tools[0], wiki_shown]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["extra_headers", "headers"])
+    async def test_an_echoed_header_mask_under_a_re_cased_name_keeps_the_stored_header_value(self, field: str) -> None:
+        secret: Final = _probe_secret()
+        row: Final = self._plain_row({field: {"X-Api-Key": secret, "X-Request-Source": "dashboard"}})
+        shown: Final = self._model_info_view(row)[field]
+
+        saved: Final = await self._admin_saves(
+            row, {field: {"x-api-key": shown["X-Api-Key"], "X-Request-Source": "dashboard"}}, "patch"
+        )
+
+        assert saved[field] == {"x-api-key": secret, "X-Request-Source": "dashboard"}
+
+    @pytest.mark.asyncio
+    async def test_a_changed_header_value_under_a_re_cased_name_is_saved_as_sent(self) -> None:
+        row: Final = self._plain_row({"extra_headers": {"X-Api-Key": _probe_secret()}})
+        changed: Final = _probe_secret()
+
+        saved: Final = await self._admin_saves(row, {"extra_headers": {"x-api-key": changed}}, "patch")
+
+        assert saved["extra_headers"] == {"x-api-key": changed}
+
+    def _oss_classifier_row(self, api_key: str) -> LiteLLM_ProxyModelTable:
+        config: Final = self._classifier_config(
+            {"provider": "jev", "api_key": api_key, "api_base": "https://classifier.example"}, False
+        )
+        return self._row().model_copy(
+            update={"litellm_params": {**self._row().litellm_params, "complexity_router_config": config}}
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["patch", "legacy"])
+    async def test_an_echoed_masked_classifier_key_keeps_the_stored_classifier_key(self, endpoint: str) -> None:
+        secret: Final = _probe_secret()
+        row: Final = self._oss_classifier_row(secret)
+
+        saved: Final = await self._admin_saves(row, {**self._model_info_view(row), "rpm": 10}, endpoint)
+
+        assert saved["complexity_router_config"] == row.litellm_params["complexity_router_config"]
+
+    @pytest.mark.asyncio
+    async def test_a_changed_classifier_key_is_saved_as_sent(self) -> None:
+        row: Final = self._oss_classifier_row(_probe_secret())
+        shown: Final = self._model_info_view(row)
+        changed: Final = _probe_secret()
+        shown_config: Final = shown["complexity_router_config"]
+        sent_config: Final = {
+            **shown_config,
+            "opensource_classifier_config": {**shown_config["opensource_classifier_config"], "api_key": changed},
+        }
+
+        saved: Final = await self._admin_saves(row, {**shown, "complexity_router_config": sent_config}, "patch")
+
+        assert saved["complexity_router_config"]["opensource_classifier_config"]["api_key"] == changed
+
+    @staticmethod
+    def _serving_router(row: LiteLLM_ProxyModelTable, served_params: Mapping[str, object]) -> Router:
+        return Router(
+            model_list=[
+                {
+                    "model_name": row.model_name,
+                    "litellm_params": dict(served_params),
+                    "model_info": {"id": row.model_id},
+                }
+            ]
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["patch", "legacy"])
+    async def test_an_echoed_mask_of_a_resolved_environment_reference_keeps_the_reference(self, endpoint: str) -> None:
+        from litellm.proxy.common_utils.openai_endpoint_utils import remove_sensitive_info_from_deployment
+
+        reference: Final = "os.environ/AWS_SESSION_TOKEN_FOR_BEDROCK"
+        stored: Final = {"model": "bedrock/anthropic.claude-sonnet-5-6", "aws_region_name": "us-east-1"}
+        row: Final = self._plain_row({**stored, "aws_session_token": reference})
+        router: Final = self._serving_router(row, {**stored, "aws_session_token": _probe_secret()})
+        shown: Final = remove_sensitive_info_from_deployment(
+            router.registry().deployment_dict(row.model_id), excluded_keys={"litellm_credential_name"}
+        )["litellm_params"]
+
+        saved: Final = await self._admin_saves(row, {**shown, "rpm": 10}, endpoint, router)
+
+        assert (saved["aws_session_token"], saved["rpm"]) == (reference, 10)
+
+    @pytest.mark.asyncio
+    async def test_a_changed_environment_reference_is_saved_as_sent(self) -> None:
+        stored: Final = {"model": "bedrock/anthropic.claude-sonnet-5-6", "aws_region_name": "us-east-1"}
+        row: Final = self._plain_row({**stored, "aws_session_token": "os.environ/AWS_SESSION_TOKEN_FOR_BEDROCK"})
+        router: Final = self._serving_router(row, {**stored, "aws_session_token": _probe_secret()})
+        moved: Final = "os.environ/ROTATED_AWS_SESSION_TOKEN"
+
+        saved: Final = await self._admin_saves(row, {"aws_session_token": moved}, "patch", router)
+
+        assert saved["aws_session_token"] == moved
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["patch", "legacy"])
+    @pytest.mark.parametrize("stored_as_text", [False, True])
+    async def test_an_admin_update_responds_with_the_model_info_view_of_the_saved_row(
+        self, endpoint: str, stored_as_text: bool
+    ) -> None:
+        secret: Final = _probe_secret()
+        row: Final = self._plain_row({**_watsonx_credentials(secret), **_joined_word_header(secret)})
+        database: Final = self._database(self._team(), row)
+        database.db.litellm_proxymodeltable.update.return_value = row.model_copy(
+            update={"litellm_params": json.dumps(row.litellm_params) if stored_as_text else row.litellm_params}
+        )
+        actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        request: Final = updateDeployment(
+            litellm_params=updateLiteLLMParams(rpm=10), model_info=ModelInfo(id=row.model_id)
+        )
+
+        with self._environment(database, row):
+            response: Final = await (
+                patch_model(row.model_id, request, actor) if endpoint == "patch" else update_model(request, actor)
+            )
+
+        payload: Final = jsonable_encoder(response)
+        shown: Final = json.loads(payload["litellm_params"]) if stored_as_text else payload["litellm_params"]
+        assert secret not in json.dumps(payload)
+        assert (payload["model_id"], shown) == (row.model_id, self._model_info_view(row))
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -12120,7 +12283,7 @@ class TestModelManagementActorEdges:
         }
         existing_row.model_dump_json.return_value = "{}"
         updated_row: Final = MagicMock()
-        updated_row.model_dump_json.return_value = "{}"
+        updated_row.model_dump_json.return_value = '{"litellm_params": {}}'
         prisma: Final = _join_transaction(MagicMock())
         prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
@@ -12169,7 +12332,7 @@ class TestModelManagementActorEdges:
         }
         existing_row.model_dump_json.return_value = "{}"
         updated_row: Final = MagicMock()
-        updated_row.model_dump_json.return_value = "{}"
+        updated_row.model_dump_json.return_value = '{"litellm_params": {}}'
         prisma: Final = _join_transaction(MagicMock())
         prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
         prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
@@ -12824,7 +12987,9 @@ class TestNonAdminCannotPersistWifFieldsOnModel:
         }
         existing_row.model_dump_json.return_value = "{}"
         updated_row = MagicMock()
-        updated_row.model_dump_json.return_value = "{}"
+        updated_row.model_dump_json.return_value = json.dumps(
+            {"model_id": "m1", "litellm_params": {"model": "anthropic/claude-sonnet-4"}}
+        )
 
         mock_prisma = _join_transaction(MagicMock())
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
@@ -12865,7 +13030,7 @@ class TestNonAdminCannotPersistWifFieldsOnModel:
                 ),
                 user_api_key_dict=admin,
             )
-            assert result is updated_row
+            assert result["model_id"] == "m1"
             mock_prisma.db.litellm_proxymodeltable.update.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -12948,7 +13113,9 @@ class TestNonAdminCannotPersistWifFieldsOnModel:
             "litellm_params": existing_row.litellm_params,
             "model_info": {"id": "oauth-client-patch-1", "team_id": team_id},
         }
-        existing_row.model_dump_json.return_value = "{}"
+        existing_row.model_dump_json.return_value = json.dumps(
+            {"model_id": "oauth-client-patch-1", "litellm_params": existing_row.litellm_params}
+        )
 
         mock_prisma: Final = _join_transaction(MagicMock())
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
@@ -13040,7 +13207,8 @@ class TestNonAdminCannotPersistWifFieldsOnModel:
                 user_api_key_dict=team_admin,
             )
 
-        assert result is existing_row
+        assert result["model_id"] == "oauth-client-patch-1"
+        assert "stored-client-secret" not in json.dumps(result)
         saved_params = json.loads(
             mock_prisma.db.litellm_proxymodeltable.update.await_args.kwargs["data"]["litellm_params"]
         )
@@ -13172,7 +13340,7 @@ class TestNonAdminCannotPersistWifFieldsOnModel:
         }
         existing_row.model_dump_json.return_value = "{}"
         updated_row = MagicMock()
-        updated_row.model_dump_json.return_value = "{}"
+        updated_row.model_dump_json.return_value = '{"litellm_params": {}}'
 
         mock_prisma = _join_transaction(MagicMock())
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=existing_row)
@@ -13458,7 +13626,7 @@ class TestWifBoundaryReadsTheResultingDeployment:
         }
         plain_row.model_dump_json.return_value = "{}"
         updated_row = MagicMock()
-        updated_row.model_dump_json.return_value = "{}"
+        updated_row.model_dump_json.return_value = '{"litellm_params": {}}'
         mock_prisma = _join_transaction(MagicMock())
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=plain_row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=updated_row)
@@ -13589,7 +13757,7 @@ class TestFederationGateScopesToWhatTheWriteTouches:
             "litellm_params": row.litellm_params,
             "model_info": {"id": "m1", "team_id": cls._TEAM_ID},
         }
-        row.model_dump_json.return_value = "{}"
+        row.model_dump_json.return_value = json.dumps({"model_id": "m1", "litellm_params": row.litellm_params})
         return row
 
     @classmethod
@@ -13635,7 +13803,7 @@ class TestFederationGateScopesToWhatTheWriteTouches:
                 user_api_key_dict=self._team_admin(),
             )
 
-        assert result is existing_row
+        assert result["model_id"] == "m1"
         _, kwargs = mock_prisma.db.litellm_proxymodeltable.update.call_args
         assert json.loads(kwargs["data"]["litellm_params"])["rpm"] == 5
 
