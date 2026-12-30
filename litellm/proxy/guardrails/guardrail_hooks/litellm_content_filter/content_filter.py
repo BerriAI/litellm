@@ -134,6 +134,7 @@ def _checksum_window_regex(regex: Pattern[str]) -> Pattern[str]:
 
 
 CHECKSUM_WINDOW_CHUNK_CHARS: Final = 512
+_NUMBER_BREAKING_CHARACTER: Final = re.compile(r"[^\w\s-]|_")
 
 
 def _validated(validator: Callable[[str], bool], value: str) -> bool:
@@ -332,12 +333,6 @@ class _MaskState:
         if self.kept == self.scanned and len(kept_matches) == len(matches):
             return _MaskState(scanned=scanned, kept=scanned)
         return _MaskState(scanned=scanned, kept=_merge_redaction_spans((*self.kept, *kept_matches)))
-
-
-@dataclass(frozen=True, slots=True)
-class _MaskedTextMatch:
-    span: tuple[int, int]
-    passes_checksum: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -1748,23 +1743,12 @@ class ContentFilterGuardrail(CustomGuardrail):
         def redaction_spans(matches: Iterable[tuple[int, int]]) -> tuple[_RedactionSpan, ...]:
             return tuple(_RedactionSpan(start, end, pattern_index, pattern_name) for start, end in matches)
 
-        def keeps(found: tuple[_MaskedTextMatch, ...]) -> Callable[[_RedactionSpan], bool]:
-            passed_where_found: Final = frozenset(match.span for match in found if match.passes_checksum)
+        def kept(span: _RedactionSpan) -> bool:
+            return not self._fails_checksum((span.start, span.end), pattern_entry, passes_checksum)
 
-            def kept(span: _RedactionSpan) -> bool:
-                return (span.start, span.end) in passed_where_found or not self._fails_checksum(
-                    (span.start, span.end), pattern_entry, passes_checksum
-                )
-
-            return kept
-
-        validates_checksums: Final = passes_checksum is not None
-        masked_text_matches: Final = self._redacted_text_matches(
-            text, earlier.masked, pattern_index, validates_checksums
-        )
-        redacted_matches: Final = redaction_spans(match.span for match in masked_text_matches)
+        redacted_matches: Final = redaction_spans(self._redacted_text_matches(text, earlier.masked, pattern_entry))
         if action != ContentFilterAction.MASK:
-            if not any(map(keeps(masked_text_matches), redacted_matches)):
+            if not any(map(kept, redacted_matches)):
                 return earlier
             if self._enforces_block(action):
                 for matches in earlier.matches:
@@ -1777,17 +1761,16 @@ class ContentFilterGuardrail(CustomGuardrail):
         original_matches: Final = (
             redaction_spans(self._find_pattern_spans(text, pattern_entry)) if earlier.masked.scanned else ()
         )
-        chained_text_matches: Final = (
-            masked_text_matches
+        chained_matches: Final = (
+            redacted_matches
             if earlier.chained == earlier.masked
-            else self._redacted_text_matches(text, earlier.chained, pattern_index, validates_checksums)
+            else redaction_spans(self._redacted_text_matches(text, earlier.chained, pattern_entry))
         )
-        chained_matches: Final = redaction_spans(match.span for match in chained_text_matches)
         spans: Final = (*original_matches, *redacted_matches)
         if not spans and not chained_matches:
             return earlier
-        kept_spans: Final = tuple(filter(keeps(masked_text_matches), spans))
-        kept_chained_matches: Final = tuple(filter(keeps(chained_text_matches), chained_matches))
+        kept_spans: Final = tuple(filter(kept, spans))
+        kept_chained_matches: Final = tuple(filter(kept, chained_matches))
         return _PatternScan(
             masked=earlier.masked.adding(spans, kept_spans),
             chained=earlier.chained.adding(chained_matches, kept_chained_matches),
@@ -1811,38 +1794,28 @@ class ContentFilterGuardrail(CustomGuardrail):
                 self._handle_pattern_match(matches.pattern_name, matches.action, detections)
 
     def _redacted_text_matches(
-        self, text: str, state: _MaskState, pattern_index: int, validates_checksums: bool
-    ) -> tuple[_MaskedTextMatch, ...]:
+        self, text: str, state: _MaskState, pattern_entry: CompiledPatternEntry
+    ) -> tuple[tuple[int, int], ...]:
         return (
-            *self._matches_with_masks(text, state.scanned, pattern_index, validates_checksums),
-            *(
-                self._matches_with_masks(text, state.kept, pattern_index, validates_checksums)
-                if state.kept != state.scanned
-                else ()
-            ),
+            *self._matches_with_masks(text, state.scanned, pattern_entry),
+            *(self._matches_with_masks(text, state.kept, pattern_entry) if state.kept != state.scanned else ()),
         )
 
     def _matches_with_masks(
-        self,
-        text: str,
-        spans: tuple[_RedactionSpan, ...],
-        pattern_index: int,
-        validates_checksums: bool,
-    ) -> tuple[_MaskedTextMatch, ...]:
-        pattern_entry: Final = self.compiled_patterns[pattern_index]
+        self, text: str, spans: tuple[_RedactionSpan, ...], pattern_entry: CompiledPatternEntry
+    ) -> tuple[tuple[int, int], ...]:
         redacted: Final = _redacted_text(spans, self.pattern_redaction_format)
-        rendered: Final = redacted.render(text)
-        passes_rendered_checksum: Final = (
-            self._checksum_check(rendered, self._checksum_pattern_indexes())
-            if validates_checksums and spans and pattern_entry["validator"] is not None
-            else None
-        )
         return tuple(
-            _MaskedTextMatch(
-                (redacted.original_start(start), redacted.original_end(end)),
-                passes_rendered_checksum is not None and passes_rendered_checksum((start, end)),
+            (redacted.original_start(start), redacted.original_end(end))
+            for start, end in self._find_pattern_spans(redacted.render(text), pattern_entry)
+        )
+
+    def _redaction_tags_break_numbers(self) -> bool:
+        return all(
+            _NUMBER_BREAKING_CHARACTER.search(
+                self.pattern_redaction_format.format(pattern_name=entry["pattern_name"].upper())
             )
-            for start, end in self._find_pattern_spans(rendered, pattern_entry)
+            for entry in self.compiled_patterns
         )
 
     def _handle_blocked_word_match(
@@ -1960,7 +1933,9 @@ class ContentFilterGuardrail(CustomGuardrail):
             text = self._handle_category_keyword_match(keyword, category_name, severity, action, text, detections)
 
         passes_checksum: Final = (
-            self._checksum_check(text, self._checksum_pattern_indexes()) if validates_checksums else None
+            self._checksum_check(text, self._checksum_pattern_indexes())
+            if validates_checksums and self._redaction_tags_break_numbers()
+            else None
         )
         scan: Final = functools.reduce(
             functools.partial(self._apply_pattern, text, detections, passes_checksum),

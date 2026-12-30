@@ -796,9 +796,18 @@ class TestContentFilterGuardrail:
         assert with_card_seconds < 5 * card_free_seconds + 0.05
 
     @pytest.mark.asyncio
-    async def test_checksum_pattern_masks_a_valid_card_that_an_earlier_mask_completes(self):
+    @pytest.mark.parametrize(
+        ("redaction_format", "expected"),
+        [
+            (" ", "card   ok, order  "),
+            (None, "card 4111[NOISE_REDACTED]1111 1111 1111 ok, order 4111[NOISE_REDACTED]1111 1111 1112"),
+        ],
+    )
+    async def test_a_redaction_format_that_can_join_digits_keeps_the_old_matching(
+        self, redaction_format: str | None, expected: str
+    ):
         guardrail: Final = ContentFilterGuardrail(
-            guardrail_name="test-checksum-mask-completes-card",
+            guardrail_name="test-checksum-joining-format",
             patterns=[
                 ContentFilterPattern(
                     pattern_type="regex", pattern=r"\[noise\]", name="noise", action=ContentFilterAction.MASK
@@ -807,14 +816,34 @@ class TestContentFilterGuardrail:
                     pattern_type="prebuilt", pattern_name="credit_card", action=ContentFilterAction.MASK
                 ),
             ],
-            pattern_redaction_format=" ",
+            pattern_redaction_format=redaction_format,
         )
         guardrailed_inputs: Final = await guardrail.apply_guardrail(
             inputs={"texts": ["card 4111[noise]1111 1111 1111 ok, order 4111[noise]1111 1111 1112"]},
             request_data={},
             input_type="request",
         )
-        assert guardrailed_inputs.get("texts") == ["card   ok, order 4111 1111 1111 1112"]
+        assert guardrailed_inputs.get("texts") == [expected]
+
+    @pytest.mark.asyncio
+    async def test_a_valid_card_a_later_mask_completes_stays_hidden_with_a_joining_format(self):
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-checksum-later-mask-completes-card",
+            patterns=[
+                ContentFilterPattern(pattern_type="prebuilt", pattern_name="visa", action=ContentFilterAction.MASK),
+                ContentFilterPattern(
+                    pattern_type="regex", pattern=r"\[noise\]", name="noise", action=ContentFilterAction.MASK
+                ),
+                ContentFilterPattern(pattern_type="prebuilt", pattern_name="mastercard", action=ContentFilterAction.MASK),
+            ],
+            pattern_redaction_format=" ",
+        )
+        guardrailed_inputs: Final = await guardrail.apply_guardrail(
+            inputs={"texts": ["ids 4000 0000 4000 5555 5555[noise]5555 4444X end"]},
+            request_data={},
+            input_type="request",
+        )
+        assert guardrailed_inputs.get("texts") == ["ids   5555 5555 4444X end"]
 
     @pytest.mark.asyncio
     async def test_checksum_mask_before_a_blocking_pattern_still_masks_the_card_both_match(self):
