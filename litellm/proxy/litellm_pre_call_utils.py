@@ -2874,6 +2874,7 @@ class LiteLLMProxyRequestSetup:
                 models=litellm.model_group_settings.forward_client_headers_to_llm_api,
                 team_model_aliases=user_api_key_dict.team_model_aliases,
                 team_id=user_api_key_dict.team_id,
+                team_model_wildcards_reach="any_model",
             )  # handles aliases, wildcards, etc.
         ):
             _headers: Final = LiteLLMProxyRequestSetup.add_headers_to_llm_call(headers, user_api_key_dict)

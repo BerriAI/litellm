@@ -1843,6 +1843,80 @@ async def test_a_team_model_limit_reads_only_the_config_wildcards_the_team_may_u
     assert exc_info.value.type == ProxyErrorTypes.team_model_access_denied
 
 
+def _router_with_team_x_model_named(public_name: str, litellm_model: str = "openai/gpt-6-luna") -> litellm.Router:
+    def deployment(model_name: str, model_id: str, model: str, team_info: dict[str, str]) -> dict[str, object]:
+        return {
+            "model_name": model_name,
+            "litellm_params": {"model": model, "api_key": "k"},
+            "model_info": {"id": model_id, **team_info},
+        }
+
+    return litellm.Router(
+        model_list=[
+            deployment("global-untagged", "global-untagged-dep", "openai/gpt-6-luna", {}),
+            deployment("admin-tagged", "admin-tagged-dep", "openai/gpt-6-luna", {}),
+            deployment(
+                "model_name_team-x_1",
+                "team-x-dep",
+                litellm_model,
+                {"team_id": "team-x", "team_public_model_name": public_name},
+            ),
+        ],
+        model_group_alias={"admin-alias": "admin-tagged"},
+    )
+
+
+@pytest.mark.parametrize("public_name", ["admin-*", "*"])
+@pytest.mark.parametrize("model", ["admin-tagged", "admin-alias", "admin-tagged-dep"])
+@pytest.mark.asyncio
+async def test_a_team_models_wildcard_name_does_not_reach_proxy_admin_models(public_name: str, model: str) -> None:
+    with pytest.raises(ProxyException) as denied:
+        await can_team_access_model(
+            model=model,
+            team_object=LiteLLM_TeamTable(team_id="team-x", models=["global-untagged", public_name]),
+            llm_router=_router_with_team_x_model_named(public_name),
+        )
+
+    assert denied.value.type == ProxyErrorTypes.team_model_access_denied
+
+
+@pytest.mark.parametrize(
+    ("public_name", "litellm_model", "model"),
+    [
+        ("admin-*", "openai/gpt-6-luna", "admin-new-name"),
+        ("*", "openai/gpt-6-luna", "unlisted-name"),
+        ("openai/*", "openai/*", "openai/gpt-6-luna"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_team_models_wildcard_name_still_grants_what_the_team_model_serves(
+    public_name: str, litellm_model: str, model: str
+) -> None:
+    assert (
+        await can_team_access_model(
+            model=model,
+            team_object=LiteLLM_TeamTable(team_id="team-x", models=["global-untagged", public_name]),
+            llm_router=_router_with_team_x_model_named(public_name, litellm_model),
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize("granted", ["admin-*", "*"])
+@pytest.mark.asyncio
+async def test_a_wildcard_grant_still_reaches_proxy_models_when_another_team_has_a_team_model_by_that_name(
+    granted: str,
+) -> None:
+    assert (
+        await can_team_access_model(
+            model="admin-tagged",
+            team_object=LiteLLM_TeamTable(team_id="team-y", models=[granted]),
+            llm_router=_router_with_team_x_model_named(granted),
+        )
+        is True
+    )
+
+
 _TEAM_B_INTERNAL_NAME: Final = "model_name_team-b_1234"
 
 

@@ -311,3 +311,26 @@ async def test_a_null_request_api_key_keeps_the_deployments_own_when_listing_bat
 
     (listed,) = host.listed
     assert listed["api_key"] == _CONFIGURED
+
+
+def test_client_header_forwarding_pattern_still_admits_a_proxy_model_its_caller_team_has_a_team_model_pattern_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.router_rust.invoke.shaping import client_header_forwarding_admits
+    from litellm.types.router import ModelGroupSettings
+
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "admin-tagged", "litellm_params": {"model": "openai/gpt-6-luna", "api_key": "k"}},
+            {
+                "model_name": "model_name_team-x_1",
+                "litellm_params": {"model": "openai/gpt-6-luna", "api_key": "k"},
+                "model_info": {"team_id": "team-x", "team_public_model_name": "admin-*"},
+            },
+        ]
+    )
+    monkeypatch.setattr(litellm, "model_group_settings", ModelGroupSettings(forward_client_headers_to_llm_api=["admin-*"]))
+    request: Final = {"metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="k", team_id="team-x")}}
+
+    assert client_header_forwarding_admits("admin-tagged", request, router) is True

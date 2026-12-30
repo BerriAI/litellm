@@ -5233,6 +5233,9 @@ def _model_access_groups(
     return MappingProxyType({})
 
 
+TeamModelWildcardReach: TypeAlias = Literal["own_deployments", "nothing", "any_model"]
+
+
 def check_model_access_helper(
     model: str,
     llm_router: RegistryReader | None,
@@ -5240,6 +5243,7 @@ def check_model_access_helper(
     team_model_aliases: dict[str, str] | None = None,
     team_id: str | None = None,
     teamless_caller: UserAPIKeyAuth | None = None,
+    team_model_wildcards_reach: TeamModelWildcardReach = "own_deployments",
 ) -> bool:
     access_groups: Final[Mapping[str, Sequence[str]]] = (
         _model_access_groups(model, llm_router, models, team_id, teamless_caller)
@@ -5260,24 +5264,56 @@ def check_model_access_helper(
 
     # Filter out models that are access_groups
     filtered_models: Final = [m for m in models if m not in access_groups]
+    own_team_model_patterns: Final = (
+        frozenset[str]()
+        if team_model_wildcards_reach == "any_model"
+        else _own_team_model_patterns(filtered_models, llm_router, team_id)
+    )
+    shared_models: Final = [m for m in filtered_models if m not in own_team_model_patterns]
 
     if _model_in_team_aliases(model=model, team_model_aliases=team_model_aliases):
         return True
 
-    if model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=filtered_models):
+    if model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=shared_models):
         return True
 
-    all_model_access: bool = False
+    all_model_access: Final = (
+        (len(filtered_models) == 0 and len(models) == 0)
+        or "*" in shared_models
+        or SpecialModelNames.all_proxy_models.value in shared_models
+    )
+    if model in filtered_models or all_model_access:
+        return True
+    return (
+        team_model_wildcards_reach == "own_deployments"
+        and llm_router is not None
+        and team_id is not None
+        and model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=tuple(own_team_model_patterns))
+        and _served_only_by_team_deployments(model, llm_router, team_id)
+    )
 
-    if (len(filtered_models) == 0 and len(models) == 0) or "*" in filtered_models:
-        all_model_access = True
 
-    if SpecialModelNames.all_proxy_models.value in filtered_models:
-        all_model_access = True
+def _own_team_model_patterns(
+    models: Sequence[str], llm_router: RegistryReader | None, team_id: str | None
+) -> frozenset[str]:
+    patterns: Final = tuple(filter(_is_wildcard_pattern, models))
+    if llm_router is None or team_id is None or not patterns:
+        return frozenset[str]()
+    team_public_names: Final = llm_router.registry().index("team_model")
+    return frozenset(m for m in patterns if (team_id, m) in team_public_names)
 
-    if model is not None and model not in filtered_models and all_model_access is False:
+
+def _served_only_by_team_deployments(model: str, llm_router: RegistryReader, team_id: str) -> bool:
+    request: Final = MappingProxyType({"model": model, "metadata": MappingProxyType({"user_api_key_team_id": team_id})})
+    try:
+        routable: Final = llm_router.registry().deployments(model, source="routable", request=request)
+    except litellm.BadRequestError:
         return False
-    return True
+    return bool(routable) and all(owner == team_id for owner in map(_deployment_owner_team_id, routable))
+
+
+def _deployment_owner_team_id(deployment: Mapping[str, object]) -> object:
+    return (as_str_mapping(deployment.get("model_info")) or {}).get("team_id")
 
 
 _check_model_access_helper: Final = check_model_access_helper
@@ -5320,6 +5356,7 @@ def _can_object_call_model(
     fallback_depth: int = 0,
     team_aliases_grant_access: bool = True,
     teamless_caller: UserAPIKeyAuth | None = None,
+    team_model_wildcards_reach: TeamModelWildcardReach = "own_deployments",
 ) -> Literal[True]:
     """
     Checks if token can call a given model
@@ -5352,6 +5389,7 @@ def _can_object_call_model(
                 fallback_depth=fallback_depth + 1,
                 team_aliases_grant_access=team_aliases_grant_access,
                 teamless_caller=teamless_caller,
+                team_model_wildcards_reach=team_model_wildcards_reach,
             )
         return True
 
@@ -5423,10 +5461,17 @@ def _can_object_call_model(
             team_model_aliases=team_aliases_in_scope if team_aliases_grant_access else None,
             team_id=team_id,
             teamless_caller=teamless_caller,
+            team_model_wildcards_reach=team_model_wildcards_reach,
         ):
             return True
     if any(
-        check_model_access_helper(model=name, llm_router=llm_router, models=models, team_id=team_id)
+        check_model_access_helper(
+            model=name,
+            llm_router=llm_router,
+            models=models,
+            team_id=team_id,
+            team_model_wildcards_reach=team_model_wildcards_reach,
+        )
         for name in owning_team_names
     ):
         return True
@@ -6162,6 +6207,7 @@ async def can_team_access_model(
     team_model_aliases: dict[str, str] | None = None,
     key_model_aliases: Mapping[str, str] | None = None,
     prisma_client: DatabaseClient | None = None,
+    team_model_wildcards_reach: TeamModelWildcardReach = "own_deployments",
 ) -> Literal[True]:
     """
     Returns True if the team can access a specific model.
@@ -6178,6 +6224,7 @@ async def can_team_access_model(
             team_id=team_object.team_id if team_object else None,
             key_model_aliases=key_model_aliases,
             object_type="team",
+            team_model_wildcards_reach=team_model_wildcards_reach,
         )
     except ProxyException:
         # Fallback: check team's access_group_ids
@@ -6196,6 +6243,7 @@ async def can_team_access_model(
                     team_id=team_object.team_id if team_object else None,
                     key_model_aliases=key_model_aliases,
                     object_type="team",
+                    team_model_wildcards_reach=team_model_wildcards_reach,
                 )
         raise
 
@@ -6667,6 +6715,7 @@ async def _team_grants_personal_key_model(
             llm_router=llm_router,
             key_model_aliases=key_model_aliases,
             prisma_client=prisma_client,
+            team_model_wildcards_reach="own_deployments" if valid_token.team_id == team_object.team_id else "nothing",
         )
         await _check_team_member_model_access(
             model=model,
