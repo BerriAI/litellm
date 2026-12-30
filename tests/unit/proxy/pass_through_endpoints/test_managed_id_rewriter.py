@@ -786,6 +786,23 @@ class TestRewriteResponseIds:
         assert payload.raw_provider_id == "resp_abc"
 
     @pytest.mark.asyncio
+    async def test_response_create_behind_a_dot_segment_with_path_parameters_mints_id(self):
+        result = await rewrite_response_ids(
+            provider="openai",
+            method="POST",
+            route="/openai_passthrough/v1/models%252F..;%252Fresponses",
+            body={"id": "resp_abc", "object": "response"},
+            user_api_key_dict=_user_passthrough_managed(),
+            prisma_client=_prisma_client_passthrough_managed(),
+            managed_files_hook=_managed_files_hook(),
+        )
+        managed_id = result["id"]
+        assert isinstance(managed_id, str)
+        payload = decode(managed_id)
+        assert payload is not None
+        assert payload.raw_provider_id == "resp_abc"
+
+    @pytest.mark.asyncio
     async def test_delete_behind_a_dropped_over_encoded_segment_is_answered_like_the_plain_route(self):
         junk = reduce(lambda segment, _: quote(segment, safe=""), range(10), "%78")
         result = await rewrite_response_ids(
@@ -2072,6 +2089,11 @@ class TestListPassthroughIdsFromDb:
     @pytest.mark.parametrize("listed", ["files", "batches"])
     def test_is_passthrough_list_route_reads_a_backslash_as_the_provider_does(self, cut, listed):
         route = f"/openai_passthrough/v1/models{cut}\\..\\{listed}"
+        assert is_passthrough_list_route("openai", "GET", route) is True
+
+    @pytest.mark.parametrize("listed", ["files", "batches"])
+    def test_is_passthrough_list_route_reads_a_dot_segment_with_path_parameters_as_the_provider_does(self, listed):
+        route = f"/openai_passthrough/v1/models%252F..;x%252F{listed}"
         assert is_passthrough_list_route("openai", "GET", route) is True
 
     def test_is_passthrough_list_route_refuses_a_route_that_never_finishes_decoding(self):

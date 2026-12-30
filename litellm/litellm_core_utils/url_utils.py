@@ -195,9 +195,10 @@ def fully_decoded_url_path(path: str) -> str | None:
 
 
 def _without_dot_segment(kept: tuple[str, ...], segment: str) -> tuple[str, ...]:
-    if segment == ".":
+    name: Final = segment.split(";", 1)[0]
+    if name == ".":
         return kept
-    if segment == "..":
+    if name == "..":
         return kept[:-1]
     return (*kept, segment)
 
