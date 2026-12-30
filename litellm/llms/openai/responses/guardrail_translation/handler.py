@@ -1149,7 +1149,7 @@ class _ExtractedInputs(NamedTuple):
 
 def _instruction_part_text(part: object) -> str | None:
     fields: Final = as_str_mapping(part)
-    text: Final = None if fields is None else fields.get(_content_part_text_field(part))
+    text: Final = None if fields is None else fields.get("text")
     return text if isinstance(text, str) else None
 
 
@@ -1860,7 +1860,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         if isinstance(instructions, str):
             return texts[0]
         for (part, _), text in zip(_instruction_text_parts(instructions), texts, strict=True):
-            OpenAIResponsesHandler._write_content_part_text(part, text)
+            OpenAIResponsesHandler._write_event_field(part, "text", text)
         return instructions
 
     def _extract_guardrail_inputs(

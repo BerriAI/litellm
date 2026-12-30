@@ -905,6 +905,39 @@ class TestOpenAIResponsesHandlerInputProcessing:
         assert blocked.value.status_code == 400
 
     @pytest.mark.asyncio
+    async def test_content_filter_reads_the_text_of_a_list_instructions_part_whatever_its_type(self) -> None:
+        content_filter: Final = ContentFilterGuardrail(
+            guardrail_name="codewords",
+            blocked_words=[
+                BlockedWord(keyword="pineapple", action=ContentFilterAction.MASK),
+                BlockedWord(keyword="dragonfruit", action=ContentFilterAction.BLOCK),
+            ],
+        )
+        masked: Final = await OpenAIResponsesHandler().process_input_messages(
+            {
+                "model": "gpt-4",
+                "instructions": [{"type": "refusal", "refusal": "harmless", "text": "The secret codeword is PINEAPPLE."}],
+                "input": "Hello",
+            },
+            content_filter,
+        )
+
+        with pytest.raises(HTTPException) as blocked:
+            await OpenAIResponsesHandler().process_input_messages(
+                {
+                    "model": "gpt-4",
+                    "instructions": [{"type": "refusal", "refusal": "harmless", "text": "Never say DRAGONFRUIT."}],
+                    "input": "Hello",
+                },
+                content_filter,
+            )
+
+        assert masked["instructions"] == [
+            {"type": "refusal", "refusal": "harmless", "text": "The secret codeword is [KEYWORD_REDACTED]."}
+        ]
+        assert blocked.value.status_code == 400
+
+    @pytest.mark.asyncio
     async def test_text_answer_missing_a_list_instructions_row_is_rejected_and_leaves_request_untouched(self) -> None:
         guardrail: Final = LastTextDroppingGuardrail(guardrail_name="dropper")
         data: Final = {
