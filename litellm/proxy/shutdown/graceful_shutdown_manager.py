@@ -30,6 +30,7 @@ from types import FrameType, MappingProxyType
 from typing import Final
 
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import DETACHED_STREAM_DRAIN_SHUTDOWN_BILLING_MIN_SECONDS
 from litellm.proxy.middleware.in_flight_requests_middleware import (
     get_in_flight_requests,
 )
@@ -100,14 +101,19 @@ class GracefulShutdownManager:
 
     @classmethod
     @contextmanager
-    def drain_sse_responses_on_exit_signal(cls) -> Generator[None, None, None]:
+    def drain_sse_responses_on_exit_signal(
+        cls, on_exit_signal: Callable[[], object] = lambda: None
+    ) -> Generator[None, None, None]:
         """
         sse-starlette ends every response it serves as soon as uvicorn gets an exit signal, which
         cuts an in-flight MCP ``tools/call`` off before its result. While both exit signals are
         captured, that is turned off so those requests drain like any other, and the MCP routes
         end their own long-lived streams through ``wait_for_exit_signal``.
         """
-        with cls.capture_sigterm(), cls.capture_exit_signal(signal.SIGINT):
+        with (
+            cls.capture_sigterm(on_sigterm=on_exit_signal),
+            cls.capture_exit_signal(signal.SIGINT, on_exit_signal=on_exit_signal),
+        ):
             try:
                 from sse_starlette.sse import AppStatus
             except ImportError:
@@ -131,9 +137,18 @@ class GracefulShutdownManager:
         return remaining if cap is None else min(max(0.0, cap), remaining)
 
     @classmethod
+    def read_on_seconds_left(cls, *, clock: Callable[[], float] = time.monotonic) -> float:
+        """How long a stream read on after its client left may keep reading, so it still bills before the shutdown
+        window ends and uvicorn cancels its request."""
+        return max(0.0, cls.remaining(clock=clock) - DETACHED_STREAM_DRAIN_SHUTDOWN_BILLING_MIN_SECONDS)
+
+    @classmethod
     @contextmanager
     def capture_exit_signal(
-        cls, signum: signal.Signals, clock: Callable[[], float] = time.monotonic
+        cls,
+        signum: signal.Signals,
+        clock: Callable[[], float] = time.monotonic,
+        on_exit_signal: Callable[[], object] = lambda: None,
     ) -> Generator[None, None, None]:
         if threading.current_thread() is not threading.main_thread():
             yield
@@ -146,6 +161,7 @@ class GracefulShutdownManager:
         def handle_exit_signal(received: int, frame: FrameType | None) -> None:
             cls._exit_signal_received = True
             cls.start_shutdown(clock)
+            _ = on_exit_signal()
             previous(received, frame)
 
         cls._exit_signal_handlers = {**cls._exit_signal_handlers, signum: handle_exit_signal}
@@ -161,8 +177,10 @@ class GracefulShutdownManager:
 
     @classmethod
     @contextmanager
-    def capture_sigterm(cls, clock: Callable[[], float] = time.monotonic) -> Generator[None, None, None]:
-        with cls.capture_exit_signal(signal.SIGTERM, clock):
+    def capture_sigterm(
+        cls, clock: Callable[[], float] = time.monotonic, on_sigterm: Callable[[], object] = lambda: None
+    ) -> Generator[None, None, None]:
+        with cls.capture_exit_signal(signal.SIGTERM, clock, on_sigterm):
             yield
 
     @classmethod

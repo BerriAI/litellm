@@ -16,6 +16,7 @@ from pydantic import ConfigDict, field_validator
 from litellm import verbose_logger
 from litellm._logging import redact_internal_details_from_client_message
 from litellm._uuid import uuid
+from litellm.constants import ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS
 from litellm.exceptions import APIError, MidStreamFallbackError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, iter_items
 from litellm.litellm_core_utils.hidden_params import PricedAtStreamEnd, fireworks_provider_headers_hidden_params
@@ -29,8 +30,10 @@ from litellm.llms.anthropic.messages.safeguards import StreamedSafeguardResults
 from litellm.llms.anthropic.messages.utils import anthropic_sse_frame
 from litellm.llms.custom_httpx.stream_close import SupportsAclose
 from litellm.responses.streaming_iterator import (
+    keep_responses_stream_open_for_disconnect_drain,
     map_stream_error_to_exception,
     partial_responses_incomplete_event_on_disconnect,
+    settle_responses_stream_after_consumer_left,
     stream_error_status_and_message,
 )
 from litellm.responses.utils import FillsMissingUsageCounts
@@ -885,8 +888,28 @@ class AnthropicResponsesSSEByteStream(PricedAtStreamEnd):
         return await self._frames.__anext__()
 
     async def aclose(self) -> None:
+        from litellm.llms.anthropic.messages.native.streaming_iterator import closing_superseded_attempt
+
         await self._frames.aclose()
+        if closing_superseded_attempt():
+            await self.settle_after_consumer_left(drain=False)
         await self._wrapper.aclose_upstream()
+
+    def outlive_consumer_until_settled(self) -> None:
+        keep_responses_stream_open_for_disconnect_drain(self._wrapper.responses_stream)
+
+    async def settle_after_consumer_left(self, *, drain: bool, drain_timeout_seconds: float | None = None) -> bool:
+        from litellm.llms.anthropic.messages.native.streaming_iterator import try_claim_detached_drain_slot
+
+        return await settle_responses_stream_after_consumer_left(
+            self._wrapper.responses_stream,
+            drain=drain and try_claim_detached_drain_slot(),
+            drain_timeout_seconds=(
+                ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS
+                if drain_timeout_seconds is None
+                else min(ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS, drain_timeout_seconds)
+            ),
+        )
 
     @property
     def stream_failure(self) -> Exception | None:
