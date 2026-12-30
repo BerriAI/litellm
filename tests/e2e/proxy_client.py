@@ -86,6 +86,7 @@ from models import (
     ModelUpdateBody,
     OcrBody,
     OcrResponse,
+    ReadinessDetailsResponse,
     RerankBody,
     RerankResponse,
     ResponsesStreamBody,
@@ -798,6 +799,17 @@ class ProxyClient:
                 response_type=CostMap,
             )
         ).root
+
+    @step("Read the litellm version the gateway runs")
+    def litellm_version(self) -> str | None:
+        return unwrap(
+            self.transport.get(
+                "/health/readiness/details",
+                headers=self.management_headers(),
+                params=NoBody(),
+                response_type=ReadinessDetailsResponse,
+            )
+        ).litellm_version
 
     @step("Read the loaded prices from every billing replica")
     def observe_prices(self, relevant: Callable[[str], bool]) -> PriceObservation:
