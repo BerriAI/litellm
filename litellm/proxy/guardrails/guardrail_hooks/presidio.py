@@ -34,7 +34,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional, Protocol, TypeAlias, cast
 
 import aiohttp
-from pydantic import ConfigDict, JsonValue, TypeAdapter, with_config
+from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
@@ -2420,10 +2420,23 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 return None
             _guardrail_config: Final = _metadata.get("guardrail_config")
             if _guardrail_config:
-                _presidio_config: Final = PresidioPerRequestConfig(**_guardrail_config)
-                return _presidio_config
+                return self._per_request_config(_guardrail_config)
 
         return None
+
+    def _per_request_config(self, guardrail_config: object) -> PresidioPerRequestConfig:
+        try:
+            return PresidioPerRequestConfig.model_validate(guardrail_config)
+        except ValidationError as e:
+            problems: Final = "; ".join(
+                f"{'.'.join(str(part) for part in error['loc']) or 'guardrail_config'}: {error['msg']}"
+                for error in e.errors(include_input=False)
+            )
+            raise GuardrailRaisedException(
+                guardrail_name=self.guardrail_name,
+                message=f"Invalid Presidio guardrail_config in the request metadata: {problems}",
+                should_wrap_with_default_message=False,
+            ) from e
 
     @log_guardrail_information
     async def apply_guardrail(

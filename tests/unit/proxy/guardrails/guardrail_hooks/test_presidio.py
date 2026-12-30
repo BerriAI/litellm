@@ -5145,6 +5145,28 @@ async def test_apply_to_output_streaming_refuses_the_reply_instead_of_sending_it
 
 
 @pytest.mark.asyncio
+async def test_apply_to_output_streaming_refuses_an_invalid_per_request_presidio_config_as_a_client_error():
+    async def upstream() -> AsyncIterator[ModelResponseStream]:
+        yield _chat_delta_chunk(f"Call me at {_PHONE}")
+        yield _chat_delta_chunk(" tomorrow.", finish_reason="stop")
+
+    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
+        masked_stream: Final = guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+            response=upstream(),
+            request_data={
+                "messages": [{"role": "user", "content": "what is my number"}],
+                "metadata": {"guardrail_config": {"entities": ["NOT_A_PII_ENTITY"]}},
+            },
+        )
+        with pytest.raises(GuardrailRaisedException, match="Invalid Presidio guardrail_config") as refusal:
+            await anext(masked_stream)
+
+    assert refusal.value.status_code == 400
+    assert "NOT_A_PII_ENTITY" not in str(refusal.value)
+
+
+@pytest.mark.asyncio
 async def test_apply_to_output_streaming_upstream_error_after_buffered_chat_chunks_is_raised_without_them():
     guardrail: Final = OPTIONAL_PresidioPIIMasking(
         mock_testing=True,

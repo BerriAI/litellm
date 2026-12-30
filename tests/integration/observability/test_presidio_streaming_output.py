@@ -616,6 +616,28 @@ def test_chat_completions_stream_fails_closed_when_analyzer_is_down(gateway: Gat
         assert rig.anonymizer.drain() == ()
 
 
+def test_chat_completions_stream_cut_by_the_provider_mid_reply_sends_no_raw_text(gateway: Gateway, tmp_path: Path) -> None:
+    identity: Final = "chatcmpl-" + uuid.uuid4().hex
+    frames: Final = (
+        openai_frame(identity, {"role": "assistant", "content": ""}),
+        openai_frame(identity, {"content": f"{PERSON} designed"}),
+        openai_frame(identity, {"content": " it."}, "stop"),
+        b"data: [DONE]\n\n",
+    )
+
+    def provider(request: Request) -> Reply:
+        assert request.target == "/v1/chat/completions", request.target
+        return Reply(content_type="text/event-stream", chunks=frames, abort_after=2, pause_between_chunks=0.2)
+
+    with presidio_rig(gateway, tmp_path, provider) as rig:
+        received: Final = rig.stream(
+            "/v1/chat/completions",
+            {"model": rig.openai, "stream": True, "messages": [{"role": "user", "content": "who designed it"}]},
+        )
+        assert PERSON not in received.text, received.text
+        assert "error" in received.text, received.text
+
+
 def test_mixed_burst_survives_anonymizer_outage_and_recovers(gateway: Gateway, tmp_path: Path) -> None:
     outage: Final = threading.Event()
 
