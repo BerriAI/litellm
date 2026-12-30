@@ -437,7 +437,7 @@ _cached_target_generates_billed_media: Final = VersionCached(
 
 
 def _deployment_generates_billed_media(model_info: object, litellm_params: object) -> bool:
-    digest: Final = hashlib.blake2b(repr((model_info, litellm_params)).encode(), digest_size=16).hexdigest()
+    digest: Final = hashlib.sha256(repr((model_info, litellm_params)).encode()).hexdigest()
     return _cached_target_generates_billed_media(_ProbeTarget(digest, model_info, litellm_params))
 
 
