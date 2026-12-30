@@ -76,6 +76,16 @@ PROMPT_TEMPLATE_APPLIED: Final[Mapping[str, PromptManagement]] = MappingProxyTyp
 )
 
 
+@dataclass(frozen=True, slots=True)
+class PromptTemplateRendered:
+    integration: str
+
+
+def prompt_template_rendered_by(request_kwargs: Mapping[str, object]) -> str | None:
+    marker: Final = request_kwargs.get(PROMPT_MANAGEMENT_APPLIED_FIELD)
+    return marker.integration if isinstance(marker, PromptTemplateRendered) else None
+
+
 def prompt_management_applied(request_kwargs: Mapping[str, object]) -> bool:
     return request_kwargs.get(PROMPT_MANAGEMENT_APPLIED_FIELD) is PromptManagement.APPLIED
 
@@ -410,7 +420,7 @@ class CallState:
     stream_response: "Mapping[str, ModelResponse] | None" = None
     parent_otel_span: "Span | None" = None
     context_compaction_state: "CompactionState | None" = field(default=None, metadata=wire("_context_compaction_state"))
-    prompt_management_applied: PromptManagement | None = field(
+    prompt_management_applied: PromptManagement | PromptTemplateRendered | None = field(
         default=None, metadata=wire(PROMPT_MANAGEMENT_APPLIED_FIELD)
     )
 

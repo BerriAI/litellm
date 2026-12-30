@@ -233,11 +233,14 @@ from litellm.types.completion import (
 )
 from litellm.types.litellm_params import (
     PROMPT_MANAGEMENT_APPLIED,
+    PROMPT_MANAGEMENT_APPLIED_FIELD,
     ControlOptions,
+    PromptTemplateRendered,
     RetryStrategy,
     params_the_prompt_hook_changed,
     prompt_management_applied,
     prompt_template_applied,
+    prompt_template_rendered_by,
 )
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.router import ForwardedClientHeaders, GenericLiteLLMParams, validate_litellm_params_strictly
@@ -314,6 +317,7 @@ from .litellm_core_utils.core_helpers import (
     without,
 )
 from .litellm_core_utils.fallback_utils import (
+    AppliedPromptTemplate,
     async_completion_with_fallbacks,
     completion_with_fallbacks,
     resolve_fallbacks,
@@ -922,6 +926,7 @@ async def acompletion(
 
     prompt_id: Final = cast(str | None, kwargs.get("prompt_id", None))  # cast-ok: read from untyped kwargs
     model_routes_through_a_prompt_manager: Final = routes_through_a_prompt_manager(model)
+    prompt_integration: Final = model.split("/", 1)[0] if model else ""
     each_fallback_applies_its_own_prompt: Final = fallbacks is not None and not model_routes_through_a_prompt_manager
     prompt_management_logger: Final = (
         litellm_logging_obj.get_custom_logger_for_prompt_management(
@@ -931,6 +936,7 @@ async def acompletion(
             prompt_id=prompt_id,
             dynamic_callback_params=litellm_logging_obj.standard_callback_dynamic_params,
             template_applied=prompt_template_applied(caller_kwargs),
+            template_rendered_by=prompt_template_rendered_by(caller_kwargs),
         )
         if isinstance(litellm_logging_obj, LiteLLMLoggingObj)
         and not each_fallback_applies_its_own_prompt
@@ -949,7 +955,7 @@ async def acompletion(
         prompt_management_logger is not None and not each_fallback_writes_its_own_cache_dialect
     )
     messages_before_the_prompt_hook: Final = (
-        tuple(cast("list[object]", messages))  # cast-ok: acompletion takes an untyped messages list
+        tuple(cast("list[AllMessageValues]", messages))  # cast-ok: acompletion takes an untyped messages list
         if applies_prompt_management
         else ()
     )
@@ -976,15 +982,16 @@ async def acompletion(
     request_kwargs: Final = cast("Mapping[str, object]", kwargs)  # cast-ok: untyped request kwargs
     prompt_params: Final[Mapping[str, object]] = prompt_hook_result[2] if prompt_hook_result is not None else {}
     prompt_overrides: Final = params_the_prompt_hook_changed(request_kwargs, prompt_params)
+    prompt_template_rendered: Final = prompt_hook_result is not None and (
+        tuple(prompt_hook_result[1]) != messages_before_the_prompt_hook or len(prompt_overrides) > 0
+    )
     prompt_management_marker: Final[Mapping[str, object]] = (
         PROMPT_MANAGEMENT_APPLIED
         if prompt_hook_result is not None
         and not model_routes_through_a_prompt_manager
-        and (
-            prompt_hook_result[0] != model
-            or tuple(prompt_hook_result[1]) != messages_before_the_prompt_hook
-            or len(prompt_overrides) > 0
-        )
+        and (prompt_hook_result[0] != model or prompt_template_rendered)
+        else MappingProxyType({PROMPT_MANAGEMENT_APPLIED_FIELD: PromptTemplateRendered(prompt_integration)})
+        if prompt_template_rendered
         else MappingProxyType({})
     )
     if prompt_hook_result is not None:
@@ -1079,7 +1086,15 @@ async def acompletion(
 
     if fallbacks is not None:
         response = await async_completion_with_fallbacks(
-            **completion_kwargs, kwargs={**caller_kwargs, "fallbacks": fallbacks}
+            **completion_kwargs,
+            kwargs={**caller_kwargs, "fallbacks": fallbacks},
+            applied_prompt_template=AppliedPromptTemplate(
+                rendered_by=prompt_integration,
+                caller_messages=messages_before_the_prompt_hook,
+                settings=prompt_overrides,
+            )
+            if prompt_template_rendered
+            else None,
         )
         if response is None:
             raise Exception(
@@ -5356,19 +5371,27 @@ def completion(
         base_model=base_model if isinstance(base_model, str) else None,
     )
 
-    prompt_applied_elsewhere: Final = prompt_management_applied(routing_kwargs) or fallbacks is not None
-    if (
-        isinstance(litellm_logging_obj, LiteLLMLoggingObj)
+    each_fallback_applies_its_own_prompt: Final = fallbacks is not None and not routes_through_a_prompt_manager(model)
+    prompt_applied_elsewhere: Final = prompt_management_applied(routing_kwargs) or each_fallback_applies_its_own_prompt
+    prompt_hook_logging_obj: Final = (
+        litellm_logging_obj
+        if isinstance(litellm_logging_obj, LiteLLMLoggingObj)
         and not prompt_applied_elsewhere
         and litellm_logging_obj.should_run_prompt_management_hooks(
             prompt_id=prompt_id, non_default_params=non_default_params
         )
-    ):
-        (
-            model,
-            messages,
-            optional_params,
-        ) = litellm_logging_obj.get_chat_completion_prompt(
+        else None
+    )
+    messages_before_the_prompt_hook: Final = (
+        tuple(cast("Sequence[AllMessageValues]", messages))  # cast-ok: completion takes an untyped messages list
+        if prompt_hook_logging_obj is not None
+        else ()
+    )
+    prompt_integration: Final = model.split("/", 1)[0] if model else ""
+    prompt_hook_result: Final = (
+        None
+        if prompt_hook_logging_obj is None
+        else prompt_hook_logging_obj.get_chat_completion_prompt(
             model=model,
             messages=messages,
             non_default_params=non_default_params,
@@ -5378,7 +5401,27 @@ def completion(
             prompt_version=cast(int | None, kwargs.get("prompt_version", None)),  # cast-ok: read from untyped kwargs
             request_kwargs=kwargs,
             template_applied=prompt_template_applied(routing_kwargs),
+            template_rendered_by=prompt_template_rendered_by(routing_kwargs),
         )
+    )
+    if prompt_hook_result is not None:
+        model, messages, optional_params = prompt_hook_result
+    fallback_args: Final[Mapping[str, object]] = (
+        args if prompt_hook_result is None else {**args, "model": model, "messages": messages}
+    )
+    applied_prompt_template: Final = (
+        AppliedPromptTemplate(
+            rendered_by=prompt_integration,
+            caller_messages=messages_before_the_prompt_hook,
+            settings=MappingProxyType({}),
+        )
+        if prompt_hook_result is not None
+        and (
+            tuple(messages) != messages_before_the_prompt_hook
+            or len(params_the_prompt_hook_changed(non_default_params, prompt_hook_result[2])) > 0
+        )
+        else None
+    )
 
     ### LITELLM SYSTEM PROMPT ###
     if litellm_system_prompt:
@@ -5406,7 +5449,8 @@ def completion(
                 async_completion_with_fallbacks if acompletion is True else completion_with_fallbacks
             )
             return fallback_runner(  # pyright: ignore[reportReturnType]  # fallback runner is untyped; resolves to ModelResponse|CustomStreamWrapper (or its coroutine) at runtime
-                **{**args, "kwargs": {**kwargs, "fallbacks": fallbacks}}
+                **{**fallback_args, "kwargs": {**kwargs, "fallbacks": fallbacks}},
+                applied_prompt_template=applied_prompt_template,
             )
         if model_list is not None:
             return litellm.batch_completion_models(  # pyright: ignore[reportReturnType, reportUnknownVariableType]  # batch path returns a list of responses, outside completion()'s single-response return type
