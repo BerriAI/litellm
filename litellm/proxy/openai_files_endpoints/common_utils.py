@@ -614,6 +614,28 @@ async def model_less_provider_credentials(
     return None if team_deployment is None else team_deployment.credentials
 
 
+async def provider_credentials_the_caller_may_use(
+    llm_router: Optional["Router"],
+    user_api_key_dict: "UserAPIKeyAuth",
+    custom_llm_provider: str,
+) -> Mapping[str, object] | None:
+    credentials: Final = await model_less_provider_credentials(llm_router, user_api_key_dict, custom_llm_provider)
+    if credentials is not None or llm_router is None:
+        return credentials
+    registry: Final = llm_router.registry()
+    team_id: Final = user_api_key_dict.team_id
+    provider_deployments: Final = tuple(
+        (model_name, deployment_credentials)
+        for model_name in dict.fromkeys(registry.names(team_id=team_id))
+        if (deployment_credentials := _provider_credentials(registry, model_name, team_id, custom_llm_provider))
+        is not None
+    )
+    for model_name, deployment_credentials in provider_deployments:
+        if await caller_may_use_model(model_name, llm_router, user_api_key_dict):
+            return deployment_credentials
+    return None
+
+
 async def team_deployment_as_the_caller_reaches_it(
     deployment: TeamProviderDeployment | None,
     custom_llm_provider: str,

@@ -25,7 +25,7 @@ from litellm.proxy.mcp_server.ui_session_utils import (
 )
 from litellm.proxy.openai_files_endpoints.common_utils import (
     managed_file_ids_for_provider_file_ids,
-    model_less_provider_credentials,
+    provider_credentials_the_caller_may_use,
 )
 from litellm.types.utils import LlmProviders
 from litellm.types.vector_stores import LiteLLM_ManagedVectorStore
@@ -441,7 +441,9 @@ async def model_less_vector_store_credentials(
 
     if not caller_has_model_allowlist(user_api_key_dict):
         return ProxyProviderCredentials()
-    credentials: Final = await model_less_provider_credentials(llm_router, user_api_key_dict, custom_llm_provider)
+    credentials: Final = await provider_credentials_the_caller_may_use(
+        llm_router, user_api_key_dict, custom_llm_provider
+    )
     if credentials is None:
         return NoGrantedDeployment(custom_llm_provider)
     return GrantedDeploymentCredentials(credentials)

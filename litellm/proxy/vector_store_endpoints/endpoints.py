@@ -22,7 +22,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
 )
 from litellm.llms.base_llm.managed_resources.utils import is_base64_encoded_unified_id
-from litellm.proxy._types import CommonProxyErrors, UserAPIKeyAuth
+from litellm.proxy._types import CommonProxyErrors, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.http_parsing_utils import read_raw_json_body
@@ -173,10 +173,12 @@ async def _with_model_less_caller_credentials(
                 **credentials,
             }
         case NoGrantedDeployment(custom_llm_provider=provider):
-            raise HTTPException(
-                status_code=403,
-                detail=f"Access denied: this key has no access to a {provider} deployment, "
+            raise ProxyException(
+                message=f"Access denied: this key cannot use any {provider} deployment, "
                 f"so it cannot call the {provider} vector store API",
+                type=ProxyErrorTypes.key_model_access_denied,
+                param="custom_llm_provider",
+                code=403,
             )
 
 

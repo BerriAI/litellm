@@ -4172,6 +4172,7 @@ async def _call_vector_store_route(
     from fastapi import FastAPI
 
     from litellm.proxy import proxy_server
+    from litellm.proxy._types import ProxyException
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
     from litellm.proxy.utils import ProxyLogging
     from litellm.proxy.vector_store_endpoints.endpoints import router
@@ -4189,6 +4190,7 @@ async def _call_vector_store_route(
     monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(proxy_server.user_api_key_cache))
     app: Final = FastAPI()
     app.include_router(router)
+    app.add_exception_handler(ProxyException, proxy_server.openai_exception_handler)
     app.dependency_overrides[user_api_key_auth] = authorized
     with respx.mock(assert_all_called=False) as upstream:
         upstream.route(host="api.openai.com").mock(side_effect=_openai_upstream_reply)
@@ -4212,7 +4214,7 @@ async def test_a_key_limited_to_other_models_cannot_reach_the_proxys_openai_vect
     )
 
     assert response.status_code == 403, response.text
-    assert "openai" in response.json()["detail"]
+    assert "openai" in response.json()["error"]["message"]
     assert upstream_requests == ()
 
 
@@ -4291,7 +4293,7 @@ async def test_a_model_less_call_for_another_provider_needs_a_deployment_of_that
     )
 
     assert response.status_code == 403, response.text
-    assert "azure" in response.json()["detail"]
+    assert "azure" in response.json()["error"]["message"]
     assert upstream_requests == ()
 
 
@@ -4476,3 +4478,33 @@ async def test_a_granted_call_does_not_keep_a_stored_credential_the_caller_named
 
     assert response.status_code == 200, response.text
     assert _bearer_tokens(upstream_requests) == [_PROCESS_OPENAI_KEY]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_name", "expected_status", "expected_tokens"),
+    [
+        pytest.param("gpt-5.5", 200, ["wildcard-granted-openai-key"], id="chat_allows_the_deployment"),
+        pytest.param("house-gpt", 403, [], id="chat_refuses_the_deployment"),
+    ],
+)
+async def test_a_wildcard_key_reaches_vector_stores_through_a_deployment_its_chat_check_allows(
+    monkeypatch: pytest.MonkeyPatch, deployment_name: str, expected_status: int, expected_tokens: list[str]
+) -> None:
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="hashed-wildcard-key", models=["openai/*"]),
+        "GET",
+        "/v1/vector_stores",
+        None,
+        model_list=(
+            *(deployment for deployment in _QA_MODEL_LIST if deployment["model_name"] != "gpt-qa"),
+            {
+                "model_name": deployment_name,
+                "litellm_params": {"model": "openai/gpt-5.5", "api_key": "wildcard-granted-openai-key"},
+            },
+        ),
+    )
+
+    assert response.status_code == expected_status, response.text
+    assert _bearer_tokens(upstream_requests) == expected_tokens
