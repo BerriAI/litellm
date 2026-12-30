@@ -1,6 +1,6 @@
 import json
 import re
-from collections.abc import AsyncGenerator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Generator, Iterator, Mapping, Sequence
 from itertools import chain
 from types import MappingProxyType, TracebackType
 from typing import Annotated, Final, TypeAlias, TypeVar, cast
@@ -452,6 +452,18 @@ class GoogleGenAISSEStream(AsyncGenerator[bytes, None], PricedAtStreamEnd):
         await self._byte_stream.aclose()
 
 
+class GoogleGenAISyncSSEStream(Iterator[bytes], PricedAtStreamEnd):
+    def __init__(self, byte_stream: Generator[bytes, None, None], bridged: Mapping[str, object]) -> None:
+        self._byte_stream: Final = byte_stream
+        self._hidden_params: Final[dict[str, object]] = dict(bridged)  # mutable-ok: the router tags it
+
+    def __next__(self) -> bytes:
+        return next(self._byte_stream)
+
+    def close(self) -> None:
+        self._byte_stream.close()
+
+
 class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):
     """
     Wrapper for streaming Google GenAI generate_content responses.
@@ -595,18 +607,26 @@ class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):
         finish_chunk: Final = self.take_finish_chunk_awaiting_usage()
         return f"data: {json.dumps(finish_chunk)}\n\n".encode() if finish_chunk else None
 
-    def google_genai_sse_wrapper(self) -> Iterator[bytes]:
-        for chunk in self.completion_stream:
-            if (frame := self._sse_frame(chunk)) is not None:
-                yield frame
+    def google_genai_sse_wrapper(self) -> Generator[bytes, None, None]:
+        try:
+            for chunk in self.completion_stream:
+                if (frame := self._sse_frame(chunk)) is not None:
+                    yield frame
+        except GeneratorExit:
+            self.close()
+            raise
         finish_frame: Final = self._held_finish_frame()
         if finish_frame is not None:
             yield finish_frame
 
     async def async_google_genai_sse_wrapper(self) -> AsyncGenerator[bytes, None]:
-        async for chunk in self.completion_stream:
-            if (frame := self._sse_frame(chunk)) is not None:
-                yield frame
+        try:
+            async for chunk in self.completion_stream:
+                if (frame := self._sse_frame(chunk)) is not None:
+                    yield frame
+        except GeneratorExit:
+            await self.aclose()
+            raise
         finish_frame: Final = self._held_finish_frame()
         if finish_frame is not None:
             yield finish_frame
@@ -737,7 +757,9 @@ class GoogleGenAIAdapter:
         # Return the SSE-wrapped version for proper event formatting
         return google_genai_wrapper.async_google_genai_sse_wrapper()
 
-    def translate_completion_output_params_sync_streaming(self, completion_stream: object) -> Iterator[bytes]:
+    def translate_completion_output_params_sync_streaming(
+        self, completion_stream: object
+    ) -> Generator[bytes, None, None]:
         return GoogleGenAIStreamWrapper(completion_stream=completion_stream).google_genai_sse_wrapper()
 
     def _transform_google_genai_tools_to_openai(

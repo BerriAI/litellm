@@ -15,7 +15,6 @@ import pytest
 import respx
 
 import litellm
-from litellm.google_genai import agenerate_content_stream, generate_content_stream
 from litellm.google_genai.adapters.handler import GenerateContentToCompletionHandler
 from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter, GoogleGenAIStreamWrapper
 from litellm.integrations.custom_logger import CustomLogger
@@ -782,7 +781,9 @@ def _sync_generate_content_stream(
                 model="chat", contents=_WEATHER_CONTENTS, tools=_WEATHER_TOOLS, **options
             )
         case _:
-            return generate_content_stream(contents=_WEATHER_CONTENTS, tools=_WEATHER_TOOLS, **deployment, **options)
+            return litellm.generate_content_stream(
+                contents=_WEATHER_CONTENTS, tools=_WEATHER_TOOLS, **deployment, **options
+            )
 
 
 async def _async_generate_content_stream(
@@ -795,7 +796,7 @@ async def _async_generate_content_stream(
                 model="chat", contents=_WEATHER_CONTENTS, tools=_WEATHER_TOOLS, **options
             )
         case _:
-            return await agenerate_content_stream(
+            return await litellm.agenerate_content_stream(
                 contents=_WEATHER_CONTENTS, tools=_WEATHER_TOOLS, **deployment, **options
             )
 
@@ -867,4 +868,92 @@ def test_sync_generate_content_stream_yields_the_async_frames_and_forwards_tools
     assert sync_payloads[-1]["usageMetadata"]["promptTokenCount"] == prompt_tokens
     sent_tools: Final = [json.loads(call.request.content)["tools"] for call in route.calls]
     assert [[tool.get("function", tool)["name"] for tool in tools] for tools in sent_tools] == [["get_weather"]] * 2
+
+
+def test_sync_router_generate_content_stream_names_the_deployment_that_answered(_httpx_transport: None):
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat",
+                "litellm_params": {"model": "hosted_vllm/grok", "api_base": "http://upstream.test/v1", "api_key": "k"},
+                "model_info": {"id": "chat-deployment"},
+            }
+        ]
+    )
+    with respx.mock() as upstream:
+        upstream.post("http://upstream.test/v1/chat/completions").respond(
+            text=_CHAT_SSE, headers={"content-type": "text/event-stream"}
+        )
+        stream: Final = router.generate_content_stream(model="chat", contents=_WEATHER_CONTENTS)
+        frames: Final = tuple(stream)
+
+    assert _generate_content_payloads(frames)[-1]["candidates"][0]["finishReason"] == "STOP"
+    assert stream._hidden_params["model_id"] == "chat-deployment"
+
+
+class _RecordingUpstream(httpx.SyncByteStream, httpx.AsyncByteStream):
+    def __init__(self, body: bytes) -> None:
+        self._events: Final = body.split(b"\n\n")
+        self.closed = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        return iter([event + b"\n\n" for event in self._events])
+
+    async def __aiter__(self):
+        for event in self._events:
+            yield event + b"\n\n"
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+_LONG_CHAT_SSE: Final = "".join(
+    f"data: {json.dumps({'id': 'c', 'object': 'chat.completion.chunk', 'created': 1, 'model': 'm', 'choices': [{'index': 0, 'delta': {'content': f'w{i} '}, 'finish_reason': None}]})}\n\n"
+    for i in range(20)
+)
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_closing_a_generate_content_stream_early_closes_the_provider_stream(_httpx_transport: None, is_async: bool):
+    upstream_body: Final = _RecordingUpstream(_LONG_CHAT_SSE.encode())
+    request: Final = dict(
+        model="openai/gpt-5.4-mini", contents=_WEATHER_CONTENTS, api_base="http://upstream.test/v1", api_key="k"
+    )
+
+    async def read_one_async_frame() -> bytes:
+        stream: Final = await litellm.agenerate_content_stream(**request)
+        first: Final = await stream.__anext__()
+        await stream.aclose()
+        return first
+
+    with respx.mock() as upstream:
+        upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=upstream_body)
+        )
+        if is_async:
+            first_frame = asyncio.run(read_one_async_frame())
+        else:
+            sync_stream: Final = litellm.generate_content_stream(**request)
+            first_frame = next(sync_stream)
+            sync_stream.close()
+
+    assert first_frame.startswith(b"data: ")
+    assert upstream_body.closed
+
+
+def test_sync_generate_content_stream_answers_a_full_response_when_the_completion_is_not_streamed():
+    from litellm.types.router import GenericLiteLLMParams
+
+    with patch("litellm.completion", return_value=litellm.ModelResponse(**_CHAT_BODY)):
+        result: Final = GenerateContentToCompletionHandler.generate_content_handler(
+            model="hosted_vllm/grok",
+            contents=_WEATHER_CONTENTS,
+            litellm_params=GenericLiteLLMParams(api_base="http://upstream.test/v1", api_key="k"),
+            stream=True,
+        )
+
+    assert result["candidates"][0]["content"]["parts"] == [{"text": "144"}]
 

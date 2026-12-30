@@ -16,7 +16,7 @@ from litellm.types.google_genai.adapters import GenerateContentCompletionKwargs
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import CustomPricingLiteLLMParams, ModelResponse
 
-from .transformation import GoogleGenAIAdapter, GoogleGenAISSEStream
+from .transformation import GoogleGenAIAdapter, GoogleGenAISSEStream, GoogleGenAISyncSSEStream
 
 # Initialize adapter
 GOOGLE_GENAI_ADAPTER: Final = GoogleGenAIAdapter()
@@ -236,10 +236,12 @@ class GenerateContentToCompletionHandler:
         if stream:
             # Check if completion_response is actually a stream or a ModelResponse
             # This can happen in error cases or when stream is not properly supported
-            if not hasattr(completion_response, "__iter__"):
-                # If it's not a stream, treat it as a regular response
+            if isinstance(completion_response, ModelResponse):
                 return _generate_content_response(completion_response, kwargs)
-            return GOOGLE_GENAI_ADAPTER.translate_completion_output_params_sync_streaming(completion_response)
+            return GoogleGenAISyncSSEStream(
+                GOOGLE_GENAI_ADAPTER.translate_completion_output_params_sync_streaming(completion_response),
+                fireworks_provider_headers_hidden_params(completion_response),
+            )
         else:
             # Transform completion response back to generate_content format
             return _generate_content_response(
