@@ -26,10 +26,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.http_parsing_utils import read_raw_json_body
 from litellm.proxy.common_utils.registry_read_through import register_created_vector_store_index
-from litellm.proxy.litellm_pre_call_utils import (
-    drop_client_set_user_api_key_fields,
-    drop_client_set_user_api_key_metadata_fields,
-)
+from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
 from litellm.proxy.route_llm_request import JSON_OBJECT_ADAPTER
 from litellm.proxy.utils import jsonify_object
 from litellm.proxy.vector_store_endpoints.utils import (
@@ -318,7 +315,7 @@ async def vector_store_create(
         select_data_generator,
         user_api_base,
         user_max_tokens,
-        user_model,
+        user_model_view,
         user_request_timeout,
         user_temperature,
         version,
@@ -327,6 +324,7 @@ async def vector_store_create(
     data: Final = cast(  # cast-ok: a JSON request body has string keys
         "dict[str, object]", await read_request_body(request=request)
     )
+    settings: Final = cast("dict[str, object]", general_settings)  # cast-ok: the proxy config dict has string keys
     data[VECTOR_STORE_CALLER_METADATA_KWARG] = callers_metadata_snapshot(
         await read_raw_json_body(request), VectorStoreWriteBody.model_validate(data)
     )
@@ -361,13 +359,21 @@ async def vector_store_create(
                 detail="LLM Router not initialized. Ensure models are added to proxy.",
             )
 
-        drop_client_set_user_api_key_fields(data)
-        drop_client_set_user_api_key_metadata_fields(data)
-        # Create vector store across multiple models
+        prepared_request: Final = _DECODED_JSON.validate_python(
+            await add_litellm_data_to_request(
+                data=data,
+                request=request,
+                user_api_key_dict=user_api_key_dict,
+                proxy_config=proxy_config,
+                general_settings=settings,
+                version=version,
+                route_type="avector_store_create",
+            )
+        )
         response: Final = await require_attributes(
             managed_vector_stores, _CreatesManagedVectorStores, "acreate_vector_store"
         ).acreate_vector_store(
-            create_request=decoded_json_object(_DECODED_JSON.validate_python(data)),
+            create_request=decoded_json_object(prepared_request),
             llm_router=llm_router,
             target_model_names_list=target_model_names_list,
             litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
@@ -385,11 +391,11 @@ async def vector_store_create(
             route_type="avector_store_create",
             proxy_logging_obj=proxy_logging_obj,
             llm_router=llm_router,
-            general_settings=general_settings,
+            general_settings=settings,
             proxy_config=proxy_config,
             select_data_generator=select_data_generator,
             model=None,
-            user_model=user_model,
+            user_model=user_model_view(),
             user_temperature=user_temperature,
             user_request_timeout=user_request_timeout,
             user_max_tokens=user_max_tokens,

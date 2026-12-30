@@ -1,9 +1,13 @@
 import json
+from collections.abc import Callable
 from datetime import datetime, timezone
+from itertools import chain
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+import respx
 from fastapi import HTTPException, Request
 
 import litellm
@@ -3803,16 +3807,16 @@ def _vector_store_create_request(body: dict[str, object]) -> Request:
 
 
 def _install_managed_vector_stores(
-    monkeypatch: pytest.MonkeyPatch, managed: _RecordingManagedVectorStores
-) -> MagicMock:
+    monkeypatch: pytest.MonkeyPatch, managed: object, llm_router: object | None = None
+) -> object:
     from litellm.proxy import proxy_server
 
-    llm_router = MagicMock()
-    proxy_logging_obj = MagicMock()
+    router: Final = MagicMock() if llm_router is None else llm_router
+    proxy_logging_obj: Final = MagicMock()
     proxy_logging_obj.get_proxy_hook.side_effect = lambda name: managed if name == "managed_vector_stores" else None
     monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging_obj)
-    monkeypatch.setattr(proxy_server, "llm_router", llm_router)
-    return llm_router
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    return router
 
 
 @pytest.mark.asyncio
@@ -3846,11 +3850,13 @@ async def test_vector_store_create_with_target_model_names_creates_a_managed_sto
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("encode_metadata", [lambda value: value, json.dumps], ids=["object", "json_string"])
 async def test_managed_vector_store_create_drops_proxy_owned_fields_the_client_sent(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, encode_metadata: Callable[[dict[str, str]], object]
 ) -> None:
     from fastapi import Response
 
+    from litellm.constants import VECTOR_STORE_CALLER_METADATA_KWARG
     from litellm.proxy.vector_store_endpoints.endpoints import vector_store_create
 
     managed: Final = _RecordingManagedVectorStores()
@@ -3863,8 +3869,8 @@ async def test_managed_vector_store_create_drops_proxy_owned_fields_the_client_s
                 "name": "docs",
                 "target_model_names": "embed-a",
                 **body_identity,
-                "metadata": {"project": "search", **body_identity},
-                "litellm_metadata": body_identity,
+                "metadata": encode_metadata({"project": "search", **body_identity}),
+                "litellm_metadata": encode_metadata(body_identity),
             }
         ),
         fastapi_response=Response(),
@@ -3875,8 +3881,89 @@ async def test_managed_vector_store_create_drops_proxy_owned_fields_the_client_s
     create_request: Final = call["create_request"]
     assert create_request["name"] == "docs"
     assert [key for key in create_request if key.startswith("user_api_key_")] == []
-    assert create_request["metadata"] == {"project": "search"}
-    assert create_request.get("litellm_metadata", {}) == {}
+    assert create_request["metadata"]["user_api_key_team_id"] == "real-team"
+    assert create_request["metadata"].get("user_api_key_end_user_id") != "body-end-user"
+    assert [key for key in create_request.get("litellm_metadata", {}) if key.startswith("user_api_key_")] == []
+    assert create_request[VECTOR_STORE_CALLER_METADATA_KWARG]["project"] == "search"
+
+
+@pytest.mark.asyncio
+async def test_managed_vector_store_create_never_registers_a_callback_the_client_sent(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    from fastapi import Response
+    from litellm_enterprise.proxy.hooks.managed_vector_stores import _PROXY_LiteLLMManagedVectorStores
+
+    from litellm import Router
+    from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
+    from litellm.proxy.vector_store_endpoints.endpoints import vector_store_create
+
+    callback_lists: Final = (
+        "callbacks",
+        "input_callback",
+        "success_callback",
+        "failure_callback",
+        "_async_success_callback",
+        "_async_failure_callback",
+    )
+    for name in callback_lists:
+        monkeypatch.setattr(litellm, name, [])
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_managedvectorstoretable.create = AsyncMock()
+    managed: Final = _PROXY_LiteLLMManagedVectorStores(
+        internal_usage_cache=MagicMock(async_set_cache=AsyncMock()), prisma_client=prisma_client
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/vector_stores").mock(
+        return_value=httpx.Response(200, json={"id": "vs_upstream", "object": "vector_store", "created_at": 0})
+    )
+    llm_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "embed-a",
+                "litellm_params": {"model": "openai/text-embedding-3-small", "api_key": "test-provider-key"},
+            }
+        ]
+    )
+    _install_managed_vector_stores(monkeypatch, managed, llm_router)
+
+    await vector_store_create(
+        request=_vector_store_create_request(
+            {"name": "docs", "target_model_names": "embed-a", "callbacks": ["anthropic_cache_control_hook"]}
+        ),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+    )
+
+    registered: Final = tuple(chain.from_iterable(getattr(litellm, name) for name in callback_lists))
+    assert upstream.call_count == 1
+    assert [callback for callback in registered if isinstance(callback, AnthropicCacheControlHook)] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+async def test_managed_vector_store_create_answers_400_for_a_metadata_string_nested_too_deep(
+    monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    from fastapi import Response
+
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.vector_store_endpoints.endpoints import vector_store_create
+
+    managed: Final = _RecordingManagedVectorStores()
+    _install_managed_vector_stores(monkeypatch, managed)
+
+    with pytest.raises(ProxyException) as raised:
+        await vector_store_create(
+            request=_vector_store_create_request(
+                {"name": "docs", "target_model_names": "embed-a", field: '{"a":' * 1100 + "1" + "}" * 1100}
+            ),
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+        )
+
+    assert (raised.value.code, raised.value.param) == ("400", field)
+    assert managed.calls == []
 
 
 @pytest.mark.asyncio
