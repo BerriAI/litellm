@@ -140,7 +140,7 @@ class TestBaseResponsesAPIStreamingIterator:
         mock_logging_obj.completion_start_time = None
         mock_config = Mock(spec=BaseResponsesAPIConfig)
 
-        mock_responses_api_response = Mock(spec=ResponsesAPIResponse)
+        mock_responses_api_response = ResponsesAPIResponse.model_construct()
         mock_responses_api_response.id = "resp_u2028"
         mock_responses_api_response.usage = ResponseAPIUsage(input_tokens=3, output_tokens=2, total_tokens=5)
         mock_completed_event = Mock(spec=ResponseCompletedEvent)
@@ -183,7 +183,7 @@ class TestBaseResponsesAPIStreamingIterator:
         mock_config = Mock(spec=BaseResponsesAPIConfig)
 
         # Create a mock ResponsesAPIResponse for the completed event
-        mock_responses_api_response = Mock(spec=ResponsesAPIResponse)
+        mock_responses_api_response = ResponsesAPIResponse.model_construct()
         mock_responses_api_response.id = "original_response_id"
 
         # Create a mock ResponseCompletedEvent
@@ -195,7 +195,7 @@ class TestBaseResponsesAPIStreamingIterator:
         mock_config.transform_streaming_response.return_value = mock_completed_event
 
         # Mock the update_responses_api_response_id_with_model_id method
-        updated_response = Mock(spec=ResponsesAPIResponse)
+        updated_response = ResponsesAPIResponse.model_construct()
         updated_response.id = "updated_response_id"
         updated_response.usage = ResponseAPIUsage(input_tokens=3, output_tokens=2, total_tokens=5)
 
@@ -614,7 +614,7 @@ class TestBaseResponsesAPIStreamingIterator:
         mock_logging_obj.success_handler = Mock()
         mock_config = Mock(spec=BaseResponsesAPIConfig)
 
-        mock_responses_api_response = Mock(spec=ResponsesAPIResponse)
+        mock_responses_api_response = ResponsesAPIResponse.model_construct()
         mock_responses_api_response.id = "resp_failed_123"
         mock_responses_api_response.error = {
             "type": "server_error",
@@ -692,7 +692,7 @@ class TestBaseResponsesAPIStreamingIterator:
         mock_logging_obj.success_handler = Mock()
         mock_config = Mock(spec=BaseResponsesAPIConfig)
 
-        mock_responses_api_response = Mock(spec=ResponsesAPIResponse)
+        mock_responses_api_response = ResponsesAPIResponse.model_construct()
         mock_responses_api_response.id = "resp_incomplete_123"
         mock_responses_api_response.incomplete_details = {"reason": "max_output_tokens"}
         mock_responses_api_response.usage = ResponseAPIUsage(input_tokens=3, output_tokens=2, total_tokens=5)
