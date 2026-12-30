@@ -174,6 +174,36 @@ def _without_reply_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
     return {key: value for key, value in fields.items() if key not in LITELLM_RESPONSE_ONLY_MESSAGE_FIELDS}
 
 
+def _assistant_tool_call_ids(message: object) -> frozenset[object]:
+    fields: Final = as_str_mapping(message) or _NOTHING
+    if fields.get("role") != "assistant":
+        return frozenset()
+    tool_calls: Final = as_object_list(fields.get("tool_calls")) or ()
+    return frozenset(call_id for call in tool_calls if (call_id := (as_str_mapping(call) or _NOTHING).get("id")))
+
+
+def _without_repeated_tool_calls(message: object, sent_ids: frozenset[object]) -> object | None:
+    fields: Final = as_str_mapping(message)
+    if fields is None or fields.get("role") != "assistant" or not sent_ids:
+        return message
+    tool_calls: Final = as_object_list(fields.get("tool_calls")) or ()
+    new_calls: Final = [call for call in tool_calls if (as_str_mapping(call) or _NOTHING).get("id") not in sent_ids]
+    if len(new_calls) == len(tool_calls):
+        return message
+    if new_calls:
+        return {**fields, "tool_calls": new_calls}
+    rest: Final = {key: value for key, value in fields.items() if key != "tool_calls"}
+    return rest if rest.get("content") else None
+
+
+def _with_each_tool_call_once(messages: Sequence[object]) -> Sequence[object]:
+    sent_before: Final = itertools.accumulate(
+        map(_assistant_tool_call_ids, messages), lambda sent, ids: sent | ids, initial=frozenset[object]()
+    )
+    kept: Final = (_without_repeated_tool_calls(message, sent) for message, sent in zip(messages, sent_before))
+    return [message for message in kept if message is not None]
+
+
 def _cohere_history_message(message: object, resends_thinking: bool) -> object:
     fields: Final = as_str_mapping(message)
     if fields is None:
@@ -867,7 +897,8 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
         resends_thinking: Final = any(map(_carries_reasoning, history)) and _known_to_reason(
             model, base_model if isinstance(base_model, str) else None
         )
-        return {**data, "messages": [_cohere_history_message(message, resends_thinking) for message in history]}
+        cohere_history: Final = [_cohere_history_message(message, resends_thinking) for message in history]
+        return {**data, "messages": _with_each_tool_call_once(cohere_history)}
 
     def transform_response(
         self,
