@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Locator } from "@playwright/test";
 import { ADMIN_STORAGE_PATH } from "../../constants";
 
 test.describe("Models and Endpoints responsive header", () => {
@@ -7,41 +7,41 @@ test.describe("Models and Endpoints responsive header", () => {
     viewport: { width: 900, height: 720 },
   });
 
-  test("keeps the refresh action fully visible on the same row as the tabs", async ({ page }) => {
+  test("keeps the settings menu on the tabs row and the refresh action fully visible", async ({ page }) => {
     await page.goto("/ui");
-    await page
-      .getByRole("complementary")
-      .getByRole("link", { name: "Model Management" })
-      .click();
+    await page.getByRole("complementary").getByRole("link", { name: "Model Management" }).click();
 
-    const content = page.getByRole("main");
-    const tabs = page.getByRole("tablist");
-    const refresh = page.getByRole("button", { name: "Refresh models" });
-    await expect(tabs).toBeVisible();
-    await expect(refresh).toBeVisible();
+    const boxOf = async (locator: Locator, name: string) => {
+      await expect(locator).toBeVisible();
+      const box = await locator.boundingBox();
+      expect(box, `${name} has no box`).not.toBeNull();
+      return box!;
+    };
 
-    const contentBox = await content.boundingBox();
-    const tabsBox = await tabs.boundingBox();
-    const refreshBox = await refresh.boundingBox();
-    expect(contentBox).not.toBeNull();
-    expect(tabsBox).not.toBeNull();
-    expect(refreshBox).not.toBeNull();
+    const main = page.getByRole("main");
+    const settings = main.getByRole("button", { name: "Settings", exact: true });
+    const refresh = main.getByRole("button", { name: "Refresh", exact: true });
 
-    expect(refreshBox!.x, "refresh is cut off by the left edge of the content area").toBeGreaterThanOrEqual(
-      contentBox!.x,
+    for (const [name, control] of [
+      ["settings menu", settings],
+      ["refresh", refresh],
+    ] as const) {
+      const box = await boxOf(control, name);
+      const contentBox = await boxOf(main, "content area");
+      expect(box.x, `${name} is cut off by the left edge of the content area`).toBeGreaterThanOrEqual(contentBox.x);
+      expect(box.x + box.width, `${name} is cut off by the right edge of the content area`).toBeLessThanOrEqual(
+        contentBox.x + contentBox.width,
+      );
+      await expect(control).toBeInViewport({ ratio: 1 });
+      await control.click({ trial: true });
+    }
+
+    const settingsBox = await boxOf(settings, "settings menu");
+    const tabsBox = await boxOf(page.getByRole("tablist"), "tabs");
+    const settingsCenterY = settingsBox.y + settingsBox.height / 2;
+    expect(settingsCenterY, "settings menu sits above the tabs row").toBeGreaterThan(tabsBox.y);
+    expect(settingsCenterY, "settings menu wrapped onto its own row below the tabs").toBeLessThan(
+      tabsBox.y + tabsBox.height,
     );
-    expect(
-      refreshBox!.x + refreshBox!.width,
-      "refresh is cut off by the right edge of the content area",
-    ).toBeLessThanOrEqual(contentBox!.x + contentBox!.width);
-    await expect(refresh).toBeInViewport({ ratio: 1 });
-
-    const refreshCenterY = refreshBox!.y + refreshBox!.height / 2;
-    expect(refreshCenterY, "refresh sits above the tabs row").toBeGreaterThan(tabsBox!.y);
-    expect(refreshCenterY, "refresh wrapped onto its own row below the tabs").toBeLessThan(
-      tabsBox!.y + tabsBox!.height,
-    );
-
-    await refresh.click({ trial: true });
   });
 });

@@ -2,6 +2,7 @@
 This file contains common utils for anthropic calls.
 """
 
+import base64
 import copy
 import json
 import os
@@ -10,7 +11,7 @@ import sys
 from collections.abc import Callable, Container, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from itertools import chain, filterfalse, takewhile
+from itertools import chain, filterfalse, product, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, Literal, TypeVar
 from urllib.parse import quote, urlparse
@@ -175,6 +176,10 @@ _BEDROCK_VERSION_SUFFIX_RE: Final = re.compile(r"-v\d+(?::\d+)?$")
 _INFERENCE_PROFILE_MINOR_RE: Final = re.compile(r":\d+$")
 _DATED_RELEASE_SUFFIX_RE: Final = re.compile(r"-\d{8}$")
 _DOTTED_VERSION_RE: Final = re.compile(r"(\d)\.(\d)")
+EFFORT_CAPABILITY_KEYS: Final = (
+    "supports_output_config",
+    *(f"supports_{level}_reasoning_effort" for level in ("low", "minimal", "medium", "high", "xhigh", "max")),
+)
 _CLAUDE_CODE_BILLING_HEADER_PREFIX: Final = "x-anthropic-billing-header:"
 _CLAUDE_CODE_BILLING_REQUIRED_KEYS: Final = frozenset({"cc_version", "cc_entrypoint"})
 _CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"[0-9]{1,8}")
@@ -244,6 +249,42 @@ def is_claude_model_target(custom_llm_provider: str | None, model: str) -> bool:
     return "claude" in model.lower() and is_claude_tool_target(custom_llm_provider, model)
 
 
+_SIGNED_MODEL_NAME_RE: Final = re.compile(rb"\x32([\x07-\x7f])(claude-[a-zA-Z0-9.@-]+)")
+
+
+def _decoded_signature(thinking_block: object) -> bytes | None:
+    signature: Final = message_field(thinking_block, "signature") or message_field(thinking_block, "data")
+    if not isinstance(signature, str):
+        return None
+    try:
+        return base64.b64decode(signature)
+    except ValueError:
+        return None
+
+
+def thinking_block_writer(thinking_block: object) -> str | None:
+    """
+    Claude signs a thinking block with a protobuf message whose field 6 is the
+    name of the model that wrote it, stored as a length byte then the name.
+    Newer models encrypt that part, so their blocks give ``None``.
+    """
+    signed: Final = _decoded_signature(thinking_block)
+    name: Final = None if signed is None else _SIGNED_MODEL_NAME_RE.search(signed)
+    return None if name is None else name[2][: name[1][0]].decode()
+
+
+_SIGNED_NARRATION_KIND: Final = b"\x42\x09narration"
+
+
+def is_narration_block(thinking_block: object) -> bool:
+    """
+    Field 8 of the signature is the kind of block. Claude 5.6 writes a
+    ``narration`` block straight after a ``thinking`` one, with no step between.
+    """
+    signed: Final = _decoded_signature(thinking_block)
+    return signed is not None and _SIGNED_NARRATION_KIND in signed
+
+
 _UNSIGNED_THINKING_DOMAINS: Final = (
     "deepseek.com",
     "minimax.io",
@@ -270,7 +311,7 @@ def verifies_claude_thinking_signatures(custom_llm_provider: str | None, model: 
     return upstream is None or not replays_unsigned_thinking(upstream)
 
 
-_ANY_MODEL_ANTHROPIC_PROTOCOL_ROUTES: Final = frozenset({"anthropic", "opencode_go"})
+_ANY_MODEL_ANTHROPIC_PROTOCOL_ROUTES: Final = frozenset({"anthropic", "opencode", "opencode_go"})
 
 
 def chat_target_keeps_unsigned_thinking(
@@ -1378,6 +1419,45 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return None
 
     @staticmethod
+    def is_catalog_model(model: str, custom_llm_provider: str) -> bool:
+        from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+        from litellm.utils import get_bundled_model_cost_map
+
+        bundled: Final = get_bundled_model_cost_map()
+        loaded: Final = GetModelCostMap.loaded_model_cost_map()
+        bare: Final = AnthropicModelInfo._model_map_lookup_candidates(model)
+        keys: Final = (*bare, *(AnthropicModelInfo._host_model_map_key(cand, custom_llm_provider) for cand in bare))
+        return any(key in bundled or key in loaded for key in keys)
+
+    @staticmethod
+    def states_effort_support(model: str, custom_llm_provider: str, litellm_params: object) -> bool:
+        from litellm.utils import deployment_model_info
+
+        deployment: Final = deployment_model_info(litellm_params) or {}
+        names: Final = tuple(dict.fromkeys((model, f"{custom_llm_provider}/{model}")))
+        return (
+            any(isinstance(deployment.get(key), bool) for key in EFFORT_CAPABILITY_KEYS)
+            or any(
+                AnthropicModelInfo._get_model_capability(name, key) is not None
+                for name, key in product(names, EFFORT_CAPABILITY_KEYS)
+            )
+            or any(
+                AnthropicModelInfo._get_provider_resolved_capability(model, key, custom_llm_provider) is not None
+                for key in EFFORT_CAPABILITY_KEYS
+            )
+        )
+
+    @staticmethod
+    def is_mapped_model(model: str) -> bool:
+        from litellm.utils import get_bundled_model_cost_map
+
+        bundled: Final = get_bundled_model_cost_map()
+        return any(
+            cand in litellm.model_cost or cand in bundled
+            for cand in AnthropicModelInfo._model_map_lookup_candidates(model)
+        )
+
+    @staticmethod
     def _get_exact_model_capability(model: str, key: str) -> bool | None:
         """Read boolean capability ``key`` from the exact model-map entry only.
 
@@ -2262,7 +2342,8 @@ def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, objec
     before the wildcard routes its name matches. Names the proxy router doesn't serve from an Anthropic deployment
     are returned as written, and so is a model id the model map lists under Anthropic unless a model group has
     exactly that name: an alias or a wildcard route never replaces it. A name that only looks like a Claude id is a
-    proxy name like any other.
+    proxy name like any other, and so is one written with a provider prefix, even when a deployment's
+    ``litellm_provider`` has put that prefixed name in the model map.
     """
     llm_router: Final = attribute_or_none(sys.modules.get("litellm.proxy.proxy_server"), "llm_router")
     if llm_router is None:
@@ -2278,7 +2359,7 @@ def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, objec
             lambda: _named_group_deployments(registry, advisor_model, request),
             lambda: _shared_deployments(registry, advisor_model, exact_name=True) if team_id is not None else (),
         )
-        if advisor_model in litellm.anthropic_models
+        if advisor_model in litellm.anthropic_models and declared_provider(advisor_model) is None
         else (
             lambda: _deployments_for_request(registry, advisor_model, request),
             lambda: registry.deployments(advisor_model, source="routing_groups"),
