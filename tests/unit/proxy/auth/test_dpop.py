@@ -1,3 +1,4 @@
+import asyncio
 import json
 import secrets
 import time
@@ -16,6 +17,7 @@ from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, UserAPIKey
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 from litellm.proxy.auth.dpop import DPOP_JKT_METADATA_KEY, access_token_hash, open_dpop_proof
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth, user_api_key_auth_websocket_for_model
+from litellm.proxy.common_utils.realtime_utils import mark_native_websocket_connection
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.proxy_server import hash_token
 from litellm.redis.stores.auth_cache import AuthObject
@@ -224,14 +226,17 @@ async def test_only_the_native_websocket_accepts_dpop_proofs_for_its_http_or_ws_
         send=send,
     )
 
+    async def authenticate_on_its_own_connection() -> UserAPIKeyAuth:
+        if fixed_model:
+            mark_native_websocket_connection()
+        return await user_api_key_auth_websocket_for_model(
+            websocket, "soniox-rt", fixed_model=fixed_model, close_on_auth_error=False
+        )
+
     if not accepted:
         with pytest.raises(HTTPException) as rejected:
-            await user_api_key_auth_websocket_for_model(
-                websocket, "soniox-rt", fixed_model=fixed_model, close_on_auth_error=False
-            )
+            await asyncio.create_task(authenticate_on_its_own_connection())
         assert rejected.value.status_code == 401
         return
-    authorized: Final = await user_api_key_auth_websocket_for_model(
-        websocket, "soniox-rt", fixed_model=fixed_model, close_on_auth_error=False
-    )
+    authorized: Final = await asyncio.create_task(authenticate_on_its_own_connection())
     assert authorized.api_key == token

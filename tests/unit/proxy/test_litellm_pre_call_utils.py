@@ -8,7 +8,8 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import Awaitable, Mapping, Sequence
+import contextvars
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -60,7 +61,7 @@ from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.fireworks_ai.common_utils import get_fireworks_session_id
 from litellm.proxy._types import AddTeamCallback, LitellmUserRoles, ProxyException, TeamCallbackMetadata, UserAPIKeyAuth
-from litellm.proxy.common_utils.realtime_utils import FIXED_MODEL_WEBSOCKET_SCOPE_KEY
+from litellm.proxy.common_utils.realtime_utils import mark_native_websocket_connection
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.litellm_pre_call_utils import (
     UNTRUSTED_REQUEST_HEADER_CONTROL_FIELDS,
@@ -15854,33 +15855,34 @@ async def test_add_litellm_data_to_request_keeps_a_team_credential_holding_a_ser
     assert updated["api_key"] == _SERVICE_KEY_TEXT
 
 
-def _soniox_path_request(*, fixed_model_websocket: bool) -> Request:
-    return Request(
-        {
-            "type": "http",
-            "method": "POST",
-            "path": "/soniox",
-            "headers": [],
-            FIXED_MODEL_WEBSOCKET_SCOPE_KEY: fixed_model_websocket,
-        }
-    )
+def _soniox_path_request() -> Request:
+    return Request({"type": "http", "method": "POST", "path": "/soniox", "headers": []})
+
+
+def _on_native_websocket(check: Callable[[], None]) -> None:
+    def marked() -> None:
+        mark_native_websocket_connection()
+        check()
+
+    contextvars.copy_context().run(marked)
 
 
 def test_missing_session_id_reject_leaves_an_operator_http_passthrough_on_the_soniox_path_alone() -> None:
     data: Final[dict[str, object]] = {"metadata": {}}
 
-    apply_missing_session_id_policy(
-        data, "metadata", {"missing_session_id": "reject"}, _soniox_path_request(fixed_model_websocket=False)
-    )
+    apply_missing_session_id_policy(data, "metadata", {"missing_session_id": "reject"}, _soniox_path_request())
 
     assert "litellm_session_id" not in data
 
 
 def test_missing_session_id_reject_still_refuses_the_soniox_websocket() -> None:
-    with pytest.raises(ProxyException):
-        apply_missing_session_id_policy(
-            {"metadata": {}}, "metadata", {"missing_session_id": "reject"}, _soniox_path_request(fixed_model_websocket=True)
-        )
+    def refuse() -> None:
+        with pytest.raises(ProxyException):
+            apply_missing_session_id_policy(
+                {"metadata": {}}, "metadata", {"missing_session_id": "reject"}, _soniox_path_request()
+            )
+
+    _on_native_websocket(refuse)
 
 
 def test_clean_headers_never_forwards_the_claude_code_connection_token():

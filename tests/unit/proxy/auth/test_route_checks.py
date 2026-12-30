@@ -2,6 +2,7 @@ import os
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime
+import contextvars
 from typing import Final
 from unittest.mock import MagicMock, patch
 from urllib.parse import urlencode
@@ -11,6 +12,7 @@ from fastapi import FastAPI, HTTPException, Request
 from starlette.routing import compile_path
 
 from litellm.llms.base_llm.managed_resources.utils import encode_unified_id
+from litellm.proxy.common_utils.realtime_utils import mark_native_websocket_connection
 from litellm.proxy._types import (
     LiteLLM_JWTAuth,
     LiteLLM_OrganizationMembershipTable,
@@ -5565,9 +5567,13 @@ def test_is_llm_api_route():
 
     all_llm_api_routes = llm_passthrough_router.routes
 
-    for route in all_llm_api_routes:
-        route_path = str(route.path)
-        assert RouteChecks.is_llm_api_route(route_path) is True
+    def classify_each_route_on_its_own_connection() -> None:
+        mark_native_websocket_connection()
+        for route in all_llm_api_routes:
+            route_path = str(route.path)
+            assert RouteChecks.is_llm_api_route(route_path) is True
+
+    contextvars.copy_context().run(classify_each_route_on_its_own_connection)
 
 
 def test_route_matches_pattern():

@@ -99,7 +99,6 @@ def request(
     pass_through_open: bool = False,
     from_custom_auth: bool = False,
 ) -> AuthRequest:
-    over_http: Final = method != "WEBSOCKET"
     return AuthRequest(
         route=route,
         method=method,
@@ -107,8 +106,8 @@ def request(
         model=model,
         end_user_id=end_user_id,
         team_header=team_header(headers),
-        is_llm_api_route=RouteChecks.is_llm_api_route(route=route, over_http=over_http),
-        runs_inference_checks=RouteChecks.runs_inference_checks(route=route, over_http=over_http),
+        is_llm_api_route=RouteChecks.is_llm_api_route(route=route),
+        runs_inference_checks=RouteChecks.runs_inference_checks(route=route),
         auth_enforced_pass_through=RouteChecks.is_auth_enforced_pass_through_route(
             route=route, method=method.upper() if isinstance(method, str) else None
         ),

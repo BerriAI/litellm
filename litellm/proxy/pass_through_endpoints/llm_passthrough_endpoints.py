@@ -189,6 +189,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
 )
 from litellm.proxy.common_utils.model_listing_utils import alias_map
 from litellm.proxy.common_utils.openai_error_payload import LITELLM_CALL_ID_HEADER
+from litellm.proxy.common_utils.realtime_utils import mark_native_websocket_connection
 from litellm.proxy.common_utils.registry_read_through import (
     VectorStoreIndexLookup,
     get_vector_store_with_read_through,
@@ -4868,6 +4869,7 @@ async def _soniox_default_group(
 async def soniox_user_api_key_auth(websocket: WebSocket) -> _SonioxAdmission:
     from litellm.proxy.proxy_server import current_general_settings, llm_router
 
+    mark_native_websocket_connection()
     requested: Final = websocket.query_params.get("model") or ""
     if not _soniox_is_single_model_group(requested):
         _soniox_refuse("expected a single Soniox model group")

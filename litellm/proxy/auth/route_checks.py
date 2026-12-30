@@ -24,7 +24,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
-from litellm.proxy.common_utils.realtime_utils import is_fixed_model_websocket
+from litellm.proxy.common_utils.realtime_utils import is_fixed_model_websocket, on_native_websocket_connection
 from litellm.rust_bridge._rust import (
     auth_allowed_routes_grant,
     auth_first_denied_route,
@@ -573,11 +573,11 @@ class RouteChecks:
         )
 
     @staticmethod
-    def runs_inference_checks(route: str, *, over_http: bool = False) -> bool:
-        return route in _QUEUED_INFERENCE_ROUTES or RouteChecks.is_llm_api_route(route=route, over_http=over_http)
+    def runs_inference_checks(route: str) -> bool:
+        return route in _QUEUED_INFERENCE_ROUTES or RouteChecks.is_llm_api_route(route=route)
 
     @staticmethod
-    def is_llm_api_route(route: str, *, over_http: bool = False) -> bool:
+    def is_llm_api_route(route: str) -> bool:
         """
         Helper to checks if provided route is an OpenAI route
 
@@ -611,7 +611,7 @@ class RouteChecks:
         if RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes.litellm_native_routes.value):
             return True
 
-        if not over_http and route in LiteLLMRoutes.native_websocket_routes.value:
+        if route in LiteLLMRoutes.native_websocket_routes.value and on_native_websocket_connection():
             return True
 
         # fuzzy match routes like "/v1/threads/thread_49EIN5QF32s4mH20M7GFKdlZ"

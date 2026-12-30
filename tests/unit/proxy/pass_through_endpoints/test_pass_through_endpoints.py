@@ -9447,7 +9447,7 @@ async def test_soniox_requires_a_single_requested_model_group(model: str) -> Non
     websocket: Final = _client_websocket(_pending_receive)
     websocket.query_params = {"model": model}
     with pytest.raises(WebSocketException, match="Specify one Soniox model group") as exc:
-        await soniox_user_api_key_auth(websocket)
+        await asyncio.create_task(soniox_user_api_key_auth(websocket))
     assert exc.value.code == 1008
 
 
