@@ -1255,8 +1255,21 @@ async def test_logged_body_masks_the_provider_keys_in_user_config_while_routing_
         "https://fn.example/api/run?code={secret}",
         "https://caller:{secret}@gw.example/v1",
         "https://{secret}@git.example/org/repo",
+        "https://bucket.s3.example/obj?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature={secret}",
+        "https://idp.example/callback#access_token={secret}&state=xyz",
+        "https://gw.example/v1?region=us;token={secret};mode=fast",
     ],
-    ids=["apikey_beside_other_params", "key", "sas_sig", "functions_code", "url_password", "token_as_user"],
+    ids=[
+        "apikey_beside_other_params",
+        "key",
+        "sas_sig",
+        "functions_code",
+        "url_password",
+        "token_as_user",
+        "presigned_signature",
+        "fragment_token",
+        "semicolon_separated",
+    ],
 )
 def test_logged_user_config_masks_a_credential_inside_any_url_and_keeps_the_rest_as_sent(url_template: str) -> None:
     secret: Final = uuid.uuid4().hex
@@ -1294,6 +1307,7 @@ def test_logged_user_config_masks_keys_under_apikey_and_camel_case_names_and_kee
         "extra_headers": {"apiKey": secrets["apiKey"]},
         "watsonx_credentials": {"accessToken": secrets["accessToken"]},
         "promptCacheKey": "session-7",
+        "accessMode": "read-only",
         "extra_body": {"response_format": {"type": "json_schema", "json_schema": {"name": "address", "schema": schema}}},
     }
     logged: Final = with_masked_user_config(
@@ -1302,6 +1316,7 @@ def test_logged_user_config_masks_keys_under_apikey_and_camel_case_names_and_kee
     logged_params: Final = logged["user_config"]["model_list"][0]["litellm_params"]
     assert sorted(name for name, value in secrets.items() if value in json.dumps(logged)) == []
     assert logged_params["promptCacheKey"] == "session-7"
+    assert logged_params["accessMode"] == "read-only"
     assert logged_params["extra_body"]["response_format"]["json_schema"]["schema"] == schema
 
 

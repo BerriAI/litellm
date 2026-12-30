@@ -3777,12 +3777,13 @@ class LiteLLMProxyRequestSetup:
 
 _USER_CONFIG_LOG_MASKER: Final = SensitiveDataMasker(
     non_sensitive_overrides=frozenset(
-        {"cost", "url", "endpoint", "type", "name", "limit", "cache", "groups", "params"}
+        {"cost", "url", "endpoint", "type", "name", "limit", "cache", "groups", "params", "mode"}
     ),
     extra_sensitive_patterns=frozenset({"apikey"}),
     split_camel_case=True,
 )
 _URL_QUERY_CREDENTIAL_NAMES: Final = frozenset({"sig", "signature", "code"})
+_URL_PARAM_SEPARATORS: Final = re.compile(r"([&;])")
 
 
 def with_masked_user_config(body: Mapping[str, object]) -> Mapping[str, object]:
@@ -3810,19 +3811,25 @@ def _masked_url_credentials(url: str) -> str:
         parts: Final = urlsplit(url)
     except ValueError:
         return _USER_CONFIG_LOG_MASKER.mask_value(url)
-    query: Final = "&".join(_masked_query_param(param) for param in parts.query.split("&"))
+    query: Final = _masked_url_params(parts.query)
+    fragment: Final = _masked_url_params(parts.fragment)
     netloc: Final = _masked_userinfo(parts.netloc)
-    if (query, netloc) == (parts.query, parts.netloc):
+    if (query, fragment, netloc) == (parts.query, parts.fragment, parts.netloc):
         return url
-    return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+    return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
 
 
-def _masked_query_param(param: str) -> str:
+def _masked_url_params(params: str) -> str:
+    return "".join(_masked_url_param(piece) for piece in _URL_PARAM_SEPARATORS.split(params))
+
+
+def _masked_url_param(param: str) -> str:
     name, separator, value = param.partition("=")
     if not separator:
         return param
     decoded_name: Final = unquote_plus(name)
-    if decoded_name.lower() in _URL_QUERY_CREDENTIAL_NAMES or _USER_CONFIG_LOG_MASKER.is_sensitive_key(decoded_name):
+    name_segments: Final = frozenset(decoded_name.lower().replace("-", "_").split("_"))
+    if name_segments & _URL_QUERY_CREDENTIAL_NAMES or _USER_CONFIG_LOG_MASKER.is_sensitive_key(decoded_name):
         return f"{name}={_USER_CONFIG_LOG_MASKER.mask_value(value)}"
     return param
 
