@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from litellm._logging import verbose_router_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, error_status_code
+from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call
 from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.router_strategy.emissary_router.client import COUNTED_FAILURES
 from litellm.router_strategy.emissary_router.config import EmissaryRouterConfig
@@ -69,7 +70,8 @@ def _deployment_id(litellm_params: Mapping[str, object]) -> str | None:
 class EmissaryUsageReporter(CustomLogger):
     """Reports the model that served an Emissary-routed request, and its usage, to Emissary, which
     keeps the first report per decision and charges its fee on it. The report is sent in the
-    background, so a slow Emissary never holds the request's later callbacks."""
+    background, so a slow Emissary never holds the request's later callbacks. A successful ``no-log``
+    request isn't reported, not even when ``no_log_mode: redact`` runs the callbacks for it."""
 
     def __init__(
         self,
@@ -91,7 +93,7 @@ class EmissaryUsageReporter(CustomLogger):
         try:
             litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or _NO_FIELDS
             decision: Final = self._decision(litellm_params)
-            if decision is None:
+            if decision is None or is_redacted_no_log_call(litellm_params):
                 return
             deployment: Final = _deployment_id(litellm_params)
             served: Final = self._group_of_deployment(deployment) if deployment is not None else None

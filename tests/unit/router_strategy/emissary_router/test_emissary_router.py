@@ -292,6 +292,23 @@ async def test_service_text_is_logged_only_with_message_logging_on(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("no_log_mode", "text_logged"), [("redact", False), ("skip", True)])
+async def test_service_text_is_not_logged_for_a_no_log_request_that_redact_mode_logs(
+    no_log_mode: str, text_logged: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    fake: Final = FakeClient(EmissaryCallFailure("invalid_router_config", 400, "quoted-text"))
+    kwargs: Final = {**request(), "proxy_server_request": {"body": {"no-log": True}}}
+
+    with caplog.at_level("DEBUG", logger=verbose_router_logger.name):
+        await hook(emissary(fake), kwargs)
+    logged: Final = "\n".join(record.getMessage() for record in caplog.records)
+
+    assert "status 400" in logged
+    assert ("quoted-text" in logged) is text_logged
+
+
+@pytest.mark.asyncio
 async def test_repeated_groups_are_picked_once() -> None:
     fake: Final = FakeClient(answer(SONNET, *([("sonnet", "claude-sonnet", "high")] * 500), HAIKU))
     router: Final = emissary(fake)

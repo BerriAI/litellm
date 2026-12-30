@@ -225,6 +225,22 @@ async def test_no_report_for_fallback_state_or_other_router(state: EmissaryRoute
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("client_body", "reports"), [({"no-log": True}, 0), ({}, 1)], ids=["no-log", "plain"])
+async def test_a_no_log_request_that_redact_mode_logs_is_not_reported(
+    client_body: dict[str, object], reports: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", "redact")
+    reporting: Final = harness()
+    params: Final = stamped(
+        route_state(OPUS, SONNET), model_info={"id": "dep-sonnet"}, proxy_server_request={"body": client_body}
+    )
+
+    await reporting.succeed({"litellm_params": params})
+
+    assert len(reporting.client.reports) == reports
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reason", ["http_5xx", "timeout", "connection_error"])
 async def test_retries_on_5xx_then_gives_up_without_raising(reason: EmissaryFallbackReason) -> None:
     reporting: Final = harness(FakeClient(*(EmissaryCallFailure(reason, 503),) * 3))
