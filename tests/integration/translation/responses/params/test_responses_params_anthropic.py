@@ -99,6 +99,9 @@ CLAUDE_OPUS_5_5_PARAM_CONTRACTS: Final[Mapping[str, AnthropicParamContract]] = {
         },
         litellm_response=_RESPONSE_WEATHER_TOOLS,
     ),
+    "previous_response_id": AnthropicParamContract(
+        litellm_response={"previous_response_id": "resp_synthetic_previous_response"}
+    ),
     "reasoning": AnthropicParamContract(
         provider_request={"output_config": {"effort": "low"}},
         litellm_response={"reasoning": {"effort": "low", "summary": "auto"}},
@@ -169,8 +172,6 @@ CLAUDE_OPUS_5_5_PARAM_CONTRACTS: Final[Mapping[str, AnthropicParamContract]] = {
 KNOWN_BUGS: Final[Mapping[str, str]] = {
     "conversation": "`conversation` is forwarded to Anthropic unchanged as a top-level field the Messages request "
     "does not define, with or without drop_params",
-    "previous_response_id": "a `previous_response_id` that matches no stored response is echoed back on a 200 while "
-    "Anthropic receives none of the earlier turns",
     "background": "`background: true` is ignored, so the caller waits for a completed response with or without "
     "drop_params",
     "background_options": "`background_options` is ignored together with `background`, so the caller waits for a "
@@ -265,6 +266,39 @@ def test_json_schema_text_format_without_verbosity_reaches_anthropic(
                 },
             },
         ),
+        gateway,
+        provider,
+    )
+
+
+@pytest.mark.parametrize("drop_params", DROP_PARAMS_SETTINGS, ids=lambda value: f"drop_params-{value}")
+def test_unknown_previous_response_id_without_resent_history_is_refused(
+    drop_params: bool | None, gateway: Gateway, provider: SharedProvider
+) -> None:
+    refused: Final = Refused(
+        {
+            "error": {
+                "message": "litellm.BadRequestError: Previous response with id 'resp_synthetic_previous_response' not "
+                "found. LiteLLM rebuilds this model's conversation from the LiteLLM proxy's spend logs, so the id must "
+                "be a response this proxy served and already logged, with a database, `disable_spend_logs` left off, "
+                "and `store_prompts_in_spend_logs: true` in general_settings and not turned off in the key's or team's "
+                "metadata.\n\nLiteLLM: model group 'anthropic/claude-opus-5-5' failed with the error above. No "
+                "fallback was attempted.",
+                "type": "invalid_request_error",
+                "param": "previous_response_id",
+                "code": "400",
+                "provider_specific_fields": {"code": "previous_response_not_found"},
+            }
+        }
+    )
+    assert_param_contract(
+        replace(
+            CLAUDE_OPUS_5_5_TEST_CASE,
+            litellm_request={**CLAUDE_OPUS_5_5_TEST_CASE.litellm_request, "input": "Say hello."},
+        ),
+        "previous_response_id",
+        ParamContract(drop_params_off=refused, drop_params_on=refused),
+        drop_params,
         gateway,
         provider,
     )
