@@ -11,6 +11,7 @@ from litellm.llms.replicate.chat.handler import async_completion
 from litellm.llms.replicate.chat.handler import completion as replicate_completion
 from litellm.llms.replicate.chat.transformation import ReplicateConfig
 from litellm.llms.replicate.common_utils import ReplicateError
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 
 
@@ -400,3 +401,77 @@ def test_map_openai_params_renames_openai_params_to_replicate_inputs(model: str,
         "top_p": 0.9,
         "stop_sequences": ["\n"],
     }
+
+
+_LLAMA: Final = "meta/meta-llama-3-70b-instruct"
+_PROMPT_ONLY_PARAMS: Final = [
+    {"tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]},
+    {"tool_choice": "auto"},
+    {"functions": [{"name": "get_weather", "parameters": {"type": "object"}}]},
+    {"function_call": "auto"},
+]
+
+
+@pytest.mark.parametrize("params", _PROMPT_ONLY_PARAMS)
+def test_replicate_tool_calling_param_it_cannot_send_is_a_400_without_drop_params(params: dict[str, object]) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError):
+        litellm.utils.get_optional_params(model=_LLAMA, custom_llm_provider="replicate", **params)
+
+
+@pytest.mark.parametrize("params", _PROMPT_ONLY_PARAMS)
+def test_replicate_tool_calling_param_it_cannot_send_is_dropped_with_drop_params(params: dict[str, object]) -> None:
+    mapped: Final = litellm.utils.get_optional_params(
+        model=_LLAMA, custom_llm_provider="replicate", drop_params=True, **params
+    )
+
+    assert not mapped.keys() & params.keys()
+
+
+def test_replicate_seed_reaches_the_prediction_input() -> None:
+    optional_params: Final = litellm.utils.get_optional_params(model=_LLAMA, custom_llm_provider="replicate", seed=7)
+
+    request: Final = ReplicateConfig().transform_request(
+        model=_LLAMA,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={key: value for key, value in optional_params.items() if key != "stream"},
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["input"]["seed"] == 7
+
+
+_SPOKEN_QUESTION: Final = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What does the audio say?"},
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
+            },
+        ],
+    }
+]
+_TEXT_ONLY: Final = [{"role": "user", "content": [_SPOKEN_QUESTION[0]["content"][0]]}]
+
+
+def test_transform_response_estimated_usage_leaves_out_the_audio_it_never_sends():
+    def prompt_tokens(messages: list[AllMessageValues]) -> int:
+        return (
+            ReplicateConfig()
+            .transform_response(
+                model="acme/echo-model",
+                raw_response=httpx.Response(200, json={"status": "succeeded", "output": "Hello"}),
+                model_response=ModelResponse(),
+                logging_obj=Mock(),
+                request_data={"input": {"prompt": "What does the audio say?"}},
+                messages=messages,
+                optional_params={},
+                litellm_params={},
+                encoding=None,
+            )
+            .usage.prompt_tokens
+        )
+
+    assert prompt_tokens(_SPOKEN_QUESTION) == prompt_tokens(_TEXT_ONLY)

@@ -9,6 +9,7 @@ from litellm.proxy.db.proxy_worker_heartbeat import (
     DEREGISTER_SQL,
     PROXY_WORKER_LIVENESS_WINDOW_SECONDS,
     PRUNE_SQL,
+    SHIPPED_NEWEST_MIGRATION,
     STALE_ROW_RETENTION_SECONDS,
     ProxyWorkerHeartbeat,
     count_live_proxy_workers,
@@ -30,7 +31,13 @@ async def test_beat_upserts_own_row_then_prunes_stale_rows():
     heartbeat = ProxyWorkerHeartbeat(prisma_client=prisma, worker_id="worker-1")
     await heartbeat.beat()
     calls = prisma.db.execute_raw.call_args_list
-    assert calls[0].args == (BEAT_SQL, "worker-1", heartbeat.hostname)
+    assert calls[0].args == (
+        BEAT_SQL,
+        "worker-1",
+        heartbeat.hostname,
+        SHIPPED_NEWEST_MIGRATION,
+        PROXY_WORKER_LIVENESS_WINDOW_SECONDS,
+    )
     assert calls[1].args == (PRUNE_SQL, STALE_ROW_RETENTION_SECONDS)
 
 

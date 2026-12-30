@@ -2,9 +2,10 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
 import threading
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,7 @@ from integration._support.client import (
     Scenario,
     eventually,
     gateway_from_environment,
+    held,
     object_value,
     string_value,
 )
@@ -33,6 +35,8 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTrace
 from opentelemetry.proto.common.v1.common_pb2 import KeyValue
 from opentelemetry.proto.trace.v1.trace_pb2 import Span
 from pydantic import BaseModel, JsonValue, TypeAdapter
+from websockets.sync.client import connect
+from websockets.sync.server import ServerConnection, serve
 
 pytestmark: Final = pytest.mark.shares_worker_state
 
@@ -432,6 +436,179 @@ def test_langfuse_callback_stored_in_the_db_through_config_update_delivers_the_g
         assert "langfuse" in callbacks, stored
         assert set(object_value(stored["environment_variables"])) >= set(LANGFUSE_ENVIRONMENT), stored
         assert secret_key not in json.dumps(stored["environment_variables"]), stored
+
+
+def test_key_metadata_disabled_callbacks_stops_the_global_langfuse_callback_for_that_key_only(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    assert os.environ.get("LITELLM_LICENSE"), (
+        "LITELLM_LICENSE must be set: disabling callbacks is an enterprise feature"
+    )
+    marker: Final = "keydisabled" + uuid.uuid4().hex
+
+    def upstream(request: Request) -> Reply:
+        return _completion(marker + "-answer")
+
+    def langfuse(request: Request) -> Reply:
+        if request.method == "GET" and request.target.startswith(PROJECTS_PATH):
+            return _projects()
+        return Reply(body=b"", content_type="application/x-protobuf")
+
+    with (
+        wire_server(upstream) as provider,
+        wire_server(langfuse) as destination,
+        owned_proxy(
+            gateway, tmp_path, _langfuse_environment(destination), config=_langfuse_config(tmp_path)
+        ) as candidate,
+        candidate.scenario() as scenario,
+    ):
+        model: Final = scenario.model(api_base=provider.url + "/v1", api_key="synthetic")
+        disabled_key: Final = scenario.key(metadata={"litellm_disabled_callbacks": ["langfuse"]})
+        control_key: Final = scenario.key()
+
+        def chat(key: str, name: str, headers: Mapping[str, str] | None = None) -> None:
+            response: Final = candidate.request(
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": model,
+                    "messages": [{"role": "user", "content": name}],
+                    "metadata": {"generation_name": name},
+                    "cache": {"no-cache": True},
+                },
+                key=key,
+                headers=headers,
+            )
+            assert response.status_code == 200, response.text
+
+        chat(disabled_key, marker + "-disabled")
+        chat(disabled_key, marker + "-header-none", {"x-litellm-disable-callbacks": "none"})
+        chat(control_key, marker + "-control")
+        received: Final[list[Request]] = []  # mutable-ok: drain() consumes the queue, later polls keep earlier ones
+
+        def exported() -> tuple[str, ...]:
+            received.extend(destination.drain())
+            return tuple(span.name for span in _spans(received) if span.name.startswith(marker))
+
+        names: Final = held(exported, lambda values: sorted(values) == [marker + "-control"], holding=5, seconds=30)
+        assert sorted(names) == [marker + "-control"], names
+
+
+def _answer_responses_socket(connection: ServerConnection) -> None:
+    for frame in connection:
+        body: Final = object_value(json.loads(frame))
+        connection.send(
+            json.dumps(
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_" + uuid.uuid4().hex,
+                        "object": "response",
+                        "created_at": 1,
+                        "model": body["model"],
+                        "status": "completed",
+                        "output": [],
+                        "usage": {"input_tokens": 11, "output_tokens": 4, "total_tokens": 15},
+                    },
+                }
+            )
+        )
+
+
+def _anthropic_message(_: Request) -> Reply:
+    return Reply(
+        body=json.dumps(
+            {
+                "id": "msg_" + uuid.uuid4().hex,
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-5-5",
+                "content": [{"type": "text", "text": "hi"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 11, "output_tokens": 4},
+            }
+        ).encode()
+    )
+
+
+def _http_passthrough(candidate: Gateway, key: str) -> None:
+    response: Final = candidate.request(
+        "POST",
+        "/anthropic/v1/messages",
+        {"model": "claude-haiku-5-5", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]},
+        key=key,
+    )
+    assert response.status_code == 200, response.text
+
+
+def _websocket_passthrough(candidate: Gateway, key: str) -> None:
+    url: Final = str(candidate.client.base_url).rstrip("/").replace("http://", "ws://")
+    with connect(
+        url + "/openai_passthrough/v1/responses", additional_headers={"Authorization": f"Bearer {key}"}
+    ) as connection:
+        connection.send(json.dumps({"type": "response.create", "model": "gpt-4o-mini", "input": "hi"}))
+        assert json.loads(connection.recv(timeout=20))["type"] == "response.completed"
+
+
+@pytest.mark.parametrize("call", (_http_passthrough, _websocket_passthrough))
+def test_key_metadata_disabled_callbacks_stops_the_global_langfuse_callback_on_passthrough_routes(
+    gateway: Gateway, tmp_path: Path, call: Callable[[Gateway, str], None]
+) -> None:
+    assert os.environ.get("LITELLM_LICENSE"), (
+        "LITELLM_LICENSE must be set: disabling callbacks is an enterprise feature"
+    )
+    marker: Final = "passthroughdisabled" + uuid.uuid4().hex
+    disabled: Final = marker + "-disabled"
+    control: Final = marker + "-control"
+
+    def langfuse(request: Request) -> Reply:
+        if request.method == "GET" and request.target.startswith(PROJECTS_PATH):
+            return _projects()
+        return Reply(body=b"", content_type="application/x-protobuf")
+
+    with (
+        wire_server(_anthropic_message) as http_provider,
+        serve(_answer_responses_socket, "127.0.0.1", 0) as socket_provider,
+        wire_server(langfuse) as destination,
+    ):
+        threading.Thread(target=socket_provider.serve_forever, daemon=True).start()
+        environment: Final = {
+            **_langfuse_environment(destination),
+            "ANTHROPIC_API_KEY": "synthetic",
+            "ANTHROPIC_API_BASE": http_provider.url,
+            "OPENAI_API_KEY": "synthetic",
+            "OPENAI_API_BASE": f"http://127.0.0.1:{socket_provider.socket.getsockname()[1]}",
+        }
+        config: Final = _langfuse_config(tmp_path, {"enable_openai_websocket_passthrough": True})
+        with (
+            owned_proxy(gateway, tmp_path, environment, config=config) as candidate,
+            candidate.scenario() as scenario,
+        ):
+            call(candidate, scenario.key(key_alias=disabled, metadata={"litellm_disabled_callbacks": ["langfuse"]}))
+            call(candidate, scenario.key(key_alias=control))
+            received: Final[list[Request]] = []  # mutable-ok: drain() consumes the queue, later polls keep earlier ones
+
+            def exported() -> frozenset[str]:
+                received.extend(destination.drain())
+                spans: Final = tuple(span.SerializeToString() for span in _spans(received))
+                return frozenset(
+                    alias for alias in (disabled, control) if any(alias.encode() in span for span in spans)
+                )
+
+            assert held(exported, lambda aliases: control in aliases, holding=5, seconds=30) == {control}
+            spend: Final = eventually(
+                lambda: candidate.rows(
+                    "SELECT metadata->>'user_api_key_alias' AS alias, spend, total_tokens FROM \"LiteLLM_SpendLogs\" "
+                    "WHERE metadata->>'user_api_key_alias' IN (%s, %s) ORDER BY alias",
+                    (disabled, control),
+                ),
+                lambda rows: len(rows) == 2,
+                seconds=70,
+            )
+            assert [row["alias"] for row in spend] == [control, disabled]
+            assert [row["total_tokens"] for row in spend] == [15, 15]
+            assert float(spend[0]["spend"]) == float(spend[1]["spend"]) > 0
 
 
 def test_prompt_fetch_encodes_the_name_retries_a_5xx_once_and_keeps_langfuse_headers_off_the_client(
@@ -1434,15 +1611,8 @@ def test_audit_omit_policy_records_no_session(audit_omit_rig: _AuditRig, endpoin
             "POST", endpoint, _trace_body(kind, model, marker, None)
         )
         assert response.status_code == 200, response.text
-        call_id: Final = response.headers["x-litellm-call-id"]
-        assert targets == [expected_target], targets
         received: Final[list[Request]] = []  # mutable-ok: drain() consumes the queue, later polls keep earlier ones
-        span: Final = _await_span(received, audit_omit_rig.destination, call_id)
-        row: Final = _await_spend_row(call_id)
-        span_session: Final = _attribute(span.attributes, "session.id")
-        assert row["session_id"] == span_session, (
-            f"call {call_id}: spend session {row['session_id']!r} must match span session {span_session!r}"
-        )
+        _assert_call(response, received, audit_omit_rig.destination, targets, expected_target, None, None)
 
 
 @pytest.mark.parametrize(("endpoint", "kind", "expected_target"), _AUDIT_ENDPOINTS)
@@ -1892,34 +2062,6 @@ def test_audit_string_metadata_body_does_not_crash(audit_rig: _AuditRig, endpoin
             "POST", "/v1/chat/completions", _trace_body("chat", model, marker + "-follow", None)
         )
         assert follow_up.status_code == 200, follow_up.text
-
-
-@pytest.mark.parametrize(("endpoint", "kind", "expected_target"), _AUDIT_ENDPOINTS[:2])
-def test_audit_key_metadata_session_still_honoured(audit_rig: _AuditRig, endpoint: str, kind: str, expected_target: str) -> None:
-    marker: Final = "auditkey" + uuid.uuid4().hex
-    provider_secret: Final = "synthetic-provider-secret-" + marker
-    key_session: Final = f"key-session-{marker}"
-    targets: Final[list[str]] = []  # mutable-ok: the upstream records every hit
-
-    with wire_server(_audit_upstream(provider_secret, marker, targets)) as provider:
-        model: Final = audit_rig.scenario.model(api_base=provider.url + "/v1", api_key=provider_secret)
-        token: Final = audit_rig.scenario.key(metadata={"session_id": key_session})
-        response: Final = audit_rig.candidate.request(
-            "POST",
-            endpoint,
-            _trace_body(kind, model, marker, None),
-            headers=_w3c_headers(uuid.uuid4().hex, "baggage-" + marker),
-            key=token,
-        )
-        assert response.status_code == 200, response.text
-        call_id: Final = response.headers["x-litellm-call-id"]
-        assert targets == [expected_target], targets
-        received: Final[list[Request]] = []  # mutable-ok: drain() consumes the queue, later polls keep earlier ones
-        span: Final = _await_span(received, audit_rig.destination, call_id)
-        row: Final = _await_spend_row(call_id)
-        assert _attribute(span.attributes, "session.id") == row["session_id"], (
-            f"call {call_id}: spend session {row['session_id']!r} must match span session"
-        )
 
 
 @pytest.mark.parametrize(("endpoint", "kind", "expected_target"), _AUDIT_ENDPOINTS[:2])

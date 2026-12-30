@@ -1,8 +1,7 @@
-import React, { useEffect, useState } from "react";
+import React from "react";
 import { useTranslation } from "react-i18next";
-import { Guardrail } from "./types";
-import { getGuardrailsList } from "../networking";
 import { MultiSelect } from "@/components/shared/MultiSelect";
+import { useGuardrailList } from "@/app/(dashboard)/hooks/guardrails/useGuardrailList";
 
 interface GuardrailSelectorProps {
   onChange: (selectedGuardrails: string[]) => void;
@@ -14,28 +13,7 @@ interface GuardrailSelectorProps {
 
 const GuardrailSelector: React.FC<GuardrailSelectorProps> = ({ onChange, value, className, accessToken, disabled }) => {
   const { t } = useTranslation();
-  const [guardrails, setGuardrails] = useState<Guardrail[]>([]);
-  const [loading, setLoading] = useState(false);
-
-  useEffect(() => {
-    const fetchGuardrails = async () => {
-      if (!accessToken) return;
-
-      setLoading(true);
-      try {
-        const response = await getGuardrailsList(accessToken);
-        if (response.guardrails) {
-          setGuardrails(response.guardrails);
-        }
-      } catch (error) {
-        console.error("Error fetching guardrails:", error);
-      } finally {
-        setLoading(false);
-      }
-    };
-
-    fetchGuardrails();
-  }, [accessToken]);
+  const { guardrails, loading } = useGuardrailList(accessToken);
 
   const handleGuardrailChange = (selectedValues: string[]) => {
     onChange(selectedValues);

@@ -9,7 +9,9 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 use futures_util::{StreamExt, stream::BoxStream};
 use litellm_cost::adjust::Margin;
-use litellm_cost::candidates::{AdjustFacts, CallIdentity, Named, PricingTable, TokenCall, priced};
+use litellm_cost::candidates::{
+    AdjustFacts, CallIdentity, Named, PricingTable, TokenCall, price_token_call,
+};
 use litellm_cost::query::TokenUsage;
 use litellm_cost::receipt::Receipt;
 use litellm_framer::sse::{SseCodec, SseEvent};
@@ -21,7 +23,7 @@ use tokio_util::codec::Decoder;
 
 use crate::Error;
 use crate::interrupted::{Output, OutputCount, Recount};
-use crate::usage::{Metered, UsageContext, metered};
+use crate::usage::{Metered, UsageContext, meter_usage};
 
 /// The deployment facts Python's `Logging.response_cost_calculator` prices a call with, sent by the host with the call.
 /// A host sends none for a call Python prices another way (custom pricing, a pricing provider override), and the route
@@ -106,7 +108,7 @@ pub fn price_call<T: PricingTable + ?Sized>(
     call: &PricedCall,
     at: jiff::Timestamp,
 ) -> Option<Receipt> {
-    priced(table, call.token_call(at), None::<fn(&str) -> T::Row>)
+    price_token_call(table, call.token_call(at), None::<fn(&str) -> T::Row>)
 }
 
 /// The quantities a call is priced on. A `free` call costs nothing at all, the operator's fixed margin included
@@ -174,7 +176,7 @@ impl CallPricing {
         }
     }
 
-    fn priced(&self, billed: Billed, response_model: Option<String>) -> Option<PricedCost> {
+    fn price_metered(&self, billed: Billed, response_model: Option<String>) -> Option<PricedCost> {
         let Billed { metered, free } = billed;
         let service_tier = billable_tier(
             self.requested_tier.as_deref(),
@@ -207,7 +209,7 @@ impl CallPricing {
 
     /// The billed quantities of `usage` on an answer that stopped as `stop` says
     fn billed(&self, usage: &MessagesUsage, stop: &Stop, context: UsageContext) -> Option<Billed> {
-        let metered = metered(usage, context).ok()?;
+        let metered = meter_usage(usage, context).ok()?;
         let output_tokens = metered.usage.output.text + metered.usage.reasoning;
         let attempts = usage.iterations.as_deref().map_or(0, <[_]>::len);
         if self.provider == "anthropic" && attempts <= 1 && stop.is_unbilled_refusal(output_tokens)
@@ -237,7 +239,7 @@ impl CallPricing {
             .clone()
             .and_then(|usage| serde_json::from_value::<MessagesUsage>(usage).ok())
             .and_then(|usage| self.billed(&usage, &stop, self.context()))
-            .and_then(|metered| self.priced(metered, Some(message.model.clone())))
+            .and_then(|metered| self.price_metered(metered, Some(message.model.clone())))
             .map_or(Cost::Deferred, |priced| Cost::Priced(Box::new(priced)))
     }
 
@@ -506,17 +508,26 @@ impl StreamWatch {
     }
 
     fn merge(&mut self, usage: Option<Map<String, Value>>) {
-        self.usage.extend(usage.into_iter().flatten());
+        const PROMPT_COUNTS: [&str; 3] = [
+            "input_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+        ];
+        self.usage
+            .extend(usage.into_iter().flatten().filter(|(name, count)| {
+                !count.is_null()
+                    && !(count.as_u64() == Some(0) && PROMPT_COUNTS.contains(&name.as_str()))
+            }));
     }
 
     /// Prices the stream's merged usage at its `message_stop`, which a caller may stop reading at, or else where the
     /// stream ends. Python's assembled stream response drops the usage's `service_tier`, so the served tier never reaches
     /// its price and the request alone decides it
     fn settle(&mut self) {
-        if !self.delta_last || self.meter.settled().is_some() {
+        if !self.delta_last || self.meter.settled_cost().is_some() {
             return;
         }
-        if let Some(priced) = self.priced(self.usage.clone()) {
+        if let Some(priced) = self.price_stream_usage(self.usage.clone()) {
             self.meter.settle(priced);
         }
     }
@@ -525,13 +536,13 @@ impl StreamWatch {
     /// it: `message_start`'s input and cache tokens, with the output it generated counted the way `Output::tokens` says.
     /// One whose `message_delta` already came, and was followed by more content, keeps that reported output
     fn settle_interrupted(&mut self) {
-        if self.delta_last || self.failed || !self.read || self.meter.settled().is_some() {
+        if self.delta_last || self.failed || !self.read || self.meter.settled_cost().is_some() {
             return;
         }
         let output = match &self.recounting {
             Recounting::Off => return,
             Recounting::Reported => {
-                if let Some(priced) = self.priced(self.usage.clone()) {
+                if let Some(priced) = self.price_stream_usage(self.usage.clone()) {
                     self.meter.settle(priced);
                 }
                 return;
@@ -551,13 +562,13 @@ impl StreamWatch {
             .map(|(key, value)| (key.clone(), value.clone()))
             .chain([("output_tokens".to_owned(), Value::from(output_tokens))])
             .collect();
-        if let Some(priced) = self.priced(usage) {
+        if let Some(priced) = self.price_stream_usage(usage) {
             self.meter.settle(priced);
         }
     }
 
     /// The price of the stream's `usage`, with the output tokens it was priced at
-    fn priced(&self, usage: Map<String, Value>) -> Option<PricedCost> {
+    fn price_stream_usage(&self, usage: Map<String, Value>) -> Option<PricedCost> {
         let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
         let priced = serde_json::from_value::<MessagesUsage>(Value::Object(usage))
             .ok()
@@ -566,7 +577,7 @@ impl StreamWatch {
                     .billed(&usage, &self.stop, self.pricing.context())
             })
             .and_then(|billed| {
-                self.pricing.priced(
+                self.pricing.price_metered(
                     Billed {
                         metered: Metered {
                             served_tier: None,
@@ -638,7 +649,7 @@ impl StreamWatch {
             .billed(&read, &stop, UsageContext::default())
             .and_then(|metered| {
                 self.pricing
-                    .priced(metered, Some(self.pricing.request_model.clone()))
+                    .price_metered(metered, Some(self.pricing.request_model.clone()))
             })?;
         let cost = serde_json::Number::from_f64(priced.receipt.total)?;
         let usage: Map<String, Value> = usage
@@ -856,7 +867,7 @@ mod tests {
 
         assert_eq!(delivered.concat(), sse.as_bytes());
         let Some(expected) = case.expected else {
-            assert_eq!(meter.settled(), None);
+            assert_eq!(meter.settled_cost(), None);
             return;
         };
         let [call]: [PricedCall; 1] = recording.calls().try_into().unwrap();
@@ -867,7 +878,7 @@ mod tests {
         );
         assert_eq!(call.service_tier, None);
         assert_eq!(
-            meter.settled().unwrap().receipt.total,
+            meter.settled_cost().unwrap().receipt.total,
             total(&expected.usage)
         );
     }
@@ -1065,7 +1076,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(meter.settled().unwrap().receipt.total > 0.0, billed);
+        assert_eq!(meter.settled_cost().unwrap().receipt.total > 0.0, billed);
         let injected: Value = delivered
             .iter()
             .map(|frame| std::str::from_utf8(frame).unwrap())
@@ -1091,7 +1102,7 @@ mod tests {
 
     fn opus(inject_stream_cost: bool) -> Arc<CallPricing> {
         Arc::new(CallPricing::new(
-            Arc::new(Bundled(litellm_model_catalog::CostMap::bundled())),
+            Arc::new(Bundled(litellm_model_catalog::CostMap::from_bundled())),
             PricingIdentity::default(),
             "anthropic".into(),
             MODEL.into(),
@@ -1212,7 +1223,7 @@ mod tests {
         )
         .await;
 
-        let total = meter.settled().map(|priced| priced.receipt.total);
+        let total = meter.settled_cost().map(|priced| priced.receipt.total);
         assert!(
             total.is_some_and(|total| (total - python).abs() < 1e-12),
             "{total:?} != {python}"
@@ -1389,7 +1400,7 @@ mod tests {
 
         assert!(read.last().unwrap().starts_with(b"event: message_stop"));
         assert_eq!(
-            meter.settled().map(|priced| priced.receipt.total),
+            meter.settled_cost().map(|priced| priced.receipt.total),
             Some(total(&case.expected.unwrap().usage))
         );
         assert_eq!(recording.calls().len(), 1);
@@ -1414,7 +1425,7 @@ mod tests {
                 .await;
 
         assert!(delivered.last().unwrap().is_err());
-        assert_eq!(meter.settled(), None);
+        assert_eq!(meter.settled_cost(), None);
         assert!(recording.calls().is_empty());
     }
 
@@ -1440,10 +1451,14 @@ mod tests {
     }
 
     const STARTED: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":2}}}\n\n";
+    const STARTED_CACHED: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude\",\"usage\":{\"input_tokens\":1000,\"cache_creation_input_tokens\":300,\"cache_read_input_tokens\":7000,\"output_tokens\":2}}}\n\n";
     const TEXT_BLOCK: &str = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
     const HELLO: &str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n";
     const WORLD: &str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" world\"}}\n\n";
     const FINAL_USAGE: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":50}}\n\n";
+    const NULLED_FINAL_USAGE: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":null,\"cache_creation_input_tokens\":null,\"cache_read_input_tokens\":null,\"server_tool_use\":null,\"output_tokens\":50}}\n\n";
+    const ZEROED_FINAL_USAGE: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":0,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"server_tool_use\":null,\"output_tokens\":50}}\n\n";
+    const NO_OUTPUT_FINAL_USAGE: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":0}}\n\n";
     const STOPPED: &str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
     const PING: &str = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
     const OVERLOADED: &str = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n";
@@ -1480,7 +1495,7 @@ mod tests {
             .await;
         drop(delivered);
         meter
-            .settled()
+            .settled_cost()
             .map(|priced| (priced.receipt.total, priced.output_tokens))
     }
 
@@ -1507,6 +1522,36 @@ mod tests {
     #[case::ended_by_its_provider_after_content(frames(&WHOLE[..4]), usize::MAX, Some((1_022e-6, Some(11))))]
     #[case::dropped_after_its_final_usage_before_message_stop(frames(&WHOLE), 5, Some((1_100e-6, Some(50))))]
     #[case::read_to_its_end(frames(&WHOLE), usize::MAX, Some((1_100e-6, Some(50))))]
+    #[case::final_usage_nulling_the_counts_message_start_reported(
+        frames(&[STARTED, TEXT_BLOCK, HELLO, WORLD, NULLED_FINAL_USAGE, STOPPED]),
+        usize::MAX,
+        Some((1_100e-6, Some(50)))
+    )]
+    #[case::final_usage_zeroing_the_counts_message_start_reported(
+        frames(&[STARTED, TEXT_BLOCK, HELLO, WORLD, ZEROED_FINAL_USAGE, STOPPED]),
+        usize::MAX,
+        Some((1_100e-6, Some(50)))
+    )]
+    #[case::final_usage_omitting_the_cache_counts_message_start_reported(
+        frames(&[STARTED_CACHED, TEXT_BLOCK, HELLO, WORLD, FINAL_USAGE, STOPPED]),
+        usize::MAX,
+        Some((8_400e-6, Some(50)))
+    )]
+    #[case::final_usage_nulling_the_cache_counts_message_start_reported(
+        frames(&[STARTED_CACHED, TEXT_BLOCK, HELLO, WORLD, NULLED_FINAL_USAGE, STOPPED]),
+        usize::MAX,
+        Some((8_400e-6, Some(50)))
+    )]
+    #[case::final_usage_zeroing_the_cache_counts_message_start_reported(
+        frames(&[STARTED_CACHED, TEXT_BLOCK, HELLO, WORLD, ZEROED_FINAL_USAGE, STOPPED]),
+        usize::MAX,
+        Some((8_400e-6, Some(50)))
+    )]
+    #[case::final_usage_reporting_no_output_replaces_the_placeholder(
+        frames(&[STARTED, NO_OUTPUT_FINAL_USAGE, STOPPED]),
+        usize::MAX,
+        Some((1_000e-6, Some(0)))
+    )]
     #[case::more_content_after_its_final_usage_keeps_the_reported_output(
         frames(&[STARTED, TEXT_BLOCK, HELLO, FINAL_USAGE, WORLD]),
         usize::MAX,

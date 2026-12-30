@@ -103,7 +103,7 @@ async fn unsupported_providers_fail_before_transport(
         )
         .await;
 
-    assert!(matches!(result, Err(ref error) if error.declined().is_some()));
+    assert!(matches!(result, Err(ref error) if error.as_declined().is_some()));
     assert!(received(&upstream).await.is_empty());
 }
 
@@ -146,7 +146,7 @@ async fn http_responses_share_execution_and_hooks(call: ResponsesCall, #[case] h
         ..call
     });
     let response = if hosted {
-        let HostedCompletion::Complete(response) = litellm_host_native::in_process::run_hosted(
+        let HostedCompletion::Complete(response) = litellm_host_rust::in_process::run_hosted(
             responses_route(no_secrets())
                 .machine(host.request().unwrap(), Some(host.events.0.sender.clone())),
             host.runtime(),
@@ -209,7 +209,7 @@ async fn streaming_keeps_headers_and_bytes_and_finishes_after_consumption(
     });
     let (headers, bytes) = if hosted {
         assert_eq!(
-            litellm_host_native::in_process::run_hosted(
+            litellm_host_rust::in_process::run_hosted(
                 responses_route(no_secrets())
                     .machine(host.request().unwrap(), Some(host.events.0.sender.clone())),
                 host.runtime(),
@@ -411,7 +411,7 @@ async fn route_tracing_covers_native_and_hosted_outcomes(
         .logger()
         .instrument(async {
             if hosted {
-                litellm_host_native::in_process::run_hosted(
+                litellm_host_rust::in_process::run_hosted(
                     route
                         .clone()
                         .machine(host.request().unwrap(), Some(host.events.0.sender.clone())),
@@ -577,7 +577,7 @@ async fn websocket_operations_trace_outcomes_without_capturing_frames_or_credent
                 .send_text("private-frame-sentinel".into())
                 .await
                 .expect_err("a closed connection sends nothing");
-            assert!(!error.dispatched(), "{error:?}");
+            assert!(!error.may_have_reached_provider(), "{error:?}");
         })
         .await;
     server.await.unwrap();

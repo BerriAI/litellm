@@ -6,8 +6,8 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from litellm.redis.stores.router_session_pins import RouterSessionPinStore
-from litellm.rust_bridge._native import NativeRouterSessionPins
+from litellm.rust_bridge._rust import RouterSessionPins
 
 
 def memory_pins(clock: Callable[[], float] | None = None) -> RouterSessionPinStore:
-    return RouterSessionPinStore(NativeRouterSessionPins(None, clock))
+    return RouterSessionPinStore(RouterSessionPins(None, clock))

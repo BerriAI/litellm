@@ -49,7 +49,7 @@ pub enum TeamRead<R> {
 }
 
 impl<R> TeamRead<R> {
-    pub fn found(self) -> Option<Team<R>> {
+    pub fn into_team(self) -> Option<Team<R>> {
         match self {
             Self::Found(team) => Some(team),
             Self::Absent | Self::Unreadable => None,
@@ -57,7 +57,7 @@ impl<R> TeamRead<R> {
     }
 
     pub fn or_not_found(self, team_id: &str) -> Result<Team<R>, TeamDenial> {
-        self.found().ok_or_else(|| TeamDenial::TeamNotFound {
+        self.into_team().ok_or_else(|| TeamDenial::TeamNotFound {
             team_id: team_id.to_owned(),
         })
     }
@@ -120,7 +120,7 @@ async fn check_team<H: AuthHost>(
     model: Option<&str>,
     eligibility: &TeamEligibility<'_>,
 ) -> Result<Verdict<TeamRow<H>>, Error> {
-    let Some(team) = host.team(team_id, false).await?.found() else {
+    let Some(team) = host.team(team_id, false).await?.into_team() else {
         return Ok(Verdict::Unresolved);
     };
     if team.models.is_none() {
@@ -128,9 +128,9 @@ async fn check_team<H: AuthHost>(
     }
     let has_model = match model {
         None => true,
-        Some(model) => match host.team_model_access(&team.row, model).await {
-            Err(Error::HostDeclined) => return Err(Error::HostDeclined),
-            answer => answer == Ok(ModelAccess::Allowed),
+        Some(model) => match host.check_team_model_access(&team.row, model).await {
+            Err(Error::NeedsPython) => return Err(Error::NeedsPython),
+            access => access == Ok(ModelAccess::Allowed),
         },
     };
     Ok(match eligibility.verdict(&team.passthrough, has_model) {
@@ -199,8 +199,26 @@ pub(crate) async fn select_team<H: AuthHost>(
             },
         }
         .into()),
+        None if !any_resolved
+            && settings.enforce_team_based_model_access
+            && !settings.team_claim_fallback =>
+        {
+            Err(TeamDenial::NoTeamsInToken.into())
+        }
         _ => Ok(None),
     }
+}
+
+/// The team `specific_team` resolved the token's own claim to.
+#[derive(Debug, PartialEq)]
+pub enum SpecificTeam<T> {
+    Found(T),
+    /// The token names no team, or `team_claim_fallback` defers one that does not exist or, without
+    /// `team_id_upsert`, could not be read.
+    Unresolved,
+    /// `team_claim_fallback` defers a team `team_id_upsert` could not read or create, so the request
+    /// is denied unless the user's own team stands in for it.
+    Unreadable(String),
 }
 
 /// `find_and_validate_specific_team_id`
@@ -209,25 +227,30 @@ pub async fn specific_team<H: AuthHost>(
     claims: TeamClaims<'_>,
     upsert: bool,
     settings: TeamSettings,
-) -> Result<Option<HostTeam<H>>, Error> {
+) -> Result<SpecificTeam<HostTeam<H>>, Error> {
     let team_alias = claims.team_alias.filter(|text| !text.is_empty());
     let team_id = claims
         .team_id
         .filter(|text| !text.is_empty())
         .filter(|_| team_alias.is_none() || claims.has_team_id_claim);
     if let Some(team_id) = team_id {
-        return match host.team(team_id, upsert).await?.found() {
-            Some(team) => Ok(Some(team)),
-            None if settings.team_claim_fallback => Ok(None),
-            None => Err(TeamDenial::TeamNotFound {
+        return match host.team(team_id, upsert).await? {
+            TeamRead::Found(team) => Ok(SpecificTeam::Found(team)),
+            TeamRead::Unreadable if settings.team_claim_fallback && upsert => {
+                Ok(SpecificTeam::Unreadable(team_id.to_owned()))
+            }
+            TeamRead::Absent | TeamRead::Unreadable if settings.team_claim_fallback => {
+                Ok(SpecificTeam::Unresolved)
+            }
+            TeamRead::Absent | TeamRead::Unreadable => Err(TeamDenial::TeamNotFound {
                 team_id: team_id.to_owned(),
             }
             .into()),
         };
     }
     if let Some(alias) = team_alias {
-        return match host.team_by_alias(alias).await? {
-            AliasRead::Found(team) => Ok(Some(team)),
+        return match host.find_team_by_alias(alias).await? {
+            AliasRead::Found(team) => Ok(SpecificTeam::Found(team)),
             AliasRead::Absent => Err(TeamDenial::TeamAliasNotFound {
                 alias: alias.to_owned(),
             }
@@ -246,11 +269,11 @@ pub async fn specific_team<H: AuthHost>(
         }
         .into());
     }
-    Ok(None)
+    Ok(SpecificTeam::Unresolved)
 }
 
 async fn team_id_by_alias(host: &impl AuthHost, alias: &str) -> Result<Option<String>, Error> {
-    Ok(match host.team_by_alias(alias).await? {
+    Ok(match host.find_team_by_alias(alias).await? {
         AliasRead::Found(team) => Some(team.team_id),
         AliasRead::Absent | AliasRead::Ambiguous | AliasRead::NoDb => None,
     })
@@ -306,7 +329,7 @@ pub async fn load_header_team<H: AuthHost>(
     let read = host
         .team(&header_team.team_id, upsert && !header_team.provisional)
         .await?;
-    match read.found() {
+    match read.into_team() {
         Some(team) => Ok(team),
         None if header_team.provisional => Err(TeamDenial::HeaderTeamNotMember {
             header_value: header_team.header_value.clone(),
@@ -333,7 +356,10 @@ pub async fn admin_header_team<H: AuthHost>(
     if !runs_inference_checks {
         return Ok(None);
     }
-    let read = host.team(header_value, upsert).await.map(TeamRead::found);
+    let read = host
+        .team(header_value, upsert)
+        .await
+        .map(TeamRead::into_team);
     Error::absent_unless_declined(read)
 }
 
@@ -363,7 +389,7 @@ pub async fn single_team_fallback<H: AuthHost>(
     let [team_id] = user_team_ids else {
         return Ok(None);
     };
-    let Some(team) = host.team(team_id, upsert).await?.found() else {
+    let Some(team) = host.team(team_id, upsert).await?.into_team() else {
         return Ok(None);
     };
     join(host, user_id, team).await.map(Some)
@@ -386,7 +412,7 @@ pub(crate) async fn db_team_fallback<H: AuthHost>(
     let mut any_resolved = false;
     let mut fallback = None;
     for team_id in user_team_ids {
-        let Some(team) = host.team(team_id, upsert).await?.found() else {
+        let Some(team) = host.team(team_id, upsert).await?.into_team() else {
             continue;
         };
         any_resolved = true;
@@ -394,7 +420,7 @@ pub(crate) async fn db_team_fallback<H: AuthHost>(
             fallback = Some(team.clone());
         }
         if let Some(model) = model
-            && host.team_model_access(&team.row, model).await? == ModelAccess::Denied
+            && host.check_team_model_access(&team.row, model).await? == ModelAccess::Denied
         {
             continue;
         }
@@ -427,6 +453,9 @@ pub(crate) struct ClaimedTeam<H: AuthHost> {
     pub(crate) header_team: Option<HeaderTeam>,
     /// The token names no team, so one of the user's DB teams is picked later.
     pub(crate) db_fallback: bool,
+    /// The claimed team `team_claim_fallback` deferred because `team_id_upsert` could not read or
+    /// create it.
+    pub(crate) unreadable_claim: Option<String>,
     /// The teams a managed agent's delegation may act for.
     pub(crate) scope: Option<BTreeSet<String>>,
 }
@@ -460,10 +489,10 @@ pub(crate) async fn claimed_team<H: AuthHost>(
     let header_db_fallback = settings.config.fallback_to_db_teams && rbac_team_id.is_none();
     let header_team = header_team(host, request.team_header, &team_ids, header_db_fallback).await?;
 
-    let (team_id, team) = match &header_team {
+    let (team_id, team, unreadable_claim) = match &header_team {
         Some(header_team) => {
             let loaded = load_header_team(host, header_team, team_id_upsert).await?;
-            (Some(header_team.team_id.clone()), Some(loaded))
+            (Some(header_team.team_id.clone()), Some(loaded), None)
         }
         None if rbac_team_id.is_none() && !db_fallback => {
             let team_claims = TeamClaims {
@@ -481,10 +510,13 @@ pub(crate) async fn claimed_team<H: AuthHost>(
                     .as_ref()
                     .map(ClaimPath::as_str),
             };
-            let found = specific_team(host, team_claims, team_id_upsert, team_settings).await?;
-            (found.as_ref().map(|team| team.team_id.clone()), found)
+            match specific_team(host, team_claims, team_id_upsert, team_settings).await? {
+                SpecificTeam::Found(team) => (Some(team.team_id.clone()), Some(team), None),
+                SpecificTeam::Unresolved => (None, None, None),
+                SpecificTeam::Unreadable(team_id) => (None, None, Some(team_id)),
+            }
         }
-        None => (rbac_team_id, None),
+        None => (rbac_team_id, None, None),
     };
     let (team_id, team) = match team_id {
         None => {
@@ -510,13 +542,14 @@ pub(crate) async fn claimed_team<H: AuthHost>(
         team,
         header_team,
         db_fallback,
+        unreadable_claim,
         scope,
     })
 }
 
 /// The team a request acts for: the one a managed agent's grant selected, read from the
 /// database, else the one the token claimed.
-pub(crate) async fn selected<H: AuthHost>(
+pub(crate) async fn select_acting_team<H: AuthHost>(
     host: &H,
     granting_team: Option<String>,
     claimed: &ClaimedTeam<H>,
@@ -524,7 +557,7 @@ pub(crate) async fn selected<H: AuthHost>(
     let team_id = granting_team.or_else(|| claimed.team_id.clone());
     let team = match team_id.as_deref() {
         Some(id) if team_id != claimed.team_id => {
-            Some(host.granting_team(id).await?.or_not_found(id)?)
+            Some(host.find_granting_team(id).await?.or_not_found(id)?)
         }
         _ => claimed.team.clone(),
     };
@@ -590,6 +623,14 @@ mod tests {
 
     fn id<R>(team: Option<Team<R>>) -> Option<String> {
         team.map(|team| team.team_id)
+    }
+
+    fn specific_id<R>(found: SpecificTeam<Team<R>>) -> SpecificTeam<String> {
+        match found {
+            SpecificTeam::Found(team) => SpecificTeam::Found(team.team_id),
+            SpecificTeam::Unresolved => SpecificTeam::Unresolved,
+            SpecificTeam::Unreadable(team_id) => SpecificTeam::Unreadable(team_id),
+        }
     }
 
     fn joined_id(joined: Option<Joined<Labels>>) -> Option<String> {
@@ -682,7 +723,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::claimed(&["a"], Err(Error::HostDeclined))]
+    #[case::claimed(&["a"], Err(Error::NeedsPython))]
     #[case::none_claimed(&[], Ok(None))]
     #[tokio::test]
     async fn a_model_the_host_has_not_read_declines_only_a_token_that_claims_teams(
@@ -708,7 +749,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::listed(&["b"], Err(Error::HostDeclined))]
+    #[case::listed(&["b"], Err(Error::NeedsPython))]
     #[case::none_listed(&[], Ok(None))]
     #[tokio::test]
     async fn db_fallback_declines_a_model_the_host_has_not_read_only_with_teams_to_pick_from(
@@ -750,17 +791,17 @@ mod tests {
     }
 
     #[rstest]
-    #[case::declined(Error::HostDeclined, Err(Error::HostDeclined))]
+    #[case::declined(Error::NeedsPython, Err(Error::NeedsPython))]
     #[case::failed(Error::HostFailed, Ok(Some("a".to_owned())))]
     #[tokio::test]
     async fn only_a_declined_model_answer_ends_the_selection(
         enforced: TeamSettings,
-        #[case] answer: Error,
+        #[case] failure: Error,
         #[case] expected: Result<Option<String>, Error>,
     ) {
         let host = ScriptedHost {
             teams: HashMap::from([("a", granted("a"))]),
-            failing: HashMap::from([("team_model_access", answer)]),
+            failing: HashMap::from([("team_model_access", failure)]),
             ..ScriptedHost::default()
         };
         assert_eq!(
@@ -859,6 +900,33 @@ mod tests {
     }
 
     #[rstest]
+    #[case::enforced(None, true, false, Err(TeamDenial::NoTeamsInToken.into()))]
+    #[case::empty_model(Some(""), true, false, Err(TeamDenial::NoTeamsInToken.into()))]
+    #[case::claim_fallback(None, true, true, Ok(None))]
+    #[case::not_enforced(None, false, false, Ok(None))]
+    #[tokio::test]
+    async fn unresolved_team_without_a_model_respects_enforcement_and_fallback(
+        #[case] model: Option<&str>,
+        #[case] enforce_team_based_model_access: bool,
+        #[case] team_claim_fallback: bool,
+        #[case] expected: Result<Option<String>, Error>,
+    ) {
+        let host = ScriptedHost {
+            teams: HashMap::from([("a", Ok(TeamRead::Absent))]),
+            ..ScriptedHost::default()
+        };
+        let settings = TeamSettings {
+            enforce_team_based_model_access,
+            team_claim_fallback,
+            ..TeamSettings::default()
+        };
+        assert_eq!(
+            select(&host, &["a"], model, false, settings).await,
+            expected
+        );
+    }
+
+    #[rstest]
     #[case::no_model(None)]
     #[case::empty_model(Some(""))]
     #[tokio::test]
@@ -896,12 +964,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::claimed_id(claims(Some("a"), true, None), Ok(Some("a".to_owned())), &["team a upsert"])]
-    #[case::claimed_id_beats_alias(claims(Some("a"), true, Some("eng")), Ok(Some("a".to_owned())), &["team a upsert"])]
-    #[case::alias_beats_default_id(claims(Some("default"), false, Some("eng")), Ok(Some("t-eng".to_owned())), &["alias eng"])]
-    #[case::default_id_without_alias(claims(Some("a"), false, None), Ok(Some("a".to_owned())), &["team a upsert"])]
-    #[case::empty_alias_keeps_default_id(claims(Some("a"), false, Some("")), Ok(Some("a".to_owned())), &["team a upsert"])]
-    #[case::empty_id_falls_to_alias(claims(Some(""), true, Some("eng")), Ok(Some("t-eng".to_owned())), &["alias eng"])]
+    #[case::claimed_id(claims(Some("a"), true, None), Ok(SpecificTeam::Found("a".to_owned())), &["team a upsert"])]
+    #[case::claimed_id_beats_alias(claims(Some("a"), true, Some("eng")), Ok(SpecificTeam::Found("a".to_owned())), &["team a upsert"])]
+    #[case::alias_beats_default_id(claims(Some("default"), false, Some("eng")), Ok(SpecificTeam::Found("t-eng".to_owned())), &["alias eng"])]
+    #[case::default_id_without_alias(claims(Some("a"), false, None), Ok(SpecificTeam::Found("a".to_owned())), &["team a upsert"])]
+    #[case::empty_alias_keeps_default_id(claims(Some("a"), false, Some("")), Ok(SpecificTeam::Found("a".to_owned())), &["team a upsert"])]
+    #[case::empty_id_falls_to_alias(claims(Some(""), true, Some("eng")), Ok(SpecificTeam::Found("t-eng".to_owned())), &["alias eng"])]
     #[case::unknown_alias(
         claims(None, false, Some("ops")),
         Err(TeamDenial::TeamAliasNotFound { alias: "ops".to_owned() }),
@@ -937,11 +1005,11 @@ mod tests {
         }),
         &[]
     )]
-    #[case::nothing_configured(TeamClaims::default(), Ok(None), &[])]
+    #[case::nothing_configured(TeamClaims::default(), Ok(SpecificTeam::Unresolved), &[])]
     #[tokio::test]
     async fn specific_team_resolves_id_then_alias(
         #[case] claims: TeamClaims<'static>,
-        #[case] expected: Result<Option<String>, TeamDenial>,
+        #[case] expected: Result<SpecificTeam<String>, TeamDenial>,
         #[case] calls: &[&str],
     ) {
         let host = ScriptedHost {
@@ -956,29 +1024,60 @@ mod tests {
         assert_eq!(
             specific_team(&host, claims, true, TeamSettings::default())
                 .await
-                .map(id),
+                .map(specific_id),
             expected.map_err(Error::from)
         );
         assert_eq!(host.calls(), calls);
     }
 
     #[rstest]
-    #[case::absent_with_fallback(Ok(TeamRead::Absent), true, Ok(None))]
-    #[case::unreadable_with_fallback(Ok(TeamRead::Unreadable), true, Ok(None))]
+    #[case::absent_with_fallback(
+        Ok(TeamRead::Absent),
+        true,
+        false,
+        Ok(SpecificTeam::Unresolved),
+        "team x"
+    )]
+    #[case::absent_with_fallback_and_upsert(
+        Ok(TeamRead::Absent),
+        true,
+        true,
+        Ok(SpecificTeam::Unresolved),
+        "team x upsert"
+    )]
+    #[case::unreadable_with_fallback(
+        Ok(TeamRead::Unreadable),
+        true,
+        false,
+        Ok(SpecificTeam::Unresolved),
+        "team x"
+    )]
+    #[case::unreadable_with_fallback_and_upsert(
+        Ok(TeamRead::Unreadable), true, true,
+        Ok(SpecificTeam::Unreadable("x".to_owned())), "team x upsert"
+    )]
     #[case::absent_without_fallback(
-        Ok(TeamRead::Absent), false,
-        Err(Error::from(TeamDenial::TeamNotFound { team_id: "x".to_owned() }))
+        Ok(TeamRead::Absent), false, false,
+        Err(Error::from(TeamDenial::TeamNotFound { team_id: "x".to_owned() })), "team x"
     )]
     #[case::unreadable_without_fallback(
-        Ok(TeamRead::Unreadable), false,
-        Err(Error::from(TeamDenial::TeamNotFound { team_id: "x".to_owned() }))
+        Ok(TeamRead::Unreadable), false, true,
+        Err(Error::from(TeamDenial::TeamNotFound { team_id: "x".to_owned() })), "team x upsert"
     )]
-    #[case::host_error_with_fallback(Err(Error::HostFailed), true, Err(Error::HostFailed))]
+    #[case::host_error_with_fallback(
+        Err(Error::HostFailed),
+        true,
+        true,
+        Err(Error::HostFailed),
+        "team x upsert"
+    )]
     #[tokio::test]
     async fn specific_team_claim_that_does_not_load(
         #[case] team: Result<TeamRead<String>, Error>,
         #[case] team_claim_fallback: bool,
-        #[case] expected: Result<Option<String>, Error>,
+        #[case] upsert: bool,
+        #[case] expected: Result<SpecificTeam<String>, Error>,
+        #[case] call: &str,
     ) {
         let host = ScriptedHost {
             teams: HashMap::from([("x", team)]),
@@ -989,12 +1088,17 @@ mod tests {
             ..TeamSettings::default()
         };
         assert_eq!(
-            specific_team(&host, claims(Some("x"), true, Some("eng")), false, settings)
-                .await
-                .map(id),
+            specific_team(
+                &host,
+                claims(Some("x"), true, Some("eng")),
+                upsert,
+                settings
+            )
+            .await
+            .map(specific_id),
             expected
         );
-        assert_eq!(host.calls(), ["team x"]);
+        assert_eq!(host.calls(), [call]);
     }
 
     fn header_host() -> ScriptedHost {
@@ -1121,7 +1225,7 @@ mod tests {
     #[case::absent(Some("x"), true, Ok(None), &["team x upsert"])]
     #[case::unreadable(Some("u"), true, Ok(None), &["team u upsert"])]
     #[case::lookup_fails(Some("down"), true, Ok(None), &["team down upsert"])]
-    #[case::declined(Some("held"), true, Err(Error::HostDeclined), &["team held upsert"])]
+    #[case::declined(Some("held"), true, Err(Error::NeedsPython), &["team held upsert"])]
     #[tokio::test]
     async fn attaches_an_admin_header_team(
         #[case] header_value: Option<&str>,
@@ -1134,7 +1238,7 @@ mod tests {
                 ("a", found("a")),
                 ("u", Ok(TeamRead::Unreadable)),
                 ("down", Err(Error::HostFailed)),
-                ("held", Err(Error::HostDeclined)),
+                ("held", Err(Error::NeedsPython)),
             ]),
             ..ScriptedHost::default()
         };

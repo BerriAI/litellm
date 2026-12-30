@@ -156,9 +156,21 @@ pub enum TokenError {
     SubjectNotString,
     #[error("JWT ID must be a string")]
     JtiNotString,
+    #[error("Token type (typ) {0:?} is not a JWT-SVID's, which is JWT or JOSE")]
+    NotAnSvidType(String),
+    #[error("Subject (sub) is not a SPIFFE ID")]
+    SubjectNotSpiffeId,
+    #[error("Subject (sub) is not in the issuer's SPIFFE trust domain")]
+    ForeignTrustDomain,
     /// `_get_decode_options`' `ValueError`, for an issuer with neither audience nor opt-out.
     #[error("audience must be provided unless disable_audience_validation=True")]
     AudienceRequired,
+    #[error("audience must be provided for an issuer with spiffe_trust_domain")]
+    SvidAudienceRequired,
+    #[error(
+        "Issuer (iss) matches no configured SPIFFE issuer, so its SPIFFE ID (sub) cannot be trusted"
+    )]
+    SpiffeIssuerNotMatched,
 }
 
 /// Why the selected JWK cannot check the token's signature (`PyJWK` and `prepare_key`).
@@ -176,7 +188,15 @@ pub enum KeyError {
     Malformed { reason: String },
     #[error("{algorithm} keys cannot be verified by the gateway")]
     Unverifiable { algorithm: &'static str },
+    #[error("RSA key is {bits} bits, and FIPS mode accepts only an even number of bits")]
+    OddRsaKeySize { bits: usize },
 }
+
+/// Why `install_crypto_provider` failed: a JWT crypto provider other than the FIPS module's was installed first, so
+/// JWT signatures would be verified outside the module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("another JWT crypto provider was installed before the FIPS module's")]
+pub struct OtherJwtCryptoProvider;
 
 /// The URLs a kid was looked up in, as `NoMatchingJWTPublicKeyError` names them.
 #[derive(Clone, Debug, PartialEq, Eq)]

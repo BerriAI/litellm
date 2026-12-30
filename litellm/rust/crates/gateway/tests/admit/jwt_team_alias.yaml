@@ -1,5 +1,5 @@
-# A JWT naming its team by alias has the team read natively by that alias. The one team with it
-# is found, and its caller is served. A team that holds a budget is not native, and an alias no
+# A JWT naming its team by alias has the team read in Rust by that alias. The one team with it
+# is found, and its caller is served. A team that holds a budget needs Python, and an alias no
 # team or two teams hold is the core's to refuse.
 enterprise: true
 

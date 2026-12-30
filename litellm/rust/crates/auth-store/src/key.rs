@@ -37,23 +37,23 @@ impl KeyDatabase {
     /// The key whose hash is `hash` with nothing nested, or `None` when no key has it. A hash
     /// rotated away from a key within its grace period answers with the active key. One query,
     /// so a host bounds it alone and reads the object permission under a bound of its own.
-    pub async fn key(&self, hash: &KeyHash, side: Side) -> Result<Option<KeyEntry>, Error> {
+    pub async fn find_key(&self, hash: &KeyHash, side: Side) -> Result<Option<KeyEntry>, Error> {
         let Some(found) = self.keys.find(hash.as_str(), side).await? else {
             return Ok(None);
         };
         key_entry(found.view(), None, found.last_refreshed_at).map(Some)
     }
 
-    /// [`Self::key`] with the object permission it points at, for a host with no bound of its
+    /// [`Self::find_key`] with the object permission it points at, for a host with no bound of its
     /// own to put between the two reads. A permission row that is gone leaves `object_permission`
     /// empty on either side, for the caller to refuse.
     pub async fn read(&self, hash: &KeyHash, side: Side) -> Result<Option<KeyEntry>, Error> {
-        let Some(key) = self.key(hash, side).await? else {
+        let Some(key) = self.find_key(hash, side).await? else {
             return Ok(None);
         };
         let object_permission = self
             .object_permissions
-            .nested(key.object_permission_id.as_deref(), side)
+            .find_object_permission(key.object_permission_id.as_deref(), side)
             .await?;
         Ok(Some(KeyEntry {
             object_permission,
@@ -106,6 +106,7 @@ fn key_entry(
         budget_reset_at,
         allowed_cache_controls,
         allowed_routes,
+        allowed_ips,
         key_type,
         access_group_ids,
         model_spend,
@@ -175,6 +176,7 @@ fn key_entry(
         budget_reset_at: time("budget_reset_at", *budget_reset_at)?,
         allowed_cache_controls: Some(allowed_cache_controls.clone().unwrap_or_default()),
         allowed_routes: Some(allowed_routes.clone().unwrap_or_default()),
+        allowed_ips: allowed_ips.clone(),
         key_type: key_type.clone(),
         permissions: column("permissions", permissions)?,
         model_spend: column("model_spend", model_spend)?,

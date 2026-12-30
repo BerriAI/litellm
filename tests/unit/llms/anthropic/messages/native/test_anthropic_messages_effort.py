@@ -1,5 +1,9 @@
+import logging
+from typing import Final
+
 import pytest
 
+import litellm
 from litellm.constants import (
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET,
@@ -14,6 +18,7 @@ from litellm.llms.openai_like.json_loader import SimpleProviderConfig
 from litellm.llms.openai_like.messages.transformation import (
     JSONProviderAnthropicMessagesConfig,
 )
+from litellm.types.router import GenericLiteLLMParams
 
 
 def _claude_code_payload(effort="medium", max_tokens=8192, **output_config_extra):
@@ -334,3 +339,231 @@ def test_reasoning_effort_budget_capped_for_openai_like_messages_upstream():
 
     assert result["thinking"] == {"type": "enabled", "budget_tokens": 3999}
     assert result["max_tokens"] == 4000
+
+
+CLEAR_THINKING_EDIT: Final = {"type": "clear_thinking_20251015", "keep": "all"}
+CLEAR_TOOL_USES_EDIT: Final = {"type": "clear_tool_uses_20250919"}
+
+
+@pytest.mark.parametrize(
+    ("model", "params", "keeps_thinking"),
+    [
+        pytest.param("claude-sonnet-4-5", {"reasoning_effort": "none"}, False, id="reasoning-effort-none"),
+        pytest.param("claude-haiku-4-5", {"reasoning_effort": "high"}, True, id="reasoning-effort-high"),
+        pytest.param(
+            "claude-haiku-4-5",
+            {"max_tokens": 1024, "reasoning_effort": "high"},
+            False,
+            id="reasoning-effort-budget-cannot-fit",
+        ),
+        pytest.param(
+            "claude-haiku-4-5",
+            {"max_tokens": 1024, "reasoning_effort": "high", "thinking": {"type": "enabled", "budget_tokens": 1000}},
+            True,
+            id="caller-thinking-kept-when-budget-cannot-fit",
+        ),
+        pytest.param("claude-opus-4-5", _claude_code_payload(effort="high"), False, id="effort-model-drops-adaptive"),
+        pytest.param("claude-sonnet-4-6", _claude_code_payload(effort="high"), True, id="adaptive-model"),
+        pytest.param("claude-3-5-haiku-latest", _claude_code_payload(), False, id="non-reasoning-model"),
+        pytest.param("claude-haiku-4-5", _claude_code_payload(), True, id="legacy-thinking-model"),
+        pytest.param(
+            "claude-opus-4-8", {"reasoning_effort": "none"}, False, id="adaptive-model-without-default-thinking"
+        ),
+    ],
+)
+def test_clear_thinking_edit_dropped_exactly_when_thinking_is(
+    model: str, params: dict[str, object], keeps_thinking: bool
+) -> None:
+    result: Final = _transform(
+        model,
+        {
+            "max_tokens": 8192,
+            **params,
+            "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+        },
+        GenericLiteLLMParams(drop_params=True),
+    )
+
+    assert ("thinking" in result) is keeps_thinking
+    expected_edits: Final = [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT] if keeps_thinking else [CLEAR_TOOL_USES_EDIT]
+    assert result["context_management"] == {"edits": expected_edits}
+
+
+@pytest.mark.parametrize(
+    ("model", "keeps_edit"),
+    [
+        pytest.param("claude-fable-5", True, id="always-on"),
+        pytest.param("claude-sonnet-5", False, id="default-thinking"),
+        pytest.param("claude-opus-5", False, id="default-thinking-opus"),
+        pytest.param("claude-haiku-5-5", False, id="default-thinking-haiku"),
+        pytest.param("claude-sonnet-5-1", False, id="unmapped-claude-5-minor"),
+        pytest.param("claude-opus-5-2-20270101", False, id="unmapped-dated-claude-5-minor"),
+    ],
+)
+def test_reasoning_effort_none_keeps_clear_thinking_edit_exactly_when_the_model_still_thinks(
+    model: str, keeps_edit: bool
+) -> None:
+    result: Final = _transform(
+        model,
+        {"max_tokens": 8192, "reasoning_effort": "none", "context_management": {"edits": [CLEAR_THINKING_EDIT]}},
+        GenericLiteLLMParams(drop_params=True),
+    )
+
+    assert (result.get("thinking") == {"type": "disabled"}) is not keeps_edit
+    assert result.get("context_management") == ({"edits": [CLEAR_THINKING_EDIT]} if keeps_edit else None)
+
+
+@pytest.mark.parametrize(
+    ("global_drop_params", "litellm_params"),
+    [
+        pytest.param(False, GenericLiteLLMParams(drop_params=True), id="request-drop-params"),
+        pytest.param(True, GenericLiteLLMParams(), id="global-drop-params"),
+    ],
+)
+@pytest.mark.parametrize(
+    "params",
+    [
+        pytest.param({"reasoning_effort": "none"}, id="reasoning-effort-none"),
+        pytest.param({"thinking": {"type": "disabled"}}, id="disabled-thinking"),
+    ],
+)
+def test_between_tools_thinking_drops_clear_thinking_edit_with_drop_params(
+    params: dict[str, object],
+    global_drop_params: bool,
+    litellm_params: GenericLiteLLMParams,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", global_drop_params)
+    result: Final = _transform(
+        "claude-sonnet-5-5",
+        {"max_tokens": 8192, **params, "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]}},
+        litellm_params,
+    )
+
+    assert result["thinking"] == {"type": "between_tools"}
+    assert result["context_management"] == {"edits": [CLEAR_TOOL_USES_EDIT]}
+
+
+@pytest.mark.parametrize(
+    ("model", "params"),
+    [
+        pytest.param("claude-sonnet-4-5", {"reasoning_effort": "none"}, id="reasoning-effort-none"),
+        pytest.param("claude-sonnet-5", {"reasoning_effort": "none"}, id="reasoning-effort-none-disables-thinking"),
+        pytest.param("claude-sonnet-5-5", {"reasoning_effort": "none"}, id="reasoning-effort-none-to-between-tools"),
+        pytest.param("claude-sonnet-5-5", {"thinking": {"type": "disabled"}}, id="disabled-thinking-to-between-tools"),
+        pytest.param("claude-haiku-4-5", {"thinking": {"type": "disabled"}}, id="disabled-thinking"),
+    ],
+)
+def test_client_turning_thinking_off_keeps_clear_thinking_edit_without_drop_params(
+    model: str, params: dict[str, object]
+) -> None:
+    result: Final = _transform(
+        model,
+        {"max_tokens": 8192, **params, "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]}},
+    )
+
+    assert result["context_management"] == {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]}
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param("claude-haiku-4-5", id="optional-thinking"),
+        pytest.param("claude-sonnet-5", id="default-thinking"),
+    ],
+)
+def test_client_disabled_thinking_drops_clear_thinking_edit_with_drop_params(model: str) -> None:
+    result: Final = _transform(
+        model,
+        {
+            "max_tokens": 8192,
+            "thinking": {"type": "disabled"},
+            "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+        },
+        GenericLiteLLMParams(drop_params=True),
+    )
+
+    assert result["thinking"] == {"type": "disabled"}
+    assert result["context_management"] == {"edits": [CLEAR_TOOL_USES_EDIT]}
+
+
+@pytest.mark.parametrize(
+    ("model", "thinking_params", "suggests_the_flag"),
+    [
+        pytest.param(
+            "claude-sonnet-4-6",
+            {"thinking": {"type": "adaptive"}, "reasoning_effort": "none"},
+            False,
+            id="effort-none-turns-thinking-off",
+        ),
+        pytest.param(
+            "claude-3-5-haiku-latest",
+            {"thinking": {"type": "adaptive"}},
+            True,
+            id="litellm-drops-unsupported-thinking",
+        ),
+    ],
+)
+def test_clear_thinking_removal_warning_suggests_thinking_on_by_default_only_without_an_effort(
+    model: str,
+    thinking_params: dict[str, object],
+    suggests_the_flag: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        result: Final = _transform(
+            model,
+            {
+                "max_tokens": 8192,
+                **thinking_params,
+                "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+            },
+        )
+
+    removals: Final = tuple(
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("litellm removed the clear_thinking")
+    )
+    assert result["context_management"] == {"edits": [CLEAR_TOOL_USES_EDIT]}
+    assert len(removals) == 1, removals
+    assert ("thinking_on_by_default" in removals[0]) is suggests_the_flag
+
+
+def test_effort_turning_disabled_thinking_back_on_keeps_clear_thinking_edit_with_drop_params() -> None:
+    result: Final = _transform(
+        "claude-haiku-4-5",
+        {
+            "max_tokens": 8192,
+            "thinking": {"type": "disabled"},
+            "output_config": {"effort": "high"},
+            "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+        },
+        GenericLiteLLMParams(drop_params=True),
+    )
+
+    assert result["thinking"]["type"] == "enabled"
+    assert result["context_management"] == {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]}
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        pytest.param("claude-sonnet-4-5", id="optional-thinking"),
+        pytest.param("claude-sonnet-5", id="default-thinking"),
+        pytest.param("claude-sonnet-5-5", id="between-tools"),
+    ],
+)
+def test_reasoning_effort_none_overriding_requested_thinking_drops_clear_thinking_edit_without_drop_params(
+    model: str,
+) -> None:
+    result: Final = _transform(
+        model,
+        {
+            **_claude_code_payload(effort="high"),
+            "reasoning_effort": "none",
+            "context_management": {"edits": [CLEAR_THINKING_EDIT, CLEAR_TOOL_USES_EDIT]},
+        },
+    )
+
+    assert result["context_management"] == {"edits": [CLEAR_TOOL_USES_EDIT]}

@@ -28,7 +28,7 @@ struct Touch {
     window: Duration,
 }
 
-pub struct NativeCapacityHost {
+pub struct RustCapacityHost {
     active: ActiveTeams,
     pending: Mutex<HashMap<u64, Touch>>,
     next: AtomicU64,
@@ -59,7 +59,7 @@ fn unavailable(error: &litellm_redis_store::Error) -> CapacityError {
     })
 }
 
-impl NativeCapacityHost {
+impl RustCapacityHost {
     pub fn new(active: ActiveTeams) -> Self {
         Self {
             active,
@@ -69,7 +69,7 @@ impl NativeCapacityHost {
     }
 }
 
-impl CapacityHost for NativeCapacityHost {
+impl CapacityHost for RustCapacityHost {
     fn touch(
         &self,
         model: &str,
@@ -97,7 +97,7 @@ impl CapacityHost for NativeCapacityHost {
         Ok(Touched::Members(members(listed, &touch)))
     }
 
-    fn touched(&self, pending: u64) -> SeamFuture<'_, Vec<(String, Value)>> {
+    fn finish_touch(&self, pending: u64) -> SeamFuture<'_, Vec<(String, Value)>> {
         Box::pin(async move {
             let Some(touch) = self.pending.lock().remove(&pending) else {
                 return Ok(Vec::new());
@@ -120,7 +120,7 @@ impl CapacityHost for NativeCapacityHost {
         Box::pin(async { Ok(false) })
     }
 
-    fn throttled<'a>(&'a self, _: &'a Throttle) -> SeamFuture<'a, ()> {
+    fn record_throttle<'a>(&'a self, _: &'a Throttle) -> SeamFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
 
@@ -155,7 +155,7 @@ mod tests {
 
     const WINDOW: i64 = 60;
 
-    fn touched(host: &NativeCapacityHost, member: &str, class: &Value) -> Vec<(String, Value)> {
+    fn touched(host: &RustCapacityHost, member: &str, class: &Value) -> Vec<(String, Value)> {
         match host.touch("claude", member, class, WINDOW).unwrap() {
             Touched::Members(members) => members,
             Touched::Pending(_) => panic!("memory answers at once"),
@@ -164,7 +164,7 @@ mod tests {
 
     #[rstest]
     fn without_redis_every_caller_seen_on_the_model_is_listed_at_once() {
-        let host = NativeCapacityHost::new(ActiveTeams::new(None));
+        let host = RustCapacityHost::new(ActiveTeams::new(None));
 
         touched(&host, "key\u{1f}a", &json!("prod"));
 
@@ -179,7 +179,7 @@ mod tests {
 
     #[rstest]
     fn the_caller_keeps_the_class_it_was_asked_under_as_given() {
-        let host = NativeCapacityHost::new(ActiveTeams::new(None));
+        let host = RustCapacityHost::new(ActiveTeams::new(None));
 
         assert_eq!(
             touched(&host, "key\u{1f}a", &json!(7)),

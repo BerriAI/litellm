@@ -32,7 +32,7 @@ impl StrategyScope {
 
 /// Whether router-core picks by `strategy` itself. Every other strategy is a
 /// [`crate::RouterHost::select`] step until router-core implements it.
-pub fn implemented(strategy: &RoutingStrategy) -> bool {
+pub fn is_implemented(strategy: &RoutingStrategy) -> bool {
     matches!(
         strategy,
         RoutingStrategy::SimpleShuffle | RoutingStrategy::Unset
@@ -41,14 +41,14 @@ pub fn implemented(strategy: &RoutingStrategy) -> bool {
 
 /// A request's `routing_strategy` override, when it is one `_OVERRIDABLE_ROUTING_STRATEGIES`
 /// honours: simple-shuffle and every strategy with a default selector.
-pub fn request_override(raw: Option<&str>) -> Option<RoutingStrategy> {
-    match raw?.parse().ok()? {
+pub fn request_override(requested: Option<&RoutingStrategy>) -> Option<RoutingStrategy> {
+    match requested? {
         strategy @ (RoutingStrategy::SimpleShuffle
         | RoutingStrategy::LeastBusy
         | RoutingStrategy::UsageBased
         | RoutingStrategy::UsageBasedV2
         | RoutingStrategy::LatencyBased
-        | RoutingStrategy::CostBased) => Some(strategy),
+        | RoutingStrategy::CostBased) => Some(strategy.clone()),
         RoutingStrategy::ProviderBudget
         | RoutingStrategy::Lar1
         | RoutingStrategy::Priority
@@ -62,7 +62,7 @@ pub fn request_override(raw: Option<&str>) -> Option<RoutingStrategy> {
 pub fn routing_context(
     registry: &Registry,
     default: &RoutingStrategy,
-    override_strategy: Option<&str>,
+    override_strategy: Option<&RoutingStrategy>,
     kind: &ResolveKind,
     model_group: &str,
 ) -> (RoutingStrategy, StrategyScope) {
@@ -115,6 +115,7 @@ mod tests {
         #[case] raw: Option<&str>,
         #[case] expected: Option<RoutingStrategy>,
     ) {
-        assert_eq!(request_override(raw), expected);
+        let requested = raw.map(|raw| raw.parse::<RoutingStrategy>().unwrap());
+        assert_eq!(request_override(requested.as_ref()), expected);
     }
 }

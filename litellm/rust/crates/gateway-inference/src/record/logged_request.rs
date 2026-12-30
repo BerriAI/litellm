@@ -55,7 +55,7 @@ impl LoggedRequest {
     /// without its `system` prompt, which never reaches the logged kwargs, and the optional params
     /// are the body's `stream` when it sends one. An attempt overwrites both. A base64 payload
     /// longer than `max_base64_length` is cut, none when it is 0.
-    pub fn sent(&mut self, body: &Map<String, Value>, max_base64_length: usize) {
+    pub fn record_request_body(&mut self, body: &Map<String, Value>, max_base64_length: usize) {
         self.messages = truncate_base64(
             body.get("messages").cloned().unwrap_or(Value::Null),
             max_base64_length,
@@ -72,7 +72,7 @@ impl LoggedRequest {
     /// Reads the messages and optional params of the body an attempt sends, `drops` naming the
     /// call's `additional_drop_params`. Each attempt overwrites the last, as each of Python's
     /// `update_from_kwargs` does.
-    pub fn attempted(
+    pub fn record_attempt_body(
         &mut self,
         body: &Map<String, Value>,
         drops: &[String],
@@ -91,7 +91,7 @@ impl LoggedRequest {
     /// Leaves out of the model parameters each param the attempt's route dropped for its model
     /// or provider, `sent` being the optional params the route sends
     /// (`RequestContext.optional_params`), since Python logs the params after that gate.
-    pub fn gated(&mut self, sent: &Value) {
+    pub fn drop_gated_params(&mut self, sent: &Value) {
         self.model_parameters
             .retain(|name, _| !GATED_PARAMS.contains(&name.as_str()) || sent.get(name).is_some());
     }
@@ -159,7 +159,7 @@ mod tests {
     fn attempted(body: Value, drops: &[&str], reasoning_auto_summary: bool) -> LoggedRequest {
         let drops: Vec<String> = drops.iter().map(|&drop| drop.to_owned()).collect();
         let mut logged = LoggedRequest::default();
-        logged.attempted(
+        logged.record_attempt_body(
             &object(body),
             &drops,
             reasoning_auto_summary,
@@ -178,7 +178,7 @@ mod tests {
         #[case] requester_metadata: Option<Value>,
     ) {
         let mut logged = LoggedRequest::default();
-        logged.sent(&object(body), MAX_BASE64_LENGTH_FOR_LOGGING);
+        logged.record_request_body(&object(body), MAX_BASE64_LENGTH_FOR_LOGGING);
         assert_eq!(logged.requester_metadata, requester_metadata.map(object));
     }
 
@@ -201,7 +201,7 @@ mod tests {
         #[case] model_parameters: Value,
     ) {
         let mut logged = LoggedRequest::default();
-        logged.sent(&object(body), MAX_BASE64_LENGTH_FOR_LOGGING);
+        logged.record_request_body(&object(body), MAX_BASE64_LENGTH_FOR_LOGGING);
         assert_eq!(
             (logged.messages, Value::Object(logged.model_parameters)),
             (messages, model_parameters)
@@ -212,7 +212,7 @@ mod tests {
     fn long_base64_in_the_sent_messages_is_cut() {
         let image = json!({"type": "image", "source": {"type": "base64", "data": "A".repeat(100)}});
         let mut logged = LoggedRequest::default();
-        logged.sent(
+        logged.record_request_body(
             &object(json!({"messages": [{"role": "user", "content": [image]}]})),
             MAX_BASE64_LENGTH_FOR_LOGGING,
         );
@@ -232,8 +232,8 @@ mod tests {
             "max_tokens": 8,
         }));
         let mut logged = LoggedRequest::default();
-        logged.sent(&body, MAX_BASE64_LENGTH_FOR_LOGGING);
-        logged.attempted(&body, &[], false, MAX_BASE64_LENGTH_FOR_LOGGING);
+        logged.record_request_body(&body, MAX_BASE64_LENGTH_FOR_LOGGING);
+        logged.record_attempt_body(&body, &[], false, MAX_BASE64_LENGTH_FOR_LOGGING);
         assert_eq!(
             (logged.messages, Value::Object(logged.model_parameters)),
             (
@@ -337,7 +337,7 @@ mod tests {
         #[case] expected: Value,
     ) {
         let mut logged = attempted(body, &[], false);
-        logged.gated(&sent);
+        logged.drop_gated_params(&sent);
         assert_eq!(Value::Object(logged.model_parameters), expected);
     }
 
@@ -385,9 +385,9 @@ mod tests {
         let body =
             object(json!({"messages": [{"role": "user", "content": [image(&"A".repeat(100))]}]}));
         let mut logged = LoggedRequest::default();
-        logged.sent(&body, max_base64_length);
+        logged.record_request_body(&body, max_base64_length);
         let sent = logged.messages.clone();
-        logged.attempted(&body, &[], false, max_base64_length);
+        logged.record_attempt_body(&body, &[], false, max_base64_length);
         let expected = json!([{"role": "user", "content": [image(&logged_data)]}]);
         assert_eq!((sent, logged.messages), (expected.clone(), expected));
     }

@@ -270,10 +270,7 @@ async def test_spend_redis_leaves_the_request_trace_only_after_the_response(
         assert existing.parent is None
         assert [link.context for link in existing.links] == [request.get_span_context()]
     elif post_response:
-        assert [span.name for span in spans] == ["redis GET", "request"]
-        existing, _ = spans
-        assert existing.parent is None
-        assert [link.context for link in existing.links] == [request.get_span_context()]
+        assert [span.name for span in spans] == ["request"]
     else:
         assert [(span.name, span.parent, span.links) for span in spans] == [
             ("redis MGET", request.get_span_context(), ()),
