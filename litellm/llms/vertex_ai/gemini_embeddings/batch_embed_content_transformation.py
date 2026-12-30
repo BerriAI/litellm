@@ -641,17 +641,15 @@ def _extra_body_beside_config(extra_body: Mapping[str, object], sends_config: bo
     }
 
 
-def _sets_both_config_spellings(fields: Mapping[str, object]) -> bool:
-    return all(fields.get(spelling) is not None for spelling in _EMBED_CONTENT_CONFIG_SPELLINGS)
-
-
 def _embed_content_config_error(optional_params: Mapping[str, object], drop_params: bool) -> str | None:
-    if any(map(_sets_both_config_spellings, (optional_params, extra_body_fields(optional_params)))):
-        return "Set embedContentConfig or embed_content_config, not both"
-    top_level_configs: Final = (optional_params.get(spelling) for spelling in _EMBED_CONTENT_CONFIG_SPELLINGS)
-    if drop_params or all(config is None or isinstance(config, Mapping) for config in top_level_configs):
+    malformed_spellings: Final = tuple(
+        spelling
+        for spelling in _EMBED_CONTENT_CONFIG_SPELLINGS
+        if not isinstance(optional_params.get(spelling), (Mapping, type(None)))
+    )
+    if drop_params or not malformed_spellings:
         return None
-    return "embedContentConfig must be a JSON object"
+    return f"{malformed_spellings[0]} must be a JSON object"
 
 
 def _filter_embed_params(optional_params: Mapping[str, object]) -> dict:

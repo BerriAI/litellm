@@ -1761,7 +1761,7 @@ class TestEmbedContentConfigParams:
     def test_a_config_that_is_not_an_object_gets_a_400(
         self, request_for: Callable[..., Mapping[str, object]], spelling: str
     ) -> None:
-        with pytest.raises(BadRequestError, match="must be a JSON object"):
+        with pytest.raises(BadRequestError, match=f"{spelling} must be a JSON object"):
             request_for({spelling: "audioTrackExtraction"})
 
     @pytest.mark.parametrize("request_for", _REQUEST_FOR)
@@ -1773,22 +1773,18 @@ class TestEmbedContentConfigParams:
         assert "embedContentConfig" not in request
 
     @pytest.mark.parametrize("request_for", _REQUEST_FOR)
-    @pytest.mark.parametrize(
-        "optional_params",
-        [
-            {"embedContentConfig": {"documentOcr": True}, "embed_content_config": {"document_ocr": False}},
-            {
-                "document_ocr": True,
-                "extra_body": {"embedContentConfig": {"autoTruncate": False}, "embed_content_config": {}},
-            },
-        ],
-        ids=["top-level", "extra-body"],
-    )
-    def test_both_config_spellings_get_a_400(
-        self, request_for: Callable[..., Mapping[str, object]], optional_params: dict[str, object]
+    def test_both_config_spellings_merge_with_the_camel_case_field_winning(
+        self, request_for: Callable[..., Mapping[str, object]]
     ) -> None:
-        with pytest.raises(BadRequestError, match="not both"):
-            request_for(optional_params, drop_params=True)
+        request: Final = request_for(
+            {
+                "embed_content_config": {"document_ocr": False, "auto_truncate": False},
+                "embedContentConfig": {"documentOcr": True},
+            }
+        )
+
+        assert request["embedContentConfig"] == {"documentOcr": True, "autoTruncate": False}
+        assert "embed_content_config" not in request
 
     @pytest.mark.parametrize("request_for", _REQUEST_FOR)
     def test_an_extra_body_config_that_is_not_an_object_is_sent_for_google_to_reject(

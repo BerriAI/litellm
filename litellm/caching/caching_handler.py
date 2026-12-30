@@ -938,7 +938,7 @@ class LLMCachingHandler:
         non_null_list: Final = []
         kwargs_input_as_list: Final = self.handle_kwargs_input_list_or_str(kwargs)
         for idx, cr in enumerate(cached_result):
-            if cr is None:
+            if cr is None or cr["embedding"] is None:
                 remaining_list.append(kwargs_input_as_list[idx])
             else:
                 non_null_list.append((idx, cr))

@@ -1078,6 +1078,31 @@ def test_default_cache_key_of_other_calls_ignores_provider_params(
 
 
 @pytest.mark.asyncio
+async def test_a_repeated_multivector_embedding_never_comes_back_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    multivector: Final = {"embeddings": [[0.1, 0.2], [0.3, 0.4]], "index": 0, "object": "embedding"}
+
+    class MultivectorEmbedder(CustomLLM):
+        provider_calls: int = 0
+
+        async def aembedding(self, model, input, model_response, **kwargs) -> EmbeddingResponse:
+            self.provider_calls += 1
+            return EmbeddingResponse(model=model, data=[multivector])
+
+    embedder: Final = MultivectorEmbedder()
+    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "embed-multi", "custom_handler": embedder}])
+    monkeypatch.setattr(litellm, "provider_list", [*litellm.provider_list, "embed-multi"])
+    monkeypatch.setattr(litellm, "_custom_providers", [*litellm._custom_providers, "embed-multi"])
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+
+    await litellm.aembedding(model="embed-multi/m", input="same text", return_multivector=True)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    repeat: Final = await litellm.aembedding(model="embed-multi/m", input="same text", return_multivector=True)
+
+    assert repeat.data[0] is not None
+    assert embedder.provider_calls == 2
+
+
+@pytest.mark.asyncio
 async def test_embedding_cache_serves_a_repeated_list_request_with_a_ttl_without_calling_the_provider(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
