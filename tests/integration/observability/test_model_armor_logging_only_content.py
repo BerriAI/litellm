@@ -23,6 +23,7 @@ pytestmark: Final = pytest.mark.shares_worker_state
 TOKEN_PATH: Final = "/token"
 OBSERVE: Final = "model-armor-observe"
 ENFORCE: Final = "model-armor-enforce"
+OBSERVE_SKIPPING_TOOLS: Final = "model-armor-observe-skipping-tools"
 FLAGGED: Final = {"sdp": {"sdpFilterResult": {"inspectResult": {"matchState": "MATCH_FOUND"}}}}
 CLEAN: Final = {"sdp": {"sdpFilterResult": {"inspectResult": {"matchState": "NO_MATCH_FOUND"}}}}
 
@@ -42,13 +43,16 @@ def _model_armor(filter_results: Mapping[str, object]) -> Callable[[Request], Re
     return respond
 
 
-def _guardrail(name: str, mode: str | Sequence[str], armor_url: str, private_key: str) -> dict[str, object]:
+def _guardrail(
+    name: str, mode: str | Sequence[str], armor_url: str, private_key: str, **params: object
+) -> dict[str, object]:
     return {
         "guardrail_name": name,
         "litellm_params": {
             "guardrail": "model_armor",
             "mode": mode,
             "default_on": True,
+            **params,
             "project_id": "synthetic-project",
             "location": "us",
             "template_id": name,
@@ -65,7 +69,7 @@ def _guardrail(name: str, mode: str | Sequence[str], armor_url: str, private_key
     }
 
 
-def _config(observe_url: str, enforce_url: str, root: Path) -> Path:
+def _config(observe_url: str, enforce_url: str, skip_tool_url: str, root: Path) -> Path:
     private_key: Final = (
         rsa.generate_private_key(public_exponent=65537, key_size=2048)
         .private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
@@ -76,6 +80,14 @@ def _config(observe_url: str, enforce_url: str, root: Path) -> Path:
     config["guardrails"] = [
         _guardrail(OBSERVE, "logging_only", observe_url, private_key),
         _guardrail(ENFORCE, ["pre_call", "post_call"], enforce_url, private_key),
+        _guardrail(
+            OBSERVE_SKIPPING_TOOLS,
+            "logging_only",
+            skip_tool_url,
+            private_key,
+            default_on=False,
+            skip_tool_message_in_guardrail=True,
+        ),
     ]
     path: Final = root / "model-armor-logging-only-content.yaml"
     path.write_text(yaml.safe_dump(config))
@@ -95,6 +107,7 @@ class Exchange:
     message: dict[str, JsonValue]
     observed: tuple[Scan, ...]
     enforced: tuple[Scan, ...]
+    skip_tool_observed: tuple[Scan, ...]
     observe_statuses: tuple[str, ...]
 
 
@@ -103,9 +116,12 @@ class Rig:
     gateway: Gateway
     observe: Wire
     enforce: Wire
+    skip_tool: Wire
     scenario: Scenario
 
-    def chat(self, messages: Sequence[JsonValue], reply: Mapping[str, JsonValue]) -> Exchange:
+    def chat(
+        self, messages: Sequence[JsonValue], reply: Mapping[str, JsonValue], guardrails: Sequence[str] = ()
+    ) -> Exchange:
         scenario_id: Final = f"model-armor-content-{uuid.uuid4().hex}"
         upstream: Final = register_scenario(
             scenario_id,
@@ -127,8 +143,15 @@ class Rig:
             )
             self.observe.drain()
             self.enforce.drain()
+            self.skip_tool.drain()
             response: Final = self.gateway.request(
-                "POST", "/v1/chat/completions", {"model": model, "messages": list(messages)}
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": model,
+                    "messages": list(messages),
+                    **({"guardrails": list(guardrails)} if guardrails else {}),
+                },
             )
             assert response.status_code == 200, response.text
             body: Final = object_value(response.json())
@@ -149,6 +172,7 @@ class Rig:
             message=object_value(object_value(choices[0])["message"]),
             observed=_scans(self.observe),
             enforced=_scans(self.enforce),
+            skip_tool_observed=_scans(self.skip_tool),
             observe_statuses=tuple(
                 str(entry["guardrail_status"])
                 for entry in map(object_value, entries)
@@ -164,10 +188,11 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
         gateway_from_environment() as gateway,
         wire_server(_model_armor(FLAGGED)) as observe,
         wire_server(_model_armor(CLEAN)) as enforce,
-        owned_proxy_process(gateway, root, {}, config=_config(observe.url, enforce.url, root)) as owned,
+        wire_server(_model_armor(FLAGGED)) as skip_tool,
+        owned_proxy_process(gateway, root, {}, config=_config(observe.url, enforce.url, skip_tool.url, root)) as owned,
         owned.gateway.scenario() as scenario,
     ):
-        yield Rig(owned.gateway, observe, enforce, scenario)
+        yield Rig(owned.gateway, observe, enforce, skip_tool, scenario)
 
 
 def test_logging_only_scans_only_the_latest_user_turn_that_pre_call_scans(rig: Rig) -> None:
@@ -234,3 +259,49 @@ def test_logging_only_scans_text_and_tool_calls_together_like_post_call(rig: Rig
     assert all(part in response_scans[0] for part in (text, json.dumps(arguments)[1:-1], "archive"))
     assert exchange.observed == exchange.enforced
     assert exchange.observe_statuses == ("guardrail_flagged", "guardrail_flagged")
+
+
+@pytest.mark.parametrize("trailing_role", ["system", "developer", "assistant"])
+def test_logging_only_scans_the_latest_user_turn_and_what_follows_it_when_another_role_ends_the_prompt(
+    rig: Rig, trailing_role: str
+) -> None:
+    marker: Final = uuid.uuid4().hex
+    latest: Final = f"latest question {marker}"
+    trailing: Final = f"trailing {trailing_role} text {marker}"
+
+    exchange: Final = rig.chat(
+        [
+            {"role": "user", "content": f"first question {marker}"},
+            {"role": "assistant", "content": f"earlier answer {marker}"},
+            {"role": "user", "content": latest},
+            {"role": trailing_role, "content": trailing},
+        ],
+        {"role": "assistant", "content": f"final answer {marker}"},
+    )
+
+    assert ("userPromptData", f"{latest}\n{trailing}") in exchange.observed
+    assert exchange.observe_statuses == ("guardrail_flagged", "guardrail_flagged")
+
+
+def test_logging_only_scans_the_user_turn_before_a_tool_result_the_guardrail_skips(rig: Rig) -> None:
+    marker: Final = uuid.uuid4().hex
+    prompt: Final = f"look up the order {marker}"
+
+    exchange: Final = rig.chat(
+        [
+            {"role": "user", "content": prompt},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "find_order", "arguments": "{}"}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": f"order record {marker}"},
+        ],
+        {"role": "assistant", "content": f"final answer {marker}"},
+        guardrails=(OBSERVE_SKIPPING_TOOLS,),
+    )
+
+    assert ("userPromptData", prompt) in exchange.skip_tool_observed
+    assert exchange.status == 200
