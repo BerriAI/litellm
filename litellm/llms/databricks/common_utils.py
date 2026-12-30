@@ -107,6 +107,18 @@ def may_call_databricks(
     return isinstance(model, str) and model.split("/", 1)[0] in prompt_integrations
 
 
+def names_databricks(provider: str | None, model: object) -> bool:
+    """A Databricks provider, or a model that names a Databricks one behind a prompt prefix (``dotprompt/databricks/...``).
+    Elsewhere a prompt may render to another provider, whose configured key a caller's Databricks pair must not strip."""
+    if provider in DATABRICKS_PROVIDERS:
+        return True
+    if not isinstance(model, str) or "/" not in model:
+        return False
+    from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+
+    return inferred_provider(model.split("/", 1)[1]) in DATABRICKS_PROVIDERS
+
+
 def deployment_oauth_credentials(client_id: object, client_secret: object) -> tuple[str, str] | None:
     if not client_id and not client_secret:
         return None

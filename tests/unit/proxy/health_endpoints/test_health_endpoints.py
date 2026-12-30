@@ -670,6 +670,49 @@ async def test_test_model_connection_never_sends_a_stored_pair_from_a_prompt_id_
 
 
 @pytest.mark.asyncio
+async def test_test_model_connection_keeps_the_key_of_a_prompt_that_renders_to_another_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ = (tmp_path / "brief.prompt").write_text("---\n---\nUser: ping\n")
+    monkeypatch.setattr(litellm, "global_prompt_directory", str(tmp_path))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "proxy-env-openai-key")
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "prompt-model",
+                "litellm_params": {
+                    "model": "dotprompt/openai/gpt-4o-mini",
+                    "prompt_id": "brief",
+                    "api_key": "deployment-openai-key",
+                },
+            }
+        ]
+    )
+    admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user")
+    with (
+        respx.mock(assert_all_called=False) as upstream,
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.llm_router", router),
+        patch("litellm.proxy.proxy_server.premium_user", False),
+        patch("litellm.proxy.proxy_server.general_settings", {}),
+    ):
+        openai: Final = upstream.post("https://api.openai.com/v1/chat/completions").respond(
+            json={**_DBX_CHAT_REPLY, "model": "gpt-4o-mini"}
+        )
+        await health_test_model_connection(
+            request=MagicMock(),
+            mode="chat",
+            litellm_params={"model": "dotprompt/openai/gpt-4o-mini", "databricks_client_id": "probe-id"},
+            model_info={},
+            user_api_key_dict=admin,
+        )
+        sent: Final = [call.request.headers["Authorization"] for call in openai.calls]
+
+    assert sent == ["Bearer deployment-openai-key"]
+
+
+@pytest.mark.asyncio
 async def test_test_model_connection_keeps_the_configured_pair_under_a_blank_probe_pair(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

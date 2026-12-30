@@ -55,7 +55,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     request_user_api_key_auth,
 )
 from litellm.litellm_core_utils.tool_fields import TOOL_FIELDS, drop_policy
-from litellm.llms.databricks.common_utils import carries_prompt, may_call_databricks
+from litellm.llms.databricks.common_utils import carries_prompt, may_call_databricks, names_databricks
 from litellm.responses.retrieve_stream_query import requests_streamed_retrieval, without_retrieve_stream_defaults
 from litellm.router_api import deployment_id as generate_deployment_id
 from litellm.router_strategy.tag_based_routing import (
@@ -590,7 +590,7 @@ def configured_databricks_auth_a_caller_overrides(
     )
     replaces_key: Final = (
         caller_pair
-        and _names_databricks(deployment_params)
+        and names_databricks(deployment_provider(deployment_params), deployment_params.get("model"))
         and not _caller_set("api_key", defaults, kwargs)
         and configures_credential("api_key", kwargs, deployment_params, defaults)
     )
@@ -634,17 +634,6 @@ def _caller_set(key: str, defaults: Mapping[str, object], kwargs: Mapping[str, o
 
 def _prompt_integrations(host: "PythonHost") -> frozenset[str]:
     return frozenset(prompt_management_callback_names(host.dynamic().known_custom_logger_compatible_callbacks))
-
-
-def _names_databricks(deployment_params: Mapping[str, object]) -> bool:
-    """A deployment that names a Databricks model, directly or behind a prompt prefix (``dotprompt/databricks/...``).
-    Elsewhere the prompt may render to another provider, whose configured key a caller's pair must not strip."""
-    if deployment_provider(deployment_params) in _DATABRICKS_PROVIDERS:
-        return True
-    model: Final = deployment_params.get("model")
-    return (
-        isinstance(model, str) and "/" in model and inferred_provider(model.split("/", 1)[1]) in _DATABRICKS_PROVIDERS
-    )
 
 
 # --- the deployment --------------------------------------------------------------------------
