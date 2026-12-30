@@ -333,6 +333,24 @@ def test_flux_3_row_prices_the_lowercase_resolution_older_releases_look_up_verba
     ) == pytest.approx(expected)
 
 
+@pytest.mark.parametrize("resolution", ["2k", "2K"])
+def test_a_custom_capital_size_price_wins_over_the_rows_lowercase_one(
+    monkeypatch: pytest.MonkeyPatch, resolution: str
+) -> None:
+    model: Final = "blackforestlabs/flux-3/text-to-image"
+    custom_price: Final = 0.2
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"fal_ai/{model}",
+        {**litellm.model_cost[f"fal_ai/{model}"], "output_cost_per_image_2K": custom_price},
+    )
+    litellm.get_model_info.cache_clear()
+    assert fal_ai_passthrough_cost(model, {"resolution": resolution}) == custom_price
+    assert cost_calculator(
+        model=f"fal_ai/{model}", image_response=_image_response(), optional_params={"resolution": resolution}
+    ) == pytest.approx(custom_price)
+
+
 def test_passthrough_trellis_2_without_resolution_falls_back_to_default_rate():
     assert (
         fal_ai_passthrough_cost("fal-ai/trellis-2", {"image_url": "https://a"})
