@@ -34,6 +34,11 @@ def current_attempt_id() -> str | None:
     return None if attempt is None else attempt.attempt_id
 
 
+def current_attempt_answered() -> bool:
+    attempt: Final = _ATTEMPT.get()
+    return attempt is not None and attempt.answered
+
+
 def mark_attempt_answered() -> None:
     """The provider answered the current routed attempt: what it reserved was spent, not just held."""
     attempt: Final = _ATTEMPT.get()
