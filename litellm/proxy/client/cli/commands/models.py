@@ -346,7 +346,7 @@ _PARAM_HELP: Final = (
     "Model parameters in key=value format (can be specified multiple times). "
     "A number, true/false, or JSON list or object is sent as that type unless the parameter takes text. "
     "A JSON list or object still goes out parsed for a chat parameter that also takes one, like tool_choice. "
-    "Digits with a leading zero, like 0042, stay text, except for a number chat parameter like max_tokens, "
+    "Digits with a leading zero, like 0042, stay text unless the parameter takes only a number, like max_tokens or rpm, "
     """and so does any value in double quotes, which are removed, like -p guardrailVersion='"1"'. """
     "A parameter litellm does not declare whose name reads as a secret, like token, keeps its text, JSON included. "
     "A bare null is refused"
