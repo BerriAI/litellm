@@ -502,6 +502,7 @@ class _RotatingIdp:
 
 
 _KEYS_BY_KID: Final = {"old": SIGNING_KEY, "new": ROTATED_KEY}
+_EXPIRES_IN_2100: Final = 4_102_444_800
 
 
 class _Worker:
@@ -515,7 +516,7 @@ class _Worker:
         self.fetches: Final = SharedFetches()
 
     async def accepts(self, kid: str) -> bool:
-        claims: Final = {"exp": int(time.time()) + 600, "sub": "admin-1", "scope": "litellm_proxy_admin"}
+        claims: Final = {"exp": _EXPIRES_IN_2100, "sub": "admin-1", "scope": "litellm_proxy_admin"}
         outcome: Final = await _authorize(
             jwt.encode(claims, _KEYS_BY_KID[kid], algorithm="RS256", headers={"kid": kid}),
             "/key/generate",
