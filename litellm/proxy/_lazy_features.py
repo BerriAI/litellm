@@ -221,6 +221,7 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
     ),
     LazyFeature(
         name="sarvam_dictionaries",
+        route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.pass_through_endpoints.sarvam_dictionaries",
         path_prefixes=("/sarvam/text-to-speech/pronunciation-dictionary",),
     ),

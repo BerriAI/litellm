@@ -1,5 +1,7 @@
+from collections.abc import AsyncIterator
 from typing import Final
 
+import httpx
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
@@ -86,3 +88,27 @@ def test_propagates_provider_errors_without_retrying(respx_mock: MockRouter, mon
     assert response.json() == {"error": "rate limited"}
     assert response.headers["retry-after"] == "2"
     assert upstream.call_count == 1
+
+
+@pytest.mark.parametrize("suffix", ("", "/sample"))
+def test_dictionary_is_disabled_with_other_management_endpoints(suffix: str) -> None:
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    assert RouteChecks.is_management_route(f"/sarvam{_PATH}{suffix}")
+
+
+@pytest.mark.asyncio
+async def test_oversized_chunked_dictionary_is_rejected_before_authentication() -> None:
+    from litellm.proxy.proxy_server import app
+
+    async def chunks() -> AsyncIterator[bytes]:
+        yield b'--form\r\nContent-Disposition: form-data; name="file"; filename="a.json"\r\n\r\n'
+        yield b"x" * (10 * 1024 * 1024)
+        pytest.fail("The proxy kept reading an oversized upload")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response: Final = await client.post(
+            f"/sarvam{_PATH}", content=chunks(), headers={"content-type": "multipart/form-data; boundary=form"}
+        )
+
+    assert response.status_code == 413

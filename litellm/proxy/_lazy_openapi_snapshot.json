@@ -64635,7 +64635,8 @@
           "summary": "Delete sarvam dictionary",
           "tags": [
             "sarvam_dictionaries"
-          ]
+          ],
+          "x-litellm-route-category": "management"
         },
         "get": {
           "description": "List the pronunciation dictionaries in the configured Sarvam account.",
@@ -64662,7 +64663,8 @@
           "summary": "List sarvam dictionaries",
           "tags": [
             "sarvam_dictionaries"
-          ]
+          ],
+          "x-litellm-route-category": "management"
         },
         "post": {
           "description": "Upload a JSON pronunciation dictionary to the configured Sarvam account.",
@@ -64713,7 +64715,8 @@
           "summary": "Create sarvam dictionary",
           "tags": [
             "sarvam_dictionaries"
-          ]
+          ],
+          "x-litellm-route-category": "management"
         },
         "put": {
           "description": "Update pronunciation entries in the dictionary selected by dict_id.",
@@ -64774,7 +64777,8 @@
           "summary": "Update sarvam dictionary",
           "tags": [
             "sarvam_dictionaries"
-          ]
+          ],
+          "x-litellm-route-category": "management"
         }
       },
       "/sarvam/text-to-speech/pronunciation-dictionary/{dict_id}": {
@@ -64825,7 +64829,8 @@
           "summary": "Get sarvam dictionary",
           "tags": [
             "sarvam_dictionaries"
-          ]
+          ],
+          "x-litellm-route-category": "management"
         }
       }
     }
