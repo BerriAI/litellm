@@ -2613,6 +2613,8 @@ def test_is_model_cost_zero_judges_an_alias_chain_by_the_deployment_its_entry_ro
         ("/v1/responses", "xai/grok-4.20-0309-non-reasoning", True),
         ("/v1/embeddings", "empiriolabs/embed-real", True),
         ("/v1/messages/count_tokens", "litellm_proxy/gpt-real", False),
+        ("/v1/audio/transcriptions", "edenai/transcribe-real", True),
+        ("/v1/embeddings", "perplexity/pplx-embed-v1-0.6b", True),
     ],
 )
 @pytest.mark.asyncio

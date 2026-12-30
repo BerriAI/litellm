@@ -82,10 +82,10 @@ PROVIDER_STATED_COST_CALL_TYPES: Final[Mapping[str, frozenset[str]]] = MappingPr
         "opencode_go": _CHAT_CALL_TYPES | _EMBEDDING_CALL_TYPES | _DECISIONS_CALL_TYPES | _TRANSCRIPTION_CALL_TYPES,
         "openrouter": _CHAT_CALL_TYPES | _DECISIONS_CALL_TYPES,
         "xai": _CHAT_CALL_TYPES,
-        "perplexity": _CHAT_CALL_TYPES,
+        "perplexity": _CHAT_CALL_TYPES | _EMBEDDING_CALL_TYPES,
         "nadir": _CHAT_CALL_TYPES,
         "empiriolabs": _CHAT_CALL_TYPES | _EMBEDDING_CALL_TYPES,
-        "edenai": _CHAT_CALL_TYPES | _EMBEDDING_CALL_TYPES,
+        "edenai": _CHAT_CALL_TYPES | _EMBEDDING_CALL_TYPES | _TRANSCRIPTION_CALL_TYPES,
         "vercel_ai_gateway": _DECISIONS_CALL_TYPES,
     }
 )

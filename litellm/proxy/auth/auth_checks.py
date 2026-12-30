@@ -748,6 +748,8 @@ def _deployment_bills_provider_stated_cost(deployment: DeploymentTypedDict, call
         return False
     model_id: Final = model_info.get("id")
     provider: Final = _deployment_billing_provider(litellm_params)
+    if _provider_bills_the_model_nothing(provider, litellm_params.get("model")):
+        return False
     return any(
         deployment_price_yields_to_provider_stated_cost(
             custom_llm_provider=provider,
@@ -756,6 +758,17 @@ def _deployment_bills_provider_stated_cost(deployment: DeploymentTypedDict, call
         )
         for call_type in call_types
     )
+
+
+def _provider_bills_the_model_nothing(provider: object, model: object) -> bool:
+    """Whether the provider states a cost of 0 for the model: the cost map prices it at 0, or, for a model the cost map
+    lacks, OpenRouter's ``:free`` naming of its free variants says so."""
+    if not isinstance(model, str):
+        return False
+    card: Final = rate_card(model)
+    if card is not None and card.input_cost_per_token is not None and card.output_cost_per_token is not None:
+        return card.input_cost_per_token == 0 and card.output_cost_per_token == 0
+    return provider == "openrouter" and model.endswith(":free")
 
 
 def _is_cost_explicitly_configured(deployments: Sequence[DeploymentTypedDict]) -> bool:
