@@ -4017,7 +4017,6 @@ async def test_streaming_hook_blocks_a_word_split_across_responses_api_events() 
     assert "kumquat" in str(exc_info.value.detail)
 
 
-
 def _native_openai_responses_stream(*deltas: str) -> AsyncIterator[ResponsesAPIStreamingResponse]:
     message: Final = {"type": "message", "id": "msg_1", "status": "in_progress", "role": "assistant", "content": []}
     text_part: Final = {"type": "output_text", "text": "", "annotations": []}
@@ -4099,14 +4098,16 @@ def _bridged_chat_completion_responses_stream(*deltas: str) -> AsyncIterator[Res
     )
     return LiteLLMCompletionStreamingIterator(
         model="claude-sonnet-4-6",
-        litellm_custom_stream_wrapper=_ChatCompletionStream(chunks),  # pyright: ignore[reportArgumentType]  # the iterator only reads the wrapper's chunks and logging_obj
+        litellm_custom_stream_wrapper=_ChatCompletionStream(chunks),
         request_input="Name a fruit.",
         responses_api_request={},
         custom_llm_provider="anthropic",
     )
 
 
-async def _replay(events: tuple[ResponsesAPIStreamingResponse, ...]) -> AsyncGenerator[ResponsesAPIStreamingResponse, None]:
+async def _replay(
+    events: tuple[ResponsesAPIStreamingResponse, ...],
+) -> AsyncGenerator[ResponsesAPIStreamingResponse, None]:
     for event in events:
         yield event
 
@@ -4130,6 +4131,7 @@ async def test_streaming_hook_blocks_a_word_before_any_responses_api_event_reach
 
     assert exc_info.value.status_code == 400
     assert "kumquat" in str(exc_info.value.detail)
+
 
 @pytest.mark.asyncio
 async def test_streaming_hook_blocks_a_word_split_across_text_completion_chunks():
