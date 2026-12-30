@@ -4862,6 +4862,17 @@ def test_image_estimate_reserves_the_unknown_size_ceiling_for_an_unreadable_jpeg
 
 
 @pytest.mark.parametrize(
+    "model", ["jina_ai/jina-embeddings-v4", "jina_ai/jina-clip-v2", "jina_ai/jina-embeddings-v5-omni-nano"]
+)
+def test_a_jina_estimate_of_a_jpeg_whose_size_sits_past_the_header_reader_counts_a_two_million_pixel_image(
+    model: str,
+) -> None:
+    jpeg: Final = b"\xff\xd8\xff\xe1\xff\xff" + bytes(65_533) + b"\xff\xfe\x00\x02" * 1_100 + _jpeg_640()[2:]
+    data_url: Final = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
+    assert estimate_image_tokens(model, data_url) == estimate_image_tokens(model, _png_data_url(1414, 1414))
+
+
+@pytest.mark.parametrize(
     ("models", "fallback", "expected_model"),
     [
         (("azure/deployment-prod",), "gpt-4o", "gpt-4o"),

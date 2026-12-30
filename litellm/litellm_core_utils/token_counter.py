@@ -606,6 +606,7 @@ _GRID_IMAGE_TOKEN_COSTS: Final = MappingProxyType(
     {"jina-clip-v1": (224, 1000), "jina-clip-v2": (512, 4000), "jina-embeddings-v4": (28, 10)}
 )
 _SMALLEST_IMAGE: Final = (1, 1)
+_UNREAD_INLINE_IMAGE: Final = (1414, 1414)
 _BOUNDED_PATCH_IMAGE_TOKENS: Final = MappingProxyType(
     {
         "jina-embeddings-v5-omni-small": (256, 1280),
@@ -667,29 +668,41 @@ def _jpeg_frame_dimensions(data: str, payload_start: int, header: bytes) -> tupl
     return None
 
 
-def _inline_image_dimensions(data: str) -> tuple[int, int] | None:
+@dataclass(frozen=True, slots=True)
+class _InlineImageSize:
+    known_format: bool
+    dimensions: tuple[int, int] | None
+
+
+_UNKNOWN_INLINE_FORMAT: Final = _InlineImageSize(known_format=False, dimensions=None)
+_UNREAD_KNOWN_FORMAT: Final = _InlineImageSize(known_format=True, dimensions=None)
+
+
+def _inline_image_size(data: str) -> _InlineImageSize:
     separator: Final = data.find(",", 0, 256)
     if not data.startswith("data:") or separator < 0 or not data[:separator].endswith(";base64"):
-        return None
+        return _UNKNOWN_INLINE_FORMAT
     encoded_header: Final = data[separator + 1 : separator + 1 + _IMAGE_HEADER_BASE64_CHARS]
     try:
         header: Final = base64.b64decode(encoded_header, validate=True)
         image_type: Final = get_image_type(header)
-        if image_type not in ("png", "gif", "jpeg", "webp"):
-            return None
-        if image_type == "webp" and header[12:16] not in (b"VP8X", b"VP8 ", b"VP8L"):
-            return None
+    except (ValueError, TypeError, struct.error):
+        return _UNKNOWN_INLINE_FORMAT
+    if image_type not in ("png", "gif", "jpeg", "webp"):
+        return _UNKNOWN_INLINE_FORMAT
+    if image_type == "webp" and header[12:16] not in (b"VP8X", b"VP8 ", b"VP8L"):
+        return _UNKNOWN_INLINE_FORMAT
+    try:
         dimensions: Final = (
             _jpeg_frame_dimensions(data, separator + 1, header)
             if image_type == "jpeg"
             else _image_dimensions_from_bytes(header)
         )
     except (ValueError, TypeError, struct.error):
-        return None
-    if dimensions is None:
-        return None
-    width, height = dimensions
-    return (width, height) if width > 0 and height > 0 else None
+        return _UNREAD_KNOWN_FORMAT
+    if dimensions is None or dimensions[0] <= 0 or dimensions[1] <= 0:
+        return _UNREAD_KNOWN_FORMAT
+    return _InlineImageSize(known_format=True, dimensions=dimensions)
 
 
 def _patch_image_limits(model: str, detail: str) -> tuple[int, int | None] | None:
@@ -882,7 +895,9 @@ def _voyage_image_tokens(dimensions: tuple[int, int] | None, inline: bool) -> in
     return math.ceil(pixels / _VOYAGE_PIXELS_PER_TOKEN)
 
 
-def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None, detail: str, inline: bool) -> int:
+def _image_policy_tokens(
+    family: str | None, dimensions: tuple[int, int] | None, detail: str, inline: bool, unread_size: tuple[int, int]
+) -> int:
     if family is None:
         return DEFAULT_IMAGE_TOKEN_COUNT
     if family == "voyage":
@@ -890,7 +905,7 @@ def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None,
     cohere_policy: Final = _COHERE_EMBED_IMAGE_POLICIES.get(family)
     if cohere_policy is not None:
         return _cohere_image_tokens(dimensions, cohere_policy)
-    sized: Final = _SMALLEST_IMAGE if dimensions is None else dimensions
+    sized: Final = unread_size if dimensions is None else dimensions
     grid: Final = _GRID_IMAGE_TOKEN_COSTS.get(family)
     if grid is not None:
         return _grid_image_tokens(grid, sized)
@@ -939,9 +954,10 @@ def estimate_image_tokens(
     )
     if all(family is None for family in families):
         return DEFAULT_IMAGE_TOKEN_COUNT
-    dimensions: Final = _inline_image_dimensions(data)
+    read: Final = _inline_image_size(data)
     inline: Final = data.startswith("data:")
-    return max(_image_policy_tokens(family, dimensions, detail, inline) for family in families)
+    unread_size: Final = _UNREAD_INLINE_IMAGE if read.known_format else _SMALLEST_IMAGE
+    return max(_image_policy_tokens(family, read.dimensions, detail, inline, unread_size) for family in families)
 
 
 _EmbeddingInputT = TypeVar("_EmbeddingInputT")
