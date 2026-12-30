@@ -7,6 +7,7 @@ from types import MappingProxyType
 from typing import Final
 
 from pydantic import TypeAdapter
+from typing_extensions import Unpack
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.utils import (
@@ -20,11 +21,14 @@ from litellm.types.utils import (
     StandardCallbackDynamicParams,
 )
 
-CLIENT_CALLBACK_METADATA_PATHS: Final[tuple[tuple[str, ...], ...]] = (
+CLIENT_CALLBACK_METADATA_PATHS: Final[tuple[tuple[str, str], Unpack[tuple[tuple[str], ...]]]] = (
     ("litellm_params", "metadata"),
     ("litellm_metadata",),
     ("metadata",),
 )
+(_NESTED_SLOT_PARENT, _NESTED_SLOT), *_TOP_LEVEL_SLOT_PATHS = CLIENT_CALLBACK_METADATA_PATHS
+_NESTED_SLOT_LABEL: Final = f"{_NESTED_SLOT_PARENT}.{_NESTED_SLOT}"
+_TOP_LEVEL_SLOTS: Final = tuple(slot for (slot,) in _TOP_LEVEL_SLOT_PATHS)
 _CALLBACK_NAMES: Final = TypeAdapter(tuple[object, ...])
 _inherited_message_logging_disabled: Final[ContextVar[bool]] = ContextVar(
     "inherited_message_logging_disabled", default=False
@@ -57,8 +61,14 @@ def dict_at_path(fields: Mapping[str, object], path: tuple[str, ...]) -> Mapping
 def iter_client_callback_metadata_dicts(
     kwargs: Mapping[str, object],
 ) -> Iterator[tuple[str, dict[str, object]]]:
-    slots: Final = ((".".join(path), dict_at_path(kwargs, path)) for path in CLIENT_CALLBACK_METADATA_PATHS)
-    yield from ((label, metadata) for label, metadata in slots if isinstance(metadata, dict))
+    parent: Final = kwargs.get(_NESTED_SLOT_PARENT)
+    if isinstance(parent, dict):
+        nested: Final = parent.get(_NESTED_SLOT)
+        if isinstance(nested, dict):
+            yield _NESTED_SLOT_LABEL, nested
+    for slot in _TOP_LEVEL_SLOTS:
+        if isinstance(candidate := kwargs.get(slot), dict):
+            yield slot, candidate
 
 
 def is_callback_env_reference(value: object) -> bool:

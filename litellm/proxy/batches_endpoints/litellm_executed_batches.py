@@ -592,8 +592,9 @@ class LiteLLMExecutedBatchRunner:
             user_api_key_dict=user_api_key_dict,
             request_tags=tuple(request_tags or ()),
             deadline=now + self.completion_window_seconds,
-            logging_fields=refused_request_logging_fields(
-                user_api_key_dict=user_api_key_dict, proxy_config=self.proxy_config
+            logging_fields=without_client_message_redaction_opt_outs(
+                refused_request_logging_fields(user_api_key_dict=user_api_key_dict, proxy_config=self.proxy_config),
+                user_api_key_dict,
             ),
             cache_partition=cache_partition,
         )

@@ -1720,21 +1720,36 @@ async def test_a_team_keys_batch_loads_the_team_logging_settings_once_for_all_it
     assert team_config.team_config_loads == 1
 
 
-async def test_rows_log_the_prompt_when_the_team_logging_settings_turn_redaction_off(
-    httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("settings_owner", ["metadata", "team_metadata"], ids=["key-logging", "team-logging"])
+@pytest.mark.parametrize(
+    ("permission_owner", "logged"),
+    [(None, REDACTED_BY_LITELLM), ("metadata", "private prompt"), ("team_metadata", "private prompt")],
+    ids=["no-permission", "key-allows-opt-out", "team-allows-opt-out"],
+)
+async def test_logging_settings_that_turn_redaction_off_reach_rows_only_when_the_key_or_team_may_opt_out(
+    settings_owner: str,
+    permission_owner: str | None,
+    logged: str,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     call_log: Final = CallLog()
     monkeypatch.setattr(litellm, "callbacks", [call_log])
     monkeypatch.setattr(litellm, "turn_off_message_logging", True)
-    user: Final = UserAPIKeyAuth(
-        api_key="batch-key", team_id="team-1", team_metadata={"logging": logging_settings("false")}
+    settings: Final = {settings_owner: {"logging": logging_settings("false")}}
+    permission: Final = (
+        {} if permission_owner is None else {permission_owner: {"allow_client_message_redaction_opt_out": True}}
     )
+    owners: Final = {
+        owner: {**settings.get(owner, {}), **permission.get(owner, {})} for owner in ("metadata", "team_metadata")
+    }
+    user: Final = UserAPIKeyAuth.model_validate({"api_key": "batch-key", "team_id": "team-1", **owners})
 
     rows: Final = await run_rows_through_a_router(
         (prompt_body(CHAT_ENDPOINT, "private prompt"),), call_log, CHAT_ENDPOINT, user
     )
 
-    assert rows.logged_message_contents() == ["private prompt"]
+    assert rows.logged_message_contents() == [logged]
 
 
 async def test_responses_row_cannot_claim_another_keys_semantic_cache_scope() -> None:
