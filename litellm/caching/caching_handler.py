@@ -30,8 +30,10 @@ from litellm._internal_context import is_internal_call, post_response_phase
 from litellm._logging import print_verbose, verbose_logger
 from litellm.caching import InMemoryCache
 from litellm.caching.caching import (
+    CachedResponse,
     S3Cache,
     SerializedResponse,
+    cache_entry_age,
     has_per_input_extra_body,
     kwargs_for_input,
     prompt_is_filled_after_the_cache_lookup,
@@ -45,7 +47,7 @@ from litellm.constants import (
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     RESPONSE_CACHE_EXCLUDED_PROVIDERS,
 )
-from litellm.litellm_core_utils.hidden_params import get_hidden_params, recorded_model_prefix
+from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, recorded_model_prefix
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
     update_response_metadata,
 )
@@ -396,6 +398,12 @@ def _set_cached_hidden_param(response: object, key: str, value: object) -> None:
         hidden_params[key] = value
 
 
+def set_cache_hit_params(response: object, cache_key: object, cache_age: float | None) -> None:
+    _set_cached_hidden_param(response, "cache_key", cache_key)
+    if cache_age is not None:
+        _set_cached_hidden_param(response, "cache_age", cache_age)
+
+
 def _stored_model_prefix(cached_result: object) -> str | None:
     entry: Final = as_str_mapping(cached_result)
     prefix: Final = entry.get(LITELLM_MODEL_PREFIX_HIDDEN_PARAM) if entry is not None else None
@@ -417,9 +425,13 @@ _STORED_ENTRY_FIELDS: Final = frozenset((LITELLM_MODEL_PREFIX_HIDDEN_PARAM, CACH
 
 def _without_stored_entry_fields(cached_result: object) -> object:
     entry: Final = as_str_mapping(cached_result)
-    if entry is None or _STORED_ENTRY_FIELDS.isdisjoint(entry):
+    if entry is None or (not isinstance(cached_result, CachedResponse) and _STORED_ENTRY_FIELDS.isdisjoint(entry)):
         return cached_result
-    return {key: value for key, value in entry.items() if key not in _STORED_ENTRY_FIELDS}
+    return {
+        key: {**hidden} if key == HIDDEN_PARAMS_ATTR and (hidden := as_str_mapping(value)) is not None else value
+        for key, value in entry.items()
+        if key not in _STORED_ENTRY_FIELDS
+    }
 
 
 def _entry_prompt_follows_key(cached_result: object) -> bool:
@@ -456,6 +468,7 @@ def _current_format_embedding_entry(entry: object) -> CachedEmbedding | None:
         "prompt_tokens_details": record.prompt_tokens_details,
         "format_version": record.format_version,
         "litellm_model_prefix": record.litellm_model_prefix,
+        "cache_age": cache_entry_age(entry),
     }
     return cached
 
@@ -526,6 +539,7 @@ class LLMCachingHandler:
         self.sync_streaming_chunks: list[object] = []
         self.request_kwargs = _drop_logging_obj_from_kwargs(request_kwargs)
         self.preset_cache_key: object = None
+        self.hit_cache_age: float | None = None
         self.original_function = original_function
         self.start_time = start_time
         if litellm.cache is not None and isinstance(litellm.cache.cache, RedisCache):
@@ -603,7 +617,7 @@ class LLMCachingHandler:
                         end_time=read.end_time,
                         cache_hit=True,
                     )
-                _set_cached_hidden_param(cached_result, "cache_key", self.hit_cache_key())
+                set_cache_hit_params(cached_result, self.hit_cache_key(), self.hit_cache_age)
                 return CachingHandlerResponse(cached_result=cached_result)
             elif (
                 call_type == CallTypes.aembedding.value
@@ -673,6 +687,7 @@ class LLMCachingHandler:
             kwargs=read_kwargs,
             args=args,
         )
+        self.hit_cache_age = cache_entry_age(stored)
         cache_check_end_time: Final = time.perf_counter()
         if _is_cache_miss(stored):
             return CacheRead(kwargs=read_kwargs, checked=True, cached_result=stored)
@@ -776,6 +791,7 @@ class LLMCachingHandler:
                     if per_input_entry and expanded_entry is None:
                         verbose_logger.debug("LiteLLM Cache: unusable per-input embedding entry, treating it as a miss")
                         return CachingHandlerResponse(cached_result=None)
+                    self.hit_cache_age = cache_entry_age(cached_result)
                     stored_response: Final = (
                         _without_stored_entry_fields(cached_result) if expanded_entry is None else expanded_entry
                     )
@@ -832,7 +848,7 @@ class LLMCachingHandler:
                         or self.request_kwargs.get("cache_key")
                         or litellm.cache.get_cache_key(**self.request_kwargs)
                     )
-                    _set_cached_hidden_param(converted_result, "cache_key", cache_key)
+                    set_cache_hit_params(converted_result, cache_key, self.hit_cache_age)
                     return CachingHandlerResponse(cached_result=converted_result)
         return CachingHandlerResponse(cached_result=cached_result)
 
@@ -900,6 +916,13 @@ class LLMCachingHandler:
         prefix: Final = None if first_with_model is None else first_with_model.get("litellm_model_prefix")
         return prefix if isinstance(prefix, str) else None
 
+    @staticmethod
+    def _oldest_age_from_cached_results(cached_result: Sequence[CachedEmbedding | None]) -> float | None:
+        entries: Final = (as_str_mapping(cr) for cr in cached_result)
+        ages: Final = tuple(entry.get("cache_age") for entry in entries if entry is not None)
+        known_ages: Final = tuple(age for age in ages if isinstance(age, float))
+        return max(known_ages, default=None) if len(known_ages) == len(ages) else None
+
     def _process_async_embedding_cached_response(
         self,
         final_embedding_cached_response: EmbeddingResponse | None,
@@ -945,12 +968,14 @@ class LLMCachingHandler:
             if not model_name:
                 model_name = kwargs.get("model")
             model_prefix: Final = self._model_prefix_from_cached_results(cached_result)
+            oldest_age: Final = self._oldest_age_from_cached_results(cached_result)
             final_embedding_cached_response = EmbeddingResponse(
                 model=model_name,
                 data=[None] * len(kwargs_input_as_list),
                 hidden_params={
                     "cache_hit": True,
                     **({} if model_prefix is None else {LITELLM_MODEL_PREFIX_HIDDEN_PARAM: model_prefix}),
+                    **({} if oldest_age is None else {"cache_age": oldest_age}),
                 },
             )
 

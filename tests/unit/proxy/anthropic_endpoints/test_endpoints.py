@@ -7,6 +7,7 @@ import dataclasses
 import datetime
 import json
 import logging
+import time
 import unittest
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from types import MappingProxyType
@@ -2027,3 +2028,21 @@ def test_a_request_rejected_before_setup_logs_the_messages_call_type(
 
     assert response.status_code == 400, response.text
     assert failed_spend_row() == ("failure", "anthropic_messages")
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+async def test_messages_cache_hit_answers_the_seconds_since_its_entry_was_written(
+    cached_proxy: _CachedProxy, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    body: Final = {**_HIT_TEST_BODY, "stream": stream}
+
+    monkeypatch.setattr(time, "time", lambda: 1000.0)
+    miss_headers, _ = await _answer_messages(cached_proxy, body, "cache-age-miss")
+    monkeypatch.setattr(time, "time", lambda: 1030.0)
+    hit_headers, hit_body = await _answer_messages(cached_proxy, body, "cache-age-hit")
+
+    assert len(cached_proxy.provider.calls) == 1
+    assert miss_headers.get("x-litellm-cache-age") is None
+    assert hit_headers.get("x-litellm-cache-age") == "30.0"
+    assert "cache_age" not in str(hit_body)
+    assert type(hit_body) is (str if stream else dict), "hooks that accept only an exact dict must still see one"

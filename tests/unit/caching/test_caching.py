@@ -28,7 +28,14 @@ import litellm
 import litellm.caching.redis_cache as redis_cache_module
 from litellm import CustomLLM, acompletion, aembedding, completion, embedding
 from litellm._internal_context import current_service_target
-from litellm.caching.caching import Cache, CacheMode, enable_cache, response_cache_phase, update_cache
+from litellm.caching.caching import (
+    Cache,
+    CacheMode,
+    cache_entry_age,
+    enable_cache,
+    response_cache_phase,
+    update_cache,
+)
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
@@ -3617,3 +3624,52 @@ def test_responses_cache_key_differs_when_only_the_storage_routing_key_differs()
     assert key_for("tenant-a") == key_for("tenant-a")
     assert key_for("tenant-a") != key_for("tenant-b")
     assert key_for("tenant-a") != cache.get_cache_key(model="gpt-4.1-mini", input="hi", store=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_at", "age"),
+    [(100.0, 10.0), (100, 10.0), (110.0, 0.0), (115.0, 0.0)]
+    + [(float("nan"), None), (float("inf"), None), (float("-inf"), None), (True, None)],
+)
+async def test_get_cache_returns_the_stored_response_unchanged_and_ages_only_a_usable_timestamp(
+    monkeypatch: pytest.MonkeyPatch, stored_at: float, age: float | None
+) -> None:
+    monkeypatch.setattr(time, "time", lambda: 110.0)
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    stored: Final = {"id": "stored-response", "choices": []}
+    cache.cache.set_cache("entry", {"timestamp": stored_at, "response": stored})
+    cache.cache.set_cache("untimed", stored)
+
+    for hit in (cache.get_cache(cache_key="entry"), await cache.async_get_cache(cache_key="entry")):
+        assert hit == stored
+        assert json.dumps(hit) == json.dumps(stored)
+        assert cache_entry_age(hit) == age
+    assert cache.get_cache(cache_key="untimed") == stored
+    assert cache_entry_age(cache.get_cache(cache_key="untimed")) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True])
+async def test_redis_entry_promoted_to_memory_keeps_the_age_of_its_first_write(
+    monkeypatch: pytest.MonkeyPatch, redis_response_cache_clients: tuple[MagicMock, MagicMock], sync: bool
+) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.REDIS, host="127.0.0.1", port="6379")
+    assert isinstance(cache.cache, RedisCache)
+    dual: Final = DualCache(redis_cache=cache.cache, in_memory_cache=InMemoryCache())
+    stored: Final = json.dumps({"timestamp": 100.0, "response": {"id": "redis-response"}})
+    redis_get: Final = MagicMock(return_value=stored) if sync else AsyncMock(return_value=stored)
+    sync_client, async_client = redis_response_cache_clients
+    client: Final = sync_client if sync else async_client
+    client.get = redis_get
+
+    async def read_age() -> float | None:
+        if sync:
+            return cache_entry_age(cache.get_cache(dynamic_cache_object=dual, cache_key="shared-entry"))
+        return cache_entry_age(await cache.async_get_cache(dynamic_cache_object=dual, cache_key="shared-entry"))
+
+    monkeypatch.setattr(time, "time", lambda: 150.0)
+    assert await read_age() == 50.0
+    monkeypatch.setattr(time, "time", lambda: 152.0)
+    assert await read_age() == 52.0
+    assert redis_get.call_count == 1

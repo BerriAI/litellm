@@ -1,6 +1,8 @@
 import asyncio
+import copy
 import datetime
 import inspect
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -12,11 +14,15 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._internal_context import is_internal_call
+from litellm.caching.caching import Cache
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.cost.shared.pricing_bridge import AdjustFacts, CallFacts, price, priced_usage
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.rust_bridge.host import callbacks_legacy_python as legacy
+from litellm.rust_bridge.host.cache import lookup, store_response
 from litellm.rust_bridge.host.callbacks_legacy_python import failure_handler, setup
+from litellm.types.caching import LiteLLMCacheType
 from litellm.types.utils import ModelResponse, Usage
 
 _OCR_KWARGS: Final = MappingProxyType(
@@ -653,3 +659,44 @@ def test_a_route_priced_messages_call_is_logged_as_main_prices_it_and_never_repr
     assert logger.model_call_details["response_cost"] == expected_cost
     assert logger.cost_breakdown == priced_by_python.cost_breakdown
     assert logger.billed_token_rates == priced_by_python.billed_token_rates
+
+
+async def anthropic_messages() -> None:
+    return None
+
+
+@pytest.mark.asyncio
+async def test_finalizing_a_messages_cache_hit_stamps_the_age_on_the_hit_and_not_in_the_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=["anthropic_messages"])
+    monkeypatch.setattr(litellm, "cache", cache)
+    request: Final = {"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "age of a hit"}]}
+    message: Final = {
+        "id": "msg_age",
+        "type": "message",
+        "content": [{"type": "text", "text": "hi"}],
+        "_hidden_params": {"additional_headers": {"llm_provider-request-id": "req_age"}},
+    }
+    stored_message: Final = copy.deepcopy(message)
+    monkeypatch.setattr(time, "time", lambda: 100.0)
+    store_response(cache, message, **request)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    monkeypatch.setattr(time, "time", lambda: 130.0)
+    now: Final = datetime.datetime.now()
+    logger: Final = Logging(
+        model="claude-sonnet-4-5",
+        messages=[],
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=now,
+        litellm_call_id="age",
+        function_id="age",
+    )
+    assert await lookup(cache, anthropic_messages, **request, litellm_logging_obj=logger) is not None
+    served: Final[dict[str, object]] = {}
+
+    legacy.finalize(served, logger, request, now, now, True)
+
+    assert served["_hidden_params"]["cache_age"] == 30.0
+    assert await cache.async_get_cache(**request) == stored_message

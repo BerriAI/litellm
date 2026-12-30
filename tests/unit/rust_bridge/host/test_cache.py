@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import time
 from collections.abc import AsyncIterator, Callable
 from typing import Final
 
@@ -15,11 +16,12 @@ from litellm.rust_bridge.host.cache import (
     configured_cache,
     lookup,
     store_response,
+    store_stream,
     store_verbatim,
     stream_hit,
     wrap_stream,
 )
-from litellm.types.caching import LiteLLMCacheType
+from litellm.types.caching import CACHED_STREAM_EVENTS_KEY, LiteLLMCacheType
 
 
 def test_configured_cache_preserves_identity_and_observes_runtime_replacement(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -195,3 +197,21 @@ async def test_a_hit_on_an_entry_a_bridged_provider_wrote_serves_the_message_wit
 
     assert await lookup(cache, anthropic_messages, **_REQUEST, litellm_logging_obj=logging_obj) == message
     assert logging_obj.cached_model_prefix == "databricks/"
+
+
+@pytest.mark.asyncio
+async def test_a_replayed_stream_hit_carries_the_age_of_its_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=["anthropic_messages"])
+    monkeypatch.setattr(litellm, "cache", cache)
+    delta: Final = 'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"text":"hi"}}\n\n'
+    monkeypatch.setattr(time, "time", lambda: 100.0)
+    await store_stream(cache, {CACHED_STREAM_EVENTS_KEY: [delta]}, **_REQUEST)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    monkeypatch.setattr(time, "time", lambda: 130.0)
+    logging_obj: Final = _logging()
+
+    assert await lookup(cache, anthropic_messages, **_REQUEST, litellm_logging_obj=logging_obj) is not None
+    stream: Final = stream_hit(logging_obj)
+
+    assert stream is not None
+    assert stream._hidden_params["cache_age"] == 30.0

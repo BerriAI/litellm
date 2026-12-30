@@ -216,9 +216,7 @@ def _replace(response: object, cached: Mapping[str, object] | None) -> None:
 
 def stream_hit(logger: Logging) -> object | None:
     """The cached stream Python's caching handler returns for the hit this call read, if it read one."""
-    from litellm.caching.caching_handler import (
-        _set_cached_hidden_param,  # pyright: ignore[reportPrivateUsage]  # the @client cache hit's own hidden params
-    )
+    from litellm.caching.caching_handler import set_cache_hit_params
     from litellm.llms.anthropic.messages.native.response_cache import (
         CachedAnthropicMessagesStreamIterator,
         convert_cached_anthropic_messages_result,
@@ -233,7 +231,7 @@ def stream_hit(logger: Logging) -> object | None:
     )
     if not isinstance(stream, CachedAnthropicMessagesStreamIterator):
         return None
-    _set_cached_hidden_param(stream, "cache_key", hit_cache_key(logger))
+    set_cache_hit_params(stream, hit_cache_key(logger), hit_cache_age(logger))
     return stream
 
 
@@ -269,3 +267,10 @@ def hit_cache_key(logger: Logging) -> object:
 
     handler: Final = logger.llm_caching_handler
     return handler.hit_cache_key() if isinstance(handler, LLMCachingHandler) else None
+
+
+def hit_cache_age(logger: Logging) -> float | None:
+    from litellm.caching.caching_handler import LLMCachingHandler
+
+    handler: Final = logger.llm_caching_handler
+    return handler.hit_cache_age if isinstance(handler, LLMCachingHandler) else None
