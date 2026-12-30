@@ -2,8 +2,9 @@
 knows the table's count on the turn after, with every cited turn resent.
 
 LiteLLM joins Claude's text blocks into one message, keeps each block's citations in `provider_specific_fields` (one
-citation per stream chunk), and on Bedrock turns Converse's search result citations into `url_citation` annotations.
-On /v1/responses the table goes in as a text `input_file`, the shape a Responses client sends a file in."""
+citation per stream chunk), and on Bedrock keeps Converse's search result citations in `citationsContent`, also as
+`url_citation` annotations from v1.116.0. On /v1/responses the table goes in as a text `input_file`, the shape a
+Responses client sends a file in."""
 
 from __future__ import annotations
 
@@ -106,11 +107,10 @@ def _responses_cited(index: int, replies: tuple[Response, ...]) -> None:
 def _bedrock_cited(index: int, replies: tuple[ChatCompletion, ...]) -> None:
     if index != 0:
         return
-    annotations: Final = tuple(
-        annotation for reply in replies for annotation in reply.choices[0].message.annotations or ()
-    )
-    if not annotations:
-        raise ShapeNotProduced("turn 1 carried no url_citation annotation for the stock table")
+    annotated: Final = any(reply.choices[0].message.annotations for reply in replies)
+    cited: Final = any(provider_fields(reply).get("citationsContent") for reply in replies)
+    if not (annotated or cited):
+        raise ShapeNotProduced("turn 1 carried no url_citation annotation or citationsContent for the stock table")
 
 
 def _messages_cited(index: int, replies: tuple[BetaMessage, ...]) -> None:
