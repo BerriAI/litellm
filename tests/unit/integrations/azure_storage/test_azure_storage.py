@@ -1772,6 +1772,36 @@ async def test_retry_never_replaces_the_empty_file_of_another_workers_upload_tha
 
 
 @pytest.mark.asyncio
+async def test_newer_log_replaces_the_empty_file_that_the_failed_try_of_the_older_log_in_its_flush_left(data_lake):
+    logger: Final = _logger_holding_a_token()
+    data_lake.append_fails_once.append("call-1.json")
+    logger.log_queue.extend(_two_logs_of_one_file())
+
+    await _flush(logger)
+    await _flush(logger)
+
+    assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
+    assert _waiting(logger) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_lake", ["entra"], indirect=True)
+async def test_entra_flush_sends_logs_with_no_condition_after_a_log_it_only_skipped(data_lake):
+    """A log whose file a retry is writing right now is skipped, which is not a failed upload"""
+    logger: Final = _logger_holding_a_token()
+    older, newer = _two_logs_of_one_file()
+    logger.log_queue.append(older)
+    await _flush(logger)
+    skipped: Final = _queued_log(*_chat_events("chatcmpl-1")[0])
+    logger._files_being_written.add(logger._file_path_of(skipped))
+    logger.log_queue.extend([skipped, newer])
+
+    await logger.flush_queue()
+
+    assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("data_lake", ["entra"], indirect=True)
 async def test_entra_flush_never_writes_over_a_stored_log_after_another_upload_of_the_flush_failed(data_lake):
     """Before, a flush sent nothing after its first failed upload. A create whose reply is lost empties the file,

@@ -491,10 +491,21 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         self, item: AzureStorageLogQueueItem, earlier: Sequence[AzureStorageLogQueueItem | None]
     ) -> AzureStorageLogQueueItem | None:
         """With Entra ID a flush used to send nothing after its first failed upload, so the logs after one are
-        sent the way a retry is, and never write over a file that is already stored"""
-        after_a_failure: Final = not self.azure_storage_account_key and any(log is not None for log in earlier)
+        sent the way a retry is, and never write over a file that is already stored. Such a log may still replace
+        the empty file that a failed try of an older log of its file left"""
+        after_a_failure: Final = not self.azure_storage_account_key and any(
+            log is not None and log.first_failed_at is not None for log in earlier
+        )
         tried: Final = not (after_a_failure and _storage_is_failing(earlier))
-        log: Final = replace(item, first_failed_at=self._clock()) if after_a_failure and tried else item
+        file_path: Final = self._file_path_of(item)
+        left_by_an_older_try: Final = (
+            held.created_etag for held in self._held if self._file_path_of(held) == file_path
+        )
+        log: Final = (
+            replace(item, first_failed_at=self._clock(), created_etag=next(left_by_an_older_try, None))
+            if after_a_failure and tried
+            else item
+        )
         kept: Final = await self._upload_or_keep(log) if tried else log
         if kept is not None:
             self._hold(kept, tried)
