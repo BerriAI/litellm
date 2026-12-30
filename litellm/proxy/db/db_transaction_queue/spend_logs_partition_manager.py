@@ -23,7 +23,7 @@ from typing import (
     cast,  # noqa: TID251  # db.tx is reached through untyped __getattr__ delegation
 )
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.constants import (
     SPEND_LOG_PARTITION_INTERVAL,
     SPEND_LOG_PARTITION_PRECREATE_AHEAD,
@@ -153,7 +153,7 @@ class SpendLogsPartitionManager:
         precreate_ahead: int = SPEND_LOG_PARTITION_PRECREATE_AHEAD,
     ):
         if interval not in VALID_PARTITION_INTERVALS:
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Invalid SPEND_LOG_PARTITION_INTERVAL %r, falling back to 'day'. Supported values: %s",
                 interval,
                 sorted(VALID_PARTITION_INTERVALS),
@@ -186,7 +186,7 @@ class SpendLogsPartitionManager:
                     SPEND_LOGS_TABLE,
                 )
         except Exception as e:
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Could not determine if %s is partitioned, assuming it is not: %s",
                 SPEND_LOGS_TABLE,
                 e,
@@ -223,7 +223,7 @@ class SpendLogsPartitionManager:
         ):
             budget_ms = remaining_timeout_ms()
             if budget_ms is None:
-                verbose_proxy_logger.info("Run budget spent, leaving the remaining partitions for the next run")
+                verbose_db_logger.info("Run budget spent, leaving the remaining partitions for the next run")
                 break
             try:
                 await self._execute_bounded_ddl(
@@ -264,7 +264,7 @@ class SpendLogsPartitionManager:
                 )
                 ensured.append(name)
             except Exception as e:
-                verbose_proxy_logger.error(
+                verbose_db_logger.error(
                     "Failed to attach spend-log partition %s for [%s, %s): %s. "
                     "If validation of the DEFAULT partition is failing, move any rows in this range out of DEFAULT "
                     "and add a validated CHECK constraint excluding this range to avoid scanning it on attach.",
@@ -333,12 +333,12 @@ class SpendLogsPartitionManager:
         for _, name in elapsed:
             budget_ms: int | None = remaining_timeout_ms()
             if budget_ms is None:
-                verbose_proxy_logger.info("Run budget spent, leaving the remaining partitions for the next run")
+                verbose_db_logger.info("Run budget spent, leaving the remaining partitions for the next run")
                 return
             try:
                 await self._execute_bounded_ddl(prisma_client, f'DROP TABLE IF EXISTS "{name}"', budget_ms)
             except Exception as e:  # noqa: BLE001  # a partition this run cannot drop is left for the next one
-                verbose_proxy_logger.warning("Failed to drop spend-log partition %s: %s", name, e)
+                verbose_db_logger.warning("Failed to drop spend-log partition %s: %s", name, e)
                 return
             yield name
             if not await still_over_target():
@@ -358,11 +358,11 @@ class SpendLogsPartitionManager:
         for name in to_drop:
             budget_ms = remaining_timeout_ms()
             if budget_ms is None:
-                verbose_proxy_logger.info("Run budget spent, leaving the remaining partitions for the next run")
+                verbose_db_logger.info("Run budget spent, leaving the remaining partitions for the next run")
                 break
             try:
                 await self._execute_bounded_ddl(prisma_client, f'DROP TABLE IF EXISTS "{name}"', budget_ms)
                 dropped.append(name)
             except Exception as e:
-                verbose_proxy_logger.warning("Failed to drop spend-log partition %s: %s", name, e)
+                verbose_db_logger.warning("Failed to drop spend-log partition %s: %s", name, e)
         return dropped

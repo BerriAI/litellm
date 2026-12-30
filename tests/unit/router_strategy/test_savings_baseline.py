@@ -72,6 +72,21 @@ class TestModelsForGroup:
             "anthropic/claude-opus-5",
         ]
 
+    def test_resolves_a_model_group_alias_to_the_deployments_it_routes_to(self):
+        ctx: RoutingContext = Router(
+            model_list=[
+                {
+                    "model_name": "top",
+                    "litellm_params": {"model": "anthropic/claude-opus-5"},
+                    "model_info": {"id": "top-1"},
+                }
+            ],
+            model_group_alias={"big": "top", "hidden-big": {"model": "top", "hidden": True}},
+        )._core_ctx
+        assert [_models_in(ctx, name) for name in ("big", "hidden-big")] == [
+            (Baseline("anthropic/claude-opus-5", "top-1"),)
+        ] * 2
+
     def test_treats_an_unknown_group_as_a_model_name(self, parent):
         """A tier can point straight at a provider model rather than a configured group."""
         assert [c.model for c in _models_in(parent, "claude-opus-5")] == ["anthropic/claude-opus-5"]

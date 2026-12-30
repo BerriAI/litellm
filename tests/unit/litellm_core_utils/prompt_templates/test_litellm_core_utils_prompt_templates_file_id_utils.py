@@ -422,6 +422,113 @@ def test_update_responses_input_with_model_file_ids_decodes_an_encoded_id_in_any
     assert updated == [{"role": "user", "content": [text_part, {**file_part, "file_id": raw_id}]}]
 
 
+@pytest.mark.parametrize("output_item_type", ["function_call_output", "custom_tool_call_output"])
+@pytest.mark.parametrize(
+    "file_part",
+    [{"type": "input_audio"}, {"type": "input_file"}, {"type": "input_image", "detail": "auto"}],
+    ids=["audio", "file", "image"],
+)
+def test_update_responses_input_with_model_file_ids_maps_a_managed_id_in_a_tool_output_part(
+    output_item_type: str, file_part: Mapping[str, str]
+) -> None:
+    from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
+        update_responses_input_with_model_file_ids,
+    )
+
+    text_part: Final = {"type": "input_text", "text": "Here is the result."}
+    managed_part: Final = {**file_part, "file_id": UNIFIED_FILE_ID_B64}
+
+    updated: Final = update_responses_input_with_model_file_ids(
+        [{"type": output_item_type, "call_id": "call_1", "output": [text_part, managed_part]}],
+        "model-A",
+        {UNIFIED_FILE_ID_B64: {"model-A": "file-for-model-A", "model-B": "file-for-model-B"}},
+    )
+
+    assert updated == [
+        {
+            "type": output_item_type,
+            "call_id": "call_1",
+            "output": [text_part, {**file_part, "file_id": "file-for-model-A"}],
+        }
+    ]
+
+
+def test_update_responses_input_with_model_file_ids_maps_a_managed_id_in_a_computer_call_screenshot() -> None:
+    from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
+        update_responses_input_with_model_file_ids,
+    )
+
+    updated: Final = update_responses_input_with_model_file_ids(
+        [
+            {
+                "type": "computer_call_output",
+                "call_id": "call_1",
+                "output": {"type": "computer_screenshot", "file_id": UNIFIED_FILE_ID_B64},
+            }
+        ],
+        "model-A",
+        {UNIFIED_FILE_ID_B64: {"model-A": "file-for-model-A", "model-B": "file-for-model-B"}},
+    )
+
+    assert updated == [
+        {
+            "type": "computer_call_output",
+            "call_id": "call_1",
+            "output": {"type": "computer_screenshot", "file_id": "file-for-model-A"},
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "plain text result",
+        {"type": "computer_screenshot", "image_url": "https://example.com/screen.png"},
+        {"type": "computer_screenshot", "file_id": "file-provider-native"},
+        [{"type": "input_audio", "file_id": "file-provider-native"}],
+    ],
+)
+def test_update_responses_input_with_model_file_ids_keeps_a_tool_output_without_managed_ids_as_sent(
+    output: object,
+) -> None:
+    from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
+        update_responses_input_with_model_file_ids,
+    )
+
+    input_items: Final = [{"type": "function_call_output", "call_id": "call_1", "output": output}]
+
+    updated: Final = update_responses_input_with_model_file_ids(
+        input_items, "model-A", {UNIFIED_FILE_ID_B64: {"model-A": "file-for-model-A"}}
+    )
+
+    assert updated == input_items
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        [{"type": "input_file", "file_id": UNIFIED_FILE_ID_B64}],
+        {"type": "computer_screenshot", "file_id": UNIFIED_FILE_ID_B64},
+    ],
+    ids=["part-list", "screenshot-object"],
+)
+@pytest.mark.parametrize(
+    "mapping",
+    [None, {}, {"another-managed-id": {"model-A": "file-for-model-A"}}],
+    ids=["no-mapping", "empty-mapping", "mapping-without-this-id"],
+)
+def test_update_responses_input_with_model_file_ids_keeps_a_managed_id_in_a_tool_output_without_an_access_checked_mapping(
+    output: object, mapping: Mapping[str, Mapping[str, str]] | None
+) -> None:
+    from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
+        update_responses_input_with_model_file_ids,
+    )
+
+    input_items: Final = [{"type": "function_call_output", "call_id": "call_1", "output": output}]
+
+    assert update_responses_input_with_model_file_ids(input_items, "model-A", mapping) == input_items
+
+
 @pytest.mark.parametrize("unusable_file_id", [[1], {"a": 1}])
 def test_update_responses_input_with_model_file_ids_keeps_a_non_string_file_id_as_sent(unusable_file_id):
     from litellm.litellm_core_utils.prompt_templates.file_id_utils import (

@@ -204,6 +204,7 @@ budget_reservation_disabled_info_emitted = False
 DYNAMIC_RATE_LIMIT_ERROR_THRESHOLD_PER_MINUTE = get_env_int("DYNAMIC_RATE_LIMIT_ERROR_THRESHOLD_PER_MINUTE", 1)
 DEFAULT_SQS_BATCH_SIZE: Final = get_env_int("DEFAULT_SQS_BATCH_SIZE", 512)
 SQS_SEND_MESSAGE_ACTION: Final = "SendMessage"
+SQS_SEND_TIMEOUT_SECONDS: Final = 30.0
 SQS_API_VERSION: Final = "2012-11-05"
 DEFAULT_MAX_RETRIES: Final = get_env_int("DEFAULT_MAX_RETRIES", 2)
 # Max records accepted in one POST /v1/callbacks/logs batch. Bounds the blast
@@ -819,6 +820,7 @@ VLLM_PROMPT_DERIVED_FIELDS: Final = (*VLLM_STREAM_PROMPT_FIELDS, "prompt_logprob
 VLLM_PROMPT_FIELD_REQUEST_PARAMS: Final = ("prompt_logprobs", "return_prompt_text", "return_token_ids")
 CACHE_HIT_MAY_KEEP_PROMPT_FIELDS: Final = "cache_hit_may_keep_prompt_fields"
 CACHE_ENTRY_PROMPT_FOLLOWS_KEY: Final = "litellm_prompt_follows_cache_key"
+CACHE_ENTRY_STREAM_LOGPROBS_KEY: Final = "litellm_stream_logprobs"
 ### SPEND TRACKING ###
 DEFAULT_REPLICATE_GPU_PRICE_PER_SECOND: Final = get_env_float(
     "DEFAULT_REPLICATE_GPU_PRICE_PER_SECOND", 0.001400
@@ -913,6 +915,10 @@ ANTHROPIC_IMAGE_PIXELS_PER_TOKEN: Final = 750
 OPENAI_PDF_TEXT_PAGE_FRAMING_TOKENS: Final = 13
 OPENAI_CHAT_PDF_FILE_TOKENS: Final = 192
 TEXT_READ_PDF_DOCUMENT_TOKENS: Final = 46
+GEMINI_PDF_PAGE_TOKENS: Final = 560
+GEMINI_HIGH_PDF_PAGE_TOKENS: Final = 1120
+GEMINI_2_PDF_PAGE_TOKENS: Final = 258
+GEMINI_2_ONE_PAGE_PDF_TOKENS: Final = 1290
 PDF_DATA_URL_PREFIX: Final = "data:application/pdf;base64,"
 TRUNCATED_BASE64_MARKER: Final = "[base64_data truncated: "
 PDF_MAX_FORM_XOBJECT_DEPTH: Final = 32
@@ -1031,6 +1037,7 @@ LITELLM_CHAT_PROVIDERS: Final = [
     "heroku",
     "oci",
     "morph",
+    "opencode",
     "opencode_go",
     "lambda_ai",
     "inception",
@@ -1053,10 +1060,24 @@ PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO: Final = frozenset(
     }
 )
 
-PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS: Final = frozenset({"ollama", "ollama_chat", "lemonade"})
+OLLAMA_PROVIDERS: Final = frozenset({"ollama", "ollama_chat"})
+PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS: Final = frozenset({*OLLAMA_PROVIDERS, "lemonade"})
 FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS: Final = 60
+RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS: Final = 2.0
+RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS: Final = 1.0
+RUNTIME_MODEL_INFO_LATE_ANSWER_TIMEOUT_SECONDS: Final = 30.0
+RUNTIME_MODEL_INFO_LATE_ANSWER_MAX_RUNNING: Final = 256
+RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS: Final = 32
+RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE: Final = 1024
+MODEL_INFO_CACHE_SIZE: Final = get_env_int(
+    "MODEL_INFO_CACHE_SIZE",
+    DEFAULT_MAX_LRU_CACHE_SIZE if get_env_int_or_none("DEFAULT_MAX_LRU_CACHE_SIZE") is not None else 8192,
+)
+SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS: Final = 60
+PROVIDERS_WHOSE_MODEL_INFO_COMES_FROM_A_SERVER: Final = PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS | {"huggingface"}
 
 SUBSCRIPTION_BACKED_PROVIDERS: Final = frozenset({"chatgpt"})
+PROVIDERS_WHOSE_ROW_DESCRIBES_AN_UNPREFIXED_BASE_MODEL: Final = frozenset({"github_copilot"})
 A2A_CHAT_COMPLETION_BRIDGE_PROVIDERS: Final = frozenset({"databricks_agent"})
 A2A_COMPLETION_BRIDGE_WORKING_MESSAGE: Final = "Processing request..."
 
@@ -1229,6 +1250,7 @@ openai_compatible_endpoints: Final[list[str]] = [
     "api.llama.com/compat/v1/",
     "api.featherless.ai/v1",
     "inference.api.nscale.com/v1",
+    "api.tokenfactory.nebius.com/v1",
     "api.studio.nebius.ai/v1",
     "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
     "https://dashscope.aliyuncs.com/compatible-mode/v1",
@@ -1331,6 +1353,7 @@ openai_compatible_providers: Final[list[str]] = [
     "v0",
     "helicone",
     "morph",
+    "opencode",
     "opencode_go",
     "lambda_ai",
     "inception",
@@ -1361,6 +1384,7 @@ openai_compatible_providers: Final[list[str]] = [
     "wally",
     "huawei_maas",
     "lyceum",
+    "coreweave",
 ]
 
 OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS: Final = frozenset({"openai"} | frozenset(openai_compatible_providers))
@@ -1397,6 +1421,7 @@ _openai_like_providers: Final[list[str]] = [
     "lemonade",
     "watsonx",
     "inferenceapis",
+    "cysuo",
 ]  # private helper. similar to openai but require some custom auth / endpoint handling, so can't use the openai sdk
 # well supported replicate llms
 replicate_models: Final[set[str]] = set(
@@ -1857,6 +1882,7 @@ SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY: Final = "_session_deployment_affin
 SESSION_DEPLOYMENT_AFFINITY_CONVERSATION_METADATA_KEY: Final = "_session_deployment_affinity_conversation"
 SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY: Final = "_session_deployment_affinity_declined"
 REDACTED_HEADER_VALUE: Final = "***REDACTED***"
+WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX: Final = "openai-insecure-api-key."
 OUTPUT_TOKEN_CEILING_PARAMS: Final = frozenset({"max_tokens", "max_completion_tokens", "max_output_tokens"})
 CLIENT_OUTPUT_CEILING_METADATA_KEY: Final = "_client_output_ceiling"
 CONSUMED_REQUEST_TAGS_METADATA_KEY: Final = "_consumed_request_tags"
@@ -1864,6 +1890,7 @@ SYSTEM_TAG_PREFIXES: Final = ("litellm:", "LITELLM_AI_TOOL:")
 ROUTING_REQUEST_TAGS_METADATA_KEY: Final = "_routing_request_tags"
 BAGGAGE_MAPPED_TAGS_METADATA_KEY: Final = "_baggage_mapped_tags"
 VECTOR_STORE_CALLER_METADATA_KWARG: Final = "litellm_vector_store_caller_metadata"
+GOOGLE_DECISIONS_REQUEST_KWARG: Final = "litellm_google_decisions_request"
 ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY: Final = "_litellm_router_usage_counted_tokens"
 USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY: Final = "_litellm_usage_based_routing_counted_tokens"
 INTERNAL_CALL_ORIGIN_METADATA_KEY: Final = "internal_call_origin"
@@ -1947,8 +1974,12 @@ ALLOWED_VERTEX_AI_PASSTHROUGH_HEADERS: Final = {
 PASS_THROUGH_HEADER_PREFIX: Final = "x-pass-"
 TYPESAFE_DANGER_ZONE_HEADER_PREFIX: Final = "typesafe-danger-zone-"
 INTERNAL_KWARG_PREFIX: Final = "_litellm_"
+DEFAULT_MODEL_COST_MAP_URL: Final = (
+    "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+)
 CONTROL_OPTIONS_KEY: Final = f"{INTERNAL_KWARG_PREFIX}control"
 SESSION_ID_FROM_TRACE_ID_PARAM_KEY: Final = f"{INTERNAL_KWARG_PREFIX}session_id_from_trace_id"
+SENT_SESSION_ID_PARAM_KEY: Final = f"{INTERNAL_KWARG_PREFIX}sent_session_id"
 
 AZURE_SPEECH_CUSTOM_LLM_PROVIDER: Final = "azure_speech"
 AZURE_SPEECH_PASS_THROUGH_ROUTE_PREFIX: Final = "/azure_speech"
@@ -2069,6 +2100,9 @@ CP_RETURN_TO_COOKIE_PREFIX: Final = "return_to.v1."
 CLI_SSO_SESSION_CACHE_KEY_PREFIX: Final = "cli_sso_session"
 CLI_SSO_SESSION_TTL_SECONDS: Final = 600
 CLI_SESSION_KEY_PREFIX: Final = "cli-session"
+JWT_SESSION_KEY_PREFIX: Final = "jwt-session"
+JWT_SESSION_KEY_MAX_USER_ID_BYTES: Final = 512
+JWT_SESSION_KEY_HASHED_USER_ID_PREFIX: Final = "sha256:"
 # Support both CLI_JWT_EXPIRATION_HOURS and LITELLM_CLI_JWT_EXPIRATION_HOURS for backwards compatibility
 CLI_JWT_EXPIRATION_HOURS: Final = get_env_int(
     "CLI_JWT_EXPIRATION_HOURS", get_env_int("LITELLM_CLI_JWT_EXPIRATION_HOURS", 24)
@@ -2259,6 +2293,7 @@ LITELLM_SETTINGS_SAFE_DB_OVERRIDES: Final = [
     "max_ui_session_budget",
     "budget_rollover",
     "personal_key_model_access_from_teams",
+    "strip_base64_files_from_logs",
     "mcp_tool_search",
     "turn_off_message_logging",
     "datadog_params",
@@ -2341,6 +2376,7 @@ SENTRY_DENYLIST: Final = [
     "x-goog-api-key",
     "ocp-apim-subscription-key",
     "x-litellm-api-key",
+    "x-litellm-claude-connection-token",
     "x-mcp-auth",
     "cookie",
     "set-cookie",
@@ -2681,6 +2717,7 @@ HARNESS_STREAM_READ_CHUNK_BYTES: Final = 64 * 1024
 HARNESS_EVENT_QUEUE_MAX_SIZE: Final = 1024
 HARNESS_PROCESS_KILL_GRACE_SECONDS: Final = 5.0
 HARNESS_RESUME_COMMAND_TIMEOUT_SECONDS: Final = 30.0
+HARNESS_VERSION_COMMAND_TIMEOUT_SECONDS: Final = 10.0
 HARNESS_SNAPSHOT_SKIP_DIRS: Final = frozenset(
     {
         ".git",

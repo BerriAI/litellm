@@ -200,6 +200,54 @@ async def test_a_duplicate_agent_name_or_id_is_a_name_conflict(
     assert answer == Refused("name_conflict", "An agent with this name or ID already exists.")
 
 
+_CONTENTION_WORDING: Final = ("deadlock detected", "40P01", "canceling statement due to lock timeout")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", _CONTENTION_WORDING)
+async def test_a_duplicate_agent_name_worded_like_contention_is_a_name_conflict(agent_database: str, name: str) -> None:
+    async def register_twice(tx: PrismaTransaction) -> None:
+        await tx.execute_raw(_INSERT_AGENT, "first", name)
+        await tx.execute_raw(_INSERT_AGENT, "second", name)
+
+    async with connected_proxy_prisma(agent_database) as client:
+        answer: Final = await transaction(client, register_twice)
+    assert answer == Refused("name_conflict", "An agent with this name or ID already exists.")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", _CONTENTION_WORDING)
+async def test_another_duplicate_worded_like_contention_is_raised(agent_database: str, value: str) -> None:
+    async def retire_twice(tx: PrismaTransaction) -> None:
+        await tx.execute_raw(_INSERT_RETIRED, value)
+        await tx.execute_raw(_INSERT_RETIRED, value)
+
+    async with connected_proxy_prisma(agent_database) as client:
+        with pytest.raises(RawQueryError):
+            await transaction(client, retire_twice)
+
+
+@pytest.mark.asyncio
+async def test_a_deadlock_with_another_change_asks_the_caller_to_retry(agent_database: str) -> None:
+    both_hold_one: Final = asyncio.Barrier(2)
+
+    def lock_in_order(first: str, second: str) -> Callable[[PrismaTransaction], Awaitable[None]]:
+        async def work(tx: PrismaTransaction) -> None:
+            await tx.execute_raw(f'LOCK TABLE "{first}" IN ACCESS EXCLUSIVE MODE')
+            await both_hold_one.wait()
+            await tx.execute_raw(f'LOCK TABLE "{second}" IN ACCESS EXCLUSIVE MODE')
+
+        return work
+
+    async with connected_proxy_prisma(agent_database) as client:
+        answers: Final = await asyncio.gather(
+            transaction(client, lock_in_order("LiteLLM_RetiredAgent", "LiteLLM_AgentsTable")),
+            transaction(client, lock_in_order("LiteLLM_AgentsTable", "LiteLLM_RetiredAgent")),
+        )
+    retry: Final = Refused("retry_transaction", "Another change holds this agent. Try again.")
+    assert sorted(answers, key=lambda answer: answer is None) == [retry, None]
+
+
 @pytest.mark.asyncio
 async def test_a_lock_held_by_another_change_asks_the_caller_to_retry(agent_database: str) -> None:
     lock: Final = 'LOCK TABLE "LiteLLM_RetiredAgent" IN ACCESS EXCLUSIVE MODE'

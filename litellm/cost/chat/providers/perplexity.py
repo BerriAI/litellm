@@ -39,7 +39,7 @@ def cost_per_token(
     elif isinstance(cost_info, (int, float)) and not isinstance(cost_info, bool):
         total_cost = float(cost_info)
     reported_cost: Final = None if total_cost is None else finite_reported_cost(float(total_cost))
-    if reported_cost is not None:
+    if reported_cost is not None and reported_cost >= 0:
         return (0.0, reported_cost)
 
     ## FALLBACK: Calculate cost manually if Perplexity doesn't provide it

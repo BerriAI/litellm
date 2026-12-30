@@ -296,6 +296,31 @@ async def test_vector_store_file_list_resolves_credentials_from_model_query_para
     )
 
 
+@pytest.mark.parametrize("blank", [None, ""])
+@pytest.mark.asyncio
+async def test_vector_store_file_list_treats_a_blank_api_key_as_no_caller_credential(blank):
+    request = MagicMock(spec=Request)
+    request.query_params = {"model": "team-openai"}
+    request.headers = {}
+
+    llm_router = route_entry_points_to_stubs(MagicMock())
+    llm_router.get_deployment_credentials_with_provider.return_value = {
+        "api_key": "team-openai-key",
+        "api_base": "https://api.openai.com/v1",
+        "custom_llm_provider": "openai",
+        "model": "openai/gpt-4o-mini",
+    }
+
+    result = await _update_request_data_with_model_routing_hint(
+        data={"vector_store_id": "vs_123", "api_key": blank, "api_base": blank},
+        request=request,
+        llm_router=llm_router,
+    )
+
+    assert result["api_key"] == "team-openai-key"
+    assert result["api_base"] == "https://api.openai.com/v1"
+
+
 @pytest.mark.asyncio
 async def test_vector_store_file_list_registry_routed_model_skips_key_model_grant():
     request = MagicMock(spec=Request)

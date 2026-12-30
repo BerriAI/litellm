@@ -21,7 +21,6 @@ from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.token_counter import without_input_audio
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.llms.custom_httpx.sse_lines import iter_sse_lines
-from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import Choices, Message, ModelResponse, Usage
 from litellm.utils import token_counter
@@ -173,9 +172,6 @@ class HuggingFaceEmbeddingConfig(BaseConfig):
 
         return optional_params
 
-    def get_hf_api_key(self) -> str | None:
-        return get_secret_str("HUGGINGFACE_API_KEY")
-
     def read_tgi_conv_models(self) -> tuple[set[str], set[str]]:
         try:
             global tgi_models_cache, conv_models_cache
@@ -216,23 +212,6 @@ class HuggingFaceEmbeddingConfig(BaseConfig):
             return tgi_models, conv_models
         except Exception:
             return set(), set()
-
-    def get_hf_task_for_model(self, model: str) -> tuple[hf_tasks, str]:
-        # read text file, cast it to set
-        # read the file called "huggingface_llms_metadata/hf_text_generation_models.txt"
-        if model.split("/")[0] in hf_task_list:
-            split_model: Final = model.split("/", 1)
-            return split_model[0], split_model[1]
-        tgi_models, conversational_models = self.read_tgi_conv_models()
-
-        if model in tgi_models:
-            return "text-generation-inference", model
-        elif model in conversational_models:
-            return "conversational", model
-        elif "roneneldan/TinyStories" in model:
-            return "text-generation", model
-        else:
-            return "text-generation-inference", model  # default to tgi
 
     def transform_request(
         self,
