@@ -40,7 +40,7 @@ from litellm.integrations.custom_logger import CustomLogger
 
 class ReplaceError(CustomLogger):
     async def async_post_call_failure_hook(self, request_data, original_exception, user_api_key_dict, traceback_str=None):
-        if request_data.get("user") == "{_REPLACED}":
+        if "{_REPLACED}" in str(request_data):
             return HTTPException(400, "Request blocked by policy")
 
 hook = ReplaceError()
@@ -189,36 +189,13 @@ def test_server_span_of_a_request_that_failed_auth_or_parsing_stays_a_proxy_exce
     assert server.get("status_code") == _ERROR
 
 
-@pytest.mark.parametrize(
-    ("path", "model", "text", "extra", "client_message"),
-    (
-        *(
-            pytest.param(path, model, text, {}, expected, id=f"{case}-{path.rsplit('/', 1)[-1]}")
-            for path in ("/v1/chat/completions", "/v1/messages", "/v1/responses")
-            for case, model, text, expected in (
-                ("guardrail", "status-429", "say tripwire", "tripwire"),
-                ("unknown-model", "no-such-model", "hi", "no-such-model"),
-            )
-        ),
-        *(
-            pytest.param(
-                path, "status-429", "hi", {"user": _REPLACED}, "Request blocked by policy", id=f"callback-{path}"
-            )
-            for path in ("/v1/chat/completions", "/v1/responses")
-        ),
-    ),
-)
-def test_server_span_of_an_error_that_is_not_the_providers_describes_what_the_client_got(
-    rig: Rig, path: str, model: str, text: str, extra: Mapping[str, JsonValue], client_message: str
-) -> None:
+def _assert_server_span_describes_the_response(rig: Rig, path: str, model: str, text: str, client_message: str) -> None:
     trace_id: Final = uuid.uuid4().hex
     messages: Final[JsonValue] = [{"role": "user", "content": text}]
     prompt: Final[Mapping[str, JsonValue]] = (
         {"input": text} if path == "/v1/responses" else {"messages": messages, "max_tokens": 16}
     )
-    response: Final = rig.proxy.request(
-        "POST", path, {"model": model, **prompt, **extra}, headers=_trace_headers(trace_id)
-    )
+    response: Final = rig.proxy.request("POST", path, {"model": model, **prompt}, headers=_trace_headers(trace_id))
     assert response.status_code == 400, response.text
     assert client_message in response.json()["error"]["message"]
     server: Final = _server_span(
@@ -232,3 +209,22 @@ def test_server_span_of_an_error_that_is_not_the_providers_describes_what_the_cl
     assert server["attributes"]["error.message"] == response.json()["error"]["message"]
     assert server["attributes"]["litellm.provider.error.code"] == "400"
     assert server.get("status_code") == _ERROR
+
+
+@pytest.mark.parametrize("path", ("/v1/chat/completions", "/v1/messages", "/v1/responses"))
+@pytest.mark.parametrize(
+    ("model", "text", "client_message"),
+    (
+        pytest.param("status-429", "say tripwire", "tripwire", id="guardrail"),
+        pytest.param("no-such-model", "hi", "no-such-model", id="unknown-model"),
+    ),
+)
+def test_server_span_of_a_proxy_refusal_describes_what_the_client_got(
+    rig: Rig, path: str, model: str, text: str, client_message: str
+) -> None:
+    _assert_server_span_describes_the_response(rig, path, model, text, client_message)
+
+
+@pytest.mark.parametrize("path", ("/v1/chat/completions", "/v1/responses"))
+def test_server_span_of_an_error_a_callback_replaced_describes_what_the_client_got(rig: Rig, path: str) -> None:
+    _assert_server_span_describes_the_response(rig, path, "status-429", _REPLACED, "Request blocked by policy")
