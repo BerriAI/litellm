@@ -342,10 +342,47 @@ def test_a_login_rerun_keeps_an_entry_holding_a_static_key_and_says_how_to_chang
     assert tools.codex.read_text().startswith(codex_entry)
     assert tools.codex_servers()["jira"] == {"url": jira, "http_headers_helper": command}
     output: Final = capsys.readouterr().out
-    kept: Final = "since your entry holds a static key: github. Remove the entry, or rerun with --api-key"
+    kept: Final = (
+        "since your entry holds a static key: github. Remove the entry, or rerun with --api-key and --gateway-url"
+    )
     assert output.count(f"{kept}, to change it") == 1, output
     assert output.count(f"{kept} on Codex 0.149.0 or newer, to change it") == 1, output
     assert "refreshed" not in output
+
+
+def test_a_login_run_names_the_gateway_flag_wherever_it_offers_a_key_run_since_a_key_run_never_reads_the_login(
+    tools: _Tools, capsys: pytest.CaptureFixture[str]
+) -> None:
+    url: Final = f"{GATEWAY}/github/mcp"
+    tools.claude.write_text(json.dumps({"mcpServers": {"github": _static("github")}}))
+    tools.codex.parent.mkdir()
+    static_header: Final = f'http_headers = {{ {HEADER} = "Bearer {VIRTUAL_KEY}" }}'
+    tools.codex.write_text(f'[mcp_servers.github]\nurl = "{url}"\n{static_header}\n')
+    unset: Final = "http://localhost:4000"
+    login_run: Final = _serving("github")
+    key_run: Final = _serving("github")
+
+    configure_mcp_servers(
+        _context(base_url=unset, base_url_explicit=False),
+        _logged_in(),
+        get=login_run,
+        helper=_lite_helper,
+        codex_version=_codex_with_helpers,
+        codex_login=_login_readable,
+    )
+    offers: Final = tuple(line for line in capsys.readouterr().out.splitlines() if "--api-key" in line)
+    configure_mcp_servers(
+        _context(base_url=unset, base_url_explicit=False, api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=key_run,
+        codex_version=_codex_with_helpers,
+        codex_login=_login_readable,
+    )
+
+    assert [asked for asked, _ in login_run.asked] == [f"{GATEWAY}/v1/mcp/server"]
+    assert [asked for asked, _ in key_run.asked] == [f"{unset}/v1/mcp/server"]
+    assert len(offers) == 2, offers
+    assert all("--gateway-url" in line for line in offers), offers
 
 
 _THEIR_HELPERS: Final = (
@@ -1215,7 +1252,12 @@ def test_each_way_the_listing_can_fail_gets_its_own_explanation_and_writes_nothi
     "vault,connection,named",
     [
         (FakeSecretVault, {"base_url": "http://localhost:4000", "base_url_explicit": False}, "Run `lite login` first"),
-        (_logged_in, {"base_url": "https://other.example.com"}, "lite --base-url https://other.example.com login"),
+        (
+            _logged_in,
+            {"base_url": "https://other.example.com"},
+            "Run `lite --base-url https://other.example.com login` first, or pass --api-key with a long-lived virtual "
+            "key and --gateway-url https://other.example.com.",
+        ),
     ],
 )
 def test_without_a_key_or_a_login_issued_for_the_gateway_the_command_names_both_ways_in(
@@ -1530,6 +1572,7 @@ def test_a_login_run_offers_codex_a_key_run_only_where_it_would_change_codex_or_
     key_run_changed_codex: Final = tools.codex.read_bytes() != after_login_run
     assert shown, "the login run said nothing about Codex"
     assert all("--api-key" not in line or key_run_changed_codex or "0.149.0" in line for line in shown), shown
+    assert all("--api-key" not in line or "--gateway-url" in line for line in shown), shown
 
 
 @pytest.mark.parametrize(

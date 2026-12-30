@@ -223,7 +223,7 @@ def _stored_login(settings: ConnectionSettings, vault: SecretVault) -> tuple[str
     if key is None:
         raise click.ClickException(
             f"No usable `lite login` is stored for {gateway}. Run `lite --base-url {gateway} login` first, or pass "
-            "--api-key with a long-lived virtual key."
+            f"--api-key with a long-lived virtual key and --gateway-url {gateway}."
         )
     return gateway, key
 
@@ -450,7 +450,7 @@ def _plan_claude(path: Path, urls: Mapping[str, str], credential: ClaudeCredenti
         sync,
         partial(stage_claude_settings, path, merged),
         partial(_land_if_untouched, path, read, ClaudeSettingsError, partial(land_claude_settings, path)),
-        "rerun with --api-key",
+        "rerun with --api-key and --gateway-url",
     )
 
 
@@ -474,7 +474,7 @@ def _plan_codex(path: Path, urls: Mapping[str, str], credential: ClaudeCredentia
         sync,
         partial(stage_codex_settings, path, updated),
         partial(_land_if_untouched, path, read, CodexSettingsError, partial(land_codex_settings, path)),
-        "rerun with --api-key on Codex 0.149.0 or newer",
+        "rerun with --api-key and --gateway-url on Codex 0.149.0 or newer",
     )
 
 
@@ -488,13 +488,13 @@ def codex_login_refusal(
     if not native_keychain and not secret_in_file():
         return (
             "Codex starts `lite` without your desktop session, so it cannot read a login kept in the system "
-            "keyring. Pass --api-key, which needs Codex 0.149.0 or newer, or run `lite login` again with "
-            "LITELLM_CLI_DISABLE_KEYRING=1."
+            "keyring. Pass --api-key and --gateway-url, which needs Codex 0.149.0 or newer, or run `lite login` "
+            "again with LITELLM_CLI_DISABLE_KEYRING=1."
         )
     if native_keychain and opted_out():
         return (
             "Codex starts `lite` without LITELLM_CLI_DISABLE_KEYRING, so it would move your login into the "
-            "keychain. Pass --api-key, which needs Codex 0.149.0 or newer, to write Codex."
+            "keychain. Pass --api-key and --gateway-url, which needs Codex 0.149.0 or newer, to write Codex."
         )
     return None
 
