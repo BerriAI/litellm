@@ -66,10 +66,32 @@ _WEATHER_TOOL_IN_RESPONSE: Final[Mapping[str, JsonValue]] = {
 }
 
 
+_BASE_INPUT: Final = GEMINI_4_ARGON_TEST_CASE.litellm_request["input"]
+assert isinstance(_BASE_INPUT, list)
+_INPUT_WITHOUT_AN_EARLIER_REPLY: Final[Mapping[str, JsonValue]] = {"input": _BASE_INPUT[:1]}
+_PREVIOUS_RESPONSE_NOT_FOUND: Final = Refused(
+    {
+        "error": {
+            "message": "litellm.BadRequestError: Previous response with id 'resp_synthetic_previous_response' not "
+            "found. LiteLLM rebuilds this model's conversation from the LiteLLM proxy's spend logs, so the id must be "
+            "a response this proxy served and already logged, with a database, `disable_spend_logs` left off, and "
+            "`store_prompts_in_spend_logs: true` in general_settings and not turned off in the key's or team's "
+            "metadata.\n\nLiteLLM: model group 'vertex_ai/gemini-4-argon' failed with the error above. No fallback "
+            "was attempted.",
+            "type": "invalid_request_error",
+            "param": "previous_response_id",
+            "code": "400",
+            "provider_specific_fields": {"code": "previous_response_not_found"},
+        }
+    }
+)
+
+
 @dataclass(frozen=True, slots=True)
 class GeminiParamCase:
     contract: ParamContract
     litellm_response: Mapping[str, JsonValue] = field(default_factory=dict)
+    litellm_request: Mapping[str, JsonValue] = field(default_factory=dict)
 
 
 def _generation_config(**settings: JsonValue) -> Mapping[str, JsonValue]:
@@ -154,16 +176,18 @@ GEMINI_4_ARGON_PARAM_CASES: Final[Mapping[str, GeminiParamCase]] = {
     "moderation": _refused_unless_dropped("moderation", _BRIDGE_CANNOT_TRANSLATE),
     "partial_images": _refused_unless_dropped("partial_images", _BRIDGE_CANNOT_TRANSLATE),
     "context_management": _refused_unless_dropped("context_management"),
+    "previous_response_id": GeminiParamCase(
+        ParamContract(drop_params_off=_PREVIOUS_RESPONSE_NOT_FOUND, drop_params_on=_PREVIOUS_RESPONSE_NOT_FOUND),
+        litellm_request=_INPUT_WITHOUT_AN_EARLIER_REPLY,
+    ),
 }
 
 _NEVER_REACHES_GEMINI: Final = "Gemini never receives it and the caller gets a 200 with or without drop_params"
 KNOWN_BUGS: Final[Mapping[str, str]] = {
     "include": f"`include` is silently ignored, {_NEVER_REACHES_GEMINI}",
     "parallel_tool_calls": f"`parallel_tool_calls=false` is silently ignored, {_NEVER_REACHES_GEMINI}",
-    "conversation": f"an unknown `conversation` is silently ignored and the response is not attached to it, "
+    "conversation": f"`conversation` is silently ignored and the response is not attached to it, "
     f"{_NEVER_REACHES_GEMINI}",
-    "previous_response_id": "an unknown `previous_response_id` is silently ignored and echoed back in a 200 as if "
-    "the conversation had been continued",
     "background": f"`background=true` is silently ignored and the response is returned synchronously, "
     f"{_NEVER_REACHES_GEMINI}",
     "background_options": f"`background_options` is silently ignored, {_NEVER_REACHES_GEMINI}",
@@ -195,6 +219,7 @@ def test_responses_params_gemini_4_argon(
     assert_param_contract(
         replace(
             GEMINI_4_ARGON_TEST_CASE,
+            litellm_request={**GEMINI_4_ARGON_TEST_CASE.litellm_request, **case.litellm_request},
             expected_litellm_response={**GEMINI_4_ARGON_TEST_CASE.expected_litellm_response, **case.litellm_response},
         ),
         param,
