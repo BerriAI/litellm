@@ -52,7 +52,7 @@ from litellm.constants import (
     OTEL_SERVICE_NAME_METADATA_KEYS,
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
     PREVIOUS_RESPONSE_IDS_METADATA_KEY,
-    PROXY_CALLER_FIELDS_KEY,
+    PROXY_CALLER_FIELDS_KWARG,
     PROXY_STAMPED_AGENT_METADATA_KEYS,
     REDACTED_HEADER_VALUE,
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
@@ -634,6 +634,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "proxy_server_request",
     "_litellm_messages_prompt_cache_key_hint",
     "_litellm_messages_key_hash_stamp",
+    PROXY_CALLER_FIELDS_KWARG,
     "standard_logging_object",
     "secret_fields",
     "github_copilot_user_session",
@@ -3674,6 +3675,7 @@ def refresh_proxy_server_request_body_snapshot(
                 "_litellm_strip_stream_usage",
                 "_headroom_request_context",
                 SENT_SESSION_ID_PARAM_KEY,
+                PROXY_CALLER_FIELDS_KWARG,
             }
         )
         | _TRANSPORT_ONLY_CREDENTIAL_KEYS
@@ -3884,11 +3886,10 @@ async def add_litellm_data_to_request(
     verbose_proxy_logger.debug("Request Headers: %s", _logging_safe_headers)
     verbose_proxy_logger.debug("Raw Headers: %s", _raw_headers)
 
-    _caller_fields: Final = (
-        {PROXY_CALLER_FIELDS_KEY: tuple(name for name, value in _body.items() if value is not None)}
-        if route_type in DECISIONS_HANDLERS
-        else {}
-    )
+    if route_type in DECISIONS_HANDLERS:
+        data[PROXY_CALLER_FIELDS_KWARG] = tuple(  # rebind-ok: data is an out-param
+            name for name, value in _body.items() if value is not None
+        )
 
     if forward_llm_auth and "x-api-key" in _headers:
         _reject_unopted_credential_document(_headers["x-api-key"], general_settings)
@@ -3925,7 +3926,6 @@ async def add_litellm_data_to_request(
                 if name in sent_fields and not is_blank_configurable_credential(name, sent_fields[name])
             )
         ),
-        **_caller_fields,
         "arrival_time": arrival_time,  # Track when request arrived at proxy
     }
 

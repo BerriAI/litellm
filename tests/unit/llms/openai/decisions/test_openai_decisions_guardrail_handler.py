@@ -6,6 +6,7 @@ import pytest
 from fastapi import HTTPException
 
 from litellm.caching.dual_cache import DualCache
+from litellm.constants import PROXY_CALLER_FIELDS_KWARG
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.prompt_templates.factory import resolve_structured_messages
@@ -320,7 +321,8 @@ async def test_every_field_a_decision_request_forwards_is_scanned_and_masked() -
         cache=DualCache(),
         data={
             **copy.deepcopy(request_body),
-            "proxy_server_request": {"caller_fields": tuple(request_body)},
+            "proxy_server_request": {},
+            PROXY_CALLER_FIELDS_KWARG: tuple(request_body),
             "guardrail_to_apply": guardrail,
         },
         call_type="adecisions",

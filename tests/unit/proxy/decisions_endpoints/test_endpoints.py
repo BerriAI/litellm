@@ -3661,7 +3661,11 @@ def test_a_caller_cannot_claim_a_deployment_param_as_its_own_field(
         status_code=500 if in_fallback else 200, json=_OPENAI_DECISION_RESPONSE
     )
     backup: Final = respx_mock.post("https://backup.example/v1/decisions").respond(json=_OPENAI_DECISION_RESPONSE)
-    claim: Final = {"proxy_server_request": {"caller_fields": claimed}, "_litellm_caller_fields": claimed}
+    claim: Final = {
+        "proxy_server_request": {"caller_fields": claimed},
+        "_litellm_caller_fields": claimed,
+        "_litellm_proxy_caller_fields": claimed,
+    }
     fields: Final = {"fallbacks": [{"model": "backup", **claim}]} if in_fallback else claim
 
     response: Final = client.post("/v1/decisions", json=_native_request(**fields))
@@ -4778,6 +4782,27 @@ def _logged_decisions_call(
     assert response.status_code == 200, response.text
     (logged,) = recorder.logged
     return logged
+
+
+def test_callbacks_and_the_spend_row_never_receive_the_field_names_a_decisions_caller_sent(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logged_kwargs: Final = _LoggedKwargsRecorder("none")
+    spend_rows: Final = _SpendRowRecorder()
+    monkeypatch.setattr(
+        litellm, "callbacks", [logged_kwargs, spend_rows, ProxyDBLogger(spend_writer=lambda: spend_rows)]
+    )
+    upstream: Final = _route_decider_to_openai(monkeypatch, respx_mock)
+    request_body: Final = _native_request(litellm_qa_unknown_field={"depth": 2})
+
+    response: Final = client.post("/v1/decisions", json=request_body)
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {**request_body, "model": "gpt-6-luna"}
+    (logged,) = logged_kwargs.logged
+    assert "caller_fields" not in logged["kwargs"]
+    assert spend_rows.rows
+    assert not [row for row in spend_rows.rows if "caller_fields" in json.dumps(row, default=str)]
 
 
 @pytest.mark.parametrize("opt_out", ("proxy", "message_logging"))

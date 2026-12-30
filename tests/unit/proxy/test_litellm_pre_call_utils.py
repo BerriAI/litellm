@@ -35,6 +35,7 @@ from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
     EXACT_CACHE_PARTITION_METADATA_KEY,
+    PROXY_CALLER_FIELDS_KWARG,
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
     SERVER_STREAMING_CLASSIFICATION_KEY,
     SERVER_STREAMING_CLASSIFICATION_MARKER,
@@ -1098,7 +1099,13 @@ async def test_only_a_decisions_request_records_the_callers_field_names(
     request_mock.client.host = "127.0.0.1"
 
     updated: Final = await add_litellm_data_to_request(
-        data={"model": "decider", "input": "review", "context": "refund desk", "user": None},
+        data={
+            "model": "decider",
+            "input": "review",
+            "context": "refund desk",
+            "user": None,
+            PROXY_CALLER_FIELDS_KWARG: ["deployment_only_field"],
+        },
         request=request_mock,
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
         proxy_config=MagicMock(),
@@ -1107,7 +1114,8 @@ async def test_only_a_decisions_request_records_the_callers_field_names(
         route_type=route_type,
     )
 
-    assert updated["proxy_server_request"].get("caller_fields") == recorded
+    assert updated.get(PROXY_CALLER_FIELDS_KWARG) == recorded
+    assert "caller_fields" not in json.dumps(updated["proxy_server_request"], default=str)
 
 
 @pytest.mark.asyncio

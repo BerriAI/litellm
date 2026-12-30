@@ -1,10 +1,13 @@
+import json
 import uuid
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 from fastapi import HTTPException
-from httpx import Request, Response
+from httpx import Response
+from starlette.requests import Request
 
 import litellm
 from litellm import ModelResponse
@@ -945,3 +948,43 @@ class TestOnyxIntegration:
         # Verify empty payload was sent
         call_args = mock_post.call_args
         assert call_args.kwargs["json"]["payload"] == {}
+
+
+@pytest.mark.asyncio
+async def test_onyx_never_receives_the_field_names_a_decisions_caller_sent(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+
+    monkeypatch.setenv("ONYX_API_KEY", "onyx-key")
+    guardrail: Final = OnyxGuardrail(guardrail_name="onyx", event_hook="pre_call", default_on=True)
+    request: Final = Request(
+        scope={
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/decisions",
+            "headers": [],
+            "query_string": b"",
+            "client": ("127.0.0.1", 1),
+            "server": ("localhost", 80),
+            "scheme": "http",
+        }
+    )
+    data: Final = await add_litellm_data_to_request(
+        data={"model": "decider", "input": "Order 4411 arrived broken", "questions": [], "context": "refund desk"},
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        route_type="adecisions",
+    )
+    onyx_reply: Final = MagicMock(spec=Response)
+    onyx_reply.json.return_value = {"allowed": True}
+
+    with patch.object(guardrail.async_handler, "post", return_value=onyx_reply) as onyx_post:
+        await guardrail.apply_guardrail(
+            inputs=GenericGuardrailAPIInputs(), request_data=data, input_type="request", logging_obj=None
+        )
+
+    sent_payload: Final = onyx_post.call_args.kwargs["json"]["payload"]
+    assert sent_payload["body"]["context"] == "refund desk"
+    assert "caller_fields" not in json.dumps(sent_payload, default=str)

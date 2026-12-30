@@ -7,7 +7,7 @@ from typing import Annotated, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from litellm.constants import CALLER_FIELDS_KWARG, OPENAI_CHAT_COMPLETION_PARAMS, PROXY_CALLER_FIELDS_KEY
+from litellm.constants import CALLER_FIELDS_KWARG, OPENAI_CHAT_COMPLETION_PARAMS, PROXY_CALLER_FIELDS_KWARG
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_values
@@ -124,10 +124,7 @@ def _is_litellm_only(name: str) -> bool:
 
 def _sent_field_names(kwargs: Mapping[str, object]) -> frozenset[str]:
     own: Final = _own_field_names(kwargs)
-    proxy_request: Final = as_str_mapping(kwargs.get("proxy_server_request")) or MappingProxyType({})
-    return (
-        own & _recorded_names(proxy_request.get(PROXY_CALLER_FIELDS_KEY)) if "proxy_server_request" in kwargs else own
-    )
+    return own & _recorded_names(kwargs.get(PROXY_CALLER_FIELDS_KWARG)) if "proxy_server_request" in kwargs else own
 
 
 def _forwarded_names(sent: frozenset[str]) -> frozenset[str]:
@@ -135,8 +132,7 @@ def _forwarded_names(sent: frozenset[str]) -> frozenset[str]:
 
 
 def unmodeled_fields(request: Mapping[str, object]) -> UnmodeledFields | None:
-    proxy_request: Final = as_str_mapping(request.get("proxy_server_request")) or MappingProxyType({})
-    if PROXY_CALLER_FIELDS_KEY not in proxy_request:
+    if PROXY_CALLER_FIELDS_KWARG not in request:
         return None
     sent: Final = _sent_field_names(request)
     forwarded: Final = _forwarded_names(sent) - _MODELED_FIELDS
