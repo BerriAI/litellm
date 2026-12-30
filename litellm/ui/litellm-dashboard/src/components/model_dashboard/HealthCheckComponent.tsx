@@ -34,7 +34,8 @@ type HealthStatusMap = { [key: string]: HealthStatus };
 
 const MAX_CONCURRENT_HEALTH_CHECKS = 10;
 const NO_STATUSES: HealthStatusMap = {};
-let latestFullRun: symbol | undefined;
+let fullRunCount = 0;
+let latestListedFullRun = 0;
 const HEALTH_STATUSES_QUERY = {
   queryKey: ["modelHealthStatuses"],
   queryFn: skipToken,
@@ -50,7 +51,11 @@ const useHealthStatuses = () => {
       queryClient.setQueryData<HealthStatusMap>(HEALTH_STATUSES_QUERY.queryKey, (prev = NO_STATUSES) => update(prev)),
     [queryClient],
   );
-  return [data, setStatuses] as const;
+  const getStatuses = useCallback(
+    () => queryClient.getQueryData<HealthStatusMap>(HEALTH_STATUSES_QUERY.queryKey) ?? NO_STATUSES,
+    [queryClient],
+  );
+  return [data, setStatuses, getStatuses] as const;
 };
 
 const STATUS_TO_ERROR: Record<string, string> = {
@@ -163,6 +168,9 @@ const checkedAtOr = (checkedAt: string | null | undefined, fallback: string): st
 const lastSuccessAtOr = (checkData: LatestHealthCheck, fallback: string): string =>
   checkData.status === "healthy" ? checkedAtOr(checkData.checked_at, fallback) : fallback;
 
+const hasRunningCheck = (statuses: HealthStatusMap): boolean =>
+  Object.values(statuses).some((status) => status.loading);
+
 const finishedOnly = (statuses: HealthStatusMap): HealthStatusMap =>
   Object.fromEntries(Object.entries(statuses).filter(([, status]) => !status.loading));
 
@@ -222,8 +230,8 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
 }) => {
   const { t } = useTranslation();
   const controlPlane = useControlPlane();
-  const [modelHealthStatuses, setModelHealthStatuses] = useHealthStatuses();
-  const [activeFullRun, setActiveFullRun] = useState<symbol | null>(null);
+  const [modelHealthStatuses, setModelHealthStatuses, getModelHealthStatuses] = useHealthStatuses();
+  const [activeFullRun, setActiveFullRun] = useState<{ run: number; modelData: unknown } | null>(null);
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({});
   const [errorModalVisible, setErrorModalVisible] = useState(false);
   const [selectedErrorDetails, setSelectedErrorDetails] = useState<{
@@ -279,7 +287,6 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
       }
 
       setModelHealthStatuses((prev) => ({ ...finishedOnly(prev), ...healthStatusMap }));
-      setActiveFullRun(null);
     };
 
     initializeHealthStatuses();
@@ -287,7 +294,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
 
   const runIndividualHealthCheck = useCallback(
     async (modelId: string) => {
-      if (!accessToken) return;
+      if (!accessToken || getModelHealthStatuses()[modelId]?.loading) return;
 
       setModelHealthStatuses((prev) => ({
         ...prev,
@@ -367,7 +374,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
         }));
       }
     },
-    [accessToken, setModelHealthStatuses],
+    [accessToken, setModelHealthStatuses, getModelHealthStatuses],
   );
 
   const selectedModelIds = useMemo(
@@ -378,13 +385,9 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
   const hasSelection = selectedModelIds.length > 0;
   const isEveryModelLoaded = rowCount > 0 && pageModelIds.length >= rowCount;
 
-  const listModelIds = () =>
-    fetchAllModelIds().catch(() => {
-      toast.error(t("modelDashboard.healthCheckComponent.healthCheckFailed"));
-      return [];
-    });
-
   const runAllHealthChecks = async () => {
+    if (hasRunningCheck(getModelHealthStatuses())) return;
+
     const visibleModelsToCheck = hasSelection ? selectedModelIds : pageModelIds;
 
     const loadingStatuses = visibleModelsToCheck.reduce(
@@ -455,13 +458,22 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
     };
 
     const runEveryModel = async () => {
-      const run = Symbol();
-      latestFullRun = run;
-      setActiveFullRun(run);
-      const isReplaced = () => latestFullRun !== run;
+      const run = ++fullRunCount;
+      setActiveFullRun({ run, modelData });
+      const isReplaced = () => latestListedFullRun > run;
+      const listModelIds = async () => {
+        try {
+          const modelIds = await fetchAllModelIds();
+          latestListedFullRun = Math.max(latestListedFullRun, run);
+          return modelIds;
+        } catch {
+          if (!isReplaced()) toast.error(t("modelDashboard.healthCheckComponent.healthCheckFailed"));
+          return [];
+        }
+      };
       const fullRun = { pageModelIds, listModelIds, checkModel, isReplaced };
       const modelIds = await runLimitedChecks(fullRun);
-      setActiveFullRun((active) => (active === run ? null : active));
+      setActiveFullRun((active) => (active?.run === run ? null : active));
       return isReplaced() ? [] : modelIds;
     };
 
@@ -560,8 +572,8 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
   );
 
   const isPartialSelection = hasSelection && selectedModelIds.length < rowCount;
-  const anyCheckRunning =
-    Object.values(modelHealthStatuses).some((status) => status.loading) || (activeFullRun !== null && !hasSelection);
+  const isFullRunActive = activeFullRun !== null && activeFullRun.modelData === modelData;
+  const anyCheckRunning = hasRunningCheck(modelHealthStatuses) || (isFullRunActive && !hasSelection);
 
   return (
     <div>
