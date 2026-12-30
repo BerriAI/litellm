@@ -117,6 +117,8 @@ _NOT_SET: Final = object()
 
 def _thinking_block_text(block: object) -> str:
     match block:
+        case {"signature": str(signature)} if signature:
+            return ""
         case {"type": "thinking", "thinking": str(thinking)}:
             return thinking
         case _:

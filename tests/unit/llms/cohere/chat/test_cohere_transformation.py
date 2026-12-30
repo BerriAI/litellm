@@ -2590,6 +2590,14 @@ PARIS_TOOL_CALL: Final = {
             {"role": "assistant", "content": "391", "thinking_blocks": [{"type": "redacted_thinking", "data": "x"}]},
             {"role": "assistant", "content": "391"},
         ),
+        (
+            {
+                "role": "assistant",
+                "content": "391",
+                "thinking_blocks": [{"type": "thinking", "thinking": "Claude worked it out.", "signature": "claude-signed"}],
+            },
+            {"role": "assistant", "content": "391"},
+        ),
     ],
 )
 def test_cohere_v2_resent_assistant_thinking_becomes_cohere_thinking_content(
