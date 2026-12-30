@@ -3879,7 +3879,7 @@ def test_provider_specific_params_send_a_callers_azure_ad_token_only_toward_azur
         openai_params=[],
     )
 
-    forwarded: Final = provider in ("azure", "azure_ai", "litellm_proxy")
+    forwarded: Final = provider in ("azure", "litellm_proxy")
     without_token: Final = {"provider_option": True}
     assert result == {"extra_body": {"azure_ad_token": "caller-token", **without_token} if forwarded else without_token}
 
