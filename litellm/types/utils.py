@@ -4901,6 +4901,7 @@ GenericBudgetConfigType = dict[str, BudgetConfig]
 
 class LlmProviders(str, Enum):
     OATHBREAKER = "oathbreaker"
+    SPICYAPI = "spicyapi"
     REFUSELESS = "refuseless"
     OPENAI = "openai"
     CHATGPT = "chatgpt"
