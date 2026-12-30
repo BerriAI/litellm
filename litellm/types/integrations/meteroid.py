@@ -33,7 +33,8 @@ DEFAULT_CUSTOMER_SOURCES: Final[tuple[CustomerSource, ...]] = ("customer_org_ali
 class MeteroidInitParams(StandardCustomLoggerInitParams):
     """``litellm_settings.meteroid_params``. Each unset field falls back to its ``METEROID_*`` environment variable."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    # Errors leave values out: a misspelled ``api_key``'s value is the key.
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
     api_key: str | None = None
     api_base: str | None = None

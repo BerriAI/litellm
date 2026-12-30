@@ -3,6 +3,7 @@ import atexit
 import json
 import threading
 import time
+import traceback
 from collections import deque
 from collections.abc import Callable, Coroutine, Iterable, Iterator, Mapping
 from concurrent.futures import Future
@@ -14,6 +15,7 @@ from dataclasses import dataclass
 from itertools import chain
 from typing import Any, Final
 from fastapi import HTTPException
+from pydantic import ValidationError
 
 import litellm
 from litellm.caching.dual_cache import DualCache
@@ -740,8 +742,17 @@ def test_a_misspelled_meteroid_param_is_named_without_its_value(monkeypatch: pyt
     with pytest.raises(CallbackSettingsError) as refused:
         configured_params()
 
-    assert "api_kye" in str(refused.value)
-    assert "mtr_secret_value" not in str(refused.value)
+    # The whole traceback, as the startup log prints it with the pydantic error it was raised from.
+    logged: Final = "".join(traceback.format_exception(refused.value))
+    assert "api_kye" in logged
+    assert "mtr_secret" not in logged
+
+
+def test_meteroid_params_built_in_code_do_not_show_a_misspelled_value():
+    with pytest.raises(ValidationError) as refused:
+        MeteroidInitParams.model_validate({"api_kye": "mtr_secret_value"})
+
+    assert "mtr_secret" not in str(refused.value)
 
 
 @pytest.mark.parametrize(
@@ -761,9 +772,7 @@ def test_a_caller_cannot_turn_billing_off_with_a_header_but_the_key_can(
         params["litellm_disabled_callbacks"] = key_disabled
 
     assert (
-        callback_disabled_dynamically(
-            _logger(Meteroid()), {"proxy_server_request": {"headers": headers}}, params
-        )
+        callback_disabled_dynamically(_logger(Meteroid()), {"proxy_server_request": {"headers": headers}}, params)
         is skipped
     )
 
