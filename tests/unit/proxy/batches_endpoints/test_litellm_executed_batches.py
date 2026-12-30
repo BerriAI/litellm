@@ -1150,6 +1150,7 @@ class RoutedResponsesRow:
     upstream_body: Mapping[str, object]
     logged_metadata: Mapping[str, object]
     logged_payload: Mapping[str, object]
+    logged_callback_params: Mapping[str, object]
     harness: Harness
 
 
@@ -1181,6 +1182,7 @@ async def run_responses_row_through_a_router(body: Mapping[str, object], success
         upstream_body=json.loads(route.calls.last.request.content),
         logged_metadata=as_str_mapping(logged_params.get("metadata")) or {},
         logged_payload=as_str_mapping(logged["standard_logging_object"]) or {},
+        logged_callback_params=as_str_mapping(logged["standard_callback_dynamic_params"]) or {},
         harness=harness,
     )
 
@@ -1760,3 +1762,64 @@ async def test_batch_line_cannot_claim_another_keys_semantic_cache_scope(caller:
     team_a_key, own_key, claimed_key = (semantic_cache.get_cache_key(**params) for params in provider.params)
     assert own_key != team_a_key
     assert claimed_key == own_key
+
+
+CALLER_TRUSTED_CALLBACK_VARS: Final = MappingProxyType(
+    {
+        "newrelic_api_key": "caller-newrelic-value",
+        "newrelic_region": "eu",
+        "signoz_ingestion_endpoint": "https://collector.caller.example",
+        "signoz_ingestion_key": "caller-signoz-value",
+        "mixpanel_project_token": "caller-mixpanel-value",
+        "mixpanel_region": "eu",
+    }
+)
+
+
+def caller_values_seen(logged_callback_params: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: logged_callback_params[key] for key in CALLER_TRUSTED_CALLBACK_VARS if key in logged_callback_params}
+
+
+async def chat_row_logged_callback_params(
+    monkeypatch: pytest.MonkeyPatch, **body_extra: object
+) -> Mapping[str, object]:
+    success_log: Final = SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    harness: Final = make_runner(content=jsonl(chat_row("row-1", "hi", **body_extra)))
+    harness.router.acompletion.side_effect = NumberedProvider().answer
+    await harness.create_and_finish()
+    logged: Final = await asyncio.wait_for(success_log.logged.get(), timeout=10)
+    return as_str_mapping(logged["standard_callback_dynamic_params"]) or {}
+
+
+async def test_chat_rows_hand_loggers_none_of_the_trusted_callback_vars_a_row_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logged: Final = await chat_row_logged_callback_params(
+        monkeypatch, litellm_trusted_callback_vars=dict(CALLER_TRUSTED_CALLBACK_VARS)
+    )
+
+    assert caller_values_seen(logged) == {}
+
+
+async def test_responses_rows_hand_loggers_none_of_the_trusted_callback_vars_a_row_sent(
+    httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    success_log: Final = SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    body: Final = {
+        "model": "row-model",
+        "input": "hi",
+        "litellm_trusted_callback_vars": dict(CALLER_TRUSTED_CALLBACK_VARS),
+    }
+
+    row: Final = await run_responses_row_through_a_router(body, success_log)
+
+    assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert caller_values_seen(row.logged_callback_params) == {}
+
+
+async def test_chat_rows_keep_the_callback_params_a_client_may_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    logged: Final = await chat_row_logged_callback_params(monkeypatch, langsmith_sampling_rate=0.25)
+
+    assert logged.get("langsmith_sampling_rate") == 0.25
