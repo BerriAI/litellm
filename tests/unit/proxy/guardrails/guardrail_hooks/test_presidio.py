@@ -7132,7 +7132,7 @@ async def test_request_extra_body_as_key_value_pairs_cannot_narrow_what_presidio
 
 
 @pytest.mark.asyncio
-async def test_request_extra_body_still_sets_tracing_and_context_for_presidio(
+async def test_request_extra_body_never_reaches_presidio_even_for_tracing_fields(
     mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
 ) -> None:
     analyzed: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
@@ -7147,8 +7147,7 @@ async def test_request_extra_body_still_sets_tracing_and_context_for_presidio(
     )
 
     analyze_request: Final = analyzed.get_nowait()
-    assert {key: analyze_request.get(key) for key in caller_extra_body} == caller_extra_body
-    assert analyze_request.get("entities") == ["PHONE_NUMBER"]
+    assert set(analyze_request) == {"text", "language", "entities"}
     assert masked["messages"][0]["content"] == "Call me at <PHONE_NUMBER> tomorrow."
 
 

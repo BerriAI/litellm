@@ -134,7 +134,6 @@ _PRESIDIO_ANONYMIZE_ADAPTER: Final[TypeAdapter[_PresidioAnonymizeResponse | None
 )
 _DECODED_JSON: Final = TypeAdapter(object)
 _TRANSLATED_RESPONSE: Final = TypeAdapter(object)
-_GUARDRAIL_EXTRA_BODY: Final = TypeAdapter(dict[str, object])
 
 
 class _JsonResponse(Protocol):
@@ -706,30 +705,14 @@ def _resolve_overlapping_spans(analyze_results: Sequence[_DetectionFields]) -> t
 
 _NUMBERED_TOKEN: Final = re.compile(r"<(.+)_\d+>")
 
-_CALLER_SETTABLE_ANALYZE_FIELDS: Final = frozenset({"correlation_id", "context", "return_decision_process"})
-
-
-def _mapping_or_empty(value: object) -> Mapping[str, object]:
-    return _GUARDRAIL_EXTRA_BODY.validate_python(value) if isinstance(value, dict) else {}
-
 
 @lru_cache(maxsize=256)
-def _warn_once_ignored_extra_body(guardrail_name: str | None, ignored: tuple[str, ...]) -> None:
+def _warn_once_ignored_extra_body(guardrail_name: str | None) -> None:
     verbose_proxy_logger.warning(
-        "Presidio guardrail %s: ignoring extra_body %s, since only %s may change a request's scan",
+        "Presidio guardrail %s: ignoring the extra_body a request set for it, since only the guardrail's own "
+        "config decides what it scans",
         guardrail_name,
-        list(ignored),
-        sorted(_CALLER_SETTABLE_ANALYZE_FIELDS),
     )
-
-
-def _caller_analyze_fields(guardrail_name: str | None, extra_body: object) -> Mapping[str, object]:
-    fields: Final = _mapping_or_empty(extra_body)
-    ignored: Final = tuple(sorted(key for key in fields if key not in _CALLER_SETTABLE_ANALYZE_FIELDS))
-    malformed: Final = extra_body is not None and not isinstance(extra_body, dict)
-    if ignored or malformed:
-        _warn_once_ignored_extra_body(guardrail_name, ignored or ("a value that is not a JSON object",))
-    return {key: value for key, value in fields.items() if key in _CALLER_SETTABLE_ANALYZE_FIELDS}
 
 
 class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
@@ -941,11 +924,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         if presidio_config and presidio_config.language:
             analyze_payload["language"] = presidio_config.language
 
-        extra_body: Final = _DECODED_JSON.validate_python(
-            self.get_guardrail_dynamic_request_body_params(request_data=request_data)
-        )
-        caller_fields: Final = _caller_analyze_fields(self.guardrail_name, extra_body)
-        return cast(PresidioAnalyzeRequest, {**analyze_payload, **caller_fields})
+        if self.get_guardrail_dynamic_request_body_params(request_data=request_data):
+            _warn_once_ignored_extra_body(self.guardrail_name)
+        return analyze_payload
 
     async def analyze_text(
         self,
