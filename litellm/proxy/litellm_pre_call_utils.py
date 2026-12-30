@@ -20,7 +20,7 @@ from typing import (
     TypeAlias,
     cast,  # noqa: TID251  # narrows untyped deployment and credential payloads
 )
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote_plus, urlencode, urlsplit, urlunsplit
 from weakref import WeakSet
 
 from fastapi import HTTPException, Request, status
@@ -41,6 +41,7 @@ from litellm.constants import (
     CLIENT_OUTPUT_CEILING_METADATA_KEY,
     COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
     CONSUMED_REQUEST_TAGS_METADATA_KEY,
+    DEFAULT_MAX_RECURSE_DEPTH,
     EXACT_CACHE_NO_PARTITION,
     EXACT_CACHE_PARTITION_METADATA_KEY,
     GOOGLE_DECISIONS_REQUEST_KWARG,
@@ -3775,9 +3776,13 @@ class LiteLLMProxyRequestSetup:
 
 
 _USER_CONFIG_LOG_MASKER: Final = SensitiveDataMasker(
-    non_sensitive_overrides=frozenset({"cost", "url", "endpoint", "type", "name", "limit", "cache", "groups", "params"})
+    non_sensitive_overrides=frozenset(
+        {"cost", "url", "endpoint", "type", "name", "limit", "cache", "groups", "params"}
+    ),
+    extra_sensitive_patterns=frozenset({"apikey"}),
+    split_camel_case=True,
 )
-_URL_FIELDS: Final = frozenset({"api_base", "base_url"})
+_URL_QUERY_CREDENTIAL_NAMES: Final = frozenset({"sig", "signature", "code"})
 
 
 def with_masked_user_config(body: Mapping[str, object]) -> Mapping[str, object]:
@@ -3785,18 +3790,17 @@ def with_masked_user_config(body: Mapping[str, object]) -> Mapping[str, object]:
 
 
 def _logged_user_config(user_config: object) -> object:
-    return _with_masked_url_credentials(mask_credentials_in_payload(user_config, _USER_CONFIG_LOG_MASKER))
+    return _with_masked_url_credentials(
+        mask_credentials_in_payload(user_config, _USER_CONFIG_LOG_MASKER, max_depth=DEFAULT_MAX_RECURSE_DEPTH)
+    )
 
 
 def _with_masked_url_credentials(node: object) -> object:
+    if isinstance(node, str):
+        return _masked_url_credentials(node) if "://" in node else node
     mapping: Final = as_str_mapping(node)
     if mapping is not None:
-        return {
-            key: _masked_url_credentials(value)
-            if key in _URL_FIELDS and isinstance(value, str)
-            else _with_masked_url_credentials(value)
-            for key, value in mapping.items()
-        }
+        return {key: _with_masked_url_credentials(value) for key, value in mapping.items()}
     items: Final = as_object_list(node)
     return node if items is None else [_with_masked_url_credentials(item) for item in items]
 
@@ -3804,28 +3808,36 @@ def _with_masked_url_credentials(node: object) -> object:
 def _masked_url_credentials(url: str) -> str:
     try:
         parts: Final = urlsplit(url)
-        password: Final = parts.password
     except ValueError:
         return _USER_CONFIG_LOG_MASKER.mask_value(url)
-    params: Final = parse_qsl(parts.query, keep_blank_values=True)
-    if password is None and not any(_USER_CONFIG_LOG_MASKER.is_sensitive_key(name) for name, _ in params):
+    query: Final = "&".join(_masked_query_param(param) for param in parts.query.split("&"))
+    netloc: Final = _masked_userinfo(parts.netloc)
+    if (query, netloc) == (parts.query, parts.netloc):
         return url
-    query: Final = urlencode(
-        [
-            (
-                name,
-                _USER_CONFIG_LOG_MASKER.mask_value(value) if _USER_CONFIG_LOG_MASKER.is_sensitive_key(name) else value,
-            )
-            for name, value in params
-        ],
-        safe="*",
-    )
-    netloc: Final = (
-        parts.netloc
-        if password is None
-        else parts.netloc.replace(f":{password}@", f":{_USER_CONFIG_LOG_MASKER.mask_value(password)}@", 1)
-    )
     return urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+
+
+def _masked_query_param(param: str) -> str:
+    name, separator, value = param.partition("=")
+    if not separator:
+        return param
+    decoded_name: Final = unquote_plus(name)
+    if decoded_name.lower() in _URL_QUERY_CREDENTIAL_NAMES or _USER_CONFIG_LOG_MASKER.is_sensitive_key(decoded_name):
+        return f"{name}={_USER_CONFIG_LOG_MASKER.mask_value(value)}"
+    return param
+
+
+def _masked_userinfo(netloc: str) -> str:
+    userinfo, at, host = netloc.rpartition("@")
+    if not at:
+        return netloc
+    user, colon, password = userinfo.partition(":")
+    masked_userinfo: Final = (
+        f"{user}:{_USER_CONFIG_LOG_MASKER.mask_value(password)}"
+        if colon
+        else _USER_CONFIG_LOG_MASKER.mask_value(userinfo)
+    )
+    return f"{masked_userinfo}@{host}"
 
 
 def refresh_proxy_server_request_body_snapshot(

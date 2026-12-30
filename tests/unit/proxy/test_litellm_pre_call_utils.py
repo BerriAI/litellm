@@ -89,6 +89,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     normalized_metadata_slot,
     resolve_tenant_otel_destinations,
     strip_caller_system_tags,
+    with_masked_user_config,
 )
 from litellm.proxy.pricing_currency import ReferenceRateLookup
 from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting, get_logging_payload
@@ -1243,6 +1244,65 @@ async def test_logged_body_masks_the_provider_keys_in_user_config_while_routing_
     assert logged_defaults["api_base"].endswith("&region=us")
     assert logged["prompt_cache_key"] == "session-1"
     assert enriched["user_config"] == user_config
+
+
+@pytest.mark.parametrize(
+    "url_template",
+    [
+        "https://gw.example/v1?scope=a:b@c&q=a%20b&flag&apikey={secret}&region=us-east/1",
+        "https://gw.example/v1?key={secret}",
+        "https://acct.blob.example/c?sv=2024&sig={secret}",
+        "https://fn.example/api/run?code={secret}",
+        "https://caller:{secret}@gw.example/v1",
+        "https://{secret}@git.example/org/repo",
+    ],
+    ids=["apikey_beside_other_params", "key", "sas_sig", "functions_code", "url_password", "token_as_user"],
+)
+def test_logged_user_config_masks_a_credential_inside_any_url_and_keeps_the_rest_as_sent(url_template: str) -> None:
+    secret: Final = uuid.uuid4().hex
+    logged: Final = with_masked_user_config(
+        {
+            "user_config": {
+                "model_list": [
+                    {
+                        "model_name": "my-bedrock",
+                        "litellm_params": {
+                            "model": "bedrock/my-model",
+                            "aws_bedrock_runtime_endpoint": url_template.format(secret=secret),
+                        },
+                    }
+                ]
+            }
+        }
+    )
+    logged_url: Final = logged["user_config"]["model_list"][0]["litellm_params"]["aws_bedrock_runtime_endpoint"]
+    before_secret, after_secret = url_template.split("{secret}")
+    assert secret not in logged_url
+    assert logged_url.startswith(before_secret)
+    assert logged_url.endswith(after_secret)
+
+
+def test_logged_user_config_masks_keys_under_apikey_and_camel_case_names_and_keeps_nested_schemas() -> None:
+    secrets: Final = {name: uuid.uuid4().hex for name in ("apikey", "apiKey", "accessToken")}
+    schema: Final = {
+        "type": "object",
+        "properties": {"address": {"type": "object", "properties": {"city": {"type": "string"}}}},
+    }
+    litellm_params: Final = {
+        "model": "watsonx/my-model",
+        "apikey": secrets["apikey"],
+        "extra_headers": {"apiKey": secrets["apiKey"]},
+        "watsonx_credentials": {"accessToken": secrets["accessToken"]},
+        "promptCacheKey": "session-7",
+        "extra_body": {"response_format": {"type": "json_schema", "json_schema": {"name": "address", "schema": schema}}},
+    }
+    logged: Final = with_masked_user_config(
+        {"user_config": {"model_list": [{"model_name": "my-watsonx", "litellm_params": litellm_params}]}}
+    )
+    logged_params: Final = logged["user_config"]["model_list"][0]["litellm_params"]
+    assert sorted(name for name, value in secrets.items() if value in json.dumps(logged)) == []
+    assert logged_params["promptCacheKey"] == "session-7"
+    assert logged_params["extra_body"]["response_format"]["json_schema"]["schema"] == schema
 
 
 @pytest.mark.asyncio
