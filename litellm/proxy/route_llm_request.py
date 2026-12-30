@@ -168,13 +168,18 @@ def _marking_caller_api_bases(
     deployments: Final = as_object_list(router_config.get("model_list"))
     if deployments is None:
         return router_config
-    defaults: Final = as_str_mapping(router_config.get("default_litellm_params")) or {}
+    defaults: Final = _without_chose_api_base_flag(as_str_mapping(router_config.get("default_litellm_params")) or {})
     return {
         **router_config,
+        **({"default_litellm_params": defaults} if "default_litellm_params" in router_config else {}),
         "model_list": [
             _marked_if_caller_api_base(deployment, defaults, admin_deployments) for deployment in deployments
         ],
     }
+
+
+def _without_chose_api_base_flag(params: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in params.items() if key != REQUEST_CHOSE_API_BASE_FIELD}
 
 
 def _marked_if_caller_api_base(

@@ -154,6 +154,7 @@ def vouches_for_proxy_credentials(deployment: object) -> bool:
         not (as_str_mapping(stored.get("model_info")) or {}).get("team_id")
         and params.get(REQUEST_CHOSE_API_BASE_FIELD) is not True
         and not params.get("api_key")
+        and not params.get("litellm_credential_name")
     )
 
 

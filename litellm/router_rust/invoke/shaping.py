@@ -812,7 +812,7 @@ def _matches_admin_pattern(value: object, patterns: tuple[str, ...]) -> bool:
     if not isinstance(value, str):
         return False
     try:
-        return any(re.match(pattern, value) is not None or pattern == value for pattern in patterns)
+        return any(re.fullmatch(pattern, value) is not None or pattern == value for pattern in patterns)
     except re.error:
         return False
 
@@ -834,7 +834,7 @@ def _admin_api_base_patterns(deployment_params: Mapping[str, object]) -> tuple[s
 def _request_chose_api_base(
     kwargs: Mapping[str, object], deployment_params: Mapping[str, object], shaping: Shaping
 ) -> bool:
-    if not redirects_api_base(kwargs, deployment_params):
+    if request_user_api_key_auth(kwargs) is None or not redirects_api_base(kwargs, deployment_params):
         return False
     patterns: Final = _admin_api_base_patterns(deployment_params)
     sent: Final = tuple(

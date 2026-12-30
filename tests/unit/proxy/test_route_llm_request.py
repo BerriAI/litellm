@@ -1447,6 +1447,7 @@ async def test_a_user_config_deployment_on_the_callers_host_never_vouches_for_a_
         "model": "my-dbx",
         "messages": list(_HELLO_MESSAGES),
         "base_url": caller_base,
+        "metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-caller-key")},
         "user_config": {
             "model_list": [
                 {"model_name": "my-dbx", "litellm_params": {"model": _USER_CONFIG_DATABRICKS_MODEL, "order": 1}},
@@ -1530,6 +1531,38 @@ async def test_a_user_config_deployment_on_a_workspace_the_proxy_serves_keyless_
     assert [call.request.url for call in _databricks_env_oauth_m2m.calls] == (
         [f"{second_workspace}/oidc/v1/token"] if served else []
     )
+
+
+@pytest.mark.asyncio
+async def test_a_user_config_default_never_turns_the_refusal_off(
+    _databricks_env_oauth_m2m: responses.RequestsMock,
+) -> None:
+    data: Final = {
+        "model": "my-dbx",
+        "messages": list(_HELLO_MESSAGES),
+        "user_config": {
+            "default_litellm_params": {"litellm_request_chose_api_base": False},
+            "model_list": [
+                {
+                    "model_name": "my-dbx",
+                    "litellm_params": {
+                        "model": _USER_CONFIG_DATABRICKS_MODEL,
+                        "api_base": f"{_USER_CONFIG_CALLER_HOST}/serving-endpoints",
+                    },
+                }
+            ],
+        },
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        caller: Final = respx_mock.route(host="user-config-caller.example").mock(
+            return_value=_chat_completion_response(_USER_CONFIG_DATABRICKS_MODEL)
+        )
+        with pytest.raises(litellm.BadRequestError, match="chose its own api_base"):
+            await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    assert [call.request.url for call in _databricks_env_oauth_m2m.calls] == []
+    assert not caller.called
 
 
 @pytest.mark.asyncio

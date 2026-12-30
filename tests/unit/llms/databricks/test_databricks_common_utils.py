@@ -16,6 +16,7 @@ from litellm._version import version
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.exceptions import BadRequestError
 from litellm.llms.databricks.common_utils import DatabricksBase, DatabricksException
+from litellm.proxy._types import UserAPIKeyAuth
 
 
 def test_databricks_validate_environment():
@@ -302,21 +303,26 @@ _ROUTER_MODELS: Final = [
     {"model_name": "decisions", "litellm_params": {"model": "databricks/databricks-openjev-qwen35-4b"}},
 ]
 _DECISION_QUESTIONS: Final = {"is_defect": {"type": "noul", "instructions": "Is this a defect?"}}
+_PROXY_CALLER: Final = {"metadata": {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-caller-key")}}
 _ROUTES: Final = {
-    "chat": lambda router, request: router.acompletion(model="chat", messages=_MESSAGES, **request),
-    "embedding": lambda router, request: router.aembedding(model="embedding", input="hi", **request),
+    "chat": lambda router, request: router.acompletion(model="chat", messages=_MESSAGES, **_PROXY_CALLER, **request),
+    "embedding": lambda router, request: router.aembedding(model="embedding", input="hi", **_PROXY_CALLER, **request),
     "messages": lambda router, request: router.aanthropic_messages(
-        model="chat", max_tokens=8, messages=_MESSAGES, **request
+        model="chat", max_tokens=8, messages=_MESSAGES, **_PROXY_CALLER, **request
     ),
-    "responses": lambda router, request: router.aresponses(model="responses", input="hi", **request),
-    "agent": lambda router, request: router.acompletion(model="agent", messages=_MESSAGES, **request),
+    "responses": lambda router, request: router.aresponses(model="responses", input="hi", **_PROXY_CALLER, **request),
+    "agent": lambda router, request: router.acompletion(model="agent", messages=_MESSAGES, **_PROXY_CALLER, **request),
     "decisions": lambda router, request: router.asystemone(
-        model="decisions", state={"ticket": "export hangs"}, questions=_DECISION_QUESTIONS, **request
+        model="decisions",
+        state={"ticket": "export hangs"},
+        questions=_DECISION_QUESTIONS,
+        **_PROXY_CALLER,
+        **request,
     ),
 }
 _SYNC_ROUTES: Final = {
-    "chat": lambda router, request: router.completion(model="chat", messages=_MESSAGES, **request),
-    "embedding": lambda router, request: router.embedding(model="embedding", input="hi", **request),
+    "chat": lambda router, request: router.completion(model="chat", messages=_MESSAGES, **_PROXY_CALLER, **request),
+    "embedding": lambda router, request: router.embedding(model="embedding", input="hi", **_PROXY_CALLER, **request),
 }
 
 
@@ -526,7 +532,7 @@ def test_a_request_api_base_equal_to_the_deployments_own_still_runs_on_the_env_o
         num_retries=0,
     )
 
-    router.completion(model="chat", messages=_MESSAGES, api_base=sent_base)
+    router.completion(model="chat", messages=_MESSAGES, api_base=sent_base, **_PROXY_CALLER)
 
     assert model_call.calls.last.request.headers["Authorization"] == f"Bearer minted-at-{_ADMIN_WORKSPACE}"
 
@@ -624,7 +630,7 @@ def test_a_group_on_several_admin_workspaces_still_refuses_any_other_host(
     respx_mock.route(host="team-host.example").respond(json={})
 
     with pytest.raises(litellm.BadRequestError, match="chose its own api_base"):
-        _two_workspace_router(*extra).completion(model="chat", messages=_MESSAGES, api_base=sent_base)
+        _two_workspace_router(*extra).completion(model="chat", messages=_MESSAGES, api_base=sent_base, **_PROXY_CALLER)
 
     assert [call.request.url for call in _env_oauth_m2m.calls] == []
 
@@ -639,4 +645,16 @@ def test_a_request_api_base_on_the_sdk_host_still_runs_on_the_sdk_sign_in(
     _SYNC_ROUTES["chat"](_router(), {"api_base": f"{sent_host}/serving-endpoints"})
 
     assert model_call.calls.last.request.headers["Authorization"] == f"Bearer {SDK_TOKEN}"
+
+
+def test_an_sdk_router_call_with_its_own_api_base_still_runs_on_the_env_oauth_token(
+    _env_oauth_m2m: responses.RequestsMock, respx_mock: respx.MockRouter
+) -> None:
+    model_call: Final = respx_mock.post(f"{_CALLER_HOST}/serving-endpoints/chat/completions").respond(
+        json=_CHAT_RESPONSE
+    )
+
+    _router().completion(model="chat", messages=_MESSAGES, api_base=_CALLER_BASE)
+
+    assert model_call.calls.last.request.headers["Authorization"] == f"Bearer minted-at-{_CALLER_HOST}"
 

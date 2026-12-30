@@ -8,11 +8,16 @@ from litellm.exceptions import BadRequestError
 from litellm.models.credentials import CredentialItem
 from litellm.router_python_host import Endpoint
 from litellm.types.litellm_params import REQUEST_CHOSE_API_BASE_FIELD
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.utils import with_named_credential
 from tests.unit.test_router.core.fallbacks_helpers import complete, metadata_of
 from tests.unit.test_router.core.scripted_host import ScriptedHost, rust_core
 
 _CONFIGURED: Final = "configured-value"
+
+
+def _proxy_caller() -> dict[str, object]:
+    return {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-caller-key")}
 
 
 def _deployment(**litellm_params: object) -> Mapping[str, object]:  # kwargs-ok: litellm_params
@@ -204,7 +209,7 @@ async def test_a_request_endpoint_marks_the_attempt_as_client_chosen(key: str) -
     host: Final = ScriptedHost()
     core: Final = rust_core(host, model_list=[_deployment()], num_retries=0)
 
-    await complete(core, **{key: "https://caller.example/v1"})
+    await complete(core, metadata=_proxy_caller(), **{key: "https://caller.example/v1"})
 
     (call,) = host.calls_to("acompletion")
     assert call.kwargs[REQUEST_CHOSE_API_BASE_FIELD] is True
@@ -219,7 +224,7 @@ async def test_a_request_without_its_own_endpoint_leaves_the_attempt_unmarked(se
     host: Final = ScriptedHost()
     core: Final = rust_core(host, model_list=[_deployment()], num_retries=0)
 
-    await complete(core, **sent)
+    await complete(core, metadata=_proxy_caller(), **sent)
 
     (call,) = host.calls_to("acompletion")
     assert REQUEST_CHOSE_API_BASE_FIELD not in call.kwargs
@@ -235,7 +240,7 @@ async def test_a_request_api_base_equal_to_the_deployments_own_leaves_the_attemp
         num_retries=0,
     )
 
-    await complete(core, api_base=sent)
+    await complete(core, metadata=_proxy_caller(), api_base=sent)
 
     (call,) = host.calls_to("acompletion")
     assert REQUEST_CHOSE_API_BASE_FIELD not in call.kwargs
@@ -247,7 +252,7 @@ async def test_a_caller_sent_chose_api_base_flag_never_reaches_the_attempt(sent:
     host: Final = ScriptedHost()
     core: Final = rust_core(host, model_list=[_deployment()], num_retries=0)
 
-    await complete(core, **{REQUEST_CHOSE_API_BASE_FIELD: sent})
+    await complete(core, metadata=_proxy_caller(), **{REQUEST_CHOSE_API_BASE_FIELD: sent})
 
     (call,) = host.calls_to("acompletion")
     assert REQUEST_CHOSE_API_BASE_FIELD not in call.kwargs
@@ -287,7 +292,7 @@ async def test_a_request_api_base_counts_as_chosen_only_when_no_admin_deployment
         num_retries=0,
     )
 
-    await complete(core, api_base=sent)
+    await complete(core, metadata=_proxy_caller(), api_base=sent)
 
     (call,) = host.calls_to("acompletion")
     assert (REQUEST_CHOSE_API_BASE_FIELD in call.kwargs) is marked
@@ -332,7 +337,58 @@ async def test_a_request_api_base_is_the_admins_when_an_admin_deployment_or_patt
         num_retries=0,
     )
 
-    await complete(core, api_base=sent)
+    await complete(core, metadata=_proxy_caller(), api_base=sent)
+
+    (call,) = host.calls_to("acompletion")
+    assert (REQUEST_CHOSE_API_BASE_FIELD in call.kwargs) is marked
+
+
+@pytest.mark.asyncio
+async def test_an_sdk_router_call_with_its_own_api_base_leaves_the_attempt_unmarked() -> None:
+    host: Final = ScriptedHost()
+    core: Final = rust_core(host, model_list=[_deployment()], num_retries=0)
+
+    await complete(core, api_base="https://caller.example/v1")
+
+    (call,) = host.calls_to("acompletion")
+    assert REQUEST_CHOSE_API_BASE_FIELD not in call.kwargs
+
+
+@pytest.mark.parametrize(
+    ("sent", "extra_deployment", "marked"),
+    [
+        pytest.param("https://ws1.example/v1.evil", None, True, id="a-host-the-pattern-only-matches-as-a-prefix"),
+        pytest.param(
+            "https://partner.example/v1",
+            {
+                "model_name": "partner",
+                "litellm_params": {
+                    "model": "openai/partner",
+                    "api_base": "https://partner.example/v1",
+                    "litellm_credential_name": "partner-cred",
+                },
+                "model_info": {"id": "partner"},
+            },
+            True,
+            id="a-deployment-with-a-stored-credential",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_request_api_base_stays_chosen_when_only_a_prefix_or_a_stored_credential_names_it(
+    sent: str, extra_deployment: dict[str, object] | None, marked: bool
+) -> None:
+    host: Final = ScriptedHost()
+    core: Final = rust_core(
+        host,
+        model_list=[
+            _deployment(api_base="https://ws0.example/v1", configurable_clientside_auth_params=[{"api_base": "https://ws1.example/v1"}, "api_base"]),
+            *([extra_deployment] if extra_deployment is not None else []),
+        ],
+        num_retries=0,
+    )
+
+    await complete(core, metadata=_proxy_caller(), api_base=sent)
 
     (call,) = host.calls_to("acompletion")
     assert (REQUEST_CHOSE_API_BASE_FIELD in call.kwargs) is marked
