@@ -1156,14 +1156,18 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         )
 
     @staticmethod
-    def _latest_turn_text(messages: Sequence[AllMessageValues]) -> str:
+    def _latest_turn_text(
+        messages: Sequence[AllMessageValues], scanned_apart: frozenset[int | str] = frozenset()
+    ) -> str:
         roles: Final = tuple(message["role"] for message in messages)
         if roles[-1] in ("user", "tool", "function"):
             return get_last_user_message(list(messages)) or ""
         latest_user: Final = max((index for index, role in enumerate(roles) if role == "user"), default=0)
         turn_start: Final = next((index + 1 for index in range(latest_user - 1, -1, -1) if roles[index] != "user"), 0)
         turn_messages: Final = (
-            message for message in messages[turn_start:] if message["role"] not in ("tool", "function")
+            message
+            for index, message in enumerate(messages[turn_start:], turn_start)
+            if index not in scanned_apart or message["role"] not in ("tool", "function")
         )
         return "\n".join(filter(None, map(convert_content_list_to_str, turn_messages)))
 
@@ -1254,10 +1258,10 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         messages: Final = inputs.get("structured_messages")
         if not messages:
             return ("\n".join(texts),)
-        prompt: Final = self._latest_turn_text(messages)
         tool_fields: Final = (
             () if effective_skip_tool_message_for_guardrail(self) else current_turn_tool_output_fields(messages)
         )
+        prompt: Final = self._latest_turn_text(messages, frozenset(field.path[0] for field in tool_fields))
         tool_output_chunks: Final = chain.from_iterable(
             split_text_at_whitespace(field.text, MODEL_ARMOR_TEXT_CHUNK_CHARACTERS) for field in tool_fields
         )

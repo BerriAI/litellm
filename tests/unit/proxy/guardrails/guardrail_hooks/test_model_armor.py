@@ -5770,6 +5770,46 @@ async def test_logging_only_scans_a_tool_output_once_when_another_role_follows_i
 
 
 @pytest.mark.asyncio
+async def test_logging_only_keeps_an_earlier_tool_rounds_output_in_the_turn_text_when_another_role_ends_the_prompt():
+    observing: Final = _logging_only_guardrail([_clean_armor_response()] * 3)
+
+    await observing.async_logging_hook(
+        kwargs={
+            **_logged_kwargs(),
+            "messages": [
+                {"role": "system", "content": "system rules"},
+                {"role": "user", "content": "look up both orders"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "call_0", "type": "function", "function": {"name": "find_order", "arguments": "{}"}}
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_0", "content": "order 41 delayed"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": {"name": "find_order", "arguments": "{}"}}
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "order 42 shipped"},
+                {"role": "developer", "content": "Answer briefly"},
+            ],
+        },
+        result=None,
+        call_type="acompletion",
+    )
+
+    scanned: Final = [
+        cast(dict[str, str], call["userPromptData"])["text"]
+        for call in cast(_FakeArmorHandler, observing.async_handler).calls
+    ]
+    assert scanned == ["look up both orders\norder 41 delayed\nAnswer briefly", "order 42 shipped"]
+
+
+@pytest.mark.asyncio
 async def test_logging_only_scans_every_message_when_a_prompt_that_ends_with_another_role_has_no_user_turn():
     observing: Final = _logging_only_guardrail([_flagged_armor_response(), _clean_armor_response()])
 
