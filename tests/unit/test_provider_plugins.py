@@ -1,8 +1,10 @@
+import json
 import sys
 from pathlib import Path
 from typing import Final
 
 import pytest
+import respx
 
 import litellm
 from litellm.provider_plugins import load_provider_plugin, register_provider_plugin
@@ -130,3 +132,104 @@ async def test_enabled_plugin_exposes_models_and_prices_token_usage(
     assert litellm.completion_cost(
         model="pricedexample/chat", prompt="test", completion="test", custom_llm_provider="pricedexample"
     ) == pytest.approx(0.003)
+
+
+@pytest.mark.parametrize("use_async", (True, False), ids=("asystemone", "systemone"))
+async def test_plugin_decisions_config_serves_systemone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, use_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "custom_provider_map", [])
+    monkeypatch.setattr(litellm, "provider_list", litellm.provider_list.copy())
+    monkeypatch.setattr(litellm, "_custom_providers", [])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    (tmp_path / "decider_provider.py").write_text(
+        "from litellm import CustomLLM\n"
+        "from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig\n"
+        "class Config(BaseDecisionsConfig):\n"
+        "    def get_default_api_base(self):\n"
+        "        return 'https://decider.example/v1'\n"
+        "class Handler(CustomLLM):\n"
+        "    def decisions_config(self, model):\n"
+        "        return Config() if model == 'decider-1' else None\n"
+        "handler = Handler()\n"
+    )
+    _install(tmp_path, monkeypatch, "[litellm.providers.v1]\ndeciderplugin = decider_provider:handler\n")
+    register_provider_plugin("deciderplugin", "test-provider")
+    route: Final = respx_mock.post("https://decider.example/v1/systemone").respond(
+        json={
+            "model": "decider-1",
+            "answers": {"is_refund": {"type": "noul", "noul": 0.93}},
+            "usage": {"input_tokens": 12, "output_tokens": 1},
+        }
+    )
+    questions: Final = {"is_refund": {"type": "noul", "instructions": "Is this a refund request?"}}
+    state: Final = "Customer asked for a refund"
+
+    result: Final = (
+        await litellm.asystemone(
+            model="deciderplugin/decider-1", state=state, questions=questions, api_key="<API_KEY>"
+        )
+        if use_async
+        else litellm.systemone(model="deciderplugin/decider-1", state=state, questions=questions, api_key="<API_KEY>")
+    )
+
+    assert result.answers["is_refund"].model_dump(mode="json") == {"type": "noul", "noul": 0.93}
+    assert route.calls.last.request.headers["Authorization"] == "Bearer <API_KEY>"
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "decider-1",
+        "state": state,
+        "questions": questions,
+    }
+    with pytest.raises(litellm.BadRequestError, match="Unknown Decisions provider 'deciderplugin'"):
+        litellm.systemone(model="deciderplugin/chat-only", state=state, questions=questions)
+
+
+def test_router_keeps_plugin_deployment_that_serves_decisions(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
+    from litellm.router_rust.steps.precall import cannot_serve_route
+
+    class Config(BaseDecisionsConfig):
+        pass
+
+    class Decider(litellm.CustomLLM):
+        def decisions_config(self, model: str) -> BaseDecisionsConfig | None:
+            return Config()
+
+    monkeypatch.setattr(
+        litellm,
+        "custom_provider_map",
+        [
+            {"provider": "deciderplugin", "custom_handler": Decider(), "is_plugin": True},
+            {"provider": "chatplugin", "custom_handler": litellm.CustomLLM(), "is_plugin": True},
+        ],
+    )
+    monkeypatch.setattr(litellm, "_custom_providers", ["deciderplugin", "chatplugin"])
+
+    assert [
+        cannot_serve_route({"litellm_params": {"model": f"{provider}/decider-1"}}, "group", "adecisions")
+        for provider in ("deciderplugin", "chatplugin")
+    ] == [False, True]
+
+
+def test_plugin_decisions_config_gets_the_model_without_its_provider_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.decisions.call import get_decisions_provider_config, validate_router_connection
+    from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
+
+    class Config(BaseDecisionsConfig):
+        def validate_client_connection(self, api_base: str | None, api_key: str | None) -> None:
+            raise ValueError("deciderplugin refuses a custom api_base")
+
+    class Decider(litellm.CustomLLM):
+        def decisions_config(self, model: str) -> BaseDecisionsConfig | None:
+            return Config() if model in ("decider-1", "deciderplugin/native") else None
+
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "deciderplugin", "custom_handler": Decider(), "is_plugin": True}]
+    )
+    monkeypatch.setattr(litellm, "_custom_providers", ["deciderplugin"])
+
+    with pytest.raises(litellm.BadRequestError, match="deciderplugin refuses a custom api_base"):
+        validate_router_connection(
+            "deciderplugin/decider-1", "deciderplugin", {"api_base": "https://decider.example/v1"}
+        )
+    assert get_decisions_provider_config("deciderplugin/native", "deciderplugin").__class__ is Config

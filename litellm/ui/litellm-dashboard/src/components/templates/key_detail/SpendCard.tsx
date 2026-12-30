@@ -16,7 +16,15 @@ import { budgetPeriodRange, formatBudgetResetTime } from "@/utils/budgetUtils";
 import { formatDateWithEnglishPattern } from "@/i18n/formats";
 import { cn } from "@/lib/cva.config";
 
-import { headroomKey, meterTone, ownerText, resetCaption, resetSentence, SCOPE_KEYS } from "./budgetText";
+import {
+  headroomKey,
+  keyBudgetResetAt,
+  meterTone,
+  ownerText,
+  resetCaption,
+  resetSentence,
+  SCOPE_KEYS,
+} from "./budgetText";
 import { budgetThrottles, canStillSpend } from "./canStillSpend";
 import { formatDate, formatMoney } from "./formatters";
 import { ResourceLink } from "./ResourceLink";
@@ -72,8 +80,8 @@ export function SpendCard(props: SpendCardProps) {
         <SubHead title={t("shared.appliedBudgets.title")} count={props.budgets.length} />
         {props.budgets.length > 0 ? (
           <ul className="m-0 list-none p-0" data-testid="applied-budgets">
-            {props.budgets.map((budget) => (
-              <BudgetRow key={budget.scope} budget={budget} {...props} />
+            {props.budgets.map((budget, index) => (
+              <BudgetRow key={`${budget.scope}-${index}`} budget={budget} {...props} />
             ))}
           </ul>
         ) : (
@@ -194,7 +202,7 @@ function CanStillSpendSlot({ budgets, keyThrottlesOnBudget, budgetResetAt }: Spe
   const { budget, remaining, spend, throttles } = result;
   const usedUp = remaining === 0;
   const owner = ownerText(budget, usedUp);
-  const reset = resetSentence(budget, formatBudgetResetTime(budgetResetAt, t, i18n.language));
+  const reset = resetSentence(budget, formatBudgetResetTime(keyBudgetResetAt(budget, budgetResetAt), t, i18n.language));
   const figures = t("keyDetail.overview.canStillSpend.figures", {
     spend: formatMoney(spend),
     limit: formatMoney(budget.maxBudget),
@@ -239,8 +247,15 @@ function BudgetRow({
   const { t, i18n } = useTranslation();
   const usage = budgetUsagePercent(budget);
   const throttles = budgetThrottles(budget, keyThrottlesOnBudget);
-  const scopeLabel = t(`keyDetail.overview.budgets.scopes.${SCOPE_KEYS[budget.scope]}` as ParseKeys);
-  const caption = resetCaption(budget, formatBudgetResetTime(budgetResetAt, t, i18n.language));
+  const scopeName = t(`keyDetail.overview.budgets.scopes.${SCOPE_KEYS[budget.scope]}` as ParseKeys);
+  const scopeLabel =
+    budget.window && budget.budgetDuration
+      ? t("keyDetail.overview.budgets.windowScope", { scope: scopeName, duration: budget.budgetDuration })
+      : scopeName;
+  const caption = resetCaption(
+    budget,
+    formatBudgetResetTime(keyBudgetResetAt(budget, budgetResetAt), t, i18n.language),
+  );
   return (
     <li className="grid grid-cols-1 items-center gap-x-6 gap-y-1 border-t border-border py-2.5 md:grid-cols-[minmax(160px,260px)_minmax(120px,1fr)_minmax(180px,220px)]">
       <div className="min-w-0">

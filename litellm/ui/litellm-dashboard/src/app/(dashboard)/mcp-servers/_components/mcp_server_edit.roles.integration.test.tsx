@@ -123,7 +123,7 @@ describe("MCPServerEdit for a role", () => {
       renderFor([permission]);
 
       Object.values(fields()).forEach((element) => expect(element).toBeDisabled());
-      expect(screen.getByText(/Your roles let you change some of these settings/)).toBeInTheDocument();
+      expect(screen.getByText(/Your roles cover some of these settings/)).toBeInTheDocument();
     },
   );
 
@@ -159,6 +159,18 @@ describe("MCPServerEdit for a role", () => {
       saved: ["search", "gone"],
       act: () => toggle("search"),
       sends: ["gone"],
+    },
+    {
+      name: "switches off a tool saved with the server's name in front",
+      saved: ["srv_alias-search", "fetch"],
+      act: () => toggle("search"),
+      sends: ["fetch"],
+    },
+    {
+      name: "keeps a tool it did not touch spelled the way it was saved",
+      saved: ["srv_alias-search"],
+      act: () => toggle("fetch"),
+      sends: ["srv_alias-search", "fetch"],
     },
     {
       name: "keeps a tool switched off and then on again",
@@ -266,6 +278,24 @@ describe("MCPServerEdit for a role", () => {
     change(fields().limit, "7");
 
     expect(await savedBody()).toEqual({ server_id: "srv_1", rpm: 7 });
+  });
+
+  it("shows a tool saved with the server's name in front as enabled", async () => {
+    listsTools();
+    renderFor(EVERY_PERMISSION, { allowed_tools: ["srv_alias-search"] });
+
+    await flatList();
+
+    expect(screen.getByText("1 of 3 tools enabled for user access")).toBeInTheDocument();
+    change(fields().limit, "7");
+    expect(await savedBody()).toEqual({ server_id: "srv_1", rpm: 7 });
+  });
+
+  it("locks the OAuth token settings no role may change, so no edit to them is lost", async () => {
+    renderFor(EVERY_PERMISSION, { auth_type: "oauth2" });
+
+    expect(screen.getByLabelText(/Token Header/)).toBeDisabled();
+    expect(screen.getByRole("combobox", { name: /Token Endpoint Auth Method/ })).toBeDisabled();
   });
 
   it("shows why the tools could not be listed and leaves the saved ones alone", async () => {

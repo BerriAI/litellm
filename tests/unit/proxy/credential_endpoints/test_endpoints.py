@@ -961,6 +961,30 @@ class TestNonAdminCannotPersistWifFieldsOnCredential:
         assert response.status_code == expected_status, response.text
         assert repository.create.await_count == (1 if expected_status == 200 else 0)
 
+    @pytest.mark.parametrize("in_embedding_config", [False, True], ids=["own_api_key", "embedding_config_api_key"])
+    @pytest.mark.parametrize(
+        "auth, expected_status",
+        [(_as_non_admin, 403), (_as_admin, 200)],
+        ids=["non_admin", "proxy_admin"],
+    )
+    def test_only_a_proxy_admin_can_create_a_credential_whose_service_key_names_server_files(
+        self, restore_credential_list, auth, expected_status: int, in_embedding_config: bool
+    ):
+        service_key = {"api_key": _sap_key_naming_server_files()}
+        credential_values = {"litellm_embedding_config": service_key} if in_embedding_config else service_key
+        with _repository_holding(None) as repository:
+            response = _post_credential(
+                {
+                    "credential_name": "sap-files",
+                    "credential_values": credential_values,
+                    "credential_info": {"custom_llm_provider": "sap"},
+                },
+                auth=auth,
+            )
+
+        assert response.status_code == expected_status, response.text
+        assert repository.create.await_count == (1 if expected_status == 200 else 0)
+
     def test_non_admin_can_create_a_credential_without_wif_fields(self, restore_credential_list):
         with _repository_holding(None) as repository:
             response = _post_credential(
@@ -1185,6 +1209,18 @@ def _plain_credential(name: str = "ordinary-cred") -> CredentialItem:
     )
 
 
+def _sap_key_naming_server_files() -> str:
+    return json.dumps(
+        {
+            "clientid": "sap-client",
+            "url": "https://sap.example/auth",
+            "serviceurls": {"AI_API_URL": "https://sap.example/api"},
+            "cert_file_path": "/etc/litellm/cert.pem",
+            "key_file_path": "/etc/litellm/key.pem",
+        }
+    )
+
+
 class TestNonAdminCannotTouchAStoredWifCredential:
     """The WIF gate used to read only the incoming ``credential_values``, so a non-admin could
     drop a federation field by naming it in ``credential_values_to_delete`` (breaking every
@@ -1251,6 +1287,30 @@ class TestNonAdminCannotTouchAStoredWifCredential:
 
         assert response.status_code == 403, response.text
         assert "'api_key'" in response.text
+        repository.update_by_name.assert_not_awaited()
+
+    def test_non_admin_cannot_repoint_a_stored_credential_whose_service_key_names_server_files(
+        self, restore_credential_list, monkeypatch
+    ):
+        monkeypatch.setenv("LITELLM_SALT_KEY", "credential-endpoints-test-salt")
+        stored = CredentialItem(
+            credential_name="sap-files",
+            credential_values={"api_key": encrypt_value_helper(_sap_key_naming_server_files())},
+            credential_info={"custom_llm_provider": "sap"},
+        )
+        with _repository_holding(stored) as repository:
+            response = _patch_credential(
+                "sap-files",
+                {
+                    "credential_name": "sap-files",
+                    "credential_values": {"api_base": "https://other.example"},
+                    "credential_info": {},
+                },
+                auth=_as_non_admin,
+            )
+
+        assert response.status_code == 403, response.text
+        assert response.json()["error"]["param"] == "api_key"
         repository.update_by_name.assert_not_awaited()
 
     def test_proxy_admin_can_delete_a_wif_field_off_a_credential(self, restore_credential_list):
@@ -2250,6 +2310,7 @@ def test_user_connections_lists_per_user_credentials_with_connection_state(monke
                 "connected": True,
                 "github_login": "octo",
                 "connected_at": "2026-01-01T00:00:00+00:00",
+                "auth_type": None,
             }
         ]
     }
@@ -3922,6 +3983,100 @@ def test_get_credential_by_model_shows_the_reference_its_named_credential_holds(
     )
 
     assert credential.credential_values["api_key"] == _masked({"api_key": _PROVIDER_KEY_REFERENCE})["api_key"]
+
+
+def _claude_route(name: str = "personal") -> CredentialItem:
+    return CredentialItem(
+        credential_name=name,
+        credential_values={"anthropic_auth_type": "claude_subscription_per_user"},
+        credential_info={"custom_llm_provider": "Anthropic"},
+    )
+
+
+def test_claude_connection_is_personal_and_never_accepts_provider_secrets(monkeypatch):
+    table = _patch_user_connection_env(monkeypatch, [_claude_route(), _per_user_credential()])
+    path = "/credentials/personal/user_connection"
+    for data in ({"user_id": "someone"}, {"access_token": "unexpected"}):
+        assert _call_as("POST", path, json_body=data, auth=_as_user()).status_code == 400
+    assert _call_as("POST", path + "/start", auth=_as_user()).status_code == 404
+    assert _call_as("POST", "/credentials/copilot-cred/user_connection", auth=_as_user()).status_code == 404
+    assert _call_as("POST", path, auth=_as_admin).status_code == 403
+    table.upsert.assert_not_awaited()
+    response = _call_as("POST", path, json_body={}, auth=_as_user())
+    assert response.status_code == 200
+    assert response.json() == {"base_path": "/anthropic/claude-code/personal"}
+    row = table.upsert.await_args.kwargs["data"]["create"]
+    assert row["user_id"] == "user-a" and row["provider"] == "anthropic"
+    table.find_many.return_value = [SimpleNamespace(**row, updated_at=_connection_row().updated_at)]
+    own = _call_as("GET", "/credentials/user_connections", auth=_as_user())
+    assert row["credential_b64"] not in own.text
+    assert [(item["provider"], item["connected"]) for item in own.json()["connections"]] == [
+        ("github_copilot", False),
+        ("anthropic", True),
+    ]
+    other = _call_as("GET", "/credentials/user_connections", auth=_as_user("user-b"))
+    assert not any(item["connected"] for item in other.json()["connections"])
+    assert _call_as("DELETE", path, auth=_as_user("user-b")).status_code == 200
+    table.delete_many.assert_awaited_once_with(where={"credential_name": "personal", "user_id": "user-b"})
+
+
+@pytest.mark.parametrize("field", ["api_key", "api_base", "github_copilot_auth_type"])
+def test_personal_claude_route_rejects_shared_credentials(monkeypatch, field):
+    item = _claude_route()
+    item.credential_values[field] = "override"
+    table = _patch_user_connection_env(monkeypatch, [item])
+    assert _call_as("POST", "/credentials/personal/user_connection", auth=_as_user()).status_code == 400
+    table.upsert.assert_not_awaited()
+
+
+@pytest.mark.parametrize("own_key", ["the-models-own-key", "secret-read-through-the-reference"])
+def test_a_model_that_sets_its_own_key_is_viewed_and_copied_with_that_key_not_its_named_credentials_reference(
+    credential_store: _InstallCredentialStore, monkeypatch: pytest.MonkeyPatch, own_key: str
+) -> None:
+    import asyncio
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.credential_endpoints.endpoints import get_credential_by_model
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": own_key,
+                    "litellm_credential_name": "vault-cred",
+                },
+                "model_info": {"id": "dep-1"},
+            }
+        ]
+    )
+    credential_store(
+        in_memory=(
+            ResolvedCredentialItem(
+                credential_name="vault-cred",
+                credential_values={"api_key": "secret-read-through-the-reference"},
+                credential_info={},
+                references={"api_key": _PROVIDER_KEY_REFERENCE},
+            ),
+        ),
+        llm_router=router,
+        create=AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+
+    viewed: Final = asyncio.run(
+        get_credential_by_model(
+            MagicMock(), MagicMock(), "dep-1", UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+        )
+    )
+    copied: Final = _post_credential({"credential_name": "copied-cred", "model_id": "dep-1", "credential_info": {}})
+
+    assert copied.status_code == 200, copied.text
+    assert (
+        viewed.credential_values["api_key"],
+        CredentialAccessor.get_credential_values("copied-cred")["api_key"],
+    ) == (_masked({"api_key": own_key})["api_key"], own_key)
 
 
 def _personal_claude():

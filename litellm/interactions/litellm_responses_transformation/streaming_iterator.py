@@ -288,22 +288,3 @@ class LiteLLMResponsesInteractionsStreamingIterator(PricedAtStreamEnd, RouterWra
     # Backwards-compatible single-chunk transform (used by tests and any
     # external callers that drove the iterator chunk-by-chunk pre-fix).
     # ------------------------------------------------------------------
-
-    def _transform_responses_chunk_to_interactions_chunk(
-        self,
-        responses_chunk: ResponsesAPIStreamingResponse,
-    ) -> InteractionsAPIStreamingResponse | None:
-        """
-        Compatibility shim: returns the *first* event produced for this chunk
-        and queues any remaining events on ``self._pending_events`` so they
-        are surfaced on subsequent calls/iterations.
-
-        Prefer ``_events_for_chunk`` in new code.
-        """
-        events: Final = self._events_for_chunk(responses_chunk)
-        if not events:
-            return None
-        first: Final = events[0]
-        if len(events) > 1:
-            self._pending_events.extend(events[1:])
-        return first

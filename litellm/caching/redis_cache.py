@@ -1658,10 +1658,6 @@ class RedisCache(BaseCache):
         )
         return total
 
-    async def flush_cache_buffer(self):
-        async with self._batch_flush_lock():
-            await self._flush_cache_buffer()
-
     async def _flush_cache_buffer(self) -> None:
         with self._batch_buffer_lock:
             entries: Final = tuple(self.redis_batch_writing_buffer)
