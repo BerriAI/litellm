@@ -3164,9 +3164,9 @@ def client(original_function):
                         result = await original_function(*args, **call_kwargs)
                         fallback_stream: Final = _fallback_attempt_stream(
                             cast(object, result),  # cast-ok: the decorated endpoint has an untyped return value
-                            cast(
+                            cast(  # cast-ok: the decorator accepts untyped request kwargs
                                 Mapping[str, object], call_kwargs
-                            ),  # cast-ok: the decorator accepts untyped request kwargs
+                            ),
                             call_type,
                         )
                         if fallback_stream is not None:
