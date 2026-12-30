@@ -3755,6 +3755,42 @@ class TestResponsesWSFirstFrameModelAuth:
         assert "Budget has been exceeded" in refusal["error"]["message"]
         assert upstream_calls == 1
 
+    def test_managed_websocket_alias_turns_are_not_refused_for_the_budget_the_socket_itself_holds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm.proxy.proxy_server as ps
+
+        priced_alias: Final = "ws-alias-named-like-a-priced-model"
+        monkeypatch.setitem(
+            litellm.model_cost,
+            priced_alias,
+            {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "max_input_tokens": 1000,
+                "max_output_tokens": 1000,
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.01,
+            },
+        )
+        _serve_managed_fallback(
+            monkeypatch,
+            UserAPIKeyAuth(api_key="ws-alias-own-hold-key", max_budget=1.5, aliases={priced_alias: "managed-group"}),
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+        monkeypatch.setattr(ps, "master_key", MASTER_KEY)
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect("/v1/responses") as websocket:
+                turn_endings: Final = tuple(_turn_ending(websocket, priced_alias, word) for word in ("one", "two"))
+            upstream_calls: Final = len(transport.calls)
+
+        assert turn_endings == ("response.completed", "response.completed")
+        assert upstream_calls == 2
+
     def test_managed_websocket_alias_turns_under_enforce_user_param_follow_the_turns_own_user(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
