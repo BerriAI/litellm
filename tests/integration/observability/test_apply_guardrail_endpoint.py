@@ -6,7 +6,7 @@ from typing import Final
 
 import httpx
 import yaml
-from integration._support.client import Gateway, string_value
+from integration._support.client import Gateway, eventually, list_value, object_value, string_value
 from integration._support.database import write_rows
 from integration._support.process import owned_proxy
 from integration._support.wire import Reply, Request, wire_server
@@ -168,6 +168,20 @@ def test_apply_guardrail_returns_a_block_error_for_generic_guardrails(gateway: G
         ]
         request: Final = requests[0]
         _assert_guardrail_request(request, _BLOCKED_TEXT, response)
+        rows: Final = eventually(
+            lambda: gateway.rows(
+                'SELECT status, call_type, metadata FROM "LiteLLM_SpendLogs" '
+                "WHERE metadata->'guardrail_information'->0->>'guardrail_name' = %s",
+                (name,),
+            ),
+            lambda found: len(found) == 1,
+            seconds=70,
+        )
+        assert (rows[0]["status"], rows[0]["call_type"]) == ("failure", "pass_through_endpoint"), rows
+        metadata: Final = object_value(rows[0]["metadata"])
+        verdicts: Final = list_value(metadata["guardrail_information"])
+        assert [object_value(verdict)["guardrail_status"] for verdict in verdicts] == ["guardrail_intervened"], rows
+        assert _BLOCK_REASON in string_value(object_value(metadata["error_information"])["error_message"]), rows
 
 
 def test_apply_guardrail_forwards_messages_to_the_guardrail(gateway: Gateway) -> None:

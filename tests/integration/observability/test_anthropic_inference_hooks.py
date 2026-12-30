@@ -5,7 +5,7 @@ import json
 import time
 import uuid
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final
 
@@ -13,7 +13,7 @@ import httpx
 import pytest
 import yaml
 from integration._support.client import Gateway, eventually, gateway_from_environment, object_value
-from integration._support.process import owned_proxy
+from integration._support.process import owned_proxy, refused_boot_log
 from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import JsonValue, TypeAdapter
 
@@ -109,17 +109,30 @@ def _write_config(
     hooks: Mapping[str, JsonValue],
     guardrails: list[JsonValue],
     models: list[JsonValue],
+    *,
+    fail_startup_on_invalid_guardrail: bool = False,
+    guardrail_policy_for_all: str | None = None,
 ) -> Path:
     config: Final = directory / "config.yaml"
+    policy: Final[dict[str, JsonValue]] = (
+        {}
+        if guardrail_policy_for_all is None
+        else {
+            "policies": {"everyone": {"guardrails": {"add": [guardrail_policy_for_all]}}},
+            "policy_attachments": [{"policy": "everyone", "scope": "*"}],
+        }
+    )
     config.write_text(
         yaml.safe_dump(
             {
+                **policy,
                 "model_list": models,
                 "general_settings": {
                     "master_key": "os.environ/LITELLM_MASTER_KEY",
                     "database_url": "os.environ/DATABASE_URL",
                     "proxy_batch_write_at": 1,
                     "store_prompts_in_spend_logs": True,
+                    "fail_startup_on_invalid_guardrail": fail_startup_on_invalid_guardrail,
                     "anthropic_inference_hooks": dict(hooks),
                 },
                 "router_settings": {"num_retries": 0, "disable_cooldowns": True},
@@ -390,6 +403,54 @@ def test_a_guardrail_that_cannot_check_a_prompt_leaves_the_proxy_up_and_fails_th
         assert _hook_log(_logged(proxy, frame))["failed"] == [name]
 
 
+def test_a_listed_guardrail_that_is_not_loaded_stops_startup_when_invalid_guardrails_do(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    config: Final = _write_config(
+        tmp_path,
+        {"signing_secret": "os.environ/HOOK_SECRET", "guardrails": ["missing-guard"]},
+        [_content_filter("loaded-guard", "pre_call", blocked_words=_word("bluebird"))],
+        [],
+        fail_startup_on_invalid_guardrail=True,
+    )
+    log: Final = refused_boot_log(gateway, tmp_path, {"HOOK_SECRET": _SECRET}, config=config)
+    assert "missing-guard" in log
+    assert _SECRET not in log
+
+
+def _answers_over_fresh_connections(proxy: Gateway, text: str) -> frozenset[tuple[int, str | None]]:
+    def answer(_: int) -> tuple[int, str | None]:
+        with httpx.Client(base_url=proxy.client.base_url, timeout=15, trust_env=False) as client:
+            response: Final = _send(replace(proxy, client=client), _prompt(text))
+        action: Final = _JSON_OBJECT.validate_json(response.content).get("action")
+        return response.status_code, None if action is None else str(action)
+
+    return frozenset(map(answer, range(12)))
+
+
+def test_a_listed_guardrail_stored_in_the_database_checks_frames_on_every_worker_while_it_exists(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    name: Final = f"stored-{uuid.uuid4().hex}"
+    config: Final = _write_config(tmp_path, {"signing_secret": "os.environ/HOOK_SECRET", "guardrails": [name]}, [], [])
+    unchecked: Final = frozenset({(503, None)})
+    with owned_proxy(gateway, tmp_path, {"HOOK_SECRET": _SECRET}, config=config, workers=2) as proxy:
+        assert _answers_over_fresh_connections(proxy, _CLEAN) == unchecked
+        stored: Final = _content_filter(name, "pre_call", default_on=False, blocked_words=_word("bluebird"))
+        created: Final = proxy.post("/guardrails", {"guardrail": stored})
+        eventually(
+            lambda: _answers_over_fresh_connections(proxy, "about bluebird"),
+            lambda answers: answers == {(200, "deny")},
+            seconds=90,
+        )
+        assert _answers_over_fresh_connections(proxy, _CLEAN) == {(200, "allow")}
+        deleted: Final = proxy.request("DELETE", f"/guardrails/{created['guardrail_id']}")
+        assert deleted.status_code == 200, deleted.text
+        eventually(
+            lambda: _answers_over_fresh_connections(proxy, _CLEAN), lambda answers: answers == unchecked, seconds=90
+        )
+
+
 @pytest.mark.parametrize(
     "block",
     [
@@ -492,6 +553,46 @@ def test_the_verdict_is_logged_with_who_asked_and_without_what_they_wrote(strict
     assert statuses["block-during-call"] == "success", entry
     assert "bluebird" not in json.dumps(entry)
     assert "nothing else" not in json.dumps(entry)
+
+
+def test_a_guardrail_only_a_policy_attaches_is_not_logged_as_applied(gateway: Gateway, tmp_path: Path) -> None:
+    with wire_server(_scanner_reply) as scanner:
+        config: Final = _write_config(
+            tmp_path,
+            {"signing_secret": "os.environ/HOOK_SECRET"},
+            [
+                _content_filter("asked-words", "pre_call", blocked_words=_word("bluebird")),
+                {
+                    "guardrail_name": "asked-scanner",
+                    "litellm_params": {
+                        "guardrail": "generic_guardrail_api",
+                        "mode": "pre_call",
+                        "default_on": True,
+                        "api_base": scanner.url,
+                        "api_key": "synthetic-scanner-key",
+                    },
+                },
+                _content_filter("policy-only", "pre_call", default_on=False, blocked_words=_word("falcon")),
+            ],
+            [],
+            guardrail_policy_for_all="policy-only",
+        )
+        with owned_proxy(gateway, tmp_path, {"HOOK_SECRET": _SECRET}, config=config) as proxy:
+            frames: Final = {
+                "allow": _prompt(_CLEAN),
+                "deny": _prompt("about bluebird"),
+                "error": _prompt("scanner-outage"),
+            }
+            answers: Final = tuple(_send(proxy, frame).status_code for frame in frames.values())
+            assert answers == (200, 200, 503)
+            entries: Final = {verdict: _logged(proxy, frame) for verdict, frame in frames.items()}
+    assert {verdict: _hook_log(entry)["verdict"] for verdict, entry in entries.items()} == {
+        verdict: verdict for verdict in frames
+    }
+    applied: Final = {
+        verdict: object_value(entry["metadata"])["applied_guardrails"] for verdict, entry in entries.items()
+    }
+    assert applied == dict.fromkeys(frames, ["asked-words", "asked-scanner"])
 
 
 def test_with_block_on_redaction_off_a_redaction_is_allowed_and_logged(lenient: Gateway) -> None:
