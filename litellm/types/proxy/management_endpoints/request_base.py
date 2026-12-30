@@ -1,7 +1,7 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any  # noqa: TID251  # metadata and models stay Any so existing callers keep type-checking
 
-from pydantic import ConfigDict, field_validator, model_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.budget import BudgetLimitList
@@ -32,6 +32,20 @@ class LiteLLM_ObjectPermissionBase(LiteLLMPydanticObjectBase):
         if cls is LiteLLM_ObjectPermissionBase and (as_str_mapping(value) or {}).get("mcp_auth_profiles") is not None:
             raise ValueError("mcp_auth_profiles can only be set when creating a key")
         return value
+
+
+class PermissionWithAccounts(LiteLLM_ObjectPermissionBase):
+    # ``exclude`` keeps the map out of ordinary permission writes.
+
+    model_config = ConfigDict(frozen=True)
+
+    mcp_auth_profiles: Mapping[str, str] | None = Field(
+        default=None,
+        max_length=256,
+        exclude=True,
+        repr=False,  # management alerts print the request
+        description="Proxy admins can map a listed MCP server ID to a configured profile or default. Omit to inherit.",
+    )
 
 
 class GenerateRequestBase(LiteLLMPydanticObjectBase):
