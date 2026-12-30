@@ -3723,7 +3723,9 @@ class Logging(LiteLLMLoggingBaseClass):
                 if isinstance(reported_cost, float)
                 and math.isfinite(reported_cost)
                 and reported_cost >= 0
-                and not self._stated_cost_is_overridden(custom_pricing, router_model_id)
+                and not self._stated_cost_is_overridden(
+                    custom_pricing, router_model_id if isinstance(router_model_id, str) else None
+                )
                 and base_model is None
                 else litellm.response_cost_calculator(**response_cost_calculator_kwargs)
             )
@@ -3804,7 +3806,7 @@ class Logging(LiteLLMLoggingBaseClass):
     def uncached_price(self, result: object) -> UncachedPrice:
         return self._price_without_recording(result, cache_hit=False, ignore_stamped_cost=True)
 
-    def _stated_cost_is_overridden(self, custom_pricing: bool, router_model_id: object) -> bool:
+    def _stated_cost_is_overridden(self, custom_pricing: bool, router_model_id: str | None) -> bool:
         return provider_stated_cost_is_overridden(
             custom_pricing=custom_pricing,
             custom_cost_per_token=self.custom_cost_per_token if custom_pricing else None,
@@ -3813,7 +3815,7 @@ class Logging(LiteLLMLoggingBaseClass):
             if custom_pricing and self.per_call_pricing_beats_provider_total
             else None,
             request_set_prices=self.prices_set_by_request,
-            router_model_id=router_model_id if isinstance(router_model_id, str) else None,
+            router_model_id=router_model_id,
             call_type=str(self.call_type),
         )
 
