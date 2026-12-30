@@ -23,7 +23,6 @@ from starlette.types import Receive, Scope, Send
 
 from litellm.constants import STANDARD_CUSTOMER_ID_HEADERS
 from litellm.models.user import LiteLLM_UserTable
-from litellm.proxy.admin_mcp_connector_names import CONNECTOR_TOOL_ROUTES
 from litellm.proxy._lazy_features import LAZY_FEATURES, load_lazy_features
 from litellm.proxy._types import (
     AdminMCPPermissions,
@@ -34,6 +33,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
     hash_token,
 )
+from litellm.proxy.admin_mcp_connector_names import CONNECTOR_TOOL_ROUTES
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.management.roles.authorize import WITHOUT_ROLES_SCOPE_KEY
 from litellm.proxy.middleware.admission_control_middleware import ADMISSION_LEASE_SCOPE_KEY

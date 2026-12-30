@@ -1,9 +1,10 @@
 """Tool names the standalone litellm-admin-mcp connector sends to `/user/info`."""
 
+from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
 
-CONNECTOR_TOOL_ROUTES: Final = MappingProxyType(
+CONNECTOR_TOOL_ROUTES: Final[Mapping[str, tuple[str, str]]] = MappingProxyType(
     {
         "add_model": ("POST", "/model/new"),
         "list_models": ("GET", "/v2/model/info"),
