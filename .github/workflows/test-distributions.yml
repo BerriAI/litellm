@@ -103,7 +103,15 @@ jobs:
             uv pip install --python "$env" dist/core/"${sdk//-/_}"-*.whl dist/core/litellm_runtime-*.whl
             uv pip install --python "$env" --no-index --find-links "$wheels" "$sdk==$rc"
             uv pip check --python "$env"
-            "$env/bin/python" -I -c 'from litellm.rust_bridge import _rust; from litellm_runtime import _rust as runtime; assert _rust is runtime'
+            "$env/bin/python" -I - "$rc" <<'PY'
+          import sys
+          from litellm._release import version
+          from litellm.rust_bridge import _rust
+          from litellm_runtime import _rust as runtime
+
+          assert _rust is runtime
+          assert version == runtime.__version__ == sys.argv[1]
+          PY
             "$env/bin/python" -I "$GITHUB_WORKSPACE/tests/base_sdk_tests/check_runtime_mismatch.py" "$rc" "$GITHUB_WORKSPACE/dist/core"
           done
       - name: Upload core packaging coverage
