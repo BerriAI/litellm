@@ -77,6 +77,8 @@ pub enum Feature {
     GoogleMapsGroundingQuery,
     OcrCredit,
     OcrPage,
+    OcrAddOnPage,
+    OcrQueryFieldsPage,
     /// `browser_open_cost_per_request`, Groq `browser.open`
     BrowserOpen,
     /// `cost_per_additional_result`, Parallel AI results past the ones the query price includes

@@ -163,7 +163,7 @@ from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_
 from litellm.litellm_core_utils.tokenizer import strip_special_tokens
 from litellm.litellm_core_utils.tool_fields import (
     MalformedField,
-    resolve_deployment_tool_fields,
+    resolve_deployment_request_fields,
     tools_without_hosted_mcp,
 )
 from litellm.llms.custom_httpx.first_output_deadline import first_output_miss_or
@@ -2261,7 +2261,7 @@ async def async_pre_call_deployment_hook(
     typed_call_type: Final = _DEPLOYMENT_HOOK_CALL_TYPES.get(call_type)
 
     route: Final[object] = getattr(kwargs.get("litellm_logging_obj"), "call_type", None)
-    resolved: Final = resolve_deployment_tool_fields(kwargs, route)
+    resolved: Final = resolve_deployment_request_fields(kwargs, route)
     if isinstance(resolved, MalformedField):
         model: Final = kwargs.get("model")
         raise MalformedRequestFieldError(
@@ -7919,6 +7919,20 @@ _get_model_cost_key = get_model_cost_key
 
 def _get_model_info_from_model_cost(key: str) -> dict[str, object]:
     return litellm.model_cost[key]
+
+
+def model_cost_row_provider(model: str) -> str | None:
+    """The provider named by the model's own ``litellm.model_cost`` row, when it has one."""
+    key: Final = get_model_cost_key(model)
+    provider: Final = None if key is None else _get_model_info_from_model_cost(key).get("litellm_provider")
+    return provider if isinstance(provider, str) else None
+
+
+def model_cost_row_flag(model: str, flag: str) -> bool | None:
+    """What the model's own ``litellm.model_cost`` row says for a true or false field, None when it does not say."""
+    key: Final = get_model_cost_key(model)
+    value: Final = None if key is None else _get_model_info_from_model_cost(key).get(flag)
+    return value if isinstance(value, bool) else None
 
 
 def _check_provider_match(model_info: dict, custom_llm_provider: str | None) -> bool:
