@@ -5,6 +5,7 @@ from typing import Final, Literal, Optional, Union
 from pydantic import BaseModel, ConfigDict, Field
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
+from litellm.constants import INTERNAL_KWARG_PREFIX
 from litellm.types.llms.base import LiteLLMBaseModel
 
 
@@ -147,6 +148,7 @@ class HealthCheckCacheParams(LiteLLMBaseModel):
 EMBEDDING_CACHE_FORMAT_VERSION: Final = 2
 
 CACHED_STREAM_EVENTS_KEY: Final = "litellm_cached_anthropic_sse_events"
+CACHE_KEY_ENDPOINT_KWARG: Final = f"{INTERNAL_KWARG_PREFIX}cache_key_endpoint"
 
 
 class CachedEmbedding(TypedDict):

@@ -40,6 +40,17 @@ def _python_entry(response: Mapping[str, object]) -> Mapping[str, object]:
     return {**entry, "_hidden_params": stored} if stored else entry
 
 
+def _lookup_cache_key(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    from litellm.caching.caching_handler import LLMCachingHandler
+    from litellm.types.caching import CACHE_KEY_ENDPOINT_KWARG
+    from litellm.types.utils import CallTypes
+
+    handler: Final = getattr(kwargs.get("litellm_logging_obj"), "llm_caching_handler", None)
+    if isinstance(handler, LLMCachingHandler):
+        return handler.known_cache_key_kwargs(kwargs)
+    return {} if "cache_key" in kwargs else {CACHE_KEY_ENDPOINT_KWARG: CallTypes.anthropic_messages}
+
+
 def store_response(
     cache: Cache,
     response: Mapping[str, object],
@@ -53,7 +64,7 @@ def store_response(
     create_cache_write_task(
         lambda: cache.async_add_cache(  # pyright: ignore[reportUnknownMemberType]  # Cache.async_add_cache leaves its result untyped
             _python_entry(response),
-            **kwargs,  # pyright: ignore[reportArgumentType]  # the cache call's own keyword arguments, as Python passes them
+            **{**kwargs, **_lookup_cache_key(kwargs)},  # pyright: ignore[reportArgumentType]  # the cache call's own keyword arguments, as Python passes them
         )
     )
 
@@ -71,7 +82,7 @@ def store_verbatim(
     create_cache_write_task(
         lambda: cache.async_add_cache(  # pyright: ignore[reportUnknownMemberType]  # Cache.async_add_cache leaves its result untyped
             response,
-            **kwargs,  # pyright: ignore[reportArgumentType]  # the cache call's own keyword arguments, as Python passes them
+            **{**kwargs, **_lookup_cache_key(kwargs)},  # pyright: ignore[reportArgumentType]  # the cache call's own keyword arguments, as Python passes them
         )
     )
 
@@ -88,10 +99,7 @@ async def store_stream(
 
     events: Final = entry.get(CACHED_STREAM_EVENTS_KEY)
     handler: Final = getattr(kwargs.get("litellm_logging_obj"), "llm_caching_handler", None)
-    preset_cache_key: Final = handler.preset_cache_key if isinstance(handler, LLMCachingHandler) else None
-    cache_key_override: Final[Mapping[str, object]] = (
-        {"cache_key": preset_cache_key} if preset_cache_key is not None else {}
-    )
+    cache_key_override: Final = _lookup_cache_key(kwargs)
 
     async def write() -> None:
         try:
