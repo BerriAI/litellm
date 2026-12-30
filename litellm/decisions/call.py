@@ -1911,8 +1911,10 @@ def _next_native_attempt(
     body: Final = None if name is None else _body_without(call.body, name)
     if body is None:
         return error
-    if not _drops_params(call.litellm_params) or resends >= _MAX_NATIVE_RESENDS:
+    if not _drops_params(call.litellm_params):
         return with_openai_error_hint(error, _DROP_PARAMS_HINT)
+    if resends >= _MAX_NATIVE_RESENDS:
+        return error
     return replace(call, body=without_unmodeled_fields(body) if resends == 0 else body)
 
 

@@ -8712,7 +8712,7 @@ async def test_drop_params_makes_at_most_three_upstream_calls_however_many_field
     }
     assert caught.value.status_code == 400
     assert "Unknown parameter: 'questions[0].litellm_qa_question_field_1'." in caught.value.message
-    assert "drop_params" in caught.value.message
+    assert "drop_params" not in caught.value.message
 
 
 @pytest.mark.asyncio
