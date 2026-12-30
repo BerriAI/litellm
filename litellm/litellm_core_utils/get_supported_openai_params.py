@@ -32,6 +32,8 @@ def get_supported_openai_params(
             add capabilities, never strip ones the real model already supports.
             The exception is a gpt-5-family base_model on a custom-named azure_ai
             deployment, which sets the request shape, so its params are the whole answer.
+            Any other base_model on an azure_ai deployment adds only the params that
+            deployment's request carries.
         deployment_model_info: A router deployment's own ``model_info``. A Bedrock deployment it pins to the
             Responses API also takes the sampling params only Converse rejects, as ``completion()`` sends them.
 
@@ -70,7 +72,11 @@ def get_supported_openai_params(
         )
         supported_params = provider_config.get_supported_openai_params(model=azure_ai_gpt_5_base_model or model)
         if azure_ai_gpt_5_base_model is None and base_model and base_model != model:
-            base_model_params: Final = provider_config.get_supported_openai_params(model=base_model)
+            base_model_params: Final = (
+                provider_config.params_from_base_model(model, base_model)
+                if isinstance(provider_config, litellm.AzureAIStudioConfig)
+                else provider_config.get_supported_openai_params(model=base_model)
+            )
             supported_params = list(dict.fromkeys([*supported_params, *base_model_params]))
         restored_by_responses_pin: Final = _sampling_params_a_responses_pin_restores(
             model, custom_llm_provider, base_model, deployment_model_info

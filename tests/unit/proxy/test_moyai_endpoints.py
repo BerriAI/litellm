@@ -342,3 +342,35 @@ async def test_exchange_replay_survives_fresh_worker_cache(monkeypatch: pytest.M
         await _exchange_call(code, "https://moyai.example.com")
     assert exc.value.status_code == 400
     assert len(mint_calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("proxy_base_url", "expected"),
+    [
+        ("https://gateway.example", "https://gateway.example/platform/litellm"),
+        ("https://gateway.example/platform/litellm/", "https://gateway.example/platform/litellm"),
+        ("", "http://localhost:4000/platform/litellm"),
+    ],
+)
+async def test_connect_hands_moyai_the_gateway_address_with_its_path_prefix(
+    monkeypatch: pytest.MonkeyPatch, proxy_base_url: str, expected: str
+) -> None:
+    from urllib.parse import parse_qs, urlparse
+
+    from litellm.proxy.moyai_endpoints import MoyaiConnectStartRequest, moyai_connect_start
+
+    await _exchange_env(monkeypatch)
+    monkeypatch.setenv("PROXY_BASE_URL", proxy_base_url)
+    monkeypatch.setenv("SERVER_ROOT_PATH", "/platform/litellm")
+
+    started: Final = await moyai_connect_start(
+        _request(),
+        MoyaiConnectStartRequest(moyai_url="https://moyai.example.com", return_to="http://localhost:3000/ui/moyai"),
+        _admin(),
+    )
+    params: Final = parse_qs(urlparse(started.connect_url).query)
+    exchanged: Final = await _exchange_call(params["code"][0], "https://moyai.example.com")
+
+    assert params["gateway_url"] == [expected]
+    assert exchanged.api_base == expected

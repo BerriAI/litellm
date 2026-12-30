@@ -89,6 +89,12 @@ from litellm.constants import (
 )
 from litellm.exceptions import AuthenticationError, LiteLLMUnknownProvider
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.litellm_agent.litellm_agent_model_resolver import (
+    LITELLM_AGENT_PREFIX as _LITELLM_AGENT_PREFIX,
+)
+from litellm.integrations.litellm_agent.litellm_agent_model_resolver import (
+    routes_behind_the_agent_prefix as _routes_behind_the_agent_prefix,
+)
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     drops_unsupported_allowed_tools_tool_choice,
     parse_allowed_tools_tool_choice,
@@ -299,7 +305,7 @@ from litellm.utils import (
 )
 
 from ._logging import WarningLogger, verbose_logger
-from .batch_completion.main import acompletion_from_deployments, deployments_for
+from .batch_completion.main import acompletion_from_deployments, deployments_for, served_slots
 from .caching.caching import disable_cache, enable_cache, update_cache
 from .litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
@@ -937,7 +943,14 @@ async def acompletion(
         and not prompt_management_applied(caller_kwargs)
         and litellm_logging_obj.should_run_prompt_management_hooks(
             prompt_id=prompt_id,
-            non_default_params=kwargs,
+            non_default_params=(
+                {**kwargs, "model": model}
+                if model_list is None
+                and _routes_behind_the_agent_prefix(
+                    model, caller_kwargs.get("custom_llm_provider"), caller_kwargs.get("use_litellm_proxy")
+                )
+                else kwargs
+            ),
             tools=tools,
         )
         else None
@@ -1060,7 +1073,7 @@ async def acompletion(
     if model_list is not None and fallbacks is None:
         batch_request: Final = cast("Mapping[str, object]", completion_kwargs)  # cast-ok: messages is an untyped list
         return await acompletion_from_deployments(
-            deployments=deployments_for(model_list, model),
+            deployments=deployments_for(model_list, model, caller_kwargs.get("custom_llm_provider")),
             request={**without(batch_request, "model_list", "acompletion"), **prompt_overrides},
             nested_kwargs={**without(request_kwargs, *prompt_overrides, "acompletion"), **prompt_management_marker},
         )
@@ -5352,10 +5365,13 @@ def completion(
     )
     from litellm.types.llms.openai import AllMessageValues
 
+    agent_routed: Final = model_list is None and _routes_behind_the_agent_prefix(
+        model, custom_llm_provider, kwargs.get("use_litellm_proxy")
+    )
     AnthropicCacheControlHook.maybe_seed_default_injection_points(
         non_default_params=non_default_params,
         messages=messages,
-        model=model,
+        model=model.removeprefix(_LITELLM_AGENT_PREFIX) if agent_routed else model,
         custom_llm_provider=cast(str | None, kwargs.get("custom_llm_provider")),  # cast-ok: untyped kwargs
         tools=tools,
         enable_prompt_caching=cast(bool | None, kwargs.get("enable_prompt_caching")),  # cast-ok: untyped kwargs
@@ -5365,20 +5381,23 @@ def completion(
     )
 
     prompt_applied_elsewhere: Final = prompt_management_applied(routing_kwargs) or fallbacks is not None
-    if (
-        isinstance(litellm_logging_obj, LiteLLMLoggingObj)
-        and not prompt_applied_elsewhere
-        and litellm_logging_obj.should_run_prompt_management_hooks(
-            prompt_id=prompt_id, non_default_params=non_default_params
+    prompt_logging: Final = (
+        litellm_logging_obj
+        if isinstance(litellm_logging_obj, LiteLLMLoggingObj) and not prompt_applied_elsewhere
+        else None
+    )
+    agent_route: Final = (
+        prompt_logging.get_chat_completion_prompt(
+            model=model, messages=messages, non_default_params=non_default_params, prompt_variables=None
         )
-    ):
-        (
-            model,
-            messages,
-            optional_params,
-        ) = litellm_logging_obj.get_chat_completion_prompt(
-            model=model,
-            messages=messages,
+        if prompt_logging is not None and agent_routed
+        else None
+    )
+    prompt_model: Final = model if agent_route is None else agent_route[0]
+    prompt_managed: Final = (
+        prompt_logging.get_chat_completion_prompt(
+            model=prompt_model,
+            messages=messages if agent_route is None else agent_route[1],
             non_default_params=non_default_params,
             prompt_id=prompt_id,
             prompt_variables=prompt_variables,
@@ -5387,6 +5406,15 @@ def completion(
             request_kwargs=kwargs,
             template_applied=prompt_template_applied(routing_kwargs),
         )
+        if prompt_logging is not None
+        and prompt_logging.should_run_prompt_management_hooks(
+            prompt_id=prompt_id,
+            non_default_params={**non_default_params, "model": prompt_model} if agent_routed else non_default_params,
+        )
+        else agent_route
+    )
+    if prompt_managed is not None:
+        model, messages, optional_params = prompt_managed
 
     ### LITELLM SYSTEM PROMPT ###
     if litellm_system_prompt:
@@ -5418,7 +5446,8 @@ def completion(
             )
         if model_list is not None:
             return litellm.batch_completion_models(  # pyright: ignore[reportReturnType, reportUnknownVariableType]  # batch path returns a list of responses, outside completion()'s single-response return type
-                deployments=deployments_for(model_list, model), **args
+                deployment_slots=served_slots(model_list, model, routing_kwargs.get("custom_llm_provider")),
+                **args,
             )
         if litellm.model_alias_map and model in litellm.model_alias_map:
             model = litellm.model_alias_map[
@@ -9463,6 +9492,7 @@ async def acount_tokens(
         TokenCountResponse with total_tokens and metadata
     """
     from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+    from litellm.llms.xai.common_utils import xai_served_model
     from litellm.types.utils import TokenCountResponse
 
     # Determine provider from model string
@@ -9492,11 +9522,15 @@ async def acount_tokens(
         }
     }
 
+    served_as: Final = (
+        xai_served_model(resolved_model) if custom_llm_provider == LlmProviders.XAI.value else resolved_model
+    )
+    count_model: Final = model if served_as == resolved_model else f"{LlmProviders.XAI.value}/{served_as}"
     token_counter_instance: Final = _provider_token_counter(model, custom_llm_provider)
     added_framing: Final = (
         0
         if token_counter_instance is None or token_counter_instance.includes_framing
-        else _cost_map_hidden_chat_prompt_tokens(model, tools)
+        else _cost_map_hidden_chat_prompt_tokens(count_model, tools)
     )
     try:
         if (
@@ -9524,7 +9558,7 @@ async def acount_tokens(
     if system and fallback_messages:
         fallback_messages = [{"role": "system", "content": system}] + fallback_messages
     local_count: Final = await asyncify(litellm.token_counter)(
-        model=model,
+        model=count_model,
         messages=fallback_messages,
         tools=tools,
     )
