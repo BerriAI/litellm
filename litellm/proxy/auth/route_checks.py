@@ -720,7 +720,14 @@ class RouteChecks:
                 route=route, method=RouteChecks.get_request_method(request=request)
             )
         )
-        return not serving or any(entry.get("auth_opt_out") is not True for entry in serving)
+        if not serving:
+            return True
+        forwarding: Final = serving[0]
+        return any(
+            entry.get("auth_opt_out") is not True
+            for entry in serving
+            if (entry["type"], entry["path"]) == (forwarding["type"], forwarding["path"])
+        )
 
     @staticmethod
     def is_builtin_eu_jev_decision_route(route: str) -> bool:
