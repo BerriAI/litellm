@@ -891,7 +891,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                     {"id": item.id, "type": "reasoning", "status": "in_progress", "summary": None}
                 ),
             ),
-            OutputItemDoneEvent(type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE, output_index=output_index, item=item),
+            OutputItemDoneEvent(
+                type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
+                output_index=output_index,
+                item=BaseLiteLLMOpenAIResponseObject.model_validate(item.model_dump()),
+            ),
         )
 
     def _hosted_tool_result_item_ids(self) -> frozenset[str]:

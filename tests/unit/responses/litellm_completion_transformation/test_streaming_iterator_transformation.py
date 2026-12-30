@@ -811,7 +811,7 @@ async def test_a_streamed_paused_claude_turn_resends_its_finished_search_with_th
     events: Final = await _collect_events(iterator, sync_mode)
 
     streamed_items: Final = [
-        event.item
+        event.model_dump(mode="json", exclude_none=True)["item"]
         for event in sorted(
             (event for event in events if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE),
             key=lambda event: event.output_index,
@@ -821,13 +821,10 @@ async def test_a_streamed_paused_claude_turn_resends_its_finished_search_with_th
         event for event in events if getattr(event, "type", None) == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
     )
     assert [(item.type, item.id) for item in completed.response.output] == [
-        (item.type, item.id) for item in streamed_items
+        (item.get("type"), item.get("id")) for item in streamed_items
     ]
-    assert (streamed_items[-1].type, streamed_items[-1].status) == ("web_search_call", "in_progress")
-    resent: Final = [
-        {"role": "user", "content": "Play the sister city chain."},
-        *(item.model_dump(exclude_none=True) for item in streamed_items),
-    ]
+    assert (streamed_items[-1]["type"], streamed_items[-1]["status"]) == ("web_search_call", "in_progress")
+    resent: Final = [{"role": "user", "content": "Play the sister city chain."}, *streamed_items]
     bridged: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
         model="anthropic/claude-sonnet-5-5", input=resent, responses_api_request={"tools": [{"type": "web_search"}]}
     )
