@@ -1238,7 +1238,7 @@ async def get_daily_activity_aggregated(
     include_entity_breakdown: bool = False,
     include_guardrail_breakdown: bool = False,
     api_key_limit: int = constants.USAGE_TOP_API_KEYS_DEFAULT,
-    entity_limit: int | None = None,
+    entity_limit: int | None = constants.USAGE_TOP_ENTITIES_DEFAULT,
     page: int | None = None,
     page_size: int = constants.USAGE_AGGREGATE_PAGE_DAYS,
 ) -> SpendAnalyticsPaginatedResponse:
@@ -1461,7 +1461,7 @@ async def get_user_daily_report(
     include_entity_breakdown: bool,
     include_guardrail_breakdown: bool,
     entity_metadata_field: Mapping[str, Mapping[str, object]] | None,
-    entity_limit: int | None = None,
+    entity_limit: int | None = constants.USAGE_TOP_ENTITIES_DEFAULT,
 ) -> DailyActivityJSONResponse:
     snapshot: Final = await repository.report_snapshot(
         scope,

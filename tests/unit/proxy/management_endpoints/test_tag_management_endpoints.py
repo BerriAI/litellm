@@ -1628,9 +1628,9 @@ async def test_get_tag_daily_activity_requires_database_connection():
 
 @pytest.mark.parametrize(
     ("query", "expected_take"),
-    [("", None), ("?limit=25", 25)],
+    [("", constants.USAGE_TOP_TAGS_DEFAULT), ("?limit=25", 25)],
 )
-def test_list_tags_caps_the_dynamic_tags_only_when_a_limit_is_passed(query: str, expected_take: int | None) -> None:
+def test_list_tags_caps_dynamic_tags_by_default_and_respects_explicit_limit(query: str, expected_take: int) -> None:
     from unittest.mock import AsyncMock, Mock
 
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -1649,6 +1649,11 @@ def test_list_tags_caps_the_dynamic_tags_only_when_a_limit_is_passed(query: str,
 
             assert response.status_code == 200
             assert group_by_mock.await_args.kwargs["take"] == expected_take
+            assert group_by_mock.await_args.kwargs["order"] == [
+                {"_sum": {"spend": "desc"}},
+                {"_sum": {"api_requests": "desc"}},
+                {"tag": "asc"},
+            ]
     finally:
         app.dependency_overrides.clear()
 

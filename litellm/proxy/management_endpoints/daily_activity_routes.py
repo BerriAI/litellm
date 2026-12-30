@@ -284,14 +284,13 @@ def _register_aggregated_route(router: APIRouter, resolver: EntityScopeResolver,
             int, Query(ge=1, le=constants.USAGE_TOP_API_KEYS_MAX)
         ] = constants.USAGE_TOP_API_KEYS_DEFAULT,
         entity_limit: Annotated[
-            int | None,
+            int,
             Query(
                 ge=1,
                 le=constants.USAGE_TOP_ENTITIES_MAX,
-                description="Number of entities, highest spend first, in the per-entity usage and key counts. "
-                "Omit to return every entity.",
+                description="Number of entities, highest spend first, in the per-entity usage and key counts.",
             ),
-        ] = None,
+        ] = constants.USAGE_TOP_ENTITIES_DEFAULT,
         include_entity_breakdown: Annotated[bool, Query(description="Include per-entity usage and key counts.")] = True,
         page: Annotated[
             int | None, Query(ge=1, description="Newest-first date page. Omit to return the entire range.")

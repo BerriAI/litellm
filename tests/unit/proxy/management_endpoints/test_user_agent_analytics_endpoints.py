@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from litellm import constants
 from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.management_endpoints.user_agent_analytics_endpoints import (
@@ -59,22 +60,13 @@ async def test_daily_active_users_forwards_each_tag_filter_as_a_query_parameter(
 
 
 @pytest.mark.asyncio
-async def test_per_user_analytics_pages_users_by_successful_requests_and_binds_tag_filters(
+async def test_per_user_analytics_pages_users_in_sql_and_binds_tag_filters(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     prisma: Final = _prisma_returning(
         [
             {
-                "user_id": "bob",
-                "user_email": None,
-                "user_agent": None,
-                "successful_requests": 4,
-                "failed_requests": 0,
-                "total_requests": 4,
-                "total_tokens": "120",
-                "spend": "0.2",
-            },
-            {
+                "total_count": 2,
                 "user_id": "alice",
                 "user_email": "alice@example.com",
                 "user_agent": "User-Agent: opencode",
@@ -83,7 +75,7 @@ async def test_per_user_analytics_pages_users_by_successful_requests_and_binds_t
                 "total_requests": 7,
                 "total_tokens": "180",
                 "spend": "0.3",
-            },
+            }
         ]
     )
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
@@ -114,38 +106,64 @@ async def test_per_user_analytics_pages_users_by_successful_requests_and_binds_t
         page_size=1,
         total_pages=2,
     )
-    assert prisma.db.query_raw.await_args.args[3:] == ("User-Agent: opencode", "User-Agent: curl")
+    sql_query, *params = prisma.db.query_raw.await_args.args
+    assert "ORDER BY successful_requests DESC, user_id ASC" in sql_query
+    assert "LIMIT $5 OFFSET $6" in sql_query
+    assert "vt.user_id IN (SELECT user_id FROM paged_users WHERE user_id IS NOT NULL)" in sql_query
+    assert params[2:] == ["User-Agent: opencode", "User-Agent: curl", 1, 0]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("database_order", [("bob", "alice", "carol"), ("carol", "bob", "alice")])
-async def test_per_user_analytics_pages_tied_users_in_user_id_order(
+async def test_per_user_analytics_keeps_total_count_on_out_of_range_page(
     monkeypatch: pytest.MonkeyPatch,
-    database_order: tuple[str, ...],
 ) -> None:
-    prisma: Final = _prisma_returning([{"user_id": user_id, "successful_requests": 4} for user_id in database_order])
+    prisma: Final = _prisma_returning([{"total_count": 3, "user_id": None}])
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
 
-    pages: Final = [
-        await get_per_user_analytics(
-            tag_filter=None,
-            tag_filters=None,
-            page=page,
-            page_size=1,
-            user_api_key_dict=UserAPIKeyAuth(),
-        )
-        for page in (1, 2, 3)
-    ]
+    response: Final = await get_per_user_analytics(
+        tag_filter=None,
+        tag_filters=None,
+        page=4,
+        page_size=1,
+        user_api_key_dict=UserAPIKeyAuth(),
+    )
 
-    assert [[row.user_id for row in page.results] for page in pages] == [["alice"], ["bob"], ["carol"]]
+    assert response == PerUserAnalyticsResponse(
+        results=[],
+        total_count=3,
+        page=4,
+        page_size=1,
+        total_pages=3,
+    )
+    sql_query, *params = prisma.db.query_raw.await_args.args
+    assert "WHERE EXISTS (" in sql_query
+    assert "ORDER BY successful_requests DESC, user_id ASC" in sql_query
+    assert "LIMIT $3 OFFSET $4" in sql_query
+    assert params[2:] == [1, 3]
 
 
 @pytest.mark.asyncio
-async def test_tag_summary_caps_the_tags_read_from_the_database(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_tag_summary_caps_the_tags_read_from_the_database_by_default_and_when_passed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     prisma: Final = _prisma_returning([{"tag": "prod", "unique_users": 2, "total_requests": 9}])
     monkeypatch.setattr(proxy_server, "prisma_client", prisma)
 
-    response: Final = await get_tag_summary(
+    default_response: Final = await get_tag_summary(
+        start_date="2026-08-01",
+        end_date="2026-08-31",
+        tag_filter=None,
+        tag_filters=None,
+        user_api_key_dict=UserAPIKeyAuth(),
+    )
+
+    assert [row.tag for row in default_response.results] == ["prod"]
+    default_sql, *default_params = prisma.db.query_raw.await_args.args
+    assert default_params == ["2026-08-01", "2026-08-31", constants.USAGE_TOP_TAGS_DEFAULT]
+    assert "LIMIT $3" in default_sql
+    assert "ORDER BY (dts.tag LIKE 'User-Agent:%') DESC, total_requests DESC, dts.tag" in default_sql
+
+    explicit_response: Final = await get_tag_summary(
         start_date="2026-08-01",
         end_date="2026-08-31",
         tag_filter=None,
@@ -154,7 +172,7 @@ async def test_tag_summary_caps_the_tags_read_from_the_database(monkeypatch: pyt
         user_api_key_dict=UserAPIKeyAuth(),
     )
 
-    assert [row.tag for row in response.results] == ["prod"]
+    assert [row.tag for row in explicit_response.results] == ["prod"]
     sql_query, *params = prisma.db.query_raw.await_args.args
     assert params == ["2026-08-01", "2026-08-31", "prod", "dev", 25]
     assert "LIMIT $5" in sql_query
