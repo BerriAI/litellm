@@ -633,6 +633,34 @@ async def test_text_completion_stream_hides_only_the_usage_chunk_the_proxy_asked
     ] == expected_usage
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_stream", (False, True))
+async def test_text_completion_stream_keeps_a_prompt_token_ids_only_frame_when_the_proxy_asked_for_usage(
+    async_stream: bool,
+) -> None:
+    prompt_only_frame: Final = ModelResponseStream(
+        choices=[StreamingChoices(index=0, delta=Delta(), prompt_token_ids=_SAY_HI_PROMPT_IDS)]
+    )
+    upstream: Final = (prompt_only_frame, *_stream_with_trailing_usage_chunk())
+
+    async def chunks() -> AsyncIterator[ModelResponseStream]:
+        for chunk in upstream:
+            yield chunk
+
+    wrapper: Final = TextCompletionStreamWrapper(
+        completion_stream=chunks() if async_stream else iter(upstream),
+        model="Qwen/Qwen3-0.6B",
+        stream_options={"include_usage": True},
+        usage_injected_by_proxy=True,
+    )
+    frames: Final = [frame async for frame in wrapper] if async_stream else list(wrapper)
+
+    assert [
+        (frame.choices[0].get("prompt_token_ids"), frame.choices[0].text, frame.choices[0].finish_reason)
+        for frame in frames
+    ] == [(_SAY_HI_PROMPT_IDS, None, None), (None, "Hi", None), (None, None, "length")]
+
+
 def test_text_completion_stream_keeps_a_finish_frame_but_hides_the_usage_the_proxy_asked_for() -> None:
     finish_with_usage: Final = ModelResponseStream(
         choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")],

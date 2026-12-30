@@ -163,6 +163,31 @@ async def test_a_replayed_stream_carries_a_cached_choices_prompt_token_ids_on_it
     assert getattr(rebuilt.choices[0], "prompt_token_ids", None) == prompt_token_ids
 
 
+class _PromptTokenIdsCountingTheirCopies(list[int]):
+    def __init__(self, ids: range, copies: Iterator[int]) -> None:
+        super().__init__(ids)
+        self.copies: Final = copies
+
+    def __deepcopy__(self, memo: dict[int, object] | None = None) -> list[int]:
+        next(self.copies)
+        return list(self)
+
+
+@pytest.mark.parametrize("replay", ["async", "sync"])
+@pytest.mark.asyncio
+async def test_a_replayed_stream_copies_a_cached_choices_prompt_token_ids_once_not_once_per_chunk(replay):
+    copies: Final = count()
+    cached: Final = _async_payload(content=" ".join(f"word{index}" for index in range(40)))
+    cached["choices"][0]["prompt_token_ids"] = _PromptTokenIdsCountingTheirCopies(range(4000), copies)
+
+    chunks: Final = await _collect_async(cached) if replay == "async" else list(convert_to_streaming_response(cached))
+
+    copied: Final = next(copies)
+    assert len(chunks) > 20
+    assert getattr(chunks[0].choices[0], "prompt_token_ids", None) == list(range(4000))
+    assert copied <= 1, f"{copied} copies of the prompt token ids over {len(chunks)} chunks"
+
+
 @pytest.mark.parametrize("cached_fields", [7, [1, 2], "", "x" * 5000], ids=["int", "list", "empty", "long"])
 @pytest.mark.asyncio
 async def test_the_async_replay_ignores_cached_provider_fields_that_are_not_an_object(cached_fields):

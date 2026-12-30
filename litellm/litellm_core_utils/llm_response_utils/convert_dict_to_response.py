@@ -5,6 +5,7 @@ import time
 import traceback
 from bisect import bisect_left
 from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
 from itertools import accumulate, chain, groupby
@@ -25,7 +26,12 @@ from litellm.constants import (
     VLLM_PROMPT_CHOICE_FIELDS,
 )
 from litellm.litellm_core_utils.core_helpers import iter_items, json_contains, require_attributes, subscript
-from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_extra_attribute, set_hidden_param
+from litellm.litellm_core_utils.hidden_params import (
+    get_hidden_params,
+    set_extra_attribute,
+    set_hidden_param,
+    stored_attribute,
+)
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     extract_reasoning_content,
 )
@@ -339,11 +345,24 @@ def _cached_prompt_fields(cached: "_CachedPromptFields") -> Mapping[str, object]
     return MappingProxyType({field: value for field, value in cached.items() if value is not None})
 
 
+_REPLAY_CHOICE_METADATA_FIELDS: Final = ("enhancements", *TEXT_COMPLETION_CHUNK_CHOICE_FIELDS)
+
+
+def _choice_metadata(choice: StreamingChoices) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            name: deepcopy(value)
+            for name in _REPLAY_CHOICE_METADATA_FIELDS
+            if (value := stored_attribute(choice, name)) is not None
+        }
+    )
+
+
 def _replay_frame(
     response: ModelResponseStream,
     chunk: _ReplayChunk,
     finish_reason: str | None,
-    keeps_choice_metadata: bool,
+    choice_metadata: Mapping[str, object] = _NO_FIELDS,
     prompt_fields: Mapping[str, object] = _NO_FIELDS,
     logprobs: object = None,
 ) -> ModelResponseStream:
@@ -354,8 +373,8 @@ def _replay_frame(
     if chunk.provider_specific_fields:
         frame.provider_specific_fields = {**(frame.provider_specific_fields or {}), **chunk.provider_specific_fields}
     set_extra_attribute(choice, "logprobs", logprobs)
-    if not keeps_choice_metadata:
-        _drop_choice_fields(choice, ("enhancements", *TEXT_COMPLETION_CHUNK_CHOICE_FIELDS))
+    for name, value in choice_metadata.items():
+        set_extra_attribute(choice, name, value)
     if finish_reason is None:
         _drop_choice_fields(choice, STREAM_FINISH_CHOICE_FIELDS)
     return frame
@@ -395,20 +414,22 @@ def _replay_frames(response: ModelResponseStream, prompt_fields: Mapping[str, ob
     logprobs: Final = _logprobs_by_chunk(
         getattr(choice, "logprobs", None), tuple(chunk.delta.content or "" for chunk in chunks)
     )
-    # Each frame copies the response and gets its own logprobs, so the copies leave the whole list behind.
-    without_logprobs: Final = response.model_copy(update={"choices": [choice.model_copy(update={"logprobs": None})]})
+    # Each frame copies the response, so the logprobs and the choice metadata, such as a prompt's token ids,
+    # stay off it and go only onto the frame that sends them.
+    choice_metadata: Final = _choice_metadata(choice)
+    bare_choice: Final = choice.model_copy(update={"logprobs": None})
+    _drop_choice_fields(bare_choice, _REPLAY_CHOICE_METADATA_FIELDS)
+    bare_response: Final = response.model_copy(update={"choices": [bare_choice]})
     for index, chunk in enumerate(chunks):
         yield _replay_frame(
-            without_logprobs,
+            bare_response,
             chunk,
             finish_reason=None,
-            keeps_choice_metadata=index == first_text,
+            choice_metadata=choice_metadata if index == first_text else _NO_FIELDS,
             prompt_fields=prompt_fields if index == 0 else _NO_FIELDS,
             logprobs=logprobs[index],
         )
-    finish_frame: Final = _replay_frame(
-        without_logprobs, _ReplayChunk(Delta()), finish_reason=choice.finish_reason, keeps_choice_metadata=False
-    )
+    finish_frame: Final = _replay_frame(bare_response, _ReplayChunk(Delta()), finish_reason=choice.finish_reason)
     if usage is not None:
         setattr(finish_frame, "usage", usage)
     yield finish_frame
