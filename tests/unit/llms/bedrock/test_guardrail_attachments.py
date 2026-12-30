@@ -1,7 +1,9 @@
 import base64
+from collections.abc import Mapping
 
 import pytest
 
+from litellm.decisions.google_format import systemone_request
 from litellm.llms.bedrock.guardrail_attachments import find_request_attachments
 from litellm.types.utils import CallTypes
 
@@ -694,3 +696,106 @@ def test_systemone_documents_are_flagged_as_unscannable(call_type: str) -> None:
     attachments = find_request_attachments(data, call_type, False, False)
 
     assert attachments.unscannable == ("document", "document")
+
+
+DECISIONS_CALL_TYPES = [
+    CallTypes.decisions.value,
+    CallTypes.adecisions.value,
+    CallTypes.systemone.value,
+    CallTypes.asystemone.value,
+]
+WEBP_B64 = base64.b64encode(b"RIFF\x00\x00\x00\x00WEBPVP8 fake-webp").decode()
+GIF_B64 = base64.b64encode(b"GIF89afake-gif").decode()
+
+
+@pytest.mark.parametrize("call_type", DECISIONS_CALL_TYPES)
+@pytest.mark.parametrize(
+    "field, value, unscannable",
+    [
+        pytest.param("images", ["https://example.com/cat.png"], ("image (remote URL or file id)",), id="image-link"),
+        pytest.param("images", [f"data:image/webp;base64,{WEBP_B64}"], ("image (image/webp)",), id="webp-data-url"),
+        pytest.param("images", [{"content_type": "image/gif", "base64": GIF_B64}], ("image (image/gif)",), id="gif"),
+        pytest.param(
+            "assets",
+            {"img1": {"format": "png", "data_base64": WEBP_B64}},
+            ("image (not PNG or JPEG data)",),
+            id="asset-bytes-not-png",
+        ),
+        pytest.param("audio", ["data:audio/wav;base64,UklGRg=="], ("audio",), id="audio"),
+        pytest.param(
+            "videos",
+            [{"content_type": "video/mp4", "base64": "AAAA"}, "data:video/mp4;base64,AAAA"],
+            ("video", "video"),
+            id="videos",
+        ),
+    ],
+)
+def test_decisions_top_level_media_bedrock_cannot_scan_is_refused(
+    call_type: str, field: str, value: object, unscannable: tuple[str, ...]
+) -> None:
+    attachments = find_request_attachments({"state": "check this", field: value}, call_type, False, False)
+
+    assert attachments.images == ()
+    assert attachments.unscannable == unscannable
+
+
+@pytest.mark.parametrize("call_type", DECISIONS_CALL_TYPES)
+@pytest.mark.parametrize(
+    "field, value, image",
+    [
+        pytest.param("images", [f"data:image/png;base64,{PNG_B64}"], _png_item(), id="png-data-url"),
+        pytest.param("images", [{"content_type": "image/jpeg", "base64": JPEG_B64}], _jpeg_item(), id="jpeg"),
+        pytest.param("assets", {"img1": {"format": "jpg", "data_base64": JPEG_B64}}, _jpeg_item(), id="jpg-asset"),
+    ],
+)
+def test_decisions_top_level_png_and_jpeg_are_sent_to_bedrock(
+    call_type: str, field: str, value: object, image: dict
+) -> None:
+    attachments = find_request_attachments({"state": "check this", field: value}, call_type, False, False)
+
+    assert attachments.images == (image,)
+    assert attachments.unscannable == ()
+
+
+@pytest.mark.parametrize("call_type", DECISIONS_CALL_TYPES)
+def test_decisions_top_level_media_is_not_checked_when_only_tool_results_are_scanned(call_type: str) -> None:
+    data = {
+        "state": "check this",
+        "images": ["https://example.com/cat.png", f"data:image/png;base64,{PNG_B64}"],
+        "audio": ["data:audio/wav;base64,UklGRg=="],
+        "documents": ["https://example.com/a.pdf"],
+    }
+
+    attachments = find_request_attachments(data, call_type, False, False, scan_only_tool_results=True)
+
+    assert (attachments.images, attachments.unscannable) == ((), ())
+
+
+@pytest.mark.parametrize(
+    "block, images, unscannable",
+    [
+        pytest.param(
+            {"type": "image", "uri": "https://example.com/cat.png", "mime_type": "image/png"},
+            (),
+            ("image (remote URL or file id)",),
+            id="image-uri",
+        ),
+        pytest.param({"type": "image", "data": PNG_B64, "mime_type": "image/png"}, (_png_item(),), (), id="inline-png"),
+        pytest.param({"type": "audio", "data": "UklGRg==", "mime_type": "audio/wav"}, (), ("audio",), id="audio"),
+    ],
+)
+def test_google_decisions_media_blocks_reach_the_bedrock_attachment_check(
+    block: dict, images: tuple[dict, ...], unscannable: tuple[str, ...]
+) -> None:
+    translated = systemone_request(
+        {
+            "model": "gemini-decision-2",
+            "input": [{"type": "text", "text": "check this"}, block],
+            "questions": {"answer": {"type": "noul", "instructions": "Is anything attached?"}},
+        }
+    )
+    assert isinstance(translated, Mapping)
+
+    attachments = find_request_attachments(translated, CallTypes.asystemone.value, False, False)
+
+    assert (attachments.images, attachments.unscannable) == (images, unscannable)
