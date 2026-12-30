@@ -41,6 +41,10 @@ class AppliedDeliveries:
 
 
 def _billed_at(row: Mapping[str, object]) -> datetime:
+    """When the request finished. A payload stored before it carried `endTime` falls back to its duration."""
+    ended: Final = row.get("endTime")
+    if ended is not None:
+        return _utc(ended)
     duration: Final = row.get("request_duration_ms")
     started: Final = _utc(row.get("startTime"))
     return started + timedelta(milliseconds=duration) if isinstance(duration, (int, float)) else started
