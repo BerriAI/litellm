@@ -7,7 +7,7 @@ import re
 import secrets
 import time
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -1270,6 +1270,7 @@ def _strip_router_reserved_metadata(
 
 _METADATA_SLOTS: Final = ("metadata", "litellm_metadata")
 _FALLBACK_LIST_KEYS: Final = ("fallbacks", "default_fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
+_FallbackFieldDrop: TypeAlias = Callable[[str, object], bool]
 _CALLER_UNSETTABLE_METADATA_FIELDS: Final = ROUTER_RESERVED_METADATA_FIELDS | frozenset(
     {"standard_logging_guardrail_information", "user_api_end_user_max_budget", "headers", "requester_metadata"}
 )
@@ -1297,30 +1298,38 @@ def _caller_settable_metadata(metadata: object) -> object:
     }
 
 
-def _fallbacks_without_target_metadata(fallbacks: object, depth: int = 0) -> object:
+def _fallbacks_without(fallbacks: object, drops: _FallbackFieldDrop, depth: int = 0) -> object:
     entries: Final = as_object_list(fallbacks)
     if entries is None:
         return fallbacks
     if depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
         return []
-    return [_fallback_entry_without_target_metadata(entry, depth) for entry in entries]
+    return [_fallback_entry_without(entry, drops, depth) for entry in entries]
 
 
-def _fallback_entry_without_target_metadata(entry: object, depth: int) -> object:
+def _fallback_entry_without(entry: object, drops: _FallbackFieldDrop, depth: int) -> object:
     fields: Final = as_str_mapping(entry)
     if fields is None:
         return entry
     if isinstance(fields.get("model"), str):
         return {
-            key: _fallbacks_without_target_metadata(value, depth + 1) if key in _FALLBACK_LIST_KEYS else value
+            key: _fallbacks_without(value, drops, depth + 1) if key in _FALLBACK_LIST_KEYS else value
             for key, value in fields.items()
-            if key not in _METADATA_SLOTS
+            if not drops(key, value)
         }
     return {
-        key: value if as_object_list(value) is None else _fallbacks_without_target_metadata(value, depth + 1)
+        key: value if as_object_list(value) is None else _fallbacks_without(value, drops, depth + 1)
         for key, value in fields.items()
-        if key not in _METADATA_SLOTS or as_object_list(value) is not None
+        if not drops(key, value) or as_object_list(value) is not None
     }
+
+
+def _is_metadata_slot(key: str, _value: object) -> bool:
+    return key in _METADATA_SLOTS
+
+
+def _fallbacks_without_target_metadata(fallbacks: object) -> object:
+    return _fallbacks_without(fallbacks, _is_metadata_slot)
 
 
 def _caller_settable_param(key: str, value: object) -> object:
@@ -1390,6 +1399,48 @@ def _user_config_without_proxy_owned_metadata(user_config: object) -> Mapping[st
     if fields is None:
         return None
     return {key: _user_config_entry_without_proxy_owned_metadata(key, value) for key, value in fields.items()}
+
+_CLIENT_CALLBACK_CONTROL_FIELDS: Final = frozenset({*_request_blocked_callback_params, TRUSTED_CALLBACK_VARS_FIELD})
+_FALLBACK_ENTRY_INHERITED_FIELDS: Final = frozenset({*_METADATA_SLOTS, "litellm_logging_obj", "litellm_call_id"})
+_ROUTER_SETTINGS_OVERRIDE_FIELD: Final = "router_settings_override"
+
+
+@dataclass(frozen=True, slots=True)
+class _ClientControlOptIns:
+    mock_response: bool
+    pricing_override: bool
+    message_redaction_opt_out: bool
+
+    def drops(self, key: str, value: object) -> bool:
+        if key in _FALLBACK_ENTRY_INHERITED_FIELDS or key.startswith("user_api_key_"):
+            return True
+        if key in _CLIENT_MOCK_CONTROL_FIELDS:
+            return not self.mock_response
+        if key in _CLIENT_PRICING_CONTROL_FIELDS:
+            return not self.pricing_override
+        if key == "turn_off_message_logging":
+            return _is_false_like(value) and not self.message_redaction_opt_out
+        return key in _UNTRUSTED_ROOT_CONTROL_FIELDS or key in _CLIENT_CALLBACK_CONTROL_FIELDS
+
+
+def _fallback_fields_without_client_controls(
+    source: Mapping[str, object], opt_ins: _ClientControlOptIns
+) -> Mapping[str, object]:
+    return {
+        field: _fallbacks_without(source[field], opt_ins.drops) for field in _REQUEST_FALLBACK_KEYS if field in source
+    }
+
+
+def _client_fallbacks_without_controls(
+    body: Mapping[str, object], opt_ins: _ClientControlOptIns
+) -> Mapping[str, object]:
+    override: Final = as_str_mapping(body.get(_ROUTER_SETTINGS_OVERRIDE_FIELD))
+    override_fields: Final = (
+        {_ROUTER_SETTINGS_OVERRIDE_FIELD: {**override, **_fallback_fields_without_client_controls(override, opt_ins)}}
+        if override is not None
+        else {}
+    )
+    return {**_fallback_fields_without_client_controls(body, opt_ins), **override_fields}
 
 
 def get_metadata_variable_name(request: Request, data: Mapping[str, object] | None = None) -> str:
@@ -3977,6 +4028,16 @@ async def add_litellm_data_to_request(
         if _allow_client_mock_response and _internal_key in _CLIENT_MOCK_CONTROL_FIELDS:
             continue
         data.pop(_internal_key, None)
+    _body.update(
+        _client_fallbacks_without_controls(
+            _body,
+            _ClientControlOptIns(
+                mock_response=_allow_client_mock_response,
+                pricing_override=_key_or_team_allows_client_pricing_override(user_api_key_dict),
+                message_redaction_opt_out=_allow_client_message_redaction_opt_out,
+            ),
+        )
+    )
     _reject_url_valued_destinations(data)
     _raw_metadata_by_field: Final = {
         _metadata_field: _DECODED_JSON.validate_python(data.pop(_metadata_field))

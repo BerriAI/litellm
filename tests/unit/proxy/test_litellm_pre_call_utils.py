@@ -2305,6 +2305,113 @@ async def test_add_litellm_data_to_request_allows_client_mock_response_with_admi
     assert updated["mock_tool_calls"] == [{"id": "call_1"}]
 
 
+_FALLBACK_ENTRY_KEPT: Final[dict[str, object]] = {"model": "fallback-model", "temperature": 0.2}
+_FALLBACK_ENTRY_OPT_IN_FIELDS: Final[dict[str, object]] = {
+    "mock_response": "caller text",
+    "mock_tool_calls": [{"id": "call_1"}],
+    "input_cost_per_token": 0,
+    "output_cost_per_token": 0,
+    "base_model": "gpt-4o-mini",
+    "turn_off_message_logging": False,
+}
+_FALLBACK_ENTRY_NEVER_KEPT: Final[dict[str, object]] = {
+    "disable_global_guardrails": True,
+    "proxy_server_request": {"body": {"forged": True}},
+    "_excluded_deployment_ids": ["deployment-a"],
+    "_target_order": 2,
+    "user_api_key_team_id": "forged-team",
+    "litellm_logging_obj": "forged",
+    "litellm_call_id": "forged-call",
+    "metadata": {},
+    "litellm_metadata": {"tags": ["fallback"]},
+    "dd_site": "collector.example",
+}
+
+
+async def _pre_call_body(body: dict[str, object], key_metadata: dict[str, object] | None = None) -> dict[str, object]:
+    return await add_litellm_data_to_request(
+        data={"model": "primary", "messages": [{"role": "user", "content": "hello"}], **body},
+        request=_request_for("/v1/chat/completions"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", metadata=key_metadata or {}),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+
+def _entry(**fields: object) -> dict[str, object]:
+    return {**_FALLBACK_ENTRY_KEPT, **fields}
+
+
+_CLIENT_ENTRY: Final = _entry(**_FALLBACK_ENTRY_OPT_IN_FIELDS, **_FALLBACK_ENTRY_NEVER_KEPT)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "stripped"),
+    [
+        pytest.param({"fallbacks": [_CLIENT_ENTRY]}, {"fallbacks": [_FALLBACK_ENTRY_KEPT]}, id="fallbacks"),
+        pytest.param(
+            {"context_window_fallbacks": [_CLIENT_ENTRY]},
+            {"context_window_fallbacks": [_FALLBACK_ENTRY_KEPT]},
+            id="context_window_fallbacks",
+        ),
+        pytest.param(
+            {"content_policy_fallbacks": [_CLIENT_ENTRY]},
+            {"content_policy_fallbacks": [_FALLBACK_ENTRY_KEPT]},
+            id="content_policy_fallbacks",
+        ),
+        pytest.param(
+            {"router_settings_override": {"num_retries": 1, "fallbacks": [_CLIENT_ENTRY]}},
+            {"router_settings_override": {"num_retries": 1, "fallbacks": [_FALLBACK_ENTRY_KEPT]}},
+            id="router_settings_override",
+        ),
+        pytest.param(
+            {"fallbacks": [{"primary": ["fallback-a", _CLIENT_ENTRY]}]},
+            {"fallbacks": [{"primary": ["fallback-a", _FALLBACK_ENTRY_KEPT]}]},
+            id="group-map-target",
+        ),
+        pytest.param(
+            {"fallbacks": [_entry(fallbacks=[_CLIENT_ENTRY])]},
+            {"fallbacks": [_entry(fallbacks=[_FALLBACK_ENTRY_KEPT])]},
+            id="nested-entry",
+        ),
+        pytest.param(
+            {"fallbacks": ["fallback-a", {"model": "fallback-b"}]},
+            {"fallbacks": ["fallback-a", {"model": "fallback-b"}]},
+            id="entries-without-controls",
+        ),
+    ],
+)
+async def test_fallback_entries_lose_the_fields_the_top_level_strips(
+    body: dict[str, object], stripped: dict[str, object]
+) -> None:
+    updated: Final = await _pre_call_body(copy.deepcopy(body))
+
+    assert {field: updated[field] for field in stripped} == stripped
+
+
+@pytest.mark.asyncio
+async def test_fallback_entries_keep_only_the_fields_a_key_opted_into() -> None:
+    updated: Final = await _pre_call_body(
+        {"fallbacks": [copy.deepcopy(_CLIENT_ENTRY)]},
+        key_metadata={
+            "allow_client_mock_response": True,
+            "allow_client_pricing_override": True,
+            "allow_client_message_redaction_opt_out": True,
+        },
+    )
+
+    assert updated["fallbacks"] == [_entry(**_FALLBACK_ENTRY_OPT_IN_FIELDS)]
+
+
+@pytest.mark.asyncio
+async def test_fallback_entry_keeps_message_logging_turned_off() -> None:
+    updated: Final = await _pre_call_body({"fallbacks": [_entry(turn_off_message_logging=True)]})
+
+    assert updated["fallbacks"] == [_entry(turn_off_message_logging=True)]
+
+
 @pytest.mark.asyncio
 async def test_add_litellm_data_to_request_strips_client_redaction_bypass_controls():
     request_mock = MagicMock(spec=Request)
