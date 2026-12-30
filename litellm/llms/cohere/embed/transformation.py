@@ -189,6 +189,12 @@ def is_cohere_embedding_image(item: object) -> bool:
     return get_image_type(base64.b64decode(signature)) in _COHERE_IMAGE_TYPES
 
 
+def sets_mixed_input_flag(model: str, custom_llm_provider: str) -> bool:
+    return supports_factory(model, custom_llm_provider, _MIXED_INPUT_FLAG) or is_explicitly_disabled_factory(
+        model, custom_llm_provider, _MIXED_INPUT_FLAG
+    )
+
+
 def takes_mixed_input(model: str, custom_llm_provider: str) -> bool:
     if supports_factory(model, custom_llm_provider, _MIXED_INPUT_FLAG):
         return True

@@ -3080,6 +3080,43 @@ def test_bedrock_cohere_drops_a_callers_own_inputs_field_like_before(
     }
 
 
+
+@pytest.mark.parametrize(
+    ("model_id", "mixed_input_flag", "expected_keys"),
+    [
+        ("cohere.embed-english-v3", None, {"texts", "input_type"}),
+        ("cohere.embed-v4:0", None, {"inputs", "input_type"}),
+        ("cohere.embed-v4:0", False, {"texts", "input_type"}),
+    ],
+    ids=["v3-model-id", "v4-model-id", "alias-flag-off"],
+)
+def test_bedrock_cohere_decides_mixed_input_by_model_id_unless_the_alias_sets_the_flag(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    model_id: str,
+    mixed_input_flag: bool | None,
+    expected_keys: set[str],
+) -> None:
+    if mixed_input_flag is not None:
+        monkeypatch.setitem(
+            litellm.model_cost,
+            "bedrock/my-cohere-alias",
+            {"litellm_provider": "bedrock", "mode": "embedding", "supports_embedding_mixed_input": mixed_input_flag},
+        )
+    route: Final = respx_mock.post(f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{model_id}/invoke").mock(
+        return_value=httpx.Response(200, json={"embeddings": [[0.1, 0.2], [0.3, 0.4]], "inputTextTokenCount": 10})
+    )
+
+    litellm.embedding(
+        model="bedrock/my-cohere-alias",
+        model_id=model_id,
+        input=[img_base_64, "a caption"],
+        api_key="test-bearer-token",
+        aws_region_name="us-east-1",
+    )
+
+    assert set(json.loads(route.calls.last.request.read())) == expected_keys
+
 @pytest.mark.parametrize(
     "extra_body",
     [{"texts": ["from the caller"]}, {"inputs": [{"content": [{"type": "text", "text": "from the caller"}]}]}],

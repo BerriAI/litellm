@@ -20,7 +20,7 @@ from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.embedding.transformation import extra_body_fields, with_base64_embeddings
 from litellm.llms.cohere.embed.handler import embedding as cohere_embedding
-from litellm.llms.cohere.embed.transformation import sends_cohere_inputs
+from litellm.llms.cohere.embed.transformation import sends_cohere_inputs, sets_mixed_input_flag
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
@@ -680,11 +680,16 @@ class BedrockEmbedding(BaseAWSLLM):
                 f"Supported providers: {list(get_args(BEDROCK_EMBEDDING_PROVIDERS_LITERAL))}"
             )
         extra_body: Final = extra_body_fields(optional_params)
+        capability_model: Final = (
+            unencoded_model_id
+            if provider == "cohere" and not sets_mixed_input_flag(bedrock_model, "bedrock")
+            else bedrock_model
+        )
         base64_embeddings: Final = _FIELDS.validate_python(optional_params).get("encoding_format") == "base64"
         inference_params = copy.deepcopy(optional_params)
         inference_params = {
             **_caller_values_for_defaults(
-                provider, bedrock_model, input, extra_body, (*_fields(optional_params), *extra_body)
+                provider, capability_model, input, extra_body, (*_fields(optional_params), *extra_body)
             ),
             **{
                 k: v
@@ -699,7 +704,7 @@ class BedrockEmbedding(BaseAWSLLM):
         batch_data: list | None = None
         if provider == "cohere":
             data = BedrockCohereEmbeddingConfig().transform_request(
-                model=bedrock_model,
+                model=capability_model,
                 input=input,
                 inference_params=inference_params,
                 custom_llm_provider="bedrock",
