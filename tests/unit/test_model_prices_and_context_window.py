@@ -926,6 +926,7 @@ class _ShutdownRow(BaseModel):
     deprecation_date: str | None = None
     successor_model: str | None = None
     litellm_provider: str | None = None
+    supports_reasoning: bool = False
 
 
 @pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
@@ -1007,12 +1008,35 @@ def test_vertex_grok_rows_google_retired_retire_into_a_live_vertex_row(path: Pat
     successor: Final = _ShutdownRow.model_validate(prices[retired.successor_model])
     assert successor.litellm_provider == "vertex_ai"
     assert successor.deprecation_date is None
+    assert successor.supports_reasoning == retired.supports_reasoning
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
 def test_oci_grok_wildcard_health_check_probes_a_model_oracle_still_serves_first() -> None:
     probes: Final = wildcard_health_check_models(wildcard="oci/xai.grok-*", custom_llm_provider="oci")
     assert probes[0] not in OCI_GROK_ON_DEMAND_RETIREMENTS
+
+
+# OCI's ListModels in us-chicago-1, read 2026-12-30, lists no xai.grok-4.20, and OCI answers 404 for it, while Oracle
+# prices the served grok-4.20 ids at its Grok 4.2 rates
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_the_unserved_oci_grok_4_20_id_retires_into_a_served_row_at_its_price(path: Path) -> None:
+    prices: Final[dict[str, dict[str, JsonValue]]] = TypeAdapter(dict[str, dict[str, JsonValue]]).validate_json(
+        path.read_bytes()
+    )
+    retired: Final = _ShutdownRow.model_validate(prices["oci/xai.grok-4.20"])
+    assert retired.deprecation_date is not None
+    assert retired.successor_model is not None
+    assert _ShutdownRow.model_validate(prices[retired.successor_model]).deprecation_date is None
+    assert {key: value for key, value in prices["oci/xai.grok-4.20"].items() if "cost" in key} == {
+        key: value for key, value in prices[retired.successor_model].items() if "cost" in key
+    }
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_an_oci_grok_4_20_wildcard_health_check_probes_a_served_id_first() -> None:
+    probes: Final = wildcard_health_check_models(wildcard="oci/xai.grok-4.20*", custom_llm_provider="oci")
+    assert probes[0] != "oci/xai.grok-4.20"
 
 
 @pytest.mark.usefixtures("local_model_cost_map")

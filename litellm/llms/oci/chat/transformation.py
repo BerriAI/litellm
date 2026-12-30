@@ -10,7 +10,7 @@ implement the LiteLLM BaseConfig interface.  Heavy-lifting lives in:
 """
 
 import json
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
@@ -34,6 +34,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
 )
 from litellm.litellm_core_utils.reasoning_effort_strength import (
     DEFAULT_REASONING_EFFORT,
+    ReasoningEffortRounding,
     nearest_declared_reasoning_effort,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
@@ -370,26 +371,26 @@ def _effort_level(effort: object) -> object:
             return effort
 
 
-def _reasoning_effort_decision(model: str, effort: object) -> _SendEffort | _OmitEffort | _RefuseEffort:
-    declared: Final = _declared_reasoning_efforts(model)
+def _reasoning_effort_decision(
+    model: str,
+    effort: object,
+    deployment_levels: Sequence[str] | None,
+    rounding: ReasoningEffortRounding,
+) -> _SendEffort | _OmitEffort | _RefuseEffort:
+    declared: Final = tuple(deployment_levels) if deployment_levels is not None else _declared_reasoning_efforts(model)
+    source: Final = "the deployment's model_info" if deployment_levels is not None else "the model map"
     if declared is None:
         return _SendEffort(effort)
     if declared == ():
-        return _RefuseEffort(
-            "the model map lists no reasoning_effort levels for it, so OCI would reject reasoningEffort"
-        )
+        return _RefuseEffort(f"{source} lists no reasoning_effort levels for it, so OCI would reject reasoningEffort")
     level: Final = _effort_level(effort)
     if level == DEFAULT_REASONING_EFFORT:
         return _OmitEffort()
-    accepted: Final = (
-        nearest_declared_reasoning_effort(level, declared, configured_reasoning_effort_rounding())
-        if isinstance(level, str)
-        else None
-    )
+    accepted: Final = nearest_declared_reasoning_effort(level, declared, rounding) if isinstance(level, str) else None
     if accepted in declared:
         return _SendEffort(accepted)
     return _RefuseEffort(
-        f"the model map lists only {', '.join(declared)} for it, so OCI would reject reasoningEffort {effort!r}"
+        f"{source} lists only {', '.join(declared)} for it, so OCI would reject reasoningEffort {effort!r}"
     )
 
 
@@ -501,9 +502,12 @@ class OCIChatConfig(BaseConfig):
         optional_params: dict,
         model: str,
         drop_params: bool,
+        reasoning_effort_rounding: ReasoningEffortRounding | None = None,
+        declared_reasoning_efforts: Sequence[str] | None = None,
     ) -> dict:
         adapted_params: Final = {}
         vendor: Final = get_vendor_from_model(model)
+        rounding: Final = reasoning_effort_rounding or configured_reasoning_effort_rounding()
         param_map: Final = (
             self.openai_to_oci_cohere_param_map if vendor == OCIVendors.COHERE else self.openai_to_oci_generic_param_map
         )
@@ -524,7 +528,7 @@ class OCIChatConfig(BaseConfig):
         for key, value in request_params.items():
             alias = param_map.get(key)
             if key == "reasoning_effort" and alias:
-                match _reasoning_effort_decision(model, value):
+                match _reasoning_effort_decision(model, value, declared_reasoning_efforts, rounding):
                     case _SendEffort(level=level):
                         adapted_params[alias] = level
                     case _OmitEffort():

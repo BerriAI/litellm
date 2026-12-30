@@ -14052,7 +14052,8 @@ def test_resolve_vertex_location_for_cost_default_region(monkeypatch):
 @pytest.mark.parametrize(
     ("model", "litellm_params", "location"),
     [
-        ("xai/grok-4.20-reasoning", {}, "us"),
+        ("xai/grok-4.7", {}, "us"),
+        ("xai/grok-4.20-reasoning", {}, "global"),
         ("openai/xai/grok-4.3", {}, "global"),
         ("xai/grok-4.20-reasoning", {"vertex_location": "europe-west4"}, "europe-west4"),
         ("xai/grok-4.20-reasoning", {"vertex_location": "us-central1"}, "us-central1"),

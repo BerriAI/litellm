@@ -2586,6 +2586,67 @@ async def test_a_sibling_deployments_declared_levels_leave_the_oci_messages_requ
     assert json.loads(route.calls.last.request.content)["chatRequest"]["reasoningEffort"] == sent
 
 
+
+def _router_with_one_oci_deployment(model: str, model_info: dict, drop_params: bool) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "grok",
+                "litellm_params": {
+                    "model": model,
+                    "drop_params": drop_params,
+                    "oci_signer": _AcceptingOCISigner(),
+                    "oci_compartment_id": TEST_COMPARTMENT_ID,
+                    "oci_region": "us-chicago-1",
+                },
+                "model_info": model_info,
+            }
+        ]
+    )
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    ("model", "model_info", "effort", "sent"),
+    [
+        ("oci/xai.grok-4.7", {"reasoning_effort_levels": ["low", "high", "xhigh"]}, "xhigh", "XHIGH"),
+        ("oci/xai.grok-9-gapped", {"reasoning_effort_rounding": "down"}, "medium", "LOW"),
+        ("oci/xai.grok-9-gapped", {}, "medium", "HIGH"),
+    ],
+)
+def test_a_deployments_own_effort_levels_and_rounding_decide_the_oci_effort(model, model_info, effort, sent):
+    litellm.register_model(
+        {"oci/xai.grok-9-gapped": {"litellm_provider": "oci", "mode": "chat", "reasoning_effort_levels": ["low", "high"]}}
+    )
+    requests: Final[list[dict]] = []
+    _router_with_one_oci_deployment(model, model_info, drop_params=False).completion(
+        model="grok",
+        messages=[{"role": "user", "content": "Reply with ok."}],
+        reasoning_effort=effort,
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_answer_from_fake_oci((), requests)))),
+    )
+
+    assert [request["reasoningEffort"] for request in requests] == [sent]
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_a_deployment_declaring_no_effort_levels_refuses_an_oci_effort_without_drop_params():
+    requests: Final[list[dict]] = []
+    with pytest.raises(litellm.BadRequestError, match="model_info lists no reasoning_effort levels"):
+        _router_with_one_oci_deployment(
+            "oci/xai.grok-4.3", {"reasoning_effort_levels": []}, drop_params=False
+        ).completion(
+            model="grok",
+            messages=[{"role": "user", "content": "Reply with ok."}],
+            reasoning_effort="high",
+            client=HTTPHandler(
+                client=httpx.Client(transport=httpx.MockTransport(_answer_from_fake_oci((), requests)))
+            ),
+        )
+
+    assert requests == []
+
+
 @pytest.mark.parametrize("include_usage", [None, False, True])
 def test_only_a_streamed_on_demand_generic_request_asks_oci_for_its_usage(include_usage):
     sent: Final[list[dict]] = []
