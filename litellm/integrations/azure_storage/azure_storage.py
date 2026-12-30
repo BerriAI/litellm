@@ -571,18 +571,25 @@ class AzureBlobStorageLogger(CustomBatchLogger):
 
     async def _retried(self, item: AzureStorageLogQueueItem, now: float) -> AzureStorageLogQueueItem | None:
         """The retry runs as its own task so that a flush with a newer log of the file can stop it"""
-        file_path: Final = self._file_path_of(item)
-        upload: Final = asyncio.ensure_future(self._upload_or_keep(item, now))
-        self._retry_in_flight = (file_path, upload)
+        retry: Final = asyncio.ensure_future(self._retry(item, now))
+        self._retry_in_flight = (self._file_path_of(item), retry)
         try:
-            _ = await asyncio.wait((upload,))
+            _ = await asyncio.wait((retry,))
         finally:
-            _ = upload.cancel()
+            _ = retry.cancel()
             self._retry_in_flight = None
-        kept: Final = None if upload.cancelled() else upload.result()
-        still_held: Final = () if kept is None or kept.retry_at < now else (kept,)
-        self._held[:] = chain.from_iterable(still_held if held is item else (held,) for held in self._held)
-        return kept
+        return None if retry.cancelled() else retry.result()
+
+    async def _retry(self, item: AzureStorageLogQueueItem, now: float) -> AzureStorageLogQueueItem | None:
+        """Ends in one step with the held logs brought up to date, so a flush never sees a finished retry whose
+        log still holds what it knew before the retry"""
+        try:
+            kept: Final = await self._upload_or_keep(item, now)
+            still_held: Final = () if kept is None or kept.retry_at < now else (kept,)
+            self._held[:] = chain.from_iterable(still_held if held is item else (held,) for held in self._held)
+            return kept
+        finally:
+            self._retry_in_flight = None
 
     def _file_path_of(self, item: AzureStorageLogQueueItem) -> str:
         with _writing_to(item.date_folder):
