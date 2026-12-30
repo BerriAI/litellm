@@ -174,7 +174,6 @@ def _cost_map_entry(model: str) -> Mapping[str, object]:
     return _mapping_or_empty(_mapping_or_empty(_untyped_cost_map()).get(model))
 
 
-# TODO: remove the gemini-model-name guard for tool result PDFs behind a gateway api_base
 def _is_gemini_model_on_generic_openai_compatible_provider(custom_llm_provider: str | None, model: str) -> bool:
     if custom_llm_provider not in GENERIC_OPENAI_COMPATIBLE_PROVIDERS:
         return False

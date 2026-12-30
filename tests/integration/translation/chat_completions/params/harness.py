@@ -22,9 +22,14 @@ class Rejected:
     unsupported_params: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class RejectedBecause:
+    reason: str
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ParamContract:
-    drop_params_off: Forwarded | Rejected
+    drop_params_off: Forwarded | Rejected | RejectedBecause
     drop_params_on: Forwarded
 
 
@@ -57,15 +62,14 @@ def assert_param_contract(
         return
     response: Final = gateway.request("POST", base.litellm_endpoint, litellm_request)
     assert provider.received() == ()
-    unsupported: Final = list(outcome.unsupported_params)
+    reason: Final = outcome.reason if isinstance(outcome, RejectedBecause) else _unsupported_params_reason(
+        litellm_provider, base, list(outcome.unsupported_params)
+    )
     assert (response.status_code, response.json()) == (
         400,
         {
             "error": {
-                "message": f"litellm.UnsupportedParamsError: {litellm_provider} does not support parameters: "
-                f"{unsupported}, for model={base.expected_provider_request['model']}. To drop these, set "
-                "`litellm.drop_params=True` or for proxy:\n\n`litellm_settings:\n drop_params: true`\n. \n If you "
-                f"want to use these params dynamically send allowed_openai_params={unsupported} in your request.\n\n"
+                "message": f"litellm.UnsupportedParamsError: {reason}\n\n"
                 f"LiteLLM: model group '{base.litellm_request['model']}' failed with the error above. "
                 "No fallback was attempted.",
                 "type": "invalid_request_error",
@@ -73,4 +77,13 @@ def assert_param_contract(
                 "code": "400",
             }
         },
+    )
+
+
+def _unsupported_params_reason(litellm_provider: str, base: TranslationTestCase, unsupported: list[str]) -> str:
+    return (
+        f"{litellm_provider} does not support parameters: {unsupported}, for "
+        f"model={base.expected_provider_request['model']}. To drop these, set `litellm.drop_params=True` or for "
+        "proxy:\n\n`litellm_settings:\n drop_params: true`\n. \n If you want to use these params dynamically send "
+        f"allowed_openai_params={unsupported} in your request."
     )
