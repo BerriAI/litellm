@@ -18,7 +18,10 @@ use super::request::{Body, InvokeRequestSettings};
 const PER_TURN_CONTROL: &str = "per-turn-control-2026-07-01";
 const THINKING_TOKEN_COUNT: &str = "thinking-token-count-2026-05-13";
 const SERVER_SIDE_FALLBACK: &str = "server-side-fallback-2026-06-01";
+const FALLBACK_CREDIT_2026_06_01: &str = "fallback-credit-2026-06-01";
+const FALLBACK_CREDIT_2026_07_01: &str = "fallback-credit-2026-07-01";
 const DANGEROUS_TOOL_USE: &str = "dangerous-tool-use-2026-09-03";
+const TASK_BUDGETS: &str = "task-budgets-2026-03-13";
 const TOOL_SEARCH_TOOL: &str = "tool-search-tool-2025-10-19";
 const ADVANCED_TOOL_USE: &str = "advanced-tool-use-2025-11-20";
 const TOOL_EXAMPLES: &str = "tool-examples-2025-10-29";
@@ -61,6 +64,14 @@ fn model_specific_anthropic_betas(
     [
         (PER_TURN_CONTROL, bedrock.supports_per_turn_control),
         (THINKING_TOKEN_COUNT, bedrock.supports_thinking_token_count),
+        (
+            FALLBACK_CREDIT_2026_06_01,
+            bedrock.supports_server_side_fallback,
+        ),
+        (
+            FALLBACK_CREDIT_2026_07_01,
+            bedrock.supports_server_side_fallback,
+        ),
     ]
     .into_iter()
     .filter_map(|(beta, supported)| supported.then_some(beta))
@@ -345,6 +356,14 @@ fn get_tool_search_beta_header_for_bedrock(
     }
 }
 
+/// Bedrock answers 400 "invalid beta flag" to the task budgets beta on a Claude that has no task
+/// budgets, so the beta is kept only next to the `output_config.task_budget` it unlocks.
+fn carries_task_budget(body: &Body) -> bool {
+    body.get("output_config")
+        .and_then(|output_config| output_config.get("task_budget"))
+        .is_some_and(|task_budget| !task_budget.is_null())
+}
+
 /// Port of Python's `_get_bedrock_invoke_anthropic_beta_headers`.
 pub(super) fn get_bedrock_invoke_anthropic_beta_headers(
     body: &mut Body,
@@ -356,7 +375,10 @@ pub(super) fn get_bedrock_invoke_anthropic_beta_headers(
     settings: &InvokeRequestSettings,
 ) -> Result<(Vec<String>, Headers), Error> {
     let capabilities = &context.thinking.capabilities;
-    let keep = model_specific_anthropic_betas(capabilities);
+    let mut keep = model_specific_anthropic_betas(capabilities);
+    if settings.keeps_task_budgets_beta_with_a_task_budget && carries_task_budget(body) {
+        keep.insert(TASK_BUDGETS);
+    }
     let headers = if settings.filters_caller_betas {
         update_headers_with_filtered_beta(headers, &keep)
     } else {
@@ -540,6 +562,33 @@ mod tests {
     }
 
     #[rstest]
+    #[case::sent_with_the_budget(
+        json!({"output_config": {"task_budget": {"type": "tokens", "total": 20000}}}),
+        json!(["task-budgets-2026-03-13"])
+    )]
+    #[case::dropped_without_the_budget(
+        json!({"output_config": {"effort": "low"}}),
+        Value::Null
+    )]
+    #[case::dropped_without_output_config(json!({}), Value::Null)]
+    fn task_budgets_beta_goes_out_only_with_a_task_budget(
+        #[case] params: Value,
+        #[case] expected: Value,
+    ) {
+        assert_eq!(
+            betas(
+                params,
+                bedrock(BedrockCapabilities {
+                    supports_output_config: true,
+                    ..BedrockCapabilities::default()
+                }),
+                Some("task-budgets-2026-03-13")
+            ),
+            expected
+        );
+    }
+
+    #[rstest]
     #[case::with_tool_changes_beta(
         "mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15"
     )]
@@ -614,6 +663,40 @@ mod tests {
                 ..BedrockCapabilities::default()
             }),
             Some("thinking-token-count-2026-05-13"),
+            false,
+        );
+        assert_eq!(
+            body.get("anthropic_beta").cloned().unwrap_or(Value::Null),
+            expected
+        );
+        assert_eq!(
+            headers
+                .iter()
+                .find(|(name, _)| name == "anthropic-beta")
+                .map(|(_, value)| value.as_str()),
+            header
+        );
+    }
+
+    #[rstest]
+    #[case::supported(
+        true,
+        json!(["fallback-credit-2026-06-01", "fallback-credit-2026-07-01"]),
+        Some("fallback-credit-2026-06-01,fallback-credit-2026-07-01")
+    )]
+    #[case::unsupported(false, Value::Null, None)]
+    fn fallback_credit_betas_are_kept_only_where_the_model_takes_fallback_betas(
+        #[case] supports_server_side_fallback: bool,
+        #[case] expected: Value,
+        #[case] header: Option<&str>,
+    ) {
+        let (body, headers) = sent(
+            json!({}),
+            bedrock(BedrockCapabilities {
+                supports_server_side_fallback,
+                ..BedrockCapabilities::default()
+            }),
+            Some("fallback-credit-2026-06-01,fallback-credit-2026-07-01"),
             false,
         );
         assert_eq!(

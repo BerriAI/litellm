@@ -6,7 +6,7 @@ import itertools
 import json
 import re
 import struct
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -3113,3 +3113,257 @@ async def test_a_streamed_converse_call_is_priced_for_the_region_that_served_it(
     assert logged["response_cost"] == pytest.approx(
         1000 * (price["input_cost_per_token"] + price["output_cost_per_token"])
     )
+
+
+_NOVA_STREAM_MODEL: Final = "us.amazon.nova-2-lite-v1:0"
+_NOVA_STREAM_MESSAGES: Final = ({"role": "user", "content": "What is the capital of France?"},)
+_ALL_ZERO_USAGE: Final = {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0}
+_NovaStreamEvent = tuple[str, Mapping[str, object]]
+
+
+def _converse_route_body(events: Sequence[_NovaStreamEvent]) -> bytes:
+    return b"".join(_converse_event_frame(event_type, body) for event_type, body in events)
+
+
+def _invoke_route_body(events: Sequence[_NovaStreamEvent]) -> bytes:
+    return b"".join(_bedrock_event_stream_frame({event_type: body}) for event_type, body in events)
+
+
+_CONVERSE_ROUTE: Final = (f"bedrock/converse/{_NOVA_STREAM_MODEL}", _converse_route_body)
+_INVOKE_ROUTE: Final = (f"bedrock/invoke/{_NOVA_STREAM_MODEL}", _invoke_route_body)
+
+
+def _nova_stream_events(
+    grounded: bool, usage: Mapping[str, int] | None, stop_reason: str = "end_turn"
+) -> tuple[_NovaStreamEvent, ...]:
+    grounding_search: Final[tuple[_NovaStreamEvent, ...]] = (
+        (
+            "contentBlockStart",
+            {
+                "contentBlockIndex": 0,
+                "start": {"toolUse": {"toolUseId": "grounding-1", "name": "nova_grounding", "type": "server_tool_use"}},
+            },
+        ),
+        ("contentBlockStop", {"contentBlockIndex": 0}),
+    )
+    text_index: Final = 1 if grounded else 0
+    metadata: Final[tuple[_NovaStreamEvent, ...]] = (
+        (("metadata", {"usage": usage, "metrics": {"latencyMs": 333}}),) if usage is not None else ()
+    )
+    return (
+        ("messageStart", {"role": "assistant"}),
+        *(grounding_search if grounded else ()),
+        ("contentBlockDelta", {"contentBlockIndex": text_index, "delta": {"text": "The capital of France"}}),
+        ("contentBlockDelta", {"contentBlockIndex": text_index, "delta": {"text": " is Paris."}}),
+        ("contentBlockStop", {"contentBlockIndex": text_index}),
+        ("messageStop", {"stopReason": stop_reason}),
+        *metadata,
+    )
+
+
+async def _nova_stream(
+    model: str, body: bytes, async_mode: bool
+) -> tuple[CustomStreamWrapper, tuple[ModelResponseStream, ...]]:
+    def reply(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers=_event_stream_headers())
+
+    transport: Final = httpx.MockTransport(reply)
+    request: Final = {
+        "model": model,
+        "messages": list(_NOVA_STREAM_MESSAGES),
+        "aws_region_name": "us-east-1",
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    if not async_mode:
+        sync_stream: Final = litellm.completion(**request, client=HTTPHandler(client=httpx.Client(transport=transport)))
+        assert isinstance(sync_stream, CustomStreamWrapper)
+        return sync_stream, tuple(sync_stream)
+    async_stream: Final = await litellm.acompletion(**request, client=AsyncHTTPHandler(transport=transport))
+    assert isinstance(async_stream, CustomStreamWrapper)
+    return async_stream, tuple([chunk async for chunk in async_stream])
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize(
+    ("model", "stream_body", "grounded"),
+    [
+        pytest.param(*_CONVERSE_ROUTE, False, id="converse"),
+        pytest.param(*_CONVERSE_ROUTE, True, id="converse-grounded"),
+        pytest.param(*_INVOKE_ROUTE, False, id="invoke"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_nova_stream_reporting_all_zero_usage_is_estimated_like_one_reporting_none(
+    _aws_test_credentials: None,
+    model: str,
+    stream_body: Callable[[Sequence[_NovaStreamEvent]], bytes],
+    grounded: bool,
+    async_mode: bool,
+) -> None:
+    zero_report_stream, zero_report_chunks = await _nova_stream(
+        model, stream_body(_nova_stream_events(grounded, _ALL_ZERO_USAGE)), async_mode
+    )
+    _, no_report_chunks = await _nova_stream(model, stream_body(_nova_stream_events(grounded, None)), async_mode)
+
+    usage: Final = zero_report_chunks[-1].usage
+    estimate: Final = no_report_chunks[-1].usage
+    server_tool_use: Final = getattr(usage, "server_tool_use", None)
+    assert usage.prompt_tokens > 0 and usage.completion_tokens > 0
+    assert (usage.prompt_tokens, usage.completion_tokens) == (estimate.prompt_tokens, estimate.completion_tokens)
+    assert (server_tool_use and server_tool_use.web_search_requests) == (1 if grounded else None)
+    assert zero_report_stream.final_usage() is None
+
+
+@pytest.mark.parametrize(
+    ("usage_block", "grounded", "expected_prompt_cached_and_completion_tokens"),
+    [
+        pytest.param({"inputTokens": 12, "outputTokens": 7, "totalTokens": 19}, False, (12, 0, 7), id="uncached"),
+        pytest.param(
+            {"inputTokens": 12, "outputTokens": 7, "totalTokens": 19}, True, (12, 0, 7), id="uncached-grounded"
+        ),
+        pytest.param(
+            {"inputTokens": 0, "cacheReadInputTokens": 1500, "outputTokens": 7, "totalTokens": 1507},
+            False,
+            (1500, 1500, 7),
+            id="full-cache-hit",
+        ),
+        pytest.param({"inputTokens": 12, "outputTokens": 0, "totalTokens": 12}, False, (12, 0, 0), id="no-output"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_nova_stream_reporting_usage_keeps_the_bedrock_counts(
+    _aws_test_credentials: None,
+    usage_block: Mapping[str, int],
+    grounded: bool,
+    expected_prompt_cached_and_completion_tokens: tuple[int, int, int],
+) -> None:
+    model, stream_body = _CONVERSE_ROUTE
+    stream, chunks = await _nova_stream(model, stream_body(_nova_stream_events(grounded, usage_block)), True)
+
+    usage: Final = chunks[-1].usage
+    final_usage: Final = stream.final_usage()
+    server_tool_use: Final = getattr(usage, "server_tool_use", None)
+    assert (
+        usage.prompt_tokens,
+        usage.prompt_tokens_details.cached_tokens,
+        usage.completion_tokens,
+    ) == expected_prompt_cached_and_completion_tokens
+    assert (server_tool_use and server_tool_use.web_search_requests) == (1 if grounded else None)
+    assert isinstance(final_usage, litellm.Usage)
+    assert (final_usage.prompt_tokens, final_usage.completion_tokens) == (usage.prompt_tokens, usage.completion_tokens)
+
+
+@pytest.mark.parametrize("include_usage", [False, True])
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.asyncio
+async def test_a_traced_nova_stream_reporting_all_zero_usage_rebuilds_from_dumped_chunks_as_an_estimate(
+    _aws_test_credentials: None, async_mode: bool, include_usage: bool
+) -> None:
+    model, stream_body = _CONVERSE_ROUTE
+    traced_zero_report: Final = (
+        "metadata",
+        {"usage": _ALL_ZERO_USAGE, "metrics": {"latencyMs": 1}, "trace": {"guardrail": {"inputAssessment": {}}}},
+    )
+    body: Final = stream_body((*_nova_stream_events(False, None), traced_zero_report))
+
+    def reply(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers=_event_stream_headers())
+
+    request: Final = {
+        "model": model,
+        "messages": list(_NOVA_STREAM_MESSAGES),
+        "aws_region_name": "us-east-1",
+        "stream": True,
+        **({"stream_options": {"include_usage": True}} if include_usage else {}),
+    }
+    transport: Final = httpx.MockTransport(reply)
+    chunks: Final = (
+        [chunk async for chunk in await litellm.acompletion(**request, client=AsyncHTTPHandler(transport=transport))]
+        if async_mode
+        else list(litellm.completion(**request, client=HTTPHandler(client=httpx.Client(transport=transport))))
+    )
+    _, no_report_chunks = await _nova_stream(model, stream_body(_nova_stream_events(False, None)), async_mode)
+
+    rebuilt: Final = litellm.stream_chunk_builder(
+        chunks=[chunk.model_dump() for chunk in chunks], messages=list(_NOVA_STREAM_MESSAGES)
+    )
+    estimate: Final = no_report_chunks[-1].usage
+    assert not any(getattr(chunk, "usage", None) is not None and chunk.usage.prompt_tokens == 0 for chunk in chunks)
+    assert (rebuilt.usage.prompt_tokens, rebuilt.usage.completion_tokens) == (
+        estimate.prompt_tokens,
+        estimate.completion_tokens,
+    )
+    assert rebuilt.usage.prompt_tokens > 0
+
+
+@pytest.mark.parametrize(
+    ("stop_reason", "estimated"),
+    [
+        ("end_turn", True),
+        ("tool_use", True),
+        ("max_tokens", True),
+        ("stop_sequence", True),
+        ("model_context_window_exceeded", True),
+        ("malformed_model_output", True),
+        ("malformed_tool_use", True),
+        ("guardrail_intervened", False),
+        ("content_filtered", False),
+    ],
+)
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.asyncio
+async def test_a_nova_stream_reporting_all_zero_usage_is_estimated_unless_a_filter_blocked_it(
+    _aws_test_credentials: None, async_mode: bool, stop_reason: str, estimated: bool
+) -> None:
+    model, stream_body = _CONVERSE_ROUTE
+    stream, chunks = await _nova_stream(
+        model, stream_body(_nova_stream_events(False, _ALL_ZERO_USAGE, stop_reason=stop_reason)), async_mode
+    )
+    _, no_report_chunks = await _nova_stream(model, stream_body(_nova_stream_events(False, None)), async_mode)
+
+    usage: Final = chunks[-1].usage
+    no_report: Final = no_report_chunks[-1].usage
+    final_usage: Final = stream.final_usage()
+    assert (usage.prompt_tokens, usage.completion_tokens) == (
+        (no_report.prompt_tokens, no_report.completion_tokens) if estimated else (0, 0)
+    )
+    assert final_usage is None if estimated else (final_usage.prompt_tokens, final_usage.completion_tokens) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_logged_nova_stream_reporting_all_zero_usage_is_billed_on_estimated_tokens(
+    _aws_test_credentials: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    callback: Final = _LoggedCall()
+    monkeypatch.setattr(litellm, "callbacks", [callback])
+    model, stream_body = _CONVERSE_ROUTE
+    body: Final = stream_body(_nova_stream_events(False, _ALL_ZERO_USAGE))
+
+    def reply(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers=_event_stream_headers())
+
+    stream: Final = await litellm.acompletion(
+        model=model,
+        messages=list(_NOVA_STREAM_MESSAGES),
+        aws_region_name="us-east-1",
+        stream=True,
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(reply)),
+    )
+    text: Final = "".join([chunk.choices[0].delta.content or "" async for chunk in stream])
+    logged: Final = await asyncio.wait_for(callback.logged, timeout=10)
+    standard_logging_object: Final = logged["standard_logging_object"]
+    prompt_tokens: Final = standard_logging_object["prompt_tokens"]
+    completion_tokens: Final = standard_logging_object["completion_tokens"]
+    prompt_cost, completion_cost = litellm.cost_per_token(
+        model=_NOVA_STREAM_MODEL,
+        custom_llm_provider="bedrock",
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+    )
+
+    assert prompt_tokens == litellm.token_counter(model=_NOVA_STREAM_MODEL, messages=list(_NOVA_STREAM_MESSAGES))
+    assert completion_tokens == litellm.token_counter(model=_NOVA_STREAM_MODEL, text=text, count_response_tokens=True)
+    assert completion_tokens > 0
+    assert logged["response_cost"] == pytest.approx(prompt_cost + completion_cost)
+    assert logged["response_cost"] > 0

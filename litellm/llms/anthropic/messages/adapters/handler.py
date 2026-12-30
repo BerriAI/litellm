@@ -18,6 +18,7 @@ import litellm
 from litellm._internal_context import resent_on
 from litellm._logging import verbose_logger
 from litellm.caching.caching import with_caller_message_count
+from litellm.constants import OPENAI_CHAT_COMPLETION_PARAMS
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value
@@ -90,10 +91,11 @@ from litellm.llms.bedrock.common_utils import (
     get_bedrock_base_model,
 )
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS
+from litellm.types.llms.anthropic import AnthropicMessagesRequestOptionalParams
 from litellm.types.llms.anthropic_messages.anthropic_response import (
     AnthropicMessagesResponse,
 )
-from litellm.types.llms.openai import OpenAIWebSearchOptions
+from litellm.types.llms.openai import OpenAIWebSearchOptions, ResponsesAPIOptionalRequestParams
 from litellm.types.utils import ModelResponse
 
 if TYPE_CHECKING:
@@ -103,6 +105,11 @@ if TYPE_CHECKING:
 
 # Anthropic-only keys already mapped by the translator; strip on extra_kwargs re-merge.
 ANTHROPIC_ONLY_REQUEST_KEYS: Final[frozenset[str]] = frozenset({"output_config", "safeguards"})
+# Dropping one would answer from a region the caller ruled out, so the provider refuses it instead.
+_DATA_RESIDENCY_FIELDS: Final[frozenset[str]] = frozenset({"inference_geo"})
+_MESSAGES_FIELDS_WITHOUT_RESPONSES_EQUIVALENT: Final = frozenset(
+    AnthropicMessagesRequestOptionalParams.__annotations__
+).difference(ResponsesAPIOptionalRequestParams.__annotations__, OPENAI_CHAT_COMPLETION_PARAMS, _DATA_RESIDENCY_FIELDS)
 _REQUEST_KWARGS: Final = TypeAdapter(Mapping[str, object])
 _PREPARED_REQUEST_PARAMS: Final = frozenset(
     {
@@ -194,6 +201,13 @@ def tools_with_claude_toolsets_checked(
     if carries_claude_toolsets:
         return tools_with_one_claude_toolset(tools, model=model, route="bedrock")
     return tools_without_claude_toolsets(tools, model=model, route=route, drop_params=drop_params)
+
+
+def _fields_the_responses_bridge_cannot_send(completion_kwargs: _CompletionKwargs) -> Sequence[str]:
+    from litellm.responses.bridge_check import chat_request_ends_in_responses_api
+
+    sent_fields: Final = sorted(_MESSAGES_FIELDS_WITHOUT_RESPONSES_EQUIVALENT.intersection(completion_kwargs))
+    return sent_fields if sent_fields and chat_request_ends_in_responses_api(completion_kwargs) else ()
 
 
 def _completion_text(completion_kwargs: _CompletionKwargs, key: str) -> str:
@@ -1228,6 +1242,10 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             completion_kwargs["reasoning_effort"] = chat_reasoning.effort
         if chat_reasoning is not None and chat_reasoning.summary is not None:
             completion_kwargs["reasoning_summary"] = chat_reasoning.summary
+
+        for unsendable_field in _fields_the_responses_bridge_cannot_send(completion_kwargs):
+            verbose_logger.debug("Dropping /v1/messages field %s, the Responses API has none", unsendable_field)
+            del completion_kwargs[unsendable_field]
 
         return completion_kwargs, tool_name_mapping
 

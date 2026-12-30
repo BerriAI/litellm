@@ -13,6 +13,14 @@ pub enum Error {
 }
 
 impl Error {
+    pub fn may_have_applied(&self) -> bool {
+        match self {
+            Self::Redis(error) => error.may_have_applied(),
+            Self::Decode(_) => true,
+            Self::Memory(_) | Self::Encode(_) => false,
+        }
+    }
+
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Redis(error) => error.into(),

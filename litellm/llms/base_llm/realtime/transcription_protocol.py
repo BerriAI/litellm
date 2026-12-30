@@ -315,9 +315,12 @@ def completed_event(
     return billed
 
 
-def duration_usage(seconds: float) -> RealtimeInputAudioTranscriptionUsage:
+def duration_usage(seconds: float, *, input_text_tokens: int = 0) -> RealtimeInputAudioTranscriptionDurationUsage:
     usage: Final[RealtimeInputAudioTranscriptionDurationUsage] = {"type": "duration", "seconds": seconds}
-    return usage
+    if not input_text_tokens:
+        return usage
+    billed_text: Final[RealtimeInputAudioTranscriptionDurationUsage] = {**usage, "input_text_tokens": input_text_tokens}
+    return billed_text
 
 
 def build_realtime_wss_url(api_base: str | None, *, default_url: str, path: str, provider: str) -> str:

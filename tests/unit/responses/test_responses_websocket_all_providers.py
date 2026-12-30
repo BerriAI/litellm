@@ -10,7 +10,7 @@ Tests that:
 import asyncio
 import itertools
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import partial
 from types import MappingProxyType
@@ -702,6 +702,76 @@ class TestManagedWebSocketHandlerIntegration:
 
         second_turn_input: Final = json.loads(provider.calls[1].request.read())["input"]
         assert second_turn_input[1:] == [call, answer]
+
+    @pytest.mark.asyncio
+    async def test_every_turn_sends_the_provider_the_deployments_own_copy_of_a_managed_file(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+    ) -> None:
+        import base64
+
+        import litellm
+        from litellm.responses.streaming_iterator import GuardedResponsesWsFrame
+
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        managed_file_id: Final = (
+            base64.urlsafe_b64encode(
+                b"litellm_proxy:application/pdf;unified_id,owned;target_model_names,a,b"
+                b";llm_output_file_id,file-on-a;llm_output_file_model_id,deployment-a"
+            )
+            .decode()
+            .rstrip("=")
+        )
+        uploaded_for_a_only: Final = (
+            base64.urlsafe_b64encode(
+                b"litellm_proxy:application/pdf;unified_id,owned-too;target_model_names,a"
+                b";llm_output_file_id,other-file-on-a;llm_output_file_model_id,deployment-a"
+            )
+            .decode()
+            .rstrip("=")
+        )
+        provider: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+            side_effect=[_provider_turn_answering(()), _provider_turn_answering(())]
+        )
+
+        async def guard(frame: str) -> GuardedResponsesWsFrame:
+            mapping: Final = {
+                managed_file_id: {"deployment-a": "file-on-a", "deployment-b": "file-on-b"},
+                uploaded_for_a_only: {"deployment-a": "other-file-on-a"},
+            }
+            return GuardedResponsesWsFrame(frame=frame, model_file_id_mapping=mapping if managed_file_id in frame else {})
+
+        file_turn: Final = {
+            "type": "response.create",
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_file", "file_id": managed_file_id},
+                        {"type": "input_file", "file_id": uploaded_for_a_only},
+                    ],
+                }
+            ],
+        }
+        await _relay_turns_to(
+            monkeypatch,
+            "openai/gpt-5-mini",
+            _rate_limit_check(_memory_usage()),
+            (
+                json.dumps(file_turn),
+                json.dumps({"type": "response.create", "previous_response_id": "resp_turn", "input": "and again"}),
+            ),
+            None,
+            {},
+            api_key="sk-fake",
+            frame_guard=guard,
+            model_info={"id": "deployment-b"},
+        )
+
+        sent_file_ids: Final = [tuple(_input_file_ids(call.request)) for call in provider.calls]
+        assert sent_file_ids == [("file-on-b", "other-file-on-a"), ("file-on-b", "other-file-on-a")]
 
     @pytest.mark.asyncio
     async def test_next_turn_leaves_out_items_no_later_turn_answers(
@@ -2977,6 +3047,12 @@ def _connection_logged_through(rate_limits: CustomLogger, opened_with: Mapping[s
 
 def _provider_turn_stream(_request: httpx.Request) -> httpx.Response:
     return _provider_turn_answering(())
+
+
+def _input_file_ids(request: httpx.Request) -> Iterator[str]:
+    for item in json.loads(request.read())["input"]:
+        content = item.get("content")
+        yield from (part["file_id"] for part in content if "file_id" in part) if isinstance(content, list) else ()
 
 
 def _provider_turn_answering(
@@ -6442,6 +6518,135 @@ class TestNativeWebSocketDeploymentDefaults:
         assert "input" not in call_kwargs
         assert "previous_response_id" not in call_kwargs
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", (False, True), ids=("flat", "nested"))
+    @pytest.mark.parametrize(
+        "lite_key",
+        (
+            "ws_request_header_x_openai_internal_codex_responses_lite",
+            "WS_REQUEST_HEADER_X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE",
+        ),
+    )
+    async def test_native_relay_drops_codex_s_responses_lite_marker_when_the_turn_goes_to_another_model(
+        self, monkeypatch: pytest.MonkeyPatch, nested: bool, lite_key: str
+    ) -> None:
+        other_metadata: Final = {
+            "x-codex-turn-metadata": "{}",
+            "ws_request_header_traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+        }
+
+        sent: Final = await _native_relay_client_metadata(
+            monkeypatch,
+            frame_models=("gpt-6.1-terra", "gpt-6.1-terra"),
+            deployment_model="openai/gpt-5.5",
+            client_metadata={**other_metadata, lite_key: "true"},
+            nested=nested,
+        )
+
+        assert sent == [other_metadata, other_metadata]
+
+    @pytest.mark.asyncio
+    async def test_native_relay_keeps_codex_s_responses_lite_marker_for_the_model_the_frame_named(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client_metadata: Final = {
+            "x-codex-turn-metadata": "{}",
+            "ws_request_header_x_openai_internal_codex_responses_lite": "true",
+        }
+
+        sent: Final = await _native_relay_client_metadata(
+            monkeypatch,
+            frame_models=("gpt-6.3-astra", "gpt-6.3-astra"),
+            deployment_model="openai/gpt-6.3-astra",
+            client_metadata=client_metadata,
+            nested=False,
+        )
+
+        assert sent == [client_metadata, client_metadata]
+
+    @pytest.mark.asyncio
+    async def test_native_relay_keeps_codex_s_responses_lite_marker_on_a_turn_that_switches_models(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        codex_metadata: Final = {"x-codex-turn-metadata": "{}"}
+        client_metadata: Final = {
+            **codex_metadata,
+            "ws_request_header_x_openai_internal_codex_responses_lite": "true",
+        }
+
+        sent: Final = await _native_relay_client_metadata(
+            monkeypatch,
+            frame_models=("gpt-6.1-terra", "gpt-6.3-astra"),
+            deployment_model="openai/gpt-5.5",
+            client_metadata=client_metadata,
+            nested=False,
+        )
+
+        assert sent == [codex_metadata, client_metadata]
+
+    @pytest.mark.asyncio
+    async def test_native_relay_drops_codex_s_responses_lite_marker_on_a_turn_that_names_no_model(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        codex_metadata: Final = {"x-codex-turn-metadata": "{}"}
+
+        sent: Final = await _native_relay_client_metadata(
+            monkeypatch,
+            frame_models=("gpt-6.1-terra", None),
+            deployment_model="openai/gpt-5.5",
+            client_metadata={**codex_metadata, "ws_request_header_x_openai_internal_codex_responses_lite": "true"},
+            nested=False,
+        )
+
+        assert sent == [codex_metadata, codex_metadata]
+
+
+async def _native_relay_client_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    frame_models: tuple[str, str | None],
+    deployment_model: str,
+    client_metadata: Mapping[str, str],
+    nested: bool,
+) -> list[object]:
+    from unittest.mock import patch
+
+    from litellm import Router
+
+    monkeypatch.setenv("LITELLM_RUST", "false")
+    provider: Final = _ProviderResponsesSocket()
+
+    def frame(model: str | None, word: str) -> str:
+        request = {
+            **({} if model is None else {"model": model}),
+            "input": word,
+            "client_metadata": dict(client_metadata),
+        }
+        return json.dumps(
+            {"type": "response.create", "response": request} if nested else {"type": "response.create", **request}
+        )
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "codex-target",
+                "litellm_params": {"model": deployment_model, "api_key": "<API_KEY>"},
+                "model_info": {"id": "ws-dep"},
+            }
+        ]
+    )
+    first_model, second_model = frame_models
+
+    with patch("websockets.connect", provider.connect):
+        await router._aresponses_websocket(
+            model="codex-target",
+            websocket=_ClientSocket(frame(second_model, "two")),
+            first_message=frame(first_model, "one"),
+        )
+
+    sent_requests: Final = [sent["response"] if nested else sent for sent in provider.sent]
+    return [request["client_metadata"] for request in sent_requests]
+
 
 class TestNativeWebSocketGuardrails:
     @pytest.mark.asyncio
@@ -8509,3 +8714,73 @@ class TestNativeWebSocketEncryptedContentAffinity:
         )
 
         assert await handler.bidirectional_forward() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connection_drop_params", [None, True, False], ids=["unset", "on", "off"])
+@pytest.mark.parametrize(("drop_params", "upstream_calls", "last_frame"), [(True, 1, "response.completed"), (False, 0, "error")])
+async def test_managed_socket_frame_drop_params_drops_a_malformed_field_as_http_does(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    connection_drop_params: bool | None,
+    drop_params: bool,
+    upstream_calls: int,
+    last_frame: str,
+) -> None:
+    import litellm
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    api_base: Final = "http://provider.example/v1"
+    chunk: Final = {"id": "chatcmpl-frame", "created": 1, "model": "chat-model", "object": "chat.completion.chunk"}
+    sse: Final = (
+        {**chunk, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "BANANA"}, "finish_reason": None}]},
+        {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {**chunk, "choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}},
+    )
+    upstream: Final = respx_mock.post(api_base + "/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            text="".join(f"data: {json.dumps(frame)}\n\n" for frame in sse) + "data: [DONE]\n\n",
+        )
+    )
+    websocket: Final = MagicMock()
+    websocket.send_text = AsyncMock()
+    handler: Final = ManagedResponsesWebSocketHandler(
+        websocket=websocket,
+        model="openai/chat_completions/chat-model",
+        logging_obj=Logging(
+            model="openai/chat_completions/chat-model",
+            messages=[],
+            stream=True,
+            call_type="aresponses",
+            start_time=0,
+            litellm_call_id="test-id",
+            function_id="test-func",
+        ),
+        api_key="test-key",
+        api_base=api_base,
+        **({} if connection_drop_params is None else {"drop_params": connection_drop_params}),
+    )
+
+    await handler._process_response_create(
+        json.dumps(
+            {
+                "type": "response.create",
+                "input": "Reply with exactly the word BANANA.",
+                "instructions": 5,
+                "drop_params": drop_params,
+            }
+        )
+    )
+
+    frames: Final = [json.loads(call.args[0]) for call in websocket.send_text.await_args_list]
+    assert frames[-1]["type"] == last_frame
+    assert upstream.call_count == upstream_calls
+    if drop_params:
+        assert [message["role"] for message in json.loads(upstream.calls.last.request.content)["messages"]] == ["user"]
+    else:
+        assert (frames[-1]["status"], frames[-1]["error"]["param"]) == (400, "instructions")

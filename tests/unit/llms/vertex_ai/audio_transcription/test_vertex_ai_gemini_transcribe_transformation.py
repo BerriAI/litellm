@@ -306,6 +306,45 @@ def test_keywords_reach_vertex_as_custom_vocabulary(
     assert request_data.data["generationConfig"] == {"audioTranscriptionConfig": expected_config}
 
 
+def _mp3_lasting(seconds: float) -> bytes:
+    """One 32 kbps mono MPEG-1 frame whose Info tag says the recording runs this long."""
+    frame_count: Final = round(seconds * 44100 / 1152)
+    frame: Final = b"\xff\xfb\x10\xc0" + bytes(17) + b"Info" + (1).to_bytes(4, "big") + frame_count.to_bytes(4, "big")
+    return frame.ljust(104, b"\x00")
+
+
+@pytest.mark.parametrize(
+    ("audio_seconds", "expected_config"),
+    [
+        (20 * 60, {"customVocabulary": ("Kubernetes", "LiteLLM")}),
+        pytest.param(
+            30 * 60 + 2 * 1152 / 44100,
+            {"customVocabulary": ("Kubernetes", "LiteLLM")},
+            id="a 30 minute cut, which an encoder pads by two frames",
+        ),
+        (31 * 60, {}),
+        (61 * 60, {}),
+    ],
+)
+def test_hour_long_recordings_are_transcribed_without_a_vocabulary(
+    config: VertexGeminiAudioTranscriptionConfig,
+    audio_seconds: float,
+    expected_config: dict[str, tuple[str, ...]],
+) -> None:
+    """Vertex leaves passages out of long recordings more often once a vocabulary is set."""
+    request_data: Final = config.transform_audio_transcription_request(
+        model="gemini-transcribe-1",
+        audio_file=_mp3_lasting(audio_seconds),
+        optional_params=get_optional_params_transcription(
+            model="gemini-transcribe-1",
+            custom_llm_provider="vertex_ai",
+            keywords=["Kubernetes", "LiteLLM"],
+        ),
+        litellm_params={},
+    )
+    assert request_data.data["generationConfig"] == {"audioTranscriptionConfig": expected_config}
+
+
 def test_registered_speaker_label_flag_wins_over_the_rows_config_object(monkeypatch: pytest.MonkeyPatch) -> None:
     """A deployment that registers the flat flag off turns the vocabulary off for word timestamps."""
     row_key: Final = "vertex_ai/gemini-3.5-transcribe"
