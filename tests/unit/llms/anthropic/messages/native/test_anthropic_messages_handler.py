@@ -5538,18 +5538,38 @@ def test_provider_after_pre_request_hooks_names_an_oauth_provider_without_starti
     assert chatgpt_login.call_count == 0
 
 
-@pytest.mark.parametrize("model", ["github_copilot/gpt-4.1", "chatgpt/gpt-5.5"])
-async def test_pre_request_hooks_name_the_litellm_proxy_for_an_oauth_provider_model_sent_to_the_proxy(
-    monkeypatch: pytest.MonkeyPatch, model: str
+@pytest.mark.parametrize("model", ["github_copilot/gpt-4.1", "chatgpt/gpt-5.5", "openai/gpt-4.1"])
+@pytest.mark.parametrize("sent_to_the_proxy_by", ["USE_LITELLM_PROXY", "the call's own use_litellm_proxy"])
+async def test_pre_request_hooks_name_the_litellm_proxy_for_a_model_sent_to_the_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    respx_mock: respx.MockRouter,
+    model: str,
+    sent_to_the_proxy_by: str,
 ) -> None:
-    monkeypatch.setenv("USE_LITELLM_PROXY", "True")
+    from litellm.llms.chatgpt.common_utils import CHATGPT_DEVICE_CODE_URL
+
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path / "copilot"))
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path / "chatgpt"))
+    copilot_login: Final = respx_mock.post("https://github.com/login/device/code").respond(503)
+    chatgpt_login: Final = respx_mock.post(CHATGPT_DEVICE_CODE_URL).respond(503)
+    if sent_to_the_proxy_by == "USE_LITELLM_PROXY":
+        monkeypatch.setenv("USE_LITELLM_PROXY", "True")
+    call_kwargs: Final = {} if sent_to_the_proxy_by == "USE_LITELLM_PROXY" else {"use_litellm_proxy": True}
 
     hooked: Final = await _execute_pre_request_hooks(
-        model=model, messages=[{"role": "user", "content": "hi"}], tools=None, stream=False, custom_llm_provider=None
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        tools=None,
+        stream=False,
+        custom_llm_provider=None,
+        **call_kwargs,
     )
 
     assert hooked["litellm_params"] == {"custom_llm_provider": "litellm_proxy"}
-    assert python_messages.provider_after_pre_request_hooks(model, None, {}) == "litellm_proxy"
+    assert python_messages.provider_after_pre_request_hooks(model, None, call_kwargs) == "litellm_proxy"
+    assert copilot_login.call_count == 0
+    assert chatgpt_login.call_count == 0
 
 
 def test_malformed_messages_call_sent_to_the_proxy_names_the_litellm_proxy(monkeypatch: pytest.MonkeyPatch) -> None:

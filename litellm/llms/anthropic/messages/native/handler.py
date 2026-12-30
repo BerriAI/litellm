@@ -450,7 +450,9 @@ async def _execute_pre_request_hooks(
     # If custom_llm_provider not provided, extract from model
     if not custom_llm_provider:
         try:
-            _, custom_llm_provider = resolve_model_and_provider_without_login(model=model)
+            _, custom_llm_provider = resolve_model_and_provider_without_login(
+                model=model, use_litellm_proxy=kwargs.get("use_litellm_proxy") is True
+            )
         except Exception:
             # If extraction fails, continue without provider
             pass
@@ -595,7 +597,9 @@ def provider_after_pre_request_hooks(
     if derived:
         return derived
     try:
-        _, resolved = resolve_model_and_provider_without_login(model=model)
+        _, resolved = resolve_model_and_provider_without_login(
+            model=model, use_litellm_proxy=request_kwargs.get("use_litellm_proxy") is True
+        )
     except Exception:  # noqa: BLE001  # an unknown model keeps the provider the hooks left
         return derived
     return resolved
