@@ -22,6 +22,7 @@ import pytest
 
 from litellm.exceptions import GuardrailRaisedException
 from litellm.proxy.mcp_server import mcp_server_manager as MOD
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 
 class _FakeLoggingObj:
@@ -39,6 +40,9 @@ class _FakeLoggingObj:
     @property
     def recorded_guardrails(self) -> list:
         return self.litellm_params["metadata"].get("standard_logging_guardrail_information", [])
+
+
+_SERVER = MCPServer(server_id="srv-usage", name="s", transport="http", url="https://mcp.example.com/mcp")
 
 
 def _bare_manager() -> MOD.MCPServerManager:
@@ -115,7 +119,7 @@ async def _run_pre_call(mgr, plo, logging_obj) -> dict:
         server_name="s",
         user_api_key_auth=None,
         proxy_logging_obj=plo,
-        server=mock.MagicMock(pinned_tools=None),
+        server=_SERVER,
         raw_headers={},
         litellm_logging_obj=logging_obj,
     )
@@ -191,7 +195,7 @@ async def test_pre_call_without_logging_obj_is_unchanged():
         server_name="s",
         user_api_key_auth=None,
         proxy_logging_obj=plo,
-        server=mock.MagicMock(pinned_tools=None),
+        server=_SERVER,
         raw_headers={},
     )
 
