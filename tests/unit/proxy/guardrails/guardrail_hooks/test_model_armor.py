@@ -5736,6 +5736,39 @@ async def test_logging_only_scans_the_latest_user_turn_and_what_follows_it_when_
     assert [entry["guardrail_status"] for entry in _metadata_entries(out_kwargs)] == ["guardrail_flagged", "success"]
 
 
+@pytest.mark.parametrize("trailing_role", ["assistant", "developer"])
+@pytest.mark.asyncio
+async def test_logging_only_scans_a_tool_output_once_when_another_role_follows_it(trailing_role: str):
+    observing: Final = _logging_only_guardrail([_clean_armor_response()] * 3)
+
+    await observing.async_logging_hook(
+        kwargs={
+            **_logged_kwargs(),
+            "messages": [
+                *_EARLIER_TURNS,
+                {"role": "user", "content": "look up the order"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "call_0", "type": "function", "function": {"name": "find_order", "arguments": "{}"}}
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_0", "content": "order 42 shipped"},
+                {"role": trailing_role, "content": "The order"},
+            ],
+        },
+        result=None,
+        call_type="acompletion",
+    )
+
+    scanned: Final = [
+        cast(dict[str, str], call["userPromptData"])["text"]
+        for call in cast(_FakeArmorHandler, observing.async_handler).calls
+    ]
+    assert scanned == ["look up the order\nThe order", "order 42 shipped"]
+
+
 @pytest.mark.asyncio
 async def test_logging_only_scans_every_message_when_a_prompt_that_ends_with_another_role_has_no_user_turn():
     observing: Final = _logging_only_guardrail([_flagged_armor_response(), _clean_armor_response()])

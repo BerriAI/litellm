@@ -1162,7 +1162,10 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             return get_last_user_message(list(messages)) or ""
         latest_user: Final = max((index for index, role in enumerate(roles) if role == "user"), default=0)
         turn_start: Final = next((index + 1 for index in range(latest_user - 1, -1, -1) if roles[index] != "user"), 0)
-        return "\n".join(filter(None, map(convert_content_list_to_str, messages[turn_start:])))
+        turn_messages: Final = (
+            message for message in messages[turn_start:] if message["role"] not in ("tool", "function")
+        )
+        return "\n".join(filter(None, map(convert_content_list_to_str, turn_messages)))
 
     def _contents_to_scan(
         self,
