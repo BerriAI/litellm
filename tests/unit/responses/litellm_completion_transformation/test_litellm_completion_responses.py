@@ -48,6 +48,7 @@ from litellm.types.utils import (
     Function,
     Message,
     ModelResponse,
+    ModelResponseStream,
     PromptTokensDetailsWrapper,
     Usage,
 )
@@ -6543,6 +6544,154 @@ class TestBridgedOutputItemIdPrefixes:
 
         assert not suffix.lstrip("-").isdigit()
         assert not suffix.startswith("-")
+
+
+
+_SUMMARY_PLAN: Final = [{"type": "summary_text", "text": "plan"}]
+_RECORD_TEXT_CALL: Final = {"id": "call_record", "type": "function", "function": {"name": "record_text", "arguments": '{"content":"hello"}'}}
+
+
+def _bridged_reasoning_response(message: Mapping[str, object], tools: Sequence[Mapping[str, object]]) -> ResponsesAPIResponse:
+    finish_reason: Final = "tool_calls" if message.get("tool_calls") else "stop"
+    source: Final = ModelResponse(
+        model="claude-sonnet-5-6", choices=[{"index": 0, "finish_reason": finish_reason, "message": dict(message)}]
+    )
+    return LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="Record hello", chat_completion_response=source, responses_api_request={"tools": list(tools)}
+    )
+
+
+class _ReasoningChunks:
+    logging_obj = None
+
+    def __init__(self, deltas: Sequence[tuple[Mapping[str, object], str | None]]) -> None:
+        self._deltas: Final = iter(deltas)
+
+    def __next__(self) -> ModelResponseStream:
+        delta, finish_reason = next(self._deltas)
+        return ModelResponseStream(
+            id="chatcmpl-reasoning",
+            created=1,
+            model="claude-sonnet-5-6",
+            choices=[{"index": 0, "delta": dict(delta), "finish_reason": finish_reason}],
+        )
+
+
+class TestBridgedReasoningSummary:
+    """A non-streamed bridged reasoning item carries its text in ``summary`` as the streamed one does (#61566)."""
+
+    @pytest.mark.parametrize(
+        "tool_calls,tools,following_type",
+        [
+            pytest.param(
+                [_RECORD_TEXT_CALL],
+                [{"type": "custom", "name": "record_text", "format": {"type": "text"}}],
+                "custom_tool_call",
+                id="custom_tool",
+            ),
+            pytest.param(
+                [_RECORD_TEXT_CALL],
+                [{"type": "function", "name": "record_text", "parameters": {"type": "object"}}],
+                "function_call",
+                id="function_tool",
+            ),
+            pytest.param(None, [], "message", id="text_answer"),
+        ],
+    )
+    def test_reasoning_summary_holds_the_reasoning_text(
+        self, tool_calls: list[Mapping[str, object]] | None, tools: list[Mapping[str, object]], following_type: str
+    ) -> None:
+        message: Final = {
+            "role": "assistant",
+            "content": None if tool_calls else "done",
+            "reasoning_content": "plan",
+            "tool_calls": tool_calls,
+        }
+
+        reasoning, following = _bridged_reasoning_response(message, tools).model_dump()["output"]
+
+        assert (reasoning["type"], reasoning["summary"]) == ("reasoning", _SUMMARY_PLAN)
+        assert [part["text"] for part in reasoning["content"]] == ["plan"]
+        assert following["type"] == following_type
+
+    def test_custom_tool_input_survives_next_to_the_summary(self) -> None:
+        message: Final = {"role": "assistant", "content": None, "reasoning_content": "plan", "tool_calls": [_RECORD_TEXT_CALL]}
+        tools: Final = [{"type": "custom", "name": "record_text", "format": {"type": "text"}}]
+
+        _, custom = _bridged_reasoning_response(message, tools).model_dump()["output"]
+
+        assert (custom["type"], custom["name"], custom["input"]) == ("custom_tool_call", "record_text", "hello")
+
+    def test_signed_reasoning_without_text_carries_an_empty_summary_list(self) -> None:
+        message: Final = {
+            "role": "assistant",
+            "content": "done",
+            "thinking_blocks": [{"type": "redacted_thinking", "data": "opaque"}],
+        }
+
+        reasoning, _ = _bridged_reasoning_response(message, []).model_dump()["output"]
+
+        assert reasoning["type"] == "reasoning"
+        assert reasoning["summary"] == []
+        assert reasoning["encrypted_content"]
+
+    def test_each_written_reasoning_segment_summarizes_its_own_text(self) -> None:
+        message: Final = {
+            "role": "assistant",
+            "content": "ab",
+            "reasoning_content": "firstsecond",
+            "thinking_blocks": [
+                {"type": "thinking", "thinking": "first", "signature": "sig1"},
+                {"type": "thinking", "thinking": "second", "signature": "sig2", "text_offset": 1},
+            ],
+        }
+
+        items: Final = _bridged_reasoning_response(message, []).model_dump()["output"]
+
+        reasoning: Final = [item for item in items if item["type"] == "reasoning"]
+        assert [item["type"] for item in items] == ["reasoning", "message", "reasoning", "message"]
+        assert [item["summary"] for item in reasoning] == [
+            [{"type": "summary_text", "text": text}] for text in ("first", "second")
+        ]
+        assert [[part["text"] for part in item["content"]] for item in reasoning] == [["first"], ["second"]]
+
+    def test_replaying_the_output_sends_the_reasoning_text_once(self) -> None:
+        message: Final = {"role": "assistant", "content": None, "reasoning_content": "plan", "tool_calls": [_RECORD_TEXT_CALL]}
+        tools: Final = [{"type": "function", "name": "record_text", "parameters": {"type": "object"}}]
+        output: Final = _bridged_reasoning_response(message, tools).model_dump()["output"]
+
+        replayed: Final = LiteLLMCompletionResponsesConfig._transform_response_input_param_to_chat_completion_message(
+            input=[{"role": "user", "content": "Record hello"}, *output], replay_reasoning=True
+        )
+
+        assert [m.get("reasoning_content") for m in replayed if m.get("role") == "assistant"] == ["plan"]
+
+    def test_streamed_and_non_streamed_reasoning_carry_the_same_summary(self) -> None:
+        from litellm.responses.litellm_completion_transformation.streaming_iterator import (
+            LiteLLMCompletionStreamingIterator,
+        )
+
+        chunks: Final = _ReasoningChunks(
+            [({"role": "assistant", "reasoning_content": "pl"}, None), ({"reasoning_content": "an"}, None), ({"content": "done"}, None), ({}, "stop")]
+        )
+        events: Final = list(
+            LiteLLMCompletionStreamingIterator(
+                model="claude-sonnet-5-6",
+                litellm_custom_stream_wrapper=chunks,
+                request_input="Record hello",
+                responses_api_request={},
+            )
+        )
+        non_streamed: Final = _bridged_reasoning_response(
+            {"role": "assistant", "content": "done", "reasoning_content": "plan"}, []
+        ).model_dump()["output"][0]
+
+        item_done: Final = next(
+            event.item for event in events if event.type == "response.output_item.done" and event.item.type == "reasoning"
+        )
+        completed: Final = next(event.response for event in events if event.type == "response.completed")
+        completed_reasoning: Final = next(item for item in completed.model_dump()["output"] if item["type"] == "reasoning")
+        assert item_done.model_dump()["summary"] == completed_reasoning["summary"] == non_streamed["summary"] == _SUMMARY_PLAN
 
 
 class TestStreamingSnapshotItemIds:
