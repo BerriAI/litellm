@@ -2732,3 +2732,4 @@ HARNESS_SNAPSHOT_SKIP_DIRS: Final = frozenset(
 )
 
 DEFAULT_TOOL_LOOP_MAX_ROUNDS: Final = 20
+LENS_TAG_PREFIX: Final = "lens:"

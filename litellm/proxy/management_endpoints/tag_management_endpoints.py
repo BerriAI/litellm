@@ -21,6 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import ConfigDict, TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import LENS_TAG_PREFIX
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
@@ -705,7 +706,7 @@ async def list_tags(
         # Prisma's distinct fetches all columns for all rows and deduplicates
         # in application code, which is extremely slow on large tables.
         # See: https://www.prisma.io/docs/orm/prisma-client/queries/aggregation-grouping-summarizing#distinct-under-the-hood
-        dynamic_tag_where: dict[str, object] = {"tag": {"not": None}}
+        dynamic_tag_where: dict[str, object] = {"tag": {"not": None}, "NOT": [{"tag": {"startsWith": LENS_TAG_PREFIX}}]}
         if tag_scope:
             dynamic_tag_where = {**dynamic_tag_where, **tag_scope}
         if start_date is not None and end_date is not None:

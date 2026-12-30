@@ -70,6 +70,7 @@ litellm-inference-chat.workspace = true
 litellm-inference-ocr.workspace = true
 litellm-core-utils.workspace = true
 litellm-http.workspace = true
+litellm-lens.workspace = true
 litellm-llms.workspace = true
 litellm-secrets = { workspace = true, features = ["aws", "azure", "google", "hashicorp", "cyberark"] }
 litellm-secrets-types.workspace = true

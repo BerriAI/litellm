@@ -651,6 +651,11 @@ class DailyActivityRepository:
                 else {}
             ),
             **({"api_key": {"in": list(scope.api_keys)}} if scope.api_keys is not None else {}),
+            **(
+                {"NOT": [{"tag": {"startsWith": constants.LENS_TAG_PREFIX}}]}
+                if scope.table is DailyActivityTable.TAG
+                else {}
+            ),
         }
         count, rows = await asyncio.gather(
             table.count(where=conditions),

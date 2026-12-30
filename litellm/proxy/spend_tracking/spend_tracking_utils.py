@@ -65,6 +65,7 @@ from litellm.litellm_core_utils.provider_error_fields import PROMPT_BEARING_PROV
 from litellm.litellm_core_utils.provider_error_fields import map_nested_error_strings as _map_nested_error_strings
 from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call, numeric_compression_stats
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, strip_null_bytes
+from litellm.litellm_core_utils.safe_json_loads import safe_json_loads_value
 from litellm.litellm_core_utils.secret_redaction import redact_tokens
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
 from litellm.proxy._types import (
@@ -81,6 +82,7 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
     compaction_summary,
     with_compaction_summary,
 )
+from litellm.rust_bridge.lens import lens_tags
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.proxy.auth.user_api_key_auth import is_own_jwt_session_key
 from litellm.types.router import DeploymentTypedDict, LiteLLM_Params, SilentExperimentFlag
@@ -699,6 +701,14 @@ def _without_incoherent_prefix_block_hashes(payload: SpendLogsPayload) -> SpendL
     return {**payload, "metadata": safe_dumps(retained, non_finite_as_null=True)}
 
 
+def _with_lens_tags(payload: SpendLogsPayload, messages: object) -> SpendLogsPayload:
+    tags: Final = lens_tags(messages)
+    if not tags:
+        return payload
+    caller_tags: Final = as_object_list(safe_json_loads_value(payload["request_tags"], default=[])) or ()
+    return {**payload, "request_tags": safe_dumps([*caller_tags, *tags])}
+
+
 def get_logging_payload(
     kwargs: dict[str, object] | None,
     response_obj: object,
@@ -708,8 +718,12 @@ def get_logging_payload(
 ) -> SpendLogsPayload:
     call_kwargs: Final = kwargs if kwargs is not None else {}
 
+    messages: Final = call_kwargs.get("messages")
     if uses_spend_logs_ledger():
-        return spendlogs_payload_rust(call_kwargs, response_obj, start_time, end_time, llm_router)  # pyright: ignore[reportUnknownArgumentType]  # the logging kwargs dict is untyped upstream
+        return _with_lens_tags(
+            spendlogs_payload_rust(call_kwargs, response_obj, start_time, end_time, llm_router),  # pyright: ignore[reportUnknownArgumentType]  # the logging kwargs dict is untyped upstream
+            messages,
+        )
 
     from litellm.proxy.spend_tracking import legacy_spend_log_rows
 
@@ -717,7 +731,7 @@ def get_logging_payload(
         legacy_spend_log_rows.logging_payload(call_kwargs, response_obj, start_time, end_time, llm_router)
     )
     return cast(  # cast-ok: the conformed copy has the payload's keys
-        SpendLogsPayload, conform_spend_log_columns(payload, containers_only=True)
+        SpendLogsPayload, conform_spend_log_columns(_with_lens_tags(payload, messages), containers_only=True)
     )
 
 
