@@ -2403,6 +2403,16 @@ _CLIENT_ENTRY: Final = _entry(**_FALLBACK_ENTRY_OPT_IN_FIELDS, **_FALLBACK_ENTRY
             id="group-named-tags",
         ),
         pytest.param(
+            {"fallbacks": [{"model": "fallback-b"}, {"mock_tool_calls": [{"id": "call_1"}]}]},
+            {"fallbacks": [{"model": "fallback-b"}, {}]},
+            id="list-valued-control-on-a-target-without-model",
+        ),
+        pytest.param(
+            {"fallbacks": [{"metadata": ["fallback-a"]}, {"mock_tool_calls": [_CLIENT_ENTRY]}]},
+            {"fallbacks": [{"metadata": ["fallback-a"]}, {"mock_tool_calls": [_FALLBACK_ENTRY_KEPT]}]},
+            id="groups-named-like-dropped-fields",
+        ),
+        pytest.param(
             {"fallbacks": ["fallback-a", {"model": "fallback-b"}]},
             {"fallbacks": ["fallback-a", {"model": "fallback-b"}]},
             id="entries-without-controls",
@@ -2441,10 +2451,14 @@ async def test_fallback_entry_keeps_message_logging_turned_off() -> None:
 @pytest.mark.asyncio
 async def test_fallback_entry_timeouts_are_dropped_and_leave_the_request_unmarked() -> None:
     updated: Final = await _pre_call_body(
-        {"fallbacks": [_entry(timeout=0.01), {"primary": [_entry(stream_ttft_timeout=2, request_timeout=0.01)]}]}
+        {
+            "fallbacks": [_entry(timeout=0.01)],
+            "context_window_fallbacks": [{"primary": [_entry(stream_ttft_timeout=2, request_timeout=0.01)]}],
+        }
     )
 
-    assert updated["fallbacks"] == [_entry(), {"primary": [_entry()]}]
+    assert updated["fallbacks"] == [_entry()]
+    assert updated["context_window_fallbacks"] == [{"primary": [_entry()]}]
     assert "client_side_timeout" not in updated
     assert "client_side_stream_ttft_timeout" not in updated
 
