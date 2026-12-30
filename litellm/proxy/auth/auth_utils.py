@@ -1256,37 +1256,49 @@ _FALLBACK_FIELDS: Final[tuple[str, ...]] = (
     "content_policy_fallbacks",
 )
 _USER_CONFIG_FALLBACK_FIELDS: Final[tuple[str, ...]] = (*_FALLBACK_FIELDS, "default_fallbacks")
+_RULE_ONLY_FALLBACK_FIELDS: Final = frozenset({"context_window_fallbacks", "content_policy_fallbacks"})
 _FALLBACK_ENTRIES: Final = TypeAdapter(list[object])
+_FALLBACK_RULE: Final = TypeAdapter(dict[str, object])
 
 
-def _iter_fallback_field_values(request_body: Mapping[str, object]) -> Iterator[object]:
+def _iter_fallback_field_values(request_body: Mapping[str, object]) -> Iterator[tuple[str, object]]:
     override: Final = request_body.get("router_settings_override")
     for source in (request_body, override):
         if isinstance(source, Mapping):
             for field in _FALLBACK_FIELDS:
-                yield source.get(field)
+                yield field, source.get(field)
 
 
-def _iter_fallback_targets(value: object, depth: int) -> Iterator[str | Mapping[str, object]]:
+def _iter_fallback_targets(value: object, depth: int, *, rules_only: bool) -> Iterator[str | Mapping[str, object]]:
     if depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
         raise ValueError("Rejected Request: fallback nesting exceeds the allowed validation depth.")
     if not isinstance(value, list):
         return
     entries: Final = _FALLBACK_ENTRIES.validate_python(value)
-    targets_are_params: Final = check_non_standard_fallback_format(entries)
+    targets_are_params: Final = not rules_only and check_non_standard_fallback_format(entries)
     for item in entries:
         if isinstance(item, str):
             yield item
         elif isinstance(item, Mapping):
-            values = tuple(item.values())
-            if not (values and all(isinstance(v, list) for v in values)):
-                yield item
-            if targets_are_params and isinstance(item.get("model"), str):
-                for field in _FALLBACK_FIELDS:
-                    yield from _iter_fallback_targets(item.get(field), depth + 1)
-            else:
-                for target_list in values:
-                    yield from _iter_fallback_targets(target_list, depth + 1)
+            yield from _iter_dict_entry_targets(
+                _FALLBACK_RULE.validate_python(item), depth + 1, targets_are_params=targets_are_params
+            )
+
+
+def _iter_dict_entry_targets(
+    entry: Mapping[str, object], depth: int, *, targets_are_params: bool
+) -> Iterator[str | Mapping[str, object]]:
+    values: Final = tuple(entry.values())
+    if not (values and all(isinstance(v, list) for v in values)):
+        yield entry
+    if not isinstance(entry.get("model"), str):
+        for target_list in values:
+            yield from _iter_fallback_targets(target_list, depth, rules_only=False)
+        return
+    if not targets_are_params:
+        yield from _iter_fallback_targets(values[0], depth, rules_only=False)
+    for field in _FALLBACK_FIELDS:
+        yield from _iter_fallback_targets(entry.get(field), depth, rules_only=field in _RULE_ONLY_FALLBACK_FIELDS)
 
 
 def _reject_client_chosen_federation(litellm_params: Mapping[str, object], *, manages_deployments: bool) -> None:
@@ -1297,7 +1309,7 @@ def _reject_client_chosen_federation(litellm_params: Mapping[str, object], *, ma
 
 def _iter_user_config_fallback_targets(user_config: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
     for field in _USER_CONFIG_FALLBACK_FIELDS:
-        for target in _iter_fallback_targets(user_config.get(field), 0):
+        for target in _iter_fallback_targets(user_config.get(field), 0, rules_only=field in _RULE_ONLY_FALLBACK_FIELDS):
             if isinstance(target, Mapping):
                 yield target
 
@@ -1321,8 +1333,8 @@ def _iter_user_config_litellm_params(user_config: object) -> Iterator[Mapping[st
 
 
 def iter_request_fallback_targets(request_body: Mapping[str, object]) -> Iterator[str | Mapping[str, object]]:
-    for value in _iter_fallback_field_values(request_body):
-        yield from _iter_fallback_targets(value, 0)
+    for field, value in _iter_fallback_field_values(request_body):
+        yield from _iter_fallback_targets(value, 0, rules_only=field in _RULE_ONLY_FALLBACK_FIELDS)
 
 
 def fallback_target_model_name(target: object) -> str | None:
