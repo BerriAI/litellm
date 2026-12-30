@@ -132,10 +132,11 @@ class SpendCounterReseed:
     End-user and tag spend counters intentionally do not reseed here. Their
     auth paths already load the corresponding objects via get_end_user_object()
     and get_tag_objects_batch(); callers pass those values as fallback_spend.
-    end_user_from_db is the one end-user read, used only as the budget floor when
-    a counter sits below that cached spend: a worker that did not run the budget
-    reset still caches the pre-reset end-user object, and LiteLLM_EndUserTable
-    is the row the reset zeroed.
+    end_user_from_db is the one end-user read. Admission uses it as the budget
+    floor when a counter sits below that cached spend (a worker that did not run
+    the budget reset still caches the pre-reset end-user object, and
+    LiteLLM_EndUserTable is the row the reset zeroed) and to seed a missing
+    counter, since a worker's cached spend can sit below the recorded spend.
     """
 
     _locks: ClassVar["OrderedDict[str, asyncio.Lock]"] = OrderedDict()
