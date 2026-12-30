@@ -323,7 +323,7 @@ _GENAI_FILE_DATA_FIELDS: Final = ("fileData", "file_data")
 _GENAI_FILE_URI_FIELDS: Final = ("fileUri", "file_uri")
 _GENAI_FUNCTION_RESPONSE_FIELDS: Final = ("functionResponse", "function_response")
 _ANTHROPIC_SOURCE_BLOCK_TYPES: Final = ("image", "document")
-_INTERACTION_FILE_REFERENCE_KEYS: Final = ("uri", "file_id", "file_url")
+_INTERACTION_MEDIA_TYPES: Final = ("image", "audio", "document", "video")
 
 
 def _one_or_many(value: object) -> Sequence[object]:
@@ -360,12 +360,15 @@ def _interaction_parts(interaction_input: object) -> tuple[object, ...]:
     return (*items, *chain.from_iterable(_child_items(item, "content") for item in items))
 
 
-def _interaction_file_references(interaction_input: object) -> tuple[str, ...]:
+def _interaction_media_uri(node: object) -> str | None:
+    fields: Final = as_str_mapping(node) or {}
+    uri: Final = fields.get("uri") if fields.get("type") in _INTERACTION_MEDIA_TYPES else None
+    return uri if isinstance(uri, str) and uri else None
+
+
+def _interaction_media_uris(interaction_input: object) -> tuple[str, ...]:
     nodes: Final = chain.from_iterable(_body_levels({"input": interaction_input}))
-    values: Final = chain.from_iterable(
-        map((as_str_mapping(node) or {}).get, _INTERACTION_FILE_REFERENCE_KEYS) for node in nodes
-    )
-    return tuple(value for value in values if isinstance(value, str) and value)
+    return tuple(filter(None, map(_interaction_media_uri, nodes)))
 
 
 def _anthropic_source_url(block: Mapping[str, object]) -> str | None:
@@ -2503,11 +2506,14 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             )
         elif call_type == CallTypes.acreate_interaction.value:
             interaction_input: Final = data.get("input")
-            responses_input: Final = ({"role": "user", "content": list(_interaction_parts(interaction_input))},)
+            responses_input: Final[list[dict[str, object]]] = [
+                {"role": "user", "content": list(_interaction_parts(interaction_input))}
+            ]
             await self.check_file_ids_access(
                 (
-                    *_interaction_file_references(interaction_input),
+                    *self.get_file_ids_from_responses_input(responses_input),
                     *_media_file_ids_from_responses_input(responses_input),
+                    *_interaction_media_uris(interaction_input),
                 ),
                 user_api_key_dict,
                 include_gemini_files_api_uris=True,

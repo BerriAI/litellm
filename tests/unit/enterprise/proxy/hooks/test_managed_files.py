@@ -7760,6 +7760,19 @@ async def test_non_chat_routes_check_managed_file_access_like_chat(shape: str, f
         ),
         ("acreate_interaction", _interaction_request("Hi")),
         (
+            "acreate_interaction",
+            _interaction_request(
+                [
+                    {
+                        "type": "function_result",
+                        "call_id": "call_1",
+                        "name": "lookup",
+                        "result": {"file_id": _OWNER_PDF_ID, "details": {"uri": _OWNER_PDF_ID}},
+                    }
+                ]
+            ),
+        ),
+        (
             "anthropic_messages",
             _messages_request(
                 [
@@ -7770,7 +7783,7 @@ async def test_non_chat_routes_check_managed_file_access_like_chat(shape: str, f
             ),
         ),
     ],
-    ids=["generate-content", "interaction", "messages"],
+    ids=["generate-content", "interaction", "interaction-tool-result-data", "messages"],
 )
 async def test_non_chat_routes_pass_a_request_that_names_no_managed_file(
     call_type: str, request_body: dict[str, object]
@@ -7779,6 +7792,30 @@ async def test_non_chat_routes_pass_a_request_that_names_no_managed_file(
     stranger: Final = UserAPIKeyAuth(user_id="other", team_id="team-other")
 
     assert await managed_files.async_pre_call_hook(stranger, DualCache(), request_body, call_type) == request_body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_access", [True, False], ids=["owner", "different-key"])
+async def test_interactions_check_a_gemini_file_link_in_an_input_image_part(has_access: bool) -> None:
+    managed_files, _ = _managed_files_with_fake_prisma(_gemini_batch_output_row())
+    caller: Final = (
+        UserAPIKeyAuth(user_id="owner", team_id="team-owner")
+        if has_access
+        else UserAPIKeyAuth(user_id="other", team_id="team-other")
+    )
+    request: Final = _interaction_request(
+        [
+            {"type": "text", "text": "Describe it."},
+            {"type": "input_image", "image_url": "https://generativelanguage.googleapis.com/v1beta/files/batch-out1"},
+        ]
+    )
+
+    if has_access:
+        assert await managed_files.async_pre_call_hook(caller, DualCache(), request, "acreate_interaction") == request
+        return
+    with pytest.raises(HTTPException) as denied:
+        await managed_files.async_pre_call_hook(caller, DualCache(), request, "acreate_interaction")
+    assert denied.value.status_code == 403
 
 
 @pytest.mark.asyncio
