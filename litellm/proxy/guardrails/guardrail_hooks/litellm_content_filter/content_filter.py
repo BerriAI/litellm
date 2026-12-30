@@ -133,6 +133,13 @@ def _checksum_window_regex(regex: Pattern[str]) -> Pattern[str]:
     return re.compile("(?=(" + regex.pattern.replace(r"\b", "") + "))", regex.flags)
 
 
+CHECKSUM_WINDOW_CHUNK_CHARS: Final = 512
+
+
+def _validated(validator: Callable[[str], bool], value: str) -> bool:
+    return validator(value)
+
+
 @functools.cache
 def _longest_match_chars(regex: Pattern[str]) -> int | None:
     widest: Final = sre_parse.parse(regex.pattern, regex.flags).getwidth()[1]
@@ -279,6 +286,24 @@ async def _stream_then_end_of_stream_chunk(
         yield closing_item, True
     for held_item in held_items:
         yield held_item, False
+
+
+@dataclass(frozen=True, slots=True)
+class _SortedSpans:
+    starts: tuple[int, ...]
+    furthest_ends: tuple[int, ...]
+
+    @classmethod
+    def of(cls, spans: Iterable[tuple[int, int]]) -> "_SortedSpans":
+        ordered: Final = sorted(spans)
+        return cls(
+            starts=tuple(start for start, _ in ordered),
+            furthest_ends=tuple(itertools.accumulate((end for _, end in ordered), max)),
+        )
+
+    def overlap(self, span: tuple[int, int]) -> bool:
+        index: Final = bisect.bisect_left(self.starts, span[1])
+        return index > 0 and self.furthest_ends[index - 1] > span[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1177,32 +1202,57 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         return self._merge_spans(match_spans)
 
-    def _overlaps_valid_checksum(self, text: str, span: tuple[int, int]) -> bool:
-        return self._overlaps_valid_checksum_of(self.compiled_patterns, text, span)
-
-    @classmethod
-    def _overlaps_valid_checksum_of(
-        cls, pattern_entries: Iterable[CompiledPatternEntry], text: str, span: tuple[int, int]
-    ) -> bool:
-        windows: Final = itertools.chain.from_iterable(
-            cls._valid_checksum_windows_near(text, span, entry) for entry in pattern_entries
+    def _checksum_check(self, text: str, pattern_indexes: tuple[int, ...]) -> Callable[[tuple[int, int]], bool]:
+        return functools.cache(
+            functools.partial(
+                self._overlaps_valid_checksum,
+                pattern_indexes,
+                functools.cache(functools.partial(self._checksum_windows_in_chunk, text, functools.cache(_validated))),
+            )
         )
-        return any(window_start < span[1] and window_end > span[0] for window_start, window_end in windows)
 
-    @staticmethod
-    def _valid_checksum_windows_near(
-        text: str, span: tuple[int, int], pattern_entry: CompiledPatternEntry
-    ) -> tuple[tuple[int, int], ...]:
+    def _checksum_pattern_indexes(self) -> tuple[int, ...]:
+        return tuple(index for index, entry in enumerate(self.compiled_patterns) if entry["validator"] is not None)
+
+    def _overlaps_valid_checksum(
+        self,
+        pattern_indexes: tuple[int, ...],
+        windows_in_chunk: Callable[[int, int], _SortedSpans],
+        span: tuple[int, int],
+    ) -> bool:
+        chunks: Final = itertools.chain.from_iterable(
+            self._checksum_chunks_near(pattern_index, windows_in_chunk, span) for pattern_index in pattern_indexes
+        )
+        return any(chunk.overlap(span) for chunk in chunks)
+
+    def _checksum_chunks_near(
+        self,
+        pattern_index: int,
+        windows_in_chunk: Callable[[int, int], _SortedSpans],
+        span: tuple[int, int],
+    ) -> Iterable[_SortedSpans]:
+        widest: Final = _longest_match_chars(self.compiled_patterns[pattern_index]["regex"])
+        if widest is None:
+            return (windows_in_chunk(pattern_index, 0),)
+        first_chunk: Final = max(0, span[0] - widest) // CHECKSUM_WINDOW_CHUNK_CHARS
+        last_chunk: Final = max(0, span[1] - 1) // CHECKSUM_WINDOW_CHUNK_CHARS
+        return (windows_in_chunk(pattern_index, chunk) for chunk in range(first_chunk, last_chunk + 1))
+
+    def _checksum_windows_in_chunk(
+        self, text: str, validated: Callable[[Callable[[str], bool], str], bool], pattern_index: int, chunk: int
+    ) -> _SortedSpans:
+        pattern_entry: Final = self.compiled_patterns[pattern_index]
         validator: Final = pattern_entry["validator"]
         if validator is None:
-            return ()
+            return _SortedSpans.of(())
         widest: Final = _longest_match_chars(pattern_entry["regex"])
-        scan_start: Final = 0 if widest is None else max(0, span[0] - widest)
-        scan_end: Final = len(text) if widest is None else min(len(text), span[1] + widest)
-        return tuple(
+        chunk_start: Final = 0 if widest is None else chunk * CHECKSUM_WINDOW_CHUNK_CHARS
+        chunk_end: Final = len(text) if widest is None else chunk_start + CHECKSUM_WINDOW_CHUNK_CHARS
+        scan_end: Final = len(text) if widest is None else min(len(text), chunk_end + widest)
+        return _SortedSpans.of(
             candidate.span(1)
-            for candidate in _checksum_window_regex(pattern_entry["regex"]).finditer(text, scan_start, scan_end)
-            if validator(candidate.group(1))
+            for candidate in _checksum_window_regex(pattern_entry["regex"]).finditer(text, chunk_start, scan_end)
+            if candidate.start(1) < chunk_end and validated(validator, candidate.group(1))
         )
 
     @staticmethod
@@ -1698,24 +1748,23 @@ class ContentFilterGuardrail(CustomGuardrail):
         def redaction_spans(matches: Iterable[tuple[int, int]]) -> tuple[_RedactionSpan, ...]:
             return tuple(_RedactionSpan(start, end, pattern_index, pattern_name) for start, end in matches)
 
-        def passing_checksum(
-            spans: tuple[_RedactionSpan, ...], found: tuple[_MaskedTextMatch, ...]
-        ) -> tuple[_RedactionSpan, ...]:
+        def keeps(found: tuple[_MaskedTextMatch, ...]) -> Callable[[_RedactionSpan], bool]:
             passed_where_found: Final = frozenset(match.span for match in found if match.passes_checksum)
-            return tuple(
-                span
-                for span in spans
-                if (span.start, span.end) in passed_where_found
-                or not self._fails_checksum((span.start, span.end), pattern_entry, passes_checksum)
-            )
+
+            def kept(span: _RedactionSpan) -> bool:
+                return (span.start, span.end) in passed_where_found or not self._fails_checksum(
+                    (span.start, span.end), pattern_entry, passes_checksum
+                )
+
+            return kept
 
         validates_checksums: Final = passes_checksum is not None
         masked_text_matches: Final = self._redacted_text_matches(
-            text, earlier.masked, pattern_entry, validates_checksums
+            text, earlier.masked, pattern_index, validates_checksums
         )
         redacted_matches: Final = redaction_spans(match.span for match in masked_text_matches)
         if action != ContentFilterAction.MASK:
-            if not passing_checksum(redacted_matches, masked_text_matches):
+            if not any(map(keeps(masked_text_matches), redacted_matches)):
                 return earlier
             if self._enforces_block(action):
                 for matches in earlier.matches:
@@ -1731,14 +1780,14 @@ class ContentFilterGuardrail(CustomGuardrail):
         chained_text_matches: Final = (
             masked_text_matches
             if earlier.chained == earlier.masked
-            else self._redacted_text_matches(text, earlier.chained, pattern_entry, validates_checksums)
+            else self._redacted_text_matches(text, earlier.chained, pattern_index, validates_checksums)
         )
         chained_matches: Final = redaction_spans(match.span for match in chained_text_matches)
         spans: Final = (*original_matches, *redacted_matches)
         if not spans and not chained_matches:
             return earlier
-        kept_spans: Final = passing_checksum(spans, masked_text_matches)
-        kept_chained_matches: Final = passing_checksum(chained_matches, chained_text_matches)
+        kept_spans: Final = tuple(filter(keeps(masked_text_matches), spans))
+        kept_chained_matches: Final = tuple(filter(keeps(chained_text_matches), chained_matches))
         return _PatternScan(
             masked=earlier.masked.adding(spans, kept_spans),
             chained=earlier.chained.adding(chained_matches, kept_chained_matches),
@@ -1762,12 +1811,12 @@ class ContentFilterGuardrail(CustomGuardrail):
                 self._handle_pattern_match(matches.pattern_name, matches.action, detections)
 
     def _redacted_text_matches(
-        self, text: str, state: _MaskState, pattern_entry: CompiledPatternEntry, validates_checksums: bool
+        self, text: str, state: _MaskState, pattern_index: int, validates_checksums: bool
     ) -> tuple[_MaskedTextMatch, ...]:
         return (
-            *self._matches_with_masks(text, state.scanned, pattern_entry, validates_checksums),
+            *self._matches_with_masks(text, state.scanned, pattern_index, validates_checksums),
             *(
-                self._matches_with_masks(text, state.kept, pattern_entry, validates_checksums)
+                self._matches_with_masks(text, state.kept, pattern_index, validates_checksums)
                 if state.kept != state.scanned
                 else ()
             ),
@@ -1777,16 +1826,21 @@ class ContentFilterGuardrail(CustomGuardrail):
         self,
         text: str,
         spans: tuple[_RedactionSpan, ...],
-        pattern_entry: CompiledPatternEntry,
+        pattern_index: int,
         validates_checksums: bool,
     ) -> tuple[_MaskedTextMatch, ...]:
+        pattern_entry: Final = self.compiled_patterns[pattern_index]
         redacted: Final = _redacted_text(spans, self.pattern_redaction_format)
         rendered: Final = redacted.render(text)
-        checks_rendered: Final = validates_checksums and bool(spans)
+        passes_rendered_checksum: Final = (
+            self._checksum_check(rendered, (pattern_index,))
+            if validates_checksums and spans and pattern_entry["validator"] is not None
+            else None
+        )
         return tuple(
             _MaskedTextMatch(
                 (redacted.original_start(start), redacted.original_end(end)),
-                checks_rendered and self._overlaps_valid_checksum_of((pattern_entry,), rendered, (start, end)),
+                passes_rendered_checksum is not None and passes_rendered_checksum((start, end)),
             )
             for start, end in self._find_pattern_spans(rendered, pattern_entry)
         )
@@ -1906,7 +1960,7 @@ class ContentFilterGuardrail(CustomGuardrail):
             text = self._handle_category_keyword_match(keyword, category_name, severity, action, text, detections)
 
         passes_checksum: Final = (
-            functools.cache(functools.partial(self._overlaps_valid_checksum, text)) if validates_checksums else None
+            self._checksum_check(text, self._checksum_pattern_indexes()) if validates_checksums else None
         )
         scan: Final = functools.reduce(
             functools.partial(self._apply_pattern, text, detections, passes_checksum),
@@ -2415,13 +2469,14 @@ class ContentFilterGuardrail(CustomGuardrail):
             verbose_proxy_logger.debug("ContentFilterGuardrail: Applying guardrail to %s text(s)", len(texts))
 
             processed_texts: Final = []
+            validates_checksums: Final = "responses_so_far" not in request_data
             for text in texts:
                 # Competitor intent check first (optional; may refuse/reframe)
                 if self._competitor_intent_checker and text:
                     intent_result = self._competitor_intent_checker.run(text)
                     if intent_result.get("intent", "other") != "other":
                         self._apply_competitor_intent_policy(intent_result, request_data, detections)
-                filtered_text = self._filter_single_text(text, detections=detections)
+                filtered_text = self._filter_text(text, detections, validates_checksums)
                 processed_texts.append(filtered_text)
 
             verbose_proxy_logger.debug("ContentFilterGuardrail: Guardrail applied successfully")

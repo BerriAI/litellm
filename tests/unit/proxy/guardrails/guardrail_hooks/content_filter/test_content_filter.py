@@ -732,6 +732,24 @@ class TestContentFilterGuardrail:
         assert "4002" not in masked[0]
 
     @pytest.mark.asyncio
+    async def test_checksum_pattern_streamed_output_scan_masks_numbers_that_fail_the_checksum(self):
+        guardrail: Final = ContentFilterGuardrail(
+            guardrail_name="test-checksum-streamed-output",
+            patterns=[
+                ContentFilterPattern(pattern_type="prebuilt", pattern_name="credit_card", action=ContentFilterAction.MASK)
+            ],
+        )
+        text: Final = "PIN 4821 4532 0151 1283 0366 and order 4532 1234 5678 9010"
+
+        streamed: Final = await guardrail.apply_guardrail(
+            inputs={"texts": [text]}, request_data={"responses_so_far": []}, input_type="response"
+        )
+        whole: Final = await guardrail.apply_guardrail(inputs={"texts": [text]}, request_data={}, input_type="response")
+
+        assert streamed.get("texts") == ["PIN [CREDIT_CARD_REDACTED] 0366 and order [CREDIT_CARD_REDACTED]"]
+        assert whole.get("texts") == ["PIN [CREDIT_CARD_REDACTED] 0366 and order 4532 1234 5678 9010"]
+
+    @pytest.mark.asyncio
     async def test_checksum_pattern_cost_follows_its_matches_not_the_text_length(self):
         guardrail: Final = ContentFilterGuardrail(
             guardrail_name="test-checksum-cost",
