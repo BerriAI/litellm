@@ -7,6 +7,7 @@ from fastapi import HTTPException
 import litellm
 from litellm import Router
 from litellm.models.verification_token import LiteLLM_VerificationToken
+from litellm.router_utils.fallback_event_handlers import get_fallback_model_group
 from litellm.proxy.auth.router_settings_fallbacks import (
     reject_unsafe_router_settings_fallbacks,
     router_settings_fallback_refusal,
@@ -233,3 +234,29 @@ def test_an_update_that_adds_a_new_unsafe_target_beside_a_saved_one_is_refused()
 @pytest.mark.parametrize("settings", ({"fallbacks": [{"primary": list(SAFE_TARGETS)}]}, None))
 def test_a_safe_target_or_no_settings_is_accepted(settings: dict[str, object] | None) -> None:
     assert _refusal(settings) is None
+
+
+def test_a_target_list_beside_a_model_field_in_one_entry_still_loses_its_unsafe_field() -> None:
+    unsafe: Final = {"model": "openai-fallback", "api_base": CALLER_HOST}
+    entry: Final = {"primary": [unsafe], "model": "openai-fallback"}
+
+    kept: Final = _screened({"fallbacks": [entry]}, _router())
+    chain_for_primary, _ = get_fallback_model_group(kept["fallbacks"], "primary")  # pyright: ignore[reportArgumentType]  # saved settings are untyped JSON
+
+    assert chain_for_primary == [OPENAI_ONLY]
+    assert _refusal({"fallbacks": [entry]}) is not None
+
+
+def test_a_repeated_call_keeps_each_entry_s_primary_models_in_their_saved_order() -> None:
+    router: Final = _router()
+    settings: Final = {
+        "fallbacks": [{"primary": ["openai-fallback"], "bedrock-fallback": ["openai-fallback"]}],
+        "context_window_fallbacks": [{"primary": [{"model": "openai-fallback", "api_base": CALLER_HOST}]}],
+    }
+
+    first: Final = _screened(settings, router)
+    cached: Final = _screened(settings, router)
+
+    for screened in (first, cached):
+        assert list(screened) == ["fallbacks", "context_window_fallbacks"]
+        assert get_fallback_model_group(screened["fallbacks"], "primary") == (["openai-fallback"], None)  # pyright: ignore[reportArgumentType]  # saved settings are untyped JSON

@@ -92,6 +92,10 @@ def _fingerprint(target: object) -> str:
     return json.dumps(target, sort_keys=True, default=str)
 
 
+def _ordered_json(value: object) -> str:
+    return json.dumps(value, default=str)
+
+
 def _is_target_map(entry: Mapping[str, object]) -> bool:
     values: Final = tuple(entry.values())
     return bool(values) and all(isinstance(value, list) for value in values)
@@ -106,22 +110,31 @@ def _judged_target(target: str | Mapping[str, object], judge: FallbackTargetJudg
     return _Dropped(refused) if replacement is None else _Kept(replacement, refused)
 
 
-def _screen_mapping(entry: Mapping[str, object], judge: FallbackTargetJudge, depth: int) -> _Kept | _Dropped:
-    if not _is_target_map(entry):
-        judged: Final = _judged_target(entry, judge)
-        if isinstance(judged, _Dropped) or judged.refused or isinstance(entry.get("model"), str):
-            return judged
-    screened: Final = {key: _screen_list(value, judge, depth + 1) for key, value in entry.items()}
-    return _Kept(
-        {key: kept.value for key, kept in screened.items()},
-        tuple(chain.from_iterable(kept.refused for kept in screened.values())),
-    )
+def _with_refused(screened: _Kept | _Dropped, refused: tuple[_Refused, ...]) -> _Kept | _Dropped:
+    match screened:
+        case _Kept(value=value, refused=own):
+            return _Kept(value, (*own, *refused))
+        case _Dropped(refused=own):
+            return _Dropped((*own, *refused))
 
 
-def _screen_entry(entry: object, judge: FallbackTargetJudge, depth: int) -> _Kept | _Dropped:
+def _screen_mapping(
+    entry: Mapping[str, object], judge: FallbackTargetJudge, depth: int, *, in_target_list: bool
+) -> _Kept | _Dropped:
+    if in_target_list and isinstance(entry.get("model"), str):
+        return _judged_target(entry, judge)
+    nested: Final = {key: _screen_list(value, judge, depth + 1, targets=True) for key, value in entry.items()}
+    rebuilt: Final = {key: kept.value for key, kept in nested.items()}
+    nested_refused: Final = tuple(chain.from_iterable(kept.refused for kept in nested.values()))
+    if _is_target_map(entry):
+        return _Kept(rebuilt, nested_refused)
+    return _with_refused(_judged_target(rebuilt, judge), nested_refused)
+
+
+def _screen_entry(entry: object, judge: FallbackTargetJudge, depth: int, *, in_target_list: bool) -> _Kept | _Dropped:
     if isinstance(entry, Mapping):
         try:
-            return _screen_mapping(_TARGET.validate_python(entry), judge, depth)
+            return _screen_mapping(_TARGET.validate_python(entry), judge, depth, in_target_list=in_target_list)
         except ValidationError:
             return _Dropped((_Refused(_fingerprint(_OBJECT.validate_python(entry)), _MALFORMED_TARGET),))
     if isinstance(entry, str):
@@ -129,13 +142,13 @@ def _screen_entry(entry: object, judge: FallbackTargetJudge, depth: int) -> _Kep
     return _Kept(entry)
 
 
-def _screen_list(value: object, judge: FallbackTargetJudge, depth: int) -> _Kept:
+def _screen_list(value: object, judge: FallbackTargetJudge, depth: int, *, targets: bool) -> _Kept:
     if not isinstance(value, list):
         return _Kept(value)
     entries: Final = _ENTRIES.validate_python(value)
     if depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
         return _Kept(list[object](), (_Refused(_fingerprint(entries), _TOO_DEEP),))
-    screened: Final = tuple(_screen_entry(entry, judge, depth) for entry in entries)
+    screened: Final = tuple(_screen_entry(entry, judge, depth, in_target_list=targets) for entry in entries)
     return _Kept(
         [kept.value for kept in screened if isinstance(kept, _Kept)],
         tuple(chain.from_iterable(kept.refused for kept in screened)),
@@ -144,7 +157,9 @@ def _screen_list(value: object, judge: FallbackTargetJudge, depth: int) -> _Kept
 
 def _screen_fields(settings: Mapping[str, object], judge: FallbackTargetJudge) -> Mapping[str, _Kept]:
     return {
-        name: _screen_list(settings[name], judge, 0) for name in ROUTER_SETTINGS_FALLBACK_FIELDS if name in settings
+        name: _screen_list(settings[name], judge, 0, targets=False)
+        for name in ROUTER_SETTINGS_FALLBACK_FIELDS
+        if name in settings
     }
 
 
@@ -188,7 +203,7 @@ def _cache_key(
     general_settings: Mapping[str, object],
     llm_router: "Router | None",
 ) -> str:
-    return _fingerprint(
+    return _ordered_json(
         (
             fields,
             team_id,
@@ -218,7 +233,7 @@ def router_settings_with_safe_fallbacks(
         for refused in kept.refused:
             verbose_proxy_logger.warning("Ignoring a key or team fallback target in %s: %s", name, refused.reason)
     kept_fields: Final = {name: kept.value for name, kept in screened.items()}
-    _SCREENED[cache_key] = _Screened(_router_ref(llm_router), _fingerprint(kept_fields))
+    _SCREENED[cache_key] = _Screened(_router_ref(llm_router), _ordered_json(kept_fields))
     return {**settings, **kept_fields}
 
 
