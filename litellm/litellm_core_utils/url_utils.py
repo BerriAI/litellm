@@ -194,6 +194,26 @@ def fully_decoded_url_path(path: str) -> str | None:
     return decoded if unquote(decoded) == decoded else None
 
 
+def _without_dot_segment(kept: tuple[str, ...], segment: str) -> tuple[str, ...]:
+    if segment == ".":
+        return kept
+    if segment == "..":
+        return kept[:-1]
+    return (*kept, segment)
+
+
+def _each_segment_decoded_once(path: str) -> str:
+    segments: Final = (unquote(segment) for segment in path.split("/") if segment)
+    return "/".join(reduce(_without_dot_segment, segments, ()))
+
+
+def segment_decoded_url_path(path: str) -> str | None:
+    decoded: Final = reduce(
+        lambda current, _: _each_segment_decoded_once(current), range(_MAX_URL_PATH_DECODE_ROUNDS), path
+    )
+    return decoded if _each_segment_decoded_once(decoded) == decoded else None
+
+
 def endpoint_url_path(endpoint: str) -> str:
     path: Final = httpx.URL(endpoint).path
     return path if path.startswith("/") else "/" + path

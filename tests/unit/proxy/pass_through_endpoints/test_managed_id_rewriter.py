@@ -256,6 +256,25 @@ async def test_streamed_response_on_a_percent_encoded_route_is_owned_and_rewritt
 
 
 @pytest.mark.asyncio
+async def test_streamed_provider_answer_on_a_route_that_never_finishes_decoding_reaches_the_caller():
+    over_encoded = reduce(lambda segment, _: quote(segment, safe=""), range(11), "%72")
+    stream_bytes = _response_stream_bytes()
+
+    output = await _collect(
+        rewrite_streamed_response_ids(
+            stream=_chunks(stream_bytes, 4096),
+            provider="openai",
+            method="POST",
+            route=f"/openai_passthrough/v1/{over_encoded}esponses",
+            user_api_key_dict=_user(),
+            prisma_client=_prisma_client(),
+        )
+    )
+
+    assert output == stream_bytes
+
+
+@pytest.mark.asyncio
 async def test_streamed_response_with_cr_only_frame_delimiters_is_still_owned_and_rewritten():
     """SSE also terminates lines with a lone CR; those frames must mint and rewrite too."""
     pc = _prisma_client()
@@ -731,6 +750,57 @@ class TestRewriteResponseIds:
         payload = decode(managed_id)
         assert payload is not None
         assert payload.raw_provider_id == "batch_abc"
+
+    @pytest.mark.asyncio
+    async def test_response_create_behind_a_dot_segment_the_provider_resolves_mints_id(self):
+        result = await rewrite_response_ids(
+            provider="openai",
+            method="POST",
+            route="/openai/v1/a%253Fb/%252e%252e/responses",
+            body={"id": "resp_abc", "object": "response"},
+            user_api_key_dict=_user_passthrough_managed(),
+            prisma_client=_prisma_client_passthrough_managed(),
+            managed_files_hook=_managed_files_hook(),
+        )
+        managed_id = result["id"]
+        assert isinstance(managed_id, str)
+        payload = decode(managed_id)
+        assert payload is not None
+        assert payload.raw_provider_id == "resp_abc"
+
+    @pytest.mark.asyncio
+    async def test_delete_behind_a_dropped_over_encoded_segment_is_answered_like_the_plain_route(self):
+        junk = reduce(lambda segment, _: quote(segment, safe=""), range(10), "%78")
+        result = await rewrite_response_ids(
+            provider="openai",
+            method="DELETE",
+            route=f"/openai/v1/files/{junk}/%252e%252e/file-abc",
+            body={"id": "file-abc", "object": "file", "deleted": True},
+            user_api_key_dict=_user_passthrough_managed(),
+            prisma_client=_prisma_client_passthrough_managed(),
+            managed_files_hook=_managed_files_hook(),
+        )
+        managed_id = result["id"]
+        assert isinstance(managed_id, str)
+        payload = decode(managed_id)
+        assert payload is not None
+        assert payload.raw_provider_id == "file-abc"
+        assert result["deleted"] is True
+
+    @pytest.mark.asyncio
+    async def test_provider_answer_on_a_route_that_never_finishes_decoding_reaches_the_caller(self):
+        over_encoded = reduce(lambda segment, _: quote(segment, safe=""), range(11), "%72")
+        body = {"error": {"message": "Invalid URL", "type": "invalid_request_error"}}
+        result = await rewrite_response_ids(
+            provider="openai",
+            method="POST",
+            route=f"/openai/v1/{over_encoded}esponses",
+            body=body,
+            user_api_key_dict=_user_passthrough_managed(),
+            prisma_client=_prisma_client_passthrough_managed(),
+            managed_files_hook=_managed_files_hook(),
+        )
+        assert result == body
 
     @pytest.mark.asyncio
     async def test_azure_response_create_mints_id(self):
@@ -1967,13 +2037,19 @@ class TestListPassthroughIdsFromDb:
             ("azure", "/azure/batches"),
         ],
     )
-    def test_is_passthrough_list_route_matches_an_azure_list_path_azure_serves(self, provider, route):
+    def test_is_passthrough_list_route_matches_another_azure_spelling_of_the_list_path(self, provider, route):
         assert is_passthrough_list_route(provider, "GET", route) is True
 
     @pytest.mark.parametrize("dropped", ["v1/files?{junk}", "v1/{junk}/../files"])
     def test_is_passthrough_list_route_ignores_an_over_encoded_part_the_upstream_url_drops(self, dropped):
         junk = reduce(lambda segment, _: quote(segment, safe=""), range(9), "%66")
         assert is_passthrough_list_route("openai", "GET", "/openai/" + dropped.format(junk=junk)) is True
+
+    @pytest.mark.parametrize("hidden", ["%255C", "%252F", "%253F", "%2523"])
+    @pytest.mark.parametrize("listed", ["files", "batches"])
+    def test_is_passthrough_list_route_reads_a_dot_segment_the_way_the_provider_resolves_it(self, hidden, listed):
+        route = f"/openai_passthrough/v1/a{hidden}b/%252e%252e/{listed}"
+        assert is_passthrough_list_route("openai", "GET", route) is True
 
     def test_is_passthrough_list_route_refuses_a_route_that_never_finishes_decoding(self):
         over_encoded = reduce(lambda segment, _: quote(segment, safe=""), range(9), "%66iles")

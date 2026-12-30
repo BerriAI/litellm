@@ -50,7 +50,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.url_utils import (
     OVER_ENCODED_URL_PATH_DETAIL,
     endpoint_url_path,
-    fully_decoded_url_path,
+    segment_decoded_url_path,
 )
 from litellm.llms.base_llm.managed_resources.isolation import (
     build_owner_filter,
@@ -279,7 +279,7 @@ _GATEWAY_ROUTE_PREFIX_RE: Final = re.compile(r"^/(?:openai_passthrough|openai|az
 _AZURE_OPENAI_SEGMENT_RE: Final = re.compile(r"^/openai(?=/|$)")
 
 
-def _canonical_path(route: str) -> str:
+def _canonical_path(route: str) -> str | None:
     """
     Normalise a passthrough route to a bare /v1/... path for map lookup.
 
@@ -290,14 +290,28 @@ def _canonical_path(route: str) -> str:
       /azure/openai/batches/batch_x  -> /v1/batches/batch_x
     """
     endpoint_path: Final = endpoint_url_path(_GATEWAY_ROUTE_PREFIX_RE.sub("", route, count=1))
-    decoded: Final = fully_decoded_url_path(posixpath.normpath("/" + endpoint_path.lstrip("/")))
+    decoded: Final = segment_decoded_url_path(posixpath.normpath("/" + endpoint_path.lstrip("/")))
     if decoded is None:
-        raise HTTPException(status_code=400, detail=OVER_ENCODED_URL_PATH_DETAIL)
+        return None
     path_only: Final = re.split("[?#]", decoded, maxsplit=1)[0].replace("\\", "/")
     normalized: Final = posixpath.normpath("/" + path_only.lstrip("/")).lower()
     stripped: Final = _AZURE_OPENAI_SEGMENT_RE.sub("", normalized) or "/"
     # Azure API paths don't include /v1/ — add it so they match the map keys.
     return stripped if stripped.startswith("/v1/") or stripped == "/" else "/v1" + stripped
+
+
+def _canonical_route(route: str) -> str | None:
+    from litellm.proxy.auth.auth_utils import normalize_request_route
+
+    canonical: Final = _canonical_path(route)
+    return None if canonical is None else normalize_request_route(canonical)
+
+
+def _canonical_route_or_400(route: str) -> str:
+    canonical: Final = _canonical_route(route)
+    if canonical is None:
+        raise HTTPException(status_code=400, detail=OVER_ENCODED_URL_PATH_DETAIL)
+    return canonical
 
 
 # ---------------------------------------------------------------------------
@@ -750,12 +764,10 @@ async def rewrite_response_ids(
     Returns a shallow-copy of *body* with swapped values when any field is
     rewritten.
     """
-    from litellm.proxy.auth.auth_utils import normalize_request_route
-
     # Strip passthrough prefix then normalize to get e.g. /v1/batches/{batch_id}
-    canonical: Final = normalize_request_route(_canonical_path(route))
-    field_specs: Final = BUILTIN_OUTPUT_ID_FIELD_MAP.get((provider, method, canonical))
-    if field_specs is None:
+    canonical: Final = _canonical_route(route)
+    field_specs: Final = None if canonical is None else BUILTIN_OUTPUT_ID_FIELD_MAP.get((provider, method, canonical))
+    if canonical is None or field_specs is None:
         verbose_proxy_logger.debug(
             "managed_id_rewriter: no output rewrite map for provider=%s method=%s route=%s",
             provider,
@@ -925,11 +937,9 @@ async def rewrite_streamed_response_ids(
 
     Streams for any other ``(provider, method, route)`` are relayed untouched.
     """
-    from litellm.proxy.auth.auth_utils import normalize_request_route
-
-    canonical: Final = normalize_request_route(_canonical_path(route))
-    field_specs: Final = BUILTIN_OUTPUT_ID_FIELD_MAP.get((provider, method, canonical), ())
-    if _STREAMED_RESPONSE_ID_SPEC not in field_specs:
+    canonical: Final = _canonical_route(route)
+    field_specs: Final = () if canonical is None else BUILTIN_OUTPUT_ID_FIELD_MAP.get((provider, method, canonical), ())
+    if canonical is None or _STREAMED_RESPONSE_ID_SPEC not in field_specs:
         async for chunk in stream:
             yield chunk
         return
@@ -959,10 +969,7 @@ def is_passthrough_list_route(provider: str, method: str, route: str) -> bool:
     from the DB (user-scoped) rather than forwarded upstream."""
     if method != "GET":
         return False
-    from litellm.proxy.auth.auth_utils import normalize_request_route
-
-    canonical: Final = normalize_request_route(_canonical_path(route))
-    return (provider, canonical) in _LIST_ROUTE_TABLE
+    return (provider, _canonical_route_or_400(route)) in _LIST_ROUTE_TABLE
 
 
 def _parse_file_object(file_object: JsonValue) -> JsonValue:
@@ -1161,10 +1168,7 @@ async def list_passthrough_ids_from_db(
     if prisma_client is None:
         return None
 
-    from litellm.proxy.auth.auth_utils import normalize_request_route
-
-    canonical: Final = normalize_request_route(_canonical_path(route))
-    resource_kind: Final = _LIST_ROUTE_TABLE.get((provider, canonical))
+    resource_kind: Final = _LIST_ROUTE_TABLE.get((provider, _canonical_route_or_400(route)))
     if resource_kind is None:
         return None
 
@@ -1245,8 +1249,6 @@ async def rewrite_path_ids(
     Walk URL path segments and resolve any passthrough managed IDs to raw
     provider IDs.  Returns *path* unchanged when no managed IDs are found.
     """
-    if fully_decoded_url_path(path) is None:
-        raise HTTPException(status_code=400, detail=OVER_ENCODED_URL_PATH_DETAIL)
     budget: Final = _RawIdGuardBudget()
     segments: Final = path.split("/")
     new_segments: Final[list[str]] = []

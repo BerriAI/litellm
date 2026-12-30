@@ -4238,68 +4238,6 @@ async def _run_pass_through_and_capture_wire_url(
 
 
 @pytest.mark.asyncio
-async def test_managed_passthrough_refuses_an_undecodable_route_before_the_provider_sees_it():
-    from functools import reduce
-    from urllib.parse import quote
-
-    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
-    from litellm.types.llms.custom_http import httpxSpecialProvider
-
-    recorded_requests = []
-
-    def transport_handler(upstream_request: httpx.Request) -> httpx.Response:
-        recorded_requests.append(upstream_request)
-        return httpx.Response(200, json={"id": "chatcmpl-1", "object": "chat.completion"})
-
-    real_handler = get_async_httpx_client(
-        llm_provider=httpxSpecialProvider.PassThroughEndpoint,
-        params={"timeout": resolve_pass_through_request_timeout(None)},
-    )
-    cache_dict = litellm.in_memory_llm_clients_cache.cache_dict
-    cache_key = next(key for key, cached in cache_dict.items() if cached is real_handler)
-    cache_dict[cache_key] = SimpleNamespace(client=httpx.AsyncClient(transport=httpx.MockTransport(transport_handler)))
-
-    over_encoded = reduce(lambda segment, _: quote(segment, safe=""), range(9), "%63hat")
-    mock_request = MagicMock(spec=Request)
-    mock_request.method = "POST"
-    mock_request.scope = {"path": f"/openai/v1/{over_encoded}/completions"}
-    mock_request.headers = Headers({"content-type": "application/json"})
-    mock_request.query_params = QueryParams("")
-    mock_request.state.iap_authenticated = False
-    mock_request.body = AsyncMock(return_value=b'{"model": "gpt-5.6", "messages": []}')
-
-    mock_proxy_logging = MagicMock()
-    mock_proxy_logging.pre_call_hook = AsyncMock(
-        side_effect=lambda user_api_key_dict, data, call_type, endpoint_type=None: data
-    )
-    mock_proxy_logging.post_call_failure_hook = AsyncMock()
-    mock_proxy_logging.post_call_response_headers_hook = AsyncMock(return_value={})
-    mock_proxy_logging.get_proxy_hook = MagicMock(
-        return_value=_FakeManagedFilesHook(SimpleNamespace(created_by="user-1", team_id=None))
-    )
-
-    try:
-        with (
-            patch("litellm.proxy.proxy_server.proxy_logging_obj", mock_proxy_logging),
-            patch("litellm.proxy.proxy_server.general_settings", {"passthrough_managed_object_ids": True}),
-            patch("litellm.proxy.proxy_server.prisma_client", None),
-            pytest.raises(ProxyException) as refused,
-        ):
-            await pass_through_request(
-                request=mock_request,
-                target=f"https://api.openai.com/v1/{quote(over_encoded, safe='%')}/completions",
-                custom_headers={},
-                user_api_key_dict=UserAPIKeyAuth(user_id="user-1"),
-                custom_llm_provider="openai",
-            )
-    finally:
-        cache_dict[cache_key] = real_handler
-
-    assert refused.value.code == "400"
-    assert recorded_requests == []
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("iap_authenticated", [False, True])
 async def test_passthrough_query_keeps_gateway_key_only_without_iap(monkeypatch, iap_authenticated):
     key = uuid.uuid4().hex
