@@ -1234,14 +1234,26 @@ class ToolPermissionGuardrail(CustomGuardrail):
                     False,
                     f"Missing value for path '{path}' required by rule '{rule.id}'",
                 )
-            if not all(compiled_pattern.fullmatch(str(value)) for value in values):
-                return (
-                    False,
-                    f"Value for path '{path}' does not match allowed pattern '{compiled_pattern.pattern}'"
-                    f" required by rule '{rule.id}' for tool '{tool_name or 'unknown_tool'}'",
-                )
+            if (failure := self._pattern_failure(path, compiled_pattern, values, rule.id, tool_name)) is not None:
+                return False, failure
 
         return True, None
+
+    @staticmethod
+    def _pattern_failure(
+        path: str, pattern: re.Pattern[str], values: Sequence[object], rule_id: str, tool_name: str | None
+    ) -> str | None:
+        failed_entry: Final = next(
+            (position for position, value in enumerate(values, start=1) if not pattern.fullmatch(str(value))),
+            None,
+        )
+        if failed_entry is None:
+            return None
+        subject: Final = f"Value {failed_entry} of {len(values)}" if len(values) > 1 else "Value"
+        return (
+            f"{subject} for path '{path}' does not match allowed pattern '{pattern.pattern}'"
+            f" required by rule '{rule_id}' for tool '{tool_name or 'unknown_tool'}'"
+        )
 
     def _get_permission_for_tool_call(
         self, tool_call: ChatCompletionMessageToolCall, judged_name: str | None = None
@@ -1253,7 +1265,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
 
         tool_identifier: Final = tool_name or tool_type or "unknown_tool"
 
-        last_pattern_failure_msg: str | None = None
+        allow_rule_failures: tuple[str, ...] = ()
 
         for rule in self.rules:
             matches, should_check_params = self._rule_matches_tool(
@@ -1287,7 +1299,8 @@ class ToolPermissionGuardrail(CustomGuardrail):
                     tool_name=tool_name,
                 )
                 if not patterns_match:
-                    last_pattern_failure_msg = failure_message
+                    if rule.decision == "allow" and failure_message:
+                        allow_rule_failures = (*allow_rule_failures, failure_message)
                     continue
 
             is_allowed = rule.decision == "allow"
@@ -1300,8 +1313,8 @@ class ToolPermissionGuardrail(CustomGuardrail):
 
         is_allowed = self.default_action == "allow"
         default_message = (
-            last_pattern_failure_msg
-            if (last_pattern_failure_msg and not is_allowed)
+            "; ".join(allow_rule_failures)
+            if (allow_rule_failures and not is_allowed)
             else f"Tool '{tool_identifier}' {'allowed' if is_allowed else 'denied'} by default action"
         )
         message = self.render_violation_message(

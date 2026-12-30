@@ -453,65 +453,124 @@ class TestToolPermissionGuardrail:
         assert "berri" in choice.message.content
 
     @staticmethod
-    def _shell_allowlist_guardrail(on_disallowed_action: Literal["block", "rewrite"]) -> ToolPermissionGuardrail:
+    def _post_call_guardrail(
+        rules: list[dict[str, object]], on_disallowed_action: Literal["block", "rewrite"] = "block"
+    ) -> ToolPermissionGuardrail:
         return ToolPermissionGuardrail(
-            guardrail_name="shell-guardrail",
-            rules=[
-                {
-                    "id": "ls_only",
-                    "tool_name": "run_shell",
-                    "decision": "allow",
-                    "allowed_param_patterns": {"command": r"^ls( .*)?$"},
-                }
-            ],
+            guardrail_name="pattern-guardrail",
+            rules=rules,
             default_action="deny",
             on_disallowed_action=on_disallowed_action,
             event_hook=GuardrailEventHooks.post_call,
         )
 
     @staticmethod
-    def _denied_shell_response(command: str) -> ModelResponse:
+    def _tool_call_response(name: str, arguments: dict[str, object]) -> ModelResponse:
         tool_call: Final = {
-            "id": "call_shell",
-            "function": {"name": "run_shell", "arguments": json.dumps({"command": command})},
+            "id": "call_pattern",
+            "function": {"name": name, "arguments": json.dumps(arguments)},
             "type": "function",
         }
         return ModelResponse(choices=[Choices(message={"tool_calls": [tool_call]})])
 
-    @pytest.mark.asyncio
-    async def test_param_pattern_block_names_path_rule_and_tool_without_the_denied_value(self):
-        guardrail: Final = self._shell_allowlist_guardrail("block")
-        denied_command: Final = "cat /etc/shadow"
-
+    @staticmethod
+    async def _blocked_message(guardrail: ToolPermissionGuardrail, response: ModelResponse) -> str:
         with pytest.raises(GuardrailRaisedException) as raised:
             await guardrail.async_post_call_success_hook(
-                data={"guardrails": ["shell-guardrail"]},
-                user_api_key_dict=UserAPIKeyAuth(),
-                response=self._denied_shell_response(denied_command),
+                data={"guardrails": ["pattern-guardrail"]}, user_api_key_dict=UserAPIKeyAuth(), response=response
             )
+        return str(raised.value)
 
-        message: Final = str(raised.value)
-        assert denied_command not in message
+    @staticmethod
+    def _quotes_any_part_of(value: str, text: str) -> bool:
+        return any(value[start : start + 4] in text for start in range(len(value) - 3))
+
+    _LS_ONLY: Final = {
+        "id": "ls_only",
+        "tool_name": "run_shell",
+        "decision": "allow",
+        "allowed_param_patterns": {"command": r"^ls( .*)?$"},
+    }
+
+    @pytest.mark.asyncio
+    async def test_param_pattern_block_names_path_rule_and_tool_without_any_part_of_the_value(self):
+        denied_command: Final = "cat /etc/shadow"
+
+        message: Final = await self._blocked_message(
+            self._post_call_guardrail([self._LS_ONLY]),
+            self._tool_call_response("run_shell", {"command": denied_command}),
+        )
+
+        assert not self._quotes_any_part_of(denied_command, message)
         assert all(part in message for part in ("'command'", "'ls_only'", "'run_shell'"))
 
     @pytest.mark.asyncio
-    async def test_param_pattern_rewrite_names_path_rule_and_tool_without_the_denied_value(self):
-        guardrail: Final = self._shell_allowlist_guardrail("rewrite")
+    async def test_param_pattern_rewrite_names_path_rule_and_tool_without_any_part_of_the_value(self):
         denied_command: Final = "cat /etc/shadow"
-        response: Final = self._denied_shell_response(denied_command)
+        response: Final = self._tool_call_response("run_shell", {"command": denied_command})
 
-        await guardrail.async_post_call_success_hook(
-            data={"guardrails": ["shell-guardrail"]},
-            user_api_key_dict=UserAPIKeyAuth(),
-            response=response,
+        await self._post_call_guardrail([self._LS_ONLY], "rewrite").async_post_call_success_hook(
+            data={"guardrails": ["pattern-guardrail"]}, user_api_key_dict=UserAPIKeyAuth(), response=response
         )
 
         choice: Final = response.choices[0]
         assert isinstance(choice, Choices)
         assert not choice.message.tool_calls
         assert isinstance(choice.message.content, str)
-        assert denied_command not in choice.message.content
+        assert not self._quotes_any_part_of(denied_command, choice.message.content)
         assert all(part in choice.message.content for part in ("'command'", "'ls_only'", "'run_shell'"))
+
+    @pytest.mark.asyncio
+    async def test_param_pattern_denial_names_every_allow_rule_the_value_fails(self):
+        pwd_only: Final = {
+            "id": "pwd_only",
+            "tool_name": "run_shell",
+            "decision": "allow",
+            "allowed_param_patterns": {"command": r"^pwd$"},
+        }
+
+        message: Final = await self._blocked_message(
+            self._post_call_guardrail([self._LS_ONLY, pwd_only]),
+            self._tool_call_response("run_shell", {"command": "cat /etc/shadow"}),
+        )
+
+        assert all(part in message for part in ("'ls_only'", "'^ls( .*)?$'", "'pwd_only'", "'^pwd$'"))
+
+    @pytest.mark.asyncio
+    async def test_param_pattern_denial_never_offers_a_deny_rules_pattern_as_the_allowed_shape(self):
+        no_rm: Final = {
+            "id": "no_rm",
+            "tool_name": "run_shell",
+            "decision": "deny",
+            "allowed_param_patterns": {"command": r"^rm .*$"},
+        }
+
+        message: Final = await self._blocked_message(
+            self._post_call_guardrail([no_rm]),
+            self._tool_call_response("run_shell", {"command": "cat /etc/shadow"}),
+        )
+
+        assert "'no_rm'" not in message
+        assert "^rm .*$" not in message
+        assert "'run_shell' denied by default action" in message
+
+    @pytest.mark.asyncio
+    async def test_param_pattern_denial_names_which_list_entry_failed_without_its_value(self):
+        internal_mail: Final = {
+            "id": "internal_mail",
+            "tool_name": "send_email",
+            "decision": "allow",
+            "allowed_param_patterns": {"to[]": r"^.+@berri\.ai$"},
+        }
+        outsider: Final = "outsider@example.com"
+
+        message: Final = await self._blocked_message(
+            self._post_call_guardrail([internal_mail]),
+            self._tool_call_response("send_email", {"to": ["a@berri.ai", outsider, "c@berri.ai"]}),
+        )
+
+        assert "Value 2 of 3 for path 'to[]'" in message
+        assert not self._quotes_any_part_of(outsider, message)
 
     @pytest.mark.asyncio
     async def test_rewrite_denies_only_the_choice_whose_call_is_denied_when_choices_share_a_call_id(self):
