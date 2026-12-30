@@ -1990,8 +1990,9 @@ def _iter_pinned_field_paths(request_body: Mapping[str, object]) -> Iterator[str
 
 
 def _caller_fallback_target_bodies(request_body: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
-    user_config: Final = _coerce_metadata_to_dict(request_body.get("user_config")) or MappingProxyType({})
-    values: Final = chain(_iter_fallback_field_values(request_body), map(user_config.get, _USER_CONFIG_FALLBACK_FIELDS))
+    user_config: Final = _coerce_metadata_to_dict(request_body.get("user_config"))
+    user_config_values: Final = () if user_config is None else map(user_config.get, _USER_CONFIG_FALLBACK_FIELDS)
+    values: Final = chain(_iter_fallback_field_values(request_body), user_config_values)
     targets: Final = chain.from_iterable(_iter_fallback_targets(value, 0, reject_too_deep=False) for value in values)
     return (target for target in targets if isinstance(target, Mapping))
 
