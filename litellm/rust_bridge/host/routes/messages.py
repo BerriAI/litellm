@@ -91,18 +91,14 @@ from litellm.llms.anthropic.messages.native.handler import (
 )
 from litellm.llms.anthropic.messages.native.handler import (
     _BridgeTarget,  # pyright: ignore[reportPrivateUsage]  # the handler's own bridge target
-)
-from litellm.llms.anthropic.messages.native.handler import (
-    _native_messages_config as native_messages_config,  # pyright: ignore[reportPrivateUsage]  # the handler's own config lookup
+    native_messages_config,
+    with_deployment_output_effort,
 )
 from litellm.llms.anthropic.messages.native.handler import (
     _resolve_requested_provider as _requested_provider,  # pyright: ignore[reportPrivateUsage]  # the handler's own provider resolution
 )
 from litellm.llms.anthropic.messages.native.handler import (
     _sets_own_entra_credential as _own_entra_credential,  # pyright: ignore[reportPrivateUsage]  # the handler's own credential check
-)
-from litellm.llms.anthropic.messages.native.handler import (
-    _with_deployment_output_effort as _deployment_output_effort,  # pyright: ignore[reportPrivateUsage]  # the handler's own effort rounding
 )
 from litellm.llms.anthropic.messages.native.interceptors import MessagesInterceptor, get_messages_interceptors
 from litellm.llms.anthropic.messages.native.utils import (
@@ -134,8 +130,11 @@ from litellm.llms.bedrock.common_utils import (
 )
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
+    credential_header_values,
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # its params dict is untyped
     get_ssl_configuration,
+    mask_echoed_credentials,
+    mask_sensitive_info,
 )
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import (
@@ -446,7 +445,7 @@ def _with_deployment_effort(params: Mapping[str, object], request: Mapping[str, 
         )
     except litellm.BadRequestError:
         return params
-    return _deployment_output_effort(
+    return with_deployment_output_effort(
         params,
         model=model,
         custom_llm_provider=provider,
@@ -1204,10 +1203,11 @@ def _upstream_failure(
         headers: Final = _UPSTREAM_HEADERS.validate_python(getattr(error, "headers", None))
     except ValidationError:
         return None
+    masked: Final = mask_echoed_credentials(mask_sensitive_info(text), _sent_credentials(request))
     if not headers:
-        return status, text, headers
-    # Python's `MaskedHTTPStatusError` rebuilds the response from its decoded body without the
-    # wire's content-encoding and content-length, so httpx states a length only for a non-empty body.
+        return status, masked, headers
+    # Python's `MaskedHTTPStatusError` drops the wire's content-encoding and states the decoded body's
+    # length before masking, which httpx states only for a non-empty body.
     rebuilt: Final = httpx.Response(
         status,
         content=text.encode(),
@@ -1215,7 +1215,16 @@ def _upstream_failure(
             (name, value) for name, value in headers if name.lower() not in ("content-encoding", "content-length")
         ],
     )
-    return status, text, tuple(rebuilt.headers.items())
+    return status, masked, tuple(rebuilt.headers.items())
+
+
+def _sent_credentials(request: Mapping[str, object]) -> tuple[str, ...]:
+    api_key: Final = optional_str(request.get("api_key"))
+    return (
+        *(() if api_key is None else (api_key,)),
+        *credential_header_values(as_str_mapping(request.get("headers"))),
+        *credential_header_values(as_str_mapping(request.get("extra_headers"))),
+    )
 
 
 def _provider_error(
@@ -1863,8 +1872,9 @@ def _gateway(
             "custom_llm_provider": resolved_provider,
         }
         logging_obj.model_call_details.setdefault("litellm_params", {})[CallTypes.aanthropic_messages.value] = is_async
-        if kwargs.get("_websearch_interception_converted_stream", False):
-            logging_obj.model_call_details["websearch_interception_converted_stream"] = True
+        logging_obj.model_call_details["websearch_interception_converted_stream"] = bool(
+            kwargs.get(WEBSEARCH_CONVERTED_STREAM_KEY, False)
+        )
     bridge: Final = _bridged(
         _BridgeTarget(model=model, api_key=api_key, api_base=api_base),
         _BridgeTarget(
@@ -2273,8 +2283,9 @@ def record_agentic_loop(request: Mapping[str, object], custom_llm_provider: str)
         "model": request["model"],
         "custom_llm_provider": custom_llm_provider,
     }
-    if request.get(WEBSEARCH_CONVERTED_STREAM_KEY, False):
-        logger.model_call_details["websearch_interception_converted_stream"] = True
+    logger.model_call_details["websearch_interception_converted_stream"] = bool(
+        request.get(WEBSEARCH_CONVERTED_STREAM_KEY, False)
+    )
 
 
 @dataclass(frozen=True, slots=True)

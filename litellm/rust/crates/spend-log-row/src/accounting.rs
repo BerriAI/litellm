@@ -242,6 +242,7 @@ impl SpendLogRow {
             ("call_type", text(&self.call_type)),
             ("api_key", text(&self.api_key)),
             ("startTime", text(&self.start_time)),
+            ("endTime", text(&self.end_time)),
             ("model", text(&self.model)),
             ("user", text(&self.user)),
             ("team_id", resolved(&ledger.team_id, &self.team_id)),
