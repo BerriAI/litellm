@@ -144,16 +144,23 @@ def _unstamped(entry: object) -> object:
     return entry
 
 
+def _unstamped_by_id(entries: Iterable[object]) -> dict[int, object]:
+    """Each entry unstamped once, so an entry listed in several buckets stays one object and compares by identity."""
+    return {id(entry): _unstamped(entry) for entry in entries}
+
+
 def distinct_guardrail_entries(entries: Sequence[_EntryT]) -> tuple[_EntryT, ...]:
     """``entries`` with each guardrail run once, keeping its first entry."""
-    runs: Final = tuple(map(_unstamped, entries))
+    unstamped: Final = _unstamped_by_id(entries)
+    runs: Final = tuple(unstamped[id(entry)] for entry in entries)
     return tuple(entry for index, entry in enumerate(entries) if runs[index] not in runs[:index])
 
 
-def new_guardrail_entries(known: Sequence[object], entries: Iterable[_EntryT]) -> tuple[_EntryT, ...]:
+def new_guardrail_entries(known: Sequence[object], entries: Sequence[_EntryT]) -> tuple[_EntryT, ...]:
     """The entries whose guardrail run ``known`` does not hold."""
-    runs: Final = tuple(map(_unstamped, known))
-    return tuple(entry for entry in entries if _unstamped(entry) not in runs)
+    unstamped: Final = _unstamped_by_id(chain(known, entries))
+    runs: Final = tuple(unstamped[id(entry)] for entry in known)
+    return tuple(entry for entry in entries if unstamped[id(entry)] not in runs)
 
 
 def unstamped_copy_index(entries: Sequence[object], entry: object) -> int | None:
