@@ -639,28 +639,55 @@ def _aliases_of(llm_router: "Router", user_api_key_dict: "UserAPIKeyAuth") -> Ma
     )
 
 
-def _list_the_caller_is_held_to(llm_router: "Router", user_api_key_dict: "UserAPIKeyAuth") -> tuple[str, ...]:
+def _expanded(llm_router: "Router", team_id: str | None, models: Sequence[str]) -> tuple[str, ...]:
     from litellm.proxy._types import SpecialModelNames
     from litellm.proxy.auth.model_checks import get_team_models
 
-    key_allowlist: Final = _key_model_allowlist(llm_router, user_api_key_dict)
-    if key_allowlist:
-        return key_allowlist
-    team_models: Final = tuple(user_api_key_dict.team_models or ())
-    team_allows_every_model: Final = not team_models or bool(
-        frozenset(team_models) & {SpecialModelNames.all_proxy_models.value, "*"}
-    )
-    if team_allows_every_model or user_api_key_dict.access_group_ids:
+    if not models or frozenset(models) & {SpecialModelNames.all_proxy_models.value, "*"}:
         return ()
     registry: Final = llm_router.registry()
     return tuple(
         get_team_models(
-            team_models=list(team_models),
-            proxy_model_list=registry.names(team_id=user_api_key_dict.team_id),
+            team_models=list(models),
+            proxy_model_list=registry.names(team_id=team_id),
             model_access_groups=registry.access_groups(),
             include_model_access_groups=True,
         )
     )
+
+
+async def _personal_key_owner_models(user_api_key_dict: "UserAPIKeyAuth") -> tuple[str, ...]:
+    from litellm.proxy.auth.auth_checks import get_user_object
+    from litellm.proxy.auth.resolvers.grants import RestrictedModelGrant, read_user_model_grant
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    if user_api_key_dict.team_id is not None or user_api_key_dict.user_id is None:
+        return ()
+    try:
+        owner: Final = await get_user_object(
+            user_id=user_api_key_dict.user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            user_id_upsert=False,
+            parent_otel_span=user_api_key_dict.parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    except Exception:  # noqa: BLE001  # an unreadable owner only skips the narrowing, the full check still runs
+        return ()
+    grant: Final = read_user_model_grant(owner)
+    return grant.models if isinstance(grant, RestrictedModelGrant) else ()
+
+
+async def _list_the_caller_is_held_to(llm_router: "Router", user_api_key_dict: "UserAPIKeyAuth") -> tuple[str, ...]:
+    if user_api_key_dict.dashboard_session_origin is not None or user_api_key_dict.access_group_ids:
+        return ()
+    key_allowlist: Final = _key_model_allowlist(llm_router, user_api_key_dict)
+    if key_allowlist:
+        return key_allowlist
+    team_list: Final = _expanded(llm_router, user_api_key_dict.team_id, tuple(user_api_key_dict.team_models or ()))
+    if team_list:
+        return team_list
+    return _expanded(llm_router, None, await _personal_key_owner_models(user_api_key_dict))
 
 
 def _names_the_caller_may_reach(
@@ -692,6 +719,8 @@ async def provider_credentials_the_caller_may_use(
     aliases: Final = _aliases_of(llm_router, user_api_key_dict)
 
     async def caller_may_use_by(name: str) -> bool:
+        if "*" not in name:
+            return await is_model_allowed_for_key(name, user_api_key_dict, llm_router)
         model: Final = await model_the_caller_may_use_team_deployment_by(
             name, custom_llm_provider, llm_router, user_api_key_dict
         )
@@ -707,7 +736,7 @@ async def provider_credentials_the_caller_may_use(
     team_id: Final = user_api_key_dict.team_id
     candidate_names: Final = _names_the_caller_may_reach(
         tuple(dict.fromkeys(registry.names(team_id=team_id))),
-        _list_the_caller_is_held_to(llm_router, user_api_key_dict),
+        await _list_the_caller_is_held_to(llm_router, user_api_key_dict),
         aliases,
     )
     provider_deployments: Final = tuple(
