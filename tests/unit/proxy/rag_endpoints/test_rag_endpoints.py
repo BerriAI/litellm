@@ -1366,12 +1366,25 @@ def test_rag_query_answers_an_s3_image_in_a_listed_bucket(
     assert search.call_count == 1
 
 
+_GEMINI_FILE_URI: Final = "https://generativelanguage.googleapis.com/v1beta/files/owned-file"
+
+
 def _managed_files_hook_with_a_file_created_by(created_by: str) -> object:
     from litellm_enterprise.proxy.hooks.managed_files import _PROXY_LiteLLMManagedFiles
 
     prisma_client: Final = MagicMock()
     prisma_client.db.litellm_managedfiletable.find_first = AsyncMock(
         return_value=MagicMock(created_by=created_by, team_id=None)
+    )
+    prisma_client.db.litellm_managedfiletable.find_many = AsyncMock(
+        return_value=[
+            MagicMock(
+                created_by=created_by,
+                team_id=None,
+                unified_file_id="unified-row",
+                flat_model_file_ids=[_GEMINI_FILE_URI],
+            )
+        ]
     )
     return _PROXY_LiteLLMManagedFiles(internal_usage_cache=DualCache(), prisma_client=prisma_client)
 
@@ -1384,6 +1397,7 @@ def _rag_query_naming_a_managed_file(
     stream: bool,
     earlier_messages: Sequence[object] = (),
     later_messages: Sequence[object] = (),
+    file_id: str | None = None,
 ) -> tuple[httpx.Response, respx.Route]:
     search: Final = respx_mock.post(f"{_TEAM_OPENAI_BASE}/vector_stores/provider-native-store/search").respond(
         json=_OPENAI_SEARCH_PAGE
@@ -1402,7 +1416,7 @@ def _rag_query_naming_a_managed_file(
                         "role": "user",
                         "content": [
                             {"type": "text", "text": "hello"},
-                            {"type": "file", "file": {"file_id": _managed_file_id("file-owned")}},
+                            {"type": "file", "file": {"file_id": file_id or _managed_file_id("file-owned")}},
                         ],
                     },
                     *later_messages,
@@ -1442,6 +1456,19 @@ def test_rag_query_refuses_a_managed_file_another_user_created_with_the_chat_err
     error: Final = response.json()["error"]
     assert error["code"] == "403"
     assert error["message"].startswith("User test_team_user does not have access to the file ")
+    assert search.call_count == 0
+
+
+@pytest.mark.usefixtures("httpx_transport")
+def test_rag_query_refuses_a_gemini_file_uri_another_user_uploaded(
+    client_team_a: TestClient, respx_mock: respx.MockRouter
+) -> None:
+    response, search = _rag_query_naming_a_managed_file(
+        client_team_a, respx_mock, file_created_by="another-user", stream=False, file_id=_GEMINI_FILE_URI
+    )
+
+    assert response.status_code == 403, response.text
+    assert response.json()["error"]["message"] == f"User test_team_user does not have access to the file {_GEMINI_FILE_URI}"
     assert search.call_count == 0
 
 
