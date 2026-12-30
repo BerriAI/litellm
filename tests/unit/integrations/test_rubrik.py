@@ -1716,6 +1716,36 @@ class TestSuccessEventBlockedSkip:
         assert len(handler.log_queue) == 0
 
 
+@pytest.mark.asyncio
+class TestFailureEventBlockedSkip:
+    async def test_a_block_rubrik_raised_is_not_logged_again_as_a_failure(self, handler):
+        handler.moderation_client = _mock_service_response(
+            {"choices": [{"message": {"role": "assistant", "content": "Blocked."}}]}
+        )
+        logging_obj = Mock()
+        logging_obj.model_call_details = {
+            "litellm_call_id": "blocked-call-456",
+            "standard_logging_object": {
+                "messages": [{"role": "user", "content": "bad prompt"}],
+                "response": "Blocked.",
+            },
+        }
+        with pytest.raises(ModifyResponseException):
+            await handler.apply_guardrail(
+                inputs={"structured_messages": [{"role": "user", "content": "bad prompt"}]},
+                request_data={},
+                input_type="request",
+                logging_obj=logging_obj,
+            )
+        queued_by_the_block = len(handler.log_queue)
+
+        await handler.async_log_failure_event(
+            kwargs=logging_obj.model_call_details, response_obj=None, start_time=None, end_time=None
+        )
+
+        assert len(handler.log_queue) == queued_by_the_block
+
+
 # -- async_post_call_failure_hook ---------------------------------------------
 
 

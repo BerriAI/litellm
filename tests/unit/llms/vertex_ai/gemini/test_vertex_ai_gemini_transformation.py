@@ -621,6 +621,15 @@ def test_an_image_that_is_neither_a_link_nor_a_data_url_is_a_bad_request() -> No
     assert url not in str(raised.value)
 
 
+def test_a_file_gemini_cannot_read_asks_for_its_format() -> None:
+    content: Final[list[object]] = [{"type": "text", "text": "hi"}, {"type": "file", "file": {"file_id": "file-abc"}}]
+    messages: Final = cast(list[AllMessageValues], [{"role": "user", "content": content}])
+    hint: Final = "Unable to determine mime type for file: file-abc, set this explicitly using message[0].content[1]"
+
+    with pytest.raises(litellm.BadRequestError, match=re.escape(hint)):
+        gemini_convert_messages_with_history(messages, model="gemini-3.8-flash", custom_llm_provider="gemini")
+
+
 def test_original_detail_respects_a_model_without_per_part_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
     model: Final = "gemini-4-argon"
     monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {"supports_part_media_resolution": False})

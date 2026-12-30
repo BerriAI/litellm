@@ -1195,6 +1195,21 @@ def _assistant_text_and_image_parts(
     return parts
 
 
+def _undetermined_file_mime_type(
+    content: Mapping[str, object], exc: Exception, model: str | None, message_index: int, content_index: int | None
+) -> BadRequestError:
+    file_fields: Final = as_str_mapping(content.get("file")) or {}
+    return BadRequestError(
+        message=(
+            f"Unable to determine mime type for file: {file_fields.get('file_id') or 'provided data'}, "
+            f"set this explicitly using message[{message_index}].content[{content_index}].file.format "
+            f"(or file.mime_type/content_type). Original error: {exc}"
+        ),
+        model=model,
+        llm_provider="vertex_ai",
+    )
+
+
 def _gemini_history_media_part(
     content: Mapping[str, object],
     model: str | None,
@@ -1259,28 +1274,21 @@ def _gemini_history_media_part(
         part: Final = encode_gemini_media_source(
             sent_source, model, vertex_project, vertex_credentials, custom_llm_provider=custom_llm_provider
         )
-    except litellm.ImageFetchError:
-        if content.get("type") != "video_url":
+    except litellm.ImageFetchError as exc:
+        if content.get("type") == "video_url":
+            skip_unfetched_media(
+                content, location="a message", model=model, custom_llm_provider=provider, drop_params=drop_params
+            )
+            return None
+        if message_index is None or content.get("type") != "file":
             raise
-        skip_unfetched_media(
-            content, location="a message", model=model, custom_llm_provider=provider, drop_params=drop_params
-        )
-        return None
+        raise _undetermined_file_mime_type(content, exc, model, message_index, content_index) from exc
     except litellm.BadRequestError:
         raise
     except Exception as exc:
         if message_index is None or content.get("type") != "file":
             raise
-        file_fields: Final = as_str_mapping(content.get("file")) or {}
-        raise litellm.BadRequestError(
-            message=(
-                f"Unable to determine mime type for file: {file_fields.get('file_id') or 'provided data'}, "
-                f"set this explicitly using message[{message_index}].content[{content_index}].file.format "
-                f"(or file.mime_type/content_type). Original error: {exc}"
-            ),
-            model=model,
-            llm_provider="vertex_ai",
-        ) from exc
+        raise _undetermined_file_mime_type(content, exc, model, message_index, content_index) from exc
     return checked_gemini_video_part(content, part, model=model, custom_llm_provider=provider, drop_params=drop_params)
 
 

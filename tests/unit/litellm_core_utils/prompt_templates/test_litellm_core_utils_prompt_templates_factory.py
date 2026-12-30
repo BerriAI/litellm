@@ -8523,9 +8523,11 @@ def test_text_before_the_data_scheme_is_not_read_as_an_image():
     [
         pytest.param("DATA:IMAGE/PNG;BASE64,aW1hZ2U=", id="whole-header-in-capitals"),
         pytest.param(" data:image/png;base64,aW1hZ2U=", id="leading-space"),
+        pytest.param("data:image/png;base64;x=y,aW1hZ2U=", id="base64-flag-before-another-parameter"),
+        pytest.param("data:image/png; base64,aW1hZ2U=", id="space-before-the-base64-flag"),
     ],
 )
-def test_bedrock_reads_a_data_url_in_any_case_or_after_leading_spaces(url):
+def test_bedrock_reads_every_data_url_form_the_guardrail_scans(url):
     block = BedrockImageProcessor.process_image_sync(url)
 
     assert block == {"image": {"source": {"bytes": "aW1hZ2U="}, "format": "png"}}

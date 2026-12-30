@@ -581,6 +581,8 @@ def test_png_bytes_under_another_image_type_are_sent_to_bedrock(data: dict, call
         pytest.param(f" data:image/png;base64,{PNG_B64}", id="leading-space"),
         pytest.param(f"\tdata:image/png;base64,{PNG_B64}", id="leading-tab"),
         pytest.param(f"DATA:IMAGE/PNG;BASE64,{PNG_B64}", id="whole-header-in-capitals"),
+        pytest.param(f"data:image/png;base64;x=y,{PNG_B64}", id="base64-flag-before-another-parameter"),
+        pytest.param(f"data:image/png; base64,{PNG_B64}", id="space-before-the-base64-flag"),
     ],
 )
 def test_a_data_url_the_chat_parser_reads_is_sent_to_bedrock(url: str) -> None:
