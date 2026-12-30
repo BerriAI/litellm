@@ -116,6 +116,10 @@ class OutboundDNSResolutionError(SSRFError):
     """Raised when a DNS lookup fails to produce a usable address."""
 
 
+def is_web_url(value: str) -> bool:
+    return value[:8].lower().startswith(("https://", "http://"))
+
+
 def is_https_url_with_host(url: str) -> bool:
     try:
         parsed_url: Final = urlsplit(url)

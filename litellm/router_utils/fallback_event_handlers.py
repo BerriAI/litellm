@@ -314,10 +314,12 @@ PROVIDER_SCOPED_RESOURCE_FUNCTION_NAMES: Final = frozenset(
     }
 )
 PROVIDER_SCOPED_CREATION_FUNCTION_NAMES: Final = frozenset({"_acreate_file"})
+_SYNC_NON_IDEMPOTENT_CREATES: Final = frozenset(create.removeprefix("a") for create in NON_IDEMPOTENT_CREATES)
 
 
 def is_create_that_may_already_exist(endpoint: str, error: BaseException) -> bool:
-    return endpoint in NON_IDEMPOTENT_CREATES and create_may_already_exist(error)
+    creates: Final = endpoint in NON_IDEMPOTENT_CREATES or endpoint in _SYNC_NON_IDEMPOTENT_CREATES
+    return creates and create_may_already_exist(error)
 
 
 def log_create_not_resent(model_group: str | None) -> None:

@@ -5,6 +5,7 @@ Unit Tests for the max parallel request limiter v3 for the proxy
 import asyncio
 import base64
 import logging
+import random
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
@@ -1579,6 +1580,138 @@ async def test_embedding_media_no_deployment_prices_refunds_its_tpm_reservation_
     )
 
     assert counted == 0
+
+
+def _png_data_uri(width: int, height: int, padding_bytes: int = 0) -> str:
+    header: Final = (
+        b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + width.to_bytes(4, "big") + height.to_bytes(4, "big")
+    )
+    padding: Final = random.Random(padding_bytes).randbytes(padding_bytes)
+    return "data:image/png;base64," + base64.b64encode(header + b"\x08\x06\x00\x00\x00" + padding).decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["jina_ai/jina-clip-v2", "jina_ai/jina-embeddings-v5-omni-nano"])
+@pytest.mark.parametrize(
+    "image_input",
+    [
+        _png_data_uri(2048, 1536),
+        {"image": _png_data_uri(2048, 1536)},
+        {"image": _png_data_uri(2048, 1536).split(",", 1)[1]},
+    ],
+    ids=["data_uri", "object_data_uri", "object_raw_base64"],
+)
+async def test_an_image_a_jina_model_bills_by_its_pixels_is_refused_past_the_key_tpm_limit(
+    monkeypatch: pytest.MonkeyPatch, model: str, image_input: object
+) -> None:
+    monkeypatch.delenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", raising=False)
+    cache: Final = DualCache()
+    handler: Final = NativeLimiter(
+        internal_usage_cache=InternalUsageCache(cache), media_model_resolver=lambda _model, _team_id: (model,)
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("jina-image-key"), tpm_limit=1_000),
+            cache=cache,
+            data={"model": "jina-image", "input": [image_input]},
+            call_type="aembedding",
+        )
+
+    assert exc_info.value.status_code == 429
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "hosted_vllm/litellm-unmapped-text-embedder",
+        "openrouter/litellm-unmapped-text-embedder",
+        "litellm_proxy/litellm-unmapped-text-embedder",
+    ],
+)
+async def test_a_data_uri_to_an_embedding_model_the_cost_map_lacks_is_refused_past_the_key_tpm_limit_as_text(
+    monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    monkeypatch.delenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", raising=False)
+    cache: Final = DualCache()
+    handler: Final = NativeLimiter(
+        internal_usage_cache=InternalUsageCache(cache), media_model_resolver=lambda _model, _team_id: (backend,)
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token(f"unmapped-{backend}"), tpm_limit=1_000),
+            cache=cache,
+            data={"model": "unmapped-embedder", "input": [_png_data_uri(40, 40, 4_800)]},
+            call_type="aembedding",
+        )
+
+    assert exc_info.value.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_a_data_uri_empiriolabs_reads_as_a_plain_string_is_refused_past_the_key_tpm_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", raising=False)
+    empiriolabs_model: Final = next(
+        name
+        for name, info in litellm.model_cost.items()
+        if info.get("litellm_provider") == "empiriolabs" and info.get("supports_embedding_image_input")
+    )
+    cache: Final = DualCache()
+    handler: Final = NativeLimiter(
+        internal_usage_cache=InternalUsageCache(cache),
+        media_model_resolver=lambda _model, _team_id: (empiriolabs_model,),
+    )
+
+    # EmpirioLabs billed skylark-embedding-vision 41,143 text tokens for a 512x512 JPEG data URI string (2026-12-15)
+    with pytest.raises(HTTPException) as exc_info:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("empiriolabs-string-key"), tpm_limit=10_000),
+            cache=cache,
+            data={"model": "empiriolabs-image", "input": [_png_data_uri(512, 512, 60_000)]},
+            call_type="aembedding",
+        )
+
+    assert exc_info.value.status_code == 429
+
+
+async def _oci_image_embedding_refused_past_the_key_tpm_limit(request_fields: Mapping[str, object]) -> bool:
+    oci_model: Final = next(
+        name if name.startswith("oci/") else f"oci/{name}"
+        for name, info in litellm.model_cost.items()
+        if info.get("litellm_provider") == "oci" and info.get("supports_embedding_image_input")
+    )
+    cache: Final = DualCache()
+    handler: Final = NativeLimiter(
+        internal_usage_cache=InternalUsageCache(cache), media_model_resolver=lambda _model, _team_id: (oci_model,)
+    )
+    try:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("oci-image-key"), tpm_limit=1_000),
+            cache=cache,
+            data={"model": "oci-image", "input": [_png_data_uri(512, 512, 60_000)], **request_fields},
+            call_type="aembedding",
+        )
+    except HTTPException as refusal:
+        return refusal.status_code == 429
+    return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_fields", "refused"),
+    [({"input_type": "image"}, False), ({"inputType": "image"}, True)],
+    ids=["input_type", "camel_case_input_type"],
+)
+async def test_an_oci_image_embedding_is_sized_for_the_key_tpm_limit_as_the_input_type_oci_receives(
+    monkeypatch: pytest.MonkeyPatch, request_fields: Mapping[str, object], refused: bool
+) -> None:
+    monkeypatch.delenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", raising=False)
+
+    assert await _oci_image_embedding_refused_past_the_key_tpm_limit(request_fields) is refused
 
 
 @pytest.mark.asyncio

@@ -3,13 +3,19 @@ Tests for separate ITPM/OTPM deployment rate limits (enforce_model_rate_limits).
 """
 
 import asyncio
+import base64
 import contextvars
+import io
+import random
+import threading
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Final, Literal
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -18,11 +24,13 @@ from starlette.websockets import WebSocket
 
 import litellm
 from litellm import Router
-from litellm.constants import NO_MAX_TOKENS_TPM_RESERVATION_FRACTION
+from litellm.constants import NO_MAX_TOKENS_TPM_RESERVATION_FRACTION, TOKEN_COUNTER_MAX_CONCURRENT_COUNTS
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.attempt_settlement import routed_attempt
 from litellm.litellm_core_utils.internal_call_metadata import IO_TOKEN_RESERVATION_ID_KEY
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.litellm_core_utils.token_counter import offload_token_count
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_usage import CounterIncrement, RouterUsageStore, UsageCounter
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
@@ -40,6 +48,8 @@ from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     get_io_token_rate_limit_request_kwargs,
     io_token_reconcile_success,
     io_token_refund_failure,
+    itpm_counts_input_media,
+    itpm_counts_only,
     refund_stale_reservation_before_retry,
     set_io_token_rate_limit_request_kwargs,
 )
@@ -47,7 +57,8 @@ from litellm.router_utils.pre_call_checks.model_rate_limit_check import (
     ModelRateLimitingCheck,
 )
 from litellm.types.llms.openai import InputTokensDetails, ResponseAPIUsage, ResponsesAPIResponse
-from litellm.types.utils import ModelResponse, Usage
+from litellm.types.router import PreRoutingHookResponse, TaggedPreRoutingStrategy
+from litellm.types.utils import EmbeddingResponse, ModelResponse, Usage
 from litellm.utils import get_utc_datetime
 from tests.unit.redis.stores.router_usage_double import FakeUsageHandle, usage_store
 
@@ -2033,6 +2044,1885 @@ async def test_an_extra_frame_field_does_not_shrink_a_socket_turn_s_input_estima
         )
 
     assert str(turn_refusal.value) == http_refusal
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token_ids", [[7] * 400, [[7] * 150, [8] * 250]], ids=["token_ids", "token_id_batch"])
+async def test_an_embedding_of_token_ids_counts_each_id_toward_itpm(token_ids: list[int] | list[list[int]]) -> None:
+    refusal: Final = await _itpm_350_refusal(_memory_usage(), {"input": token_ids}, opens_responses_socket=False)
+
+    assert refusal.endswith("ITPM limit=350, current usage=400")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["input", "prompt"])
+async def test_each_text_in_a_batch_counts_toward_itpm_as_the_provider_receives_it_alone(field: str) -> None:
+    await _itpm_350_refusal(_memory_usage(), {field: ["a"] * 400}, opens_responses_socket=False)
+
+
+@pytest.mark.asyncio
+async def test_each_chunk_of_a_contextualized_embedding_counts_toward_itpm() -> None:
+    await _itpm_350_refusal(_memory_usage(), {"input": [["a"] * 200, ["a"] * 200]}, opens_responses_socket=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sent_field", "request_fields"),
+    [
+        ("messages", {"messages": [{"role": "user", "content": "word " * 400}], "input": ["hi"]}),
+        ("messages", {"messages": [{"role": "user", "content": "word " * 400}], "input": "hi"}),
+        ("messages", {"messages": [{"role": "user", "content": "word " * 400}], "prompt": ["hi"]}),
+        ("input", {"input": "word " * 400, "messages": []}),
+        ("input", {"input": "word " * 400, "prompt": "hi"}),
+        ("prompt", {"prompt": "word " * 400, "input": "hi"}),
+    ],
+    ids=["messages_and_inputs", "messages_and_input", "messages_and_prompts", "input_and_messages", "input_and_prompt", "prompt_and_input"],
+)
+async def test_a_request_counts_the_field_its_endpoint_sends_toward_itpm_beside_a_stray_one(
+    sent_field: str, request_fields: Mapping[str, object]
+) -> None:
+    with itpm_counts_only((sent_field,)):
+        await _itpm_350_refusal(_memory_usage(), request_fields, opens_responses_socket=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "embedding_input",
+    [
+        [{"text": "a " * 400}],
+        {"text": "a " * 400},
+        [{"content": [{"type": "text", "text": "a " * 400}]}],
+    ],
+    ids=["text_objects", "one_text_object", "content_objects"],
+)
+async def test_an_embedding_of_objects_counts_them_toward_itpm(embedding_input: object) -> None:
+    await _itpm_350_refusal(_memory_usage(), {"input": embedding_input}, opens_responses_socket=False)
+
+
+async def _itpm_reserved(embedding_input: object, deployment: Mapping[str, object]) -> object:
+    metadata: Final[dict[str, object]] = {}
+    set_io_token_rate_limit_request_kwargs(
+        {"input": embedding_input, "metadata": metadata}, opens_responses_socket=False, metadata_channel="metadata"
+    )
+    with itpm_counts_input_media(True):
+        await async_io_token_pre_call_check(_memory_usage(), dict(deployment))
+    return metadata[ITPM_RESERVED_KEY]
+
+
+_BASE64_BYTES: Final = base64.b64encode(random.Random(0).randbytes(3_000)).decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("embedding_input", "its_text"),
+    [
+        ([{"text": "a " * 40, "image": {"bytesBase64Encoded": _BASE64_BYTES}}], [{"text": "a " * 40}]),
+        ([{"text": "a " * 40, "image": _BASE64_BYTES}], [{"text": "a " * 40}]),
+        (
+            [{"content": [{"type": "text", "text": "a " * 40}, {"type": "image_base64", "image_base64": _BASE64_BYTES}]}],
+            [{"content": [{"type": "text", "text": "a " * 40}]}],
+        ),
+    ],
+    ids=["image_instance", "inline_image_instance", "image_content_block"],
+)
+async def test_the_media_in_an_embedding_object_counts_none_of_its_bytes_as_text_toward_itpm(
+    embedding_input: object, its_text: object
+) -> None:
+    assert await _itpm_reserved(embedding_input, _ITPM_350_DEPLOYMENT) == await _itpm_reserved(
+        its_text, _ITPM_350_DEPLOYMENT
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reported_tokens", "counted_tokens"), [(0, 500), (7, 7)])
+async def test_an_embedding_its_provider_reports_as_0_tokens_keeps_its_itpm_reservation(
+    reported_tokens: int, counted_tokens: int
+) -> None:
+    usage: Final = _memory_usage()
+    itpm_key: Final = _io("io-zero-token-embedding", "bedrock/twelvelabs.marengo-embed-3-0-v1:0", "itpm", "00-00")
+    usage.increment_local(CounterIncrement(itpm_key, 500, 60))
+    kwargs: Final = {
+        "metadata": {
+            ITPM_RESERVED_KEY: 500,
+            OTPM_RESERVED_KEY: 0,
+            ITPM_COUNTER_KEY: asdict(itpm_key),
+            OTPM_COUNTER_KEY: None,
+        }
+    }
+    response: Final = EmbeddingResponse(
+        data=[{"object": "embedding", "index": 0, "embedding": [0.1]}],
+        usage=Usage(prompt_tokens=reported_tokens, completion_tokens=0, total_tokens=reported_tokens),
+    )
+
+    await async_io_token_reconcile_success(usage, kwargs, response)
+
+    assert usage.get_local(itpm_key) == counted_tokens
+
+
+@pytest.mark.asyncio
+async def test_an_embedding_counts_the_image_tokens_its_provider_bills_beside_its_text_toward_itpm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "litellm.router_utils.pre_call_checks.io_token_rate_limit_check.get_utc_datetime", lambda: _TURN_AT
+    )
+    usage: Final = _memory_usage()
+    itpm_key: Final = _io(
+        "io-image-token-embedding",
+        "jina_ai/jina-embeddings-v5-omni-nano",
+        "itpm",
+        _TURN_AT.strftime("%H-%M"),
+    )
+    usage.increment_local(CounterIncrement(itpm_key, 256, 60))
+    kwargs: Final = {
+        "metadata": {
+            ITPM_RESERVED_KEY: 256,
+            OTPM_RESERVED_KEY: 0,
+            ITPM_COUNTER_KEY: asdict(itpm_key),
+            OTPM_COUNTER_KEY: None,
+        }
+    }
+    response: Final = EmbeddingResponse(
+        data=[{"object": "embedding", "index": 0, "embedding": [0.1]}],
+        usage=Usage(prompt_tokens=18, completion_tokens=0, total_tokens=1_042),
+    )
+
+    await async_io_token_reconcile_success(usage, kwargs, response)
+
+    assert usage.get_local(itpm_key) == 1_042
+
+
+def _media_embedding_model(provider: str, name_part: str = "") -> str:
+    return next(
+        model if model.startswith(f"{provider}/") else f"{provider}/{model}"
+        for model, info in litellm.model_cost.items()
+        if info.get("litellm_provider") == provider and name_part in model and info.get("supports_embedding_image_input")
+    )
+
+
+def _text_only_embedding_model() -> str:
+    return next(
+        model if model.startswith("openai/") else f"openai/{model}"
+        for model, info in litellm.model_cost.items()
+        if info.get("litellm_provider") == "openai"
+        and info.get("mode") == "embedding"
+        and not info.get("supports_embedding_image_input")
+    )
+
+
+def _png_data_uri(width: int, height: int, padding_bytes: int = 0) -> str:
+    header: Final = (
+        b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + width.to_bytes(4, "big") + height.to_bytes(4, "big")
+    )
+    padding: Final = random.Random(padding_bytes).randbytes(padding_bytes)
+    return "data:image/png;base64," + base64.b64encode(header + b"\x08\x06\x00\x00\x00" + padding).decode()
+
+
+def _mp4_data_uri(size_bytes: int) -> str:
+    return "data:video/mp4;base64," + base64.b64encode(random.Random(size_bytes).randbytes(size_bytes)).decode()
+
+
+def _async_invoke(bedrock_model: str) -> str:
+    return bedrock_model.replace("bedrock/", "bedrock/async_invoke/", 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "media", "request_fields"),
+    [
+        (_media_embedding_model("gemini"), _png_data_uri(512, 512, 60_000), {}),
+        (_media_embedding_model("jina_ai", "clip"), _png_data_uri(512, 512, 60_000), {}),
+        (_media_embedding_model("jina_ai", "omni"), _png_data_uri(512, 512, 60_000), {}),
+        (_media_embedding_model("bedrock", "marengo-embed-3"), _png_data_uri(512, 512, 60_000), {"inputType": "image"}),
+        (
+            _async_invoke(_media_embedding_model("bedrock", "marengo-embed-3")),
+            _mp4_data_uri(60_000),
+            {"inputType": "video"},
+        ),
+        (
+            _async_invoke(_media_embedding_model("bedrock", "marengo-embed-2")),
+            _mp4_data_uri(60_000),
+            {"input_type": "video"},
+        ),
+        (_media_embedding_model("oci", "image"), _png_data_uri(512, 512, 60_000), {"input_type": "image"}),
+        (_media_embedding_model("nvidia_nim"), _png_data_uri(512, 512, 60_000), {}),
+    ],
+    ids=[
+        "gemini_image",
+        "jina_clip_image",
+        "jina_omni_image",
+        "marengo_image",
+        "marengo_video",
+        "marengo_2_video",
+        "oci_image",
+        "nvidia_nim_image",
+    ],
+)
+async def test_media_in_an_embedding_counts_as_media_only_on_a_deployment_whose_model_embeds_it(
+    model: str, media: str, request_fields: Mapping[str, object]
+) -> None:
+    def deployment(served_model: str) -> dict[str, object]:
+        return {
+            "litellm_params": {"model": served_model, "itpm": 10_000},
+            "model_info": {"id": f"media-itpm-{uuid4().hex}"},
+        }
+
+    def embed_media(metadata: dict[str, object]) -> None:
+        set_io_token_rate_limit_request_kwargs(
+            {"input": [media], **request_fields, "metadata": metadata},
+            opens_responses_socket=False,
+            metadata_channel="metadata",
+        )
+
+    media_model_metadata: Final[dict[str, object]] = {}
+    embed_media(media_model_metadata)
+    with itpm_counts_input_media(True):
+        await async_io_token_pre_call_check(_memory_usage(), deployment(model))
+    embed_media({})
+    with itpm_counts_input_media(True), pytest.raises(litellm.RateLimitError, match="ITPM limit=10000"):
+        await async_io_token_pre_call_check(_memory_usage(), deployment(_text_only_embedding_model()))
+
+    assert media_model_metadata[ITPM_RESERVED_KEY] in range(1, 10_000)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "image_fields",
+    [
+        {"inputType": "text_image", "media_source": _png_data_uri(512, 512, 60_000).split(",", 1)[1]},
+        {"input_type": "multi_input", "media_sources": {"front": _png_data_uri(512, 512, 60_000)}},
+    ],
+    ids=["text_image", "multi_input"],
+)
+async def test_a_marengo_image_sent_beside_its_text_counts_toward_itpm(image_fields: Mapping[str, object]) -> None:
+    deployment: Final = {
+        "litellm_params": {"model": _media_embedding_model("bedrock", "marengo-embed-3"), "itpm": 100},
+        "model_info": {"id": f"marengo-itpm-{uuid4().hex}"},
+    }
+
+    def embed(fields: Mapping[str, object]) -> None:
+        set_io_token_rate_limit_request_kwargs(
+            {"input": ["a photo of scones"], **fields, "metadata": {}},
+            opens_responses_socket=False,
+            metadata_channel="metadata",
+        )
+
+    embed({})
+    with itpm_counts_input_media(True):
+        await async_io_token_pre_call_check(_memory_usage(), deployment)
+    embed(image_fields)
+    with itpm_counts_input_media(True), pytest.raises(litellm.RateLimitError, match="ITPM limit=100"):
+        await async_io_token_pre_call_check(_memory_usage(), deployment)
+
+
+@pytest.mark.asyncio
+async def test_a_marengo_request_goes_to_the_deployment_whose_configured_images_it_fits() -> None:
+    api_key: Final = f"<API_KEY>-{uuid4().hex}"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {
+                    "model": _media_embedding_model("bedrock", "marengo-embed-3"),
+                    "api_key": api_key,
+                    "itpm": 501,
+                    "input_type": "multi_input",
+                    "media_sources": {f"view-{index}": _png_data_uri(512, 512, index) for index in range(views)},
+                },
+                "model_info": {"id": f"{views}-views-{api_key}"},
+            }
+            for views in (3, 1)
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+
+    served: Final = [
+        await router.aembedding(model="limited", input=["a photo of scones"], mock_response=[0.1]) for _ in range(16)
+    ]
+
+    assert {response._hidden_params.get("model_id") for response in served} == {f"1-views-{api_key}"}
+
+
+def _router_serving(model: str, itpm: int) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "unmapped",
+                "litellm_params": {"model": model, "api_key": f"<API_KEY>-{uuid4().hex}", "itpm": itpm},
+            }
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model",
+    [UNMAPPED_MODEL, "litellm_proxy/litellm-io-unmapped-model", "hosted_vllm/litellm-io-unmapped-model"],
+)
+async def test_an_image_sent_to_a_routed_model_the_cost_map_lacks_counts_toward_itpm_as_one_image_whatever_its_size(
+    model: str,
+) -> None:
+    photo: Final = [_png_data_uri(1024, 768, 400_000)]
+
+    assert await _router_serving(model, 10_000).aembedding(model="unmapped", input=photo, mock_response=[0.1])
+    with pytest.raises(litellm.RateLimitError, match="ITPM limit=100,"):
+        await _router_serving(model, 100).aembedding(model="unmapped", input=photo, mock_response=[0.1])
+
+
+@pytest.mark.asyncio
+async def test_only_an_embedding_reads_an_image_data_uri_as_an_image_toward_itpm() -> None:
+    photo: Final = _png_data_uri(1024, 768, 400_000)
+    router: Final = _router_serving(UNMAPPED_MODEL, 10_000)
+
+    assert await router.aembedding(model="unmapped", input=[photo], mock_response=[0.1])
+    assert router.embedding(model="unmapped", input=[photo], mock_response=[0.1])
+    with pytest.raises(litellm.RateLimitError, match="ITPM limit=10000,"):
+        await router.atext_completion(model="unmapped", prompt=photo, mock_response="hi")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name_part", ["clip", "omni"])
+async def test_an_image_a_jina_model_bills_by_its_pixels_is_refused_past_itpm_however_few_bytes_it_takes(
+    name_part: str,
+) -> None:
+    set_io_token_rate_limit_request_kwargs(
+        {"input": [_png_data_uri(2048, 1536)], "metadata": {}},
+        opens_responses_socket=False,
+        metadata_channel="metadata",
+    )
+    deployment: Final = {
+        "litellm_params": {"model": _media_embedding_model("jina_ai", name_part), "itpm": 1_000},
+        "model_info": {"id": f"jina-itpm-{uuid4().hex}"},
+    }
+
+    with itpm_counts_input_media(True), pytest.raises(litellm.RateLimitError, match="ITPM limit=1000"):
+        await async_io_token_pre_call_check(_memory_usage(), deployment)
+
+
+def _jina_omni_deployment(itpm: int) -> dict[str, object]:
+    return {
+        "litellm_params": {"model": _media_embedding_model("jina_ai", "omni"), "itpm": itpm},
+        "model_info": {"id": f"jina-omni-itpm-{uuid4().hex}"},
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_huge_jina_omni_image_is_admitted_under_the_most_image_tokens_jina_bills() -> None:
+    metadata: Final[dict[str, object]] = {}
+    set_io_token_rate_limit_request_kwargs(
+        {"input": [_png_data_uri(4000, 3000)], "metadata": metadata},
+        opens_responses_socket=False,
+        metadata_channel="metadata",
+    )
+
+    with itpm_counts_input_media(True):
+        await async_io_token_pre_call_check(_memory_usage(), _jina_omni_deployment(2_000))
+
+    # Jina billed v5-omni-nano 1,230 image tokens for 2048x1536 and 4000x3000 alike (live API, 2026-12-12)
+    assert metadata[ITPM_RESERVED_KEY] in range(1_000, 2_000)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_base64", [False, True], ids=["data_uri", "raw_base64"])
+async def test_a_jina_image_sent_as_an_object_counts_toward_itpm_as_the_same_image_sent_as_a_string(
+    raw_base64: bool,
+) -> None:
+    image: Final = _png_data_uri(512, 512, 60_000)
+    deployment: Final = {
+        "litellm_params": {"model": _media_embedding_model("jina_ai", "clip"), "itpm": 100_000},
+        "model_info": {"id": f"jina-itpm-{uuid4().hex}"},
+    }
+
+    object_reserved: Final = await _itpm_reserved(
+        [{"image": image.split(",", 1)[1] if raw_base64 else image}], deployment
+    )
+
+    assert object_reserved == await _itpm_reserved([image], deployment)
+
+
+@pytest.mark.asyncio
+async def test_a_tiny_jina_omni_image_counts_the_fewest_image_tokens_jina_bills_toward_itpm() -> None:
+    set_io_token_rate_limit_request_kwargs(
+        {"input": [_png_data_uri(100, 100)], "metadata": {}}, opens_responses_socket=False, metadata_channel="metadata"
+    )
+
+    # Jina billed v5-omni-nano 256 image tokens for a 100x100 image (live API, 2026-12-12)
+    with itpm_counts_input_media(True), pytest.raises(litellm.RateLimitError, match="ITPM limit=200"):
+        await async_io_token_pre_call_check(_memory_usage(), _jina_omni_deployment(200))
+
+
+_BMP_OF_UNKNOWN_SIZE: Final = "data:image/bmp;base64," + base64.b64encode(random.Random(0).randbytes(60_000)).decode()
+
+
+def _itpm_deployment(model: str) -> dict[str, object]:
+    return {
+        "litellm_params": {"model": model, "itpm": 1_000_000},
+        "model_info": {"id": f"itpm-{uuid4().hex}"},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "image_item"),
+    [
+        ("jina_ai/jina-clip-v2", lambda image: image),
+        ("jina_ai/jina-clip-v1", lambda image: image),
+        ("jina_ai/jina-embeddings-v4", lambda image: image),
+        ("jina_ai/jina-embeddings-v5-omni-nano", lambda image: image),
+    ],
+    ids=["jina_clip_v2", "jina_clip_v1", "jina_v4", "jina_omni"],
+)
+async def test_an_image_whose_size_its_header_does_not_give_counts_as_the_smallest_image_toward_itpm(
+    model: str, image_item: Callable[[str], object]
+) -> None:
+    deployment: Final = _itpm_deployment(model)
+
+    assert await _itpm_reserved([image_item(_BMP_OF_UNKNOWN_SIZE)], deployment) == await _itpm_reserved(
+        [image_item(_png_data_uri(1, 1))], deployment
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "billed_tokens"),
+    [("jina_ai/jina-embeddings-v4", 16_100), ("jina_ai/jina-clip-v1", 30_000)],
+    ids=["jina_v4", "jina_clip_v1"],
+)
+async def test_a_photo_a_jina_model_embeds_as_an_image_counts_its_image_tokens_toward_itpm(
+    model: str, billed_tokens: int
+) -> None:
+    deployment: Final = {
+        "litellm_params": {"model": model, "itpm": 100_000},
+        "model_info": {"id": f"jina-itpm-{uuid4().hex}"},
+    }
+
+    # Jina billed a 1280x960 image 16,100 tokens on jina-embeddings-v4 and 30,000 on jina-clip-v1 (live API, 2026-12-15)
+    assert await _itpm_reserved([_png_data_uri(1280, 960, 300_000)], deployment) in range(
+        billed_tokens, billed_tokens + 100
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_oci_data_uri_sent_without_the_image_input_type_counts_as_the_text_oci_reads_it_as() -> None:
+    set_io_token_rate_limit_request_kwargs(
+        {"input": [_png_data_uri(512, 512, 60_000)], "input_type": "search_document", "metadata": {}},
+        opens_responses_socket=False,
+        metadata_channel="metadata",
+    )
+    deployment: Final = {
+        "litellm_params": {"model": _media_embedding_model("oci", "image"), "itpm": 10_000},
+        "model_info": {"id": f"oci-itpm-{uuid4().hex}"},
+    }
+
+    with pytest.raises(litellm.RateLimitError, match="ITPM limit=10000"):
+        await async_io_token_pre_call_check(_memory_usage(), deployment)
+
+
+async def _oci_deployment_refuses(configured: Mapping[str, object], request_fields: Mapping[str, object]) -> bool:
+    set_io_token_rate_limit_request_kwargs(
+        {"input": [_png_data_uri(512, 512, 60_000)], **request_fields, "metadata": {}},
+        opens_responses_socket=False,
+        metadata_channel="metadata",
+    )
+    deployment: Final = {
+        "litellm_params": {"model": _media_embedding_model("oci", "image"), "itpm": 10_000, **configured},
+        "model_info": {"id": f"oci-itpm-{uuid4().hex}"},
+    }
+    try:
+        with itpm_counts_input_media(True):
+            await async_io_token_pre_call_check(_memory_usage(), deployment)
+    except litellm.RateLimitError:
+        return True
+    return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "request_fields", "refused"),
+    [
+        ({"input_type": "image"}, {}, False),
+        ({"input_type": "image"}, {"input_type": "search_document"}, True),
+        ({}, {"inputType": "image"}, True),
+        ({"input_type": "image"}, {"inputType": "search_document"}, False),
+    ],
+    ids=["configured_image", "request_overrides_it", "camel_case_image", "camel_case_text"],
+)
+async def test_an_oci_deployment_counts_a_data_uri_as_the_input_type_oci_receives(
+    configured: Mapping[str, object], request_fields: Mapping[str, object], refused: bool
+) -> None:
+    assert await _oci_deployment_refuses(configured, request_fields) is refused
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "input_types", [("search_document", "image"), ("image", "search_document")], ids=["text_first", "image_first"]
+)
+async def test_an_image_goes_to_the_same_model_deployment_configured_to_read_it_as_an_image(
+    input_types: tuple[str, str],
+) -> None:
+    api_key: Final = f"<API_KEY>-{uuid4().hex}"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {
+                    "model": _media_embedding_model("oci", "image"),
+                    "api_key": api_key,
+                    "itpm": 10_000,
+                    "input_type": input_type,
+                },
+                "model_info": {"id": f"{input_type}-{api_key}"},
+            }
+            for input_type in input_types
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+
+    served: Final = [
+        await router.aembedding(model="limited", input=[_png_data_uri(512, 512, 60_000)], mock_response=[0.1])
+        for _ in range(10)
+    ]
+
+    assert {getattr(response, "_hidden_params", {}).get("model_id") for response in served} == {f"image-{api_key}"}
+
+
+_IMAGE_URL: Final = "https://example.com/cat.jpg"
+
+
+def _jina_deployment(name_part: str) -> dict[str, object]:
+    return {
+        "litellm_params": {"model": _media_embedding_model("jina_ai", name_part), "itpm": 1_000_000},
+        "model_info": {"id": f"jina-itpm-{uuid4().hex}"},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name_part", ["clip", "omni"])
+@pytest.mark.parametrize("url", [_IMAGE_URL, _IMAGE_URL.replace("https", "HTTPS")], ids=["lowercase", "capitalized"])
+async def test_a_jina_image_url_object_counts_at_least_as_much_as_the_smallest_image_toward_itpm(
+    name_part: str, url: str
+) -> None:
+    deployment: Final = _jina_deployment(name_part)
+
+    assert await _itpm_reserved([{"image": url}], deployment) >= await _itpm_reserved(
+        [_png_data_uri(100, 100)], deployment
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "photo",
+    [_png_data_uri(512, 512, 60_000), {"image": _png_data_uri(512, 512, 60_000)}],
+    ids=["string", "object"],
+)
+async def test_each_image_in_a_jina_batch_beside_an_image_url_counts_toward_itpm_as_it_would_alone(
+    photo: object,
+) -> None:
+    deployment: Final = _jina_deployment("clip")
+    url_item: Final = {"image": _IMAGE_URL}
+
+    batch_reserved: Final = await _itpm_reserved([url_item, photo], deployment)
+
+    assert batch_reserved == await _itpm_reserved([url_item], deployment) + await _itpm_reserved([photo], deployment)
+
+
+def _voyage_deployment(itpm: int) -> dict[str, object]:
+    return {
+        "litellm_params": {"model": _media_embedding_model("voyage", "3.5"), "itpm": itpm},
+        "model_info": {"id": f"voyage-itpm-{uuid4().hex}"},
+    }
+
+
+_VOYAGE_IMAGE: Final = _png_data_uri(1280, 960)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"type": "image_base64", "image_base64": _VOYAGE_IMAGE},
+        {"type": "image_url", "image_url": _VOYAGE_IMAGE},
+        {"type": "image_url", "image_url": {"url": _VOYAGE_IMAGE}},
+    ],
+    ids=["image_base64", "image_url", "openai_image_url"],
+)
+async def test_a_voyage_image_in_a_content_block_counts_its_pixels_toward_itpm(block: Mapping[str, object]) -> None:
+    reserved: Final = await _itpm_reserved([{"content": [block]}], _voyage_deployment(100_000))
+
+    # Voyage billed voyage-multimodal-3.5 2,194 tokens for a 1280x960 image (live API, 2026-12-14)
+    assert reserved in range(2_194, 2_300)
+
+
+_PHOTO: Final = _png_data_uri(1280, 960, 200_000)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "image_item"),
+    [
+        ("voyage", {"content": [{"type": "image_base64", "image_base64": _PHOTO}]}),
+        ("empiriolabs", {"image": _PHOTO}),
+    ],
+    ids=["voyage", "empiriolabs"],
+)
+async def test_a_data_uri_counts_toward_itpm_as_text_in_a_plain_string_and_as_an_image_in_an_object(
+    provider: str, image_item: Mapping[str, object]
+) -> None:
+    deployment: Final = {
+        "litellm_params": {"model": _media_embedding_model(provider), "itpm": 30_000},
+        "model_info": {"id": f"{provider}-itpm-{uuid4().hex}"},
+    }
+
+    # Voyage billed voyage-multimodal-3.5 32,000 text tokens for a data URI sent as text (live API, 2026-12-14), and
+    # EmpirioLabs billed skylark-embedding-vision 41,143 text tokens for a 512x512 JPEG one (live API, 2026-12-15)
+    with pytest.raises(litellm.RateLimitError, match="ITPM limit=30000"):
+        await _itpm_reserved([_PHOTO], deployment)
+    assert await _itpm_reserved([image_item], deployment) in range(1, 30_000)
+
+
+@pytest.mark.asyncio
+async def test_a_voyage_image_object_beside_a_data_uri_string_counts_toward_itpm_as_each_would_alone() -> None:
+    deployment: Final = _voyage_deployment(1_000_000)
+    image_item: Final = {"content": [{"type": "image_base64", "image_base64": _VOYAGE_IMAGE}]}
+    data_uri_text: Final = _png_data_uri(64, 64, 3_000)
+
+    batch_reserved: Final = await _itpm_reserved([image_item, data_uri_text], deployment)
+
+    assert batch_reserved == await _itpm_reserved([image_item], deployment) + await _itpm_reserved(
+        [data_uri_text], deployment
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url_item", "deployment"),
+    [
+        ({"content": [{"type": "image_url", "image_url": _IMAGE_URL}]}, _voyage_deployment(20_000)),
+        (
+            {"content": [{"type": "image_url", "image_url": _IMAGE_URL.replace("https", "HTTPS")}]},
+            _voyage_deployment(20_000),
+        ),
+        ({"image": _IMAGE_URL}, _jina_omni_deployment(1_000)),
+    ],
+    ids=["voyage", "voyage_capitalized_scheme", "jina_omni"],
+)
+async def test_an_image_given_only_by_url_is_admitted_under_an_itpm_an_ordinary_photo_fits_under(
+    url_item: Mapping[str, object], deployment: Mapping[str, object]
+) -> None:
+    reserved: Final = await _itpm_reserved([url_item], deployment)
+
+    # Voyage billed voyage-multimodal-3.5 1,872 tokens for a 1024x1024 PNG URL (live API, 2026-12-15)
+    assert reserved in range(1, 1_000)
+
+
+def _router_with_itpm_100() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {"model": UNMAPPED_MODEL, "api_key": "<API_KEY>", "itpm": 100},
+                "model_info": {"id": f"itpm-100-{uuid4().hex}"},
+            }
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+
+
+async def _aembedding(router: Router, text: str) -> object:
+    return await router.aembedding(model="limited", input=[text], mock_response=[0.1])
+
+
+async def _embedding(router: Router, text: str) -> object:
+    return await asyncio.to_thread(router.embedding, model="limited", input=text, mock_response=[0.1])
+
+
+async def _atext_completion(router: Router, text: str) -> object:
+    return await router.atext_completion(model="limited", prompt=text, mock_response="hi")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", [_aembedding, _embedding, _atext_completion], ids=lambda call: call.__name__)
+async def test_a_routed_embedding_or_text_completion_past_the_deployment_itpm_is_refused_before_the_call(
+    call: Callable[[Router, str], Awaitable[object]],
+) -> None:
+    router: Final = _router_with_itpm_100()
+
+    with pytest.raises(litellm.RateLimitError, match="ITPM limit=100"):
+        await call(router, "word " * 400)
+
+    assert await call(router, "hi") is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", [_aembedding, _embedding, _atext_completion], ids=lambda call: call.__name__)
+async def test_a_request_past_the_deployment_itpm_on_its_own_leaves_the_group_serving_smaller_requests(
+    call: Callable[[Router, str], Awaitable[object]],
+) -> None:
+    api_key: Final = f"<API_KEY>-{uuid4().hex}"
+    router: Final = Router(
+        model_list=[
+            {"model_name": "limited", "litellm_params": {"model": UNMAPPED_MODEL, "api_key": api_key, "itpm": 100}}
+            for _ in range(2)
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+
+    with pytest.raises(litellm.RateLimitError, match="ITPM limit=100"):
+        await call(router, "word " * 400)
+
+    assert await call(router, "hi") is not None
+
+
+async def _acompletion(router: Router, text: str) -> object:
+    return await router.acompletion(model="limited", messages=[{"role": "user", "content": text}], mock_response="hi")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", [_acompletion, _aembedding, _atext_completion], ids=lambda call: call.__name__)
+async def test_a_request_past_one_deployment_s_itpm_on_its_own_is_served_by_a_deployment_it_fits(
+    call: Callable[[Router, str], Awaitable[object]],
+) -> None:
+    api_key: Final = f"<API_KEY>-{uuid4().hex}"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {"model": UNMAPPED_MODEL, "api_key": api_key, **limits},
+                "model_info": {"id": f"{name}-{api_key}"},
+            }
+            for name, limits in (("itpm-100", {"itpm": 100}), ("unlimited", {}))
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+
+    served: Final = [await call(router, "word " * 400) for _ in range(20)]
+
+    assert {getattr(response, "_hidden_params", {}).get("model_id") for response in served} == {f"unlimited-{api_key}"}
+
+
+@pytest.mark.asyncio
+async def test_an_image_prompt_past_the_first_deployment_s_itpm_still_goes_to_it_since_the_limiter_never_sizes_it() -> (
+    None
+):
+    api_key: Final = f"<API_KEY>-{uuid4().hex}"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {"model": "openai/gpt-image-1-mini", "api_key": api_key, "order": order, **limits},
+                "model_info": {"id": f"{name}-{api_key}"},
+            }
+            for name, order, limits in (("itpm-100", 1, {"itpm": 100}), ("unlimited", 2, {}))
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+
+    served: Final = [
+        await router.aimage_generation(model="limited", prompt="word " * 400, mock_response="https://example.com/i.png")
+        for _ in range(5)
+    ]
+
+    assert {response._hidden_params.get("model_id") for response in served} == {f"itpm-100-{api_key}"}
+
+
+async def _acompletion_with(router: Router, messages: list[dict[str, object]]) -> object:
+    return await router.acompletion(model="limited", messages=messages, mock_response="hi")
+
+
+async def _completion_with(router: Router, messages: list[dict[str, object]]) -> object:
+    return router.completion(model="limited", messages=messages, mock_response="hi")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", [_acompletion_with, _completion_with], ids=lambda call: call.__name__)
+async def test_a_remote_image_is_downloaded_once_per_request_by_every_check_that_sizes_it(
+    call: Callable[[Router, list[dict[str, object]]], Awaitable[object]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    image_bytes: Final = base64.b64decode(_png_data_uri(2048, 1024).split(",", 1)[1])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {"model": UNMAPPED_MODEL, "api_key": "<API_KEY>", "itpm": 1_000_000, "tpm": 1_000_000},
+                "model_info": {"id": f"{name}-{uuid4().hex}", "max_input_tokens": 1_000_000},
+            }
+            for name in ("first", "second")
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        enable_pre_call_checks=True,
+        routing_strategy="usage-based-routing-v2",
+    )
+    messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
+
+    with respx.mock(assert_all_called=True) as mock:
+        image: Final = mock.get(url).respond(200, content=image_bytes)
+        await call(router, messages)
+        first_request: Final = image.call_count
+        await call(router, messages)
+
+    assert (first_request, image.call_count) == (1, 2)
+
+
+
+@pytest.mark.asyncio
+async def test_a_remote_image_two_limited_models_size_at_once_is_downloaded_once_per_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    image_bytes: Final = base64.b64decode(_png_data_uri(2048, 1024).split(",", 1)[1])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {"model": model, "api_key": "<API_KEY>", "itpm": 1_000_000, "tpm": 1_000_000},
+                "model_info": {"id": uuid4().hex, "max_input_tokens": 1_000_000},
+            }
+            for model in (UNMAPPED_MODEL, f"{UNMAPPED_MODEL}-second")
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        enable_pre_call_checks=True,
+        routing_strategy="usage-based-routing-v2",
+    )
+    messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
+
+    def _slow_image(_request: httpx.Request) -> httpx.Response:
+        time.sleep(0.5)
+        return httpx.Response(200, content=image_bytes)
+
+    with respx.mock(assert_all_called=True) as mock:
+        image: Final = mock.get(url).mock(side_effect=_slow_image)
+        await _acompletion_with(router, messages)
+
+    assert image.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_slow_image_download_leaves_token_counting_room_whatever_the_groups_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    image_bytes: Final = base64.b64decode(_png_data_uri(2048, 1024).split(",", 1)[1])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {"model": f"{UNMAPPED_MODEL}-{index}", "api_key": "<API_KEY>", "itpm": 1_000_000},
+                "model_info": {"id": uuid4().hex, "max_input_tokens": 1_000_000},
+            }
+            for index in range(TOKEN_COUNTER_MAX_CONCURRENT_COUNTS)
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        enable_pre_call_checks=True,
+    )
+    messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
+    download_started: Final = threading.Event()
+    release_download: Final = threading.Event()
+
+    download_hold_expired: Final = threading.Event()
+
+    def _held_image(_request: httpx.Request) -> httpx.Response:
+        download_started.set()
+        if not release_download.wait(30):
+            download_hold_expired.set()
+        return httpx.Response(200, content=image_bytes)
+
+    await offload_token_count(len)("warm the limiter")
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(url).mock(side_effect=_held_image)
+        slow: Final = asyncio.create_task(_acompletion_with(router, messages))
+        try:
+            assert await asyncio.to_thread(download_started.wait, 30)
+            other_caller: Final = await asyncio.wait_for(offload_token_count(len)("another caller"), timeout=30)
+            held_while_served: Final = not download_hold_expired.is_set()
+        finally:
+            release_download.set()
+            await slow
+
+    assert other_caller == len("another caller")
+    assert held_while_served
+
+
+async def _key_pinned_to(router: Router, deployment_id: str) -> Mapping[str, str]:
+    for _ in range(40):
+        metadata: Final = {"user_api_key_hash": uuid4().hex}
+        first = await router.acompletion(  # rebind-ok: one try per fresh key
+            model="pinned", messages=[{"role": "user", "content": "hi"}], mock_response="hi", metadata=metadata
+        )
+        if first._hidden_params["model_id"] == deployment_id:
+            return metadata
+    raise AssertionError(f"no key was pinned to {deployment_id}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "checks",
+    [("deployment_affinity", "enforce_model_rate_limits"), ("enforce_model_rate_limits", "deployment_affinity")],
+)
+async def test_a_key_pinned_to_a_deployment_too_small_for_its_request_is_served_by_a_sibling_that_fits(
+    checks: tuple[str, str],
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "pinned",
+                "litellm_params": {"model": UNMAPPED_MODEL, "api_key": "<API_KEY>", "itpm": itpm},
+                "model_info": {"id": name, "base_model": "gpt-4o", "max_input_tokens": 1_000_000},
+            }
+            for name, itpm in (("small", 100), ("large", 1_000_000))
+        ],
+        optional_pre_call_checks=list(checks),
+    )
+    metadata: Final = await _key_pinned_to(router, "small")
+    still_pinned: Final = await router.acompletion(
+        model="pinned", messages=[{"role": "user", "content": "hi"}], mock_response="hi", metadata=metadata
+    )
+
+    larger: Final = await router.acompletion(
+        model="pinned",
+        messages=[{"role": "user", "content": _INPUT_PAST_40_TOKENS * 20}],
+        mock_response="hi",
+        metadata=metadata,
+    )
+
+    assert (still_pinned._hidden_params["model_id"], larger._hidden_params["model_id"]) == ("small", "large")
+
+
+@pytest.mark.asyncio
+async def test_a_group_without_itpm_routes_while_every_token_counting_slot_is_busy() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "unlimited",
+                "litellm_params": {"model": UNMAPPED_MODEL, "api_key": "<API_KEY>", "rpm": 1_000},
+                "model_info": {"id": uuid4().hex},
+            }
+            for _ in range(2)
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+    release_slots: Final = threading.Event()
+    slots_held: Final = threading.Semaphore(0)
+    slot_hold_expired: Final = threading.Event()
+
+    def _hold_a_slot() -> None:
+        slots_held.release()
+        if not release_slots.wait(30):
+            slot_hold_expired.set()
+
+    await offload_token_count(len)("warm the limiter")
+    busy: Final = tuple(
+        asyncio.create_task(offload_token_count(_hold_a_slot)()) for _ in range(TOKEN_COUNTER_MAX_CONCURRENT_COUNTS)
+    )
+    try:
+        for _ in range(TOKEN_COUNTER_MAX_CONCURRENT_COUNTS):
+            assert await asyncio.to_thread(slots_held.acquire, timeout=30)
+        answer: Final = await asyncio.wait_for(
+            router.acompletion(model="unlimited", messages=[{"role": "user", "content": "hi"}], mock_response="hi"),
+            timeout=30,
+        )
+        held_while_served: Final = not slot_hold_expired.is_set()
+    finally:
+        release_slots.set()
+        await asyncio.gather(*busy)
+
+    assert answer.choices[0].message.content == "hi"
+    assert held_while_served
+
+
+@pytest.mark.asyncio
+async def test_a_chat_whose_image_cannot_be_downloaded_still_counts_its_text_toward_itpm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {"model": UNMAPPED_MODEL, "api_key": "<API_KEY>", "itpm": 100},
+                "model_info": {"id": uuid4().hex, "max_input_tokens": 1_000_000},
+            }
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+    messages: Final = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": _INPUT_PAST_40_TOKENS * 20},
+                {"type": "image_url", "image_url": {"url": url, "detail": "high"}},
+            ],
+        }
+    ]
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(url).mock(side_effect=httpx.ConnectError("unreachable"))
+        with pytest.raises(litellm.RateLimitError, match="ITPM limit=100"):
+            await _acompletion_with(router, messages)
+
+
+
+async def _fetches_of_an_unreachable_image_for(model_count: int) -> int:
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {
+                    "model": f"{UNMAPPED_MODEL}-{index}",
+                    "api_key": "<API_KEY>",
+                    "itpm": 1_000_000,
+                    "mock_response": "hi",
+                },
+                "model_info": {"id": uuid4().hex, "max_input_tokens": 1_000_000},
+            }
+            for index in range(model_count)
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+    messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
+
+    with respx.mock(assert_all_called=True) as mock:
+        image: Final = mock.get(url).mock(side_effect=httpx.ConnectError("unreachable"))
+        await router.acompletion(model="limited", messages=messages)
+
+    return image.call_count
+
+
+@pytest.mark.asyncio
+async def test_an_image_that_cannot_be_downloaded_is_fetched_as_often_however_many_models_size_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+
+    fetches: Final = (await _fetches_of_an_unreachable_image_for(2), await _fetches_of_an_unreachable_image_for(4))
+
+    assert fetches[0] == fetches[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "router_settings",
+    [{"enable_pre_call_checks": True}, {"routing_strategy": "usage-based-routing-v2"}],
+    ids=["context_window_check", "usage_based_routing"],
+)
+async def test_the_itpm_check_sizes_an_image_again_after_an_earlier_check_could_not_download_it(
+    router_settings: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    image_bytes: Final = base64.b64decode(_png_data_uri(2048, 1024).split(",", 1)[1])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "tight",
+                "litellm_params": {
+                    "model": UNMAPPED_MODEL,
+                    "api_key": "<API_KEY>",
+                    "itpm": 600,
+                    "tpm": 1_000_000,
+                    "mock_response": "hi",
+                },
+                "model_info": {"id": uuid4().hex, "max_input_tokens": 1_000_000},
+            }
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+        **router_settings,
+    )
+    messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
+
+    with respx.mock(assert_all_called=True) as mock:
+        image: Final = mock.get(url).mock(
+            side_effect=[httpx.ConnectError("first fetch dropped"), httpx.Response(200, content=image_bytes)]
+        )
+        with pytest.raises(litellm.RateLimitError, match="ITPM limit=600"):
+            await router.acompletion(model="tight", messages=messages)
+
+    assert image.call_count == 2
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_answer",
+    [httpx.ConnectError("first fetch dropped"), httpx.Response(503, text="busy")],
+    ids=["dropped", "503"],
+)
+async def test_a_fallback_sizes_an_image_again_after_the_primary_could_not_download_it(
+    first_answer: Exception | httpx.Response, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    image_bytes: Final = base64.b64decode(_png_data_uri(2048, 1024).split(",", 1)[1])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {
+                    "model": UNMAPPED_MODEL,
+                    "api_key": "<API_KEY>",
+                    "itpm": 1_000_000,
+                    "mock_response": "litellm.InternalServerError",
+                },
+                "model_info": {"id": uuid4().hex, "max_input_tokens": 1_000_000},
+            },
+            {
+                "model_name": "tight",
+                "litellm_params": {"model": UNMAPPED_MODEL, "api_key": "<API_KEY>", "itpm": 600, "mock_response": "hi"},
+                "model_info": {"id": uuid4().hex, "max_input_tokens": 1_000_000},
+            },
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        fallbacks=[{"primary": ["tight"]}],
+        num_retries=0,
+    )
+    messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
+
+    with respx.mock(assert_all_called=True) as mock:
+        image: Final = mock.get(url).mock(
+            side_effect=[first_answer, httpx.Response(200, content=image_bytes)]
+        )
+        with pytest.raises(litellm.InternalServerError, match=r"Fallback to tight also failed: .*ITPM limit=600"):
+            await router.acompletion(model="primary", messages=messages)
+
+    assert image.call_count == 2
+
+
+def _weighted_deployment(
+    model_name: str, mock_response: str, weight: int, itpm: int | None = None, order: int | None = None
+) -> dict[str, object]:
+    itpm_params: Final = {} if itpm is None else {"itpm": itpm}
+    order_params: Final = {} if order is None else {"order": order}
+    return {
+        "model_name": model_name,
+        "litellm_params": {
+            "model": UNMAPPED_MODEL,
+            "api_key": "<API_KEY>",
+            "mock_response": mock_response,
+            "weight": weight,
+            **itpm_params,
+            **order_params,
+        },
+        "model_info": {"id": uuid4().hex, "max_input_tokens": 1_000_000},
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_downloads_an_image_that_always_fails_once_as_main_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    router: Final = Router(
+        model_list=[
+            _weighted_deployment("primary", "litellm.InternalServerError", weight=1_000_000),
+            _weighted_deployment("primary", "litellm.InternalServerError", weight=1, itpm=1_000_000),
+            _weighted_deployment("next", "tight", weight=1_000_000, itpm=600),
+            _weighted_deployment("next", "roomy", weight=1, itpm=1_000_000),
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        fallbacks=[{"primary": ["next"]}],
+        num_retries=0,
+    )
+    messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
+
+    with respx.mock(assert_all_called=True) as mock:
+        image: Final = mock.get(url).mock(return_value=httpx.Response(503, text="busy"))
+        await router.acompletion(model="primary", messages=messages)
+
+    assert image.call_count == 1
+
+
+def _pair_too_tight_for_the_image(routing: Mapping[str, object]) -> Router:
+    return Router(
+        model_list=[
+            _weighted_deployment("pair", "tight", weight=1_000_000, itpm=600),
+            _weighted_deployment("pair", "roomy", weight=1, itpm=1_000_000),
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+        **routing,
+    )
+
+
+async def _answer_and_image_fetches(
+    router: Router, first_answer: httpx.Response | Exception, request_settings: Mapping[str, object]
+) -> tuple[object, int]:
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    image_bytes: Final = base64.b64decode(_png_data_uri(2048, 1024).split(",", 1)[1])
+    messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
+    with respx.mock(assert_all_called=True) as mock:
+        image: Final = mock.get(url).mock(
+            side_effect=[first_answer, httpx.Response(200, content=image_bytes), httpx.Response(200, content=image_bytes)]
+        )
+        answer: Final = await router.acompletion(model="pair", messages=messages, **request_settings)
+    return answer.choices[0].message.content, image.call_count
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_answer",
+    [
+        httpx.Response(503, text="busy"),
+        httpx.Response(200, text="<html>not an image</html>"),
+        httpx.ConnectError("first fetch dropped"),
+        httpx.ReadTimeout("first fetch too slow"),
+    ],
+    ids=["503", "page-that-is-not-an-image", "dropped", "timed-out"],
+)
+async def test_the_itpm_check_counts_an_image_whose_first_download_fails_as_main_does(
+    first_answer: httpx.Response | Exception, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+
+    served: Final = await _answer_and_image_fetches(_pair_too_tight_for_the_image({}), first_answer, {})
+
+    assert served == ("tight", 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "routing",
+    [
+        {"routing_strategy": "cost-based-routing"},
+        {"routing_strategy": "usage-based-routing-v2"},
+        {"routing_strategy": "latency-based-routing"},
+        {"enable_pre_call_checks": True},
+    ],
+    ids=["cost-based", "usage-based-v2", "latency-based", "pre-call-checks"],
+)
+async def test_a_pick_that_sizes_an_image_again_sends_one_too_big_for_its_deployment_to_another(
+    routing: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+
+    content, _fetches = await _answer_and_image_fetches(
+        _pair_too_tight_for_the_image(routing), httpx.Response(503, text="busy"), {}
+    )
+
+    assert content == "roomy"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("router_settings", "request_settings"),
+    [({"max_fallbacks": 0}, {}), ({}, {"disable_fallbacks": True}), ({}, {"max_fallbacks": 0})],
+    ids=["router-allows-no-fallback", "request-disables-fallbacks", "request-allows-no-fallback"],
+)
+async def test_a_request_too_big_for_its_deployment_goes_to_another_of_its_group_with_fallbacks_off(
+    router_settings: Mapping[str, object], request_settings: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    router: Final = _pair_too_tight_for_the_image({"routing_strategy": "cost-based-routing", **router_settings})
+
+    content, _fetches = await _answer_and_image_fetches(router, httpx.Response(503, text="busy"), request_settings)
+
+    assert content == "roomy"
+
+
+@pytest.mark.asyncio
+async def test_a_strategy_that_sizes_an_image_again_leaves_no_failing_download_for_the_itpm_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    router: Final = _pair_too_tight_for_the_image({"routing_strategy": "cost-based-routing"})
+    messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
+
+    with respx.mock(assert_all_called=True) as mock:
+        image: Final = mock.get(url).mock(return_value=httpx.Response(503, text="busy"))
+        await router.acompletion(model="pair", messages=messages)
+
+    assert image.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "streamed"])
+async def test_a_request_to_a_group_of_itpm_deployments_is_counted_once_for_its_pick_and_its_itpm_check(
+    stream: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    counted_models: Final[list[object]] = []
+    real_token_counter: Final = litellm.router_utils.pre_call_checks.io_token_rate_limit_check.token_counter
+
+    def _counting_token_counter(*args: object, **kwargs: object) -> int:
+        counted_models.append(kwargs.get("model"))
+        return real_token_counter(*args, **kwargs)  # pyright: ignore[reportArgumentType]  # forwards the caller's arguments
+
+    monkeypatch.setattr(
+        "litellm.router_utils.pre_call_checks.io_token_rate_limit_check.token_counter", _counting_token_counter
+    )
+    router: Final = Router(
+        model_list=[
+            _weighted_deployment("pair", "tight", weight=1, itpm=1_000),
+            _weighted_deployment("pair", "roomy", weight=1, itpm=1_000_000),
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+    )
+
+    answer: Final = await router.acompletion(
+        model="pair", messages=[{"role": "user", "content": "hello there"}], stream=stream
+    )
+    if stream:
+        async for _chunk in answer:  # pyright: ignore[reportGeneralTypeIssues]  # a streamed answer
+            pass
+
+    assert len(counted_models) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("router_settings", "request_settings"),
+    [({}, {}), ({}, {"disable_fallbacks": True}), ({"max_fallbacks": 0}, {})],
+    ids=["fallbacks-on", "request-disables-fallbacks", "router-allows-no-fallback"],
+)
+async def test_an_image_too_big_for_the_first_order_tier_goes_to_the_next_tier(
+    router_settings: Mapping[str, object], request_settings: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    image_bytes: Final = base64.b64decode(_png_data_uri(2048, 1024).split(",", 1)[1])
+    router: Final = Router(
+        model_list=[
+            _weighted_deployment("tiers", "tight", weight=1, itpm=600, order=1),
+            _weighted_deployment("tiers", "roomy", weight=1, itpm=1_000_000, order=2),
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+        **router_settings,
+    )
+    messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
+
+    with respx.mock(assert_all_called=True) as mock:
+        image: Final = mock.get(url).mock(return_value=httpx.Response(200, content=image_bytes))
+        answer: Final = await router.acompletion(model="tiers", messages=messages, **request_settings)
+
+    assert answer.choices[0].message.content == "roomy"
+    assert image.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_settings", [{}, {"disable_fallbacks": True}], ids=["fallbacks-on", "fallbacks-off"])
+async def test_an_image_too_big_for_one_deployment_of_an_order_tier_stays_in_that_tier(
+    request_settings: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    image_bytes: Final = base64.b64decode(_png_data_uri(2048, 1024).split(",", 1)[1])
+    router: Final = Router(
+        model_list=[
+            _weighted_deployment("tiers", "tight", weight=1_000_000, itpm=600, order=1),
+            _weighted_deployment("tiers", "first-tier-roomy", weight=1, itpm=1_000_000, order=1),
+            _weighted_deployment("tiers", "second-tier", weight=1, itpm=1_000_000, order=2),
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+    )
+    messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(url).mock(return_value=httpx.Response(200, content=image_bytes))
+        answer: Final = await router.acompletion(model="tiers", messages=messages, **request_settings)
+
+    assert answer.choices[0].message.content == "first-tier-roomy"
+
+
+def _tiers_whose_first_is_too_tight_for_the_image(second_tier_answer: str, tight_in_first_tier: int = 1) -> Router:
+    return Router(
+        model_list=[
+            *(_weighted_deployment("tiers", "tight", weight=1, itpm=600, order=1) for _ in range(tight_in_first_tier)),
+            _weighted_deployment("tiers", second_tier_answer, weight=1, itpm=1_000_000, order=2),
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+    )
+
+
+def _image_messages_and_mock(url: str) -> tuple[list[dict[str, object]], bytes]:
+    image_bytes: Final = base64.b64decode(_png_data_uri(2048, 1024).split(",", 1)[1])
+    return [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}], image_bytes
+
+
+async def _complete(
+    router: Router, messages: list[dict[str, object]], request_settings: Mapping[str, object], *, sync: bool
+) -> object:
+    if sync:
+        return router.completion(model="tiers", messages=messages, **request_settings)
+    return await router.acompletion(model="tiers", messages=messages, **request_settings)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tight_in_first_tier", [1, 2], ids=["one-tight", "two-tight"])
+@pytest.mark.parametrize("request_settings", [{}, {"disable_fallbacks": True}], ids=["fallbacks-on", "fallbacks-off"])
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_a_next_order_tier_that_fails_answers_with_its_own_error(
+    request_settings: Mapping[str, object], sync: bool, tight_in_first_tier: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    messages, image_bytes = _image_messages_and_mock(url)
+    router: Final = _tiers_whose_first_is_too_tight_for_the_image("litellm.InternalServerError", tight_in_first_tier)
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(url).mock(return_value=httpx.Response(200, content=image_bytes))
+        with pytest.raises(litellm.InternalServerError):
+            await _complete(router, messages, request_settings, sync=sync)
+
+
+@pytest.mark.parametrize("request_settings", [{}, {"disable_fallbacks": True}], ids=["fallbacks-on", "fallbacks-off"])
+def test_a_sync_call_sends_an_image_too_big_for_the_first_order_tier_to_the_next(
+    request_settings: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    messages, image_bytes = _image_messages_and_mock(url)
+    router: Final = _tiers_whose_first_is_too_tight_for_the_image("second-tier")
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(url).mock(return_value=httpx.Response(200, content=image_bytes))
+        answer: Final = router.completion(model="tiers", messages=messages, **request_settings)
+
+    assert answer.choices[0].message.content == "second-tier"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_an_image_too_big_for_its_order_tier_goes_to_the_next_when_the_tiers_other_deployment_is_refused(
+    sync: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    messages, image_bytes = _image_messages_and_mock(url)
+    short_window: Final = _weighted_deployment("tiers", "short-window", weight=1, itpm=1_000_000, order=1)
+    router: Final = Router(
+        model_list=[
+            _weighted_deployment("tiers", "tight", weight=1_000_000, itpm=600, order=1),
+            {**short_window, "model_info": {"id": uuid4().hex, "max_input_tokens": 5}},
+            _weighted_deployment("tiers", "second-tier", weight=1, itpm=1_000_000, order=2),
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        enable_pre_call_checks=True,
+        num_retries=0,
+    )
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(url).mock(return_value=httpx.Response(200, content=image_bytes))
+        answer: Final = await _complete(router, messages, {"disable_fallbacks": True}, sync=sync)
+
+    assert answer.choices[0].message.content == "second-tier"  # pyright: ignore[reportAttributeAccessIssue]  # a completion
+
+
+class _RoutesEverythingTo:
+    def __init__(self, group: str) -> None:
+        self.group: Final = group
+        self.calls: int = 0
+
+    async def async_pre_routing_hook(
+        self,
+        model: str,
+        request_kwargs: dict[str, object],
+        messages: list[dict[str, object]] | None = None,
+        input: object = None,
+        specific_deployment: bool = False,
+        call_type: str | None = None,
+    ) -> PreRoutingHookResponse:
+        self.calls += 1  # rebind-ok: the count the test reads
+        return PreRoutingHookResponse(
+            model=self.group,
+            messages=messages,
+            routing_decision={"router_model_name": "smart", "routed_model": self.group, "cause": "heuristic_scorer"},
+        )
+
+
+def _claude_code_request(session_id: str, agent_id: str | None) -> dict[str, object]:
+    headers: Final = {
+        "X-Claude-Code-Session-Id": session_id,
+        "x-app": "cli",
+        **({"x-claude-code-agent-id": agent_id} if agent_id is not None else {}),
+    }
+    return {"metadata": {"user_api_key_hash": "key-hash"}, "proxy_server_request": {"headers": headers}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first_tier_peer", "request_settings", "session_bound", "served_by"),
+    [
+        (True, {}, False, "first-tier-roomy"),
+        (True, {"disable_fallbacks": True}, False, "first-tier-roomy"),
+        (True, {}, True, "first-tier-roomy"),
+        (False, {"disable_fallbacks": True}, False, "second-tier"),
+        (False, {"disable_fallbacks": True}, True, "second-tier"),
+    ],
+    ids=[
+        "re-picked-fallbacks-on",
+        "re-picked-fallbacks-off",
+        "re-picked-for-a-session-bound-subagent",
+        "walked-fallbacks-off",
+        "walked-for-a-session-bound-subagent",
+    ],
+)
+async def test_a_routed_image_too_big_for_its_deployment_asks_the_router_once_and_keeps_its_decision(
+    first_tier_peer: bool,
+    request_settings: Mapping[str, object],
+    session_bound: bool,
+    served_by: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    messages, image_bytes = _image_messages_and_mock(url)
+    peer: Final = [_weighted_deployment("tiers", "first-tier-roomy", weight=1, itpm=1_000_000, order=1)]
+    router: Final = Router(
+        model_list=[
+            _weighted_deployment("tiers", "tight", weight=1_000_000, itpm=600, order=1),
+            *(peer if first_tier_peer else []),
+            _weighted_deployment("tiers", "second-tier", weight=1, itpm=1_000_000, order=2),
+            _weighted_deployment("plain", "plain", weight=1),
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+    )
+    hook: Final = _RoutesEverythingTo("tiers")
+    router.complexity_routers = {"smart": (TaggedPreRoutingStrategy(tags=(), strategy=hook),)}
+    session_id: Final = uuid4().hex
+    turn: Final = _claude_code_request(session_id, agent_id="agent-1" if session_bound else None)
+    if session_bound:
+        _ = await router.acompletion(
+            model="smart", messages=[{"role": "user", "content": "main turn"}], **_claude_code_request(session_id, None)
+        )
+    calls_before: Final = hook.calls
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(url).mock(return_value=httpx.Response(200, content=image_bytes))
+        answer: Final = await router.acompletion(
+            model="plain" if session_bound else "smart", messages=messages, **turn, **request_settings
+        )
+
+    assert answer.choices[0].message.content == served_by
+    assert hook.calls - calls_before == 1
+    assert turn["metadata"]["routing_decision"]["router_model_name"] == "smart"  # pyright: ignore[reportIndexIssue]  # the router stamps it
+
+
+class _LoggedModelGroups(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.groups: Final[list[object]] = []  # mutable-ok: what each success log named
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        logged: Final = kwargs.get("standard_logging_object")
+        self.groups.append(logged.get("model_group") if isinstance(logged, dict) else None)
+
+
+async def _logged_since(logged: _LoggedModelGroups, start: int) -> list[object]:
+    await asyncio.sleep(0)
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+    return logged.groups[start:]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_settings", [{}, {"disable_fallbacks": True}], ids=["fallbacks-on", "fallbacks-off"])
+async def test_a_tag_routed_image_too_big_for_its_tier_is_served_by_the_next_tier(
+    request_settings: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    messages, image_bytes = _image_messages_and_mock(url)
+    marker: Final = _weighted_deployment("smart", "marker", weight=1)
+    router: Final = Router(
+        model_list=[
+            {**marker, "litellm_params": {**marker["litellm_params"], "tags": ["route"]}},  # pyright: ignore[reportGeneralTypeIssues]  # the dict built above
+            _weighted_deployment("tiers", "tight", weight=1, itpm=600, order=1),
+            _weighted_deployment("tiers", "second-tier", weight=1, itpm=1_000_000, order=2),
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        enable_tag_filtering=True,
+        num_retries=0,
+    )
+    router.auto_routers = {"smart": [TaggedPreRoutingStrategy(tags=("route",), strategy=_RoutesEverythingTo("tiers"))]}
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(url).mock(return_value=httpx.Response(200, content=image_bytes))
+        answer: Final = await router.acompletion(
+            model="smart", messages=messages, metadata={"tags": ["route"]}, **request_settings
+        )
+
+    assert answer.choices[0].message.content == "second-tier"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first_tier_peer", "session_bound", "subagent_model", "served_by"),
+    [
+        (True, True, "plain", "first-tier-roomy"),
+        (True, True, "tiers", "first-tier-roomy"),
+        (False, True, "plain", "second-tier"),
+        (False, False, "smart", "second-tier"),
+    ],
+    ids=[
+        "re-picked-for-a-session-bound-subagent",
+        "re-picked-for-a-subagent-asking-for-the-routed-tier",
+        "walked-for-a-session-bound-subagent",
+        "walked",
+    ],
+)
+async def test_a_routed_request_re_picked_or_walked_past_a_deployments_itpm_is_logged_under_its_router(
+    first_tier_peer: bool,
+    session_bound: bool,
+    subagent_model: str,
+    served_by: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    logged: Final = _LoggedModelGroups()
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    messages, image_bytes = _image_messages_and_mock(url)
+    peer: Final = [_weighted_deployment("tiers", "first-tier-roomy", weight=1, itpm=1_000_000, order=1)]
+    router: Final = Router(
+        model_list=[
+            _weighted_deployment("tiers", "tight", weight=1_000_000, itpm=600, order=1),
+            *(peer if first_tier_peer else []),
+            _weighted_deployment("tiers", "second-tier", weight=1, itpm=1_000_000, order=2),
+            _weighted_deployment("plain", "plain", weight=1),
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+    )
+    router.complexity_routers = {"smart": (TaggedPreRoutingStrategy(tags=(), strategy=_RoutesEverythingTo("tiers")),)}
+    session_id: Final = uuid4().hex
+    if session_bound:
+        _ = await router.acompletion(
+            model="smart", messages=[{"role": "user", "content": "main turn"}], **_claude_code_request(session_id, None)
+        )
+    start: Final = len(await _logged_since(logged, 0))
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(url).mock(return_value=httpx.Response(200, content=image_bytes))
+        answer: Final = await router.acompletion(
+            model=subagent_model,
+            messages=messages,
+            **_claude_code_request(session_id, agent_id="agent-1" if session_bound else None),
+        )
+
+    assert answer.choices[0].message.content == served_by
+    assert await _logged_since(logged, start) == ["smart"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_settings", [{}, {"disable_fallbacks": True}], ids=["fallbacks-on", "fallbacks-off"])
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_a_tier_too_small_for_the_image_answers_with_the_next_tiers_rejected_key_once(
+    request_settings: Mapping[str, object], sync: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    messages, image_bytes = _image_messages_and_mock(url)
+    rejecting: Final = f"https://rejecting-{uuid4().hex}.test/v1"
+    router: Final = Router(
+        model_list=[
+            _weighted_deployment("tiers", "tight", weight=1, itpm=600, order=1),
+            _weighted_deployment("tiers", "tight", weight=1, itpm=600, order=1),
+            {
+                "model_name": "tiers",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "api_base": rejecting, "api_key": "<API_KEY>", "order": 2},
+                "model_info": {"id": uuid4().hex, "max_input_tokens": 1_000_000},
+            },
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+    )
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(url).mock(return_value=httpx.Response(200, content=image_bytes))
+        rejected: Final = mock.post(f"{rejecting}/chat/completions").mock(
+            return_value=httpx.Response(401, json={"error": {"message": "invalid api key", "code": "invalid_api_key"}})
+        )
+        with pytest.raises(litellm.AuthenticationError):
+            await _complete(router, messages, request_settings, sync=sync)
+
+    assert rejected.call_count == 1
+
+
+def _video_deployment(api_base: str, itpm: int, order: int) -> dict[str, object]:
+    return {
+        "model_name": "vid",
+        "litellm_params": {
+            "model": "openai/sora-2",
+            "api_base": api_base,
+            "api_key": "<API_KEY>",
+            "itpm": itpm,
+            "order": order,
+            "weight": 1_000_000 if itpm < 100 else 1,
+        },
+        "model_info": {"id": uuid4().hex},
+    }
+
+
+async def _create_video(router: Router, prompt: str, request_settings: Mapping[str, object], *, sync: bool) -> object:
+    if sync:
+        return router.video_generation(model="vid", prompt=prompt, seconds="4", **request_settings)
+    return await router.avideo_generation(model="vid", prompt=prompt, seconds="4", **request_settings)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_settings",
+    [{}, {"disable_fallbacks": True}, {"max_fallbacks": 0}],
+    ids=["fallbacks-on", "fallbacks-off", "no-fallback-allowed"],
+)
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_a_video_create_re_picked_past_a_deployments_itpm_is_not_sent_again_once_it_may_exist(
+    request_settings: Mapping[str, object], sync: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    small, peer, next_order = (f"https://{name}-{uuid4().hex}.test/v1" for name in ("small", "peer", "next"))
+    router: Final = Router(
+        model_list=[
+            _video_deployment(small, itpm=5, order=1),
+            _video_deployment(peer, itpm=100_000, order=1),
+            _video_deployment(next_order, itpm=100_000, order=2),
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+    )
+    prompt: Final = " ".join(["a cat on a skateboard rolling down a long hill at sunset"] * 7)
+    created: Final = {"id": "video_abc", "object": "video", "status": "queued", "created_at": 1, "model": "sora-2"}
+
+    with respx.mock(assert_all_called=False) as mock:
+        timed_out: Final = mock.post(url__startswith=peer).mock(
+            return_value=httpx.Response(504, json={"error": {"message": "the gateway gave up waiting"}})
+        )
+        resent: Final = mock.post(url__startswith=next_order).mock(return_value=httpx.Response(200, json=created))
+        with pytest.raises(litellm.Timeout):
+            await _create_video(router, prompt, request_settings, sync=sync)
+
+    assert (timed_out.call_count, resent.call_count) == (1, 0)
+
+
+async def _chat_text_with(router: Router, extra: Mapping[str, object]) -> object:
+    answer: Final = await router.acompletion(
+        model="limited", messages=[{"role": "user", "content": "hi"}], mock_response="hi", **extra
+    )
+    return answer.choices[0].message.content
+
+
+async def _messages_text_with(router: Router, extra: Mapping[str, object]) -> object:
+    answer: Final = await router.aanthropic_messages(
+        model="limited", messages=[{"role": "user", "content": "hi"}], max_tokens=10, mock_response="hi", **extra
+    )
+    return answer["content"][0]["text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", [_chat_text_with, _messages_text_with], ids=lambda call: call.__name__)
+@pytest.mark.parametrize("field", ["input", "prompt"])
+async def test_a_request_is_not_charged_for_a_field_the_provider_never_receives(
+    call: Callable[[Router, Mapping[str, object]], Awaitable[object]], field: str
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {"model": UNMAPPED_MODEL, "api_key": "<API_KEY>", "itpm": 100},
+                "model_info": {"id": uuid4().hex, "max_input_tokens": 1_000_000},
+            }
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+
+    text: Final = await call(router, {field: _INPUT_PAST_40_TOKENS * 20})
+
+    assert text == "hi"
+
+
+@pytest.mark.asyncio
+async def test_a_transcription_is_charged_for_its_prompt_and_not_a_stray_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    api_base: Final = "https://transcriber.local/v1"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "transcriber",
+                "litellm_params": {
+                    "model": "openai/whisper-1",
+                    "api_key": "<API_KEY>",
+                    "api_base": api_base,
+                    "itpm": 100,
+                },
+                "model_info": {"id": uuid4().hex},
+            }
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+    )
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.post(f"{api_base}/audio/transcriptions").respond(200, json={"text": "hello"})
+        answer: Final = await router.atranscription(
+            model="transcriber",
+            file=("speech.wav", io.BytesIO(b"offline audio"), "audio/wav"),
+            prompt="hi",
+            input=_INPUT_PAST_40_TOKENS * 20,
+        )
+
+    assert answer.text == "hello"
+
+
+@pytest.mark.asyncio
+async def test_an_interaction_is_charged_for_its_input_and_not_a_stray_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider_call: Final = AsyncMock(return_value={"id": "interaction"})
+    monkeypatch.setattr(litellm.interactions, "acreate", provider_call)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "interactions",
+                "litellm_params": {"model": UNMAPPED_MODEL, "api_key": "<API_KEY>", "itpm": 100},
+                "model_info": {"id": uuid4().hex},
+            }
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+
+    with pytest.raises(litellm.RateLimitError, match="ITPM limit=100"):
+        await router.acreate_interaction(model="interactions", input=_INPUT_PAST_40_TOKENS * 20, prompt="hi")
+
+    provider_call.assert_not_called()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", [_aembedding, _embedding], ids=lambda call: call.__name__)
+async def test_a_routed_embedding_is_admitted_on_a_deployment_whose_otpm_is_spent(
+    call: Callable[[Router, str], Awaitable[object]],
+) -> None:
+    deployment_id: Final = f"otpm-100-{uuid4().hex}"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {"model": UNMAPPED_MODEL, "api_key": "<API_KEY>", "otpm": 100},
+                "model_info": {"id": deployment_id},
+            }
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+    )
+    usage: Final = router._core._usage  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # the store the router counts io tokens in
+    now: Final = get_utc_datetime()
+    for minute in (now, now + timedelta(minutes=1)):
+        usage.increment_local(
+            CounterIncrement(_io(deployment_id, UNMAPPED_MODEL, "otpm", minute.strftime("%H-%M")), 100, 60)
+        )
+
+    assert await call(router, "hi") is not None
+    with pytest.raises(litellm.RateLimitError, match="OTPM limit=100"):
+        await router.acompletion(model="limited", messages=[{"role": "user", "content": "hi"}], mock_response="hi")
 
 
 _TURN_WITH_A_LARGE_INPUT_AND_OUTPUT_CAP: Final[Mapping[str, object]] = MappingProxyType(

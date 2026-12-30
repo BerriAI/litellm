@@ -2,6 +2,8 @@
 #    This tests litellm.token_counter.token_counter() function
 import asyncio
 import base64
+import contextlib
+import contextvars
 import copy
 import importlib
 import io
@@ -19,6 +21,7 @@ from itertools import chain
 from queue import SimpleQueue
 from typing import Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch, sentinel
+from uuid import uuid4
 
 import anyio.to_thread
 import httpx
@@ -57,6 +60,11 @@ from litellm.litellm_core_utils.token_counter import (
     get_image_dimensions,
     has_only_text_content,
     high_detail_image_token_upper_bound,
+    begin_image_pick,
+    end_image_pick,
+    image_download_failures_shared,
+    image_urls_left_for_the_attempt,
+    image_urls_sized_once_per_call,
     inline_pdf_token_delta,
     inline_pdf_token_deltas,
     is_openai_model,
@@ -1380,6 +1388,7 @@ def test_img_url_token_counter(img_url, monkeypatch):
 
         class _FakeResponse:
             headers = {"Content-Length": str(len(_tiny_png))}
+            is_success = True
 
             def read(self):
                 return _tiny_png
@@ -4667,6 +4676,273 @@ def test_cohere_image_embedding_batch_reserves_its_billed_image_tokens(backend: 
     images: Final = [_png_data_url(640, 640), _png_data_url(1000, 750)]
     _, media_tokens = split_embedding_input_tokens(images, lambda: (backend,))
     assert billed <= media_tokens <= billed + len(images)
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "hosted_vllm/litellm-unmapped-text-embedder",
+        "openrouter/litellm-unmapped-text-embedder",
+        "litellm_proxy/litellm-unmapped-text-embedder",
+    ],
+)
+def test_a_data_uri_to_an_embedding_model_the_cost_map_lacks_counts_as_its_text_toward_usage_based_routing(
+    backend: str,
+) -> None:
+    data_uri: Final = _png_data_url(40, 40)
+    deployment: Final = {"litellm_params": {"model": backend}}
+
+    assert deployment_input_tokens(None, [data_uri], [deployment])(deployment) == token_counter_new(text=[data_uri])
+
+
+class _ImageDownloads:
+    def __init__(self, *outcomes: bytes | httpx.Response | Exception) -> None:
+        self.outcomes: Final = iter(outcomes)
+        self.urls: Final[list[str]] = []
+
+    def safe_get(self, _client: object, url: str, **_kwargs: object) -> MagicMock | httpx.Response:
+        self.urls.append(url)
+        outcome: Final = next(self.outcomes)
+        if isinstance(outcome, Exception):
+            raise outcome
+        if isinstance(outcome, httpx.Response):
+            return outcome
+        return MagicMock(headers={"Content-Length": str(len(outcome))}, read=MagicMock(return_value=outcome))
+
+
+def _png_bytes(width: int, height: int) -> bytes:
+    return base64.b64decode(_png_data_url(width, height).split(",", 1)[1])
+
+
+def test_an_image_url_is_downloaded_once_per_call_however_often_the_call_sizes_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    downloads: Final = _ImageDownloads(_png_bytes(512, 384), _png_bytes(256, 128))
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", downloads.safe_get)
+    url: Final = f"https://example.com/{uuid4().hex}.png"
+
+    with image_urls_sized_once_per_call():
+        first_call: Final = [get_image_dimensions(url), get_image_dimensions(url)]
+        with image_urls_sized_once_per_call():
+            first_call_nested: Final = get_image_dimensions(url)
+    with image_urls_sized_once_per_call():
+        next_call: Final = get_image_dimensions(url)
+
+    assert (first_call, first_call_nested, next_call) == ([(512, 384), (512, 384)], (512, 384), (256, 128))
+    assert downloads.urls == [url, url]
+
+
+def test_an_image_url_whose_download_failed_is_downloaded_again_by_the_next_sizing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    downloads: Final = _ImageDownloads(ConnectionError("unreachable"), _png_bytes(512, 384))
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", downloads.safe_get)
+    url: Final = f"https://example.com/{uuid4().hex}.png"
+
+    with image_urls_sized_once_per_call():
+        with pytest.raises(ValueError, match="Could not fetch the image URL"):
+            get_image_dimensions(url)
+        retried: Final = get_image_dimensions(url)
+
+    assert retried == (512, 384)
+    assert downloads.urls == [url, url]
+
+
+def test_a_failed_image_download_is_shared_only_while_failures_are_shared(monkeypatch: pytest.MonkeyPatch) -> None:
+    downloads: Final = _ImageDownloads(ConnectionError("unreachable"), _png_bytes(512, 384))
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", downloads.safe_get)
+    url: Final = f"https://example.com/{uuid4().hex}.png"
+
+    with image_urls_sized_once_per_call():
+        with image_download_failures_shared():
+            with pytest.raises(ValueError, match="Could not fetch the image URL"):
+                get_image_dimensions(url)
+            with pytest.raises(ValueError, match="Could not fetch the image URL"):
+                get_image_dimensions(url)
+        after_sharing: Final = get_image_dimensions(url)
+
+    assert after_sharing == (512, 384)
+    assert downloads.urls == [url, url]
+
+
+def test_a_failed_image_download_is_not_shared_with_a_later_batch_of_the_same_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    downloads: Final = _ImageDownloads(ConnectionError("unreachable"), _png_bytes(512, 384))
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", downloads.safe_get)
+    url: Final = f"https://example.com/{uuid4().hex}.png"
+
+    with image_urls_sized_once_per_call():
+        with image_download_failures_shared(), pytest.raises(ValueError, match="Could not fetch the image URL"):
+            get_image_dimensions(url)
+        with image_download_failures_shared():
+            later_batch: Final = (get_image_dimensions(url), get_image_dimensions(url))
+
+    assert later_batch == ((512, 384), (512, 384))
+    assert downloads.urls == [url, url]
+
+
+def test_a_pick_and_its_attempt_share_a_failed_image_download_and_the_next_pick_downloads_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    downloads: Final = _ImageDownloads(httpx.ReadTimeout("too slow"), _png_bytes(512, 384))
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", downloads.safe_get)
+    url: Final = f"https://example.com/{uuid4().hex}.png"
+
+    with image_urls_sized_once_per_call():
+        begin_image_pick()
+        with image_download_failures_shared(), pytest.raises(ValueError, match="Could not fetch the image URL"):
+            get_image_dimensions(url)
+        with image_download_failures_shared(), pytest.raises(ValueError, match="Could not fetch the image URL"):
+            get_image_dimensions(url)
+        end_image_pick()
+        begin_image_pick()
+        with image_download_failures_shared():
+            next_pick: Final = get_image_dimensions(url)
+
+    assert next_pick == (512, 384)
+    assert downloads.urls == [url, url]
+
+
+@pytest.mark.parametrize(
+    ("outcomes", "attempt_sees"),
+    [
+        ((ConnectionError("unreachable"), ConnectionError("still unreachable"), _png_bytes(512, 384)), None),
+        ((ConnectionError("unreachable"), _png_bytes(512, 384)), (512, 384)),
+    ],
+    ids=["a-later-failure-keeps-the-picks", "a-later-read-replaces-it"],
+)
+def test_a_check_outside_the_pick_that_fails_again_leaves_the_picks_failure_for_its_attempt(
+    outcomes: tuple[bytes | Exception, ...], attempt_sees: tuple[int, int] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    downloads: Final = _ImageDownloads(*outcomes)
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", downloads.safe_get)
+    url: Final = f"https://example.com/{uuid4().hex}.png"
+
+    def _sized_or_none() -> tuple[int, int] | None:
+        try:
+            return get_image_dimensions(url)
+        except ValueError:
+            return None
+
+    with image_urls_sized_once_per_call():
+        begin_image_pick()
+        with image_download_failures_shared():
+            picked: Final = _sized_or_none()
+        _outside_the_pick: Final = _sized_or_none()
+        with image_download_failures_shared():
+            attempted: Final = _sized_or_none()
+
+    assert (picked, attempted) == (None, attempt_sees)
+    assert downloads.urls == [url, url]
+
+
+def test_the_fit_check_leaves_an_image_url_for_the_attempt_to_download(monkeypatch: pytest.MonkeyPatch) -> None:
+    downloads: Final = _ImageDownloads(_png_bytes(512, 384))
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", downloads.safe_get)
+    url: Final = f"https://example.com/{uuid4().hex}.png"
+
+    with image_urls_sized_once_per_call():
+        with image_urls_left_for_the_attempt(), pytest.raises(ValueError, match="sized by the attempt"):
+            get_image_dimensions(url)
+        attempted: Final = get_image_dimensions(url)
+
+    assert attempted == (512, 384)
+    assert downloads.urls == [url]
+
+
+def test_the_fit_check_reuses_an_image_size_its_call_already_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    downloads: Final = _ImageDownloads(_png_bytes(512, 384))
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", downloads.safe_get)
+    url: Final = f"https://example.com/{uuid4().hex}.png"
+
+    with image_urls_sized_once_per_call():
+        attempted: Final = get_image_dimensions(url)
+        with image_urls_left_for_the_attempt():
+            refit: Final = get_image_dimensions(url)
+
+    assert (attempted, refit) == ((512, 384), (512, 384))
+    assert downloads.urls == [url]
+
+
+def _size_in_thread(url: str) -> Future[tuple[int, int]]:
+    outcome: Final[Future[tuple[int, int]]] = Future()
+    context: Final = contextvars.copy_context()
+
+    def _run() -> None:
+        try:
+            outcome.set_result(context.run(get_image_dimensions, url))
+        except BaseException as error:
+            outcome.set_exception(error)
+
+    threading.Thread(target=_run, daemon=True).start()
+    return outcome
+
+
+def test_a_sizing_waiting_on_the_same_calls_failed_download_fails_with_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    download_started: Final = threading.Event()
+    release_download: Final = threading.Event()
+
+    def _unreachable(_client: object, _url: str, **_kwargs: object) -> MagicMock:
+        download_started.set()
+        release_download.wait(30)
+        raise httpx.ConnectError("unreachable")
+
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", _unreachable)
+    url: Final = f"https://example.com/{uuid4().hex}.png"
+
+    with image_urls_sized_once_per_call():
+        first: Final = _size_in_thread(url)
+        assert download_started.wait(30)
+        waiting: Final = _size_in_thread(url)
+        release_download.set()
+        errors: Final = (first.exception(timeout=30), waiting.exception(timeout=30))
+
+    assert all(isinstance(error, ValueError) for error in errors)
+
+
+def test_failure_sharing_ends_cleanly_while_other_threads_of_the_call_size_images(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _unreachable(_client: object, _url: str, **_kwargs: object) -> MagicMock:
+        raise httpx.ConnectError("unreachable")
+
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", _unreachable)
+    stop: Final = threading.Event()
+    sized_urls: Final[SimpleQueue[str]] = SimpleQueue()
+
+    def _size_new_urls() -> None:
+        while not stop.is_set():
+            url: Final = f"https://example.com/{uuid4().hex}.png"
+            with contextlib.suppress(ValueError):
+                get_image_dimensions(url)
+            sized_urls.put(url)
+
+    def _share_failures_then_stop() -> bool:
+        with image_download_failures_shared():
+            return True
+
+    switch_interval: Final = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        with image_urls_sized_once_per_call():
+            sizers: Final = tuple(
+                threading.Thread(target=contextvars.copy_context().run, args=(_size_new_urls,), daemon=True)
+                for _ in range(3)
+            )
+            for sizer in sizers:
+                sizer.start()
+            try:
+                ended: Final = sum(_share_failures_then_stop() for _ in range(300))
+            finally:
+                stop.set()
+                for sizer in sizers:
+                    sizer.join(30)
+    finally:
+        sys.setswitchinterval(switch_interval)
+
+    assert ended == 300
+    assert not sized_urls.empty()
 
 
 def _jpeg_640(exif: bytes = b"", icc_profile: bytes = b"") -> bytes:

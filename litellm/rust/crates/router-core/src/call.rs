@@ -162,7 +162,22 @@ struct Target {
     failover_excluded: Arc<[String]>,
     /// The group a pre-routing hook selected for the level's failed attempt, if it rewrote it.
     routed: Option<String>,
+    /// The group a session binding served the level's failed attempt as.
+    served_as: Option<String>,
+    /// What the hook picked for an earlier level of the request, which a re-pick or order walk
+    /// over one deployment's itpm resolves without running the hook again.
+    hook_pick: Option<HookPick>,
+    /// The order tier a re-pick over one deployment's itpm picks from.
+    re_pick_tier: Option<i64>,
+    /// The name the level's attempts are logged under when it is not `group`.
+    logged_as: Option<String>,
     last_resort: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct HookPick {
+    group: String,
+    served_as: Option<String>,
 }
 
 /// One level of the fallback chain as every step of it sees it: the call it belongs to, the
@@ -217,8 +232,9 @@ enum Next {
     Order(String, i64),
     /// An order level the level's first pick already passed, without the deployments that failed.
     OrderPeers(String, i64, Arc<[String]>),
-    /// A weighted failover hop: the same group without the deployments already excluded.
-    Failover(String, Arc<[String]>),
+    /// A weighted failover hop: the same group without the deployments already excluded, kept
+    /// to the order tier of the deployment a request over its itpm failed on.
+    Failover(String, Arc<[String]>, Option<i64>),
 }
 
 /// An attempt the chain already made (`fallback_attempt_key`).
@@ -594,6 +610,10 @@ impl<H: RouterHost> Call<'_, H> {
             excluded: Arc::from([]),
             failover_excluded: Arc::from([]),
             routed: None,
+            served_as: None,
+            hook_pick: None,
+            re_pick_tier: None,
+            logged_as: None,
             last_resort: false,
         };
         let level = Level {
@@ -666,7 +686,11 @@ impl<H: RouterHost> Call<'_, H> {
         });
         let (snapshot, request, at) = (level.snapshot, level.request, level.at);
         self.level_failed(&level, &error, false);
-        if self.raises_without_fallback(snapshot, request, &error) {
+        let over_this_deployment = error
+            .attempt()
+            .is_some_and(|failure| failure.is_a("RequestOverDeploymentItpmError"));
+        let fallbacks_off = self.raises_without_fallback(snapshot, request, &error);
+        if fallbacks_off && !over_this_deployment {
             return Err(error);
         }
         // `async_function_with_fallbacks_common_utils` lists the group's deployments
@@ -688,17 +712,23 @@ impl<H: RouterHost> Call<'_, H> {
             &error,
             passed.as_ref(),
         );
-        if !order_path {
+        if !order_path && !fallbacks_off {
             self.host.observe(&RouterEvent::FallingBack {
                 level: at.level,
                 model: level.target.group.clone(),
             });
         }
         level.target.routed = routed;
+        level.target.served_as = served_as.clone();
         // `_maybe_run_weighted_failover`: its own `run_async_fallback`, before the regular one.
         level.target.failover_excluded =
             failed_in_order_levels(&level, level.target.routed.as_deref());
-        let failover = if order_path {
+        let stays_in_its_order_tier = order_path
+            && over_this_deployment
+            && self
+                .another_in_its_order_tier(&level, failed_id.as_deref())
+                .await;
+        let failover = if order_path && !stays_in_its_order_tier {
             None
         } else {
             match self
@@ -714,18 +744,35 @@ impl<H: RouterHost> Call<'_, H> {
                 }
             }
         };
+        let mut re_picked_group = None;
         if let Some(failover) = failover {
             let excluded = match &failover {
-                Next::Failover(_, excluded) => excluded.clone(),
+                Next::Failover(_, excluded, _) => excluded.clone(),
                 _ => Arc::from([]),
             };
             level.target.failover_excluded = excluded;
-            match self.run_fallbacks(&mut level, vec![failover]).await {
+            match self
+                .run_fallbacks(
+                    &mut level,
+                    vec![failover],
+                    over_this_deployment,
+                    over_this_deployment,
+                )
+                .await
+            {
                 Ok(response) => return Ok(response),
                 Err(Some(raised))
                     if ends_call(&raised) || level.chain.guardrail_blocked_a_retry =>
                 {
                     return Err(raised);
+                }
+                // A request over one deployment's itpm re-picked what was left of its group.
+                Err(raised)
+                    if over_this_deployment
+                        && (fallbacks_off || order_path)
+                        && !raised.as_ref().is_some_and(may_have_created) =>
+                {
+                    re_picked_group = Some(raised);
                 }
                 Err(raised)
                     if !raised.as_ref().is_some_and(may_have_created)
@@ -740,6 +787,36 @@ impl<H: RouterHost> Call<'_, H> {
                 }
             }
         }
+        let max_fallbacks = request
+            .max_fallbacks
+            .unwrap_or(snapshot.settings.max_fallbacks);
+        let counted_fallbacks_off = fallbacks_off || at.depth >= max_fallbacks;
+        if order_path && over_this_deployment && counted_fallbacks_off {
+            let tiers: Vec<Next> = targets
+                .iter()
+                .flatten()
+                .filter(|next| matches!(next, Next::Order(..) | Next::OrderPeers(..)))
+                .cloned()
+                .collect();
+            if !tiers.is_empty() {
+                match self.run_fallbacks(&mut level, tiers, true, true).await {
+                    Ok(response) => return Ok(response),
+                    Err(Some(raised)) => re_picked_group = Some(Some(raised)),
+                    // The re-pick already tried every tier left.
+                    Err(None) => {}
+                }
+            }
+        }
+        if counted_fallbacks_off && let Some(raised) = re_picked_group {
+            self.host.observe(&RouterEvent::OrderChainFailed {
+                level: at.level,
+                last_hop: raised.is_some(),
+            });
+            return Err(raised.unwrap_or(error));
+        }
+        if fallbacks_off {
+            return Err(error);
+        }
         let Some(targets) = targets else {
             self.host.observe(&RouterEvent::FallbacksFailed {
                 level: at.level,
@@ -748,10 +825,21 @@ impl<H: RouterHost> Call<'_, H> {
             });
             return Err(error);
         };
-        let last_hop_error = match self.run_fallbacks(&mut level, targets).await {
+        let last_hop_error = match self
+            .run_fallbacks(&mut level, targets, false, over_this_deployment)
+            .await
+        {
             Ok(response) => return Ok(response),
             Err(Some(raised)) if ends_call(&raised) || level.chain.guardrail_blocked_a_retry => {
                 return Err(raised);
+            }
+            // The re-pick walked every tier left, so the level raises what it raised.
+            Err(None) if re_picked_group.as_ref().is_some_and(Option::is_some) => {
+                self.host.observe(&RouterEvent::OrderChainFailed {
+                    level: at.level,
+                    last_hop: true,
+                });
+                return Err(re_picked_group.flatten().unwrap_or(error));
             }
             Err(raised) => raised,
         };
@@ -858,12 +946,17 @@ impl<H: RouterHost> Call<'_, H> {
     }
 
     /// `run_async_fallback` over one chain: the depth is checked once on entry, then every
-    /// target tried counts one more. When the chain served nothing, the error its last hop
+    /// target tried counts one more, except in a chain that re-picks the group of a request over
+    /// one deployment's itpm (`uncounted`), which neither checks nor adds to the depth. A walk of
+    /// such a request's order tiers (`keeps_hook_pick`) resolves the group its pre-routing hook
+    /// picked without asking the hook again. When the chain served nothing, the error its last hop
     /// raised (`error_from_fallbacks`), or `None` when no hop ran.
     fn run_fallbacks<'a>(
         &'a self,
         level: &'a mut Level<'_>,
         targets: Vec<Next>,
+        uncounted: bool,
+        keeps_hook_pick: bool,
     ) -> BoxFuture<'a, Result<RouterResponse<H::Response>, Option<Error>>> {
         Box::pin(async move {
             let (snapshot, op, request, at) = (level.snapshot, level.op, level.request, level.at);
@@ -871,7 +964,7 @@ impl<H: RouterHost> Call<'_, H> {
             let max_fallbacks = request
                 .max_fallbacks
                 .unwrap_or(snapshot.settings.max_fallbacks);
-            if at.depth >= max_fallbacks {
+            if at.depth >= max_fallbacks && !uncounted {
                 return Err(None);
             }
             let failed = Tried::Target(FallbackTarget::Name(
@@ -920,7 +1013,7 @@ impl<H: RouterHost> Call<'_, H> {
                             Some(*order),
                         )
                     }
-                    Next::Failover(group, excluded) => {
+                    Next::Failover(group, excluded, _) => {
                         let mut key = excluded.to_vec();
                         key.sort();
                         (Tried::Failover(group.clone(), key), group.clone(), None)
@@ -976,7 +1069,9 @@ impl<H: RouterHost> Call<'_, H> {
                     _ => unroutable = None,
                 }
                 let group = unroutable.as_ref().map_or(group, id_text);
-                hop += 1;
+                if !uncounted {
+                    hop += 1;
+                }
                 self.host.observe(&RouterEvent::RetryLogged {
                     scope: at.scope,
                     level: at.level,
@@ -985,9 +1080,18 @@ impl<H: RouterHost> Call<'_, H> {
                     cause: RetryCause::Level,
                 });
                 chain.scopes += 1;
+                let first_pick_name = target
+                    .logged_as
+                    .clone()
+                    .or_else(|| target.served_as.clone())
+                    .unwrap_or_else(|| target.group.clone());
+                let served_as = match &next {
+                    Next::Failover(..) if uncounted => first_pick_name.clone(),
+                    _ => group.clone(),
+                };
                 self.host.observe(&RouterEvent::Fallback {
                     from: target.group.clone(),
-                    to: group.clone(),
+                    to: served_as.clone(),
                     order,
                     depth: hop,
                     level: at.level + 1,
@@ -1003,12 +1107,26 @@ impl<H: RouterHost> Call<'_, H> {
                     _ => None,
                 };
                 let excluded = match &next {
-                    Next::Failover(_, excluded) | Next::OrderPeers(_, _, excluded) => {
+                    Next::Failover(_, excluded, _) | Next::OrderPeers(_, _, excluded) => {
                         excluded.clone()
                     }
                     Next::Fallback(..) | Next::Order(..) => target.excluded.clone(),
                 };
                 let optional = matches!(next, Next::OrderPeers(..));
+                let re_pick_tier = match &next {
+                    Next::Failover(_, _, tier) => *tier,
+                    _ => None,
+                };
+                let walks_a_tier = matches!(next, Next::Order(..) | Next::OrderPeers(..));
+                let hook_pick = (target.routed.is_some() || target.served_as.is_some())
+                    .then(|| HookPick {
+                        group: target
+                            .routed
+                            .clone()
+                            .unwrap_or_else(|| target.group.clone()),
+                        served_as: target.served_as.clone(),
+                    })
+                    .filter(|_| uncounted || (keeps_hook_pick && walks_a_tier));
                 let next = Target {
                     group: group.clone(),
                     order,
@@ -1016,6 +1134,13 @@ impl<H: RouterHost> Call<'_, H> {
                     excluded,
                     failover_excluded: target.failover_excluded.clone(),
                     routed: None,
+                    served_as: None,
+                    logged_as: hook_pick
+                        .as_ref()
+                        .map(|_| first_pick_name)
+                        .filter(|name| *name != group),
+                    hook_pick,
+                    re_pick_tier,
                     last_resort: false,
                 };
                 let parent = at;
@@ -1045,7 +1170,7 @@ impl<H: RouterHost> Call<'_, H> {
                 };
                 self.host.observe(&RouterEvent::FallbackDone {
                     from: target.group.clone(),
-                    to: group,
+                    to: served_as,
                     level: parent.level,
                     scope: at.scope,
                     parent: parent.scope,
@@ -1053,7 +1178,9 @@ impl<H: RouterHost> Call<'_, H> {
                 });
                 match result {
                     Ok(mut response) => {
-                        response.attempted_fallbacks = hop;
+                        if !uncounted {
+                            response.attempted_fallbacks = hop;
+                        }
                         return Ok(response);
                     }
                     Err(raised)
@@ -1071,9 +1198,45 @@ impl<H: RouterHost> Call<'_, H> {
         })
     }
 
+    /// Another deployment of the failed one's order tier that is not cooling down and the level
+    /// has not failed on yet, which a request over the failed deployment's itpm may still fit.
+    async fn another_in_its_order_tier(&self, level: &Level<'_>, failed_id: Option<&str>) -> bool {
+        let group = level
+            .target
+            .routed
+            .as_deref()
+            .unwrap_or(&level.target.group);
+        let members = listed_members(level.snapshot, level.request, group);
+        let Some(failed) = failed_id.and_then(|id| members.iter().find(|d| d.id == id)) else {
+            return false;
+        };
+        let excluded = &level.target.failover_excluded;
+        let skip_batch_only = skips_batch_only(level.request, &members);
+        let peers: Vec<String> = members
+            .iter()
+            .filter(|d| d.order() == failed.order() && d.id != failed.id)
+            .filter(|d| !excluded.contains(&d.id))
+            .filter(|d| !skip_batch_only || !d.serves_only_batches())
+            .map(|d| d.id.clone())
+            .collect();
+        if peers.is_empty() {
+            return false;
+        }
+        let cooling = self
+            .health()
+            .cooling(&peers, !skip_batch_only)
+            .await
+            .unwrap_or_default();
+        peers
+            .iter()
+            .any(|id| !cooling.iter().any(|(cooled, _)| cooled == id))
+    }
+
     /// `_maybe_run_weighted_failover`'s hop for a failed deployment, when it applies: the
     /// simple-shuffle group re-picked without every deployment already excluded, while one
-    /// that is not cooling down remains.
+    /// that is not cooling down remains. A request alone over the picked deployment's itpm limit
+    /// (`RequestOverDeploymentItpmError`) takes that hop in any group, whatever its strategy and
+    /// `enable_weighted_failover`, since another deployment of the group may fit it.
     async fn weighted_failover(
         &self,
         level: &Level<'_>,
@@ -1086,7 +1249,9 @@ impl<H: RouterHost> Call<'_, H> {
             target,
             ..
         } = level;
-        if !snapshot.settings.enable_weighted_failover {
+        let over_this_deployment = retried_failure(error)
+            .is_some_and(|failure| failure.is_a("RequestOverDeploymentItpmError"));
+        if !snapshot.settings.enable_weighted_failover && !over_this_deployment {
             return Ok(None);
         }
         if retried_failure(error).is_some_and(|failure| {
@@ -1097,7 +1262,9 @@ impl<H: RouterHost> Call<'_, H> {
         }
         // `_get_routing_context` runs first, whatever failed: a stale routing-group member map
         // raises its `KeyError` here.
-        snapshot.missing_routing_group(request, &target.group)?;
+        if snapshot.settings.enable_weighted_failover {
+            snapshot.missing_routing_group(request, &target.group)?;
+        }
         if request.skip_weighted_failover || error.attempt().is_none() {
             return Ok(None);
         }
@@ -1112,7 +1279,8 @@ impl<H: RouterHost> Call<'_, H> {
             &kind,
             &target.group,
         );
-        if strategy != litellm_router_types::RoutingStrategy::SimpleShuffle {
+        if strategy != litellm_router_types::RoutingStrategy::SimpleShuffle && !over_this_deployment
+        {
             return Ok(None);
         }
         let Some(failed_id) = failed_id else {
@@ -1122,7 +1290,12 @@ impl<H: RouterHost> Call<'_, H> {
         if !excluded.iter().any(|id| id == failed_id) {
             excluded.push(failed_id.to_owned());
         }
-        let members = listed_members(snapshot, request, &target.group);
+        let group = if over_this_deployment {
+            target.routed.as_deref().unwrap_or(&target.group)
+        } else {
+            &target.group
+        };
+        let members = listed_members(snapshot, request, group);
         let skip_batch_only = skips_batch_only(request, &members);
         let ids: Vec<String> = members
             .iter()
@@ -1137,7 +1310,12 @@ impl<H: RouterHost> Call<'_, H> {
         let remaining = ids
             .iter()
             .any(|id| !excluded.contains(id) && !cooling.iter().any(|(cooled, _)| cooled == id));
-        Ok(remaining.then(|| Next::Failover(target.group.clone(), excluded.into())))
+        let tier = members
+            .iter()
+            .find(|d| d.id == failed_id)
+            .and_then(|d| d.order())
+            .filter(|_| over_this_deployment);
+        Ok(remaining.then(|| Next::Failover(target.group.clone(), excluded.into(), tier)))
     }
 
     /// The order tiers the level's first pick passed on its way to the one it served, that one
@@ -1382,7 +1560,7 @@ impl<H: RouterHost> Call<'_, H> {
         let (snapshot, op, request, at) = (level.snapshot, level.op, level.request, level.at);
         let target = &level.target;
         let mut inputs = SelectInputs {
-            target_order: target.order,
+            target_order: target.order.or(target.re_pick_tier),
             excluded_ids: target.excluded.clone(),
             requested: Some(target.group.clone()),
             fallback_hop: at.level > 0,
@@ -1823,6 +2001,7 @@ impl<H: RouterHost> Call<'_, H> {
             request: request.clone(),
             deployment: deployment.clone(),
             name: target.group.clone(),
+            logged_as: target.logged_as.clone(),
             model_group: if defaulted {
                 target.group.clone()
             } else {
@@ -2020,23 +2199,33 @@ impl<H: RouterHost> Call<'_, H> {
         });
         let excluded_ids = union_of(&request.excluded_ids, &inputs.excluded_ids);
         let skipped_ids = union_of(&request.retry_skipped_ids, &inputs.skipped_ids);
-        let routed = self
-            .pre_routed(PreRoute {
-                op,
-                request,
-                name: &target.group,
-                fallback_depth: at.depth,
-                retry,
-                excluded_ids: &excluded_ids,
-                skipped_ids: &skipped_ids,
-                target_order: inputs
-                    .target_order
-                    .or(request.target_order.filter(|_| !inputs.fallback_hop)),
-            })
-            .await?;
+        let routed = match &target.hook_pick {
+            Some(pick) => PreRouted::Model(pick.group.clone()),
+            None => {
+                self.pre_routed(PreRoute {
+                    op,
+                    request,
+                    name: &target.group,
+                    fallback_depth: at.depth,
+                    retry,
+                    excluded_ids: &excluded_ids,
+                    skipped_ids: &skipped_ids,
+                    target_order: inputs
+                        .target_order
+                        .or(request.target_order.filter(|_| !inputs.fallback_hop)),
+                })
+                .await?
+            }
+        };
         let (routed, served_as) = match routed {
             PreRouted::Bound { model, group } => (PreRouted::Model(model), Some(group)),
-            other => (other, None),
+            other => (
+                other,
+                target
+                    .hook_pick
+                    .as_ref()
+                    .and_then(|pick| pick.served_as.clone()),
+            ),
         };
         match routed {
             PreRouted::Model(name) => {
@@ -2117,6 +2306,7 @@ impl<H: RouterHost> Call<'_, H> {
             request: request.clone(),
             deployment,
             name: target.group.clone(),
+            logged_as: target.logged_as.clone(),
             model_group: target.group.clone(),
             routed: None,
             target_order: target.order,

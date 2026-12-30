@@ -80,6 +80,8 @@ from litellm.litellm_core_utils.socket_logging import (
 )
 from litellm.litellm_core_utils.token_counter import (
     count_embedding_input_tokens,
+    count_pretokenized_input,
+    embedding_input_type,
     estimate_media_block_tokens,
     offload_token_count,
     split_embedding_input_tokens,
@@ -1170,11 +1172,6 @@ def _get_explicit_output_cap(data: object, call_type: str | None) -> int | None:
         parsed for field in fields for parsed in (_parse_output_cap_value(request.get(field)),) if parsed is not None
     )
     return max(output_cap_values, default=None)
-
-
-def _embedding_input_type(request: Mapping[str, object] | None) -> str | None:
-    input_type: Final = (request.get("inputType") or request.get("input_type")) if request is not None else None
-    return input_type if isinstance(input_type, str) else None
 
 
 def _instruction_text(request: Mapping[str, object], call_type: str | None) -> str:
@@ -2376,16 +2373,6 @@ def _responses_input_to_chat_messages(data: object) -> Sequence[object]:
     )
 
 
-def _count_pretokenized_embedding_input(value: object) -> int | None:
-    if not isinstance(value, list):
-        return None
-    if all(isinstance(token, int) for token in value):
-        return len(value)
-    if all(isinstance(token_ids, list) and all(isinstance(token, int) for token in token_ids) for token_ids in value):
-        return sum(len(token_ids) for token_ids in value)
-    return None
-
-
 def _rerank_input_to_text(data: Mapping[str, object]) -> str:
     documents: Final = data.get("documents")
     document_items: Final[Sequence[object]] = documents if isinstance(documents, list) else ()  # pyright: ignore[reportUnknownVariableType]  # rerank documents are validated runtime JSON
@@ -2441,9 +2428,7 @@ def estimate_precise_input_tokens(
     )
     is_embedding_request: Final = _is_embedding_request(request, call_type)
     raw_embedding_input: Final = request.get("input") if is_embedding_request else None
-    pretokenized_input_tokens: Final = (
-        _count_pretokenized_embedding_input(raw_embedding_input) if is_embedding_request else None
-    )
+    pretokenized_input_tokens: Final = count_pretokenized_input(raw_embedding_input) if is_embedding_request else None
     if pretokenized_input_tokens is not None:
         return pretokenized_input_tokens
     embedding_text, embedding_media_tokens = (
@@ -2451,8 +2436,8 @@ def estimate_precise_input_tokens(
             raw_embedding_input,
             lambda: limiter.media_model_resolver(model or "", team_id),
             model,
-            _embedding_input_type(request),
-            embedding_media_source_images(request, _embedding_input_type(request)),
+            embedding_input_type(request),
+            embedding_media_source_images(request, embedding_input_type(request).camel_case_first),
         )
         if is_embedding_request
         else (None, 0)
@@ -3124,8 +3109,8 @@ def estimate_tokens_and_unpriced_media(
             original_input,
             lambda: _media_models(media_model_resolver, fallback_model or "", team_id),
             fallback_model,
-            _embedding_input_type(estimable_data),
-            embedding_media_source_images(estimable_data, _embedding_input_type(estimable_data)),
+            embedding_input_type(estimable_data),
+            embedding_media_source_images(estimable_data, embedding_input_type(estimable_data).camel_case_first),
         )
         if include_media and is_embedding_call
         else (original_input, 0, False)
