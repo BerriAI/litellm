@@ -36,7 +36,11 @@ from litellm.litellm_core_utils.tool_fields import OPENAI_MAX_TOOL_NAME_LENGTH
 from litellm.llms.anthropic.messages.adapters.handler import (
     LiteLLMMessagesToCompletionTransformationHandler,
 )
-from litellm.llms.anthropic.messages.adapters.transformation import AnthropicAdapter, LiteLLMAnthropicMessagesAdapter, truncate_tool_name
+from litellm.llms.anthropic.messages.adapters.transformation import (
+    AnthropicAdapter,
+    LiteLLMAnthropicMessagesAdapter,
+    truncate_tool_name,
+)
 from litellm.llms.anthropic.messages.native.mid_conversation_system import (
     CONVERTED_SYSTEM_NOTE,
 )
@@ -4011,10 +4015,6 @@ def test_truncate_tool_name_avoids_collisions():
     assert result1 != result2  # Different hashes prevent collision
 
 
-
-
-
-
 def test_translate_anthropic_tools_with_long_names():
     """Tools with long names should be truncated and mapped."""
     long_name = "computer_tool_with_very_long_descriptive_name_that_exceeds_openai_limit_completely"
@@ -5532,7 +5532,10 @@ def test_tool_result_text_document_reaches_foundry_inside_the_tool_turn():
                 {
                     "toolu_01": [
                         {"type": "text", "text": "Read notes.txt"},
-                        {"type": "document", "source": {"type": "base64", "media_type": "text/plain", "data": text_b64}},
+                        {
+                            "type": "document",
+                            "source": {"type": "base64", "media_type": "text/plain", "data": text_b64},
+                        },
                     ]
                 }
             ),
@@ -7696,7 +7699,9 @@ async def test_bedrock_converse_claude_without_a_thinking_block_gets_only_the_ef
 
 
 @pytest.mark.asyncio
-async def test_bedrock_converse_claude_gets_the_task_budget_with_the_beta_that_unlocks_it(_converse_route: respx.Route) -> None:
+async def test_bedrock_converse_claude_gets_the_task_budget_with_the_beta_that_unlocks_it(
+    _converse_route: respx.Route,
+) -> None:
     await litellm.anthropic.messages.acreate(
         model=f"bedrock/converse/{_CONVERSE_EFFORT_MODEL}",
         max_tokens=2000,
@@ -7712,7 +7717,9 @@ async def test_bedrock_converse_claude_gets_the_task_budget_with_the_beta_that_u
 
 
 @pytest.mark.asyncio
-async def test_bedrock_converse_claude_drops_the_task_budgets_beta_from_a_request_without_a_task_budget(_converse_route: respx.Route) -> None:
+async def test_bedrock_converse_claude_drops_the_task_budgets_beta_from_a_request_without_a_task_budget(
+    _converse_route: respx.Route,
+) -> None:
     await litellm.anthropic.messages.acreate(
         model=f"bedrock/converse/{_CONVERSE_EFFORT_MODEL}",
         max_tokens=2000,
