@@ -34,6 +34,7 @@ _OBJECT_MAP: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str,
 FAL_AI_QUEUE_DEFAULT_BASE: Final[str] = "https://queue.fal.run"
 FAL_BILLABLE_UNITS_HEADER: Final[str] = "x-fal-billable-units"
 _UNIT_RATE_FIELD: Final[str] = "output_cost_per_billable_unit"
+_EVERY_REQUEST_PRICE_FIELDS: Final[frozenset[str]] = frozenset({"output_cost_per_image", "output_cost_per_video"})
 
 
 def fal_ai_queue_base() -> str:
@@ -147,10 +148,13 @@ def _registers_another_output_price(raw_entry: object) -> bool:
     """
     An operator's ``register_model`` price replaces the catalog unit rate it did not name, unless the catalog
     row has an output price of its own besides that rate: there the operator changed one estimate of a
-    row that still bills by the unit.
+    row that still bills by the unit. A price that covers only some requests, such as one resolution's or a
+    per-pixel one, leaves the unit rate in place, since the other requests would have no price without it.
     """
     registered: Final = _registered_fields(raw_entry)
     if _UNIT_RATE_FIELD in registered or not isinstance(raw_entry, Mapping):
+        return False
+    if not registered & _EVERY_REQUEST_PRICE_FIELDS:
         return False
     row: Final = _OBJECT_MAP.validate_python(raw_entry)
     other_prices: Final = frozenset(
@@ -182,11 +186,18 @@ def _resolution_key(resolution: object) -> str | None:
     return str(resolution)
 
 
-def _resolution_cost_per_image(entry: Mapping[str, object] | None, resolution: object) -> float | None:
+def _resolution_cost_per_image(
+    entry: Mapping[str, object] | None, resolution: object, registered: frozenset[str] = frozenset()
+) -> float | None:
+    """
+    The price of one image at ``resolution``, read from the size name as the caller spelled it and then from
+    its capital spelling. A row can carry both spellings, so a spelling the operator registered is read first.
+    """
     resolution_key: Final = _resolution_key(resolution)
     if entry is None or resolution_key is None:
         return None
-    costs: Final = (entry.get(f"output_cost_per_image_{key}") for key in (resolution_key, resolution_key.upper()))
+    names: Final = tuple(f"output_cost_per_image_{key}" for key in (resolution_key, resolution_key.upper()))
+    costs: Final = (entry.get(name) for name in sorted(names, key=lambda name: name not in registered))
     return next((float(cost) for cost in costs if isinstance(cost, (int, float))), None)
 
 
@@ -225,8 +236,10 @@ def _requested_image_count(request_body: Mapping[str, object]) -> int:
     return num_images if type(num_images) is int and num_images > 0 else 1
 
 
-def _passthrough_cost_per_image(entry: Mapping[str, object], request_body: Mapping[str, object]) -> float | None:
-    resolution_cost: Final = _resolution_cost_per_image(entry, request_body.get("resolution"))
+def _passthrough_cost_per_image(
+    entry: Mapping[str, object], request_body: Mapping[str, object], registered: frozenset[str]
+) -> float | None:
+    resolution_cost: Final = _resolution_cost_per_image(entry, request_body.get("resolution"), registered)
     if resolution_cost is not None:
         return resolution_cost
     cost: Final = entry.get("output_cost_per_image")
@@ -241,7 +254,8 @@ def _passthrough_app_unit_rate(path: str) -> float | None:
     """
     Fal serves a queue result at `{owner}/{app}/requests/{id}`, without the endpoint's subpath, so a
     result can only be priced when every cost map entry at or under that path has the same unit rate.
-    When the unit rates differ, the one an operator registered is the app's rate.
+    When the unit rates differ, the one an operator registered is the app's rate. An entry whose unit rate
+    an operator replaced with their own price is billed at submit and never from a result, so it is not counted.
     """
     key: Final = f"{litellm.LlmProviders.FAL_AI.value}/{path}"
     prefix: Final = f"{key}/"
@@ -251,7 +265,8 @@ def _passthrough_app_unit_rate(path: str) -> float | None:
             _UNIT_RATE_FIELD in _registered_fields(_raw_entry(candidate)),
         )
         for candidate in _cost_map_keys()
-        if candidate == key or candidate.startswith(prefix)
+        if (candidate == key or candidate.startswith(prefix))
+        and not _registers_another_output_price(_raw_entry(candidate))
     )
     rates: Final = frozenset(rate for rate, _ in rows)
     if len(rates) == 1:
@@ -284,7 +299,8 @@ def fal_ai_passthrough_cost(model: str, request_body: Mapping[str, object]) -> f
     cost_per_video: Final = entry.get("output_cost_per_video")
     if isinstance(cost_per_video, (int, float)):
         return float(cost_per_video)
-    cost_per_image: Final = _passthrough_cost_per_image(entry, request_body)
+    registered: Final = _registered_fields(_raw_entry(f"{litellm.LlmProviders.FAL_AI.value}/{model}"))
+    cost_per_image: Final = _passthrough_cost_per_image(entry, request_body, registered)
     if cost_per_image is None:
         return None
     return cost_per_image * _requested_image_count(request_body)
@@ -317,7 +333,8 @@ def cost_calculator(
     if billable_units_cost is not None:
         return billable_units_cost
     params: Final[Mapping[str, object]] = optional_params or MappingProxyType({})
-    resolution_cost_per_image: Final = _resolution_cost_per_image(entry, params.get("resolution"))
+    registered: Final = _registered_fields(_raw_entry(f"{litellm.LlmProviders.FAL_AI.value}/{normalized_model}"))
+    resolution_cost_per_image: Final = _resolution_cost_per_image(entry, params.get("resolution"), registered)
     if resolution_cost_per_image is not None:
         return resolution_cost_per_image * len(images)
     keyed_costs: Final = tuple(

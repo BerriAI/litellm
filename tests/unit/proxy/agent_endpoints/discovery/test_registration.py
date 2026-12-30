@@ -1,15 +1,29 @@
+import gc
 import random
+import weakref
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Final
+from unittest.mock import Mock
 from urllib.parse import quote
 
 import pytest
 
 import litellm
+from litellm import Router
 from litellm.a2a_protocol.litellm_completion_bridge.handler import A2ACompletionBridgeHandler
 from litellm.proxy.agent_discovery import targets as targets_module
 from litellm.proxy.agent_discovery.contracts import DiscoverySource
-from litellm.proxy.agent_discovery.registration import RegisteredAgent, Registration, Target, registration
+from litellm.proxy.agent_discovery.registration import (
+    RegisteredAgent,
+    Registration,
+    Target,
+    registration,
+)
+from litellm.proxy.agent_discovery.targets import model_deployments
+from litellm.router_api import ChangeSet
+from litellm.router_rust.surface.replay import live_registries
+from litellm.types.router import Deployment
 from litellm.types.utils import CredentialItem
 from litellm.utils import _named_credential_values
 
@@ -631,3 +645,206 @@ def test_base_url_replaces_the_address_as_it_does_in_completion(
     expected: Registration,
 ) -> None:
     assert registration(source, external_id, {"Support": Target(params, card_url)}, True) == expected
+
+
+def models_registered(*names: str, version: str | None = None) -> Registration:
+    agents: Final = tuple(RegisteredAgent(name=name, version=version, kind="model") for name in names)
+    return Registration(status="registered", agents=agents, reason=None)
+
+
+def possible(name: str) -> Registration:
+    agents: Final = (RegisteredAgent(name=name, version=None, kind="model"),)
+    return Registration(status="unknown", agents=agents, reason="unresolved_registration")
+
+
+def hold(monkeypatch: pytest.MonkeyPatch, values: Mapping[str, object]) -> None:
+    held: Final = CredentialItem(credential_name="c", credential_values=dict(values), credential_info={})
+    monkeypatch.setattr(litellm, "credential_list", [held])
+
+
+def configured(name: str, params: Mapping[str, object], **info: object) -> dict[str, object]:
+    return {"model_name": name, "litellm_params": dict(params), "model_info": dict(info)}
+
+
+def route(*deployments: dict[str, object]) -> Router:
+    return Router(model_list=list(deployments))
+
+
+def answer(
+    source: DiscoverySource, external_id: str, router: Router | None, **agents: Mapping[str, object]
+) -> Registration:
+    targets: Final = {name: Target(params) for name, params in agents.items()}
+    return registration(source, external_id, targets, True, model_deployments(router))
+
+
+@dataclass(frozen=True)
+class Cloud:
+    source: DiscoverySource
+    external_id: str
+    calls_it: Mapping[str, object]
+    calls_another: Mapping[str, object]
+    saved: Mapping[str, object]  # what a saved credential can hold in place of the params
+    provider: str
+
+
+CALLED: Final = (
+    Cloud(
+        AWS,
+        ARN,
+        {"model": "bedrock/agentcore/" + ARN},
+        {"model": "bedrock/agentcore/" + ARN.replace("us-east-1", "us-east-2")},
+        {},
+        "bedrock",
+    ),
+    Cloud(
+        FOUNDRY,
+        FOUNDRY.scope + "/Billing",
+        {"model": "azure_ai/agents/Billing", "api_base": FOUNDRY_URL},
+        {"model": "azure_ai/agents/Billing", "api_base": FOUNDRY_URL.replace("finance", "legal")},
+        {"api_base": FOUNDRY_URL},
+        "azure_ai",
+    ),
+    Cloud(
+        VERTEX,
+        ENGINE,
+        {"model": "vertex_ai/agent_engine/1", "vertex_project": "123", "vertex_location": "us-east1"},
+        {"model": "vertex_ai/agent_engine/1", "vertex_project": "123", "vertex_location": "us-west1"},
+        {"vertex_project": "123", "vertex_location": "us-east1"},
+        "vertex_ai",
+    ),
+)
+each_cloud: Final = pytest.mark.parametrize("cloud", CALLED, ids=["aws", "foundry", "vertex"])
+
+
+@each_cloud
+def test_a_team_model_matches_under_its_public_name_and_one_elsewhere_does_not(cloud: Cloud) -> None:
+    team: Final = configured("model_name_t1_1", cloud.calls_it, team_id="t1", team_public_model_name="billing")
+    router: Final = route(team, configured("elsewhere", cloud.calls_another))
+    assert answer(cloud.source, cloud.external_id, router) == models_registered("billing")
+
+
+@each_cloud
+def test_a_model_added_changed_and_removed_shows_on_the_next_read(cloud: Cloud) -> None:
+    router: Final = route()
+    assert answer(cloud.source, cloud.external_id, router) == NOT_REGISTERED
+    saved: Final = Deployment.model_validate(configured("saved", cloud.calls_it, id="1", db_model=True))
+    router.apply(ChangeSet(upsert=[saved]))
+    assert answer(cloud.source, cloud.external_id, router) == models_registered("saved")
+    elsewhere: Final = Deployment.model_validate(configured("saved", cloud.calls_another, id="1"))
+    router.apply(ChangeSet(upsert=[elsewhere]))
+    assert answer(cloud.source, cloud.external_id, router) == NOT_REGISTERED
+    router.apply(ChangeSet(upsert=[saved]))
+    assert answer(cloud.source, cloud.external_id, router) == models_registered("saved")
+    router.apply(ChangeSet(delete=["1"]))
+    assert answer(cloud.source, cloud.external_id, router) == NOT_REGISTERED
+
+
+@pytest.mark.parametrize("cloud", CALLED[1:], ids=["foundry", "vertex"])
+def test_a_saved_credential_fills_the_address_until_it_changes(cloud: Cloud, monkeypatch: pytest.MonkeyPatch) -> None:
+    params: Final = {key: value for key, value in cloud.calls_it.items() if key not in cloud.saved}
+    hold(monkeypatch, cloud.saved)
+    router: Final = route(configured("billing", {**params, "litellm_credential_name": "c"}))
+    assert answer(cloud.source, cloud.external_id, router) == models_registered("billing")
+    monkeypatch.setattr(litellm, "credential_list", [])
+    assert answer(cloud.source, cloud.external_id, router) == possible("billing")
+
+
+def test_a_replaced_router_is_not_kept_alive() -> None:
+    before: Final = live_registries()
+    router = route(configured("billing", {"model": "bedrock/agentcore/" + ARN, "extra_headers": {"a": "b"}}))
+    hosted: Final = weakref.ref(next(item for item in live_registries() if item not in before))
+    assert list(model_deployments(router)) == ["billing"]
+    gone: Final = weakref.ref(router)
+    router.retire()
+    del router
+    gc.collect()
+    assert (gone(), hosted()) == (None, None)
+
+
+def test_one_router_version_is_walked_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    walk: Final = Mock(wraps=targets_module._calls_cloud_agent)
+    monkeypatch.setattr(targets_module, "_calls_cloud_agent", walk)
+    router: Final = route(configured("billing", {"model": "bedrock/agentcore/" + ARN}))
+    assert model_deployments(router).keys() == model_deployments(router).keys()
+    assert walk.call_count == 1
+
+
+def test_a_credential_provider_takes_a_model_that_names_none_elsewhere(monkeypatch: pytest.MonkeyPatch) -> None:
+    hold(monkeypatch, {"custom_llm_provider": "openai"})
+    router: Final = route(configured("billing", {"model": "bedrock/agentcore/" + ARN, "litellm_credential_name": "c"}))
+    sent: Final = router.completion(model="billing", messages=[{"role": "user", "content": "hi"}], mock_response="ok")
+    assert sent._hidden_params["custom_llm_provider"] == "openai"
+    assert answer(AWS, ARN, router) == NOT_REGISTERED
+
+
+@each_cloud
+def test_a_provider_named_apart_matches_and_a_saved_credential_does_not_replace_it(
+    cloud: Cloud, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hold(monkeypatch, {"custom_llm_provider": "openai"})
+    bare: Final = str(cloud.calls_it["model"]).removeprefix(cloud.provider + "/")
+    params: Final = {**cloud.calls_it, "model": bare, "custom_llm_provider": cloud.provider}
+    for held in ({}, {"litellm_credential_name": "c"}):
+        router = route(configured("billing", {**params, **held}))
+        assert answer(cloud.source, cloud.external_id, router) == models_registered("billing")
+
+
+@each_cloud
+def test_an_agent_and_a_model_sharing_a_name_hide_neither(cloud: Cloud) -> None:
+    calling: Final = {**cloud.calls_it, "custom_llm_provider": cloud.provider}
+    other: Final = {**cloud.calls_another, "custom_llm_provider": cloud.provider}
+    one: Final = route(configured("billing", cloud.calls_it))
+    assert answer(cloud.source, cloud.external_id, one, billing=other) == models_registered("billing")
+    both: Final = answer(cloud.source, cloud.external_id, one, billing=calling)
+    assert [(agent.kind, agent.name) for agent in both.agents] == [("agent", "billing"), ("model", "billing")]
+    elsewhere: Final = route(configured("billing", cloud.calls_another))
+    assert answer(cloud.source, cloud.external_id, elsewhere, billing=calling) == registered("billing")
+
+
+@each_cloud
+@pytest.mark.parametrize("order", [1, -1])
+def test_deployments_under_one_name_are_listed_once(cloud: Cloud, order: int) -> None:
+    deployments: Final = (
+        configured("billing", cloud.calls_another),
+        configured("billing", cloud.calls_it),
+        configured("billing", cloud.calls_it),
+    )
+    router: Final = route(*deployments[::order])
+    assert answer(cloud.source, cloud.external_id, router) == models_registered("billing")
+
+
+@each_cloud
+def test_only_cloud_agent_models_are_considered(cloud: Cloud) -> None:
+    ordinary: Final = (
+        {"model": "azure/gpt-4o", "api_base": "https://finance.services.ai.azure.com", "api_key": "stub"},
+        {"model": "azure_ai/Billing", "api_base": FOUNDRY_URL},
+        {"model": "azure_ai/gpt-4o", "api_base": FOUNDRY_URL, "litellm_credential_name": "gone"},
+        {"model": "azure_ai/support-agents", "api_base": FOUNDRY_URL},
+        {"model": "azure/agents-gpt-4o", "api_base": "https://finance.openai.azure.com", "api_key": "stub"},
+        {"model": "bedrock/anthropic.claude-3-haiku-20240307-v1:0"},
+        {"model": "vertex_ai/gemini-2.5-pro"},
+    )
+    without: Final = route(*(configured(f"m{index}", params) for index, params in enumerate(ordinary)))
+    assert answer(cloud.source, cloud.external_id, without) == NOT_REGISTERED
+    added: Final = route(*(configured(f"m{index}", p) for index, p in enumerate((*ordinary, cloud.calls_it))))
+    assert answer(cloud.source, cloud.external_id, added) == models_registered(f"m{len(ordinary)}")
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"model": "azure_ai/responses/agents/Billing"},
+        {"model": "responses/agents/Billing", "custom_llm_provider": "azure_ai"},
+    ],
+)
+def test_a_responses_model_of_a_foundry_agent_is_possible(params: Mapping[str, object]) -> None:
+    router: Final = route(configured("billing", {**params, "api_base": FOUNDRY_URL}))
+    assert answer(FOUNDRY, FOUNDRY.scope + "/Billing", router) == possible("billing")
+
+
+@pytest.mark.parametrize(("second", "version"), [("2", "2"), ("3", None)])
+def test_a_version_is_shown_only_when_the_deployments_agree(second: str, version: str | None) -> None:
+    params: Final = {"model": "azure_ai/agents/Billing:2", "api_base": FOUNDRY_URL}
+    other: Final = {**params, "model": f"azure_ai/agents/Billing:{second}"}
+    router: Final = route(configured("billing", params), configured("billing", other))
+    assert answer(FOUNDRY, FOUNDRY.scope + "/Billing", router) == models_registered("billing", version=version)

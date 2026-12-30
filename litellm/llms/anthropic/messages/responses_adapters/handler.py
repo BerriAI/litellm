@@ -85,6 +85,7 @@ from ..utils import (
     anthropic_tool_choice_to_send,
     current_messages_key_hash_stamp,
     deployment_base_model,
+    is_chat_format_named_function_choice,
     litellm_logging_obj_from_kwargs,
     local_model_name,
     maps_bare_output_effort,
@@ -759,7 +760,7 @@ def _build_responses_kwargs(
             model=model,
             llm_provider=target_provider if isinstance(target_provider, str) else None,
         )
-        if request_tools or not tools
+        if (request_tools or not tools) and not is_chat_format_named_function_choice(tool_choice)
         else None
     )
     if sent_tool_choice:

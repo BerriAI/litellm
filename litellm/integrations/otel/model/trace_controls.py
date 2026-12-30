@@ -37,8 +37,13 @@ class TraceControls:
 
 
 def caller_trace_controls(
-    kwargs: Mapping[str, object], *, langfuse_defaults: Literal["request", "completed"] | None = None
+    kwargs: Mapping[str, object],
+    *,
+    langfuse_defaults: Literal["request", "completed"] | None = None,
+    carried_tags: object = None,
 ) -> TraceControls:
+    """``carried_tags`` are the tags already on the span being stamped. A call with no caller tags of its own, such as
+    a sub-call litellm makes while serving the request, adds its default tags to them instead of replacing them."""
     request: Final = as_str_mapping(kwargs.get("litellm_params"))
     if request is None:
         return TraceControls()
@@ -72,7 +77,9 @@ def caller_trace_controls(
         name=scalar("trace_name"),
         user_id=scalar("trace_user_id"),
         session_id=scalar("session_id"),
-        tags=tuple(dict.fromkeys((*caller_tags, *default_tags))) if default_tags else caller_tags,
+        tags=tuple(dict.fromkeys((*(caller_tags or _str_items(carried_tags)), *default_tags)))
+        if default_tags
+        else caller_tags,
         release=scalar("trace_release"),
         version=scalar("trace_version") or scalar("version"),
         mask_input=flag("mask_input"),
