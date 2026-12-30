@@ -16,7 +16,6 @@ import time
 import traceback
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from copy import copy
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
@@ -56,6 +55,7 @@ from litellm.types.caching import CallerMessageCount
 from litellm.types.litellm_params import prompt_management_applied
 from litellm.types.semantic_cache import response_cache_policy_ttl, semantic_cache_policy
 from litellm.types.utils import (
+    Embedding,
     EmbeddingResponse,
     ModelResponse,
     RebuiltStreamLogprobs,
@@ -150,9 +150,16 @@ def embedding_row_positions(response: _SupportsEmbeddingData) -> Sequence[int]:
     return tuple(positions[index] for index in order)
 
 
+def _row_for_write(row: object) -> object:
+    if isinstance(row, Embedding):
+        return row.model_copy()
+    mapping: Final = as_str_mapping(row)
+    return dict(mapping) if mapping is not None else row
+
+
 def embedding_rows_for_write(result: _SupportsEmbeddingData) -> Sequence[object]:
     """Keep the provider's indices even if the caller relabels rows before the write runs."""
-    return [copy(row) for row in result.data]
+    return [_row_for_write(row) for row in result.data]
 
 
 def _in_input_order(result: EmbeddingResponse) -> EmbeddingResponse:

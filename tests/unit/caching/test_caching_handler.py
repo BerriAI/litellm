@@ -3175,6 +3175,37 @@ async def test_embedding_cache_preserves_the_provider_indices_when_the_caller_re
 
 
 @pytest.mark.asyncio
+async def test_cache_accepts_read_only_embedding_rows_from_a_provider(
+    length_embedder: _LengthEmbedder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class ReadOnlyRow(dict[str, object]):
+        def __setitem__(self, key: str, value: object) -> None:
+            raise TypeError("Read-only embedding")
+
+    class ReadOnlyEmbedder(_LengthEmbedder):
+        def _respond(self, model: str, input: Sequence[object]) -> EmbeddingResponse:
+            self.provider_calls = (*self.provider_calls, input)
+            return EmbeddingResponse(
+                model=model,
+                data=[
+                    ReadOnlyRow(index=i, embedding=[_embedding_length(text)], object="embedding")
+                    for i, text in enumerate(input)
+                ],
+            )
+
+    provider: Final = ReadOnlyEmbedder()
+    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "length-embedder", "custom_handler": provider}])
+    first: Final = await litellm.aembedding(model=_EMBEDDER_MODEL, input=["aa", "bbbb"])
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    hit: Final = await litellm.aembedding(model=_EMBEDDER_MODEL, input=["bbbb", "aa"])
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    assert [row["embedding"] for row in first.data] == [[2.0], [4.0]]
+    assert [row["embedding"] for row in hit.data] == [[4.0], [2.0]]
+    assert len(provider.provider_calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_cache_supports_the_original_embedding_writer_signature(
     length_embedder: _LengthEmbedder, monkeypatch: pytest.MonkeyPatch
 ) -> None:
