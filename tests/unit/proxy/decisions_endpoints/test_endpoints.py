@@ -3287,6 +3287,68 @@ def test_a_field_litellm_does_not_know_reaches_openai_as_sent(
     assert json.loads(upstream.calls[0].request.content) == {**request_body, "model": "gpt-6-luna"}
 
 
+
+_AZURE_UPSTREAM: Final = "https://decisions.openai.azure.com/openai/v1/decisions"
+_NATIVE_PROVIDER_DEPLOYMENTS: Final[tuple[tuple[Mapping[str, object], str], ...]] = (
+    ({"model": "openai/gpt-6-luna"}, _OPENAI_UPSTREAM),
+    ({"model": "azure/luna-deployment", "api_base": "https://decisions.openai.azure.com"}, _AZURE_UPSTREAM),
+)
+_UPSTREAM_REQUEST_ID: Final = "req_litellm_qa_upstream"
+
+
+def _provider_400(param: str, code: str) -> Mapping[str, object]:
+    # The 400 body OpenAI's and Azure's /v1/decisions send for a refused field, read live 2026-12-29
+    return {
+        "error": {
+            "message": f"Unknown parameter: '{param}'.",
+            "type": "invalid_request_error",
+            "param": param,
+            "code": code,
+        }
+    }
+
+
+def _route_decider_to_a_400(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment: Mapping[str, object],
+    upstream_url: str,
+    error_body: Mapping[str, object],
+) -> respx.Route:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setattr(litellm, "api_base", None)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    _route_decider_to(monkeypatch, {"api_key": "k", **deployment})
+    return respx_mock.post(upstream_url).respond(400, json=error_body, headers={"x-request-id": _UPSTREAM_REQUEST_ID})
+
+
+@pytest.mark.parametrize(("deployment", "upstream_url"), _NATIVE_PROVIDER_DEPLOYMENTS, ids=("openai", "azure"))
+@pytest.mark.parametrize(
+    ("param", "code"),
+    (("instructions", "unknown_parameter"), ("input", "unknown_parameter"), ("instructions", "invalid_value")),
+    ids=("hinted", "field_drop_params_keeps", "other_code"),
+)
+def test_a_providers_400_keeps_the_providers_headers_with_or_without_the_drop_params_hint(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment: Mapping[str, object],
+    upstream_url: str,
+    param: str,
+    code: str,
+) -> None:
+    upstream: Final = _route_decider_to_a_400(
+        monkeypatch, respx_mock, deployment, upstream_url, _provider_400(param, code)
+    )
+
+    response: Final = client.post("/v1/decisions", json=_native_request(instructions="Be terse."))
+
+    assert upstream.call_count == 1
+    assert response.status_code == 400, response.text
+    assert response.headers["llm_provider-x-request-id"] == _UPSTREAM_REQUEST_ID
+
+
 def _hide_secrets() -> CustomGuardrail:
     from litellm_enterprise.enterprise_callbacks.secret_detection import _ENTERPRISE_SecretDetection
 

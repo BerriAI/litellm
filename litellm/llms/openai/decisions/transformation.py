@@ -1,6 +1,6 @@
 from collections.abc import Mapping, Sequence
 from http import HTTPStatus
-from typing import Final
+from typing import Final, Protocol
 
 import httpx
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -104,6 +104,15 @@ def openai_unknown_parameter(error: BaseLLMException) -> str | None:
     return body.error.param if isinstance(body.error.param, str) and body.error.param else None
 
 
+class _ProviderReplyHeaders(Protocol):
+    @property
+    def headers(self) -> Mapping[str, str] | httpx.Headers | None: ...
+
+
+def _provider_reply_headers(error: _ProviderReplyHeaders) -> httpx.Headers:
+    return httpx.Headers(error.headers)
+
+
 def with_openai_error_hint(error: BaseLLMException, hint: str) -> BaseLLMException:
     body: Final = _openai_error_body(error)
     if body is None:
@@ -115,7 +124,7 @@ def with_openai_error_hint(error: BaseLLMException, hint: str) -> BaseLLMExcepti
     return BaseLLMException(
         status_code=error.status_code,
         message=hinted.model_dump_json(),
-        headers=error.response.headers,
+        headers=_provider_reply_headers(error),
         request=error.request,
         response=error.response,
         status_code_is_synthesized=error.status_code_is_synthesized,
