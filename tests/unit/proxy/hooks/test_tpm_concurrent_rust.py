@@ -1224,6 +1224,12 @@ _DEEPLY_NESTED_FALLBACKS: Final = reduce(lambda nested, _: [nested], range(1000)
             3,
             id="request-fallback-targets-with-a-list-param-and-no-model",
         ),
+        pytest.param(
+            (_MISTRAL,), {}, {"api_base": "https://api.deepseek.com/v1"}, 3, id="request-sets-its-own-api-base"
+        ),
+        pytest.param(
+            (_MISTRAL,), {}, {"base_url": "https://api.deepseek.com/v1"}, 3, id="request-sets-its-own-base-url"
+        ),
         pytest.param((_MISTRAL,), {}, {"deployment_id": "chat-deployment"}, 3, id="request-names-an-azure-deployment"),
         pytest.param((_MISTRAL,), {}, {"azure": True}, 3, id="request-asks-for-azure"),
         pytest.param(

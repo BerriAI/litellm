@@ -417,6 +417,7 @@ _ROUTE_CHANGING_FIELDS: Final = (
     *_COMPLETION_REROUTE_FIELDS,
 )
 _CALL_TIME_REROUTE_FIELDS: Final = ("fallbacks", "silent_model", *_COMPLETION_REROUTE_FIELDS)
+_REQUEST_ENDPOINT_FIELDS: Final = ("api_base", "base_url")
 
 
 def forwards_every_choice(params: Mapping[str, object]) -> bool:
@@ -430,6 +431,10 @@ def keeps_every_output(params: Mapping[str, object], outputs: RequestedOutputs) 
     return (outputs == "choices" and forwards_every_choice(params)) or any(
         params.get(name) for name in _ROUTE_CHANGING_FIELDS
     )
+
+
+def request_keeps_every_output(request: Mapping[str, object], outputs: RequestedOutputs) -> bool:
+    return keeps_every_output(request, outputs) or any(request.get(name) for name in _REQUEST_ENDPOINT_FIELDS)
 
 
 def reroutes_at_call_time(params: Mapping[str, object]) -> bool:
@@ -626,7 +631,7 @@ def resolve_returned_outputs(
     from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request
     from litellm.proxy.litellm_pre_call_utils import fallback_targets_carry_params
 
-    if router is None or "," in model or keeps_every_output(request, outputs):
+    if router is None or "," in model or request_keeps_every_output(request, outputs):
         return True
     if _a_custom_hook_can_change_the_model() or fallback_targets_carry_params(router, request):
         return True

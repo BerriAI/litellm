@@ -64,11 +64,11 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     get_or_create_request_stash,
     get_request_stash,
     group_returns_every_output,
-    keeps_every_output,
     limiter_post_call_success,
     model_limit_borrowers,
     native_rate_limit_store,
     rate_limit_window_size,
+    request_keeps_every_output,
     request_stash_for_callback,
     resolve_rate_limited_model,
     socket_turn_estimate,
@@ -366,7 +366,7 @@ class CapacityHost:
     def _dispatched_group_returns_every_output(
         self, model: str, request: Mapping[str, object], team_id: str | None, outputs: RequestedOutputs
     ) -> bool:
-        return keeps_every_output(request, outputs) or group_returns_every_output(
+        return request_keeps_every_output(request, outputs) or group_returns_every_output(
             self.llm_router, model, team_id, outputs
         )
 
