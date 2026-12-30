@@ -1604,6 +1604,48 @@ class AdapterOnlyContentLLM(CompletionContentLLM):
     astreaming = StreamingContentLLM.astreaming
 
 
+class TimeoutRecordingContentLLM(AdapterOnlyContentLLM):
+    def __init__(self) -> None:
+        super().__init__()
+        self.timeouts: tuple[object, ...] = ()
+
+    async def acompletion(self, **kwargs: object) -> litellm.ModelResponse:
+        self.timeouts = (*self.timeouts, kwargs.get("timeout"))
+        return self.completion(**kwargs)
+
+    async def astreaming(self, **kwargs: object) -> AsyncIterator[litellm.GenericStreamingChunk]:
+        self.timeouts = (*self.timeouts, kwargs.get("timeout"))
+        for chunk in self.streaming(**kwargs):
+            yield chunk
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["generateContent", "streamGenerateContent"])
+async def test_router_gives_a_chat_only_custom_provider_the_chat_completions_timeout(
+    native_content_handler: NativeContentLLM,
+    monkeypatch: pytest.MonkeyPatch,
+    pass_through_request_timeout: float,
+    stream: bool,
+) -> None:
+    handler: Final = TimeoutRecordingContentLLM()
+    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "native_image_test", "custom_handler": handler}])
+    router: Final = _limits_router({"model": "native_image_test/chat-model"}, {})
+    contents: Final = [{"role": "user", "parts": [{"text": "Write a story"}]}]
+    messages: Final = [{"role": "user", "content": "Write a story"}]
+
+    if stream:
+        async for _ in await router.agenerate_content_stream(model="chat-group", contents=contents, stream=True):
+            pass
+        async for _ in await router.acompletion(model="chat-group", messages=messages, stream=True):
+            pass
+    else:
+        await router.agenerate_content(model="chat-group", contents=contents)
+        await router.acompletion(model="chat-group", messages=messages)
+
+    generate_content, chat = handler.timeouts
+    assert generate_content == chat != pass_through_request_timeout
+
+
 @pytest.mark.parametrize("drop_params", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("is_async", [False, True])
