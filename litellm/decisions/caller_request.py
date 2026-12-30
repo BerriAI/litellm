@@ -143,6 +143,10 @@ def unmodeled_fields(request: Mapping[str, object]) -> UnmodeledFields | None:
     )
 
 
+def without_unmodeled_fields(body: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType({name: value for name, value in body.items() if name in _MODELED_FIELDS})
+
+
 def _json_default(value: object) -> object:
     if isinstance(value, BaseModel):
         model_fields: Final = _OBJECT_ADAPTER.validate_python(dict(value))

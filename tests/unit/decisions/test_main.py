@@ -8634,7 +8634,7 @@ def _native_deployment_caller(
 @pytest.mark.parametrize("through_router", (False, True), ids=("sdk", "router"))
 @pytest.mark.parametrize("method", ("decisions", "adecisions"))
 @pytest.mark.parametrize(("model", "url", "connection"), _NATIVE_DEPLOYMENTS, ids=("openai", "azure"))
-async def test_drop_params_sends_again_without_each_field_the_provider_says_it_does_not_know(
+async def test_drop_params_resends_without_every_unmodeled_field_then_without_the_next_field_named(
     through_router: bool,
     method: str,
     model: str,
@@ -8660,11 +8660,54 @@ async def test_drop_params_sends_again_without_each_field_the_provider_says_it_d
     with_rubric: Final = {**known, "questions": list(_RUBRIC_QUESTIONS)}
     assert [json.loads(call.request.content) for call in route.calls] == [
         {**with_rubric, "instructions": "Answer strictly.", "prompt_cache_kee": "reviews"},
-        {**with_rubric, "prompt_cache_kee": "reviews"},
         with_rubric,
         {**known, "questions": list(_PREDICATE_QUESTIONS)},
     ]
     assert response.answers == OpenAIDecisionResponse.model_validate(_OPENAI_PREDICATE_RESPONSE).answers
+
+
+_MANY_UNKNOWN_FIELDS: Final[Mapping[str, object]] = MappingProxyType(
+    {f"litellm_qa_unknown_field_{index}": index for index in range(600)}
+)
+_UNKNOWN_QUESTION_FIELDS: Final[Mapping[str, object]] = MappingProxyType(
+    {f"litellm_qa_question_field_{index}": index for index in range(3)}
+)
+_MANY_REFUSED_FIELDS: Final[tuple[tuple[str, tuple[str | int, ...]], ...]] = (
+    *((name, (name,)) for name in _MANY_UNKNOWN_FIELDS),
+    *((f"questions[0].{name}", ("questions", 0, name)) for name in _UNKNOWN_QUESTION_FIELDS),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_default_base")
+@pytest.mark.parametrize("through_router", (False, True), ids=("sdk", "router"))
+@pytest.mark.parametrize("method", ("decisions", "adecisions"))
+@pytest.mark.parametrize(("model", "url", "connection"), _NATIVE_DEPLOYMENTS, ids=("openai", "azure"))
+async def test_drop_params_makes_at_most_three_upstream_calls_however_many_fields_the_provider_refuses(
+    through_router: bool,
+    method: str,
+    model: str,
+    url: str,
+    connection: Mapping[str, object],
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(url).mock(side_effect=_refusing(*_MANY_REFUSED_FIELDS))
+    target, request = _native_deployment_caller(through_router, model, connection, drop_params=True)
+    questions: Final = [{**_PREDICATE_QUESTIONS[0], **_UNKNOWN_QUESTION_FIELDS}]
+
+    with pytest.raises(litellm.BadRequestError) as caught:
+        await _decide(target, method, **request, input="review", questions=questions, **_MANY_UNKNOWN_FIELDS)
+
+    assert route.call_count == 3
+    assert json.loads(route.calls[0].request.content) == {
+        "model": model.split("/")[1],
+        "input": "review",
+        "questions": questions,
+        **_MANY_UNKNOWN_FIELDS,
+    }
+    assert caught.value.status_code == 400
+    assert "Unknown parameter: 'questions[0].litellm_qa_question_field_1'." in caught.value.message
+    assert "drop_params" in caught.value.message
 
 
 @pytest.mark.asyncio
@@ -8785,28 +8828,38 @@ class _OutcomeRecordingLogger(CustomLogger):
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("openai_default_base", "decisions_pricing_fields")
+@pytest.mark.parametrize(
+    ("questions", "refused", "calls"),
+    (
+        (_PREDICATE_QUESTIONS, (("instructions", ("instructions",)),), 2),
+        (_RUBRIC_QUESTIONS, _FIELDS_OPENAI_REFUSES, 3),
+    ),
+    ids=("one_resend", "two_resends"),
+)
 async def test_a_drop_params_resend_logs_and_bills_only_the_call_that_succeeded(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    questions: Sequence[Mapping[str, object]],
+    refused: tuple[tuple[str, tuple[str | int, ...]], ...],
+    calls: int,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     recording_logger: Final = _OutcomeRecordingLogger()
     monkeypatch.setattr(litellm, "callbacks", [recording_logger])
-    route: Final = respx_mock.post(_OPENAI_DECISIONS_URL).mock(
-        side_effect=_refusing(("instructions", ("instructions",)))
-    )
+    route: Final = respx_mock.post(_OPENAI_DECISIONS_URL).mock(side_effect=_refusing(*refused))
 
     response: Final = await litellm.adecisions(
         model="openai/gpt-6-luna",
         api_key="caller-key",
         input="review",
-        questions=_PREDICATE_QUESTIONS,
+        questions=questions,
         instructions="Be terse.",
         drop_params=True,
     )
     await _drain_logging_worker()
 
     succeeded_body: Final = json.loads(route.calls.last.request.content)
-    assert route.call_count == 2
-    assert "instructions" not in succeeded_body
+    assert route.call_count == calls
+    assert succeeded_body == {"model": "gpt-6-luna", "input": "review", "questions": list(_PREDICATE_QUESTIONS)}
     assert recording_logger.failures == []
     assert len(recording_logger.successes) == 1
     logged: Final = recording_logger.successes[0]
