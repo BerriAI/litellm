@@ -2,6 +2,7 @@
 
 import json
 import types
+from collections.abc import Mapping
 from datetime import date, datetime, timedelta, timezone
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
@@ -11,7 +12,6 @@ import pytest
 import litellm.proxy.spend_tracking.ptu_flat_cost_rollup as ptu_rollup
 from litellm.constants import PTU_ROLLUP_MAX_BACKFILL_DAYS, PTU_SENTINEL_API_KEY
 from litellm.proxy.spend_tracking.ptu_feature_flag import PTU_COST_ATTRIBUTION_ENV_VAR
-from litellm.types.router import ModelInfo
 from litellm.proxy.spend_tracking.ptu_flat_cost_rollup import (
     PTUModel,
     _active_hours_on_day,
@@ -21,6 +21,7 @@ from litellm.proxy.spend_tracking.ptu_flat_cost_rollup import (
     run_ptu_flat_cost_rollup,
     run_scheduled_ptu_rollup,
 )
+from litellm.types.router import ModelInfo
 
 DAY = date(2026, 7, 30)
 TODAY = date(2026, 7, 31)
@@ -181,14 +182,10 @@ class _FakeBatch:
     def __init__(self, table):
         self._table = table
         self._queued = []
-        self.created = []
         self.litellm_dailyteamspend = self
 
     def upsert(self, where, data):
         self._queued.append((where, data))
-
-    def create(self, data: dict[str, object]) -> None:
-        self.created.append(data)
 
     def delete_many(self, where):
         self._queued.append((where, None))
@@ -245,13 +242,10 @@ async def test_rollup_writes_sentinel_row_with_hourly_cost():
     assert created["api_key"] == PTU_SENTINEL_API_KEY
     assert created["ptu_flat_cost"] == pytest.approx(240.0)
     assert created["team_id"] == "team_x"
-    # identity in the key, display beside it, so a rename cannot move the row
+    # identity in the id, display beside it, so a rename cannot move the row
     assert created["model"] == "m1"
     assert created["model_group"] == "gpt-4o-mini-ptu"
-    keyed = table.upsert.await_args.kwargs["where"][
-        "team_id_date_api_key_model_custom_llm_provider_mcp_namespaced_tool_name_endpoint"
-    ]
-    assert keyed["model"] == "m1"
+    assert table.upsert.await_args.kwargs["where"] == {"id": created["id"]}
 
 
 @pytest.mark.asyncio
@@ -755,12 +749,15 @@ class _FakeSentinelTable:
     async def upsert(self, where, data):
         if self._upsert_gate is not None:
             await self._upsert_gate.wait()
-        key = where["team_id_date_api_key_model_custom_llm_provider_mcp_namespaced_tool_name_endpoint"]
+        key = data["create"]
+        assert where == {"id": key["id"]}
         if key["team_id"] == self.failing_team:
             raise RuntimeError(f"write rejected for {self.failing_team}")
         row_key = (key["team_id"], key["date"], key["api_key"], key["model"])
         self.upsert_keys.append(row_key)
+        assert all(existing.get("id") != key["id"] for taken, existing in self.rows.items() if taken != row_key)
         self.rows[row_key] = {
+            "id": key["id"],
             "ptu_flat_cost": data["create"]["ptu_flat_cost"],
             "model_group": data["create"]["model_group"],
             "updated_at": datetime.now(timezone.utc),
@@ -2328,74 +2325,19 @@ async def test_a_shared_deployment_with_a_closed_window_is_reported_lapsed_once(
     alert.assert_awaited_once()
 
 
-def test_deployment_day_creates_its_rows_while_the_older_nine_column_key_is_live(monkeypatch: pytest.MonkeyPatch):
-    """The seven column upsert has no matching constraint under the nine column key, so the day is deleted and created."""
-    from litellm.proxy.db.destructive_migrations import destructive_migration_runner
+def test_a_deployment_day_is_written_on_an_id_a_rename_does_not_move():
+    def queued(model_name: str, team_id: str = "team_x") -> tuple[Mapping[str, object], Mapping[str, object]]:
+        batch: Final = _FakeBatch(MagicMock())
+        charge: Final = ptu_rollup._PTUCharge(team_id=team_id, model_id="m1", model_name=model_name, flat_cost=240.0)
+        ptu_rollup._queue_deployment_day(batch, ptu_rollup._DeploymentDay(date_str="2026-12-01", charges=(charge,)))
+        (deleted, no_data), upserted = batch._queued
+        assert no_data is None
+        assert deleted == {"date": "2026-12-01", "api_key": PTU_SENTINEL_API_KEY, "model": "m1"}
+        return upserted
 
-    monkeypatch.setattr(destructive_migration_runner, "_wide_team_spend_key", True)
-    batch: Final = _FakeBatch(MagicMock())
-    charge: Final = ptu_rollup._PTUCharge(
-        team_id="team_x", model_id="m1", model_name="gpt-4o-mini-ptu", flat_cost=240.0
-    )
+    where, data = queued("old-name")
+    renamed_where, renamed_data = queued("new-name")
 
-    ptu_rollup._queue_deployment_day(batch, ptu_rollup._DeploymentDay(date_str="2026-12-01", charges=(charge,)))
-
-    assert batch._queued == [({"date": "2026-12-01", "api_key": PTU_SENTINEL_API_KEY, "model": "m1"}, None)]
-    assert batch.created == [
-        {
-            "team_id": "team_x",
-            "date": "2026-12-01",
-            "api_key": PTU_SENTINEL_API_KEY,
-            "model": "m1",
-            "model_group": "gpt-4o-mini-ptu",
-            "custom_llm_provider": "",
-            "mcp_namespaced_tool_name": "",
-            "endpoint": "",
-            "ptu_flat_cost": 240.0,
-        }
-    ]
-
-
-class _KeyMismatchBatch(_FakeBatch):
-    """Postgres under the nine column key: a seven column upsert is rejected, a create goes through."""
-
-    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> bool:
-        if any(data is not None for _, data in self._queued):
-            raise RuntimeError("there is no unique or exclusion constraint matching the ON CONFLICT specification")
-        return False
-
-
-class _NineColumnKeyDatabase:
-    def __init__(self) -> None:
-        self.batches: Final = (_KeyMismatchBatch(MagicMock()), _KeyMismatchBatch(MagicMock()))
-        self._unused: Final = iter(self.batches)
-
-    def batch_(self) -> _KeyMismatchBatch:
-        return next(self._unused)
-
-    async def query_raw(self, sql: str, *args: object) -> list[dict[str, object]]:
-        return [{"present": 1}] if "pg_indexes" in sql else []
-
-
-@pytest.mark.asyncio
-async def test_a_write_rejected_for_its_key_rechecks_the_live_key_and_lands_on_the_retry(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    from litellm.proxy.db.destructive_migrations import destructive_migration_runner
-
-    monkeypatch.setattr(destructive_migration_runner, "_wide_team_spend_key", False)
-    monkeypatch.setattr(destructive_migration_runner, "_finished", False)
-    monkeypatch.setattr(destructive_migration_runner, "_pending", ())
-    prisma: Final = MagicMock()
-    prisma.db = _NineColumnKeyDatabase()
-    charge: Final = ptu_rollup._PTUCharge(
-        team_id="team_x", model_id="m1", model_name="gpt-4o-mini-ptu", flat_cost=240.0
-    )
-
-    written: Final = await ptu_rollup._write_deployment_day_with_retry(
-        prisma, ptu_rollup._DeploymentDay(date_str="2026-12-01", charges=(charge,))
-    )
-
-    assert written is True
-    assert prisma.db.batches[0].created == []
-    assert tuple(row["team_id"] for row in prisma.db.batches[1].created) == ("team_x",)
+    assert where == renamed_where == {"id": data["create"]["id"]}
+    assert (data["create"]["model_group"], renamed_data["update"]["model_group"]) == ("old-name", "new-name")
+    assert queued("old-name", team_id="team_y")[0] != where

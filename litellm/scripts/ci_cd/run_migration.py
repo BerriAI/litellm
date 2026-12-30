@@ -249,6 +249,7 @@ def create_migration(
         _check_branch_freshness(root_dir, base_branch)
 
     import testing.postgresql
+    from litellm_proxy_extras.destructive_migrations import filter_destructive_migration_diff
 
     try:
         migrations_dir = (
@@ -295,7 +296,7 @@ def create_migration(
 
                 # Prisma emits the literal "-- This is an empty migration." when
                 # there's no real drift. Treat that as "no changes".
-                diff_sql = result.stdout
+                diff_sql = filter_destructive_migration_diff(result.stdout)
                 stripped = diff_sql.strip()
                 is_empty_diff = (
                     not stripped or stripped == "-- This is an empty migration."

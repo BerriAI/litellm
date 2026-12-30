@@ -14,6 +14,7 @@ from typing import Final
 import psycopg
 from psycopg import sql
 import pytest
+import pytest_asyncio
 import litellm
 
 from litellm.accounting.application import apply_deliveries
@@ -24,6 +25,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import spend_log_row_with
 from litellm.proxy import proxy_server
 from litellm.proxy._types import SpendLogsMetadataFields
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+from litellm.proxy.db.destructive_migrations import destructive_migration_runner
 from litellm.proxy.db.model_usage_rollup import flush_model_usage_transactions
 from litellm.proxy.guardrails.usage_tracking import PendingRollups, process_spend_logs_guardrail_usage
 from litellm.proxy.utils import PrismaClient
@@ -36,6 +38,7 @@ from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.utils import ModelResponse, Usage
 from tests.integration._support.database import scratch_database
+from tests.integration._support.prisma_clients import connected_proxy_prisma
 
 _ROOT: Final = Path(__file__).resolve().parents[3]
 _NOW: Final = datetime(2026, 11, 2, tzinfo=timezone.utc)
@@ -271,7 +274,7 @@ def ledger_schema() -> str:
 
 
 @pytest.fixture
-def parity_database(ledger_schema: str) -> Iterator[str]:
+def seeded_database(ledger_schema: str) -> Iterator[str]:
     with scratch_database("spendlogs_parity") as url, psycopg.connect(url, autocommit=True) as connection:
         connection.execute(ledger_schema)
         connection.execute(
@@ -302,6 +305,14 @@ def parity_database(ledger_schema: str) -> Iterator[str]:
         connection.execute("INSERT INTO \"LiteLLM_TagTable\" (tag_name, created_at) VALUES ('tag', %s)", (_NOW,))
         connection.execute("INSERT INTO \"LiteLLM_ModelAccessGroupBudgetTable\" (access_group_name) VALUES ('group')")
         yield url
+
+
+@pytest_asyncio.fixture
+async def parity_database(seeded_database: str) -> str:
+    """The proxy reads which unique keys the daily tables have at startup, before anything writes to them."""
+    async with connected_proxy_prisma(seeded_database) as client:
+        _ = await destructive_migration_runner.refresh(client)
+    return seeded_database
 
 
 def _snapshot(url: str) -> dict[str, list[object]]:

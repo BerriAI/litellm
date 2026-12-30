@@ -135,6 +135,14 @@ Rules for the file:
 - The release that ships the file must still read and write correctly before it runs, since that is the state for at least an hour after the upgrade
 - Leave the dropped column or table out of `schema.prisma` in the same release, and add what the release needs in a normal migration
 
+### Rolling back past a destructive migration
+
+A release that still needs what the file removed cannot run against the database once the file has run. Setting `LITELLM_DISABLE_DESTRUCTIVE_MIGRATIONS=true` on every worker before the upgrade keeps the file from running, so the previous release can come back without a repair. Remove it once rolling back is no longer an option.
+
+`20261229211500_drop_daily_spend_dimension_keys` drops the unique keys older releases record daily spend with. To go back after it has run, stop every proxy, run `litellm/scripts/db/restore_daily_spend_dimension_keys.sql`, which merges the rows those keys do not allow and rebuilds them, and only then start the older release. Started before that, it loses the daily spend it cannot write, or holds it only in memory until the keys are back, depending on its version.
+
+Releases before v1.99.0 send no heartbeat, so nothing shows that they are still running. When upgrading from one of them, set `LITELLM_DISABLE_DESTRUCTIVE_MIGRATIONS=true` until the last old proxy has stopped.
+
 ## Rules
 
 - Sync all `schema.prisma` files first (Step 0)

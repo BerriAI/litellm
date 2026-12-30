@@ -832,7 +832,7 @@ class _KeySwappedLedger(_Ledger):
 async def test_a_delivery_rejected_for_its_conflict_key_rechecks_the_key_after_its_transaction_released(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(destructive_migration_runner, "_wide_team_spend_key", True)
+    monkeypatch.setattr(destructive_migration_runner, "_retired_keys", {"LiteLLM_DailyTeamSpend": ("team_id", "date")})
     monkeypatch.setattr(destructive_migration_runner, "_finished", False)
     monkeypatch.setattr(destructive_migration_runner, "_pending", ())
     database: Final = _database_over(_KeySwappedLedger(pending=True, unavailable=False))
@@ -862,7 +862,7 @@ async def test_a_delivery_rejected_for_its_conflict_key_rechecks_the_key_after_i
 
     assert reads_inside_a_transaction
     assert not any(reads_inside_a_transaction)
-    assert destructive_migration_runner.defaulted_key_columns("LiteLLM_DailyTeamSpend") == ()
+    assert destructive_migration_runner.retired_key_columns("LiteLLM_DailyTeamSpend") == ()
 
 
 @pytest.mark.asyncio

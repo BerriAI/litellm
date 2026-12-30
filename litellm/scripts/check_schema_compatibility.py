@@ -47,18 +47,40 @@ RENAMED_UNRELEASED_FIELDS: Final = frozenset(
     }
 )
 
+# Unique keys that a destructive migration drops once no release that writes on them is live. Each entry is the whole
+# attribute, so any other key on these tables stays protected, even one that starts with the same column.
+DROPPED_UNIQUE_KEYS: Final = frozenset(
+    (
+        f"LiteLLM_Daily{table}Spend",
+        f"@@unique([{column}, date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint])",
+    )
+    for table, column in (
+        ("Agent", "agent_id"),
+        ("EndUser", "end_user_id"),
+        ("Organization", "organization_id"),
+        ("Tag", "tag"),
+        ("Team", "team_id"),
+        ("User", "user_id"),
+    )
+)
+
 
 def parse_model_fields(schema: str) -> Schema:
-    def fields(body: str) -> Mapping[str, str]:
-        parts: Final = tuple(line.split() for line in body.splitlines())
+    def fields(model: str, body: str) -> Mapping[str, str]:
+        # Attributes that start with the same word share one entry and the last one wins. A dropped key goes first, so
+        # it can never hide another key.
+        parts: Final = sorted(
+            (line.split() for line in body.splitlines()),
+            key=lambda part: (model, " ".join(part)) not in DROPPED_UNIQUE_KEYS,
+        )
         return MappingProxyType({part[0]: " ".join(part[1:]) for part in parts if len(part) >= 2})
 
-    return MappingProxyType({match[1]: fields(match[2]) for match in MODELS.finditer(schema)})
+    return MappingProxyType({match[1]: fields(match[1], match[2]) for match in MODELS.finditer(schema)})
 
 
 def _field_changes(model: str, field: str, old_type: str, new_fields: Mapping[str, str]) -> Iterator[str]:
     if field not in new_fields:
-        if (model, field) in RENAMED_UNRELEASED_FIELDS:
+        if (model, field) in RENAMED_UNRELEASED_FIELDS or (model, f"{field} {old_type}") in DROPPED_UNIQUE_KEYS:
             return
         yield f"Breaking: Field {model}.{field} was removed"
         return

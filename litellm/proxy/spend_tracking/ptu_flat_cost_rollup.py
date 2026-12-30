@@ -35,8 +35,8 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.ptu_pricing import ptu_terms
+from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, conflict_key, hashed_row_id
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import POD_LOCK_TARGET
-from litellm.proxy.db.destructive_migrations import destructive_migration_runner
 from litellm.proxy.spend_tracking.ptu_feature_flag import is_ptu_cost_attribution_enabled
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.prisma_protocols import TableActions
@@ -66,8 +66,6 @@ def _proxy_model_table(prisma_client: "PrismaClient") -> "TableActions[prisma_mo
 
 
 class _SentinelBatchTable(Protocol):
-    def create(self, *, data: Mapping[str, object]) -> None: ...
-
     def upsert(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> None: ...
 
     def delete_many(self, *, where: Mapping[str, object]) -> None: ...
@@ -320,69 +318,59 @@ def _deployment_day_rows_filter(deployment_day: _DeploymentDay) -> "Mapping[str,
 
 
 def _sentinel_row(charge: _PTUCharge, date_str: str) -> "Mapping[str, object]":
-    return {
+    team_table: Final = DAILY_SPEND_TABLES["team"]
+    identity: Final = {
         "team_id": charge.team_id,
         "date": date_str,
         "api_key": PTU_SENTINEL_API_KEY,
         "model": charge.model_id,
-        "model_group": charge.model_name,
         "custom_llm_provider": "",
         "mcp_namespaced_tool_name": "",
         "endpoint": "",
+    }
+    return {
+        **identity,
+        "id": hashed_row_id(team_table, conflict_key(team_table, identity)),
+        "model_group": charge.model_name,
         "ptu_flat_cost": charge.flat_cost,
     }
 
 
 def _queue_deployment_day(table: _SentinelBatchTable, deployment_day: _DeploymentDay) -> None:
     """Queue the replacement of one deployment day's sentinel-api_key rows on LiteLLM_DailyTeamSpend:
-    the day's rows go, then one row per charged team is upserted. While an older release's
-    wider unique key is in place the seven column upsert has no matching constraint, so the
-    rows are created instead, which the delete just before makes equivalent.
+    the day's rows go, then one row per charged team is upserted on its stable id.
 
     Both land in the day's one transaction, so rerunning a priced day after its shares moved
     bills it to the new holders alone, whether or not the run may prune. The delete is scoped
     by the day and deployment rather than by the teams no longer charged, since a share map
     names any number of teams and a negated team list would be an unbounded ``NOT IN``.
 
-    ``model`` holds the deployment id because it is part of the table's unique key and a
-    rename must not move the row. ``model_group`` carries the operator-facing name, which
-    is outside the key and is what the usage views display.
+    ``model`` holds the deployment id because it is part of the row's identity and a rename
+    must not move the row. ``model_group`` carries the operator-facing name, which is left
+    out of the id and is what the usage views display.
     """
     now: Final = datetime.now(timezone.utc)
     table.delete_many(where=_deployment_day_rows_filter(deployment_day))
-    wide_key: Final = bool(destructive_migration_runner.defaulted_key_columns("LiteLLM_DailyTeamSpend"))
     for charge in deployment_day.charges:
-        if wide_key:
-            table.create(data=_sentinel_row(charge, deployment_day.date_str))
-        else:
-            table.upsert(
-                where={
-                    "team_id_date_api_key_model_custom_llm_provider_mcp_namespaced_tool_name_endpoint": {
-                        "team_id": charge.team_id,
-                        "date": deployment_day.date_str,
-                        "api_key": PTU_SENTINEL_API_KEY,
-                        "model": charge.model_id,
-                        "custom_llm_provider": "",
-                        "mcp_namespaced_tool_name": "",
-                        "endpoint": "",
-                    }
+        row = _sentinel_row(charge, deployment_day.date_str)
+        table.upsert(
+            where={"id": row["id"]},
+            data={
+                "create": row,
+                "update": {
+                    "model_group": charge.model_name,
+                    "ptu_flat_cost": charge.flat_cost,
+                    "updated_at": now,
                 },
-                data={
-                    "create": _sentinel_row(charge, deployment_day.date_str),
-                    "update": {
-                        "model_group": charge.model_name,
-                        "ptu_flat_cost": charge.flat_cost,
-                        "updated_at": now,
-                    },
-                },
-            )
+            },
+        )
 
 
 async def _write_deployment_day_with_retry(prisma_client: "PrismaClient", deployment_day: _DeploymentDay) -> bool:
     """Write one deployment day's charges in one transaction, retrying transient failures.
     Returns False once attempts are spent, with none of that day's rows written.
 
-    The upserts are idempotent on the sentinel unique key, so a retry can only rewrite the
+    The upserts are idempotent on the sentinel row id, so a retry can only rewrite the
     same amounts for the same day. Retrying in-run matters because the scheduled job moves
     on to the next date: a write lost here waits for the next night's backfill.
     """
@@ -393,7 +381,6 @@ async def _write_deployment_day_with_retry(prisma_client: "PrismaClient", deploy
                 _queue_deployment_day(batch.litellm_dailyteamspend, deployment_day)
             return True
         except Exception as exc:  # noqa: BLE001  # one bad deployment day must not stop the batch
-            await destructive_migration_runner.refresh_after_key_mismatch(exc, prisma_client)
             if attempt < _UPSERT_ATTEMPTS:
                 verbose_proxy_logger.warning(
                     "PTU rollup: write attempt %d/%d failed for model=%s teams=%s day=%s: %s",

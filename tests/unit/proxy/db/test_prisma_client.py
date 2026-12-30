@@ -8,6 +8,7 @@ import sys
 import urllib.parse
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Final, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -194,7 +195,24 @@ MEMORY_OWNER_DELETION_TRIGGERS_ARGV = [
         / "migration.sql"
     ),
 ]
-POST_PUSH_TRIGGER_ARGVS = [ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV, MEMORY_OWNER_DELETION_TRIGGERS_ARGV]
+RECORD_DESTRUCTIVE_MIGRATIONS_ARGV = [
+    "db",
+    "execute",
+    "--schema",
+    str(importlib.resources.files("litellm_proxy_extras") / "schema.prisma"),
+    "--file",
+    "record.sql",
+]
+POST_PUSH_ARGVS = [
+    RECORD_DESTRUCTIVE_MIGRATIONS_ARGV,
+    ENVIRONMENT_VARIABLES_REVISION_TRIGGER_ARGV,
+    MEMORY_OWNER_DELETION_TRIGGERS_ARGV,
+]
+
+
+def _calls_without_temp_dirs(calls: list[list[str]]) -> list[list[str]]:
+    """The record script is written to a new temp directory each time, so only its file name is compared."""
+    return [[Path(arg).name if "litellm_destructive_migrations_" in arg else arg for arg in call] for call in calls]
 
 
 def test_db_push_applies_replica_identity_full_when_requested(monkeypatch, fake_prisma_cli, unset_database_url):
@@ -214,7 +232,7 @@ def test_db_push_applies_replica_identity_full_when_requested(monkeypatch, fake_
 
     assert PrismaManager.setup_database(use_migrate=False) is True
 
-    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, *POST_PUSH_TRIGGER_ARGVS]
+    assert _calls_without_temp_dirs(fake_prisma_cli.calls) == [DB_PUSH_ARGV, *POST_PUSH_ARGVS]
     assert applied == [True]
 
 
@@ -247,7 +265,18 @@ def test_db_push_proceeds_when_spend_logs_is_not_partitioned(monkeypatch, fake_p
     )
     assert PrismaManager.setup_database(use_migrate=False) is True
 
-    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, *POST_PUSH_TRIGGER_ARGVS]
+    assert _calls_without_temp_dirs(fake_prisma_cli.calls) == [DB_PUSH_ARGV, *POST_PUSH_ARGVS]
+
+
+def test_db_push_still_starts_the_proxy_when_the_destructive_migrations_cannot_be_recorded(
+    monkeypatch, fake_prisma_cli, unset_database_url
+):
+    from litellm.proxy.db.prisma_client import PrismaManager
+
+    monkeypatch.setenv("FAKE_PRISMA_FAIL_MATCH", "litellm_destructive_migrations_")
+    assert PrismaManager.setup_database(use_migrate=False) is True
+
+    assert _calls_without_temp_dirs(fake_prisma_cli.calls) == [DB_PUSH_ARGV, *POST_PUSH_ARGVS]
 
 
 def test_db_push_installs_memory_owner_deletion_triggers(fake_prisma_cli, unset_database_url):
@@ -760,7 +789,7 @@ def test_db_push_timeout_takes_its_process_tree_with_it(fake_prisma_cli, unset_d
     monkeypatch.setenv("FAKE_PRISMA_HANG_FIRST", "1")
 
     assert PrismaManager.setup_database(use_migrate=False) is True
-    assert fake_prisma_cli.calls == [DB_PUSH_ARGV, DB_PUSH_ARGV, *POST_PUSH_TRIGGER_ARGVS]
+    assert _calls_without_temp_dirs(fake_prisma_cli.calls) == [DB_PUSH_ARGV, DB_PUSH_ARGV, *POST_PUSH_ARGVS]
     assert fake_prisma_cli.grandchild_is_gone(within_seconds=5)
 
 
