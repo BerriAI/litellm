@@ -327,14 +327,57 @@ async def test_a_key_the_proxy_refuses_elsewhere_is_refused_on_the_own_path_unle
     assert answered == status
 
 
+_OVERLAP_ID: Final = "auth-spelling-overlap"
+
+
+@pytest.fixture
+def overlap_cleanup(registry_cleanup: None) -> Iterator[None]:
+    yield
+    InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint_id=_OVERLAP_ID)
+
+
+_SHADOWED_ROUTE: Final = f"{_ROUTE}/locked"
+
+
+def _entries(shadowed: bool) -> tuple[tuple[dict[str, object], ...], str]:
+    if not shadowed:
+        return (_endpoint(_MISSING),), _ROUTE
+    open_parent: Final = _endpoint(False) | {"include_subpath": True}
+    child_without_auth: Final[dict[str, object]] = {"id": _OVERLAP_ID, "path": _SHADOWED_ROUTE, "target": _UPSTREAM}
+    return (open_parent, child_without_auth), _SHADOWED_ROUTE
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_fields", "status"), [({}, 200), ({"allowed_ips": ["10.255.255.1"]}, 403)], ids=["plain", "ip-not-allowed"]
+)
+async def test_an_entry_without_auth_under_an_open_include_subpath_entry_admits_any_key_with_the_checks(
+    overlap_cleanup: None, monkeypatch: pytest.MonkeyPatch, key_fields: dict[str, object], status: int
+) -> None:
+    entries, route = _entries(shadowed=True)
+    request: Final = await _dispatched_request(monkeypatch, *entries, route=route)
+
+    try:
+        await _run_checks_as(_internal_user_key(**key_fields), request)
+        answered = 200
+    except HTTPException as refused:
+        answered = refused.status_code
+    except ProxyException as refused:
+        answered = int(refused.code)
+
+    assert answered == status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shadowed", [False, True], ids=["own-entry", "under-open-include-subpath-entry"])
 @pytest.mark.parametrize(("max_budget", "refused"), [(0.0, True), (10.0, False)], ids=["over-budget", "under-budget"])
 async def test_a_key_over_its_own_budget_is_refused_on_the_own_path_of_an_entry_without_auth(
-    registry_cleanup: None, monkeypatch: pytest.MonkeyPatch, max_budget: float, refused: bool
+    overlap_cleanup: None, monkeypatch: pytest.MonkeyPatch, max_budget: float, refused: bool, shadowed: bool
 ) -> None:
     from litellm.proxy import proxy_server
 
-    request: Final = await _dispatched_request(monkeypatch, _endpoint(_MISSING))
+    entries, route = _entries(shadowed)
+    request: Final = await _dispatched_request(monkeypatch, *entries, route=route)
     api_key: Final = "sk-own-path-budget-test"
     key_cache: Final = UserApiKeyCache()
     await key_cache.async_set_cache(
@@ -406,15 +449,6 @@ async def test_a_custom_auth_key_over_its_own_budget_is_refused_on_the_own_path_
         answered = "budget_exceeded"
 
     assert answered == ("budget_exceeded" if refused else "admitted")
-
-
-_OVERLAP_ID: Final = "auth-spelling-overlap"
-
-
-@pytest.fixture
-def overlap_cleanup(registry_cleanup: None) -> Iterator[None]:
-    yield
-    InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint_id=_OVERLAP_ID)
 
 
 @pytest.mark.asyncio

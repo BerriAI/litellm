@@ -673,7 +673,7 @@ class RouteChecks:
         request_data: Mapping[str, object],
     ) -> None:
         RouteChecks._raise_if_passthrough_route_denied(route=route, valid_token=valid_token)
-        if RouteChecks._forwarded_at_its_own_path(route=route, request=request) or (
+        if RouteChecks._decided_at_its_own_path(route=route, request=request) or (
             RouteChecks._granted_configured_pass_through(route=route, valid_token=valid_token)
         ):
             return
@@ -697,20 +697,9 @@ class RouteChecks:
         )
 
     @staticmethod
-    def _forwarded_at_its_own_path(route: str, request: Request) -> bool:
-        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass_through_endpoints imports the auth stack
-            InitPassThroughEndpointHelpers,
-        )
-
-        forwarding: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(
-            route=route, method=RouteChecks.get_request_method(request=request)
-        )
-        return forwarding is not None and forwarding["type"] == "exact"
-
-    @staticmethod
-    def served_by_pass_through_that_keeps_auth(route: str, request: Request | None) -> bool:
-        if not RouteChecks._dispatched_to_configured_pass_through(request):
-            return False
+    def _deciding_pass_through_route(route: str, request: Request) -> Mapping[str, object] | None:
+        """The route that forwards the request, or, when it opted out of auth, an entry at the request's own
+        path that keeps auth, since key auth then still demands a key there."""
         from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass_through_endpoints imports the auth stack
             InitPassThroughEndpointHelpers,
         )
@@ -721,13 +710,26 @@ class RouteChecks:
             )
         )
         if not serving:
-            return True
+            return None
         forwarding: Final = serving[0]
-        return any(
-            entry.get("auth_opt_out") is not True
-            for entry in serving
-            if (entry["type"], entry["path"]) == (forwarding["type"], forwarding["path"])
+        if forwarding.get("auth_opt_out") is not True:
+            return forwarding
+        return next(
+            (entry for entry in serving if entry["type"] == "exact" and entry.get("auth_opt_out") is not True),
+            forwarding,
         )
+
+    @staticmethod
+    def _decided_at_its_own_path(route: str, request: Request) -> bool:
+        deciding: Final = RouteChecks._deciding_pass_through_route(route=route, request=request)
+        return deciding is not None and deciding.get("type") == "exact"
+
+    @staticmethod
+    def served_by_pass_through_that_keeps_auth(route: str, request: Request | None) -> bool:
+        if request is None or not RouteChecks._dispatched_to_configured_pass_through(request):
+            return False
+        deciding: Final = RouteChecks._deciding_pass_through_route(route=route, request=request)
+        return deciding is None or deciding.get("auth_opt_out") is not True
 
     @staticmethod
     def is_builtin_eu_jev_decision_route(route: str) -> bool:
