@@ -20050,7 +20050,15 @@ export interface paths {
         };
         /**
          * Get Team Spend By User
-         * @description Spend per user within the given teams, attributed per request from spend logs.
+         * @description Spend per user within the given teams, read from the daily team rollup, which stores the user of each request.
+         *     Usage that names no user, or that several users of one key share on the same day and model, goes to the key's
+         *     current owner. Without an owner it shares one row with an empty user id.
+         *
+         *     For days recorded before the proxy stored users, the card uses the spend logs to name each request's user.
+         *     A request without a user in the logs keeps an empty user id. If only some logs remain for a key and day and a
+         *     daily row already names a user, the card keeps the daily rows to avoid counting requests twice. Otherwise,
+         *     usage missing from the logs goes to the key's current owner. If the log query fails or times out, the card
+         *     uses the daily rows and sets `older_usage_by_key_owner`.
          *
          *     Proxy admins may query any team. Team admins and members holding the
          *     `/team/daily/activity` permission see every user of the requested teams;
@@ -55870,6 +55878,12 @@ export interface components {
         TeamUserSpendResponse: {
             /** End Date */
             end_date: string;
+            /**
+             * Older Usage By Key Owner
+             * @description True when the proxy could not read the spend logs for older days and used the daily totals to show usage for those days under the key's current owner.
+             * @default false
+             */
+            older_usage_by_key_owner: boolean;
             /** Results */
             results: components["schemas"]["TeamUserSpendRow"][];
             /** Start Date */

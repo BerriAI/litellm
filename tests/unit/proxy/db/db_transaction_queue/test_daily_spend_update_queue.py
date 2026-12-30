@@ -603,50 +603,53 @@ _ONE_REQUEST: Final = {"prompt_tokens": 10, "completion_tokens": 5, "api_request
 _NO_USAGE: Final = {"prompt_tokens": 0, "completion_tokens": 0, "api_requests": 0, "successful_requests": 0}
 
 
-def _tag_update(usage: dict[str, int], spend: float = 0.0, **user: str | None) -> dict[str, dict[str, object]]:
-    return {"one-tag-row": {"tag": "User-Agent: cli", "spend": spend, "failed_requests": 0, **usage, **user}}
+def _update(usage: dict[str, int], spend: float = 0.0, **user: str | None) -> dict[str, dict[str, object]]:
+    return {"one-row": {"spend": spend, "failed_requests": 0, **usage, **user}}
 
 
 @pytest.mark.parametrize(
     ("updates", "user_id"),
     [
-        pytest.param((_tag_update(_ONE_REQUEST, user_id="alice"),) * 3, "alice", id="one user"),
+        pytest.param((_update(_ONE_REQUEST, user_id="alice"),) * 3, "alice", id="one user"),
         pytest.param(
-            (_tag_update(_ONE_REQUEST, user_id="alice"), _tag_update(_ONE_REQUEST, user_id="bob")), "", id="two users"
+            (_update(_ONE_REQUEST, user_id="alice"), _update(_ONE_REQUEST, user_id="bob")), "", id="two users"
         ),
         pytest.param(
             (
-                _tag_update(_ONE_REQUEST, user_id="alice"),
-                _tag_update(_ONE_REQUEST, user_id="bob"),
-                _tag_update(_ONE_REQUEST, user_id="alice"),
+                _update(_ONE_REQUEST, user_id="alice"),
+                _update(_ONE_REQUEST, user_id="bob"),
+                _update(_ONE_REQUEST, user_id="alice"),
             ),
             "",
             id="the first user again after another",
         ),
         pytest.param(
-            (_tag_update(_ONE_REQUEST), _tag_update(_ONE_REQUEST, user_id="alice")), "", id="older release, then a user"
+            (_update(_ONE_REQUEST), _update(_ONE_REQUEST, user_id="alice")), "", id="older release, then a user"
         ),
         pytest.param(
-            (_tag_update(_ONE_REQUEST, user_id="alice"), _tag_update(_ONE_REQUEST)), "", id="a user, then older release"
+            (_update(_ONE_REQUEST, user_id="alice"), _update(_ONE_REQUEST)), "", id="a user, then older release"
         ),
         pytest.param(
-            (_tag_update(_NO_USAGE), _tag_update(_ONE_REQUEST, user_id="alice")),
+            (_update(_NO_USAGE), _update(_ONE_REQUEST, user_id="alice")),
             "alice",
             id="an update without usage, then a user",
         ),
         pytest.param(
-            (_tag_update(_ONE_REQUEST, user_id="alice"), _tag_update(_NO_USAGE)),
+            (_update(_ONE_REQUEST, user_id="alice"), _update(_NO_USAGE)),
             "alice",
             id="a user, then an update without usage",
         ),
     ],
 )
-def test_queued_tag_usage_keeps_a_user_only_while_all_of_it_is_theirs(
-    updates: tuple[dict[str, dict[str, object]], ...], user_id: str
+@pytest.mark.parametrize("entity", [{"tag": "User-Agent: cli"}, {"team_id": "team-a"}], ids=["tag", "team"])
+def test_queued_usage_keeps_a_user_only_while_all_of_it_is_theirs(
+    updates: tuple[dict[str, dict[str, object]], ...], user_id: str, entity: dict[str, str]
 ) -> None:
     queued: Final = tuple(chain.from_iterable(update.values() for update in updates))
 
-    merged: Final = DailySpendUpdateQueue.get_aggregated_daily_spend_update_transactions(list(updates))
+    merged: Final = DailySpendUpdateQueue.get_aggregated_daily_spend_update_transactions(
+        [{key: {**entity, **row} for key, row in update.items()} for update in updates]
+    )
 
     assert [(row["user_id"], row["api_requests"], row["prompt_tokens"]) for row in merged.values()] == [
         (user_id, sum(row["api_requests"] for row in queued), sum(row["prompt_tokens"] for row in queued))

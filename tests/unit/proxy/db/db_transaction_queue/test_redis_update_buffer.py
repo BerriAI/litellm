@@ -13,11 +13,17 @@ import pytest
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY,
+    REDIS_DAILY_TEAM_SPEND_UPDATE_BUFFER_KEY,
     REDIS_SPEND_LOGS_BUFFER_KEY,
     REDIS_UPDATE_BUFFER_KEY,
 )
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-from litellm.proxy._types import DailyTagSpendTransaction, Litellm_EntityType, SpendUpdateQueueItem
+from litellm.proxy._types import (
+    DailyTagSpendTransaction,
+    DailyTeamSpendTransaction,
+    Litellm_EntityType,
+    SpendUpdateQueueItem,
+)
 from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, conflict_key, merge_by_conflict_key
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import DailySpendUpdateQueue
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
@@ -163,6 +169,72 @@ async def test_tag_usage_put_back_while_redis_was_down_is_added_to_what_came_aft
     await buffer.store_in_memory_daily_tag_spend_updates_in_redis(queue)
 
     assert await _stored_tag_rows(buffer) == [("alice", 2)]
+
+
+def _one_team_request(user_id: str) -> dict[str, DailyTeamSpendTransaction]:
+    (row,) = _daily_tag_spend_update_transactions().values()
+    usage: Final = {column: value for column, value in row.items() if column not in ("tag", "request_id")}
+    return {"one-team-row": {**usage, "team_id": "team-a", "user_id": user_id}}
+
+
+async def _store_team_requests(buffer: RedisUpdateBuffer, queue: DailySpendUpdateQueue) -> None:
+    await buffer.store_in_memory_spend_updates_in_redis(
+        spend_update_queue=SpendUpdateQueue(),
+        daily_spend_update_queue=DailySpendUpdateQueue(),
+        daily_team_spend_update_queue=queue,
+        daily_org_spend_update_queue=DailySpendUpdateQueue(),
+        daily_end_user_spend_update_queue=DailySpendUpdateQueue(),
+        daily_agent_spend_update_queue=DailySpendUpdateQueue(),
+        daily_customer_member_spend_update_queue=DailySpendUpdateQueue(),
+    )
+
+
+async def _stored_team_rows(buffer: RedisUpdateBuffer) -> list[tuple[object, object]]:
+    drained: Final = (await buffer.get_all_transactions_from_redis_buffer_pipeline())[2]
+    assert drained is not None
+    return [
+        (row["user_id"], row["api_requests"])
+        for _, row in merge_by_conflict_key(DAILY_SPEND_TABLES["team"], tuple(drained.values()))
+    ]
+
+
+@pytest.mark.parametrize(("users", "stored"), [(("alice", "bob"), ("", 2)), (("alice", "alice"), ("alice", 2))])
+@pytest.mark.asyncio
+async def test_team_usage_an_older_release_drained_and_put_back_is_not_moved_to_another_user(
+    users: tuple[str, ...], stored: tuple[str, int]
+):
+    redis: Final = MemoryTransactionBuffer()
+    buffer: Final = RedisUpdateBuffer(buffer=TransactionBufferStore(redis))
+    for user in users:
+        queue = DailySpendUpdateQueue()
+        await queue.add_update(_one_team_request(user))
+        await _store_team_requests(buffer, queue)
+
+    drained_by_the_older_release: Final = [
+        json.loads(batch) for batch in await redis.pop(REDIS_DAILY_TEAM_SPEND_UPDATE_BUFFER_KEY, 10)
+    ]
+    await redis.push(
+        REDIS_DAILY_TEAM_SPEND_UPDATE_BUFFER_KEY,
+        [json.dumps(_added_up_by_an_older_release(drained_by_the_older_release))],
+    )
+
+    assert await _stored_team_rows(buffer) == [stored]
+
+
+@pytest.mark.asyncio
+async def test_team_usage_put_back_while_redis_was_down_is_added_to_what_came_after():
+    redis: Final = MemoryTransactionBuffer()
+    buffer: Final = RedisUpdateBuffer(buffer=TransactionBufferStore(redis))
+    queue: Final = DailySpendUpdateQueue()
+    await queue.add_update(_one_team_request("alice"))
+    redis.down = True
+    await _store_team_requests(buffer, queue)
+
+    redis.down = False
+    await queue.add_update(_one_team_request("alice"))
+    await _store_team_requests(buffer, queue)
+
+    assert await _stored_team_rows(buffer) == [("alice", 2)]
 
 
 async def _spend_queue_with_one_update() -> SpendUpdateQueue:

@@ -113,8 +113,11 @@ def test_conflict_target_is_the_full_unique_constraint():
 
 
 def test_defaulted_key_columns_widen_the_conflict_target_without_being_inserted():
-    team_txn = {**{k: v for k, v in tag_txn().items() if k not in ("tag", "request_id")}, "team_id": "team-a"}
-    sql, _ = build_bulk_upsert(
+    team_txn = {
+        **{k: v for k, v in tag_txn(user_id="alice").items() if k not in ("tag", "request_id")},
+        "team_id": "team-a",
+    }
+    sql, params = build_bulk_upsert(
         TEAM_TABLE, merge_by_conflict_key(TEAM_TABLE, (team_txn,)), defaulted_key_columns=("user_id", "ai_tool")
     )
 
@@ -127,6 +130,7 @@ def test_defaulted_key_columns_widen_the_conflict_target_without_being_inserted(
     insert_columns = sql.split("VALUES", 1)[0]
     assert '"user_id"' not in insert_columns
     assert '"ai_tool"' not in insert_columns
+    assert params[insert_columns.split("(", 1)[1].replace('"', "").split(", ").index("sole_user_id")] == ""
 
 
 @pytest.mark.parametrize(

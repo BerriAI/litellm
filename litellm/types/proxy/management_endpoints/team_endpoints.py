@@ -277,3 +277,10 @@ class TeamUserSpendResponse(LiteLLMBaseModel):
     start_date: str
     end_date: str
     results: tuple[TeamUserSpendRow, ...]
+    older_usage_by_key_owner: bool = Field(
+        default=False,
+        description=(
+            "True when the proxy could not read the spend logs for older days and used the daily totals "
+            "to show usage for those days under the key's current owner."
+        ),
+    )

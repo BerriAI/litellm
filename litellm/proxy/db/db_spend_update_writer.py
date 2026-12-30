@@ -3822,7 +3822,9 @@ class DBSpendUpdateWriter:
                 endpoint_str,
             )
         )
-        daily_transaction: Final = DailyTeamSpendTransaction(team_id=payload["team_id"], **base_daily_transaction)
+        daily_transaction: Final = DailyTeamSpendTransaction(
+            team_id=payload["team_id"], **base_daily_transaction, user_id=payload["user"] or ""
+        )
         await self.daily_team_spend_update_queue.add_update(update={daily_transaction_key: daily_transaction})
 
     async def add_spend_log_transaction_to_daily_org_transaction(

@@ -5,7 +5,7 @@ from typing import Final, TypeGuard  # noqa: TID251  # TypeIs intersects the two
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import LITELLM_ASYNCIO_QUEUE_MAXSIZE
-from litellm.proxy._types import BaseDailySpendTransaction, DailyTagSpendTransaction
+from litellm.proxy._types import BaseDailySpendTransaction, DailyTagSpendTransaction, DailyTeamSpendTransaction
 from litellm.proxy.db.daily_spend_bulk_upsert import only_user_id
 from litellm.proxy.db.db_transaction_queue.base_update_queue import (
     BaseUpdateQueue,
@@ -14,10 +14,10 @@ from litellm.proxy.db.db_transaction_queue.base_update_queue import (
 from litellm.types.services import ServiceTypes
 
 
-def _is_tag_transaction(
+def _names_its_only_user(
     transaction: BaseDailySpendTransaction,
-) -> TypeGuard[DailyTagSpendTransaction]:  # guard-ok: only a tag transaction has a tag key
-    return "tag" in transaction
+) -> TypeGuard[DailyTagSpendTransaction | DailyTeamSpendTransaction]:  # guard-ok: only these have a tag or a team key
+    return "tag" in transaction or "team_id" in transaction
 
 
 class DailySpendUpdateQueue(BaseUpdateQueue):
@@ -125,7 +125,7 @@ class DailySpendUpdateQueue(BaseUpdateQueue):
             for _key, payload in _update.items():
                 if _key in aggregated_daily_spend_update_transactions:
                     daily_transaction = aggregated_daily_spend_update_transactions[_key]
-                    if _is_tag_transaction(daily_transaction):
+                    if _names_its_only_user(daily_transaction):
                         daily_transaction["user_id"] = only_user_id((daily_transaction, payload))
                     daily_transaction["spend"] += payload["spend"]
                     daily_transaction["prompt_tokens"] += payload["prompt_tokens"]

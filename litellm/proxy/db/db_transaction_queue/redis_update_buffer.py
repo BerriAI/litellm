@@ -189,10 +189,18 @@ def _bounded_buffer_length(redis_key: str, pre_trim_len: int, max_len: int) -> i
     return pre_trim_len
 
 
-def _buffered_tag_key(key: str, transaction: SpendRow) -> str:
+def _buffered_key(entity: Literal["tag", "team"], key: str, transaction: SpendRow) -> str:
     """An older release adds up entries with one key under the first one's user, so each user needs their own key."""
     user_id: Final = transaction.get("user_id")
-    return key if user_id is None else json.dumps((*conflict_key(DAILY_SPEND_TABLES["tag"], transaction), user_id))
+    return key if user_id is None else json.dumps((*conflict_key(DAILY_SPEND_TABLES[entity], transaction), user_id))
+
+
+def _keyed_by_user(
+    entity: Literal["tag", "team"], transactions: Mapping[str, BaseDailySpendTransaction]
+) -> dict[str, BaseDailySpendTransaction]:  # mutable-ok: add_update requires dict
+    return DailySpendUpdateQueue.get_aggregated_daily_spend_update_transactions(
+        [{_buffered_key(entity, key, transaction): transaction} for key, transaction in transactions.items()]
+    )
 
 
 class RedisUpdateBuffer:
@@ -391,7 +399,7 @@ class RedisUpdateBuffer:
                 ServiceTypes.REDIS_DAILY_SPEND_UPDATE_QUEUE,
             ),
             (
-                daily_team_spend_update_transactions,
+                _keyed_by_user("team", daily_team_spend_update_transactions),
                 REDIS_DAILY_TEAM_SPEND_UPDATE_BUFFER_KEY,
                 ServiceTypes.REDIS_DAILY_TEAM_SPEND_UPDATE_QUEUE,
             ),
@@ -1085,12 +1093,7 @@ class RedisUpdateBuffer:
             await daily_tag_spend_update_queue.flush_and_get_aggregated_daily_spend_update_transactions()
         )
         await self._store_transactions_in_redis(
-            transactions=DailySpendUpdateQueue.get_aggregated_daily_spend_update_transactions(
-                [
-                    {_buffered_tag_key(key, transaction): transaction}
-                    for key, transaction in daily_tag_spend_update_transactions.items()
-                ]
-            ),
+            transactions=_keyed_by_user("tag", daily_tag_spend_update_transactions),
             redis_key=REDIS_DAILY_TAG_SPEND_UPDATE_BUFFER_KEY,
             service_type=ServiceTypes.REDIS_DAILY_TAG_SPEND_UPDATE_QUEUE,
             source_queue=daily_tag_spend_update_queue,
