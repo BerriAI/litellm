@@ -911,6 +911,17 @@ async def test_standalone_connector_lists_every_connector_tool_for_a_proxy_admin
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+async def test_hosted_server_offers_the_connector_tools_that_take_json(permissions_request: Request) -> None:
+    auth: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    hosted: Final = await get_admin_mcp_permissions(auth, permissions_request, connector_names=False)
+    assert {
+        "generate_service_account_key_fn",
+        "get_mcp_oauth_user_credential_status",
+        "list_mcp_user_credentials",
+    } <= set(hosted.tools)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
 async def test_standalone_connector_tool_names_follow_the_route_grant(permissions_request: Request) -> None:
     auth: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, allowed_routes=["/user/info", "/team/new"])
     permissions: Final = await get_admin_mcp_permissions(auth, permissions_request, "create_key", "/key/generate")
