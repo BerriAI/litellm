@@ -7989,6 +7989,7 @@ def moderation(
     model: str | None = None,
     api_key: str | None = None,
     custom_llm_provider: str | None = None,
+    timeout: float | str | httpx.Timeout | openai.Timeout | None = None,
     **kwargs,
 ) -> OpenAIModerationResponse:
     api_base: Final = _text_or_none(kwargs.get("api_base", None))
@@ -8011,11 +8012,12 @@ def moderation(
         api_base=api_base,
         litellm_params=kwargs,
     )
+    request_timeout: Final = _moderation_timeout(timeout)
 
     if model is not None:
-        response = openai_client.moderations.create(input=input, model=model)
+        response = openai_client.moderations.create(input=input, model=model, timeout=request_timeout)
     else:
-        response = openai_client.moderations.create(input=input)
+        response = openai_client.moderations.create(input=input, timeout=request_timeout)
 
     response_dict: Final[dict] = response.model_dump()
     return litellm.utils.LiteLLMResponseObjectHandler.convert_to_moderation_response(
@@ -8054,6 +8056,10 @@ def _moderation_api_key(key_provider: str | None, api_key: str | None, dynamic_a
     if accepts_openai_key(key_provider):
         return api_key or litellm.api_key or _openai_key_fallback(key_provider)
     return api_key or litellm.api_key or dynamic_api_key or _openai_key_fallback(key_provider)
+
+
+def _moderation_timeout(timeout: object) -> float | httpx.Timeout | openai.NotGiven:
+    return openai.NOT_GIVEN if timeout is None else CompletionTimeout.as_limit(timeout)
 
 
 @client
@@ -8121,10 +8127,11 @@ async def amoderation(
             },
         )
 
+    timeout: Final = _moderation_timeout(optional_params.timeout)
     if model is not None:
-        response = await _openai_client.moderations.create(input=input, model=model)
+        response = await _openai_client.moderations.create(input=input, model=model, timeout=timeout)
     else:
-        response = await _openai_client.moderations.create(input=input)
+        response = await _openai_client.moderations.create(input=input, timeout=timeout)
     response_dict: Final[dict] = response.model_dump()
     return litellm.utils.LiteLLMResponseObjectHandler.convert_to_moderation_response(
         response_object=response_dict,
