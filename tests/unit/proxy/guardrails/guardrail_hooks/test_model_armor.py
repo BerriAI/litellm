@@ -7305,6 +7305,65 @@ async def test_post_call_blocks_a_messages_reply_whose_every_text_block_masks_to
 
 
 @pytest.mark.asyncio
+async def test_post_call_drops_a_messages_text_block_its_rewrite_leaves_only_whitespace():
+    guardrail, _ = _messages_guardrail(
+        [{"sanitizationResult": _armor_redaction(" \nInvoices go out monthly.")}], mask_response_content=True
+    )
+    reply: Final = _messages_reply(
+        {"type": "text", "text": "jane@example.com jane.doe@example.com"},
+        {"type": "text", "text": "Invoices go out monthly."},
+    )
+
+    await _run_messages_post_call(guardrail, reply)
+
+    assert reply["content"] == [{"type": "text", "text": "Invoices go out monthly."}]
+
+
+@pytest.mark.asyncio
+async def test_post_call_blocks_a_messages_reply_its_rewrite_leaves_only_whitespace():
+    guardrail, _ = _messages_guardrail([{"sanitizationResult": _armor_redaction(" ")}], mask_response_content=True)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _run_messages_post_call(
+            guardrail, _messages_reply({"type": "text", "text": "jane@example.com jane.doe@example.com"})
+        )
+
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_post_call_blocks_a_responses_reply_its_rewrite_leaves_only_line_breaks():
+    guardrail, _ = _messages_guardrail([{"sanitizationResult": _armor_redaction("\n")}], mask_response_content=True)
+    response: Final = ResponsesAPIResponse(
+        id="resp_1",
+        created_at=0,
+        model="gpt-4o-mini",
+        object="response",
+        output=[
+            {
+                "type": "message",
+                "id": "msg_1",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "jane@example.com\njane.doe@example.com", "annotations": []}],
+            }
+        ],
+        parallel_tool_calls=False,
+        tool_choice="auto",
+        tools=[],
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await guardrail.async_post_call_success_hook(
+            data={"model": "gpt-4o-mini", "metadata": {"guardrails": ["model-armor-test"]}},
+            user_api_key_dict=UserAPIKeyAuth(),
+            response=response,
+        )
+
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.asyncio
 async def test_post_call_puts_a_messages_redaction_that_no_longer_lines_up_on_the_first_text_block():
     guardrail, handler = _messages_guardrail(
         [{"sanitizationResult": _armor_redaction("Mail [EMAIL_ADDRESS] or call [PHONE]")}],

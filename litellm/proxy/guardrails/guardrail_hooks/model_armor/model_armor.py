@@ -147,7 +147,7 @@ def _anthropic_message_text(blocks: Sequence[object]) -> str:
 def _rewritten_text_block(fields: Mapping[str, object], text: str, rewrite: str) -> Mapping[str, object] | None:
     if rewrite == text:
         return fields
-    if not rewrite:
+    if not rewrite.strip():
         return None
     return {key: value for key, value in fields.items() if key != "citations"} | {"text": rewrite}
 
@@ -156,8 +156,8 @@ def _anthropic_masked_blocks(blocks: Sequence[object], redaction: str) -> list[o
     """``blocks`` with each text block rewritten to its own lines of ``redaction``, which covers them all joined.
 
     A rewritten block loses its citations, as a masked stream does, since each quotes source text the redaction
-    may have just replaced, and one rewritten to nothing is dropped, since Anthropic rejects an empty text block on
-    the next turn. A redaction that no longer lines up with the blocks goes whole on the first one instead.
+    may have just replaced, and one rewritten to only whitespace is dropped, since Anthropic rejects such a text
+    block on the next turn. A redaction that no longer lines up with the blocks goes whole on the first one instead.
     """
     text_blocks: Final = _anthropic_text_blocks(blocks)
     texts: Final = tuple(text for _, _, text in text_blocks)
@@ -1245,7 +1245,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
     def _blocks_unmaskable_response(self, armor_response: _ModelArmorResponse) -> bool:
         rewrite: Final = self._get_sanitized_content(armor_response) or ""
         return self._should_block_content(armor_response, allow_sanitization=self.mask_response_content) or (
-            not rewrite.strip("\n") and self._has_deidentify_match(armor_response)
+            not rewrite.strip() and self._has_deidentify_match(armor_response)
         )
 
     @staticmethod
