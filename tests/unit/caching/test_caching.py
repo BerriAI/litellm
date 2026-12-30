@@ -171,12 +171,14 @@ def _embedding_response(prompt_tokens, num_items):
 
 
 @pytest.mark.asyncio
-async def test_background_embedding_write_keeps_a_dictionary_vector_after_the_caller_edits_it() -> None:
+@pytest.mark.parametrize("read_only", [False, True], ids=["dictionary", "read-only"])
+async def test_background_embedding_write_keeps_a_dictionary_vector_after_the_caller_edits_it(read_only: bool) -> None:
+    from types import MappingProxyType
+
     cache: Final = Cache(type="local")
     model: Final = "text-embedding-3-small"
-    response: Final = EmbeddingResponse(
-        model=model, data=[{"embedding": [1.5, 2.5], "index": 0, "object": "embedding"}]
-    )
+    row: Final = {"embedding": [1.5, 2.5], "index": 0, "object": "embedding"}
+    response: Final = EmbeddingResponse(model=model, data=[MappingProxyType(row) if read_only else row])
     await cache.async_add_cache_pipeline(response, model=model, input=["hello"])
     response.data[0]["embedding"][0] = 0.0
 

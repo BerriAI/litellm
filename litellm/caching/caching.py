@@ -137,7 +137,7 @@ def _embedding_fields(embedding_response: object) -> _SupportsFieldLookup:
     if isinstance(embedding_response, Embedding):
         return embedding_response
     mapping: Final = as_str_mapping(embedding_response)
-    if mapping is not None and isinstance(embedding_response, dict):
+    if mapping is not None:
         return mapping
     if has_attributes(embedding_response, _SupportsModelDump, "model_dump"):
         return require_attributes(embedding_response.model_dump(), _SupportsFieldLookup, "get")
@@ -174,6 +174,22 @@ def _concrete_sequence(value: object) -> Sequence[object] | None:
     if not isinstance(value, (list, tuple)):
         return None
     return cast(Sequence[object], value)  # cast-ok: isinstance leaves the item type unknown
+
+
+def _copy_embedding_option(value: object) -> object:
+    """Detach nested request data, including read-only mappings that cannot be deep-copied."""
+    if value is None or isinstance(value, (str, int, float, bytes)):
+        return value
+    items: Final = _concrete_sequence(value)
+    if items is not None:
+        copies: Final = map(_copy_embedding_option, items)
+        return tuple(copies) if isinstance(value, tuple) else list(copies)
+    mapping: Final = as_str_mapping(value)
+    if mapping is not None:
+        fields: Final = {key: _copy_embedding_option(item) for key, item in mapping.items()}
+        # Key construction distinguishes dictionaries from other mapping types.
+        return fields if isinstance(value, dict) else MappingProxyType(fields)
+    return deepcopy(value)
 
 
 def _extra_body_pair(item: object) -> tuple[str, object] | None:
@@ -1587,9 +1603,9 @@ class Cache:
         with self._handle_embedding_cache_errors():
             if not self.should_use_cache(**request):
                 return None
-            kwargs: Final = {**request, "input": deepcopy(request["input"])}
+            kwargs: Final = {**request, "input": _copy_embedding_option(request["input"])}
             if "extra_body" in request:
-                kwargs["extra_body"] = deepcopy(request["extra_body"])
+                kwargs["extra_body"] = _copy_embedding_option(request["extra_body"])
             return partial(
                 self.async_add_cache_pipeline,
                 result.copy_for_cache(_embedding_cache_rows(result)),

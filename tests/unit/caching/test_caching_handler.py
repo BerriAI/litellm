@@ -3276,6 +3276,31 @@ async def test_background_embedding_write_respects_a_cache_that_declines_storage
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("read_only_input", [True, False], ids=["input", "extra-body"])
+async def test_background_embedding_write_accepts_read_only_request_mappings(
+    length_embedder: _LengthEmbedder, read_only_input: bool
+) -> None:
+    from types import MappingProxyType
+
+    async def embed() -> EmbeddingResponse:
+        if read_only_input:
+            return await litellm.aembedding(
+                model=_EMBEDDER_MODEL, input=[MappingProxyType({"type": "text", "text": "aa"})]
+            )
+        return await litellm.aembedding(
+            model=_EMBEDDER_MODEL, input=["aa"], extra_body=MappingProxyType({"input_type": "document"})
+        )
+
+    first: Final = await embed()
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    hit: Final = await embed()
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    assert hit.data[0]["embedding"] == first.data[0]["embedding"]
+    assert len(length_embedder.provider_calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_background_embedding_write_preserves_provider_headers_and_missing_usage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
