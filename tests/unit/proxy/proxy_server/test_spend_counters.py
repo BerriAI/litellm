@@ -34,6 +34,7 @@ from pydantic import BaseModel
 import litellm
 import litellm.proxy.proxy_server as ps
 from litellm.proxy.spend_tracking import legacy_spend_counters
+from litellm.proxy.spend_tracking.own_hold import own_hold_excluded
 from litellm._internal_context import current_service_target
 from litellm.constants import GLOBAL_PROXY_SPEND_CACHE_KEY
 from litellm.models.end_user import LiteLLM_EndUserTable
@@ -151,6 +152,39 @@ async def test_get_current_spend_no_floor_without_max_budget(monkeypatch):
 
     assert result == 2.0
     assert from_db.await_count == 0
+
+
+@pytest.mark.parametrize(
+    ("reservation", "recorded_spend", "expected"),
+    [
+        ({"reserved_cost": 1.0, "entries": [{"counter_key": "spend:key:abc"}]}, 0.0, 1.5),
+        ({"reserved_cost": 1.0, "entries": [{"counter_key": "spend:key:abc", "reserved_cost": 0.5}]}, 0.0, 2.0),
+        ({"reserved_cost": 1.0, "entries": [{"counter_key": "spend:key:abc"}]}, 2.0, 2.0),
+        ({"reserved_cost": 1.0, "entries": [{"counter_key": "spend:team:other"}]}, 0.0, 2.5),
+        ({"reserved_cost": 1.0, "entries": [{"counter_key": "spend:key:abc"}], "finalized": True}, 0.0, 2.5),
+        (
+            {"reserved_cost": 1.0, "entries": [{"counter_key": "spend:key:abc", "applied_adjustment": -0.75}]},
+            0.0,
+            2.5,
+        ),
+        (None, 0.0, 2.5),
+    ],
+    ids=["own-hold", "entry-hold", "recorded-spend-floor", "other-counter", "finalized", "settled-entry", "no-hold"],
+)
+@pytest.mark.asyncio
+async def test_get_current_spend_leaves_out_only_the_open_hold_the_request_itself_placed(
+    monkeypatch, reservation, recorded_spend, expected
+):
+    _spend_counters(monkeypatch, redis={"spend:key:abc": 2.5})
+    monkeypatch.setattr(ps.SpendCounterReseed, "from_db", AsyncMock(return_value=recorded_spend))
+
+    with own_hold_excluded(reservation):
+        inside = await ps.get_current_spend(
+            counter_key="spend:key:abc", fallback_spend=recorded_spend, max_budget=10.0
+        )
+    outside = await ps.get_current_spend(counter_key="spend:key:abc", fallback_spend=recorded_spend, max_budget=10.0)
+
+    assert (inside, outside) == (expected, 2.5)
 
 
 @pytest.mark.asyncio
