@@ -9322,6 +9322,42 @@ def names_vector_stores(request_body: Mapping[str, object]) -> bool:
     )
 
 
+async def _current_object_permission(
+    object_permission_id: str | None,
+    loaded: LiteLLM_ObjectPermissionTable | None,
+    prisma_client: PrismaClient,
+    caller: UserAPIKeyAuth,
+) -> LiteLLM_ObjectPermissionTable | None:
+    from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
+
+    if object_permission_id is None:
+        return loaded
+    current: Final = await get_object_permission(
+        object_permission_id=object_permission_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        parent_otel_span=caller.parent_otel_span,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+    return loaded if current is None else current
+
+
+async def with_current_object_permissions(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    from litellm.proxy.proxy_server import prisma_client
+
+    if prisma_client is None:
+        return caller
+    key_grant: Final = await _current_object_permission(
+        caller.object_permission_id, caller.object_permission, prisma_client, caller
+    )
+    team_grant: Final = await _current_object_permission(
+        caller.team_object_permission_id, caller.team_object_permission, prisma_client, caller
+    )
+    return caller.model_copy(
+        update=MappingProxyType({"object_permission": key_grant, "team_object_permission": team_grant})
+    )
+
+
 async def vector_store_access_check_for_caller(store_ids: tuple[str, ...], caller: UserAPIKeyAuth) -> None:
     await vector_store_access_check_for_request({"vector_store_ids": list(store_ids)}, caller)
 
