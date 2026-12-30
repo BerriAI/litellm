@@ -1017,6 +1017,52 @@ async def test_a_complexity_tier_temperature_reaches_a_pinned_responses_deployme
     assert request.get("temperature") == 0.3, request
 
 
+@pytest.mark.asyncio
+async def test_a_complexity_tier_temperature_reaches_bedrocks_responses_api_on_a_responses_call_to_a_converse_rejecting_row(
+    monkeypatch: pytest.MonkeyPatch, bedrock_responses_route: respx.Route
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "split-sampling-native-responses-model",
+        {
+            "litellm_provider": "bedrock_converse",
+            "mode": "chat",
+            "bedrock_converse_supports_sampling_params": False,
+            "supported_endpoints": ["/v1/chat/completions", "/v1/responses"],
+        },
+    )
+    tier: Final = {"model_name": "plain", "litellm_params": {"temperature": 0.3}}
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "smart-router",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router/smart-router",
+                    "complexity_router_default_model": "plain",
+                    "complexity_router_config": {
+                        "tiers": {name: tier for name in ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")}
+                    },
+                },
+            },
+            {
+                "model_name": "plain",
+                "litellm_params": {
+                    "model": "bedrock/split-sampling-native-responses-model",
+                    "aws_region_name": "us-east-1",
+                    "api_key": "synthetic-bedrock-token",
+                },
+            },
+        ],
+        num_retries=0,
+    )
+
+    await router.aresponses(model="smart-router", input="Look up blue.")
+
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    assert request.get("temperature") == 0.3, request
+
+
 def test_chat_param_named_in_additional_drop_params_stays_off_a_pinned_responses_deployment(
     bedrock_responses_route: respx.Route,
 ) -> None:

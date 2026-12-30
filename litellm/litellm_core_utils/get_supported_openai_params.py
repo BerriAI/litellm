@@ -15,6 +15,7 @@ def get_supported_openai_params(
     request_type: Literal["chat_completion", "embeddings", "transcription"] = "chat_completion",
     base_model: str | None = None,
     deployment_model_info: Mapping[str, object] | None = None,
+    responses_call: bool = False,
 ) -> list | None:
     """
     Returns the supported openai params for a given model + provider
@@ -36,6 +37,8 @@ def get_supported_openai_params(
             deployment's request carries.
         deployment_model_info: A router deployment's own ``model_info``. A Bedrock deployment it pins to the
             Responses API also takes the sampling params only Converse rejects, as ``completion()`` sends them.
+        responses_call: The call came in on the Responses API, so a Bedrock model that Bedrock's Responses
+            API serves natively takes those sampling params too, as ``responses()`` sends them.
 
     Returns:
     - List if custom_llm_provider is mapped
@@ -78,11 +81,11 @@ def get_supported_openai_params(
                 else provider_config.get_supported_openai_params(model=base_model)
             )
             supported_params = list(dict.fromkeys([*supported_params, *base_model_params]))
-        restored_by_responses_pin: Final = _sampling_params_a_responses_pin_restores(
-            model, custom_llm_provider, base_model, deployment_model_info
+        restored_by_responses_api: Final = _sampling_params_the_responses_api_restores(
+            model, custom_llm_provider, base_model, deployment_model_info, responses_call
         )
         missing_from_supported: Final = tuple(
-            param for param in restored_by_responses_pin if param not in supported_params
+            param for param in restored_by_responses_api if param not in supported_params
         )
         return [*supported_params, *missing_from_supported]
 
@@ -339,10 +342,23 @@ def get_supported_openai_params(
     return None
 
 
-def _sampling_params_a_responses_pin_restores(
-    model: str, custom_llm_provider: str, base_model: str | None, deployment_model_info: Mapping[str, object] | None
+def _sampling_params_the_responses_api_restores(
+    model: str,
+    custom_llm_provider: str,
+    base_model: str | None,
+    deployment_model_info: Mapping[str, object] | None,
+    responses_call: bool,
 ) -> tuple[str, ...]:
-    if deployment_model_info is None or custom_llm_provider != LlmProviders.BEDROCK.value:
+    if custom_llm_provider != LlmProviders.BEDROCK.value:
+        return ()
+    if responses_call:
+        served_natively: Final = litellm.BedrockOpenAIResponsesConfig.for_model(model) is not None
+        return (
+            litellm.AmazonConverseConfig.sampling_params_only_converse_rejects(model, base_model)
+            if served_natively
+            else ()
+        )
+    if deployment_model_info is None:
         return ()
     from litellm.responses.bridge_check import responses_api_bridge_check
 
