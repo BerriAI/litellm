@@ -4349,6 +4349,69 @@ class TestStructuredMessagesWriteBack:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        "instructions",
+        [
+            [{"type": "input_text", "text": "Answer from the memo only."}],
+            [
+                {"type": "input_text", "text": "Answer from the memo only.", "cache_control": {"type": "ephemeral"}},
+                {"type": "input_image", "image_url": "https://example.com/logo.png"},
+                {"type": "text", "text": "Use metric units."},
+            ],
+        ],
+        ids=["one_input_text_part", "mixed_parts"],
+    )
+    async def test_rewriting_only_a_user_row_keeps_list_instructions_at_the_top_level_as_sent(
+        self, instructions: list[dict[str, object]]
+    ) -> None:
+        data: Final = {
+            "model": "gpt-5.6",
+            "instructions": copy.deepcopy(instructions),
+            "input": [
+                {"role": "user", "content": "memo " * 400},
+                {"role": "user", "content": "What is the codename?"},
+            ],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, StructuredRewriteGuardrail())
+
+        assert result["instructions"] == instructions
+        assert result["input"] == [
+            {"role": "user", "content": COMPRESSED_MARKER},
+            {"role": "user", "content": "What is the codename?"},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("make_guardrail", "request_text", "result_text"),
+        [
+            (lambda: RowsCopyingGuardrail(), "look it up", "three results"),
+            (lambda: StructuredRewriteGuardrail(), COMPRESSED_MARKER, "three results"),
+            (lambda: ToolOutputRewriteGuardrail(), "look it up", COMPRESSED_MARKER),
+        ],
+        ids=["rows-handed-back", "another-row", "its-result"],
+    )
+    async def test_list_instructions_stay_at_the_top_level_next_to_an_earlier_mcp_call(
+        self, make_guardrail: Callable[[], CustomGuardrail], request_text: str, result_text: str
+    ) -> None:
+        instructions: Final = [
+            {"type": "text", "text": "Cite the docs.", "cache_control": {"type": "ephemeral"}},
+            {"type": "input_text", "text": "Answer briefly."},
+        ]
+        call: Final = {"type": "mcp_call", "id": "mcp_1", "server_label": "docs", "name": "search", "arguments": "{}"}
+        reply: Final = {"role": "assistant", "content": "Found three."}
+        data: Final = {
+            "model": "gpt-5.6",
+            "instructions": copy.deepcopy(instructions),
+            "input": [{"role": "user", "content": "look it up"}, {**call, "output": "three results"}, reply],
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, make_guardrail())
+
+        assert result["instructions"] == instructions
+        assert result["input"] == [{"role": "user", "content": request_text}, {**call, "output": result_text}, reply]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         ("guardrail", "request_text", "result_text"),
         [
             (StructuredRewriteGuardrail(), COMPRESSED_MARKER, "three results"),
@@ -5587,6 +5650,54 @@ class TestPatchEdgeBranches:
         )
 
         assert result["input"][0] is not user_item
+
+    @pytest.mark.asyncio
+    async def test_masked_list_instructions_row_is_written_into_the_parts_as_sent(self) -> None:
+        data: Final = {
+            "model": "gpt-5.6",
+            "instructions": [
+                {"type": "input_text", "text": "The codeword is PINEAPPLE.", "cache_control": {"type": "ephemeral"}},
+                {"type": "input_image", "image_url": "https://example.com/logo.png"},
+                {"type": "text", "text": "Never say PINEAPPLE."},
+            ],
+            "input": [{"role": "user", "content": "What is the codeword?"}],
+        }
+        guardrail: Final = SystemRewriteGuardrail(
+            rewritten_content=[
+                {"type": "text", "text": "The codeword is [MASKED]."},
+                {"type": "text", "text": "Never say [MASKED]."},
+            ]
+        )
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+        assert result["instructions"] == [
+            {"type": "input_text", "text": "The codeword is [MASKED].", "cache_control": {"type": "ephemeral"}},
+            {"type": "input_image", "image_url": "https://example.com/logo.png"},
+            {"type": "text", "text": "Never say [MASKED]."},
+        ]
+        assert result["input"] == [{"role": "user", "content": "What is the codeword?"}]
+
+    @pytest.mark.asyncio
+    async def test_list_instructions_row_rewritten_with_a_different_number_of_texts_falls_back(self) -> None:
+        data: Final = {
+            "model": "gpt-5.6",
+            "instructions": [
+                {"type": "input_text", "text": "The codeword is PINEAPPLE."},
+                {"type": "text", "text": "Never say PINEAPPLE."},
+            ],
+            "input": [{"role": "user", "content": "What is the codeword?"}],
+        }
+        guardrail: Final = SystemRewriteGuardrail(rewritten_content=[{"type": "text", "text": "Keep it [MASKED]."}])
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+        assert "PINEAPPLE" not in json.dumps(result, default=str)
+        assert result.get("instructions") is None
+        assert [(item.get("role"), _texts(item)) for item in result["input"]] == [
+            ("system", ["Keep it [MASKED]."]),
+            ("user", ["What is the codeword?"]),
+        ]
 
     @pytest.mark.asyncio
     async def test_unpredicted_merge_falls_back_through_patch(self):

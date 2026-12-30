@@ -1138,7 +1138,7 @@ def _input_item_provenance(
 
 class _RequestFields(NamedTuple):
     input: tuple[object, ...]
-    instructions: str | None
+    instructions: str | Sequence[object] | None
 
 
 class _ExtractedInputs(NamedTuple):
@@ -1159,6 +1159,30 @@ def _instruction_text_parts(instructions: object) -> tuple[tuple[object, str], .
         for part in as_object_list(instructions) or ()
         if (text := _instruction_part_text(part)) is not None
     )
+
+
+def _with_instruction_text(part: object, texts: Iterator[str]) -> object:
+    fields: Final = as_str_mapping(part)
+    if fields is None or _instruction_part_text(part) is None:
+        return part
+    return {**fields, _content_part_text_field(part): next(texts)}
+
+
+def _instruction_parts_with_texts(parts: Sequence[object], rewritten: object) -> Sequence[object] | None:
+    returned_texts: Final = tuple(text for _, text in _instruction_text_parts(rewritten))
+    if as_object_list(rewritten) is None or len(returned_texts) != len(_instruction_text_parts(parts)):
+        return None
+    texts: Final = iter(returned_texts)
+    return [_with_instruction_text(part, texts) for part in parts]
+
+
+def _patched_instructions(sent: object, rewritten: object) -> str | Sequence[object] | None:
+    if isinstance(rewritten, str):
+        return rewritten
+    sent_parts: Final = as_object_list(sent)
+    if sent_parts is None or rewritten is sent:
+        return sent_parts
+    return _instruction_parts_with_texts(sent_parts, rewritten)
 
 
 def scannable_instructions(data: Mapping[str, object], *, skip_system: bool = False) -> tuple[str, ...]:
@@ -1385,12 +1409,9 @@ def _patched_request_fields(
         if original != rewritten
     )
     instruction_rewrites: Final = tuple(rewritten for index, rewritten in changed if index < offset)
-    rewritten_instructions: Final = (
-        instruction_rewrites[0].get("content")
-        if instruction_rewrites and isinstance(instruction_rewrites[0], Mapping)
-        else instructions
-    )
-    instructions_value: Final = rewritten_instructions if isinstance(rewritten_instructions, str) else None
+    instruction_row: Final = as_str_mapping(instruction_rewrites[0]) if instruction_rewrites else None
+    rewritten_instructions: Final = instructions if instruction_row is None else instruction_row.get("content")
+    instructions_value: Final = _patched_instructions(instructions, rewritten_instructions)
     if rewritten_instructions is not None and instructions_value is None:
         return None
     body_changes: Final = tuple((index - offset, rewritten) for index, rewritten in changed if index >= offset)
@@ -1557,10 +1578,10 @@ def _patched_mcp_request_fields(
     if _row_mcp_call_ids(rewritten, known_ids) != _row_mcp_call_ids(original, known_ids):
         return None
     other_original, other_rewritten = _rows_without_mcp_exchanges(original, rewritten, known_ids)
-    instructions_text: Final = instructions if isinstance(instructions, str) else None
+    sent_instructions: Final = _patched_instructions(instructions, instructions)
     patched: Final = (
-        _RequestFields(input=tuple(raw_items), instructions=instructions_text)
-        if other_original == other_rewritten and instructions_text == instructions
+        _RequestFields(input=tuple(raw_items), instructions=sent_instructions)
+        if other_original == other_rewritten and sent_instructions == instructions
         else _patched_request_fields(raw_input, instructions, other_original, other_rewritten, request_tools)
     )
     if patched is None:
