@@ -214,6 +214,32 @@ def test_translate_chat_length_keeps_a_paused_claude_turn_unfinished(
     assert result["content"] == [{"type": "text", "text": "Searching"}]
 
 
+def _reply_with_a_report_tool_call(arguments: str, finish_reason: str) -> ModelResponse:
+    tool_call: Final = ChatCompletionAssistantToolCall(
+        id="call_1", type="function", function={"name": "write_report", "arguments": arguments}
+    )
+    message: Final = Message(content=None, role="assistant", tool_calls=[tool_call])
+    return ModelResponse(choices=[Choices(index=0, finish_reason=finish_reason, message=message)], usage=Usage())
+
+
+def test_translate_a_tool_call_the_token_limit_cut_off_keeps_the_arguments_that_arrived_whole():
+    response: Final = _reply_with_a_report_tool_call('{"title":"Paris","body":"Paris has evolved from', "length")
+
+    result: Final = LiteLLMAnthropicMessagesAdapter().translate_openai_response_to_anthropic(response)
+
+    assert result["stop_reason"] == "max_tokens"
+    assert [(block["type"], block["name"], block["input"]) for block in result["content"]] == [
+        ("tool_use", "write_report", {"title": "Paris"})
+    ]
+
+
+def test_translate_a_malformed_tool_call_on_a_finished_turn_still_raises():
+    response: Final = _reply_with_a_report_tool_call('{"title":"Paris","body":"Paris has evolved from', "tool_calls")
+
+    with pytest.raises(ValueError, match="Failed to parse tool call arguments for tool 'write_report'"):
+        LiteLLMAnthropicMessagesAdapter().translate_openai_response_to_anthropic(response)
+
+
 @pytest.mark.parametrize(
     ("stop_details", "expected_stop_details"),
     [

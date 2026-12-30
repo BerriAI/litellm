@@ -163,6 +163,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     thinking_blocks_with_encrypted_reasoning,
 )
 from litellm.litellm_core_utils.prompt_templates.tool_call_json_repair import (
+    members_received_whole,
     parse_tool_call_arguments,
 )
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
@@ -360,6 +361,19 @@ def openai_thinking_routes_to_responses(
     if openai_compatible_backend_is_pinned_to_chat(model, api_base, deployment_model_info, model_info or {}):
         return False
     return model_info is None or model_info.get("supports_reasoning") is not False
+
+
+def _tool_use_input(arguments: str | None, tool_name: str, *, cut_off: bool) -> object:
+    try:
+        return parse_tool_call_arguments(arguments, tool_name=tool_name, context="Anthropic pass-through adapter")
+    except ValueError:
+        if not cut_off or arguments is None:
+            raise
+    litellm.verbose_logger.warning(
+        "The output token limit cut off the arguments of tool '%s', so only the arguments that arrived whole are kept.",
+        tool_name,
+    )
+    return members_received_whole(arguments)
 
 
 def _reasoning_effort_level(reasoning_effort: str | Mapping[str, object] | None) -> object:
@@ -2045,10 +2059,10 @@ class LiteLLMAnthropicMessagesAdapter:
                             "type": "tool_use",
                             "id": _tool_use_id(tool_call.id),
                             "name": original_name,
-                            "input": parse_tool_call_arguments(
+                            "input": _tool_use_input(
                                 tool_call.function.arguments,
-                                tool_name=original_name,
-                                context="Anthropic pass-through adapter",
+                                original_name,
+                                cut_off=choice.finish_reason == "length",
                             ),
                         }
                     )
