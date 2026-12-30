@@ -33,6 +33,20 @@ def _fail(request: Request) -> Reply:
     return Reply(status=status, body=json.dumps({"error": {"message": f"upstream said {status}"}}).encode())
 
 
+_REPLACED: Final = "replace-this-error"
+_REPLACE_ERROR_CALLBACK: Final = f"""
+from fastapi import HTTPException
+from litellm.integrations.custom_logger import CustomLogger
+
+class ReplaceError(CustomLogger):
+    async def async_post_call_failure_hook(self, request_data, original_exception, user_api_key_dict, traceback_str=None):
+        if request_data.get("user") == "{_REPLACED}":
+            return HTTPException(400, "Request blocked by policy")
+
+hook = ReplaceError()
+"""
+
+
 @dataclass(frozen=True, slots=True)
 class Rig:
     proxy: Gateway
@@ -63,7 +77,22 @@ def _config(upstream: str, sink: str) -> dict[str, JsonValue]:
             "num_retries": 0,
             "disable_cooldowns": True,
         },
-        "litellm_settings": {**object_value(base["litellm_settings"]), "cache": False, "callbacks": ["otel"]},
+        "litellm_settings": {
+            **object_value(base["litellm_settings"]),
+            "cache": False,
+            "callbacks": ["otel", "replace_error.hook"],
+        },
+        "guardrails": [
+            {
+                "guardrail_name": "tripwire-filter",
+                "litellm_params": {
+                    "guardrail": "litellm_content_filter",
+                    "mode": "pre_call",
+                    "default_on": True,
+                    "blocked_words": [{"keyword": "tripwire", "action": "BLOCK"}],
+                },
+            }
+        ],
         "callback_settings": {"otel": {"exporter": "http/json", "endpoint": sink, "use_simple_processor": True}},
     }
 
@@ -74,6 +103,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
     with wire_server(_fail) as upstream, owned_sinks(directory / "sinks") as sinks:
         config: Final = directory / "config.yaml"
         config.write_text(yaml.safe_dump(_config(upstream.url, sinks.operator)))
+        (directory / "replace_error.py").write_text(_REPLACE_ERROR_CALLBACK)
         with (
             gateway_from_environment() as gateway,
             owned_proxy(gateway, directory, {"LITELLM_OTEL_V2": "1"}, config=config, workers=2) as proxy,
@@ -156,4 +186,49 @@ def test_server_span_of_a_request_that_failed_auth_or_parsing_stays_a_proxy_exce
     assert server["attributes"]["error.type"] == "ProxyException", response.text
     assert server["attributes"]["error.message"] == response.json()["error"]["message"]
     assert server["attributes"]["litellm.provider.error.code"] == str(response.status_code)
+    assert server.get("status_code") == _ERROR
+
+
+@pytest.mark.parametrize(
+    ("path", "model", "text", "extra", "client_message"),
+    (
+        *(
+            pytest.param(path, model, text, {}, expected, id=f"{case}-{path.rsplit('/', 1)[-1]}")
+            for path in ("/v1/chat/completions", "/v1/messages", "/v1/responses")
+            for case, model, text, expected in (
+                ("guardrail", "status-429", "say tripwire", "tripwire"),
+                ("unknown-model", "no-such-model", "hi", "no-such-model"),
+            )
+        ),
+        *(
+            pytest.param(
+                path, "status-429", "hi", {"user": _REPLACED}, "Request blocked by policy", id=f"callback-{path}"
+            )
+            for path in ("/v1/chat/completions", "/v1/responses")
+        ),
+    ),
+)
+def test_server_span_of_an_error_that_is_not_the_providers_describes_what_the_client_got(
+    rig: Rig, path: str, model: str, text: str, extra: Mapping[str, JsonValue], client_message: str
+) -> None:
+    trace_id: Final = uuid.uuid4().hex
+    messages: Final[JsonValue] = [{"role": "user", "content": text}]
+    prompt: Final[Mapping[str, JsonValue]] = (
+        {"input": text} if path == "/v1/responses" else {"messages": messages, "max_tokens": 16}
+    )
+    response: Final = rig.proxy.request(
+        "POST", path, {"model": model, **prompt, **extra}, headers=_trace_headers(trace_id)
+    )
+    assert response.status_code == 400, response.text
+    assert client_message in response.json()["error"]["message"]
+    server: Final = _server_span(
+        eventually(
+            lambda: _spans(rig.sink, trace_id),
+            lambda found: any(span["kind"] == _SERVER for span in found),
+            seconds=30,
+        )
+    )
+    assert server["attributes"]["error.type"] == "ProxyException"
+    assert server["attributes"]["error.message"] == response.json()["error"]["message"]
+    assert server["attributes"]["litellm.provider.error.code"] == "400"
     assert server.get("status_code") == _ERROR

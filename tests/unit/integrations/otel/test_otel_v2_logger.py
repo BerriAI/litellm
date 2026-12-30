@@ -10,6 +10,7 @@ import ast
 import asyncio
 import contextlib
 import contextvars
+import json
 import logging
 import os
 import re
@@ -1676,33 +1677,115 @@ def test_record_error_attributes_on_span_does_not_duplicate_an_already_stamped_e
     assert span.status.status_code is StatusCode.ERROR
 
 
-@pytest.mark.parametrize("llm_provider", ("openai", None))
-@pytest.mark.parametrize("passed_auth", (True, False))
-def test_record_error_attributes_on_span_keeps_the_hooks_error_once_auth_passed(passed_auth, llm_provider):
-    """LIT-12414: the exception handler sees the ``ProxyException`` built around the
-    provider's error, and used to overwrite the class the failure hook had stamped."""
-    from litellm.exceptions import RateLimitError
-    from litellm.proxy._types import UserAPIKeyAuth
+def _answered_server_span(original, *, passed_auth=True, replacement=None, returned_by_route=False):
+    """The server span and client-facing error after ``original`` fails a request, through the proxy's real error path."""
+    from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 
     logger, exporter = _logger()
     server = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
     set_request_root_span(server)
     auth = UserAPIKeyAuth()
-    original = RateLimitError(message="slow down", llm_provider=llm_provider, model="gpt-5.4-nano")
+
+    class FailureHooks:
+        async def post_call_failure_hook(self, *, user_api_key_dict, original_exception, request_data, **_):
+            await logger.async_post_call_failure_hook(
+                request_data=request_data, original_exception=original_exception, user_api_key_dict=user_api_key_dict
+            )
+            return replacement
+
+    async def fail():
+        try:
+            raise original
+        except Exception as error:
+            if returned_by_route:
+                await FailureHooks().post_call_failure_hook(
+                    user_api_key_dict=auth, original_exception=error, request_data={}
+                )
+                unraised = ProxyException(message=error.message, type="error", param=None, code=error.status_code)
+                logger.record_error_attributes_on_span(server, unraised, error.status_code)
+                return unraised
+            try:
+                await ProxyBaseLLMRequestProcessing(data={}).handle_llm_api_exception(
+                    e=error, user_api_key_dict=auth, proxy_logging_obj=FailureHooks()
+                )
+            except ProxyException as raised:
+                answered = raised
+        logger.record_error_attributes_on_span(server, answered, int(answered.code))
+        return answered
+
     with capture_request_auth(RequestAuthSlot()):
         if passed_auth:
             set_request_auth(auth)
-        asyncio.run(
-            logger.async_post_call_failure_hook(request_data={}, original_exception=original, user_api_key_dict=auth)
-        )
-        logger.record_error_attributes_on_span(server, _proxy_exc("wrapped", 503), 503)
+        answered = asyncio.run(fail())
     server.end()
     (span,) = exporter.get_finished_spans()
-    assert span.attributes["error.type"] == ("RateLimitError" if passed_auth else "ProxyException")
-    assert span.attributes["error.message"] == (original.message if passed_auth else "wrapped")
-    assert span.attributes["litellm.provider.error.code"] == "503"
+    assert span.attributes["litellm.provider.error.code"] == answered.code
     assert span.status.status_code is StatusCode.ERROR
-    assert [e.attributes["exception.type"] for e in span.events] == ["RateLimitError"]
+    assert [e.attributes["exception.type"] for e in span.events] == [type(original).__name__]
+    return span, answered
+
+
+@pytest.mark.parametrize("returned_by_route", (True, False))
+@pytest.mark.parametrize("llm_provider", ("openai", None))
+@pytest.mark.parametrize("passed_auth", (True, False))
+def test_server_span_keeps_the_provider_error_class_once_auth_passed(passed_auth, llm_provider, returned_by_route):
+    """LIT-12414: the exception handler sees the ``ProxyException`` built around the
+    provider's error, and used to overwrite the class the failure hook had stamped."""
+    from litellm.exceptions import RateLimitError
+
+    span, answered = _answered_server_span(
+        RateLimitError(message="slow down", llm_provider=llm_provider, model="gpt-5.4-nano"),
+        passed_auth=passed_auth,
+        returned_by_route=returned_by_route,
+    )
+    assert span.attributes["error.type"] == ("RateLimitError" if passed_auth else "ProxyException")
+    assert span.attributes["error.message"] == answered.message
+
+
+def test_server_span_keeps_a_provider_error_litellm_did_not_map():
+    from litellm.llms.base_llm.chat.transformation import BaseLLMException
+
+    span, _ = _answered_server_span(BaseLLMException(status_code=404, message="no such file"))
+    assert span.attributes["error.type"] == "BaseLLMException"
+
+
+def _guardrail_block():
+    from fastapi import HTTPException
+
+    return HTTPException(400, {"error": "Blocked by policy blocker", "guardrail_name": "blocker"})
+
+
+def _own_rate_limit():
+    from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+
+    return ProxyRateLimitError(
+        detail={"error": "Key over its limit", "guardrail_name": "blocker"}, llm_provider="openai"
+    )
+
+
+@pytest.mark.parametrize("refusal", (_guardrail_block, _own_rate_limit))
+def test_server_span_of_a_proxy_refusal_carries_the_message_and_fields_the_client_got(refusal):
+    span, answered = _answered_server_span(refusal())
+    assert span.attributes["error.type"] == "ProxyException"
+    assert span.attributes["error.message"] == span.status.description == answered.message
+    assert not answered.message.startswith(("400", "429", "litellm."))
+    fields = json.loads(span.attributes["litellm.provider.error.provider_specific_fields"])
+    assert fields["guardrail_name"] == "blocker"
+
+
+def test_server_span_describes_the_error_a_failure_callback_put_in_place_of_the_providers():
+    from fastapi import HTTPException
+
+    from litellm.exceptions import RateLimitError
+
+    span, answered = _answered_server_span(
+        RateLimitError(message="slow down", llm_provider="openai", model="gpt-5.4-nano"),
+        replacement=HTTPException(400, "Request blocked by policy"),
+    )
+    assert (answered.code, answered.message) == ("400", "Request blocked by policy")
+    assert span.attributes["error.type"] == "ProxyException"
+    assert span.attributes["error.message"] == span.status.description == "Request blocked by policy"
 
 
 def test_record_error_attributes_on_span_ignores_below_400_and_missing_span():

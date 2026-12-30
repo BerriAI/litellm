@@ -6283,7 +6283,9 @@ class ProxyBaseLLMRequestProcessing:
             raise failure
 
         if isinstance(failure, HTTPException):
-            raise _with_notice_when_created(proxy_exception_from_http_exception(failure, response_headers), e, created)
+            raise _with_notice_when_created(
+                proxy_exception_from_http_exception(failure, response_headers), e, created
+            ) from failure
         elif isinstance(failure, httpx.HTTPStatusError):
             # Handle httpx.HTTPStatusError - extract actual error from response
             # This matches the original behavior before the refactor in commit 511d435f6f

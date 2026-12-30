@@ -162,6 +162,20 @@ def _span_error_from_exception(
     )
 
 
+def _wraps_provider_error(exception: "Exception | None") -> bool:
+    """Whether ``exception`` answers a provider's error, rather than a proxy refusal or a callback's replacement.
+    A route that returns its error response without raising leaves the original as the exception being handled."""
+    from fastapi import HTTPException
+    from openai import OpenAIError
+
+    from litellm.llms.base_llm.chat.transformation import BaseLLMException
+
+    if exception is None:
+        return False
+    answered: Final = exception.__cause__ or exception.__context__ or sys.exc_info()[1]
+    return isinstance(answered, (OpenAIError, BaseLLMException)) and not isinstance(answered, HTTPException)
+
+
 # Any callback whose class belongs to one of these modules is "the OTel
 # callback" for proxy-global-registration purposes.
 _OTEL_MODULES: Final = (
@@ -1014,14 +1028,14 @@ class OpenTelemetryV2(CustomLogger):
         error message. The instrumentor still owns the span's lifecycle, so this
         never ends it. The exception event is recorded only when nothing stamped
         this span already — ``async_post_call_failure_hook`` and the ``auth`` phase
-        span record their own, and a second event would duplicate it. Once a
-        request has passed auth, that stamp holds the original error and the exception
-        here is only the ``ProxyException`` around it, so the stamp stays and just
+        span record their own, and a second event would duplicate it. When the
+        hook stamped a provider's error on an authenticated request and ``exception``
+        is only the ``ProxyException`` around it, the stamp stays and just
         ``error.code`` is repinned to the real response status."""
         if span is None or not is_recordable_span(span):
             return
         already_stamped: Final = Error.TYPE in (getattr(span, "attributes", None) or ())
-        if already_stamped and REQUEST_AUTH.get() is not None:
+        if already_stamped and REQUEST_AUTH.get() is not None and _wraps_provider_error(exception):
             span.set_attribute(LiteLLMError.CODE, str(status_code))
             return
         stamp_error(
