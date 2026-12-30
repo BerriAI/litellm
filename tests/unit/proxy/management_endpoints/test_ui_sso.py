@@ -2126,6 +2126,58 @@ async def test_get_user_info_from_db_saves_the_role_for_a_handler_id_account_mat
     )
 
 
+@pytest.mark.parametrize("handler_user_id", ["a1_example", "a1"])
+@pytest.mark.asyncio
+async def test_get_user_info_from_db_saves_a_custom_handler_role_on_the_user_the_strip_rule_maps_to(
+    monkeypatch: pytest.MonkeyPatch, handler_user_id: str
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_UserTable
+    from litellm.proxy.management_endpoints.ui_sso import get_user_info_from_db
+
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}]}})
+    monkeypatch.setattr(proxy_server, "proxy_config", loaded)
+    stored: Final = {
+        "a1": LiteLLM_UserTable(user_id="a1", user_email="a1@example.com", user_role="internal_user"),
+        "a1_example": LiteLLM_UserTable(user_id="a1_example", user_email=None, user_role="internal_user"),
+    }
+
+    async def lookup(user_id: str, **_: object) -> LiteLLM_UserTable | None:
+        return stored.get(user_id)
+
+    saved: Final[list[dict[str, object]]] = []
+
+    class _Users:
+        async def update_many(self, where: dict[str, object], data: dict[str, object]) -> None:
+            saved.append({**where, **data})
+
+    with (
+        patch("litellm.proxy.management_endpoints.ui_sso.get_user_object", side_effect=lookup),
+        patch("litellm.proxy.management_endpoints.ui_sso._sso_email_taken", new=AsyncMock(return_value=False)),
+        patch("litellm.proxy.management_endpoints.ui_sso._user_meta_db", return_value=_Users()),
+    ):
+        signed_in: Final = await get_user_info_from_db(
+            result=CustomOpenID(id="idp-1", email="a1@example.com", provider="generic", team_ids=[]),
+            prisma_client=MagicMock(),
+            user_api_key_cache=DualCache(),
+            proxy_logging_obj=MagicMock(),
+            user_email="a1@example.com",
+            user_defined_values={
+                "models": [],
+                "user_id": handler_user_id,
+                "user_email": "a1@example.com",
+                "max_budget": None,
+                "user_role": "proxy_admin",
+                "budget_duration": None,
+            },
+            alternate_user_id="idp-1",
+        )
+
+    assert signed_in is not None and signed_in.user_id == "a1"
+    assert [(update["user_id"], update.get("user_role")) for update in saved] == [("a1", "proxy_admin")]
+
+
 @pytest.mark.parametrize(
     ("handler_role", "expected"),
     [

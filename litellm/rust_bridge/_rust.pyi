@@ -1773,7 +1773,8 @@ class RustAuthStep:
             Literal["upsert"],
             Literal["team_id"],
             Literal["email_verified"],
-        ] = ("user_id", "user_email", "sso_user_id", "upsert", "team_id", "email_verified")
+            Literal["original_user_id"],
+        ] = ("user_id", "user_email", "sso_user_id", "upsert", "team_id", "email_verified", "original_user_id")
         def __new__(
             cls,
             user_id: str,
@@ -1782,6 +1783,7 @@ class RustAuthStep:
             upsert: bool,
             team_id: str | None,
             email_verified: JsonValue | None,
+            original_user_id: str | None,
         ) -> RustAuthStep.ResolveUserIdentity: ...
         @property
         def user_id(self) -> str: ...
@@ -1795,6 +1797,8 @@ class RustAuthStep:
         def team_id(self) -> str | None: ...
         @property
         def email_verified(self) -> JsonValue | None: ...
+        @property
+        def original_user_id(self) -> str | None: ...
 
     @final
     class SetUserRole(RustAuthStep):

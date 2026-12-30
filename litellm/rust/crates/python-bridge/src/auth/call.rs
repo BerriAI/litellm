@@ -412,6 +412,7 @@ pub(crate) enum AuthStep {
         upsert: bool,
         team_id: Option<String>,
         email_verified: Option<Py<PyAny>>,
+        original_user_id: Option<String>,
     },
     SetUserRole {
         user: Py<PyAny>,
@@ -1197,6 +1198,7 @@ impl AuthStep {
                     .as_ref()
                     .map(|value| to_py(py, value))
                     .transpose()?,
+                original_user_id: lookup.original_user_id.clone(),
             },
             AuthHostCall::SetUserRole {
                 user,

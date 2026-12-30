@@ -417,6 +417,7 @@ async fn mapped_outcome<H: AuthHost>(
             (Some(email), Some(jwt_user_id)) if jwt_user_id == owner => {
                 let lookup = UserLookup {
                     user_id: owner,
+                    original_user_id: None,
                     user_email: Some(&email),
                     sso_user_id: None,
                     upsert: false,

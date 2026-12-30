@@ -21,7 +21,6 @@ use crate::{
             user::{self, ResolvedUser},
         },
         key::project,
-        user_id,
     },
 };
 
@@ -133,26 +132,6 @@ fn claimed_ids<R: Rows>(
     );
     let team_id = object_id.filter(|_| caller.rbac_role == Some(RbacRole::Team));
     (team_id, user_id)
-}
-
-/// The user id the token wrote, when `strip_user_id_affixes` turned it into `user_id`.
-fn original_user_id<R: Rows>(
-    caller: &Caller<R>,
-    claims: &Claims,
-    settings: &JwtSettings,
-    user_id: Option<&str>,
-) -> Option<String> {
-    if settings.user_id_affixes.is_empty() {
-        return None;
-    }
-    let object_id = claims::object_id(claims, settings).filter(|text| !text.is_empty());
-    let written = claims::effective_user_id(
-        &[],
-        caller.rbac_role,
-        object_id.as_deref(),
-        claims::written_user_id(claims, settings),
-    )?;
-    user_id::original_user_id(&settings.user_id_affixes, written, user_id?)
 }
 
 async fn refuse_deactivated_original<H: AuthHost>(
@@ -277,7 +256,8 @@ async fn admin<H: AuthHost>(
         team_id_upsert,
     )
     .await?;
-    let original_user_id = original_user_id(&caller, claims, settings, user_id.as_deref());
+    let original_user_id =
+        claims::original_user_id(claims, settings, caller.rbac_role, user_id.as_deref());
     refuse_deactivated_original(host, &caller, original_user_id.as_deref()).await?;
     let user = user::admin_user(
         host,
@@ -364,7 +344,8 @@ async fn resolve_jwt_principal<H: AuthHost>(
 
     let org = org::read(host, claims, settings).await?;
     let upsert = provisioned.is_some_and(|provisioning| provisioning.user_id_upsert);
-    let original_user_id = original_user_id(&caller, claims, settings, user_id.as_deref());
+    let original_user_id =
+        claims::original_user_id(claims, settings, caller.rbac_role, user_id.as_deref());
     refuse_deactivated_original(host, &caller, original_user_id.as_deref()).await?;
     let ResolvedUser {
         user,
@@ -373,6 +354,7 @@ async fn resolve_jwt_principal<H: AuthHost>(
     } = user::resolve_user(
         host,
         user_id.as_deref(),
+        original_user_id.as_deref(),
         info.user_email.as_deref(),
         claims::email_verified(claims),
         upsert,
@@ -1585,7 +1567,7 @@ mod tests {
             [
                 "managed_agent",
                 "key_owner a1_example",
-                "resolve_user a1 team=- upsert"
+                "resolve_user a1 team=- upsert sent=a1_example"
             ]
         );
     }
@@ -1834,6 +1816,32 @@ mod tests {
                 user.map(str::to_owned),
                 admin
             ))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_claim_identity_lookup_carries_the_id_the_token_sent_when_a_rule_stripped_it() {
+        let host = ScriptedHost {
+            users: HashMap::from([("a1", user("a1", "internal_user", &[]))]),
+            ..host(json!({"sub": "a1_example"}))
+        };
+        let settings = stripping_example_suffix(settings(config()));
+        let identity = super::resolve_identity(
+            &host,
+            &Token::new(TOKEN),
+            Timestamp::UNIX_EPOCH,
+            &settings,
+            &policy(&settings),
+        )
+        .await;
+        assert_eq!(
+            identity.map(|identity| identity.user_id),
+            Ok(Some("a1".to_owned()))
+        );
+        assert!(
+            calls(&host).contains(&"resolve_user a1 team=- sent=a1_example".to_owned()),
+            "{:?}",
+            calls(&host)
         );
     }
 

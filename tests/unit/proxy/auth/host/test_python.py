@@ -203,6 +203,17 @@ async def test_a_role_change_is_stored_and_the_stored_user_is_cached_and_returne
 
 
 @pytest.mark.asyncio
+async def test_an_okta_agents_delegated_person_resolves_to_the_user_its_claims_name(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    rust_auth_stores.user.rows["person-1"] = {"user_id": "person-1", "user_role": "internal_user"}
+
+    person: Final = await _host(prisma_client=MagicMock(spec=PrismaClient)).okta_person({"sub": "person-1"})
+
+    assert person == "person-1"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("user_role", ["proxy_admin", "internal_user"])
 async def test_a_session_token_carries_the_email_on_its_user_row(
     rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch, user_role: str

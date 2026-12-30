@@ -564,6 +564,53 @@ async def test_the_subject_names_its_user_without_the_configured_suffix(monkeypa
 
 
 @pytest.mark.parametrize(
+    ("sub", "email", "stored", "expected"),
+    [
+        pytest.param("jq5_example", "jq5@corp.example", {"jq5@corp.example": "jq5_example"}, None, id="email match"),
+        pytest.param("jq3", None, {"jq3": "ext-jq3"}, None, id="sso id match"),
+        pytest.param(
+            "jq2_example",
+            None,
+            {"jq2": "jq2"},
+            SubjectIdentity(user_id="jq2", team_id="team-ops", original_user_id="jq2_example"),
+            id="plain row for the mapped id",
+        ),
+        pytest.param(
+            "jq7",
+            "jq7@corp.example",
+            {"jq7@corp.example": "u-jq7"},
+            SubjectIdentity(user_id="u-jq7", team_id="team-ops"),
+            id="plain row matched by email",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_assertion_whose_lookup_reaches_another_user_stored_under_an_affixed_id_names_no_user(
+    monkeypatch: pytest.MonkeyPatch,
+    sub: str,
+    email: str | None,
+    stored: dict[str, str],
+    expected: SubjectIdentity | None,
+):
+    from litellm.proxy import proxy_server
+
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores(
+        {"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}, {"prefix": "ext-"}]}}
+    )
+    monkeypatch.setattr(proxy_server, "proxy_config", loaded)
+
+    async def lookup_user(user_id: str, user_email: str | None) -> str | None:
+        return stored.get(user_id) or (None if user_email is None else stored.get(user_email))
+
+    resolve: Final = subject_resolver(
+        _Reader(email=email, team_ids=("team-ops",)), lookup_user, _two_teams, _none_deactivated
+    )
+
+    assert await resolve(_claims(sub=sub), None) == expected
+
+
+@pytest.mark.parametrize(
     ("reader", "claims"),
     [
         (_Reader(team_ids=("team-ops",)), _claims(sub="okta-user-1_example")),

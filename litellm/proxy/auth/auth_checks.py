@@ -3135,21 +3135,78 @@ def _email_fallback_links_any_user() -> bool:
     return str_to_bool(os.environ.get("LITELLM_EMAIL_FALLBACK_LINKS_ANY_USER")) is True
 
 
-async def find_sso_user_read_only(
-    prisma_client: PrismaClient, user_id: str, user_email: str | None, email_verified: bool | None
+async def _find_sign_in_user(
+    prisma_client: PrismaClient,
+    user_id: str,
+    sso_user_id: str | None,
+    user_email: str | None,
+    email_verified: bool | None,
+    use_writer: bool,
 ) -> LiteLLM_UserTable | None:
     return await bounded_db_lookup(
         UserRepository(prisma_client).resolve_for_auth(
             user_id,
-            sso_user_id=user_id,
+            sso_user_id=sso_user_id,
             user_email=user_email,
             email_verified=email_verified,
             links_any_user=_email_fallback_links_any_user(),
-            use_writer=True,
+            use_writer=use_writer,
             read_only=True,
         ),
         name="user",
     )
+
+
+async def find_sso_user_read_only(
+    prisma_client: PrismaClient, user_id: str, user_email: str | None, email_verified: bool | None
+) -> LiteLLM_UserTable | None:
+    return await _find_sign_in_user(prisma_client, user_id, user_id, user_email, email_verified, use_writer=True)
+
+
+def _user_id_affixes_set() -> bool:
+    from litellm.proxy.proxy_server import proxy_config  # noqa: PLC0415  # proxy_server imports this module
+
+    return proxy_config.user_id_affixes is not None
+
+
+def _is_affixed_user_id(user_id: str) -> bool:
+    from litellm.proxy.proxy_server import proxy_config  # noqa: PLC0415  # proxy_server imports this module
+
+    return proxy_config.mapped_user_id(user_id).original_user_id is not None
+
+
+async def _sign_in_user_read_only(
+    prisma_client: PrismaClient,
+    user_id: str,
+    sso_user_id: str | None,
+    user_email: str | None,
+    email_verified: bool | None,
+    original_user_id: str | None,
+    use_writer: bool,
+) -> LiteLLM_UserTable | None:
+    found: Final = await _find_sign_in_user(prisma_client, user_id, sso_user_id, user_email, email_verified, use_writer)
+    if found is not None or original_user_id is None:
+        return found
+    return await _find_sign_in_user(prisma_client, user_id, original_user_id, None, email_verified, use_writer)
+
+
+async def _user_linked_as_sent_unless_refused(
+    prisma_client: PrismaClient,
+    user_id: str,
+    sso_user_id: str | None,
+    user_email: str | None,
+    email_verified: bool | None,
+    original_user_id: str | None,
+    use_writer: bool,
+) -> LiteLLM_UserTable | None:
+    matched: Final = await _sign_in_user_read_only(
+        prisma_client, user_id, sso_user_id, user_email, email_verified, original_user_id, use_writer
+    )
+    if matched is None:
+        return None
+    if matched.user_id != user_id and _is_affixed_user_id(matched.user_id):
+        raise UserNotFoundError(user_id=user_id)
+    return matched if original_user_id is not None and matched.sso_user_id == original_user_id else None
 
 
 async def email_belongs_to_another_user(prisma_client: PrismaClient, user_email: str, user_id: str) -> bool:
@@ -3203,6 +3260,7 @@ async def get_user_object(
     user_email: str | None = None,
     check_db_only: bool | None = None,
     email_verified: bool | None = None,
+    original_user_id: str | None = None,
 ) -> LiteLLM_UserTable | None:
     """
     - Check if user id in proxy User Table
@@ -3241,17 +3299,39 @@ async def get_user_object(
             )
         )
 
-        if should_check_db:
-            _response = await bounded_db_lookup(
-                UserRepository(prisma_client).resolve_for_auth(
-                    user_id,
-                    sso_user_id=sso_user_id,
-                    user_email=user_email,
-                    email_verified=email_verified,
-                    links_any_user=_email_fallback_links_any_user(),
-                    use_writer=bool(check_db_only) or strict_cache_refill(),
-                ),
-                name="user",
+        decides_affixed_match: Final = (
+            (should_check_db or user_id_upsert)
+            and (sso_user_id is not None or user_email is not None or original_user_id is not None)
+            and _user_id_affixes_set()
+        )
+        linked_as_sent: Final = (
+            await _user_linked_as_sent_unless_refused(
+                prisma_client,
+                user_id,
+                sso_user_id,
+                user_email,
+                email_verified,
+                original_user_id,
+                use_writer=bool(check_db_only) or strict_cache_refill(),
+            )
+            if decides_affixed_match
+            else None
+        )
+        if should_check_db or decides_affixed_match:
+            _response = (
+                linked_as_sent
+                if linked_as_sent is not None
+                else await bounded_db_lookup(
+                    UserRepository(prisma_client).resolve_for_auth(
+                        user_id,
+                        sso_user_id=sso_user_id,
+                        user_email=user_email,
+                        email_verified=email_verified,
+                        links_any_user=_email_fallback_links_any_user(),
+                        use_writer=bool(check_db_only) or strict_cache_refill(),
+                    ),
+                    name="user",
+                )
             )
         else:
             _response = None

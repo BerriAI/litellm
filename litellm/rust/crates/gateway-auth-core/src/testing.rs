@@ -424,8 +424,12 @@ impl AuthHost for ScriptedHost {
         team_id: Option<&str>,
     ) -> Result<IdentityRead<Labels>, Error> {
         let upsert = if lookup.upsert { " upsert" } else { "" };
+        let sent = lookup
+            .original_user_id
+            .map(|id| format!(" sent={id}"))
+            .unwrap_or_default();
         self.record(format!(
-            "resolve_user {} team={}{upsert}",
+            "resolve_user {} team={}{upsert}{sent}",
             lookup.user_id,
             or_dash(team_id)
         ));

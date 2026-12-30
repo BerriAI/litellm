@@ -704,6 +704,7 @@ class PythonAuthHost:
         upsert: bool,
         team_id: str | None,
         email_verified: bool | None,
+        original_user_id: str | None,
     ) -> tuple[LiteLLM_UserTable, LiteLLM_TeamMembership | None] | None:
         try:
             user, membership, _ = await self._grants(self.prisma_client).resolve_identity(
@@ -713,6 +714,7 @@ class PythonAuthHost:
                     sso_user_id=sso_user_id,
                     upsert=upsert,
                     email_verified=email_verified,
+                    original_user_id=original_user_id,
                 ),
                 team_id=team_id,
             )
@@ -842,6 +844,7 @@ class PythonAuthHost:
                 False,
                 None,
                 read_email_verified(claims.get("email_verified")),
+                None,
             )
         except (
             *DB_CONNECTION_ERROR_TYPES,

@@ -358,6 +358,8 @@ def subject_resolver(
         user_id: Final = await lookup_user(claimed.user_id, user_email)
         if user_id is None:
             return None
+        if user_id != claimed.user_id and _mapped_subject(user_id).original_user_id is not None:
+            return None
         if claimed.original_user_id is not None and await lookup_deactivated(claimed.original_user_id):
             return _INACTIVE_SUBJECT_REFUSAL
         teams: Final = await lookup_teams(user_id)

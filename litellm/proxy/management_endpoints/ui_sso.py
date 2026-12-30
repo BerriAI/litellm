@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     import httpx
 
     from litellm.caching.redis_cache import RedisCache
+    from litellm.proxy.proxy_server import MappedUserId
 
 import jwt
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
@@ -2205,6 +2206,7 @@ async def get_existing_user_info_from_db(
     proxy_logging_obj: ProxyLogging,
     raise_database_outage: bool = False,
     email_verified: bool | None = None,
+    original_user_id: str | None = None,
 ) -> LiteLLM_UserTable | None:
     try:
         user_info = await get_user_object(
@@ -2217,6 +2219,7 @@ async def get_existing_user_info_from_db(
             parent_otel_span=None,
             proxy_logging_obj=proxy_logging_obj,
             sso_user_id=user_id,
+            original_user_id=original_user_id,
         )
     except Exception as e:
         if raise_database_outage and PrismaDBExceptionHandler.is_database_service_unavailable_error_in_chain(e):
@@ -2225,6 +2228,20 @@ async def get_existing_user_info_from_db(
         user_info = None
 
     return user_info
+
+
+def _strip_rule_user_id(user_id: str) -> "MappedUserId":
+    from litellm.proxy.proxy_server import proxy_config  # noqa: PLC0415  # proxy_server imports this module
+
+    return proxy_config.mapped_user_id(user_id)
+
+
+def _with_strip_rule_user_id(values: SSOUserDefinedValues | None) -> SSOUserDefinedValues | None:
+    user_id: Final = None if values is None else values.get("user_id")
+    if values is None or not isinstance(user_id, str):
+        return values
+    mapped: Final = _strip_rule_user_id(user_id)
+    return values if mapped.original_user_id is None else {**values, "user_id": mapped.user_id}
 
 
 def sso_lookup_user_ids(
@@ -2262,16 +2279,27 @@ async def get_user_info_from_db(
     user_defined_values: SSOUserDefinedValues | None,
     alternate_user_id: str | None = None,
 ) -> LiteLLM_UserTable | NewUserResponse | None:
-    mapped_user_id: Final = None if user_defined_values is None else user_defined_values.get("user_id")
-    resolved_by_database_only: Final = user_defined_values is not None and (
+    sent_user_id: Final = None if user_defined_values is None else user_defined_values.get("user_id")
+    sign_in_values: Final = _with_strip_rule_user_id(user_defined_values)
+    mapped_user_id: Final = None if sign_in_values is None else sign_in_values.get("user_id")
+    resolved_by_database_only: Final = sign_in_values is not None and (
         not isinstance(mapped_user_id, str) or _is_blank_sso_user_id(mapped_user_id)
     )
     try:
-        provider_id: Final = result.get("id", None) if isinstance(result, dict) else getattr(result, "id", None)
-        potential_user_ids: Final = sso_lookup_user_ids(
-            alternate_user_id,
-            provider_id if isinstance(provider_id, str) else None,
-            mapped_user_id if isinstance(mapped_user_id, str) else None,
+        sent_provider_id: Final = result.get("id", None) if isinstance(result, dict) else getattr(result, "id", None)
+        provider_id: Final = (
+            _strip_rule_user_id(sent_provider_id).user_id if isinstance(sent_provider_id, str) else None
+        )
+        sign_in_alternate_id: Final = (
+            None if alternate_user_id is None else _strip_rule_user_id(alternate_user_id).user_id
+        )
+        potential_user_ids: Final = tuple(
+            _strip_rule_user_id(user_id)
+            for user_id in sso_lookup_user_ids(
+                alternate_user_id,
+                sent_provider_id if isinstance(sent_provider_id, str) else None,
+                sent_user_id if isinstance(sent_user_id, str) else None,
+            )
         )
 
         user_email = normalize_email(
@@ -2284,24 +2312,25 @@ async def get_user_info_from_db(
         )
 
         matched_lookup_id: str | None = None  # rebind-ok: set to the lookup id that finds the account
-        for user_id in potential_user_ids:
+        for lookup in potential_user_ids:
             user_info = await get_existing_user_info_from_db(
-                user_id=user_id,
+                user_id=lookup.user_id,
                 user_email=user_email,
                 prisma_client=prisma_client,
                 user_api_key_cache=user_api_key_cache,
                 proxy_logging_obj=proxy_logging_obj,
                 raise_database_outage=resolved_by_database_only,
                 email_verified=email_verified,
+                original_user_id=lookup.original_user_id,
             )
             if user_info is not None:
-                matched_lookup_id = user_id
+                matched_lookup_id = lookup.user_id
                 break
-        handler_role: Final = None if user_defined_values is None else user_defined_values.get("user_role")
+        handler_role: Final = None if sign_in_values is None else sign_in_values.get("user_role")
         found_by_mapped_id_only: Final = (
             user_info is not None
             and user_info.user_id == mapped_user_id
-            and mapped_user_id not in (alternate_user_id, provider_id)
+            and mapped_user_id not in (sign_in_alternate_id, provider_id)
             and (
                 matched_lookup_id == mapped_user_id
                 or _should_use_role_from_sso_response(
@@ -2314,14 +2343,11 @@ async def get_user_info_from_db(
             "user_info: %s; litellm.default_internal_user_params: %s", user_info, litellm.default_internal_user_params
         )
 
-        new_user_id: Final = None if user_defined_values is None else user_defined_values.get("user_id")
-        owner_id: Final = new_user_id if user_info is None else user_info.user_id
+        owner_id: Final = mapped_user_id if user_info is None else user_info.user_id
         stored_email: Final = None if user_info is None else user_info.user_email
         email_taken: Final = await _sso_email_taken(prisma_client, user_email, owner_id, stored_email)
         new_user_values: Final[SSOUserDefinedValues | None] = (
-            {**user_defined_values, "user_email": None}
-            if email_taken and user_defined_values is not None
-            else user_defined_values
+            {**sign_in_values, "user_email": None} if email_taken and sign_in_values is not None else sign_in_values
         )
 
         # Upsert SSO User to LiteLLM DB

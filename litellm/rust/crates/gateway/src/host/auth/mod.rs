@@ -2536,6 +2536,7 @@ router_settings:",
     ) -> UserLookup<'static> {
         UserLookup {
             user_id: "user-1",
+            original_user_id: None,
             user_email,
             sso_user_id,
             upsert: false,

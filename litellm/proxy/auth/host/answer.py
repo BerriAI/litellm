@@ -176,9 +176,16 @@ async def _jwt_reads(call: RustAuth, step: RustAuthStep, host: PythonAuthHost) -
             upsert=upsert,
             team_id=team_id,
             email_verified=email_verified,
+            original_user_id=original_user_id,
         ):
             match await host.resolve_user_identity(
-                user_id, user_email, sso_user_id, upsert, team_id, read_email_verified(email_verified)
+                user_id,
+                user_email,
+                sso_user_id,
+                upsert,
+                team_id,
+                read_email_verified(email_verified),
+                original_user_id,
             ):
                 case (user, membership):
                     call.user(user_facts(user), user, membership=membership)

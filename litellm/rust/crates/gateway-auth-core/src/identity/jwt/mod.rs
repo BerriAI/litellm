@@ -124,6 +124,8 @@ pub struct IdentityRead<R: Rows> {
 #[derive(Clone, Copy, Debug)]
 pub struct UserLookup<'a> {
     pub user_id: &'a str,
+    /// The id the token wrote, when `strip_user_id_affixes` turned it into `user_id`.
+    pub original_user_id: Option<&'a str>,
     pub user_email: Option<&'a str>,
     pub sso_user_id: Option<&'a str>,
     pub upsert: bool,

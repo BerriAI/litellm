@@ -23,9 +23,14 @@ pub(crate) struct ResolvedUser<H: AuthHost> {
 }
 
 /// `GrantResolver.resolve_identity`
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one field of the lookup `GrantResolver.resolve_identity` makes"
+)]
 pub(crate) async fn resolve_user<H: AuthHost>(
     host: &H,
     user_id: Option<&str>,
+    original_user_id: Option<&str>,
     user_email: Option<&str>,
     email_verified: Option<&Value>,
     upsert: bool,
@@ -41,6 +46,7 @@ pub(crate) async fn resolve_user<H: AuthHost>(
     };
     let lookup = UserLookup {
         user_id,
+        original_user_id,
         user_email,
         sso_user_id: Some(user_id),
         upsert,
@@ -78,17 +84,21 @@ pub(crate) async fn claim_identity<H: AuthHost>(
     settings: &JwtSettings,
 ) -> Result<(ClaimIdentity<UserRow<H>>, Option<HostUser<H>>), Error> {
     let info = claims::user_info(claims, settings);
+    let rbac_role = claims::rbac_role(claims, settings)?;
     let user_id = claims::effective_user_id(
         &settings.user_id_affixes,
-        claims::rbac_role(claims, settings)?,
+        rbac_role,
         claims::object_id(claims, settings).as_deref(),
         info.user_id,
     );
+    let original_user_id =
+        claims::original_user_id(claims, settings, rbac_role, user_id.as_deref());
     let agent_id = caller::resolve_agent_id(host, claims, settings).await?;
     let is_admin = claims::is_admin(&claims::scopes(claims)?, settings);
     match resolve_user(
         host,
         user_id.as_deref(),
+        original_user_id.as_deref(),
         info.user_email.as_deref(),
         claims::email_verified(claims),
         false,
@@ -214,6 +224,7 @@ pub(crate) async fn admin_user<H: AuthHost>(
         (Some(_), Some(id)) => {
             let lookup = UserLookup {
                 user_id: id,
+                original_user_id: None,
                 user_email,
                 sso_user_id: Some(id),
                 upsert: false,

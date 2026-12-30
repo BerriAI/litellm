@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 use crate::{
     ClaimDenial,
     authn::jwt::{Claims, JwtSettings},
-    identity::user_id::canonical_user_id,
+    identity::user_id::{self, canonical_user_id},
     value::{id_text, is_separator, is_set, kind},
 };
 
@@ -386,6 +386,26 @@ pub fn effective_user_id(
         (Some(RbacRole::InternalUser), Some(id)) => Some(canonical_user_id(affixes, id.to_owned())),
         _ => user_id,
     }
+}
+
+/// The user id the token wrote, when `strip_user_id_affixes` turned it into `user_id`.
+pub fn original_user_id(
+    claims: &Claims,
+    settings: &JwtSettings,
+    role: Option<RbacRole>,
+    user_id: Option<&str>,
+) -> Option<String> {
+    if settings.user_id_affixes.is_empty() {
+        return None;
+    }
+    let object_id = object_id(claims, settings).filter(|text| !text.is_empty());
+    let written = effective_user_id(
+        &[],
+        role,
+        object_id.as_deref(),
+        written_user_id(claims, settings),
+    )?;
+    user_id::original_user_id(&settings.user_id_affixes, written, user_id?)
 }
 
 /// The readers that cannot fail, for callers that want them together.
