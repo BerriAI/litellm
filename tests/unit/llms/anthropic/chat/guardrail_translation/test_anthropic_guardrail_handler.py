@@ -5936,7 +5936,7 @@ class TestOutputThinkingBlocks:
         self, reads_one_text: bool
     ) -> None:
         hand_back: Final = _mixed_hand_back_response_with_mcp_result("Calling tools, code POISON", "owner is POISON")
-        response: Final = {**hand_back, "content": [THINKING_BLOCK, *cast(list[object], hand_back["content"])]}
+        response: Final = {**hand_back, "content": [deepcopy(THINKING_BLOCK), *cast(list[object], hand_back["content"])]}
 
         await AnthropicMessagesHandler().process_output_response(
             response=cast(Any, response),
