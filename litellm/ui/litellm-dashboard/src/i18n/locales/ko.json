@@ -2565,8 +2565,6 @@
         "enablePromptCaching": "프롬프트 캐싱 사용",
         "enablePromptCachingHint": "이 키로 보내는 요청에 프롬프트 캐싱 중단점(cache_control 마커)을 자동으로 추가해 반복 프롬프트의 입력 비용을 줄여요. Anthropic 및 Bedrock Claude 모델에 적용되며, 이미 cache_control 마커를 설정한 요청은 변경하지 않아요.",
         "maxParallelRequests": "최대 동시 요청 수",
-        "modelTpmLimit": "모델별 TPM 한도",
-        "modelRpmLimit": "모델별 RPM 한도",
         "estimatedOutputTokens": "예상 출력 토큰",
         "estimatedOutputTokensPerModel": "모델별 예상 출력 토큰",
         "perTagRateLimits": "태그별 요청 한도",
@@ -3826,12 +3824,7 @@
         "tpd": "TPD (배치)"
       },
       "examples": {
-        "intro": "예산 ID 사용 방법",
-        "tabs": {
-          "assignBudget": "고객에게 예산 할당",
-          "curl": "테스트 (Curl)",
-          "openaiSdk": "테스트 (OpenAI SDK)"
-        }
+        "intro": "예산 ID 사용 방법"
       }
     },
     "table": {
@@ -4413,10 +4406,6 @@
     },
     "cacheLeakage": {
       "sortBy": "{{label}} 기준 정렬",
-      "subjects": {
-        "models": "모델",
-        "keys": "키"
-      },
       "columns": {
         "model": "모델",
         "key": "키",
@@ -4441,7 +4430,6 @@
       "keyLoadFailed": "이 기간의 키 사용량을 불러올 수 없어요.",
       "empty": "이 기간에 {{noun}} 사용량이 없어요.",
       "title": "{{dimension}}별 캐시 누수",
-      "description": "캐시 적중률이 낮으면서 캐시되지 않은 입력을 대량으로 보내는 {{subject}}은(는) 프롬프트 캐싱을 놓치고 있을 가능성이 높아요. 예상 절감액은 근삿값으로, 캐시되지 않은 입력에 캐시 쓰기 할증을 반영한 캐시 토큰당 순 절감액을 적용해 계산해요.",
       "tabs": {
         "byKey": "가상 키별",
         "byModel": "모델별"
@@ -8347,10 +8335,8 @@
       "step1Title": "허브에 게시할 MCP 서버 선택",
       "selectAll": "모두 선택",
       "description": "공개 허브에 게시할 MCP 서버의 전체 목록을 선택하세요. 서버를 선택 해제하면 목록에서 제거되고, 모두 선택 해제하면 목록이 비워져요. 인증과 접근 권한은 그대로 적용돼요",
-      "legacyNote": "레거시 모드에서는 공개 IP 접근이 사용 설정된 서버도 함께 게시돼요. 게시 목록만 사용하려면 설정에서 public_mcp_hub_strict_whitelist를 true로 지정하세요",
       "noServers": "사용 가능한 MCP 서버가 없어요.",
       "publishServer": "{{name}} 게시",
-      "listedLegacy": "레거시 모드로 게시됨",
       "listed": "게시됨",
       "statusUnknown": "알 수 없음",
       "moreTools": "+{{extra}}개 더",
@@ -9957,7 +9943,7 @@
       }
     },
     "mcpConnectPicker": {
-      "toolsUnavailable": "{{serverName}}의 도구를 불러올 수 없어 이 메시지에서 제외돼요.",
+      "toolsUnavailable": "이 도구들을 불러오지 못했어요. 다시 시도하세요.",
       "noServers": "설정된 MCP 서버가 없어요"
     },
     "mcpAppsPanel": {
@@ -19946,8 +19932,7 @@
     },
     "accessGroupBudgetColumns": {
       "blocked": {
-        "notAdmin": "프록시 관리자만 접근 그룹 예산을 변경할 수 있어요",
-        "slashInName": "이름에 슬래시가 포함된 그룹에는 예산을 설정할 수 없어요"
+        "notAdmin": "프록시 관리자만 접근 그룹 예산을 변경할 수 있어요"
       },
       "actions": {
         "open": "{{accessGroup}} 예산 작업 열기",
