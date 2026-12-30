@@ -258,17 +258,13 @@ describe("HealthCheckComponent", () => {
         await waitFor(() => expect(checkedIds()).toEqual([...bothIds, "id-0", "id-1"]));
       });
 
-      it("checks the page on screen while the model list is loading, and blocks a second full run", async () => {
-        const queryClient = new QueryClient();
-        const fetchAllModelIds = () => new Promise<string[]>(() => {});
-        const view = await renderHealthCheck({ ...props, fetchAllModelIds }, queryClient);
+      it("checks the page on screen while the model list is loading, and blocks a second full run there", async () => {
+        await renderHealthCheck({ ...props, fetchAllModelIds: () => new Promise<string[]>(() => {}) });
 
         await userEvent.setup().click(runButton());
 
         expect(checkedIds()).toEqual(bothIds);
         expect(await screen.findAllByText("healthy")).toHaveLength(2);
-        expect(runButton()).toBeDisabled();
-        await leaveAndReturn(view, queryClient);
         expect(runButton()).toBeDisabled();
       });
 
@@ -313,33 +309,87 @@ describe("HealthCheckComponent", () => {
         expect(fetchAllModelIds).not.toHaveBeenCalled();
       });
 
-      it("blocks only a second full run after changing the page", async () => {
-        holdHealthChecks();
+      it("blocks a second full run on the same page, but not a selected run, until the last check answers", async () => {
+        const answers = holdHealthChecks();
         await renderHealthCheck(props);
         await userEvent.setup().click(runButton());
-        rowButtons().forEach((button) => expect(button).toBeDisabled());
-
-        await goToNextPage();
-
+        for (const modelId of everyId.slice(0, -1)) await act(async () => answers[modelId]());
+        expect(checkedIds()).toEqual(everyId);
         expect(runButton()).toBeDisabled();
-        rowButtons().forEach((button) => expect(button).toBeEnabled());
-        await userEvent.setup().click(screen.getByTestId("datatable-select-all"));
+        await userEvent.setup().click(screen.getByTestId("datatable-select-row-id-alpha"));
         expect(runButton()).toBeEnabled();
+        await userEvent.setup().click(screen.getByTestId("datatable-select-row-id-alpha"));
+        expect(runButton()).toBeDisabled();
+
+        await act(async () => answers["id-24"]());
+
+        await waitFor(() => expect(runButton()).toBeEnabled());
       });
 
-      it("blocks a second full run, but no row or selected run, until the last check answers", async () => {
+      it.each(["changing the page", "leaving the tab", "a table reload"])(
+        "frees every button after %s, and a new full run replaces the old one",
+        async (navigation) => {
+          const answers = holdHealthChecks();
+          const queryClient = new QueryClient();
+          const view = await renderHealthCheck(props, queryClient);
+          await userEvent.setup().click(runButton());
+          await waitFor(() => expect(checkedIds()).toHaveLength(10));
+          expect(runButton()).toBeDisabled();
+          rowButtons().forEach((button) => expect(button).toBeDisabled());
+
+          if (navigation === "changing the page") await goToNextPage();
+          if (navigation === "leaving the tab") {
+            view.unmount();
+            await renderHealthCheck(props, queryClient);
+          }
+          if (navigation === "a table reload") {
+            await act(async () => view.rerender(<Harness {...props} modelData={{ data: [...twoModels.data] }} />));
+          }
+          await waitFor(() => expect(runButton()).toBeEnabled());
+          rowButtons().forEach((button) => expect(button).toBeEnabled());
+
+          const oldAnswers = { ...answers };
+          mockIndividualModelHealthCheckCall.mockClear();
+          await userEvent.setup().click(runButton());
+          await waitFor(() => expect(checkedIds()).toHaveLength(10));
+          await act(async () => Object.values(oldAnswers).forEach((answer) => answer()));
+          expect(checkedIds()).toEqual(everyId.slice(0, 10));
+          expect(runButton()).toBeDisabled();
+
+          for (const modelId of everyId) await act(async () => answers[modelId]());
+          expect(checkedIds()).toEqual(everyId);
+          await waitFor(() => expect(runButton()).toBeEnabled());
+        },
+      );
+
+      it("still checks every model when the page changes during a full run", async () => {
         const answers = holdHealthChecks();
         await renderHealthCheck(props);
         await userEvent.setup().click(runButton());
         await goToNextPage();
-        for (const modelId of everyId.slice(1)) await act(async () => answers[modelId]());
+
+        for (const modelId of everyId) await act(async () => answers[modelId]());
+
         expect(checkedIds()).toEqual(everyId);
-        expect(runButton()).toBeDisabled();
-        rowButtons().forEach((button) => expect(button).toBeEnabled());
+      });
 
-        await act(async () => answers["id-alpha"]());
+      it("keeps a check of the new full run running when the old one ends", async () => {
+        const answers = holdHealthChecks();
+        await renderHealthCheck(props);
+        await userEvent.setup().click(runButton());
+        await waitFor(() => expect(checkedIds()).toHaveLength(10));
+        await goToNextPage();
+        const oldAnswers = { ...answers };
+        const older = { status: "unhealthy", checked_at: "2024-01-15T10:00:00Z", error_message: null };
+        await userEvent.setup().click(runButton());
+        mockLatestHealthChecksCall.mockResolvedValue({ latest_health_checks: { "id-alpha": older } });
 
-        await waitFor(() => expect(runButton()).toBeEnabled());
+        await act(async () => Object.values(oldAnswers).forEach((answer) => answer()));
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 20));
+        });
+
+        expect(screen.queryByText("unhealthy")).not.toBeInTheDocument();
       });
 
       it("shows results that arrive after leaving the tab, also when they are not stored", async () => {

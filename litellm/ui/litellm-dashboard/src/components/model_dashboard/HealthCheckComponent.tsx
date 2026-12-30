@@ -1,14 +1,6 @@
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
-import {
-  skipToken,
-  useIsMutating,
-  useMutation,
-  useQuery,
-  useQueryClient,
-  type UseMutationOptions,
-  type UseQueryOptions,
-} from "@tanstack/react-query";
+import { skipToken, useQuery, useQueryClient, type UseQueryOptions } from "@tanstack/react-query";
 import { OnChangeFn, PaginationState, RowSelectionState } from "@tanstack/react-table";
 import type { TFunction } from "i18next";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
@@ -42,6 +34,7 @@ type HealthStatusMap = { [key: string]: HealthStatus };
 
 const MAX_CONCURRENT_HEALTH_CHECKS = 10;
 const NO_STATUSES: HealthStatusMap = {};
+let latestFullRun: symbol | undefined;
 const HEALTH_STATUSES_QUERY = {
   queryKey: ["modelHealthStatuses"],
   queryFn: skipToken,
@@ -177,13 +170,15 @@ interface FullRun {
   pageModelIds: string[];
   listModelIds: () => Promise<string[]>;
   checkModel: (modelId: string) => Promise<void>;
+  isReplaced: () => boolean;
 }
 
-const runLimitedChecks = async ({ pageModelIds, listModelIds, checkModel }: FullRun): Promise<string[]> => {
+const runLimitedChecks = async ({ pageModelIds, listModelIds, checkModel, isReplaced }: FullRun): Promise<string[]> => {
   const running = new Set<Promise<void>>();
   const startChecks = async (modelIds: string[]) => {
     for (const modelId of modelIds) {
       if (running.size >= MAX_CONCURRENT_HEALTH_CHECKS) await Promise.race(running);
+      if (isReplaced()) return;
       const check: Promise<void> = checkModel(modelId).finally(() => running.delete(check));
       running.add(check);
     }
@@ -197,12 +192,6 @@ const runLimitedChecks = async ({ pageModelIds, listModelIds, checkModel }: Full
   await Promise.all(running);
   return modelIds;
 };
-
-const FULL_RUN = {
-  mutationKey: ["fullHealthCheckRun"],
-  mutationFn: runLimitedChecks,
-  networkMode: "always",
-} satisfies UseMutationOptions<string[], Error, FullRun>;
 
 interface HealthCheckComponentProps {
   accessToken: string | null;
@@ -234,8 +223,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
   const { t } = useTranslation();
   const controlPlane = useControlPlane();
   const [modelHealthStatuses, setModelHealthStatuses] = useHealthStatuses();
-  const { mutateAsync: runEveryModel } = useMutation(FULL_RUN);
-  const isFullRunActive = useIsMutating({ mutationKey: FULL_RUN.mutationKey }) > 0;
+  const [activeFullRun, setActiveFullRun] = useState<symbol | null>(null);
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({});
   const [errorModalVisible, setErrorModalVisible] = useState(false);
   const [selectedErrorDetails, setSelectedErrorDetails] = useState<{
@@ -291,6 +279,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
       }
 
       setModelHealthStatuses((prev) => ({ ...finishedOnly(prev), ...healthStatusMap }));
+      setActiveFullRun(null);
     };
 
     initializeHealthStatuses();
@@ -465,10 +454,19 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
       }
     };
 
+    const runEveryModel = async () => {
+      const run = Symbol();
+      latestFullRun = run;
+      setActiveFullRun(run);
+      const isReplaced = () => latestFullRun !== run;
+      const fullRun = { pageModelIds, listModelIds, checkModel, isReplaced };
+      const modelIds = await runLimitedChecks(fullRun);
+      setActiveFullRun((active) => (active === run ? null : active));
+      return isReplaced() ? [] : modelIds;
+    };
+
     const isFullRun = !hasSelection && !isEveryModelLoaded;
-    const modelsToCheck = isFullRun
-      ? await runEveryModel({ pageModelIds, listModelIds, checkModel })
-      : visibleModelsToCheck;
+    const modelsToCheck = isFullRun ? await runEveryModel() : visibleModelsToCheck;
     if (!isFullRun) await Promise.all(modelsToCheck.map(checkModel));
 
     try {
@@ -509,6 +507,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
     (updaterOrValue) => {
       setRowSelection({});
       setModelHealthStatuses(finishedOnly);
+      setActiveFullRun(null);
       onPaginationChange(updaterOrValue);
     },
     [onPaginationChange, setModelHealthStatuses],
@@ -562,7 +561,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
 
   const isPartialSelection = hasSelection && selectedModelIds.length < rowCount;
   const anyCheckRunning =
-    Object.values(modelHealthStatuses).some((status) => status.loading) || (isFullRunActive && !hasSelection);
+    Object.values(modelHealthStatuses).some((status) => status.loading) || (activeFullRun !== null && !hasSelection);
 
   return (
     <div>
