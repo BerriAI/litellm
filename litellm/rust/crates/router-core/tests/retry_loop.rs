@@ -454,23 +454,34 @@ fn copies(ids: &[&str], api_bases: &[Option<&str>]) -> RouterConfig {
     serde_json::from_value(json!({ "model_list": model_list })).unwrap()
 }
 
-/// Every copy of a model shares what OpenRouter's providers of it support, while a provider
-/// preference can also come from the account behind one copy's key.
+/// Every copy of a model shares what OpenRouter's providers of it support, while a deployment's
+/// own settings or the account behind its key can refuse what another copy serves.
 #[rstest]
-#[case::the_model_cannot_serve_it(NO_TOOL_USE, false, 2)]
-#[case::the_model_cannot_serve_it_with_weighted_failover(NO_TOOL_USE, true, 2)]
+#[case::the_model_cannot_serve_what_the_caller_sent(NO_TOOL_USE, true, false, 2)]
+#[case::with_weighted_failover(NO_TOOL_USE, true, true, 2)]
+#[case::the_deployments_own_config_asked_for_it(NO_TOOL_USE, false, false, 0)]
+#[case::the_deployment_requires_parameters(
+    "No endpoints found that can handle the requested parameters.",
+    true,
+    false,
+    0
+)]
 #[case::a_provider_preference_no_provider_meets(
     "All providers have been ignored. To change your default ignored providers, visit the settings",
+    true,
     false,
     0
 )]
 #[tokio::test]
-async fn a_model_refusal_rules_out_every_copy_of_that_model(
+async fn a_model_refusal_of_what_the_caller_sent_rules_out_every_copy_of_that_model(
     #[case] message: &str,
+    #[case] callers: bool,
     #[case] weighted_failover: bool,
     #[case] unasked: usize,
 ) {
-    let host = SleepingHost::failing("mixed", vec![openrouter_404(message); 3]);
+    let mut refusal = openrouter_404(message);
+    refusal.outside_deployment = callers;
+    let host = SleepingHost::failing("mixed", vec![refusal; 3]);
     let config = RouterConfig {
         enable_weighted_failover: weighted_failover,
         ..copies(&["a", "b", "c"], &[None, None, None])

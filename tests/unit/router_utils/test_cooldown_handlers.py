@@ -3600,11 +3600,15 @@ async def test_a_request_one_openrouter_model_does_not_support_is_served_by_its_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unsupported", (TOOLS, LOGPROBS))
+@pytest.mark.parametrize(("unsupported", "every_copy_refuses"), ((TOOLS, True), (LOGPROBS, False)))
 @pytest.mark.parametrize("ids", (("a",), ("a", "b"), ("a", "b", "c", "d", "e")))
 @pytest.mark.parametrize("weighted_failover", (False, True))
 async def test_a_request_no_deployment_supports_is_refused_without_a_cooldown(
-    openrouter: respx.Route, ids: tuple[str, ...], unsupported: Mapping[str, object], weighted_failover: bool
+    openrouter: respx.Route,
+    ids: tuple[str, ...],
+    unsupported: Mapping[str, object],
+    every_copy_refuses: bool,
+    weighted_failover: bool,
 ) -> None:
     router: Final = Router(
         model_list=[_openrouter_deployment("g", "basic", each) for each in ids],
@@ -3612,7 +3616,7 @@ async def test_a_request_no_deployment_supports_is_refused_without_a_cooldown(
     )
 
     assert await _served_by(router, "g", unsupported, 3) == ["NotFoundError"] * 3
-    assert openrouter.call_count == 3
+    assert openrouter.call_count == 3 * (1 if every_copy_refuses else len(ids))
     ctx: Final = RoutingContext(router)
     assert [get_deployment_failures_for_current_minute(ctx, each) for each in ids] == [0] * len(ids)
     assert await _cooling(router) == []
@@ -3622,20 +3626,35 @@ async def test_a_request_no_deployment_supports_is_refused_without_a_cooldown(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sent", ({}, {"temperature": 0.7, "max_tokens": 5}))
 @pytest.mark.parametrize("pinned", (TOOLS, LOGPROBS))
+@pytest.mark.parametrize("sibling_model", ("full", "basic"))
 async def test_a_deployment_whose_own_config_openrouter_refuses_cools_down(
-    openrouter: respx.Route, pinned: Mapping[str, object], sent: Mapping[str, object]
+    openrouter: respx.Route, pinned: Mapping[str, object], sent: Mapping[str, object], sibling_model: str
 ) -> None:
     router: Final = Router(
         model_list=[
             _openrouter_deployment("g", "basic", "misconfigured", pinned),
-            _openrouter_deployment("g", "full", "full"),
+            _openrouter_deployment("g", sibling_model, "healthy"),
         ],
         cooldown_time=60,
     )
 
-    assert await _served_by(router, "g", sent, 20) == ["full"] * 20
+    assert await _served_by(router, "g", sent, 20) == ["healthy"] * 20
     assert await _cooling(router) == ["misconfigured"]
     assert openrouter.call_count == 21
+
+
+@pytest.mark.asyncio
+async def test_a_copy_that_requires_parameters_does_not_turn_away_a_copy_that_serves_them(
+    openrouter: respx.Route,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            _openrouter_deployment("g", "basic", "strict", {"extra_body": REQUIRE_PARAMETERS}),
+            _openrouter_deployment("g", "basic", "lenient"),
+        ]
+    )
+
+    assert await _served_by(router, "g", {"logprobs": True}, 10) == ["lenient"] * 10
 
 
 @pytest.mark.asyncio

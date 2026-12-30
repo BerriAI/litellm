@@ -470,6 +470,10 @@ impl HostCallResponse {
 
 /// How a driven future ended well.
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a call ends in one Finish, so boxing its response would only add an allocation per call"
+)]
 pub(crate) enum Finish {
     /// `start`: the call's response.
     Call(RouterResponse<()>),

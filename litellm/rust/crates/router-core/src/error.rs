@@ -467,18 +467,19 @@ pub struct FailedPod {
     pub siblings: Arc<[String]>,
 }
 
-/// What the model itself cannot do on OpenRouter, so every deployment of that model refuses it.
-const OPENROUTER_MODEL_REFUSALS: [&str; 6] = [
+/// What the model itself cannot do on OpenRouter, whatever deployment of it is asked.
+const OPENROUTER_MODEL_REFUSALS: [&str; 5] = [
     "No endpoints found that support tool use",
     "No endpoints found that support image input",
     "No endpoints found that support input audio",
     "No endpoints found that support input video",
     "No endpoints found that support the requested output modalities",
-    "No endpoints found that can handle the requested parameters",
 ];
 
-/// A provider preference no provider meets, which an account's own settings can also cause.
-const OPENROUTER_PREFERENCE_REFUSALS: [&str; 6] = [
+/// What a deployment's own settings, such as `provider.require_parameters`, or the account behind
+/// its key can also cause, so each deployment answers for itself.
+const OPENROUTER_SETTINGS_REFUSALS: [&str; 7] = [
+    "No endpoints found that can handle the requested parameters",
     "No endpoints found that satisfy the max price",
     "No endpoints found for the request with quantization",
     "No endpoints found matching your data policy",
@@ -600,14 +601,14 @@ impl AttemptError {
     /// may serve. `is_unsupported_openrouter_request` in `cooldown_handlers.py` reads the same
     /// messages.
     pub fn is_unsupported_openrouter_request(&self) -> bool {
-        self.is_refused_by_the_openrouter_model()
-            || self.openrouter_refused(&OPENROUTER_PREFERENCE_REFUSALS)
+        self.openrouter_refused(&OPENROUTER_MODEL_REFUSALS)
+            || self.openrouter_refused(&OPENROUTER_SETTINGS_REFUSALS)
     }
 
-    /// OpenRouter has no provider of the model for what the request asks, so no other deployment
-    /// of that model can serve it either.
+    /// OpenRouter has no provider of the model for what the caller sent, which the host found the
+    /// caller asked for, so no other deployment of that model can serve it either.
     pub fn is_refused_by_the_openrouter_model(&self) -> bool {
-        self.openrouter_refused(&OPENROUTER_MODEL_REFUSALS)
+        self.outside_deployment && self.openrouter_refused(&OPENROUTER_MODEL_REFUSALS)
     }
 
     fn openrouter_refused(&self, messages: &[&str]) -> bool {
