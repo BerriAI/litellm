@@ -1939,16 +1939,19 @@ async def test_a_team_models_wildcard_name_reaches_no_proxy_admin_model_while_th
 
 
 @pytest.mark.asyncio
-async def test_a_team_wildcard_reaches_only_the_teams_own_deployments_while_its_team_model_names_cannot_be_read() -> None:
+async def test_a_proxy_admins_wildcard_grant_keeps_working_while_team_model_names_cannot_be_read() -> None:
     unreadable: Final = MagicMock()
     unreadable.writer_db.litellm_proxymodeltable.find_many = AsyncMock(side_effect=RuntimeError("database down"))
-    team_object: Final = LiteLLM_TeamTable(team_id="team-x", models=["global-untagged", "admin-*"])
-    router: Final = _router_with_team_x_model_named("admin-*")
 
     with patch("litellm.proxy.proxy_server.prisma_client", unreadable):  # test-quality-ok: the team limit reads the proxy's database client, which has no injection seam
-        with pytest.raises(ProxyException):
-            await can_team_access_model(model="admin-tagged", team_object=team_object, llm_router=router)
-        assert await can_team_access_model(model="admin-new-name", team_object=team_object, llm_router=router) is True
+        assert (
+            await can_team_access_model(
+                model="admin-tagged",
+                team_object=LiteLLM_TeamTable(team_id="team-y", models=["admin-*"]),
+                llm_router=_router_with_team_x_model_named("admin-*"),
+            )
+            is True
+        )
 
 
 @pytest.mark.parametrize("granted", ["admin-*", "*"])

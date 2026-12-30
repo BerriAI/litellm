@@ -5244,7 +5244,7 @@ def check_model_access_helper(
     team_id: str | None = None,
     teamless_caller: UserAPIKeyAuth | None = None,
     team_model_wildcards_reach: TeamModelWildcardReach = "own_deployments",
-    team_model_names: frozenset[str] | None = frozenset(),
+    team_model_names: frozenset[str] = frozenset(),
 ) -> bool:
     access_groups: Final[Mapping[str, Sequence[str]]] = (
         _model_access_groups(model, llm_router, models, team_id, teamless_caller)
@@ -5298,13 +5298,11 @@ def _own_team_model_patterns(
     models: Sequence[str],
     llm_router: RegistryReader | None,
     team_id: str | None,
-    team_model_names: frozenset[str] | None,
+    team_model_names: frozenset[str],
 ) -> frozenset[str]:
     patterns: Final = tuple(filter(_is_wildcard_pattern, models))
     if team_id is None or not patterns:
         return frozenset[str]()
-    if team_model_names is None:
-        return frozenset(patterns)
     loaded_team_names: Final = llm_router.registry().index("team_model") if llm_router is not None else {}
     return frozenset(m for m in patterns if m in team_model_names or (team_id, m) in loaded_team_names)
 
@@ -5363,7 +5361,7 @@ def _can_object_call_model(
     team_aliases_grant_access: bool = True,
     teamless_caller: UserAPIKeyAuth | None = None,
     team_model_wildcards_reach: TeamModelWildcardReach = "own_deployments",
-    team_model_names: frozenset[str] | None = frozenset(),
+    team_model_names: frozenset[str] = frozenset(),
 ) -> Literal[True]:
     """
     Checks if token can call a given model
@@ -6274,7 +6272,7 @@ def _team_model_names_cache() -> _TeamModelNamesByVersion:
 _team_model_public_names_by_version: Final = _team_model_names_cache()
 
 
-async def _team_model_public_names(team_object: LiteLLM_TeamTable) -> frozenset[str] | None:
+async def _team_model_public_names(team_object: LiteLLM_TeamTable) -> frozenset[str]:
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None or not any(map(_is_wildcard_pattern, team_object.models)):
@@ -6287,9 +6285,9 @@ async def _team_model_public_names(team_object: LiteLLM_TeamTable) -> frozenset[
 
     try:
         names: Final = await team_model_public_names(team_object.team_id, prisma_client)
-    except Exception as e:  # noqa: BLE001  # fail closed: with its names unknown, a team wildcard reaches only the team
+    except Exception as e:  # noqa: BLE001  # a failed read leaves the loaded team models to decide, retried next request
         verbose_proxy_logger.warning("Team %s team model names could not be read: %s", team_object.team_id, e)
-        return None
+        return frozenset[str]()
     if team_object.updated_at is not None:
         _team_model_public_names_by_version[version] = names
     return names
