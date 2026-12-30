@@ -608,6 +608,8 @@ def _needs_interception_to_search_through_web_search_options(
         or custom_llm_provider in _PROVIDERS_VERIFIED_TO_SEARCH_THROUGH_WEB_SEARCH_OPTIONS
     ):
         return False
+    if not _model_accepts_param("tools", kwargs, model, custom_llm_provider):
+        return False
     return _is_bedrock_invoke_claude(model, custom_llm_provider) or not _model_accepts_param(
         "web_search_options", kwargs, model, custom_llm_provider
     )

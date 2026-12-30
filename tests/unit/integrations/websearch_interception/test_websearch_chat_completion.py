@@ -1041,6 +1041,43 @@ async def test_a_forced_search_is_refused_rather_than_dropped_when_the_model_tak
     assert bedrock_search_interception.call_count == 0
 
 
+_TOOLLESS_BEDROCK_MODELS: Final = ("bedrock/converse/us.deepseek.r1-v1:0", "bedrock/amazon.titan-text-express-v1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", _TOOLLESS_BEDROCK_MODELS)
+@pytest.mark.parametrize("stream", [False, True], ids=["plain", "streamed"])
+async def test_web_search_options_stay_refused_on_a_model_that_cannot_call_the_search_tool(
+    model: str, stream: bool, bedrock_search_interception: respx.Route
+):
+    with pytest.raises(litellm.UnsupportedParamsError, match="web_search_options"):
+        await litellm.acompletion(
+            model=model, messages=NEWS_QUESTION, aws_region_name="us-east-1", web_search_options={}, stream=stream
+        )
+
+    assert bedrock_search_interception.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", _TOOLLESS_BEDROCK_MODELS)
+async def test_a_model_that_cannot_call_tools_keeps_its_live_stream_when_drop_params_drops_web_search_options(
+    model: str,
+):
+    converted: Final = await WebSearchInterceptionLogger(enabled_providers=["bedrock"]).async_pre_call_deployment_hook(
+        {
+            "model": model,
+            "custom_llm_provider": "bedrock",
+            "messages": NEWS_QUESTION,
+            "web_search_options": {},
+            "stream": True,
+            "drop_params": True,
+        },
+        CallTypes.acompletion,
+    )
+
+    assert converted is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model", ["bedrock/claude_platform/claude-haiku-4-5", "bedrock/converse/us.amazon.nova-premier-v1:0"]
