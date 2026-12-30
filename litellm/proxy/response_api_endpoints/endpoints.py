@@ -2411,6 +2411,50 @@ def _ws_pre_call_request(
     return request
 
 
+async def _alias_target_within_model_budget(
+    websocket: WebSocket, target: str, user_api_key_dict: UserAPIKeyAuth, llm_router: Router
+) -> str:
+    from litellm.proxy.auth.auth_checks import is_model_cost_zero
+    from litellm.proxy.auth.auth_exception_handler import (
+        _as_proxy_exception,  # pyright: ignore[reportPrivateUsage]  # the budget refusal HTTP gives
+    )
+    from litellm.proxy.auth.fallback_budget import (
+        _scopes_within_model_budget,  # pyright: ignore[reportPrivateUsage]  # the organization, project and tag per-model budgets auth checks
+    )
+    from litellm.proxy.auth.user_api_key_auth import (
+        _is_within_every_model_budget,  # pyright: ignore[reportPrivateUsage]  # the per-model budget walk a request's own model gets
+        check_key_model_budget_with_fallback,
+    )
+    from litellm.proxy.proxy_server import current_general_settings, model_max_budget_limiter
+
+    if is_model_cost_zero(model=target, llm_router=llm_router):
+        return target
+    request_data: Final[dict[str, object]] = {"model": target}  # mutable-ok: auth writes its budget fallback here
+    try:
+        await check_key_model_budget_with_fallback(
+            valid_token=user_api_key_dict,
+            model_max_budget_limiter=model_max_budget_limiter,
+            model_name=target,
+            request_data=request_data,
+            request=_ws_pre_call_request(websocket, target),
+            llm_model_list=llm_router.registry().all(),
+            llm_router=llm_router,
+        )
+    except litellm.BudgetExceededError as refusal:
+        raise _as_proxy_exception(refusal, current_general_settings()) from refusal
+    served: Final = str(request_data["model"])
+    if await _is_within_every_model_budget(
+        valid_token=user_api_key_dict, model_max_budget_limiter=model_max_budget_limiter, model=served
+    ) and await _scopes_within_model_budget(model_max_budget_limiter, user_api_key_dict, served):
+        return served
+    raise ProxyException(
+        message=f"Budget exceeded for model={served}",
+        type=ProxyErrorTypes.budget_exceeded,
+        param="model",
+        code=litellm.budget_exceeded_status_code,
+    )
+
+
 async def _enforce_responses_ws_first_frame_model_auth(
     request: Request,
     model: object,
@@ -2755,8 +2799,14 @@ def _socket_model_check(
     user_api_key_dict: UserAPIKeyAuth,
     caller_group_alias: Mapping[str, object],
     llm_router: Router | None,
+    budget_rerouted_from: str | None = None,
 ) -> ResponsesWsModelCheck:
     opening_aliases: Final = _router_aliases(llm_router)
+    rerouted_group: Final = (
+        resolve_model_group_alias(opening_aliases, budget_rerouted_from) or budget_rerouted_from
+        if budget_rerouted_from is not None
+        else None
+    )
     group: Final = (
         resolve_model_group_alias(opening_aliases, routed_as) or routed_as
         if isinstance(routed_as, str)
@@ -2768,11 +2818,10 @@ def _socket_model_check(
     )
 
     async def is_socket_model(name: str, turn: Mapping[str, object]) -> bool | ProxyException:
-        if (
-            group is None
-            or _served_group(name, user_api_key_dict, caller_group_alias, _router_aliases(llm_router), llm_router)
-            != group
-        ):
+        served: Final = _served_group(
+            name, user_api_key_dict, caller_group_alias, _router_aliases(llm_router), llm_router
+        )
+        if group is None or served is None or served not in (group, rerouted_group):
             return False
         refusal: Final = await _turn_model_refusal(
             websocket, name, turn, user_api_key_dict, caller_group_alias, llm_router
@@ -3132,7 +3181,11 @@ async def _responses_websocket_session(
             if router_settings is not None and llm_router is not None
             else None
         )
-        routed_model: Final = alias_target or resolved_model
+        routed_model: Final = (
+            await _alias_target_within_model_budget(websocket, alias_target, user_api_key_dict, llm_router)
+            if alias_target is not None and llm_router is not None
+            else resolved_model
+        )
         request: Final = _ws_pre_call_request(websocket, routed_model)
         if not model:
             await _enforce_responses_ws_first_frame_model_auth(
@@ -3170,6 +3223,7 @@ async def _responses_websocket_session(
             user_api_key_dict,
             caller_group_alias,
             llm_router,
+            alias_target if alias_target is not None and routed_model != alias_target else None,
         )
     except RateLimitError as e:
         await proxy_logging_obj.arelease_refused_responses_websocket_slot(user_api_key_dict)

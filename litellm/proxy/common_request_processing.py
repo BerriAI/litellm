@@ -1554,8 +1554,7 @@ async def resolve_per_request_model_group_alias(
 
     Auth already rewrote the body through this map for LLM API routes, so this is
     a fallback for callers that skipped it; the target is authorized in its own
-    right before the rewrite, so a key that may not call it gets the usual 403,
-    and a target over one of the caller's per-model budgets gets the budget error auth gives.
+    right before the rewrite, so a key that may not call it gets the usual 403.
 
     Returns the target model group, or None when no alias applies.
     """
@@ -1572,33 +1571,7 @@ async def resolve_per_request_model_group_alias(
         valid_token=user_api_key_dict,
         llm_router=llm_router,
     )
-    await _refuse_an_alias_target_over_its_model_budget(target, user_api_key_dict, llm_router)
     return target
-
-
-async def _refuse_an_alias_target_over_its_model_budget(
-    target: str, user_api_key_dict: UserAPIKeyAuth, llm_router: Router
-) -> None:
-    from litellm.proxy.auth.fallback_budget import (
-        _scopes_within_model_budget,  # pyright: ignore[reportPrivateUsage]  # the organization, project and tag per-model budgets auth checks
-    )
-    from litellm.proxy.auth.user_api_key_auth import (
-        _is_within_every_model_budget,  # pyright: ignore[reportPrivateUsage]  # the same per-model budget walk a request's own model gets
-    )
-    from litellm.proxy.proxy_server import model_max_budget_limiter
-
-    if is_model_cost_zero(model=target, llm_router=llm_router):
-        return
-    if await _is_within_every_model_budget(
-        valid_token=user_api_key_dict, model_max_budget_limiter=model_max_budget_limiter, model=target
-    ) and await _scopes_within_model_budget(model_max_budget_limiter, user_api_key_dict, target):
-        return
-    raise ProxyException(
-        message=f"Budget exceeded for model={target}",
-        type=ProxyErrorTypes.budget_exceeded,
-        param="model",
-        code=litellm.budget_exceeded_status_code,
-    )
 
 
 def saved_router_weights(router_settings: Mapping[str, object]) -> RouterWeights | None:

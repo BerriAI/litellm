@@ -2068,68 +2068,6 @@ class TestProxyBaseLLMRequestProcessing:
         assert "router_settings_override" not in returned_data
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "budgeted_key",
-        [
-            lambda spent_model: ProxyUserAPIKeyAuth(
-                token="hashed-key", model_max_budget={spent_model: {"max_budget": 0.0, "budget_duration": "1d"}}
-            ),
-            lambda spent_model: ProxyUserAPIKeyAuth(
-                team_id="team-a", team_model_max_budget={spent_model: {"max_budget": 0.0, "budget_duration": "1d"}}
-            ),
-            lambda spent_model: ProxyUserAPIKeyAuth(
-                tag_model_max_budgets={"tag-a": {spent_model: {"max_budget": 0.0, "budget_duration": "1d"}}}
-            ),
-        ],
-        ids=["key-budget", "team-budget", "tag-budget"],
-    )
-    @pytest.mark.parametrize(
-        ("spent_model", "refused"), [("ws-target", True), ("ws-named", False)], ids=["target-spent", "named-spent"]
-    )
-    async def test_model_group_alias_target_over_its_model_budget_is_refused(
-        self, monkeypatch, budgeted_key, spent_model: str, refused: bool
-    ):
-        processing_obj = ProxyBaseLLMRequestProcessing(data={"model": "ws-named"})
-        mock_request = MagicMock(spec=Request)
-        mock_request.headers = {}
-
-        async def keep_request_data(*args, **kwargs):
-            return kwargs["data"]
-
-        monkeypatch.setattr(litellm.proxy.common_request_processing, "add_litellm_data_to_request", keep_request_data)
-        mock_proxy_logging_obj = MagicMock(spec=ProxyLogging)
-        mock_proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
-        mock_proxy_config = MagicMock(spec=ProxyConfig)
-        mock_proxy_config._get_hierarchical_router_settings = AsyncMock(
-            return_value={"model_group_alias": {"ws-named": "ws-target"}}
-        )
-        monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
-        router: Final = litellm.Router(
-            model_list=[
-                {"model_name": name, "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "<API_KEY>"}}
-                for name in ("ws-named", "ws-target")
-            ]
-        )
-        pre_call: Final = processing_obj.common_processing_pre_call_logic(
-            request=mock_request,
-            general_settings={},
-            user_api_key_dict=budgeted_key(spent_model),
-            proxy_logging_obj=mock_proxy_logging_obj,
-            proxy_config=mock_proxy_config,
-            route_type="_aresponses_websocket",
-            model_group_alias_router=router,
-        )
-
-        if refused:
-            with pytest.raises(ProxyException, match="Budget exceeded for model=ws-target") as refusal:
-                await pre_call
-            assert refusal.value.type == ProxyErrorTypes.budget_exceeded
-            assert refusal.value.code == str(litellm.budget_exceeded_status_code)
-            return
-        returned_data, _ = await pre_call
-        assert returned_data["model"] == "ws-target"
-
-    @pytest.mark.asyncio
     async def test_stream_timeout_header_processing(self):
         """
         Test that x-litellm-stream-timeout header gets processed and added to request data as stream_timeout.

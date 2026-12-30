@@ -3606,6 +3606,36 @@ class TestResponsesWSFirstFrameModelAuth:
         assert turn_endings == ("response.completed", "response.completed")
         assert sent_models == ["claude-sonnet-5-6", "claude-sonnet-5-6"]
 
+    @pytest.mark.parametrize("path", ["/v1/responses?model=ghost", "/v1/responses"], ids=["query", "first-frame"])
+    def test_managed_websocket_on_an_alias_whose_target_spent_its_key_budget_serves_every_turn_from_the_fallback(
+        self, monkeypatch: pytest.MonkeyPatch, path: str
+    ) -> None:
+        _serve_managed_fallback(
+            monkeypatch,
+            UserAPIKeyAuth(
+                api_key="hashed-fixture-key",
+                token="hashed-fixture-key",
+                router_settings={"model_group_alias": {"ghost": "managed-group"}},
+                model_max_budget={"managed-group": {"max_budget": 0.0, "budget_duration": "1d"}},
+                budget_fallbacks={"managed-group": ["managed-backup"]},
+            ),
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect(path) as websocket:
+                turn_endings: Final = (
+                    _turn_ending(websocket, "ghost", "one"),
+                    _turn_ending(websocket, "ghost", "two"),
+                )
+            sent_models: Final = [json.loads(call.request.content)["model"] for call in transport.calls]
+
+        assert turn_endings == ("response.completed", "response.completed")
+        assert sent_models == ["claude-haiku-5-5", "claude-haiku-5-5"]
+
     @pytest.mark.parametrize(
         ("caller", "path", "turn_models", "socket_model"),
         [
@@ -6622,6 +6652,7 @@ class TestResponsesWSFirstFrameModelAuth:
         pre_call_model: str | None = None,
         pre_call_error: Exception | None = None,
         model_group_alias: Mapping[str, str] = MappingProxyType({"ws-named": "ws-target", "ws-ghost": "ws-target"}),
+        key_fields: Mapping[str, object] = MappingProxyType({}),
     ) -> tuple[MagicMock, AsyncMock]:
         from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
 
@@ -6655,13 +6686,14 @@ class TestResponsesWSFirstFrameModelAuth:
         router: Final = litellm.Router(
             model_list=[
                 {"model_name": name, "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "<API_KEY>"}}
-                for name in ("ws-named", "ws-target")
+                for name in ("ws-named", "ws-target", "ws-fb")
             ]
         )
         user_api_key_dict: Final = UserAPIKeyAuth(
             token="key-hash",
             models=key_models,
             router_settings={"model_group_alias": dict(model_group_alias)},
+            **key_fields,
         )
         empty_settings: Final[dict[str, object]] = {}
 
@@ -6833,6 +6865,51 @@ class TestResponsesWSFirstFrameModelAuth:
         ws.close.assert_awaited_once_with(code=1008, reason="Pre-call error")
         error_frame: Final = json.loads(ws.send_text.await_args.args[0])
         assert error_frame["status"] == 403
+        assert "ws-target" in error_frame["error"]["message"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    async def test_socket_on_an_alias_whose_target_spent_its_key_budget_is_served_by_the_keys_budget_fallback(
+        self, opening: Literal["query", "first_frame"]
+    ):
+        ws, routed = await self._open_socket_on_router_settings_alias(
+            opening=opening,
+            model="ws-named",
+            key_models=["ws-target", "ws-fb"],
+            key_fields={
+                "model_max_budget": {"ws-target": {"max_budget": 0.0, "budget_duration": "1d"}},
+                "budget_fallbacks": {"ws-target": ["ws-fb"]},
+            },
+        )
+
+        ws.close.assert_not_awaited()
+        assert routed.await_args.kwargs["data"]["model"] == "ws-fb"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    @pytest.mark.parametrize(
+        "key_fields",
+        [
+            {"model_max_budget": {"ws-target": {"max_budget": 0.0, "budget_duration": "1d"}}},
+            {
+                "team_id": "team-a",
+                "team_model_max_budget": {"ws-target": {"max_budget": 0.0, "budget_duration": "1d"}},
+                "budget_fallbacks": {"ws-target": ["ws-fb"]},
+            },
+        ],
+        ids=["key-budget-without-a-fallback", "team-budget-a-key-fallback-does-not-cover"],
+    )
+    async def test_socket_on_an_alias_whose_target_spent_its_budget_is_refused_like_http(
+        self, opening: Literal["query", "first_frame"], key_fields: Mapping[str, object]
+    ):
+        ws, routed = await self._open_socket_on_router_settings_alias(
+            opening=opening, model="ws-named", key_models=["ws-target", "ws-fb"], key_fields=key_fields
+        )
+
+        routed.assert_not_awaited()
+        ws.close.assert_awaited_once_with(code=1008, reason="Pre-call error")
+        error_frame: Final = json.loads(ws.send_text.await_args.args[0])
+        assert error_frame["status"] == litellm.budget_exceeded_status_code
         assert "ws-target" in error_frame["error"]["message"]
 
 
