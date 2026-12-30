@@ -30,6 +30,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     select_anthropic_content_block_type_for_file,
 )
 from litellm.litellm_core_utils.prompt_templates.image_handling import async_inline_remote_media
+from litellm.litellm_core_utils.prompt_templates.reasoning_utils import has_other_provider_signature
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator as AnthropicStreamParser
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
@@ -242,7 +243,13 @@ def _replayable_thinking_blocks(msg: object) -> tuple[Mapping[str, object], ...]
     if not isinstance(blocks, list):
         return ()
     mappings: Final = tuple(filter(None, map(as_str_mapping, blocks)))
-    return tuple(block for block in mappings if block.get("signature") or block.get("type") == "redacted_thinking")
+    return tuple(block for block in mappings if _replayable_to_claude(block))
+
+
+def _replayable_to_claude(block: Mapping[str, object]) -> bool:
+    return bool(
+        block.get("signature") or block.get("type") == "redacted_thinking"
+    ) and not has_other_provider_signature(block)
 
 
 def _signed_thinking_blocks(msg: object) -> list[dict[str, object]]:  # mutable-ok: JSON wire blocks

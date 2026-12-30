@@ -6858,7 +6858,7 @@ class BedrockConverseMessagesProcessor:
                             model_info=model_info,
                         )
                         if _cache_point_block is not None and BedrockConverseMessagesProcessor.keeps_cache_point(
-                            element, drop_params=drop_params, drop_signed=drop_signed_thinking
+                            element, drop_params=drop_params, drop_signed=drop_signed_thinking, to_claude=to_claude
                         ):
                             assistants_parts.append(_cache_point_block)
                     assistant_content.extend(assistants_parts)
@@ -6933,18 +6933,23 @@ class BedrockConverseMessagesProcessor:
                 )
             )
             for thinking_block in thinking_blocks
-            if not (to_claude and is_encrypted_reasoning_block(thinking_block))
+            if not (
+                to_claude
+                and (is_encrypted_reasoning_block(thinking_block) or has_other_provider_signature(thinking_block))
+            )
             and not (drop_signed and BedrockConverseMessagesProcessor._is_signed(thinking_block))
         ]
 
     @staticmethod
-    def keeps_cache_point(element: object, *, drop_params: bool, drop_signed: bool) -> bool:
+    def keeps_cache_point(element: object, *, drop_params: bool, drop_signed: bool, to_claude: bool) -> bool:
         match _as_thinking_block(element):
             case None:
                 return True
             case thinking_block:
                 return not (
-                    drop_params or (drop_signed and BedrockConverseMessagesProcessor._is_signed(thinking_block))
+                    drop_params
+                    or (drop_signed and BedrockConverseMessagesProcessor._is_signed(thinking_block))
+                    or (to_claude and has_other_provider_signature(thinking_block))
                 )
 
     @staticmethod
@@ -7381,7 +7386,7 @@ def _bedrock_converse_messages_pt(
                             model_info=model_info,
                         )
                         if _cache_point_block is not None and BedrockConverseMessagesProcessor.keeps_cache_point(
-                            element, drop_params=drop_params, drop_signed=drop_signed_thinking
+                            element, drop_params=drop_params, drop_signed=drop_signed_thinking, to_claude=to_claude
                         ):
                             assistants_parts.append(_cache_point_block)
                 assistant_content.extend(assistants_parts)
