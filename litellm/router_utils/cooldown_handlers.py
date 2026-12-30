@@ -993,6 +993,22 @@ def is_caller_entra_credential_failure(
     )
 
 
+def is_missing_caller_api_key_failure(
+    deployment: Deployment | None,
+    router_defaults: Mapping[str, object],
+    model_call_details: Mapping[str, object],
+    exception_status: object,
+) -> bool:
+    """The deployment takes its ``api_key`` from callers and holds none of its own, and this caller sent none."""
+    if deployment is None or cast_exception_status_to_int(exception_status) not in (401, 403):
+        return False
+    if "api_key" not in (deployment.litellm_params.configurable_clientside_auth_params or ()):
+        return False
+    if _call_credential_values(model_call_details).get("api_key"):
+        return False
+    return not _first_configured(_configured_by_precedence(deployment, router_defaults), "api_key")
+
+
 def is_caller_credential_failure(
     deployment: Deployment | None,
     router_defaults: Mapping[str, object],

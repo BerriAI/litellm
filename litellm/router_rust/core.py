@@ -5831,6 +5831,8 @@ class _Driver:
             return False
         if self._core.blocked_failure_exempt(error, call.kwargs, self._plan.kind in _GENERIC_API_KINDS):
             return False
+        if self._core.missing_caller_api_key(error, call.kwargs, failed.get("failed_deployment_id")):
+            return False
         self._recorded_blocked.add(id(error))
         return True
 
