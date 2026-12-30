@@ -493,19 +493,59 @@ async fn a_model_refusal_of_what_the_caller_sent_rules_out_every_copy_of_that_mo
     assert_eq!(host.script.lock()[0].1.len(), unasked);
 }
 
+fn behind(ids: &[&str], params: &[Value]) -> RouterConfig {
+    let model_list: Vec<Value> = ids
+        .iter()
+        .zip(params)
+        .map(|(id, extra)| {
+            let mut litellm_params = json!({"model": "openrouter/x/model"});
+            litellm_params
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            json!({"model_name": "mixed", "litellm_params": litellm_params, "model_info": {"id": id}})
+        })
+        .collect();
+    serde_json::from_value(json!({ "model_list": model_list })).unwrap()
+}
+
 #[rstest]
+#[case::another_api_base(
+    json!({"api_base": "https://one.test/v1"}),
+    json!({"api_base": "https://two.test/v1"})
+)]
+#[case::another_provider(json!({}), json!({"custom_llm_provider": "together_ai"}))]
+#[case::another_openrouter_fallback(json!({}), json!({"extra_body": {"models": ["x/tools-model"]}}))]
 #[tokio::test]
-async fn the_same_model_behind_another_api_base_is_still_asked() {
+async fn the_same_model_behind_another_endpoint_is_still_asked(
+    #[case] first: Value,
+    #[case] second: Value,
+) {
     let host = SleepingHost::failing("mixed", vec![openrouter_404(NO_TOOL_USE)]);
-    let config = copies(
-        &["a", "b"],
-        &[Some("https://one.test/v1"), Some("https://two.test/v1")],
-    );
+    let config = behind(&["a", "b"], &[first, second]);
     let response = router(config, json!({"num_retries": 2}), Arc::default())
         .call(&host, Op::from("acompletion"), request_for("mixed"))
         .await
         .unwrap();
     assert_eq!(response.attempted_retries, 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn copies_under_other_keys_and_limits_are_one_model() {
+    let host = SleepingHost::failing("mixed", vec![openrouter_404(NO_TOOL_USE); 2]);
+    let config = behind(
+        &["a", "b"],
+        &[
+            json!({"api_key": "first", "rpm": 10}),
+            json!({"api_key": "second", "timeout": 120}),
+        ],
+    );
+    let failed = router(config, json!({"num_retries": 2}), Arc::default())
+        .call(&host, Op::from("acompletion"), request_for("mixed"))
+        .await;
+    assert!(failed.is_err());
+    assert_eq!(host.script.lock()[0].1.len(), 1);
 }
 
 /// Each deployment is asked once: the scripted fourth attempt would succeed.

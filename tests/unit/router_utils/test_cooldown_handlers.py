@@ -3624,11 +3624,23 @@ async def test_a_request_no_deployment_supports_is_refused_without_a_cooldown(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sent", ({}, {"temperature": 0.7, "max_tokens": 5}))
-@pytest.mark.parametrize("pinned", (TOOLS, LOGPROBS))
+@pytest.mark.parametrize(
+    ("pinned", "sent", "cooled"),
+    [
+        (TOOLS, {}, True),
+        (TOOLS, {"temperature": 0.7, "max_tokens": 5}, True),
+        (LOGPROBS, {}, True),
+        (LOGPROBS, {"max_tokens": 5}, True),
+        (LOGPROBS, {"temperature": 0.7}, False),
+    ],
+)
 @pytest.mark.parametrize("sibling_model", ("full", "basic"))
 async def test_a_deployment_whose_own_config_openrouter_refuses_cools_down(
-    openrouter: respx.Route, pinned: Mapping[str, object], sent: Mapping[str, object], sibling_model: str
+    openrouter: respx.Route,
+    pinned: Mapping[str, object],
+    sent: Mapping[str, object],
+    cooled: bool,
+    sibling_model: str,
 ) -> None:
     router: Final = Router(
         model_list=[
@@ -3639,8 +3651,17 @@ async def test_a_deployment_whose_own_config_openrouter_refuses_cools_down(
     )
 
     assert await _served_by(router, "g", sent, 20) == ["healthy"] * 20
-    assert await _cooling(router) == ["misconfigured"]
-    assert openrouter.call_count == 21
+    assert await _cooling(router) == (["misconfigured"] if cooled else [])
+
+
+@pytest.mark.asyncio
+async def test_one_request_every_deployment_refuses_leaves_the_group_serving(openrouter: respx.Route) -> None:
+    strict: Final = {"temperature": 0.2, "extra_body": REQUIRE_PARAMETERS}
+    router: Final = Router(model_list=[_openrouter_deployment("g", "basic", each, strict) for each in ("a", "b", "c")])
+
+    assert await _served_by(router, "g", {"logprobs": True}, 1) == ["NotFoundError"]
+    assert await _cooling(router) == []
+    assert set(await _served_by(router, "g", {}, 6)) <= {"a", "b", "c"}
 
 
 @pytest.mark.asyncio
@@ -3825,7 +3846,10 @@ async def test_every_refusal_of_what_the_caller_sent_goes_to_the_sibling_without
         (NO_REQUESTED_PARAMETERS, {}, LOGPROBS, False),
         (NO_REQUESTED_PARAMETERS, {"logprobs": True}, LOGPROBS, False),
         (NO_REQUESTED_PARAMETERS, {"temperature": 0}, {"extra_body": REQUIRE_PARAMETERS}, True),
-        (NO_REQUESTED_PARAMETERS, {"temperature": 0}, LOGPROBS, False),
+        (NO_REQUESTED_PARAMETERS, {"temperature": 0}, LOGPROBS, True),
+        (NO_REQUESTED_PARAMETERS, {"logprobs": True}, {"temperature": 0.2, "extra_body": REQUIRE_PARAMETERS}, True),
+        (NO_REQUESTED_PARAMETERS, {"temperature": 0.2}, {"temperature": 0.2, "extra_body": REQUIRE_PARAMETERS}, False),
+        (NO_TOOL_USE, {"tools": [{"type": "function", "function": {"name": "g"}}]}, TOOLS, True),
         (NO_REQUESTED_PARAMETERS, REQUIRE_PARAMETERS, LOGPROBS, False),
         (NO_REQUESTED_PARAMETERS, {"max_tokens": 5, "stream": True, "user": "u"}, LOGPROBS, False),
         (NO_INPUT_AUDIO, {}, {}, True),
@@ -3842,11 +3866,14 @@ async def test_every_refusal_of_what_the_caller_sent_goes_to_the_sibling_without
         (NO_QUANTIZATION, {}, {"provider": {"quantizations": ["int4"]}}, False),
         (NO_ALLOWED_PROVIDERS, {"provider": {"only": ["a"]}}, {}, True),
         (NO_ALLOWED_PROVIDERS, {}, {"provider": {"only": ["a"]}}, False),
+        (NO_ALLOWED_PROVIDERS, {"provider": {"only": ["b"]}}, {"provider": {"only": ["a"]}}, True),
         (ALL_IGNORED, {"provider": {"ignore": ["a"]}}, {}, True),
         (ALL_IGNORED, {}, {}, False),
         (REMOVED_DURING_ROUTING, ORDER_ONLY, {}, True),
         (REMOVED_DURING_ROUTING, ORDER_ONLY, ORDER_ONLY, False),
         (REMOVED_DURING_ROUTING, {}, {}, False),
+        (REMOVED_DURING_ROUTING, TOOLS, ORDER_ONLY, True),
+        (REMOVED_DURING_ROUTING, {}, ORDER_ONLY, False),
         (NO_DATA_POLICY, ZDR, {}, True),
         (NO_DATA_POLICY, {"provider": {"data_collection": "deny"}}, {}, True),
         (NO_DATA_POLICY, {}, ZDR, False),

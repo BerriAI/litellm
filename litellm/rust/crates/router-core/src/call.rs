@@ -4,7 +4,13 @@
 //! `should_retry_this_error` and `_time_to_sleep_before_retry` in `litellm/router.py`, and
 //! `run_async_fallback` in `router_utils/fallback_event_handlers.py`.
 
-use std::{borrow::Cow, collections::BTreeSet, future::Future, pin::Pin, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+};
 
 use serde_json::{Map, Value};
 
@@ -2467,7 +2473,8 @@ fn unary_retry_budget(level: &Level<'_>, failure: &AttemptError) -> (u32, bool) 
 
 impl Level<'_> {
     /// The deployments the request's refusals rule out of `candidates`: each one that refused,
-    /// and every copy (same model and `api_base`) of a model OpenRouter cannot serve it on.
+    /// and every copy of a model OpenRouter cannot serve it on: the same provider and
+    /// `litellm_params` but for credentials and limits.
     fn refused_for_the_request(&self, candidates: &[Arc<Deployment>]) -> Vec<String> {
         let refusers: Vec<Arc<Deployment>> = self
             .failures
@@ -2520,8 +2527,33 @@ impl Level<'_> {
     }
 }
 
+/// `litellm_params` that only pick a credential or set a limit, which copies of one model may
+/// differ in. Any other difference, such as an OpenRouter `extra_body`, can change what serves it.
+const COPY_INDIFFERENT_PARAMS: [&str; 11] = [
+    "api_key",
+    "litellm_credential_name",
+    "rpm",
+    "tpm",
+    "weight",
+    "order",
+    "timeout",
+    "stream_timeout",
+    "max_retries",
+    "num_retries",
+    "max_parallel_requests",
+];
+
 fn same_model(a: &Deployment, b: &Deployment) -> bool {
-    a.params.model == b.params.model && a.params.api_base == b.params.api_base
+    a.resolved_provider == b.resolved_provider && routing_params(a) == routing_params(b)
+}
+
+fn routing_params(deployment: &Deployment) -> BTreeMap<&str, &Value> {
+    deployment
+        .raw_params
+        .iter()
+        .filter(|(name, _)| !COPY_INDIFFERENT_PARAMS.contains(&name.as_str()))
+        .map(|(name, value)| (name.as_str(), value))
+        .collect()
 }
 
 /// The name a pre-routing hook rewrote the level's group to for this pick, if it did.

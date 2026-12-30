@@ -1055,6 +1055,7 @@ _OPENROUTER_CHECKED_PARAMS: Final = (
     "top_a",
     "top_k",
 }
+_ROUTING_FILTERED_PARAMS: Final = _TOOL_PARAMS | _MODALITY_PARAMS | _OPENROUTER_CHECKED_PARAMS
 
 
 def is_unsupported_openrouter_request(
@@ -1063,8 +1064,9 @@ def is_unsupported_openrouter_request(
     sent: Mapping[str, object],
     exception: object,
 ) -> bool:
-    """Whether OpenRouter has no provider for what the caller ``sent``, so other requests still work. What the
-    deployment's own config sets fails every request, which is the deployment's fault."""
+    """Whether OpenRouter has no provider for what the caller ``sent``, so other requests still work. The 404
+    names no field, so a caller who added or changed one it can come from takes the blame, else one request
+    could pause every deployment that sets such fields. What only the deployment's config sets is its fault."""
     if deployment is None or getattr(exception, "status_code", None) != 404:
         return False
     message: Final = str(exception)
@@ -1075,17 +1077,19 @@ def is_unsupported_openrouter_request(
         _with_extra_body(source) for source in _configured_by_precedence(deployment, router_defaults)
     )
     if _NO_TOOL_USE in message:
-        return _only_caller_sets(_TOOL_PARAMS, requested, configured)
+        return _caller_adds(_TOOL_PARAMS, requested, configured)
     if _NO_OUTPUT_MODALITIES in message:
-        return _only_caller_sets(_MODALITY_PARAMS, requested, configured)
+        return _caller_adds(_MODALITY_PARAMS, requested, configured)
     if _NO_REQUESTED_PARAMETERS in message:
-        return _only_caller_sets(_OPENROUTER_CHECKED_PARAMS, requested, configured) or (
+        return _caller_adds(_OPENROUTER_CHECKED_PARAMS, requested, configured) or (
             _requires_parameters(requested) and not any(_requires_parameters(source) for source in configured)
         )
     if _REMOVED_DURING_ROUTING in message:
-        return _only_caller_sets(tuple(_provider(requested)), *_provider_preferences(requested, configured))
+        return _caller_adds(_ROUTING_FILTERED_PARAMS, requested, configured) or _caller_adds(
+            tuple(_provider(requested)), *_provider_preferences(requested, configured)
+        )
     return any(
-        _only_caller_sets(names, *_provider_preferences(requested, configured))
+        _caller_adds(names, *_provider_preferences(requested, configured))
         for refusal, names in _NO_PROVIDER_FOR_PREFERENCE.items()
         if refusal in message
     )
@@ -1095,14 +1099,17 @@ def _with_extra_body(params: Mapping[str, object]) -> Mapping[str, object]:
     return {**(as_str_mapping(params.get("extra_body")) or {}), **params}
 
 
-def _only_caller_sets(
+def _caller_adds(
     names: Collection[str], requested: Mapping[str, object], configured: tuple[Mapping[str, object], ...]
 ) -> bool:
-    return _sets_any(names, requested) and not any(_sets_any(names, source) for source in configured)
+    return any(_differs_from_config(name, requested, configured) for name in names)
 
 
-def _sets_any(names: Collection[str], params: Mapping[str, object]) -> bool:
-    return any(params.get(name) is not None for name in names)
+def _differs_from_config(
+    name: str, requested: Mapping[str, object], configured: tuple[Mapping[str, object], ...]
+) -> bool:
+    value: Final = requested.get(name)
+    return value is not None and all(source.get(name) != value for source in configured)
 
 
 def _provider(params: Mapping[str, object]) -> Mapping[str, object]:
