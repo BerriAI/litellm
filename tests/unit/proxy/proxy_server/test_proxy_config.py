@@ -1696,6 +1696,27 @@ def test_concurrent_file_mode_saves_never_let_a_reader_or_a_restart_see_a_partia
     assert restarted in [_file_mode_config(marker) for marker in saved_markers]
 
 
+@pytest.mark.asyncio
+async def test_two_file_mode_saves_from_one_worker_at_once_keep_both_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(yaml.dump(_file_mode_config(0)))
+    _use_file_mode(monkeypatch, config_file)
+    proxy_config: Final = ProxyConfig()
+
+    async def turn_on(setting: str) -> None:
+        config = await proxy_config.get_config(config_file_path=str(config_file))
+        config["litellm_settings"][setting] = True
+        await proxy_config.save_config(new_config=config)
+
+    await asyncio.gather(turn_on("enable_anthropic_prompt_caching"), turn_on("openai_system_messages_first"))
+
+    saved: Final = yaml.safe_load(config_file.read_text())["litellm_settings"]
+    assert saved["enable_anthropic_prompt_caching"] is True
+    assert saved["openai_system_messages_first"] is True
+
+
 @pytest.mark.skipif(
     sys.platform == "win32" or not hasattr(os, "posix_fallocate"),
     reason="needs RLIMIT_FSIZE and posix_fallocate to fail the save before it writes",

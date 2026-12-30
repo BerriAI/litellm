@@ -6874,7 +6874,7 @@ class ProxyConfig:
                 new_config.update_baseline(config=next_config)
             return
 
-        await asyncio.to_thread(write_config_file, f"{user_config_file_path}", new_config)
+        write_config_file(f"{user_config_file_path}", new_config)
 
     async def _save_changed_config_section(
         self,
