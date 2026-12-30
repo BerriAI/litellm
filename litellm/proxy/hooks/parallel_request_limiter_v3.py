@@ -2669,6 +2669,57 @@ async def charge_skill_hub_publish(limiter: ParallelRequestLimiterHook, identity
     return _native_reply(scoped.reply)
 
 
+def _rate_limited_tokens(usage: Usage | None, rate_limit_type: Literal["output", "input", "total"]) -> int:
+    if usage is None:
+        return 0
+    match rate_limit_type:
+        case "input":
+            return usage.prompt_tokens
+        case "output":
+            return usage.completion_tokens
+        case "total":
+            return usage.total_tokens
+
+
+async def charge_tag_object_limits(
+    limiter: ParallelRequestLimiterHook, user_api_key_dict: UserAPIKeyAuth, tags: Sequence[str], model: str
+) -> Callable[[Usage | None], Awaitable[None]]:
+    """Check and count a request the proxy runs outside its pre-call against the rpm and tpm limits set on its
+    tags' Tag objects, raising the 429 a direct call gets once one is used up. The returned settlement charges the
+    tokens the request used to each of those tags with a tpm limit."""
+    scoped: Final = await run_scoped(
+        limiter,
+        user_api_key_dict,
+        MappingProxyType({"model": model, "metadata": {"tags": list(tags)}}),
+        {"kind": "tag_objects"},
+        {"kind": "check"},
+        batched=False,
+    )
+    response: Final = _native_reply(scoped.reply)
+    if response["overall_code"] == "OVER_LIMIT":
+        handle_rate_limit_error(limiter, response, scoped.descriptors, model)
+    token_scopes: Final = tuple(
+        RateLimitScope(descriptor["key"], descriptor["value"])
+        for descriptor in scoped.descriptors
+        if (descriptor["rate_limit"] or {}).get("tokens_per_unit") is not None
+    )
+
+    async def settle(usage: Usage | None) -> None:
+        tokens: Final = _rate_limited_tokens(usage, token_rate_limit_type())
+        if tokens <= 0:
+            return
+        await increment_reservation_aware_tokens(
+            limiter,
+            tuple(
+                CounterIncrement(counter=scope.counter("tokens"), amount=tokens, ttl=limiter.window_size)
+                for scope in token_scopes
+            ),
+            user_api_key_dict.parent_otel_span,
+        )
+
+    return settle
+
+
 async def _release_request_capacity_when_admitted(
     limiter: ParallelRequestLimiterHook,
     admission: "asyncio.Task[_ScopedReply]",

@@ -58,6 +58,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     _request_stash,
     atomic_check_and_increment_by_n,
     borrowing_request_slot,
+    charge_tag_object_limits,
     current_time,
     enforce_mcp_server_rate_limits,
     estimate_input_and_output_tokens,
@@ -5611,6 +5612,68 @@ async def test_tag_object_tpm_limit_enforced_v3(monkeypatch):
         await call(["cell-1"])
     assert exc_info.value.status_code == 429
     await call([])
+
+
+@pytest.mark.asyncio
+async def test_charging_tag_objects_shares_the_tag_window_with_direct_calls_but_not_the_key_limits(monkeypatch):
+    monkeypatch.setenv("LITELLM_RATE_LIMIT_WINDOW_SIZE", "60")
+    _request_stash.set(None)
+    resolver, _ = _static_tag_limits(
+        {"cell-1": TagRateLimit(rpm_limit=2, tpm_limit=None), "cell-3": TagRateLimit(rpm_limit=10, tpm_limit=None)}
+    )
+    local_cache = DualCache()
+    handler = _PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(local_cache),
+        tag_rate_limit_resolver=resolver,
+    )
+    batch_key: Final = UserAPIKeyAuth(api_key=hash_token("sk-batch-rows"), rpm_limit=1)
+
+    await handler.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-direct")),
+        cache=local_cache,
+        data={"model": "gpt-3.5-turbo", "metadata": {"tags": ["cell-1"]}},
+        call_type="",
+    )
+    await charge_tag_object_limits(handler, batch_key, ["cell-1"], "gpt-3.5-turbo")
+    await charge_tag_object_limits(handler, batch_key, ["cell-3"], "gpt-3.5-turbo")
+    with pytest.raises(ProxyRateLimitError) as refused:
+        await charge_tag_object_limits(handler, batch_key, ["cell-3", "cell-1"], "gpt-3.5-turbo")
+
+    assert refused.value.status_code == 429
+    assert "Rate limit exceeded for tag: cell-1" in str(refused.value.detail)
+
+
+@pytest.mark.parametrize("token_rate_limit_type, settled_tokens", [("output", 5), ("input", 10), ("total", 15)])
+@pytest.mark.asyncio
+async def test_a_tag_object_charge_settles_the_used_tokens_on_its_tpm_limited_tags_only(
+    monkeypatch, token_rate_limit_type, settled_tokens
+):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.config_resolvers.settings_store import SettingsStore
+
+    settings: Final = SettingsStore("general_settings")
+    settings.load_yaml({"token_rate_limit_type": token_rate_limit_type})
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    monkeypatch.setenv("LITELLM_RATE_LIMIT_WINDOW_SIZE", "60")
+    _request_stash.set(None)
+    resolver, _ = _static_tag_limits(
+        {
+            "tpm-tag": TagRateLimit(rpm_limit=None, tpm_limit=100),
+            "rpm-tag": TagRateLimit(rpm_limit=5, tpm_limit=None),
+        }
+    )
+    handler = _PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), tag_rate_limit_resolver=resolver
+    )
+
+    settle: Final = await charge_tag_object_limits(
+        handler, UserAPIKeyAuth(api_key=hash_token("sk-batch-tokens")), ["tpm-tag", "rpm-tag"], "gpt-3.5-turbo"
+    )
+    tpm_tag_before: Final = _tokens_counted(handler, "tag", "tpm-tag")
+    await settle(Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15))
+
+    assert _tokens_counted(handler, "tag", "tpm-tag") - tpm_tag_before == settled_tokens
+    assert _tokens_counted(handler, "tag", "rpm-tag") == 0
 
 
 # --------------------------------------------------------------------------

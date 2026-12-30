@@ -453,6 +453,51 @@ mod tests {
     }
 
     #[rstest]
+    fn tag_objects_select_only_the_limits_set_on_the_requests_tags() {
+        let Value::Object(auth) =
+            json!({"api_key": "k", "team_id": "t", "rpm_limit": 5, "tpm_limit": 50})
+        else {
+            unreachable!("the auth facts are an object")
+        };
+        let metadata = AuthMetadata {
+            key_tag_rpm_limit: json!({"a": 3}),
+            ..AuthMetadata::default()
+        };
+        let lookups = Lookups {
+            candidates: vec!["m".to_owned()],
+            tag_limits: vec![
+                (json!("a"), json!(2), json!(null)),
+                (json!("b"), json!(null), json!(20)),
+                (json!("unsent"), json!(1), json!(1)),
+            ],
+            ..Lookups::default()
+        };
+        let built = Request {
+            auth: &auth,
+            rpm_limit_type: None,
+            tpm_limit_type: None,
+            metadata: &metadata,
+            lookups: &lookups,
+            request: &crate::builder::RequestFacts {
+                tags: vec![json!("a"), json!("b"), json!("no-limit"), json!("a")],
+                ..crate::builder::RequestFacts::default()
+            },
+            requested_model: Some("m"),
+            window_size: 60,
+        }
+        .select(&Selection::TagObjects)
+        .unwrap();
+        let tag = |value: &str, requests: Value, tokens: Value| {
+            json!({"key": "tag", "value": value, "rate_limit": {
+                "requests_per_unit": requests, "tokens_per_unit": tokens, "window_size": 60}})
+        };
+        assert_eq!(
+            built,
+            vec![tag("a", json!(2), json!(null)), tag("b", json!(null), json!(20))]
+        );
+    }
+
+    #[rstest]
     fn the_skill_hub_budget_is_ten_a_minute() {
         assert_eq!(
             skill_hub_publish_descriptor("h"),

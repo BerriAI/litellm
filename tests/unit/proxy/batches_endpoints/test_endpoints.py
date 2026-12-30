@@ -336,6 +336,30 @@ def executed_runner():
         yield runner, factory
 
 
+async def test_executed_batch_rows_charge_their_tags_to_the_proxys_registered_rate_limiter():
+    from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook, TagRateLimit
+    from litellm.proxy.utils import InternalUsageCache
+
+    async def resolve(tag_names):
+        return {name: TagRateLimit(rpm_limit=1, tpm_limit=None) for name in tag_names if name == "limited"}
+
+    limiter: Final = ParallelRequestLimiterHook(
+        internal_usage_cache=InternalUsageCache(DualCache()), tag_rate_limit_resolver=resolve
+    )
+    proxy_logging: Final = MagicMock(spec=ProxyLogging)
+    proxy_logging.get_proxy_hook.side_effect = lambda name: limiter if name == "parallel_request_limiter" else None
+    charge: Final = endpoints._tag_rate_limit(proxy_logging)
+    user: Final = UserAPIKeyAuth(api_key="sk-executed-batch-rows")
+
+    await charge(("limited",), user, "batch-model")
+    await charge((), user, "batch-model")
+    with pytest.raises(ProxyRateLimitError) as refused:
+        await charge(("limited",), user, "batch-model")
+
+    assert refused.value.status_code == 429
+
+
 def _managed_input_file_id(model: str) -> str:
     unified = SpecialEnums.LITELLM_MANAGED_FILE_COMPLETE_STR.value.format(
         "application/jsonl", "managed-id", model, "file-id", "file-model-id"
