@@ -25,7 +25,7 @@ from litellm._logging import print_verbose, verbose_logger
 from litellm.constants import SEMANTIC_CACHE_EMBEDDING_TIMEOUT_SECONDS
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
-    get_semantic_cache_prompt_from_messages,
+    get_semantic_cache_prompt,
 )
 from litellm.types.semantic_cache import semantic_similarity_override
 from litellm.types.utils import EmbeddingResponse
@@ -313,83 +313,6 @@ class RedisSemanticCache(BaseCache):
             ttl = int(ttl)
         return ttl
 
-    @classmethod
-    def _get_prompt_from_kwargs(cls, **kwargs) -> str | None:
-        """
-        Extract a semantic-cache prompt from chat or Responses API request kwargs.
-        """
-        messages: Final = kwargs.get("messages")
-        if messages:
-            return get_semantic_cache_prompt_from_messages(messages)
-
-        if "input" not in kwargs:
-            return None
-
-        prompt_parts: Final[list[str]] = []
-        cls._collect_responses_input_text(kwargs.get("input"), prompt_parts)
-        prompt: Final = "\n".join(prompt_parts).strip()
-        return prompt or None
-
-    @classmethod
-    def _collect_responses_input_text(cls, value: object, prompt_parts: list[str]) -> None:  # noqa: C901  # one branch per Responses input shape
-        value = cls._coerce_response_input_value(value)
-        if value is None:
-            return
-
-        if isinstance(value, str):
-            stripped_value: Final = value.strip()
-            if stripped_value:
-                prompt_parts.append(stripped_value)
-            return
-
-        if isinstance(value, (list, tuple)):
-            for item in value:
-                cls._collect_responses_input_text(item, prompt_parts)
-            return
-
-        if isinstance(value, dict):
-            content = value.get("content")
-            if content is not None:
-                cls._collect_responses_input_text(content, prompt_parts)
-                return
-
-            output = value.get("output")
-            if isinstance(output, list):
-                cls._collect_responses_input_text(output, prompt_parts)
-                return
-
-            for text_key in ("text", "output", "input_text", "output_text"):
-                text_value = value.get(text_key)
-                if isinstance(text_value, str):
-                    stripped_text = text_value.strip()
-                    if stripped_text:
-                        prompt_parts.append(stripped_text)
-                        return
-            return
-
-        attribute_content: Final[object] = getattr(value, "content", None)
-        if attribute_content is not None:
-            cls._collect_responses_input_text(attribute_content, prompt_parts)
-            return
-
-        for text_key in ("text", "output", "input_text", "output_text"):
-            text_value = getattr(value, text_key, None)
-            if isinstance(text_value, str):
-                stripped_text = text_value.strip()
-                if stripped_text:
-                    prompt_parts.append(stripped_text)
-                    return
-
-    @staticmethod
-    def _coerce_response_input_value(value: object) -> object:
-        model_dump: Final = getattr(value, "model_dump", None)
-        if callable(model_dump):
-            return model_dump()
-        dict_method: Final = getattr(value, "dict", None)
-        if callable(dict_method):
-            return dict_method()
-        return value
-
     def _embedding_input(self, prompt: str, router: "Router | None") -> str:
         return truncate_embedding_input(
             prompt,
@@ -480,7 +403,7 @@ class RedisSemanticCache(BaseCache):
 
         value_str: str | None = None
         try:
-            prompt: Final = self._get_prompt_from_kwargs(**kwargs)
+            prompt: Final = get_semantic_cache_prompt(kwargs)
             if prompt is None:
                 print_verbose("No prompt provided for semantic caching")
                 return
@@ -517,7 +440,7 @@ class RedisSemanticCache(BaseCache):
         print_verbose(f"Redis semantic-cache get_cache, kwargs: {kwargs}")
 
         try:
-            prompt: Final = self._get_prompt_from_kwargs(**kwargs)
+            prompt: Final = get_semantic_cache_prompt(kwargs)
             if prompt is None or self._redisvl_refusal is not None:
                 print_verbose(self._redisvl_refusal or "No prompt provided for semantic cache lookup")
                 kwargs.setdefault("metadata", {})["semantic-similarity"] = 0.0
@@ -632,7 +555,7 @@ class RedisSemanticCache(BaseCache):
         print_verbose(f"Async Redis semantic-cache set_cache, kwargs: {kwargs}")
 
         try:
-            prompt: Final = self._get_prompt_from_kwargs(**kwargs)
+            prompt: Final = get_semantic_cache_prompt(kwargs)
             if prompt is None:
                 print_verbose("No prompt provided for semantic caching")
                 return
@@ -674,7 +597,7 @@ class RedisSemanticCache(BaseCache):
         print_verbose(f"Async Redis semantic-cache get_cache, kwargs: {kwargs}")
 
         try:
-            prompt: Final = self._get_prompt_from_kwargs(**kwargs)
+            prompt: Final = get_semantic_cache_prompt(kwargs)
             if prompt is None or self._redisvl_refusal is not None:
                 print_verbose(self._redisvl_refusal or "No prompt provided for semantic cache lookup")
                 kwargs.setdefault("metadata", {})["semantic-similarity"] = 0.0

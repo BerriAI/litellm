@@ -1,10 +1,17 @@
+import asyncio
 import json
 import sys
 import types
+import uuid
+from collections.abc import Iterator
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+import respx
+
+import litellm
 
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
@@ -1088,3 +1095,201 @@ async def test_qdrant_entries_are_stored_as_json_so_a_large_hit_is_not_parsed_as
     assert json.loads(stored) == entry
     assert cache._get_cache_logic(stored) == entry
     assert cache._get_cache_logic(str(entry)) == entry, "an entry an older proxy wrote must still be a hit"
+
+
+_QDRANT_COLLECTION_URL: Final = "http://qdrant.test/collections/replies"
+_RESPONSES_REPLY: Final = {
+    "id": "resp_upstream",
+    "object": "response",
+    "created_at": 1,
+    "status": "completed",
+    "model": "gpt-4o-mini",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_upstream",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "hello", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+}
+_CHAT_REPLY: Final = {
+    "id": "chatcmpl-upstream",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "gpt-4o-mini",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+}
+
+
+def _stored_points(points_route: respx.Route) -> Iterator[dict[str, object]]:
+    for call in points_route.calls:
+        yield from json.loads(call.request.content)["points"]
+
+
+def _serve_fake_qdrant(respx_mock: respx.MockRouter) -> None:
+    respx_mock.get(f"{_QDRANT_COLLECTION_URL}/exists").mock(
+        return_value=httpx.Response(200, json={"result": {"exists": True}})
+    )
+    respx_mock.get(_QDRANT_COLLECTION_URL).mock(return_value=httpx.Response(200, json={"result": {}}))
+    respx_mock.put(f"{_QDRANT_COLLECTION_URL}/index").mock(return_value=httpx.Response(200, json={"result": {}}))
+    points_route: Final = respx_mock.put(f"{_QDRANT_COLLECTION_URL}/points").mock(
+        return_value=httpx.Response(200, json={"result": {}})
+    )
+
+    def search(request: httpx.Request) -> httpx.Response:
+        key: Final = json.loads(request.content)["filter"]["must"][0]["match"]["value"]
+        matches: Final = [p for p in _stored_points(points_route) if p["payload"]["litellm_cache_key"] == key]
+        return httpx.Response(200, json={"result": [{"score": 1.0, "payload": p["payload"]} for p in matches[-1:]]})
+
+    respx_mock.post(f"{_QDRANT_COLLECTION_URL}/points/search").mock(side_effect=search)
+
+
+def _embedded_inputs(embeddings_route: respx.Route) -> list[object]:
+    return [json.loads(call.request.content)["input"] for call in embeddings_route.calls]
+
+
+@pytest.fixture
+def qdrant_semantic_cache(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter) -> respx.Route:
+    from litellm.caching.caching import Cache
+    from litellm.caching.llm_caching_handler import LLMClientCache
+    from litellm.types.caching import LiteLLMCacheType
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    proxy_server: Final = types.ModuleType("litellm.proxy.proxy_server")
+    proxy_server.llm_router = None
+    proxy_server.llm_model_list = None
+    monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", proxy_server)
+    _serve_fake_qdrant(respx_mock)
+    monkeypatch.setattr(
+        litellm,
+        "cache",
+        Cache(
+            type=LiteLLMCacheType.QDRANT_SEMANTIC,
+            qdrant_api_base="http://qdrant.test",
+            qdrant_collection_name="replies",
+            similarity_threshold=0.8,
+            qdrant_semantic_cache_embedding_model="openai/text-embedding-3-small",
+        ),
+    )
+    return respx_mock.post("https://api.openai.com/v1/embeddings").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+                "model": "text-embedding-3-small",
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            },
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", (True, False), ids=("async", "sync"))
+async def test_a_repeated_responses_call_is_served_from_the_qdrant_semantic_cache(
+    use_async: bool, qdrant_semantic_cache: respx.Route, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+
+    responses_route: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_RESPONSES_REPLY)
+    )
+    prompt: Final = f"what is the tallest mountain in Japan {uuid.uuid4()}"
+
+    async def responses_id() -> str:
+        reply: Final = (
+            await litellm.aresponses(model="openai/gpt-4o-mini", input=prompt)
+            if use_async
+            else litellm.responses(model="openai/gpt-4o-mini", input=prompt)
+        )
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        assert [part.text for item in reply.output for part in item.content] == ["hello"]
+        return reply.id
+
+    first: Final = await responses_id()
+    repeated: Final = await responses_id()
+
+    assert repeated == first
+    assert responses_route.call_count == 1
+    assert _embedded_inputs(qdrant_semantic_cache) == [prompt, prompt, prompt]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chat_first", (True, False), ids=("chat-first", "responses-first"))
+async def test_chat_and_responses_calls_with_the_same_prompt_each_get_their_own_answer_from_the_qdrant_semantic_cache(
+    chat_first: bool, qdrant_semantic_cache: respx.Route, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+
+    chat_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_REPLY)
+    )
+    responses_route: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_RESPONSES_REPLY)
+    )
+    prompt: Final = f"what is the longest river in France {uuid.uuid4()}"
+
+    async def chat_id() -> str:
+        reply: Final = await litellm.acompletion(
+            model="openai/gpt-4o-mini", messages=[{"role": "user", "content": prompt}]
+        )
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        assert reply.choices[0].message.content == "hello"
+        return reply.id
+
+    async def responses_id() -> str:
+        reply: Final = await litellm.aresponses(model="openai/gpt-4o-mini", input=prompt)
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        assert reply.object == "response"
+        return reply.id
+
+    calls: Final = (chat_id, responses_id) if chat_first else (responses_id, chat_id)
+    first_round: Final = [await call() for call in calls]
+    repeated_round: Final = [await call() for call in calls]
+
+    assert repeated_round == first_round
+    assert (chat_route.call_count, responses_route.call_count) == (1, 1)
+
+
+def _embedding_of_input_length(request: httpx.Request) -> httpx.Response:
+    text: Final = json.loads(request.content)["input"]
+    return httpx.Response(
+        200,
+        json={
+            "object": "list",
+            "data": [{"object": "embedding", "index": 0, "embedding": [float(len(str(text))), 0.5]}],
+            "model": "text-embedding-3-small",
+            "usage": {"prompt_tokens": 1, "total_tokens": 1},
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", (True, False), ids=("async", "sync"))
+async def test_embedding_calls_never_read_or_write_the_qdrant_semantic_cache(
+    use_async: bool, qdrant_semantic_cache: respx.Route
+) -> None:
+    from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+
+    qdrant_semantic_cache.mock(side_effect=_embedding_of_input_length)
+
+    async def embed(text: str) -> object:
+        reply: Final = (
+            await litellm.aembedding(model="openai/text-embedding-3-small", input=text)
+            if use_async
+            else litellm.embedding(model="openai/text-embedding-3-small", input=text)
+        )
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        return reply.data[0]["embedding"]
+
+    first: Final = await embed("cats are great")
+    similar: Final = await embed("cats are great and fluffy")
+
+    assert (first, similar) == ([14.0, 0.5], [25.0, 0.5])
+    assert _embedded_inputs(qdrant_semantic_cache) == ["cats are great", "cats are great and fluffy"]

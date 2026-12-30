@@ -32,7 +32,7 @@ from litellm.litellm_core_utils.core_helpers import (
     subscript,
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
-    get_semantic_cache_prompt_from_messages,
+    get_semantic_cache_prompt,
 )
 from litellm.types.semantic_cache import semantic_similarity_override
 from litellm.types.utils import EmbeddingResponse
@@ -301,9 +301,10 @@ class QdrantSemanticCache(BaseCache):
         print_verbose(f"qdrant semantic-cache set_cache, kwargs: {kwargs}")
         from litellm._uuid import uuid
 
-        # get the prompt
-        messages: Final = kwargs["messages"]
-        prompt: Final = get_semantic_cache_prompt_from_messages(messages)
+        prompt: Final = get_semantic_cache_prompt(kwargs)
+        if prompt is None:
+            print_verbose("No prompt provided for semantic caching")
+            return
 
         # create an embedding for prompt
         embedding_response: Final = self._get_embedding(prompt, metadata=kwargs.get("metadata"))
@@ -334,9 +335,11 @@ class QdrantSemanticCache(BaseCache):
     def get_cache(self, key: str, *, cache: object = None, **kwargs):
         print_verbose(f"sync qdrant semantic-cache get_cache, kwargs: {kwargs}")
 
-        # get the messages
-        messages: Final = kwargs["messages"]
-        prompt: Final = get_semantic_cache_prompt_from_messages(messages)
+        prompt: Final = get_semantic_cache_prompt(kwargs)
+        if prompt is None:
+            print_verbose("No prompt provided for semantic cache lookup")
+            kwargs.setdefault("metadata", {})["semantic-similarity"] = 0.0
+            return None
 
         # convert to embedding
         embedding_response: Final = self._get_embedding(prompt, metadata=kwargs.get("metadata"))
@@ -409,9 +412,10 @@ class QdrantSemanticCache(BaseCache):
 
         print_verbose(f"async qdrant semantic-cache set_cache, kwargs: {kwargs}")
 
-        # get the prompt
-        messages: Final = kwargs["messages"]
-        prompt: Final = get_semantic_cache_prompt_from_messages(messages)
+        prompt: Final = get_semantic_cache_prompt(kwargs)
+        if prompt is None:
+            print_verbose("No prompt provided for semantic caching")
+            return
         embedding_response: Final = await self._get_async_embedding(prompt, metadata=kwargs.get("metadata"))
 
         # get the embedding
@@ -441,9 +445,11 @@ class QdrantSemanticCache(BaseCache):
     async def async_get_cache(self, key: str, *, cache: object = None, **kwargs):
         print_verbose(f"async qdrant semantic-cache get_cache, kwargs: {kwargs}")
 
-        # get the messages
-        messages: Final = kwargs["messages"]
-        prompt: Final = get_semantic_cache_prompt_from_messages(messages)
+        prompt: Final = get_semantic_cache_prompt(kwargs)
+        if prompt is None:
+            print_verbose("No prompt provided for semantic cache lookup")
+            kwargs.setdefault("metadata", {})["semantic-similarity"] = 0.0
+            return None
 
         embedding_response: Final = await self._get_async_embedding(prompt, metadata=kwargs.get("metadata"))
 

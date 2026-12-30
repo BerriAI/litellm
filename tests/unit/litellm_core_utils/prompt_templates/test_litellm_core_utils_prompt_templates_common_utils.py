@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     add_system_prompt_to_messages,
     defs_unpacked,
     get_content_from_model_response,
+    get_semantic_cache_prompt,
     get_semantic_cache_prompt_from_messages,
     get_str_from_messages,
     handle_any_messages_to_chat_completion_str_messages_conversion,
@@ -1057,6 +1058,88 @@ def test_get_semantic_cache_prompt_from_messages_matches_get_str_from_messages_w
     messages: list[dict[str, object]],
 ) -> None:
     assert get_semantic_cache_prompt_from_messages(messages) == get_str_from_messages(messages)
+
+
+def test_get_semantic_cache_prompt_reads_function_call_output_blocks() -> None:
+    prompt: Final = get_semantic_cache_prompt(
+        {
+            "input": [
+                {"role": "user", "content": "update the config"},
+                {"type": "function_call", "call_id": "c1", "name": "write_file", "arguments": '{"path": "a"}'},
+                {"type": "function_call_output", "call_id": "c1", "output": [{"type": "input_text", "text": "wrote a"}]},
+            ]
+        }
+    )
+
+    assert prompt == "update the config\nwrote a"
+
+
+def test_get_semantic_cache_prompt_prefers_messages() -> None:
+    request: Final = {"messages": [{"content": "message prompt"}], "input": "responses prompt"}
+
+    assert get_semantic_cache_prompt(request) == "message prompt"
+
+
+def test_get_semantic_cache_prompt_reads_message_objects() -> None:
+    from litellm.types.utils import Message
+
+    request: Final = {"messages": [Message(role="user", content="object message prompt")]}
+
+    assert get_semantic_cache_prompt(request) == "object message prompt"
+
+
+def test_get_semantic_cache_prompt_reads_responses_input_when_messages_are_empty() -> None:
+    assert get_semantic_cache_prompt({"messages": [], "input": "responses prompt"}) == "responses prompt"
+
+
+def test_get_semantic_cache_prompt_handles_model_objects() -> None:
+    class ModelDumpInput:
+        def model_dump(self) -> dict[str, object]:
+            return {"content": [{"text": "model dump prompt"}]}
+
+    class DictInput:
+        def dict(self) -> dict[str, object]:
+            return {"content": [{"output_text": "dict prompt"}]}
+
+    prompt: Final = get_semantic_cache_prompt(
+        {
+            "input": [
+                ModelDumpInput(),
+                DictInput(),
+                {"content": [{"input_text": "inline prompt"}]},
+                {"content": [{"type": "input_image", "image_url": "https://example.com"}]},
+            ]
+        }
+    )
+
+    assert prompt == "model dump prompt\ndict prompt\ninline prompt"
+
+
+@pytest.mark.parametrize(
+    "responses_input",
+    (None, "   ", [{"type": "input_image", "image_url": "https://example.com"}]),
+)
+def test_get_semantic_cache_prompt_returns_none_without_text(responses_input: object) -> None:
+    assert get_semantic_cache_prompt({"input": responses_input}) is None
+
+
+def test_get_semantic_cache_prompt_skips_blank_dict_text_keys() -> None:
+    assert get_semantic_cache_prompt({"input": {"text": "   ", "input_text": "fallback prompt"}}) == "fallback prompt"
+
+
+def test_get_semantic_cache_prompt_skips_blank_object_text_keys() -> None:
+    class ResponseInput:
+        text = "   "
+        input_text = "fallback prompt"
+
+    assert get_semantic_cache_prompt({"input": ResponseInput()}) == "fallback prompt"
+
+
+def test_get_semantic_cache_prompt_handles_object_content() -> None:
+    class ResponseInput:
+        content = [{"text": "object content prompt"}]
+
+    assert get_semantic_cache_prompt({"input": ResponseInput()}) == "object content prompt"
 
 
 def test_get_str_from_messages_keeps_the_text_a_fallback_block_carries_like_a_text_block() -> None:
