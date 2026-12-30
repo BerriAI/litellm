@@ -499,9 +499,11 @@ _AWS_CREDENTIAL_READING_PROVIDERS: Final[frozenset[str]] = frozenset(
         LlmProviders.STRANDS_DECIDER.value,
     )
 )
-_AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS: Final = _AWS_CREDENTIAL_READING_PROVIDERS | frozenset(
-    (LlmProviders.AUTO_ROUTER.value,)
+_REQUEST_FORWARDING_PROVIDERS: Final[frozenset[str]] = frozenset((LlmProviders.AUTO_ROUTER.value,))
+_AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS: Final = (
+    _AWS_CREDENTIAL_READING_PROVIDERS | _REQUEST_FORWARDING_PROVIDERS
 )
+_VERTEX_TARGET_READING_OR_FORWARDING_PROVIDERS: Final = _VERTEX_TARGET_READING_PROVIDERS | _REQUEST_FORWARDING_PROVIDERS
 
 
 def _is_prompt_management_prefix(prefix: str) -> bool:
@@ -697,7 +699,9 @@ _TRANSCRIPTION_SESSION_ROUTES: Final[frozenset[str]] = frozenset(
 _TRANSCRIPTION_SESSION_FIELDS: Final[frozenset[str]] = frozenset(("client_secret",))
 _TOKEN_INTROSPECTION_ROUTE: Final = "/introspect"
 _RAG_INGEST_ROUTES: Final[frozenset[str]] = frozenset(("/v1/rag/ingest", "/rag/ingest"))
-_AWS_CREDENTIAL_AND_REGION_FIELDS: Final = frozenset(AWS_CREDENTIAL_AND_REGION_PARAMS)
+_ORDERED_VERTEX_TARGET_PARAMS: Final[tuple[str, ...]] = tuple(sorted(VERTEX_TARGET_PARAMS))
+_PINNED_PARAMS: Final[tuple[str, ...]] = (*AWS_CREDENTIAL_AND_REGION_PARAMS, *_ORDERED_VERTEX_TARGET_PARAMS)
+_PINNED_FIELDS: Final = frozenset(_PINNED_PARAMS)
 _RAG_INGEST_VECTOR_STORE_FIELDS: Final[frozenset[str]] = frozenset(("aws_region_name",))
 STORED_CREDENTIAL_PARAM: Final = "litellm_credential_name"
 _BANNED_PARAMS_ALLOWED_IN_METADATA: Final[frozenset[str]] = VERTEX_TARGET_PARAMS | frozenset(
@@ -1076,7 +1080,9 @@ def _resolve_opt_in_groups(
     return _OptInGroups(
         every=every,
         vertex_target=tuple(
-            group for group in every if _model_group_reads(_VERTEX_TARGET_READING_PROVIDERS, group, llm_router, team_id)
+            group
+            for group in dict.fromkeys((*every, *served))
+            if _model_group_reads(_VERTEX_TARGET_READING_OR_FORWARDING_PROVIDERS, group, llm_router, team_id)
         ),
         aws=tuple(group for group in served if _model_group_reads_aws(group, llm_router, team_id, unresolved))
         if aws_fields_reach_provider
@@ -1796,12 +1802,13 @@ def _mappings_in(value: object) -> tuple[Mapping[str, object], ...]:
     return tuple(mapping for entry in entries if (mapping := _coerce_metadata_to_dict(entry)) is not None)
 
 
-def carries_aws_credential_or_region(request_body: Mapping[str, object]) -> bool:
+def carries_pinned_field(request_body: Mapping[str, object], route: str | None = None) -> bool:
+    root: Final = _without_route_named_vertex_target(request_body, route)
     fallback_targets: Final = tuple(
-        target for target in iter_request_fallback_targets(request_body) if isinstance(target, Mapping)
+        target for target in iter_request_fallback_targets(root) if isinstance(target, Mapping)
     )
-    bodies: Final = (request_body, *_nested_configs(request_body), *fallback_targets)
-    return any(not _AWS_CREDENTIAL_AND_REGION_FIELDS.isdisjoint(body) for body in bodies)
+    bodies: Final = (root, *_nested_configs(root), *fallback_targets)
+    return any(not _PINNED_FIELDS.isdisjoint(body) for body in bodies)
 
 
 def _iter_carried_aws_fields(request_body: Mapping[str, object]) -> Iterator[tuple[str, object]]:
@@ -1854,36 +1861,49 @@ def _deployment_opt_ins(deployment_params: Mapping[str, object]) -> _ClientsideA
         return None
 
 
-def _unopted_aws_fields(body: Mapping[str, object], opt_ins: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS) -> frozenset[str]:
-    return frozenset(
-        param
-        for param in AWS_CREDENTIAL_AND_REGION_PARAMS
-        if param in body and not _is_param_allowed(param, body[param], opt_ins)
+def _pinned_params_read_by(provider: str | None) -> tuple[str, ...]:
+    reads_aws: Final = provider is None or provider in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
+    reads_vertex: Final = provider is None or provider in _VERTEX_TARGET_READING_OR_FORWARDING_PROVIDERS
+    return (
+        *(AWS_CREDENTIAL_AND_REGION_PARAMS if reads_aws else ()),
+        *(_ORDERED_VERTEX_TARGET_PARAMS if reads_vertex else ()),
     )
 
 
-def _iter_aws_field_paths(request_body: Mapping[str, object]) -> Iterator[str]:
-    yield from (param for param in AWS_CREDENTIAL_AND_REGION_PARAMS if param in request_body)
+def _unopted_fields(
+    body: Mapping[str, object], params: tuple[str, ...], opt_ins: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS
+) -> frozenset[str]:
+    return frozenset(param for param in params if param in body and not _is_param_allowed(param, body[param], opt_ins))
+
+
+def _iter_pinned_field_paths(request_body: Mapping[str, object]) -> Iterator[str]:
+    yield from (param for param in _PINNED_PARAMS if param in request_body)
     for key in _NESTED_CONFIG_KEYS:
         nested = _coerce_metadata_to_dict(request_body.get(key))
         if nested is not None:
-            yield from (f"{key}.{param}" for param in AWS_CREDENTIAL_AND_REGION_PARAMS if param in nested)
+            yield from (f"{key}.{param}" for param in _PINNED_PARAMS if param in nested)
 
 
-def caller_aws_field_paths(request_body: Mapping[str, object]) -> tuple[str, ...]:
-    return tuple(_iter_aws_field_paths(request_body))
+def caller_pinned_field_paths(request_body: Mapping[str, object], route: str | None) -> tuple[str, ...]:
+    return tuple(_iter_pinned_field_paths(_without_route_named_vertex_target(request_body, route)))
 
 
 def _caller_sent(path: str, caller_paths: frozenset[str] | None) -> bool:
     return caller_paths is None or path in caller_paths
 
 
-def _nested_without_unopted_aws_fields(
-    key: str, value: object, opt_ins: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS, caller_paths: frozenset[str] | None
+def _nested_without_unopted_pinned_fields(
+    key: str,
+    value: object,
+    params: tuple[str, ...],
+    opt_ins: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS,
+    caller_paths: frozenset[str] | None,
 ) -> Mapping[str, object] | None:
     body: Final = _coerce_metadata_to_dict(value)
     unopted: Final = (
-        frozenset(param for param in _unopted_aws_fields(body, opt_ins) if _caller_sent(f"{key}.{param}", caller_paths))
+        frozenset(
+            param for param in _unopted_fields(body, params, opt_ins) if _caller_sent(f"{key}.{param}", caller_paths)
+        )
         if body is not None
         else frozenset[str]()
     )
@@ -1892,28 +1912,27 @@ def _nested_without_unopted_aws_fields(
     return MappingProxyType({name: item for name, item in body.items() if name not in unopted})
 
 
-def without_unopted_aws_fields(
+def without_unopted_pinned_fields(
     request: Mapping[str, object],
     deployment_params: Mapping[str, object],
     general_settings: Mapping[str, object],
     caller_paths: frozenset[str] | None,
 ) -> Mapping[str, object]:
-    provider: Final = _deployment_provider(deployment_params)
-    if general_settings.get("allow_client_side_credentials") is True or (
-        provider is not None and provider not in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
-    ):
+    params: Final = _pinned_params_read_by(_deployment_provider(deployment_params))
+    if general_settings.get("allow_client_side_credentials") is True or not params:
         return request
     declared: Final = _deployment_opt_ins(deployment_params)
     opt_ins: Final = (
         [*(declared or ()), "aws_region_name"] if _leaves_aws_region_to_caller(deployment_params) else declared
     )
     unopted: Final = frozenset(
-        param for param in _unopted_aws_fields(request, opt_ins) if _caller_sent(param, caller_paths)
+        param for param in _unopted_fields(request, params, opt_ins) if _caller_sent(param, caller_paths)
     )
     nested: Final = {
         key: stripped
         for key in _NESTED_CONFIG_KEYS
-        if (stripped := _nested_without_unopted_aws_fields(key, request.get(key), opt_ins, caller_paths)) is not None
+        if (stripped := _nested_without_unopted_pinned_fields(key, request.get(key), params, opt_ins, caller_paths))
+        is not None
     }
     if not unopted and not nested:
         return request

@@ -1688,7 +1688,7 @@ def _proxy_caller_metadata() -> dict[str, object]:
             "pinned",
             _proxy_caller_metadata(),
             {},
-            {"caller_aws_fields": ("aws_region_name",)},
+            {"caller_pinned_fields": ("aws_region_name",)},
             "bedrock-runtime.us-east-1.amazonaws.com",
             id="proxy-pinned-caller-region",
         ),
@@ -1696,7 +1696,7 @@ def _proxy_caller_metadata() -> dict[str, object]:
             "pinned",
             _proxy_caller_metadata(),
             {},
-            {"caller_aws_fields": ()},
+            {"caller_pinned_fields": ()},
             "bedrock-runtime.us-west-2.amazonaws.com",
             id="proxy-pinned-admin-set-region",
         ),
@@ -1721,7 +1721,7 @@ def _proxy_caller_metadata() -> dict[str, object]:
             "router-opted-in",
             _proxy_caller_metadata(),
             {},
-            {"caller_aws_fields": ("aws_region_name",)},
+            {"caller_pinned_fields": ("aws_region_name",)},
             "bedrock-runtime.us-east-1.amazonaws.com",
             id="proxy-opted-in-strategy-router-to-pinned-tier",
         ),
@@ -3036,3 +3036,126 @@ def test_default_fallbacks_survive_a_fallbacks_settings_update(
     )
 
     assert _fallback_answer_and_wildcards(router) == (f"{expected_model} answer", [{"*": [expected_model]}])
+
+
+def _pinned_and_project_opted_in_vertex_router() -> Router:
+    from tests.integration._support.vertex import service_account_json
+
+    params: Final = {
+        "model": "vertex_ai/gemini-4-neon",
+        "vertex_credentials": service_account_json("configured-project", "https://oauth2.test"),
+        "vertex_project": "configured-project",
+        "vertex_location": "us-central1",
+    }
+    return Router(
+        model_list=[
+            {"model_name": "pinned", "litellm_params": dict(params)},
+            {
+                "model_name": "project-opted-in",
+                "litellm_params": {**params, "configurable_clientside_auth_params": ["vertex_project"]},
+            },
+            {
+                "model_name": "router-opted-in",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router/router-opted-in",
+                    "complexity_router_default_model": "pinned",
+                    "complexity_router_config": {"tiers": {"SIMPLE": "pinned", "MEDIUM": "pinned"}},
+                    "configurable_clientside_auth_params": ["vertex_project"],
+                },
+            },
+            {"model_name": "openai-down", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "configured"}},
+        ],
+        fallbacks=[{"openai-down": ["pinned"]}],
+        num_retries=0,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "metadata", "general_settings", "proxy_server_request", "expected_project"),
+    (
+        pytest.param("pinned", _proxy_caller_metadata(), {}, None, "configured-project", id="proxy-pinned"),
+        pytest.param(
+            "pinned",
+            _proxy_caller_metadata(),
+            {},
+            {"caller_pinned_fields": ("vertex_project",)},
+            "configured-project",
+            id="proxy-pinned-caller-project",
+        ),
+        pytest.param(
+            "pinned",
+            _proxy_caller_metadata(),
+            {},
+            {"caller_pinned_fields": ()},
+            "caller-project",
+            id="proxy-pinned-admin-set-project",
+        ),
+        pytest.param(
+            "openai-down",
+            _proxy_caller_metadata(),
+            {},
+            {"caller_pinned_fields": ("vertex_project",)},
+            "configured-project",
+            id="proxy-fallback-to-pinned",
+        ),
+        pytest.param("project-opted-in", _proxy_caller_metadata(), {}, None, "caller-project", id="proxy-opted-in"),
+        pytest.param(
+            "pinned",
+            _proxy_caller_metadata(),
+            {"allow_client_side_credentials": True},
+            None,
+            "caller-project",
+            id="proxy-allows-client-side-credentials",
+        ),
+        pytest.param("pinned", {}, {}, None, "caller-project", id="sdk-caller"),
+        pytest.param(
+            "router-opted-in",
+            _proxy_caller_metadata(),
+            {},
+            {"caller_pinned_fields": ("vertex_project",)},
+            "configured-project",
+            id="proxy-opted-in-strategy-router-to-pinned-tier",
+        ),
+    ),
+)
+async def test_proxy_caller_vertex_project_reaches_only_a_deployment_that_opts_in(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    metadata: dict[str, object],
+    general_settings: dict[str, object],
+    proxy_server_request: dict[str, object] | None,
+    expected_project: str,
+) -> None:
+    import responses
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", general_settings)
+    router: Final = _pinned_and_project_opted_in_vertex_router()
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as token_endpoint, respx.mock:
+        token_endpoint.add(
+            responses.POST,
+            "https://oauth2.test/_oauth/token",
+            json={"access_token": "configured-token", "token_type": "Bearer", "expires_in": 3600},
+        )
+        respx.post(url__startswith="https://api.openai.com").mock(
+            return_value=httpx.Response(500, json={"error": {"message": "down"}})
+        )
+        vertex: Final = respx.post(url__startswith="https://us-central1-aiplatform.googleapis.com").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "candidates": [{"content": {"role": "model", "parts": [{"text": "hi"}]}, "finishReason": "STOP"}],
+                    "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+                },
+            )
+        )
+        await router.acompletion(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            vertex_project="caller-project",
+            metadata=metadata,
+            **({"proxy_server_request": proxy_server_request} if proxy_server_request is not None else {}),
+        )
+
+    assert f"/projects/{expected_project}/" in str(vertex.calls.last.request.url)

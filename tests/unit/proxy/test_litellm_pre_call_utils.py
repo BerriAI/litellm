@@ -1360,15 +1360,20 @@ async def test_caller_credential_fields_leave_out_a_blank_api_key_or_organizatio
         ({}, ()),
         ({"aws_region_name": "us-west-2", "aws_access_key_id": None}, ("aws_access_key_id", "aws_region_name")),
         ({"extra_body": {"aws_session_token": None}}, ("extra_body.aws_session_token",)),
+        (
+            {"vertex_location": "europe-west4", "aws_region_name": "us-west-2", "vertex_project": "caller-project"},
+            ("aws_region_name", "vertex_location", "vertex_project"),
+        ),
+        ({"extra_body": {"vertex_ai_project": "caller-project"}}, ("extra_body.vertex_ai_project",)),
     ],
-    ids=["no-aws-field", "root-fields", "extra-body-field"],
+    ids=["no-pinned-field", "root-fields", "extra-body-field", "root-vertex-fields", "extra-body-vertex-field"],
 )
-async def test_caller_aws_fields_name_every_aws_field_the_caller_sent(
+async def test_caller_pinned_fields_name_every_aws_and_vertex_field_the_caller_sent(
     sent: dict[str, object], expected: tuple[str, ...]
 ) -> None:
     updated: Final = await _request_data_added_by_the_proxy(sent, {}, {})
 
-    assert updated["proxy_server_request"]["caller_aws_fields"] == expected
+    assert updated["proxy_server_request"]["caller_pinned_fields"] == expected
 
 
 @pytest.mark.asyncio

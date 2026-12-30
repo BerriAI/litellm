@@ -35,7 +35,7 @@ from litellm.proxy.auth.auth_utils import (
     _warn_ip_allowlist_trusts_loopback_forwarders,
     _get_customer_id_from_standard_headers,
     abbreviate_api_key,
-    carries_aws_credential_or_region,
+    carries_pinned_field,
     carries_client_side_overrides,
     check_complete_credentials,
     check_if_request_size_is_safe,
@@ -6556,9 +6556,9 @@ def test_body_aws_field_is_refused_where_the_deployment_does_not_leave_it_to_the
 def test_routing_keeps_the_caller_region_only_for_a_deployment_that_sets_none(
     deployment_params: Mapping[str, str], kept: Mapping[str, str]
 ) -> None:
-    from litellm.proxy.auth.auth_utils import without_unopted_aws_fields
+    from litellm.proxy.auth.auth_utils import without_unopted_pinned_fields
 
-    stripped: Final = without_unopted_aws_fields(
+    stripped: Final = without_unopted_pinned_fields(
         {"aws_region_name": "us-west-2", "aws_access_key_id": "caller-chosen"},
         {"model": "bedrock/us.anthropic.claude-haiku-5-5", **deployment_params},
         {},
@@ -7032,10 +7032,10 @@ def test_a_prompt_managed_deployment_is_judged_by_the_provider_it_wraps(
     ],
     ids=["root", "extra_body", "extra_body_json", "embedding_config", "fallback_target", "override_fallback_target"],
 )
-def test_carries_aws_credential_or_region_finds_every_field_the_body_check_rejects(
+def test_carries_pinned_field_finds_every_field_the_body_check_rejects(
     param: str, placement: Callable[[str], dict[str, object]]
 ) -> None:
-    assert carries_aws_credential_or_region({"model": "no-aws", **placement(param)}) is True
+    assert carries_pinned_field({"model": "no-aws", **placement(param)}) is True
 
 
 @pytest.mark.parametrize(
@@ -7048,8 +7048,8 @@ def test_carries_aws_credential_or_region_finds_every_field_the_body_check_rejec
     ],
     ids=["other_field", "metadata", "litellm_metadata", "fallback_names"],
 )
-def test_carries_aws_credential_or_region_ignores_bodies_without_one(body: dict[str, object]) -> None:
-    assert carries_aws_credential_or_region(body) is False
+def test_carries_pinned_field_ignores_bodies_without_one(body: dict[str, object]) -> None:
+    assert carries_pinned_field(body) is False
 
 
 @pytest.mark.parametrize(
@@ -9236,3 +9236,95 @@ def test_is_request_body_safe_does_not_judge_the_deployment_params_an_admin_stor
         is_request_body_safe(request_body=body, general_settings={}, llm_router=None, model="", route="/model/new")
         is True
     )
+
+
+def _no_vertex_pinned_vertex_and_strategy_router(router_opt_ins: tuple[str, ...] = ()) -> Router:
+    return Router(
+        model_list=[
+            {"model_name": "no-vertex", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "configured"}},
+            {
+                "model_name": "pinned-vertex",
+                "litellm_params": {
+                    "model": "vertex_ai/gemini-4-neon",
+                    "vertex_project": "admin-project",
+                    "vertex_location": "us-central1",
+                },
+            },
+            {
+                "model_name": "smart-router",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router/smart-router",
+                    "complexity_router_default_model": "pinned-vertex",
+                    "complexity_router_config": {"tiers": {"SIMPLE": "pinned-vertex"}},
+                    "configurable_clientside_auth_params": list(router_opt_ins),
+                },
+            },
+        ]
+    )
+
+
+@pytest.mark.parametrize("param", _VERTEX_TARGET_PARAMS)
+@pytest.mark.parametrize(
+    "served_models, is_allowed",
+    [
+        (("no-vertex",), True),
+        (("no-vertex", "pinned-vertex"), False),
+        (("unserved-group",), False),
+    ],
+    ids=["served_by_a_non_vertex_group", "served_by_a_pinned_vertex_group", "served_by_an_unknown_group"],
+)
+def test_after_the_key_lookup_vertex_fields_are_checked_against_every_served_model(
+    param: str, served_models: tuple[str, ...], is_allowed: bool
+) -> None:
+    check: Final = partial(
+        is_request_body_safe,
+        request_body={"model": "no-vertex", param: "caller-chosen"},
+        general_settings={},
+        llm_router=_no_vertex_pinned_vertex_and_strategy_router(),
+        model="no-vertex",
+        served_models=served_models,
+    )
+    if is_allowed:
+        assert check() is True
+        return
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        check()
+
+
+@pytest.mark.parametrize("param", _VERTEX_TARGET_PARAMS)
+def test_a_strategy_router_group_needs_an_opt_in_before_it_forwards_vertex_fields(param: str) -> None:
+    check: Final = partial(
+        is_request_body_safe,
+        request_body={"model": "smart-router", param: "caller-chosen"},
+        general_settings={},
+        model="smart-router",
+    )
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        check(llm_router=_no_vertex_pinned_vertex_and_strategy_router())
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        check(llm_router=_no_vertex_pinned_vertex_and_strategy_router(), served_models=("smart-router",))
+    assert check(llm_router=_no_vertex_pinned_vertex_and_strategy_router((param,))) is True
+
+
+@pytest.mark.parametrize("param", _VERTEX_TARGET_PARAMS)
+@pytest.mark.parametrize(
+    "placement",
+    [
+        lambda param: {param: "caller-chosen"},
+        lambda param: {"extra_body": {param: "caller-chosen"}},
+        lambda param: {"fallbacks": [{"model": "no-vertex", param: "caller-chosen"}]},
+    ],
+    ids=["root", "extra_body", "fallback_target"],
+)
+def test_carries_pinned_field_finds_vertex_target_fields(
+    param: str, placement: Callable[[str], dict[str, object]]
+) -> None:
+    body: Final = {"model": "no-vertex", **placement(param)}
+    assert carries_pinned_field(body, "/v1/chat/completions") is True
+
+
+@pytest.mark.parametrize("route", ["/vertex_ai/live", "/rag/ingest", "/v1/rag/ingest"])
+def test_carries_pinned_field_skips_the_vertex_target_a_route_names_itself(route: str) -> None:
+    body: Final = {"model": "no-vertex", "vertex_project": "caller-project", "vertex_location": "us-central1"}
+    assert carries_pinned_field(body, route) is False
+    assert carries_pinned_field({**body, "aws_region_name": "us-west-2"}, route) is True

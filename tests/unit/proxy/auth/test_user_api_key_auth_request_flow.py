@@ -14174,3 +14174,95 @@ async def test_only_a_proxy_admin_may_name_a_stored_credential_in_a_request_body
         await user_api_key_auth(request=request, api_key="Bearer external-token")
     assert int(rejection.value.code) == 401
     assert "litellm_credential_name is not allowed in request body" in str(rejection.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["vertex_project", "vertex_location"])
+@pytest.mark.parametrize(
+    "key_fields, body_model, is_allowed",
+    [
+        ({}, "no-vertex", True),
+        ({"router_settings": {"fallbacks": [{"no-vertex": ["no-vertex-backup"]}]}}, "no-vertex", True),
+        ({"router_settings": {"fallbacks": [{"no-vertex": ["pinned-vertex"]}]}}, "no-vertex", False),
+        ({"router_settings": {"model_group_alias": {"no-vertex": "pinned-vertex"}}}, "no-vertex", False),
+        ({"router_settings": {"fallbacks": [{"no-vertex": ["opted-in-vertex"]}]}}, "no-vertex", True),
+        ({}, "smart-router", False),
+    ],
+    ids=[
+        "plain_group",
+        "router_settings_fallback_to_plain_group",
+        "router_settings_fallback_to_pinned_vertex",
+        "router_settings_alias_to_pinned_vertex",
+        "router_settings_fallback_to_opted_in_vertex",
+        "strategy_router_to_pinned_vertex",
+    ],
+)
+async def test_body_vertex_fields_are_checked_against_every_model_the_key_can_be_served_by(
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    key_fields: Mapping[str, object],
+    body_model: str,
+    is_allowed: bool,
+) -> None:
+    from litellm.proxy.utils import ProxyLogging
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER, **key_fields)
+
+    vertex_params: Final = {
+        "model": "vertex_ai/gemini-4-neon",
+        "vertex_project": "admin-project",
+        "vertex_location": "us-central1",
+    }
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "general_settings": {},
+        "llm_router": litellm.Router(
+            model_list=[
+                {"model_name": "no-vertex", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "configured"}},
+                {
+                    "model_name": "no-vertex-backup",
+                    "litellm_params": {"model": "openai/gpt-5.6", "api_key": "configured"},
+                },
+                {"model_name": "pinned-vertex", "litellm_params": vertex_params},
+                {
+                    "model_name": "opted-in-vertex",
+                    "litellm_params": {**vertex_params, "configurable_clientside_auth_params": [field]},
+                },
+                {
+                    "model_name": "smart-router",
+                    "litellm_params": {
+                        "model": "auto_router/complexity_router/smart-router",
+                        "complexity_router_default_model": "pinned-vertex",
+                        "complexity_router_config": {"tiers": {"SIMPLE": "pinned-vertex"}},
+                    },
+                },
+            ]
+        ),
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, attribute in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, attribute)
+    route: Final = "/v1/chat/completions"
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": route, "headers": [], "route": SimpleNamespace(path=route)},
+        receive=AsyncMock(
+            return_value={
+                "type": "http.request",
+                "more_body": False,
+                "body": json.dumps(
+                    {"model": body_model, "messages": [{"role": "user", "content": "hi"}], field: "caller-chosen"}
+                ).encode(),
+            }
+        ),
+    )
+    if is_allowed:
+        assert (await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")).api_key is not None
+        return
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")
+    assert int(rejection.value.code) == 401
+    assert field in str(rejection.value)

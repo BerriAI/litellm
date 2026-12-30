@@ -58,7 +58,7 @@ from litellm.router_rust.invoke.shaping import (
     stamp_failed_deployment_id,
     stamp_retry_skip_deployment_id,
     update_kwargs_with_deployment,
-    without_caller_aws_fields_the_target_does_not_opt_in,
+    without_caller_pinned_fields_the_target_does_not_opt_in,
 )
 from litellm.router_rust.steps.precall import EmbeddingText
 from litellm.router_strategy.complexity_router.context_compaction import (
@@ -1357,7 +1357,7 @@ def _search_attempt(
     search_provider: Final = params.get("search_provider")
     if not search_provider:
         raise ValueError(f"search_provider not found in litellm_params for search tool '{group}'")
-    caller: Final = without_caller_aws_fields_the_target_does_not_opt_in(kwargs, params)
+    caller: Final = without_caller_pinned_fields_the_target_does_not_opt_in(kwargs, params)
     search_params: Final = {
         key: value
         for source in (params, caller)

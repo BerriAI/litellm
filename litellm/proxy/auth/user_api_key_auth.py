@@ -126,7 +126,7 @@ from litellm.proxy.auth.auth_utils import (
     StoredCredentialNameRejected,
     abbreviate_api_key,
     bearer_credential,
-    carries_aws_credential_or_region,
+    carries_pinned_field,
     checks_team_s3_buckets_in_handler,
     enforce_request_key_ip_allowlist,
     fallback_target_model_name,
@@ -3129,14 +3129,14 @@ async def _recheck_request_body_after_key_lookup(
     from litellm.proxy.proxy_server import general_settings_view, llm_router
 
     body: Final = request_fields_for_body_check(request, request_data)
-    carries_aws: Final = carries_aws_credential_or_region(body)
-    if not carries_aws and getattr(request.state, "deferred_model_body_check", False) is not True:
+    carries_pinned: Final = carries_pinned_field(body, route)
+    if not carries_pinned and getattr(request.state, "deferred_model_body_check", False) is not True:
         return
     body_model: Final = request_data.get("model")
     dispatch: Final = handler_dispatch(request)
     served: Final = (
         await body_check_served_models(request_data, user_api_key_auth_obj, llm_router, dispatch)
-        if carries_aws
+        if carries_pinned
         else None
     )
     is_request_body_safe(
