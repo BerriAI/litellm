@@ -35,6 +35,7 @@ from litellm.types.proxy.management_endpoints.apps import (
     AppResourceType,
 )
 from litellm.types.proxy.management_endpoints.customer_hierarchy import Budget
+from tests.unit.proxy.auth.test_auth_checks import _TEAM_B_INTERNAL_NAME, _router_where_team_b_shares_access_groups
 from tests.unit.proxy.management_helpers.test_apps import AppDatabase, UnavailableAppDatabase, seed_resources
 from tests.unit.proxy.management_helpers.test_customer_hierarchy import NOW
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
@@ -130,6 +131,45 @@ async def test_cached_app_auth_preserves_identity_and_enforcement_during_databas
         await resolve(database, app.app_id)
     with pytest.raises(CustomerBudgetExceededError):
         await resolve(UnavailableAppDatabase(), app.app_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "allowed"), (("nova", True), (_TEAM_B_INTERNAL_NAME, False)))
+async def test_an_apps_access_group_grants_a_teamless_caller_only_deployments_no_team_owns(
+    model: str, allowed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    database: Final = AppDatabase()
+    writer: Final = AppStore(database, NOW)
+    await seed_resources(database)
+    await writer.put_definition(AppDefinition(resource_type=AppResourceType.PROJECT))
+    app: Final = await writer.create(
+        AppCreate(resource_id="project", budget=Budget(max_budget=10, allowed_models=("nova-group",))), "admin"
+    )
+    assert isinstance(app, App)
+    cache, _ = shared_cache()
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+
+    async def resolve() -> CustomerHierarchyAuth | None:
+        return await resolve_app_hierarchy(
+            None,
+            {},
+            {},
+            cast("PrismaClient", SimpleNamespace(db=database)),  # cast-ok: external database edge
+            _router_where_team_b_shares_access_groups(),
+            model,
+            "/v1/chat/completions",
+            UserAPIKeyAuth(token="token-a", project_id="project", project_alias="Project"),
+        )
+
+    if allowed:
+        admitted: Final = await resolve()
+        assert admitted is not None and admitted.app_id == app.app_id
+        return
+    with pytest.raises(ProxyException) as refused:
+        await resolve()
+    assert int(refused.value.code) == 403
 
 
 @pytest.mark.asyncio

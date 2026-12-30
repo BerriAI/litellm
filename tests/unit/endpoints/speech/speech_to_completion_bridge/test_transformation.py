@@ -229,6 +229,15 @@ def test_gemini_tts_wav_response_keeps_audio_that_is_already_wav_as_is(response_
     assert response.response.headers["content-type"] == "audio/wav"
 
 
+def test_gemini_tts_reply_without_audio_reports_that_no_audio_came_back() -> None:
+    reply_without_audio: Final = ModelResponse(model=GEMINI_TTS_MODEL, choices=[Choices(message=Message(content=None))])
+
+    with pytest.raises(ValueError, match="No audio part found in the response"):
+        SpeechToCompletionBridgeTransformationHandler().transform_response(
+            model_response=reply_without_audio, model=GEMINI_TTS_MODEL, response_format=None
+        )
+
+
 def test_non_gemini_response_keeps_original_bytes_and_mpeg_content_type() -> None:
     response: Final = SpeechToCompletionBridgeTransformationHandler().transform_response(
         model_response=_model_response("gpt-4o-audio-preview", PCM_BYTES),

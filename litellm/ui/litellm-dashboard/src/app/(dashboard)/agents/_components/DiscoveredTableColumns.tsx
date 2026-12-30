@@ -1,33 +1,13 @@
 "use client";
 
 import type { ColumnDef } from "@tanstack/react-table";
-import {
-  CircleAlert,
-  CircleCheck,
-  CircleDashed,
-  CircleHelp,
-  Copy,
-  ExternalLink,
-  MoreHorizontal,
-  Plus,
-  type LucideIcon,
-} from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Logo } from "@/components/molecules/logo/Logo";
 import { DataTableSortHeader } from "@/components/shared/DataTable";
-import { CellTooltip, formatFullTimestamp } from "@/components/shared/table_cells";
-import { Badge } from "@/components/ui/badge";
-import { Button, buttonVariants } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
+import { CellTooltip, formatFullTimestamp, StatusBadge } from "@/components/shared/table_cells";
+import { Button } from "@/components/ui/button";
 import i18n from "@/i18n/i18n";
-import { cn } from "@/lib/cva.config";
-import { copyToClipboard } from "@/utils/dataUtils";
 
 import { isUnmatched, matchOf, type Match } from "./discoveryMatch";
 import { CLOUDS, relativeTime, scopeOf } from "./discoveryRows";
@@ -45,7 +25,7 @@ interface ColumnDeps {
   onAdd?: (row: Required<AgentRow>) => void;
 }
 
-const MATCH_ORDER: Record<Match, number> = { none: 0, possible: 1, unchecked: 2, matched: 3 };
+const MATCH_ORDER: Record<Match, number> = { none: 0, possible: 0, unchecked: 1, matched: 2 };
 
 function AgentNameCell({ agent, source }: AgentRow) {
   return (
@@ -58,7 +38,7 @@ function AgentNameCell({ agent, source }: AgentRow) {
         />
       )}
       <span
-        className="block max-w-72 truncate text-sm font-medium text-foreground max-[1440px]:max-w-48 max-xl:max-w-28"
+        className="block max-w-72 truncate text-sm font-medium text-foreground max-[1440px]:max-w-48"
         title={agent.name}
       >
         {agent.name}
@@ -67,53 +47,35 @@ function AgentNameCell({ agent, source }: AgentRow) {
   );
 }
 
-const MATCH_ICON: Record<Match, { icon: LucideIcon; className: string }> = {
-  matched: { icon: CircleCheck, className: "text-success" },
-  possible: { icon: CircleHelp, className: "text-muted-foreground" },
-  none: { icon: CircleDashed, className: "text-muted-foreground" },
-  unchecked: { icon: CircleAlert, className: "text-muted-foreground" },
-};
-
 function MatchCell({ agent, agentId, onOpenAgent }: AgentRow & Pick<ColumnDeps, "agentId" | "onOpenAgent">) {
   const { t } = useTranslation();
   const match = matchOf(agent);
-  const { icon: Icon, className } = MATCH_ICON[match];
   const { agents } = agent.registration;
-  const first = match === "matched" || match === "possible" ? agents[0] : undefined;
-  const id = first && agentId(first.name);
+  const first = agents[0];
+  if (match === "unchecked") return <StatusBadge tone="neutral" label={t("agents.discovery.unchecked")} />;
+  if (isUnmatched(agent)) return <StatusBadge tone="warning" label={t("agents.discovery.notAdded")} />;
+  if (!first) return null;
+
+  const id = first.kind === "agent" ? agentId(first.name) : undefined;
   const names = agents
     .map(({ name, version }) => (version ? t("agents.discovery.versioned", { name, version }) : name))
     .join(t("agents.discovery.listSeparator"));
-
-  function content() {
-    if (!first) {
-      const key = match === "unchecked" ? "unchecked" : "noneFound";
-      return <span className="truncate text-muted-foreground">{t(`agents.discovery.${key}`)}</span>;
-    }
-    const name = id ? (
-      <Button
-        variant="link"
-        className="h-auto min-w-0 shrink justify-start p-0 text-xs"
-        onClick={() => onOpenAgent(id)}
-      >
-        <span className="truncate">{first.name}</span>
-      </Button>
-    ) : (
-      <span className="truncate text-foreground">{first.name}</span>
-    );
-    return <CellTooltip content={names} trigger={<span className="flex min-w-0">{name}</span>} />;
-  }
-
+  const name = id ? (
+    <Button
+      variant="link"
+      className="h-auto min-w-0 shrink justify-start p-0 text-xs font-normal"
+      onClick={() => onOpenAgent(id)}
+    >
+      <span className="truncate">{first.name}</span>
+    </Button>
+  ) : (
+    <span className="truncate">{first.name}</span>
+  );
   return (
-    <div className="flex max-w-72 items-center gap-1.5 max-[1440px]:max-w-56 max-xl:max-w-40">
-      <Icon aria-hidden="true" className={cn("size-3.5 shrink-0", className)} />
-      {content()}
-      {first && agents.length > 1 && <span className="text-muted-foreground">+{agents.length - 1}</span>}
-      {match === "possible" && (
-        <Badge variant="outline" className="shrink-0 font-normal text-muted-foreground">
-          {t("agents.discovery.possible")}
-        </Badge>
-      )}
+    <div className="flex max-w-72 items-center gap-2 max-xl:max-w-48">
+      <CellTooltip content={names} trigger={<span className="flex min-w-0">{name}</span>} />
+      {agents.length > 1 && <span className="text-muted-foreground">+{agents.length - 1}</span>}
+      {first.kind === "model" && <StatusBadge tone="neutral" label={t("agents.discovery.model")} />}
     </div>
   );
 }
@@ -128,46 +90,19 @@ function LastSeenCell({ value, now }: { value: string; now: number }) {
   );
 }
 
-function RowActions({ agent, source, agentId, onOpenAgent, onAdd }: AgentRow & Omit<ColumnDeps, "now">) {
+function AddCell({ agent, source, onAdd }: AgentRow & Pick<ColumnDeps, "onAdd">) {
   const { t } = useTranslation();
-  const match = matchOf(agent);
-  const first = match === "matched" ? agent.registration.agents[0] : undefined;
-  const openId = first && agentId(first.name);
-  const target = source && isUnmatched(agent) ? { agent, source } : undefined;
+  if (!onAdd || !source || !isUnmatched(agent)) return null;
   return (
-    <div className="flex items-center justify-end gap-1">
-      {onAdd && target && (
-        <Button
-          variant="outline"
-          size="sm"
-          className="h-7"
-          aria-label={t("agents.discovery.addAgent", { name: agent.name })}
-          onClick={() => onAdd(target)}
-        >
-          <Plus />
-          {t("agents.discovery.add")}
-        </Button>
-      )}
-      <DropdownMenu>
-        <DropdownMenuTrigger
-          aria-label={t("agents.discovery.actionsFor", { name: agent.name })}
-          className={cn(buttonVariants({ variant: "ghost", size: "icon-sm" }), "text-muted-foreground")}
-        >
-          <MoreHorizontal className="size-4" />
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="w-44">
-          <DropdownMenuItem onClick={() => void copyToClipboard(agent.external_id, t("agents.discovery.copied"))}>
-            <Copy />
-            {t("agents.discovery.copyId")}
-          </DropdownMenuItem>
-          {openId && (
-            <DropdownMenuItem onClick={() => onOpenAgent(openId)}>
-              <ExternalLink />
-              {t("agents.discovery.openAgent")}
-            </DropdownMenuItem>
-          )}
-        </DropdownMenuContent>
-      </DropdownMenu>
+    <div className="flex justify-end">
+      <Button
+        variant="outline"
+        size="xs"
+        aria-label={t("agents.discovery.addAgent", { name: agent.name })}
+        onClick={() => onAdd({ agent, source })}
+      >
+        {t("agents.discovery.add")}
+      </Button>
     </div>
   );
 }
@@ -213,14 +148,14 @@ export const getAgentColumns = ({ now, ...actions }: ColumnDeps): ColumnDef<Agen
     accessorFn: (row) => Date.parse(row.agent.last_seen),
     header: sortHeader("lastSeen"),
     size: 120,
-    meta: { className: "max-lg:hidden" },
+    meta: { className: "max-xl:hidden" },
     cell: ({ row }) => <LastSeenCell value={row.original.agent.last_seen} now={now} />,
   },
   {
     id: "actions",
     header: () => <span className="sr-only">{i18n.t("agents.discovery.columns.actions")}</span>,
-    size: 110,
+    size: 80,
     enableSorting: false,
-    cell: ({ row }) => <RowActions {...row.original} {...actions} />,
+    cell: ({ row }) => <AddCell {...row.original} onAdd={actions.onAdd} />,
   },
 ];
