@@ -133,6 +133,19 @@ interface ScopeSelectorsRowProps {
   onHarnessChange: (value: AgentPolicyHarness) => void;
 }
 
+function getScopeLabelKey(scopeType: AgentPolicyScopeType) {
+  if (scopeType === "org") return "agentPolicies.scope.org" as const;
+  if (scopeType === "team") return "agentPolicies.scope.team" as const;
+  if (scopeType === "user") return "agentPolicies.scope.user" as const;
+  return "agentPolicies.scope.global" as const;
+}
+
+function formatSelectedTeamLabel(teams: readonly ScopeTeamOption[], teamId: string): string | undefined {
+  if (!teamId) return undefined;
+  const match = teams.find((team) => team.team_id === teamId);
+  return match?.team_alias || match?.team_id || teamId;
+}
+
 function ScopeSelectorsRow({
   scopeType,
   scopeId,
@@ -153,7 +166,7 @@ function ScopeSelectorsRow({
         <Label className="text-xs">{t("agentPolicies.rules.scopeLabel")}</Label>
         <Select value={scopeType} onValueChange={(v) => onScopeTypeChange(v as AgentPolicyScopeType)}>
           <SelectTrigger className="h-9 w-36">
-            <SelectValue />
+            <SelectValue>{t(getScopeLabelKey(scopeType))}</SelectValue>
           </SelectTrigger>
           <SelectContent>
             <SelectItem value="global">{t("agentPolicies.scope.global")}</SelectItem>
@@ -169,7 +182,9 @@ function ScopeSelectorsRow({
           <Label className="text-xs">{t("agentPolicies.scope.team")}</Label>
           <Select value={scopeId} onValueChange={(v) => onScopeIdChange(v ?? "")}>
             <SelectTrigger className="h-9 w-64">
-              <SelectValue placeholder={t("agentPolicies.scope.selectTeam")} />
+              <SelectValue placeholder={t("agentPolicies.scope.selectTeam")}>
+                {formatSelectedTeamLabel(teams, scopeId)}
+              </SelectValue>
             </SelectTrigger>
             <SelectContent>
               {teams.map((team) => (
@@ -198,7 +213,9 @@ function ScopeSelectorsRow({
         <Label className="text-xs">{t("agentPolicies.rules.harnessLabel")}</Label>
         <Select value={harness} onValueChange={(v) => onHarnessChange(v as AgentPolicyHarness)}>
           <SelectTrigger className="h-9 w-40">
-            <SelectValue />
+            <SelectValue>
+              {harness === "codex" ? t("agentPolicies.native.codexLabel") : t("agentPolicies.native.claudeCodeLabel")}
+            </SelectValue>
           </SelectTrigger>
           <SelectContent>
             <SelectItem value="claude_code">{t("agentPolicies.native.claudeCodeLabel")}</SelectItem>
