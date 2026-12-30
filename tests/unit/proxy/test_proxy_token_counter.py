@@ -3011,6 +3011,44 @@ async def test_count_tokens_for_a_model_the_proxy_does_not_serve_estimates_a_tur
 
 
 @pytest.mark.asyncio
+async def test_a_cooling_deployment_drops_an_unknown_role_turn_under_its_own_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "cooling-drop",
+                "litellm_params": {
+                    "model": "fireworks_ai/accounts/fireworks/models/kimi-k3p1-pro",
+                    "api_key": "test-key",
+                    "drop_params": True,
+                },
+                "model_info": {"id": "cooling-drop-deployment"},
+            }
+        ]
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    router.cooldown_cache.add_deployment_to_cooldown(
+        model_id="cooling-drop-deployment",
+        original_exception=Exception("rate limited"),
+        exception_status=429,
+        cooldown_time=60,
+    )
+
+    async def count(messages: list[dict[str, object]]) -> TokenCountResponse:
+        return await count_request_tokens(
+            request=TokenCountRequest(model="cooling-drop", messages=messages),
+            call_endpoint=True,
+            messages_format="anthropic",
+        )
+
+    dropped: Final = await count([_BOGUS_TURN, _USER_TURN])
+    clean: Final = await count([_USER_TURN])
+
+    assert dropped.total_tokens == clean.total_tokens
+
+
+@pytest.mark.asyncio
 async def test_native_anthropic_count_tokens_forwards_an_unknown_role_turn_as_inference_does(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -18172,7 +18172,12 @@ async def _count_request_tokens(
     cleaned_messages: Final = _counted_request_messages(messages, messages_format, count_deployment)
     request_system: Final = _counted_request_system(system, messages_format, count_deployment)
     sent_messages: Final = _bridged_messages_with_valid_roles(
-        cleaned_messages, route if deployment_view else None, request.model, count_deployment
+        cleaned_messages,
+        route if deployment_view else None,
+        request.model,
+        count_deployment
+        if deployment is not None
+        else _deployment_with_request_drop_settings(dict(deployment_view), sent_params),
     )
     continues_conversation: Final = bool(_responses_routing_kwargs(responses_request).get("previous_response_id"))
     readable_messages: Final = (
