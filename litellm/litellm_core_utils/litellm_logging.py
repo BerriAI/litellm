@@ -207,7 +207,6 @@ from litellm.litellm_core_utils.logging_utils import (
     content_leaves,
     logged_call_details,
     logged_call_input,
-    logged_headers,
     logged_provider_request,
     logged_request_args,
     logged_request_body,
@@ -2720,7 +2719,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._pending_retried_request_body = None
         self.model_call_details["input"] = input
         self.model_call_details["api_key"] = api_key
-        self.model_call_details["additional_args"] = logged_args
+        self.model_call_details["additional_args"] = additional_args
         self.model_call_details["log_event_type"] = "pre_api_call"
         if is_classifier_call(self.call_type, self.model_call_details.get("litellm_params") or EMPTY_MAPPING):
             self.classifier_input = (
@@ -2830,9 +2829,15 @@ class Logging(LiteLLMLoggingBaseClass):
             verbose_logger.error("LiteLLM.Logging: is sentry capture exception initialized %s", capture_exception)
             if capture_exception:  # log this error to sentry for debugging
                 capture_exception(e)
+        self._store_logged_request_args()
 
         if self.raw_request_only:
             raise RawRequestCaptured()
+
+    def _store_logged_request_args(self) -> None:
+        request_args: Final = as_str_mapping(self.model_call_details.get("additional_args"))
+        if request_args is not None:
+            self.model_call_details["additional_args"] = logged_request_args(request_args)
 
     def _input_callbacks(self) -> tuple[str | Callable[..., object] | CustomLogger, ...]:
         return (
@@ -2841,7 +2846,13 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
     def _breadcrumb_details(self) -> dict[str, object]:  # mutable-ok: the breadcrumb pops message keys from it
-        details: Final = call_details_for_callbacks(self.model_call_details)
+        call_details: Final = call_details_for_callbacks(self.model_call_details)
+        request_args: Final = as_str_mapping(call_details.get("additional_args"))
+        details: Final = (
+            call_details
+            if request_args is None
+            else {**call_details, "additional_args": logged_request_args(request_args)}
+        )
         try:
             return logged_call_details(copy.deepcopy(details))
         except Exception:
@@ -2958,7 +2969,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
         Masks the headers of the request sent from LiteLLM
         """
-        masked: Final = get_masked_values(logged_headers(headers), ignore_sensitive_values=ignore_sensitive_headers)
+        masked: Final = get_masked_values(headers, ignore_sensitive_values=ignore_sensitive_headers)
         return {
             name: REDACTED_HEADER_VALUE if is_vertex_labels_header(name) else value for name, value in masked.items()
         }

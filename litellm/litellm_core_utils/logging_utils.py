@@ -325,9 +325,7 @@ def install_logged_header_redactor(redactor: LoggedHeaderRedactor | None) -> Log
     return previous
 
 
-def logged_headers(value: _LoggedValue) -> _LoggedValue | Mapping[str, object]:
-    """*value*, headers a provider request sends, as loggers record them: the installed logged-header redactor masks
-    them, and *value* comes back unchanged when it masks nothing."""
+def _logged_headers(value: _LoggedValue) -> _LoggedValue | Mapping[str, object]:
     redactor: Final = _logged_header_redactor[0]
     headers: Final = as_str_mapping(value)
     if redactor is None or headers is None:
@@ -347,14 +345,14 @@ def logged_provider_request(body: _LoggedValue) -> _LoggedValue | Mapping[str, o
     if request is None:
         return body
     headers: Final = request.get("extra_headers")
-    logged_extra_headers: Final = logged_headers(headers)
+    logged_extra_headers: Final = _logged_headers(headers)
     return body if logged_extra_headers is headers else {**request, "extra_headers": logged_extra_headers}
 
 
 def _logged_request_arg(key: str, value: object) -> object:
     if key == "complete_input_dict":
         return logged_provider_request(value)
-    return logged_headers(value) if key == "headers" else value
+    return _logged_headers(value) if key == "headers" else value
 
 
 def logged_request_args(additional_args: Mapping[str, object]) -> Mapping[str, object]:
