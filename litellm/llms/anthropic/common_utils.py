@@ -64,6 +64,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
 from litellm.litellm_core_utils.reasoning_effort_utils import DroppedThinkingBudget, non_numeric_thinking_budget_error
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
 from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.anthropic.messages.api_versions import serves_anthropic_api_versions
 from litellm.llms.anthropic.wif import (
     aget_anthropic_wif_token,
     anthropic_base_without_chat_suffix,
@@ -317,6 +318,27 @@ def _is_unverifiable_thinking_block(block: object) -> bool:
 
 
 _ANY_MODEL_ANTHROPIC_PROTOCOL_ROUTES: Final = frozenset({"anthropic", "opencode", "opencode_go"})
+
+_RELAY_PROVIDERS: Final = frozenset({"litellm_proxy", "openai", "openai_like", "custom_openai", "hosted_vllm"})
+
+
+def reaches_claude_directly(custom_llm_provider: str | None, api_base: str | None) -> bool:
+    if custom_llm_provider in _RELAY_PROVIDERS:
+        return False
+    if custom_llm_provider not in _ANY_MODEL_ANTHROPIC_PROTOCOL_ROUTES:
+        return True
+    upstream: Final = (
+        AnthropicModelInfo.resolve_anthropic_api_base(api_base) if custom_llm_provider == "anthropic" else api_base
+    )
+    return upstream is not None and serves_anthropic_api_versions(upstream)
+
+
+def _thinking_claude_rejects(custom_llm_provider: str | None, api_base: str | None) -> Callable[[object], bool]:
+    return (
+        _is_unverifiable_thinking_block
+        if reaches_claude_directly(custom_llm_provider, api_base)
+        else is_unsignable_thinking_block
+    )
 
 
 def chat_target_keeps_unsigned_thinking(
@@ -3121,7 +3143,8 @@ def strip_unsignable_thinking_blocks_for_claude(
         verifies_claude_thinking_signatures(custom_llm_provider, name, api_base) for name in (model, base_model or "")
     ):
         return messages
-    stripped: Final = (_without_thinking_blocks(message, _is_unverifiable_thinking_block) for message in messages)
+    rejected: Final = _thinking_claude_rejects(custom_llm_provider, api_base)
+    stripped: Final = (_without_thinking_blocks(message, rejected) for message in messages)
     return [message for message in stripped if message is not None]
 
 
@@ -3152,8 +3175,11 @@ def strip_unsigned_thinking_from_anthropic_messages(
 
 def strip_unverifiable_thinking_from_anthropic_messages(
     messages: Sequence[Mapping[str, JsonValue]],
+    *,
+    custom_llm_provider: str,
+    api_base: str | None,
 ) -> list[Mapping[str, JsonValue]]:  # mutable-ok: the count_tokens body sends messages as a JSON list
-    return _json_messages_without_thinking_blocks(messages, _is_unverifiable_thinking_block)
+    return _json_messages_without_thinking_blocks(messages, _thinking_claude_rejects(custom_llm_provider, api_base))
 
 
 def _json_block_without_provider_specific_fields(block: JsonValue) -> JsonValue:

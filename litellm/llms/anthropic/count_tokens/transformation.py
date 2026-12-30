@@ -614,7 +614,9 @@ class AnthropicCountTokensConfig:
         """
         options: Final[Mapping[str, JsonValue]] = optional_params or MappingProxyType({})
         replayed_messages: Final[Sequence[Mapping[str, JsonValue]]] = (
-            strip_unverifiable_thinking_from_anthropic_messages(messages)
+            strip_unverifiable_thinking_from_anthropic_messages(
+                messages, custom_llm_provider=custom_llm_provider, api_base=api_base
+            )
             if verifies_claude_thinking_signatures(custom_llm_provider, model, api_base)
             else messages
         )

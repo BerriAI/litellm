@@ -257,6 +257,32 @@ async fn thinking_claude_cannot_verify_is_sent_only_to_a_host_that_does_not_chec
     )]
     signature: String,
 ) {
+    assert_eq!(thinking_reaches(call, api_base, &signature).await, kept);
+}
+
+#[rstest]
+#[case::unsigned(String::new(), false)]
+#[case::minimax_hex_digest("c5".repeat(32), true)]
+#[case::deepseek_uuid(["74784af0", "baa0", "4a5e", "9d0c", "3f1e2d3c4b5a"].join("-"), true)]
+#[case::mistral_placeholder(
+    litellm_llms::anthropic::common_utils::MISTRAL_THINKING_SIGNATURE.to_owned(),
+    true
+)]
+#[tokio::test]
+async fn a_gateway_in_front_of_claude_gets_other_providers_signed_thinking_but_no_unsigned_thinking(
+    call: MessagesCall,
+    #[values(
+        "https://litellm.gateway.example.com",
+        "https://llm-gateway.example.com/anthropic"
+    )]
+    api_base: &str,
+    #[case] signature: String,
+    #[case] kept: bool,
+) {
+    assert_eq!(thinking_reaches(call, api_base, &signature).await, kept);
+}
+
+async fn thinking_reaches(call: MessagesCall, api_base: &str, signature: &str) -> bool {
     let transport = ScriptedTransport::new([Scripted::Complete(message_body())]);
     let unsigned = json!({"type": "thinking", "thinking": "Gemini's plan", "signature": signature});
     let replayed = json!({
@@ -284,14 +310,11 @@ async fn thinking_claude_cannot_verify_is_sent_only_to_a_host_that_does_not_chec
         panic!("one request");
     };
     assert_eq!(request.url, format!("{api_base}/v1/messages"));
-    assert_eq!(
-        request.body["messages"][1]["content"]
-            .as_array()
-            .expect("the assistant turn is sent")
-            .contains(&unsigned),
-        kept
-    );
     assert!(request.body.get("thinking").is_some());
+    request.body["messages"][1]["content"]
+        .as_array()
+        .expect("the assistant turn is sent")
+        .contains(&unsigned)
 }
 
 #[rstest]

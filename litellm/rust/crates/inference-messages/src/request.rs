@@ -246,6 +246,8 @@ pub(super) async fn provider_call(
     let transform_context = MessagesTransformContext {
         keeps_unverifiable_thinking: !config
             .checks_claude_signatures(api_base.as_deref(), &env_lookup),
+        keeps_other_provider_signatures: !config
+            .reaches_claude_directly(api_base.as_deref(), &env_lookup),
         ..transform_context
     };
 

@@ -379,7 +379,9 @@ class BedrockCountTokensConfig(BaseAWSLLM):
                 else {
                     "messages": [
                         json_message_without_provider_specific_fields(message)
-                        for message in strip_unverifiable_thinking_from_anthropic_messages(claude_messages)
+                        for message in strip_unverifiable_thinking_from_anthropic_messages(
+                            claude_messages, custom_llm_provider="bedrock", api_base=None
+                        )
                     ]
                 }
             ),

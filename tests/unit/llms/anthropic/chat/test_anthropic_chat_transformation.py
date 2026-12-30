@@ -14511,7 +14511,26 @@ def _thinking_signed_with(signature: str) -> dict[str, object]:
     return {"type": "thinking", "thinking": _EARLIER_REASONING, "signature": signature}
 
 
-@_CLAUDE_SIGNATURE_CHECKING_TARGETS
+@pytest.mark.parametrize(
+    ("config", "model", "litellm_params"),
+    [
+        pytest.param(AnthropicConfig(), "claude-sonnet-5-5", {}, id="anthropic_api"),
+        pytest.param(AnthropicConfig(), "sonnet-alias", {"base_model": "claude-sonnet-5-5"}, id="claude_base_model"),
+        pytest.param(
+            AmazonAnthropicClaudeConfig(),
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+            {},
+            id="bedrock_inference_profile_arn",
+        ),
+        pytest.param(
+            AzureAnthropicConfig(),
+            "prod-sonnet",
+            {"api_base": "https://example.services.ai.azure.com/anthropic"},
+            id="azure_deployment_name",
+        ),
+        pytest.param(VertexAIAnthropicConfig(), "claude-sonnet-5-5", {}, id="vertex_ai"),
+    ],
+)
 @pytest.mark.parametrize("signature", _OTHER_PROVIDER_SIGNATURES)
 def test_claude_signature_checking_target_never_gets_thinking_another_provider_signed(
     config: AnthropicConfig, model: str, litellm_params: Mapping[str, object], signature: str
@@ -14529,6 +14548,7 @@ def test_claude_signature_checking_target_never_gets_thinking_another_provider_s
         pytest.param("MiniMax-M3", "https://api.minimax.io/anthropic", id="minimax"),
         pytest.param("deepseek-v4-pro", _DEEPSEEK_ANTHROPIC_API_BASE, id="deepseek"),
         pytest.param("claude-sonnet-5-6", "https://api.minimax.io/anthropic", id="claude_name_on_minimax"),
+        pytest.param("claude-sonnet-5-6", "https://litellm.gateway.example.com", id="claude_name_behind_a_gateway"),
     ],
 )
 @pytest.mark.parametrize("signature", _OTHER_PROVIDER_SIGNATURES)
@@ -14571,6 +14591,29 @@ def test_claude_gets_the_placeholder_for_an_answer_left_empty_once_another_provi
         "role": "assistant",
         "content": [{"type": "text", "text": EMPTY_TEXT_PLACEHOLDER}],
     }
+
+
+@pytest.mark.parametrize("model", ["claude-sonnet-5-5", "claude-sonnet-5-6"])
+@pytest.mark.parametrize("signature", _OTHER_PROVIDER_SIGNATURES)
+def test_a_system_message_before_a_reply_left_empty_by_the_drop_never_lands_before_a_user_turn(
+    model: str, signature: str
+) -> None:
+    request: Final = AnthropicConfig().transform_request(
+        model=model,
+        messages=[
+            {"role": "user", "content": "Plan the trip."},
+            {"role": "system", "content": "Answer in French."},
+            {"role": "assistant", "content": None, "thinking_blocks": [_thinking_signed_with(signature)]},
+            {"role": "user", "content": "Go on."},
+        ],
+        optional_params={"max_tokens": 1024},
+        litellm_params={},
+        headers={},
+    )
+
+    sent: Final = request["messages"]
+    assert [message["role"] for message in sent] == ["user", "user"]
+    assert {"type": "text", "text": "Answer in French."} in sent[0]["content"]
 
 
 @pytest.mark.parametrize("signature", _OTHER_PROVIDER_SIGNATURES)

@@ -840,6 +840,10 @@ pub fn strip_unverifiable_thinking_blocks(messages: Vec<Message>) -> Vec<Message
     retain_blocks(messages, |_, block| !is_unverifiable_thinking_block(block))
 }
 
+pub fn strip_unsigned_thinking_blocks(messages: Vec<Message>) -> Vec<Message> {
+    retain_blocks(messages, |_, block| !is_unsigned_thinking_block(block))
+}
+
 /// Python's `strip_encrypted_reasoning_blocks_from_anthropic_messages`: the same strip, and a
 /// kept `redacted_thinking` block gets Claude's own `data` back from a Bedrock Converse wrapper.
 pub fn strip_encrypted_reasoning_blocks_restoring_redacted_data(
@@ -1555,10 +1559,18 @@ pub fn strip_raw_encrypted_reasoning_blocks(message: Value) -> Option<Value> {
 }
 
 pub fn strip_raw_unverifiable_thinking_blocks(message: Value) -> Option<Value> {
+    strip_raw_thinking_blocks(message, is_raw_unverifiable_thinking_block)
+}
+
+pub fn strip_raw_unsigned_thinking_blocks(message: Value) -> Option<Value> {
+    strip_raw_thinking_blocks(message, is_raw_unsigned_thinking_block)
+}
+
+fn strip_raw_thinking_blocks(message: Value, drops: fn(&Value) -> bool) -> Option<Value> {
     with_raw_blocks(message, |blocks| {
         let kept: Vec<Value> = blocks
             .iter()
-            .filter(|block| !is_raw_unverifiable_thinking_block(block))
+            .filter(|block| !drops(block))
             .cloned()
             .collect();
         (kept == blocks || !kept.is_empty()).then_some(kept)

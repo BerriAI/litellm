@@ -592,7 +592,6 @@ def test_count_sends_the_thinking_history_messages_sends(
     ("api_base", "kept"),
     (
         ("https://api.anthropic.com", False),
-        ("https://llm-gateway.example.com/anthropic", False),
         ("https://api.deepseek.com/anthropic", True),
         ("https://api.minimax.io/anthropic", True),
         ("https://api.z.ai/api/anthropic", True),
@@ -602,6 +601,20 @@ def test_count_sends_the_thinking_history_messages_sends(
 async def test_handler_sends_another_provider_s_thought_only_to_a_host_that_needs_it_back(
     api_base: str, kept: bool, signature: str, httpx_transport_clients
 ):
+    assert (await _counted_history_is_sent_as_is(api_base, signature)) is kept
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("signature", "kept"), [(param.values[0], param.id != "unsigned") for param in _THOUGHT_SIGNATURES]
+)
+async def test_handler_sends_a_gateway_another_provider_s_signed_thought_but_never_an_unsigned_one(
+    signature: str, kept: bool, httpx_transport_clients
+):
+    assert (await _counted_history_is_sent_as_is("https://llm-gateway.example.com/anthropic", signature)) is kept
+
+
+async def _counted_history_is_sent_as_is(api_base: str, signature: str) -> bool:
     history: Final = _thought_history(signature)
     with respx.mock:
         route = respx.post(f"{api_base}/v1/messages/count_tokens").mock(
@@ -615,7 +628,7 @@ async def test_handler_sends_another_provider_s_thought_only_to_a_host_that_need
         )
 
     sent: Final = TypeAdapter(dict[str, JsonValue]).validate_json(route.calls.last.request.content)
-    assert (sent["messages"] == history) is kept
+    return sent["messages"] == history
 
 
 _GEMINI_TOOL_TURN: Final[list[dict[str, JsonValue]]] = [

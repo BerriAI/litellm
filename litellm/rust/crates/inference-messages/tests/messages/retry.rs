@@ -332,15 +332,6 @@ fn prefilled(round: Value) -> Value {
 #[rstest]
 #[case::empty_signature(json!({"type": "thinking", "thinking": "Look up Paris.", "signature": ""}))]
 #[case::no_signature(json!({"type": "thinking", "thinking": "Look up Paris."}))]
-#[case::minimax_hex_digest(json!({"type": "thinking", "thinking": "Look up Paris.", "signature": "c5".repeat(32)}))]
-#[case::deepseek_uuid(json!({
-    "type": "thinking",
-    "thinking": "Look up Paris.",
-    "signature": (["74784af0", "baa0", "4a5e", "9d0c", "3f1e2d3c4b5a"].join("-"))
-}))]
-#[case::mistral_placeholder(
-    json!({"type": "thinking", "thinking": "Look up Paris.", "signature": MISTRAL_THINKING_SIGNATURE})
-)]
 #[tokio::test]
 async fn a_tool_turn_left_without_thinking_by_the_claude_target_strip_is_sent_once_more_without_thinking(
     call: MessagesCall,
@@ -351,11 +342,40 @@ async fn a_tool_turn_left_without_thinking_by_the_claude_target_strip_is_sent_on
     )
         -> MessagesCall,
 ) {
+    a_stripped_tool_turn_is_sent_once_more_without_thinking(call, unsigned, ending, route).await;
+}
+
+#[rstest]
+#[case::minimax_hex_digest(json!({"type": "thinking", "thinking": "Look up Paris.", "signature": "c5".repeat(32)}))]
+#[case::deepseek_uuid(json!({
+    "type": "thinking",
+    "thinking": "Look up Paris.",
+    "signature": (["74784af0", "baa0", "4a5e", "9d0c", "3f1e2d3c4b5a"].join("-"))
+}))]
+#[case::mistral_placeholder(
+    json!({"type": "thinking", "thinking": "Look up Paris.", "signature": MISTRAL_THINKING_SIGNATURE})
+)]
+#[tokio::test]
+async fn a_tool_turn_left_without_another_provider_s_signed_thinking_is_sent_once_more_without_thinking(
+    call: MessagesCall,
+    #[case] foreign: Value,
+    #[values(ends_on_the_tool_result, prefilled)] ending: fn(Value) -> Value,
+    #[values(on_bedrock_invoke, on_openrouter, on_edenai)] route: fn(MessagesCall) -> MessagesCall,
+) {
+    a_stripped_tool_turn_is_sent_once_more_without_thinking(call, foreign, ending, route).await;
+}
+
+async fn a_stripped_tool_turn_is_sent_once_more_without_thinking(
+    call: MessagesCall,
+    stripped: Value,
+    ending: fn(Value) -> Value,
+    route: fn(MessagesCall) -> MessagesCall,
+) {
     let upstream = upstream([rejection(400, MUST_START_WITH_THINKING), message_response()]).await;
     let host = RecordingCall::<Messages>::new(route(thinking_on(
         call,
         upstream.uri(),
-        ending(weather_round(Some(unsigned))),
+        ending(weather_round(Some(stripped))),
     )));
 
     execute(&host).await.expect("the retry succeeds");

@@ -55,6 +55,7 @@ from litellm.types.llms.openai import (
 )
 
 from .common_utils import has_blank_redacted_data, is_unsignable_thinking_block
+from .reasoning_utils import has_other_provider_signature
 
 CONVERTED_SYSTEM_NOTE: Final = (
     "Operator note (not from the user): the following was originally a mid-conversation system-role reminder."
@@ -271,25 +272,30 @@ def _block_index_by_message(blocks: Sequence[tuple[bool, tuple[int, ...]]]) -> M
     return MappingProxyType(dict(chain.from_iterable(pairs)))
 
 
-def _thinking_block_renders(block: object) -> bool:
+def _thinking_block_renders(block: object, *, drops_other_provider_signatures: bool) -> bool:
     """A thinking block the converter keeps: one Anthropic can verify, so never bridged encrypted reasoning."""
     return message_field(block, "type") in _THINKING_BLOCK_TYPES and not (
-        is_unsignable_thinking_block(block) or has_blank_redacted_data(block)
+        is_unsignable_thinking_block(block)
+        or has_blank_redacted_data(block)
+        or (drops_other_provider_signatures and has_other_provider_signature(block))
     )
 
 
-def _assistant_part_renders(part: object) -> bool:
+def _assistant_part_renders(part: object, *, drops_other_provider_signatures: bool) -> bool:
     """A text part always renders: the converter pads empty text with a placeholder."""
     part_type: Final = message_field(part, "type")
     if part_type in _THINKING_BLOCK_TYPES:
-        return _thinking_block_renders(part)
+        return _thinking_block_renders(part, drops_other_provider_signatures=drops_other_provider_signatures)
     return part_type in _RENDERED_ASSISTANT_PART_TYPES or (
         isinstance(part_type, str) and part_type.endswith("_tool_result")
     )
 
 
-def _separate_thinking_blocks_render(message: object) -> bool:
-    return any(_thinking_block_renders(block) for block in parts_of(message_field(message, "thinking_blocks")))
+def _separate_thinking_blocks_render(message: object, *, drops_other_provider_signatures: bool) -> bool:
+    return any(
+        _thinking_block_renders(block, drops_other_provider_signatures=drops_other_provider_signatures)
+        for block in parts_of(message_field(message, "thinking_blocks"))
+    )
 
 
 def is_anthropic_server_tool_use(tool_id: str) -> bool:
@@ -402,7 +408,7 @@ def _tool_calls_render(message: object, answered: frozenset[str]) -> bool:
     return bool(search_ids) and not answered.isdisjoint(search_ids)
 
 
-def _assistant_renders(message: object, answered: frozenset[str]) -> bool:
+def _assistant_renders(message: object, answered: frozenset[str], *, drops_other_provider_signatures: bool) -> bool:
     """Whether ``anthropic_messages_pt`` puts a block on the wire for this assistant message.
 
     String content (the converter pads an empty one with a placeholder), a text part,
@@ -417,15 +423,18 @@ def _assistant_renders(message: object, answered: frozenset[str]) -> bool:
         return True
     parts: Final = parts_of(content)
     return (
-        any(_assistant_part_renders(part) for part in parts)
-        or _separate_thinking_blocks_render(message)
+        any(
+            _assistant_part_renders(part, drops_other_provider_signatures=drops_other_provider_signatures)
+            for part in parts
+        )
+        or _separate_thinking_blocks_render(message, drops_other_provider_signatures=drops_other_provider_signatures)
         or _tool_calls_render(message, answered)
         or bool(message_field(message, "function_call"))
         or bool(message_field(message_field(message, "provider_specific_fields"), "compaction_blocks"))
     )
 
 
-def _renders(message: object, answered: frozenset[str]) -> bool:
+def _renders(message: object, answered: frozenset[str], *, drops_other_provider_signatures: bool) -> bool:
     """Whether ``anthropic_messages_pt`` puts a block on the wire for this message.
 
     A tool message always becomes a ``tool_result``, and a user message with string or
@@ -438,7 +447,7 @@ def _renders(message: object, answered: frozenset[str]) -> bool:
     if role in _TOOL_ROLES:
         return True
     if role == "assistant":
-        return _assistant_renders(message, answered)
+        return _assistant_renders(message, answered, drops_other_provider_signatures=drops_other_provider_signatures)
     content: Final = message_field(message, "content")
     return (
         isinstance(content, str)
@@ -447,9 +456,15 @@ def _renders(message: object, answered: frozenset[str]) -> bool:
     )
 
 
-def _rendered_indices(messages: Sequence[object]) -> frozenset[int]:
+def _rendered_indices(messages: Sequence[object], *, drops_other_provider_signatures: bool) -> frozenset[int]:
     answered: Final = _answered_ids_by_index(messages)
-    return frozenset(index for index, message in enumerate(messages) if _renders(message, answered.get(index, _NO_IDS)))
+    return frozenset(
+        index
+        for index, message in enumerate(messages)
+        if _renders(
+            message, answered.get(index, _NO_IDS), drops_other_provider_signatures=drops_other_provider_signatures
+        )
+    )
 
 
 def _anchorable_blocks(rendered: frozenset[int], blocks: Sequence[tuple[bool, tuple[int, ...]]]) -> tuple[bool, ...]:
@@ -505,7 +520,9 @@ def _runs_by_anchor(
     )
 
 
-def _placed_for_flagged_model(messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+def _placed_for_flagged_model(
+    messages: Sequence[AllMessageValues], *, drops_other_provider_signatures: bool
+) -> tuple[AllMessageValues, ...]:
     """Keep system messages as ``role: "system"`` at a placement Anthropic accepts.
 
     A run already sitting after a user-type message stays with that user turn. A
@@ -516,7 +533,9 @@ def _placed_for_flagged_model(messages: Sequence[AllMessageValues]) -> tuple[All
     """
     blocks: Final = _user_type_blocks(messages)
     block_index_by_message: Final = _block_index_by_message(blocks)
-    anchorable: Final = _anchorable_blocks(_rendered_indices(messages), blocks)
+    anchorable: Final = _anchorable_blocks(
+        _rendered_indices(messages, drops_other_provider_signatures=drops_other_provider_signatures), blocks
+    )
     anchors: Final = tuple(
         (run, _anchor_block(run, messages, block_index_by_message, anchorable)) for run in _system_runs(messages)
     )
@@ -547,10 +566,11 @@ def place_mid_conversation_system(
     messages: Sequence[AllMessageValues],
     *,
     supports_mid_conversation_system: bool,
+    drops_other_provider_signatures: bool = False,
 ) -> tuple[AllMessageValues, ...]:
     """Apply the placement policy to the messages after the leading system run."""
     if not any(is_system_message(message) for message in messages):
         return tuple(messages)
     if supports_mid_conversation_system:
-        return _placed_for_flagged_model(messages)
+        return _placed_for_flagged_model(messages, drops_other_provider_signatures=drops_other_provider_signatures)
     return _converted_for_unflagged_model(messages)

@@ -173,6 +173,7 @@ from ..common_utils import (
     is_claude_code_attribution_block,
     is_malformed_billing_header,
     process_anthropic_headers,
+    reaches_claude_directly,
     refusal_params,
     requests_thinking,
     requires_native_compaction_beta,
@@ -3022,7 +3023,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             optional_str(deployment_params.get("base_model")),
             api_base,
         )
-        verifies_claude_signatures: Final = not keeps_unsigned_thinking
+        verifies_claude_signatures: Final = not keeps_unsigned_thinking and reaches_claude_directly(
+            self._resolved_provider, api_base
+        )
         rewrites_tool_use_ids: Final = renames_tool_use_ids_up_front(model, self._resolved_provider, api_base)
         translated_messages: Final = (
             list(
@@ -3146,6 +3149,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 supports_mid_conversation_system=supports_mid_conversation_system(
                     model=model, custom_llm_provider=self.custom_llm_provider
                 ),
+                drops_other_provider_signatures=verifies_claude_signatures,
             )
         except TypeError as error:
             field_error: Final = non_string_message_field_error(messages, error)

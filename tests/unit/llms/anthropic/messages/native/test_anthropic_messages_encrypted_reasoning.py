@@ -9,6 +9,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     MISTRAL_THINKING_SIGNATURE,
     encrypted_reasoning_signature,
 )
+from litellm.llms.anthropic.common_utils import strip_unsignable_thinking_blocks_for_claude
 from litellm.llms.anthropic.messages.native.transformation import (
     AnthropicMessagesConfig,
 )
@@ -239,6 +240,48 @@ def test_thinking_claude_cannot_verify_never_reaches_claude_while_claude_s_own_s
     assert sent[1]["content"] == [{"type": "text", "text": "Draft."}]
     assert sent[3] == _CLAUDE_SIGNED_TURN
     assert messages[1]["content"][0] == thinking_block
+
+
+@pytest.mark.parametrize("api_base", ["https://litellm.gateway.example.com", "https://llm-gateway.example.com/anthropic"])
+@pytest.mark.parametrize("signature", _OTHER_PROVIDER_SIGNATURES)
+def test_a_gateway_in_front_of_a_claude_name_gets_other_providers_signed_thinking_but_no_unsigned_thinking(
+    api_base: str, signature: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_BASE", raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    messages: Final = [
+        {"role": "user", "content": "Solve it."},
+        _open_model_turn({"type": "thinking", "thinking": "open model plan", "signature": signature}),
+        {"role": "user", "content": "Refine it."},
+        _open_model_turn({"type": "thinking", "thinking": "Gemini plan", "signature": ""}),
+        {"role": "user", "content": "Thanks."},
+    ]
+
+    sent: Final = AnthropicMessagesConfig().transform_anthropic_messages_request(
+        model="claude-sonnet-5-6-mixed",
+        messages=messages,
+        anthropic_messages_optional_request_params={"max_tokens": 1024},
+        litellm_params=GenericLiteLLMParams(api_base=api_base),
+        headers={},
+    )["messages"]
+
+    assert sent[1] == messages[1]
+    assert sent[3]["content"] == [{"type": "text", "text": "Draft."}]
+
+
+@pytest.mark.parametrize("signature", _OTHER_PROVIDER_SIGNATURES)
+def test_another_litellm_proxy_in_front_of_a_claude_name_gets_other_providers_signed_thinking(signature: str) -> None:
+    turn: Final = _open_model_turn({"type": "thinking", "thinking": "open model plan", "signature": signature})
+
+    sent: Final = strip_unsignable_thinking_blocks_for_claude(
+        [{"role": "user", "content": "Solve it."}, turn, {"role": "user", "content": "Refine it."}],
+        "claude-sonnet-5-6-mixed",
+        None,
+        custom_llm_provider="litellm_proxy",
+        api_base="https://litellm.gateway.example.com",
+    )
+
+    assert sent[1] == turn
 
 
 def test_unsigned_thinking_is_still_replayed_to_an_open_model() -> None:

@@ -45,9 +45,10 @@ use crate::{
         raw_final_turn_opens_with_claude_thinking, requires_native_compaction_beta,
         strip_advisor_blocks, strip_encrypted_reasoning_blocks_restoring_redacted_data,
         strip_invalid_thinking_blocks_from_anthropic_messages_request, strip_raw_advisor_blocks,
-        strip_raw_encrypted_reasoning_blocks, strip_raw_unverifiable_thinking_blocks,
-        strip_thinking_blocks_from_anthropic_messages_request, strip_unverifiable_thinking_blocks,
-        tools_without_strict, without_clear_thinking_edits,
+        strip_raw_encrypted_reasoning_blocks, strip_raw_unsigned_thinking_blocks,
+        strip_raw_unverifiable_thinking_blocks,
+        strip_thinking_blocks_from_anthropic_messages_request, strip_unsigned_thinking_blocks,
+        strip_unverifiable_thinking_blocks, tools_without_strict, without_clear_thinking_edits,
     },
     base_llm::{
         auth::AuthScheme,
@@ -83,6 +84,14 @@ impl MessagesEndpoint for AnthropicMessagesConfig {
     ) -> bool {
         !url_host(&complete_anthropic_url(api_base, env_lookup))
             .is_some_and(|host| replays_unsigned_thinking(&host))
+    }
+
+    fn reaches_claude_directly(
+        &self,
+        api_base: Option<&str>,
+        env_lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        serves_anthropic_api_versions(&complete_anthropic_url(api_base, env_lookup))
     }
 
     fn headers_for_url(&self, headers: Headers, url: &str) -> Headers {
@@ -311,12 +320,27 @@ pub(crate) fn strip_unverifiable_thinking_for_claude(
         strip_raw_encrypted_reasoning_blocks,
     );
     MessagesRequest {
-        messages: map_messages(
+        messages: without_thinking_claude_rejects(messages, context),
+        ..request
+    }
+}
+
+fn without_thinking_claude_rejects(
+    messages: Vec<Recognized<Message>>,
+    context: &MessagesTransformContext,
+) -> Vec<Recognized<Message>> {
+    if context.keeps_other_provider_signatures {
+        map_messages(
+            messages,
+            strip_unsigned_thinking_blocks,
+            strip_raw_unsigned_thinking_blocks,
+        )
+    } else {
+        map_messages(
             messages,
             strip_unverifiable_thinking_blocks,
             strip_raw_unverifiable_thinking_blocks,
-        ),
-        ..request
+        )
     }
 }
 
@@ -525,11 +549,7 @@ pub(crate) fn transform_messages_request(
         strip_raw_encrypted_reasoning_blocks,
     );
     let messages = if verifies_claude_thinking_signatures(&request.model, context) {
-        map_messages(
-            messages,
-            strip_unverifiable_thinking_blocks,
-            strip_raw_unverifiable_thinking_blocks,
-        )
+        without_thinking_claude_rejects(messages, context)
     } else {
         messages
     };
@@ -1943,6 +1963,22 @@ mod tests {
     }
 
     #[rstest]
+    #[case::default_host(None, true)]
+    #[case::anthropic(Some("https://api.anthropic.com"), true)]
+    #[case::foundry(Some("https://example.services.ai.azure.com/anthropic"), true)]
+    #[case::gateway(Some("https://llm-gateway.example.com/anthropic"), false)]
+    #[case::another_litellm_proxy(Some("https://litellm.gateway.example.com"), false)]
+    fn only_anthropic_or_foundry_itself_counts_as_reaching_claude_directly(
+        #[case] api_base: Option<&str>,
+        #[case] direct: bool,
+    ) {
+        assert_eq!(
+            ANTHROPIC_MESSAGES_CONFIG.reaches_claude_directly(api_base, &|_| None),
+            direct
+        );
+    }
+
+    #[rstest]
     #[case::unsigned("")]
     #[case::minimax_hex_digest(&"c5".repeat(32))]
     #[case::deepseek_uuid(&["74784af0", "baa0", "4a5e", "9d0c", "3f1e2d3c4b5a"].join("-"))]
@@ -2013,6 +2049,7 @@ mod tests {
                     global_drop_params: false,
                     claude_base_model: false,
                     keeps_unverifiable_thinking: false,
+                    keeps_other_provider_signatures: false,
                     caller_final_turn_opens_with_thinking: false,
                     caller_final_turn_opens_with_unverifiable_thinking: false,
                     final_http_error_retry: false,
