@@ -16,6 +16,7 @@ import time
 import traceback
 from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
@@ -150,16 +151,13 @@ def embedding_row_positions(response: _SupportsEmbeddingData) -> Sequence[int]:
 
 
 def _row_for_write(row: object) -> object:
-    if isinstance(row, BaseModel):
-        return row.model_copy()
     mapping: Final = as_str_mapping(row)
-    if mapping is not None:
-        return dict(mapping)
-    attributes: Final = as_str_mapping(getattr(row, "__dict__", None))
-    return dict(attributes) if attributes is not None else row
+    # Read-only mappings may reject copy's item assignments. Object rows need
+    # to retain their provider's model_dump() when the cache serializes them.
+    return dict(mapping) if mapping is not None else copy(row)
 
 
-def embedding_rows_for_write(result: _SupportsEmbeddingData) -> Sequence[object]:
+def _embedding_rows_for_write(result: _SupportsEmbeddingData) -> Sequence[object]:
     """Keep the provider's indices even if the caller relabels rows before the write runs."""
     return [_row_for_write(row) for row in result.data]
 
@@ -1592,15 +1590,33 @@ class Cache:
         )
         return preset_cache_key, cached_data, kwargs
 
+    @contextmanager
+    def _handle_embedding_cache_errors(self) -> Generator[None]:
+        try:
+            yield
+        except Exception as e:
+            self._log_add_cache_failure(e)
+
+    def prepare_embedding_cache_write(
+        self, result: EmbeddingResponse, request: Mapping[str, object], dynamic_cache_object: BaseCache | None = None
+    ) -> Callable[[], Awaitable[None]] | None:
+        """Capture the row indices before exposing the response to the caller."""
+        with self._handle_embedding_cache_errors():
+            if not self.should_use_cache(**request):
+                return None
+            snapshot: Final = result.with_embedding_rows(_embedding_rows_for_write(result), result.item_usage)
+            return partial(
+                self.async_add_cache_pipeline,
+                snapshot,
+                dynamic_cache_object=dynamic_cache_object,
+                **request,
+            )
+        return None
+
     async def async_add_cache_pipeline(
         self, result: EmbeddingResponse, dynamic_cache_object: BaseCache | None = None, **kwargs: object
-    ):
-        """
-        Async implementation of add_cache for Embedding calls
-
-        Does a bulk write, to prevent using too many clients
-        """
-        try:
+    ) -> None:
+        with self._handle_embedding_cache_errors():
             if self.should_use_cache(**kwargs) is not True:
                 return
 
@@ -1638,8 +1654,6 @@ class Cache:
                     await dynamic_cache_object.async_set_cache_pipeline(cache_list=cache_list, **kwargs)
                 else:
                     await self.cache.async_set_cache_pipeline(cache_list=cache_list, **kwargs)
-        except Exception as e:
-            self._log_add_cache_failure(e)
 
     def should_use_cache(self, **kwargs: object) -> bool:
         """

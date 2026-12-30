@@ -33,7 +33,6 @@ from litellm.caching.caching import (
     S3Cache,
     SerializedResponse,
     embedding_row_positions,
-    embedding_rows_for_write,
     has_per_input_extra_body,
     kwargs_for_input,
     prompt_is_filled_after_the_cache_lookup,
@@ -1557,14 +1556,9 @@ class LLMCachingHandler:
                     isinstance(result, EmbeddingResponse)
                     and not isinstance(cache.cache, S3Cache)  # s3 doesn't support bulk writing. Exclude.
                 ):
-                    if not cache.should_use_cache(**new_kwargs):
-                        return
-                    snapshot: Final = result.with_embedding_rows(embedding_rows_for_write(result), result.item_usage)
-                    create_cache_write_task(
-                        lambda: cache.async_add_cache_pipeline(
-                            snapshot, dynamic_cache_object=self.dual_cache, **new_kwargs
-                        )
-                    )
+                    write: Final = cache.prepare_embedding_cache_write(result, new_kwargs, self.dual_cache)
+                    if write is not None:
+                        create_cache_write_task(write)
                 else:
                     stored_response: Final = serialized_response(result)
                     create_cache_write_task(

@@ -3175,7 +3175,7 @@ async def test_embedding_cache_preserves_the_provider_indices_when_the_caller_re
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("row_type", ["read-only", "openai", "namespace"])
+@pytest.mark.parametrize("row_type", ["read-only", "openai", "namespace", "serialized"])
 async def test_cache_preserves_the_provider_indices_for_custom_embedding_rows(
     length_embedder: _LengthEmbedder, monkeypatch: pytest.MonkeyPatch, row_type: str
 ) -> None:
@@ -3187,7 +3187,17 @@ async def test_cache_preserves_the_provider_indices_for_custom_embedding_rows(
         def __setitem__(self, key: str, value: object) -> None:
             raise TypeError("Read-only embedding")
 
+    class SerializedRow:
+        def __init__(self, index: int, value: float) -> None:
+            self.index = index
+            self.vector = [value]
+
+        def model_dump(self) -> Mapping[str, object]:
+            return {"index": self.index, "embedding": self.vector, "object": "embedding"}
+
     def provider_row(index: int, value: float) -> object:
+        if row_type == "serialized":
+            return SerializedRow(index, value)
         if row_type == "openai":
             return OpenAIEmbedding(index=index, embedding=[value], object="embedding")
         if row_type == "namespace":
