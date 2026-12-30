@@ -276,6 +276,14 @@ pub(crate) const VERTEX_AI_PROVIDER_METADATA_FIELDS: [&str; 5] = [
     "vertex_ai_citation_metadata",
 ];
 
+/// `PROMPT_AND_OUTPUT_HIDDEN_PARAMS` from `constants.py`: the hidden params that hold a provider's
+/// prompt and output text or token ids, which message redaction drops.
+pub(crate) const PROMPT_AND_OUTPUT_HIDDEN_PARAMS: [&str; 3] = [
+    "fireworks_raw_outputs",
+    "fireworks_token_ids",
+    "fireworks_prompt_token_ids",
+];
+
 /// `BEDROCK_GUARDRAIL_TRACE_FIELDS` from `redact_messages.py`.
 pub(crate) const BEDROCK_GUARDRAIL_TRACE_FIELDS: [&str; 2] = ["trace", "amazon-bedrock-trace"];
 
@@ -394,6 +402,10 @@ mod tests {
     #[case::message_redaction_enable_headers(
         "MESSAGE_REDACTION_ENABLE_HEADERS",
         &MESSAGE_REDACTION_ENABLE_HEADERS
+    )]
+    #[case::prompt_and_output_hidden_params(
+        "PROMPT_AND_OUTPUT_HIDDEN_PARAMS",
+        &PROMPT_AND_OUTPUT_HIDDEN_PARAMS
     )]
     fn ordered_tables_match_python(#[case] name: &str, #[case] table: &[&str]) {
         assert_eq!(recorded(name), table);

@@ -275,6 +275,7 @@ def _constants() -> dict[str, list[str]]:
         "VERTEX_AI_PROVIDER_METADATA_FIELDS": list(vertex_ai.VERTEX_AI_PROVIDER_METADATA_FIELDS),
         "BEDROCK_GUARDRAIL_TRACE_FIELDS": list(redact_messages.BEDROCK_GUARDRAIL_TRACE_FIELDS),
         "MESSAGE_REDACTION_ENABLE_HEADERS": list(redact_messages.MESSAGE_REDACTION_ENABLE_HEADERS),
+        "PROMPT_AND_OUTPUT_HIDDEN_PARAMS": list(redact_messages.PROMPT_AND_OUTPUT_HIDDEN_PARAMS),
     }
     sets = {
         "_STAMPED_METADATA_KEYS": spend_tracking_utils._STAMPED_METADATA_KEYS,
