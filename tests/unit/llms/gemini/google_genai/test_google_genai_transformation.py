@@ -431,10 +431,9 @@ def test_native_candidate_count_reaches_gemini_only_when_the_model_can_return_it
 
 
 @pytest.mark.usefixtures("candidate_rows")
-@pytest.mark.parametrize("route", ["vertex_ai", "gemini"])
-def test_native_image_output_a_model_cannot_give_answers_a_400_naming_it(route: str) -> None:
+def test_native_image_output_a_vertex_model_cannot_give_answers_a_400_naming_it() -> None:
     with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
-        _native_config(route).map_generate_content_optional_params(
+        _native_config("vertex_ai").map_generate_content_optional_params(
             {"responseModalities": ["TEXT", "IMAGE"]}, _TEXT_OUTPUT_MODEL
         )
 
@@ -443,20 +442,47 @@ def test_native_image_output_a_model_cannot_give_answers_a_400_naming_it(route: 
 
 
 @pytest.mark.usefixtures("candidate_rows")
-@pytest.mark.parametrize("route", ["vertex_ai", "gemini"])
+def test_native_image_output_on_an_ai_studio_text_model_reaches_gemini() -> None:
+    mapped: Final = _native_config("gemini").map_generate_content_optional_params(
+        {"responseModalities": ["TEXT", "IMAGE"]}, _TEXT_OUTPUT_MODEL
+    )
+
+    assert mapped == {"responseModalities": ["TEXT", "IMAGE"]}
+
+
+@pytest.mark.usefixtures("candidate_rows")
 @pytest.mark.parametrize(
     ("modalities", "kept"),
     [pytest.param(["TEXT", "IMAGE"], ("TEXT",), id="keeps_text"), pytest.param(["IMAGE"], None, id="leaves_it_out")],
 )
-def test_native_drop_params_drops_image_output_a_model_cannot_give_and_keeps_its_candidates(
-    route: str, modalities: list[str], kept: tuple[str, ...] | None
+def test_native_drop_params_drops_image_output_a_vertex_model_cannot_give_and_keeps_its_candidates(
+    modalities: list[str], kept: tuple[str, ...] | None
 ) -> None:
-    mapped: Final = _native_config(route).map_generate_content_optional_params(
+    mapped: Final = _native_config("vertex_ai").map_generate_content_optional_params(
         {"candidateCount": 2, "responseModalities": modalities}, _TEXT_OUTPUT_MODEL, drop_params=True
     )
 
     assert next((mapped[key] for key in ("responseModalities", "response_modalities") if key in mapped), None) == kept
     assert 2 in mapped.values()
+
+
+@pytest.mark.usefixtures("candidate_rows")
+def test_native_response_modalities_without_image_on_a_vertex_image_model_answer_a_400() -> None:
+    with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
+        _native_config("vertex_ai").map_generate_content_optional_params(
+            {"responseModalities": ["TEXT"]}, _IMAGE_OUTPUT_MODEL
+        )
+
+    assert "always returns images" in excinfo.value.message
+
+
+@pytest.mark.usefixtures("candidate_rows")
+def test_native_drop_params_leaves_response_modalities_without_image_out_on_a_vertex_image_model() -> None:
+    mapped: Final = _native_config("vertex_ai").map_generate_content_optional_params(
+        {"candidateCount": 2, "responseModalities": ["TEXT"]}, _IMAGE_OUTPUT_MODEL, drop_params=True
+    )
+
+    assert mapped == {"candidate_count": 2}
 
 
 def _one_candidate_route(respx_mock: MockRouter) -> Route:

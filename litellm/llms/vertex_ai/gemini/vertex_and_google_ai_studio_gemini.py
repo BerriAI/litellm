@@ -873,20 +873,54 @@ def _candidate_count(value: object) -> int | None:
             return None
 
 
-def gemini_image_output(
-    model: str, modalities_param: str, asks_for_image: bool, drop_params: bool, llm_provider: str
-) -> Literal["forward"] | DropParam | UnsupportedParamsError:
-    if not asks_for_image or gemini_output_support(model, llm_provider).outputs_images is not False:
+@dataclass(frozen=True, slots=True)
+class DropModalities:
+    reason: str
+    kept: tuple[object, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _UnsupportedModalities:
+    reason: str
+    kept: tuple[object, ...]
+    message: str
+
+
+def _unsupported_modalities(
+    model: str, modalities_param: str, modalities: Sequence[object], support: GeminiOutputSupport
+) -> _UnsupportedModalities | None:
+    asks_for_image: Final = any(_is_image_modality(item) for item in modalities)
+    if asks_for_image and support.rejects_image_modality:
+        return _UnsupportedModalities(
+            "The model does not output images",
+            without_image_modality(modalities),
+            f"{model} does not output images, so {modalities_param} cannot ask for image output. Remove image from "
+            f"{modalities_param}",
+        )
+    if not asks_for_image and support.needs_image_modality:
+        return _UnsupportedModalities(
+            "Vertex AI image models always return images",
+            (),
+            f"{model} on Vertex AI always returns images, so {modalities_param} without image is not supported. Add "
+            f"image to {modalities_param} or leave it out",
+        )
+    return None
+
+
+def gemini_supported_modalities(
+    model: str, modalities_param: str, modalities: Sequence[object] | None, drop_params: bool, llm_provider: str
+) -> Literal["forward"] | DropModalities | UnsupportedParamsError:
+    if not modalities:
+        return "forward"
+    unsupported: Final = _unsupported_modalities(
+        model, modalities_param, modalities, gemini_output_support(model, llm_provider)
+    )
+    if unsupported is None:
         return "forward"
     if drops_unsupported_params(drop_params):
-        return DropParam("The model does not output images")
+        return DropModalities(unsupported.reason, unsupported.kept)
     return UnsupportedParamsError(
-        message=(
-            f"{model} does not output images, so {modalities_param} cannot ask for image output. Remove image from "
-            f"{modalities_param}, or set drop_params to drop it."
-        ),
-        model=model,
-        llm_provider=llm_provider,
+        message=f"{unsupported.message}, or set drop_params to drop it.", model=model, llm_provider=llm_provider
     )
 
 
@@ -986,13 +1020,14 @@ def without_image_modality(modalities: Sequence[object]) -> tuple[object, ...]:
     return tuple(item for item in modalities if not _is_image_modality(item))
 
 
-def _without_image_output(generation_config: Mapping[str, object], model: str, drop: DropParam) -> Mapping[str, object]:
-    verbose_logger.warning("Dropping image from responseModalities for %s. %s", model, drop.reason)
-    kept: Final = without_image_modality(native_response_modalities(generation_config) or ())
+def _with_supported_modalities(
+    generation_config: Mapping[str, object], model: str, drop: DropModalities
+) -> Mapping[str, object]:
+    verbose_logger.warning("Dropping unsupported responseModalities for %s. %s", model, drop.reason)
     return {
-        key: kept if key in ("responseModalities", "response_modalities") else value
+        key: drop.kept if key in ("responseModalities", "response_modalities") else value
         for key, value in generation_config.items()
-        if kept or key not in ("responseModalities", "response_modalities")
+        if drop.kept or key not in ("responseModalities", "response_modalities")
     }
 
 
@@ -1005,19 +1040,16 @@ def gemini_with_supported_output(
     forwarded_as_sent: frozenset[str] = frozenset(),
     count_param: str | None = None,
 ) -> Mapping[str, object]:
-    image_output: Final = gemini_image_output(
-        model,
-        "responseModalities",
-        "modalities" not in forwarded_as_sent and native_candidate_request(generation_config).asks_for_image,
-        drop_params,
-        llm_provider,
+    modalities: Final = None if "modalities" in forwarded_as_sent else native_response_modalities(generation_config)
+    modality_check: Final = gemini_supported_modalities(
+        model, "responseModalities", modalities, drop_params, llm_provider
     )
-    if isinstance(image_output, UnsupportedParamsError):
-        raise image_output
+    if isinstance(modality_check, UnsupportedParamsError):
+        raise modality_check
     config: Final = (
         generation_config
-        if image_output == "forward"
-        else _without_image_output(generation_config, model, image_output)
+        if modality_check == "forward"
+        else _with_supported_modalities(generation_config, model, modality_check)
     )
     found: Final = native_candidate_request(config)
     request: Final = found if count_param is None else replace(found, param=count_param)
@@ -2702,19 +2734,17 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         modalities: Final = (
             _ITEMS.validate_python(requested_modalities) if isinstance(requested_modalities, list) else None
         )
-        image_output: Final = gemini_image_output(
+        modality_check: Final = gemini_supported_modalities(
             model,
             "modalities",
-            modalities is not None and "image" in modalities and "modalities" not in allowed_openai_params,
+            None if "modalities" in allowed_openai_params else modalities,
             drop_params,
             self._route,
         )
-        if isinstance(image_output, UnsupportedParamsError) and not forwards_unsupported_output:
-            raise image_output
+        if isinstance(modality_check, UnsupportedParamsError) and not forwards_unsupported_output:
+            raise modality_check
         sent_modalities: Final = (
-            without_image_modality(modalities)
-            if modalities is not None and isinstance(image_output, DropParam)
-            else modalities
+            modality_check.kept or None if isinstance(modality_check, DropModalities) else modalities
         )
         candidate_count: Final = gemini_candidate_count(
             model,
@@ -2725,13 +2755,9 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         )
         if isinstance(candidate_count, UnsupportedParamsError) and not forwards_unsupported_output:
             raise candidate_count
-        if isinstance(image_output, DropParam):
-            verbose_logger.warning("Dropping image from modalities for %s. %s", model, image_output.reason)
-        response_modalities: Final = (
-            None
-            if sent_modalities is None or (isinstance(image_output, DropParam) and not sent_modalities)
-            else self.map_response_modalities(sent_modalities)
-        )
+        if isinstance(modality_check, DropModalities):
+            verbose_logger.warning("Dropping unsupported modalities for %s. %s", model, modality_check.reason)
+        response_modalities: Final = None if sent_modalities is None else self.map_response_modalities(sent_modalities)
         pins_fit: Final = self._schema_pins_fit(
             typed_request_params,
             model,

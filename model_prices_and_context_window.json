@@ -39976,7 +39976,8 @@
             "supports_search_tools_with_functions": true,
             "supports_url_context": true,
             "uses_v1alpha_api": true
-        }
+        },
+        "supports_multiple_candidates": false
     },
     "gemini-2.5-computer-use-preview-10-2025": {
         "input_cost_per_token": 1.25e-06,
@@ -41070,7 +41071,8 @@
             "supports_search_tools_with_functions": true,
             "supports_url_context": true,
             "uses_v1alpha_api": true
-        }
+        },
+        "supports_multiple_candidates": false
     },
     "gemini/gemini-flash-lite-latest": {
         "cache_read_input_token_cost": 3e-08,
@@ -41154,7 +41156,8 @@
             "supports_search_tools_with_functions": true,
             "supports_url_context": true,
             "uses_v1alpha_api": true
-        }
+        },
+        "supports_multiple_candidates": false
     },
     "gemini/gemini-2.5-flash-preview-tts": {
         "deprecation_date": "2027-01-30",
@@ -43095,7 +43098,8 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "source": "https://ai.google.dev/gemini-api/docs/pricing"
+        "source": "https://ai.google.dev/gemini-api/docs/pricing",
+        "supports_multiple_candidates": false
     },
     "gemini/gemma-4-31b-it": {
         "input_cost_per_token": 0.0,
@@ -43110,7 +43114,8 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "source": "https://ai.google.dev/gemini-api/docs/pricing"
+        "source": "https://ai.google.dev/gemini-api/docs/pricing",
+        "supports_multiple_candidates": false
     },
     "gemini/learnlm-1.5-pro-experimental": {
         "gemini_provider_config": {
@@ -43169,7 +43174,8 @@
         "supports_response_schema": false,
         "supports_system_messages": false,
         "supports_vision": false,
-        "supports_web_search": false
+        "supports_web_search": false,
+        "supports_multiple_candidates": false
     },
     "gemini/lyria-3-pro-preview": {
         "supports_part_media_resolution": false,
@@ -43195,7 +43201,8 @@
         "supports_vision": false,
         "supports_web_search": false,
         "output_cost_per_image": 0.08,
-        "successor_model": "gemini/lyria-3.5"
+        "successor_model": "gemini/lyria-3.5",
+        "supports_multiple_candidates": false
     },
     "gemini/veo-3.1-fast-generate-preview": {
         "deprecation_date": "2026-10-22",
@@ -77472,7 +77479,8 @@
             "supports_search_tools_with_functions": true,
             "supports_url_context": true,
             "uses_v1alpha_api": true
-        }
+        },
+        "supports_multiple_candidates": false
     },
     "gemini-exp-1206": {
         "cache_read_input_token_cost": 3e-08,
@@ -91788,7 +91796,8 @@
         "supports_system_messages": false,
         "supports_vision": false,
         "supports_web_search": false,
-        "output_cost_per_image": 0.08
+        "output_cost_per_image": 0.08,
+        "supports_multiple_candidates": false
     },
     "gemini/lyria-realtime-exp": {
         "deprecation_date": "2026-12-15",
@@ -127326,7 +127335,8 @@
             "supports_logprobs": false,
             "supports_search_tools_with_functions": true,
             "supports_url_context": true
-        }
+        },
+        "supports_multiple_candidates": false
     },
     "gemini/gemini-4-helium": {
         "alias_of": "gemini/gemini-helium"
@@ -155089,7 +155099,8 @@
         "supports_response_schema": false,
         "supports_system_messages": false,
         "supports_vision": false,
-        "supports_web_search": false
+        "supports_web_search": false,
+        "supports_multiple_candidates": false
     },
     "replicate/google/gemini-transcribe-1": {
         "input_cost_per_token": 1.25e-06,

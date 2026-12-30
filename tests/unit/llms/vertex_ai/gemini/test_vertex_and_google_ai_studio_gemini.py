@@ -3175,7 +3175,6 @@ def candidate_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     [
         pytest.param(ONE_CANDIDATE_MODEL, 2, None, "one candidate per request", id="one_candidate_model"),
         pytest.param(ONE_CANDIDATE_MODEL, 2, ["audio"], "one candidate per request", id="one_candidate_audio"),
-        pytest.param(IMAGE_OUTPUT_MODEL, 2, ["text"], "only when modalities is left out", id="image_model_text"),
         pytest.param(IMAGE_OUTPUT_MODEL, "2", ["image"], "only when modalities is left out", id="n_as_string"),
         pytest.param(IMAGE_OUTPUT_MODEL, 2.0, ["image"], "only when modalities is left out", id="n_as_float"),
         pytest.param(SEVERAL_CANDIDATES_MODEL, 2, ["text", "image"], "asks for image output", id="image_modality"),
@@ -3197,17 +3196,12 @@ def test_n_above_one_the_model_cannot_return_answers_a_400_saying_how_to_fix_it(
 
 
 @pytest.mark.usefixtures("candidate_rows")
-@pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "gemini"])
 @pytest.mark.parametrize("n", [1, 2])
-def test_image_modalities_on_a_model_without_image_output_answers_a_400_naming_the_image_output(
-    custom_llm_provider: Literal["vertex_ai", "gemini"], n: int
-) -> None:
+def test_image_modalities_on_a_vertex_model_without_image_output_answer_a_400_naming_the_image_output(n: int) -> None:
     from litellm.utils import get_optional_params
 
     with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
-        get_optional_params(
-            model=TEXT_OUTPUT_MODEL, custom_llm_provider=custom_llm_provider, n=n, modalities=["text", "image"]
-        )
+        get_optional_params(model=TEXT_OUTPUT_MODEL, custom_llm_provider="vertex_ai", n=n, modalities=["text", "image"])
 
     assert excinfo.value.status_code == 400
     assert "does not output images" in excinfo.value.message
@@ -3215,7 +3209,17 @@ def test_image_modalities_on_a_model_without_image_output_answers_a_400_naming_t
 
 
 @pytest.mark.usefixtures("candidate_rows")
-@pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "gemini"])
+def test_image_modalities_on_an_ai_studio_model_without_image_output_reach_gemini() -> None:
+    from litellm.utils import get_optional_params
+
+    optional_params: Final = get_optional_params(
+        model=TEXT_OUTPUT_MODEL, custom_llm_provider="gemini", n=1, modalities=["text", "image"]
+    )
+
+    assert optional_params["responseModalities"] == ["TEXT", "IMAGE"]
+
+
+@pytest.mark.usefixtures("candidate_rows")
 @pytest.mark.parametrize(
     ("modalities", "response_modalities"),
     [
@@ -3223,8 +3227,7 @@ def test_image_modalities_on_a_model_without_image_output_answers_a_400_naming_t
         pytest.param(["image"], None, id="leaves_modalities_out"),
     ],
 )
-def test_drop_params_drops_image_output_a_model_cannot_give_and_keeps_its_candidates(
-    custom_llm_provider: Literal["vertex_ai", "gemini"],
+def test_drop_params_drops_image_output_a_vertex_model_cannot_give_and_keeps_its_candidates(
     modalities: list[str],
     response_modalities: list[str] | None,
     caplog: pytest.LogCaptureFixture,
@@ -3234,7 +3237,7 @@ def test_drop_params_drops_image_output_a_model_cannot_give_and_keeps_its_candid
     with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
         optional_params: Final = get_optional_params(
             model=TEXT_OUTPUT_MODEL,
-            custom_llm_provider=custom_llm_provider,
+            custom_llm_provider="vertex_ai",
             n=2,
             modalities=modalities,
             drop_params=True,
@@ -3242,7 +3245,7 @@ def test_drop_params_drops_image_output_a_model_cannot_give_and_keeps_its_candid
 
     assert optional_params.get("responseModalities") == response_modalities
     assert optional_params["candidate_count"] == 2
-    assert len([record for record in caplog.records if "Dropping image" in record.getMessage()]) == 1
+    assert len([record for record in caplog.records if "Dropping unsupported modalities" in record.getMessage()]) == 1
 
 
 @pytest.mark.usefixtures("candidate_rows")
@@ -3265,7 +3268,7 @@ def test_allowed_openai_params_forwards_image_modalities_as_sent() -> None:
     ("model", "modalities"),
     [
         pytest.param(ONE_CANDIDATE_MODEL, None, id="one_candidate_model"),
-        pytest.param(IMAGE_OUTPUT_MODEL, ["text"], id="image_model_with_modalities"),
+        pytest.param(IMAGE_OUTPUT_MODEL, ["image"], id="image_model_with_modalities"),
         pytest.param(SEVERAL_CANDIDATES_MODEL, ["image", "text"], id="image_modality"),
     ],
 )
@@ -3368,17 +3371,42 @@ def test_completion_sends_n_above_one_to_gemini_only_when_the_model_can_return_i
 
 
 @pytest.mark.usefixtures("candidate_rows")
-@pytest.mark.parametrize("custom_llm_provider", ["vertex_ai", "gemini"])
-def test_text_only_modalities_on_an_image_model_points_at_leaving_modalities_out(
-    custom_llm_provider: Literal["vertex_ai", "gemini"],
+@pytest.mark.parametrize("n", [1, 2])
+@pytest.mark.parametrize("modalities", [["text"], ["audio"]])
+def test_modalities_without_image_on_a_vertex_image_model_answer_a_400_naming_the_image_output(
+    n: int, modalities: list[str]
 ) -> None:
     from litellm.utils import get_optional_params
 
     with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
-        get_optional_params(model=IMAGE_OUTPUT_MODEL, custom_llm_provider=custom_llm_provider, n=2, modalities=["text"])
+        get_optional_params(model=IMAGE_OUTPUT_MODEL, custom_llm_provider="vertex_ai", n=n, modalities=modalities)
 
-    assert "leave modalities out, or set drop_params" in excinfo.value.message
-    assert "n=1" not in excinfo.value.message
+    assert excinfo.value.status_code == 400
+    assert "always returns images" in excinfo.value.message
+    assert "n=" not in excinfo.value.message
+
+
+@pytest.mark.usefixtures("candidate_rows")
+def test_drop_params_leaves_modalities_without_image_out_on_a_vertex_image_model_and_keeps_n() -> None:
+    from litellm.utils import get_optional_params
+
+    optional_params: Final = get_optional_params(
+        model=IMAGE_OUTPUT_MODEL, custom_llm_provider="vertex_ai", n=2, modalities=["text"], drop_params=True
+    )
+
+    assert "responseModalities" not in optional_params
+    assert optional_params["candidate_count"] == 2
+
+
+@pytest.mark.usefixtures("candidate_rows")
+def test_text_only_modalities_on_an_ai_studio_image_model_reach_gemini() -> None:
+    from litellm.utils import get_optional_params
+
+    optional_params: Final = get_optional_params(
+        model=IMAGE_OUTPUT_MODEL, custom_llm_provider="gemini", n=1, modalities=["text"]
+    )
+
+    assert optional_params["responseModalities"] == ["TEXT"]
 
 
 @pytest.mark.usefixtures("candidate_rows")
