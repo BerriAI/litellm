@@ -444,31 +444,6 @@ def coerce_numeric_form_fields(
     }
 
 
-_PROMPT_FIELD_ROOTS: Final = frozenset({"prompt", "messages"})
-
-
-def _sends_prompt_outside_prompt(name: str) -> bool:
-    return name != "prompt" and name.split("[", 1)[0] in _PROMPT_FIELD_ROOTS
-
-
-def prompt_sent_outside_prompt_error(fields: Mapping[str, object]) -> ProxyException | None:
-    """
-    Input guardrails on image edits and videos read only ``prompt``, while every other caller field,
-    ``extra_body`` included, is forwarded to the provider. Form parsers read ``prompt[]`` as ``prompt``,
-    so prompt text under a bracketed ``prompt`` or under ``messages`` would reach the provider unguarded.
-    """
-    extra_body: Final = as_str_mapping(fields.get("extra_body")) or {}
-    misplaced: Final = next((name for name in chain(fields, extra_body) if _sends_prompt_outside_prompt(name)), None)
-    if misplaced is None:
-        return None
-    return ProxyException(
-        message=f"Unsupported parameter: '{misplaced}'. Send the prompt as one string in 'prompt'.",
-        type="invalid_request_error",
-        param=misplaced,
-        code=status.HTTP_400_BAD_REQUEST,
-    )
-
-
 _DIGIT: Final = 1
 _MINUS: Final = 2
 _BEFORE_A_VALUE: Final = 3

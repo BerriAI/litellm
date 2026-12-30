@@ -1,7 +1,7 @@
 import hashlib
 from collections.abc import Callable, Container, Mapping, Sequence
 from dataclasses import dataclass
-from functools import lru_cache, reduce
+from functools import lru_cache, partial, reduce
 from itertools import chain
 from types import MappingProxyType
 from typing import Annotated, Final, Protocol, TypeAlias, TypeVar
@@ -370,6 +370,43 @@ def _malformed_tool_fields(data: Mapping[str, object]) -> tuple[MalformedField |
     return (_malformed_tools(data), _malformed_web_search_options(data))
 
 
+_PROMPT_ROUTES: Final = frozenset(
+    {"aimage_edit", "avideo_generation", "avideo_edit", "avideo_extension", "avideo_remix"}
+)
+_PROMPT_FIELD_ROOTS: Final = frozenset({"prompt", "messages"})
+
+
+def _sends_prompt_outside_prompt(name: str) -> bool:
+    return name != "prompt" and name.split("[", 1)[0] in _PROMPT_FIELD_ROOTS
+
+
+def _without_field(name: str, data: Mapping[str, object]) -> Mapping[str, object]:
+    kept: Final = {key: value for key, value in data.items() if key != name}
+    extra_body: Final = as_str_mapping(data.get("extra_body"))
+    if extra_body is None or name not in extra_body:
+        return kept
+    return {**kept, "extra_body": {key: value for key, value in extra_body.items() if key != name}}
+
+
+def _prompt_fields_outside_prompt(data: Mapping[str, object]) -> tuple[MalformedField, ...]:
+    """
+    Input guardrails on these routes read only ``prompt``, while the provider gets every other field the caller sent,
+    ``extra_body`` included, and form parsers read ``prompt[]`` as ``prompt``. Prompt text under another ``prompt``
+    or ``messages`` field would reach the provider unguarded.
+    """
+    extra_body: Final = as_str_mapping(data.get("extra_body")) or {}
+    return tuple(
+        MalformedField(
+            name,
+            f"Unsupported parameter: '{name}'. Send the prompt as one string in 'prompt'. "
+            + _drop_params_hint(f"'{name}'"),
+            partial(_without_field, name),
+        )
+        for name in chain(data, extra_body)
+        if _sends_prompt_outside_prompt(name)
+    )
+
+
 def _resolve_malformed_fields(
     data: Mapping[str, object],
     checked: tuple[MalformedField | None, ...],
@@ -453,7 +490,10 @@ def resolve_deployment_request_fields(
     request: Final = kwargs if from_the_client else _with_a_configured_drop_list_the_call_can_read(kwargs)
     drop_list: Final = (_malformed_additional_drop_params(request),) if from_the_client else ()
     tool_fields: Final = _malformed_tool_fields(request) if route in ROUTES_WITH_TOOLS else ()
-    return _resolve_malformed_fields(request, (*drop_list, *tool_fields), lambda: (_request_drop_policy(request),))
+    prompt_fields: Final = _prompt_fields_outside_prompt(request) if route in _PROMPT_ROUTES else ()
+    return _resolve_malformed_fields(
+        request, (*drop_list, *tool_fields, *prompt_fields), lambda: (_request_drop_policy(request),)
+    )
 
 
 def _request_drop_policy(request: Mapping[str, object]) -> DropPolicy:

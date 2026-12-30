@@ -1131,7 +1131,9 @@ def test_image_edit_json_body_with_image_references_reaches_openai_as_json(monke
     assert [image["b64_json"] for image in response.json()["data"]] == ["ZWRpdGVk"]
 
 
-def _edit_through_openai(monkeypatch: pytest.MonkeyPatch, **request: object) -> tuple[httpx.Response, respx.Route]:
+def _edit_through_openai(
+    monkeypatch: pytest.MonkeyPatch, deployment_params: Mapping[str, object] | None = None, **request: object
+) -> tuple[httpx.Response, respx.Route]:
     from litellm.proxy import proxy_server
 
     cache: Final = UserApiKeyCache()
@@ -1143,6 +1145,7 @@ def _edit_through_openai(monkeypatch: pytest.MonkeyPatch, **request: object) -> 
                     "model": "openai/gpt-image-1",
                     "api_key": "sk-upstream",
                     "api_base": "https://edit.example/v1",
+                    **(deployment_params or {}),
                 },
             }
         ],
@@ -1239,6 +1242,41 @@ def test_image_edit_prompt_text_outside_prompt_never_reaches_the_provider(
     error: Final = response.json()["error"]
     assert (error["type"], error["param"]) == ("invalid_request_error", misplaced)
     assert upstream.calls.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("request_fields", "sent_field"),
+    [
+        pytest.param(
+            {"files": _EDIT_IMAGE_UPLOAD, "data": {"model": "gpt-image-1", "prompt": "add a hat", "prompt[]": _EMAIL_REQUEST}},
+            b'name="prompt[]"',
+            id="form_prompt_array",
+        ),
+        pytest.param(
+            {
+                "json": {
+                    "model": "gpt-image-1",
+                    "images": _EDIT_IMAGE_REFERENCE,
+                    "prompt": "add a hat",
+                    "extra_body": {"messages": _EMAIL_REQUEST},
+                }
+            },
+            b'"messages"',
+            id="json_extra_body_messages",
+        ),
+    ],
+)
+def test_image_edit_drop_params_drops_prompt_text_outside_prompt_and_serves_the_edit(
+    monkeypatch: pytest.MonkeyPatch, request_fields: Mapping[str, object], sent_field: bytes
+) -> None:
+    response, upstream = _edit_through_openai(monkeypatch, deployment_params={"drop_params": True}, **request_fields)
+
+    assert response.status_code == 200, response.text
+    assert upstream.calls.call_count == 1
+    sent: Final = upstream.calls.last.request.content
+    assert b"add a hat" in sent
+    assert sent_field not in sent
+    assert b"jane@example.com" not in sent
 
 
 def test_image_edit_fields_named_like_prompt_but_outside_it_still_reach_the_provider(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1,6 +1,5 @@
 #### Video Endpoints #####
 
-from collections.abc import Mapping
 from typing import Final
 
 from fastapi import APIRouter, Depends, File, Form, Request, Response, UploadFile
@@ -12,7 +11,6 @@ from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_au
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
-    prompt_sent_outside_prompt_error,
     read_request_body,
 )
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
@@ -40,7 +38,6 @@ from litellm.types.videos.utils import (
 
 router: Final = APIRouter()
 _OPAQUE_VALUE_ADAPTER: Final = TypeAdapter(object)
-_REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
 
 
 @router.post(
@@ -94,9 +91,6 @@ async def video_generation(
 
     # Read request body
     data: Final = await read_request_body(request=request)
-    misplaced_prompt: Final = prompt_sent_outside_prompt_error(_REQUEST_FIELDS.validate_python(data))
-    if misplaced_prompt is not None:
-        raise misplaced_prompt
     requested: Final = VideoRequestRoute.model_validate(data)
     if input_reference is not None:
         input_reference_file: Final = await batch_to_bytesio([input_reference])
@@ -480,9 +474,6 @@ async def video_remix(
     )
 
     data: Final = await read_request_body(request=request)
-    misplaced_prompt: Final = prompt_sent_outside_prompt_error(_REQUEST_FIELDS.validate_python(data))
-    if misplaced_prompt is not None:
-        raise misplaced_prompt
     requested: Final = VideoRequestRoute.model_validate(data)
     data["video_id"] = video_id
 
@@ -800,9 +791,6 @@ async def video_edit(
     )
 
     data: Final = await read_request_body(request=request)
-    misplaced_prompt: Final = prompt_sent_outside_prompt_error(_REQUEST_FIELDS.validate_python(data))
-    if misplaced_prompt is not None:
-        raise misplaced_prompt
     requested: Final = VideoRequestRoute.model_validate(data)
     uploaded_video: Final = data.pop("video", None)
     if isinstance(uploaded_video, StarletteUploadFile):
@@ -913,9 +901,6 @@ async def video_extension(
     )
 
     data: Final = await read_request_body(request=request)
-    misplaced_prompt: Final = prompt_sent_outside_prompt_error(_REQUEST_FIELDS.validate_python(data))
-    if misplaced_prompt is not None:
-        raise misplaced_prompt
     requested: Final = VideoRequestRoute.model_validate(data)
     data["video_id"] = video_reference_to_id(data.pop("video", None))
 

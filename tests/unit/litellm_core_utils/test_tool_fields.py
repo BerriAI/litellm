@@ -1035,3 +1035,100 @@ def test_an_allowed_tools_choice_without_mcp_entries_survives_a_dropped_mcp_tool
     )
 
     assert params == {"tools": [_GOOD_TOOL], "tool_choice": tool_choice}
+
+
+_PROMPT_TEXT: Final = "a name tag for jane@example.com"
+_PROMPT_ROUTES: Final = pytest.mark.parametrize(
+    "route", ["aimage_edit", "avideo_generation", "avideo_edit", "avideo_extension", "avideo_remix"]
+)
+
+
+def _prompt_route_request(route: str, **fields: object) -> dict[str, object]:
+    return {
+        "model": "sora-2",
+        "prompt": "a sunset",
+        "proxy_server_request": {"url": "/v1/videos", "body": {"model": "sora-2", "prompt": "a sunset", **fields}},
+        "litellm_logging_obj": Logging(
+            model="sora-2",
+            messages=[],
+            stream=False,
+            call_type=route,
+            start_time=datetime.datetime.now(),
+            litellm_call_id="call-1",
+            function_id="fn-1",
+        ),
+        **fields,
+    }
+
+
+@_PROMPT_ROUTES
+@pytest.mark.parametrize(
+    ("fields", "misplaced"),
+    [
+        pytest.param({"prompt[]": _PROMPT_TEXT}, "prompt[]", id="prompt_array"),
+        pytest.param({"prompt[0]": _PROMPT_TEXT}, "prompt[0]", id="prompt_index"),
+        pytest.param({"messages": _PROMPT_TEXT}, "messages", id="messages"),
+        pytest.param({"messages[][content]": _PROMPT_TEXT}, "messages[][content]", id="messages_array"),
+        pytest.param({"extra_body": {"messages": _PROMPT_TEXT}}, "messages", id="extra_body_messages"),
+        pytest.param({"extra_body": {"prompt[]": _PROMPT_TEXT}}, "prompt[]", id="extra_body_prompt_array"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_prompt_text_outside_prompt_answers_400_naming_the_field(
+    route: str, fields: Mapping[str, object], misplaced: str
+) -> None:
+    """regression: input guardrails on these routes read only `prompt`, so prompt text under another field reached the provider unguarded."""
+    with pytest.raises(litellm.MalformedRequestFieldError) as raised:
+        await async_pre_call_deployment_hook(_prompt_route_request(route, **fields), route)
+
+    assert (raised.value.status_code, raised.value.param, raised.value.type) == (400, misplaced, "invalid_request_error")
+
+
+@_PROMPT_ROUTES
+@pytest.mark.asyncio
+async def test_drop_params_drops_prompt_text_outside_prompt_and_keeps_the_rest(route: str) -> None:
+    sent: Final = _prompt_route_request(
+        route,
+        drop_params=True,
+        **{"prompt[]": _PROMPT_TEXT, "messages": _PROMPT_TEXT, "extra_body": {"messages": _PROMPT_TEXT, "seed": 7}},
+    )
+
+    resolved: Final = await async_pre_call_deployment_hook(sent, route)
+
+    assert "prompt[]" not in resolved and "messages" not in resolved
+    assert (resolved["prompt"], resolved["extra_body"]) == ("a sunset", {"seed": 7})
+
+
+@pytest.mark.asyncio
+async def test_additional_drop_params_naming_the_field_drops_it() -> None:
+    resolved: Final = await async_pre_call_deployment_hook(
+        _prompt_route_request("aimage_edit", additional_drop_params=["messages"], messages=_PROMPT_TEXT), "aimage_edit"
+    )
+
+    assert "messages" not in resolved
+    assert resolved["prompt"] == "a sunset"
+
+
+@_PROMPT_ROUTES
+@pytest.mark.asyncio
+async def test_fields_that_only_look_like_prompt_reach_the_provider_untouched(route: str) -> None:
+    fields: Final = {
+        "prompt_strength": "0.4",
+        "negative_prompt": "blurry",
+        "imageConfig[aspectRatio]": "9:16",
+        "extra_body": {"prompt": "a sunset", "seed": 7},
+    }
+
+    resolved: Final = await async_pre_call_deployment_hook(_prompt_route_request(route, **fields), route)
+
+    assert {name: resolved[name] for name in (*fields, "prompt")} == {**fields, "prompt": "a sunset"}
+
+
+@pytest.mark.parametrize("route", ["acompletion", "aimage_generation"])
+@pytest.mark.asyncio
+async def test_routes_that_read_messages_keep_them(route: str) -> None:
+    resolved: Final = await async_pre_call_deployment_hook(
+        _prompt_route_request(route, messages=[{"role": "user", "content": _PROMPT_TEXT}]), route
+    )
+
+    assert resolved["messages"] == [{"role": "user", "content": _PROMPT_TEXT}]

@@ -41,7 +41,6 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     coerce_numeric_form_fields,
     dispatches_url_model,
     numeric_form_fields,
-    prompt_sent_outside_prompt_error,
     read_json_route_body,
     resolve_inference_model,
 )
@@ -431,9 +430,6 @@ async def image_edit_api(
         for key, value in chain(IMAGE_EDIT_OPTIONAL_FIELD_DEFAULTS.items(), form_fields.items())
         if key not in BRACKETED_FILE_FIELDS
     }
-    misplaced_prompt: Final = prompt_sent_outside_prompt_error(data)
-    if misplaced_prompt is not None:
-        raise misplaced_prompt
     if "stream" in data:
         data["stream"] = image_stream_requested(data["stream"])
     image_files: Final = await batch_to_bytesio(image if image is not None else image_array)

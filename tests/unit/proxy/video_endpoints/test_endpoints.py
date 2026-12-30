@@ -38,7 +38,7 @@ import pytest
 
 import litellm.proxy.proxy_server as proxy_server
 import litellm.proxy.video_endpoints.endpoints as endpoints
-from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.utils import ProxyLogging
 from litellm.router import Router
@@ -901,44 +901,3 @@ async def test_extension__restamps_new_video_id_with_source_model_id(harness: Ha
     resp: Final = await call_extension(harness, body={"prompt": "continue", "video": {"id": AZURE_VIDEO_ID}})
 
     _assert_id_resolves_to_deployment(resp)
-
-
-# =========================================================================== #
-#   Prompt text outside `prompt` on every video route that carries a prompt   #
-# =========================================================================== #
-
-
-async def _call_remix_of_azure_video(harness: Harness, *, body: Dict[str, Any]):
-    return await call_remix(harness, AZURE_VIDEO_ID, body=body)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "call",
-    [
-        pytest.param(call_generation, id="generation"),
-        pytest.param(call_edit, id="edit"),
-        pytest.param(_call_remix_of_azure_video, id="remix"),
-        pytest.param(call_extension, id="extension"),
-    ],
-)
-@pytest.mark.parametrize(
-    ("extra_fields", "misplaced"),
-    [
-        pytest.param({"prompt[]": "a name tag for jane@example.com"}, "prompt[]", id="prompt_array"),
-        pytest.param({"messages": "a name tag for jane@example.com"}, "messages", id="messages"),
-        pytest.param({"extra_body": {"messages": "a name tag for jane@example.com"}}, "messages", id="extra_body_messages"),
-    ],
-)
-async def test_video_prompt_text_outside_prompt_is_refused_before_the_request_is_processed(
-    harness: Harness,
-    call: Callable[..., Awaitable[object]],
-    extra_fields: Dict[str, object],
-    misplaced: str,
-) -> None:
-    """regression: video input guardrails read only `prompt`, so prompt text under another field reached the provider unguarded."""
-    with pytest.raises(ProxyException) as refused:
-        await call(harness, body={"model": "sora-2", "prompt": "a sunset", "video": {"id": AZURE_VIDEO_ID}, **extra_fields})
-
-    assert (refused.value.code, refused.value.type, refused.value.param) == ("400", "invalid_request_error", misplaced)
-    assert harness.base_process.call_count == 0
