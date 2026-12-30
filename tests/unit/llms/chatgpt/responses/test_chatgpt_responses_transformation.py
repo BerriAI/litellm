@@ -763,7 +763,9 @@ def chatgpt_token_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CHATGPT_AUTH_FILE", raising=False)
 
 
-def _completed_codex_upstream(output_text: str, incomplete_reason: str | None = None) -> MagicMock:
+def _completed_codex_upstream(
+    output_text: str, incomplete_reason: str | None = None, echoed_instructions: str | None = None
+) -> MagicMock:
     status: Final = "completed" if incomplete_reason is None else "incomplete"
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -775,7 +777,7 @@ def _completed_codex_upstream(output_text: str, incomplete_reason: str | None = 
                 "created_at": 1,
                 "status": status,
                 "incomplete_details": None if incomplete_reason is None else {"reason": incomplete_reason},
-                "instructions": json.loads(request.content)["instructions"],
+                "instructions": echoed_instructions or json.loads(request.content)["instructions"],
                 "model": "gpt-5.5",
                 "output": [
                     {
@@ -1171,14 +1173,20 @@ async def test_async_json_object_request_moves_the_instructions_and_the_reply_sh
     assert reply.instructions == f"{get_chatgpt_default_instructions()}\n\n{_JSON_INSTRUCTION}"
 
 
-def _json_object_replies(stream: bool, **kwargs: object) -> list[litellm.ResponsesAPIResponse]:
+def _json_object_replies(
+    stream: bool, echoed_instructions: str | None = None, **kwargs: object
+) -> list[litellm.ResponsesAPIResponse]:
     response: Final = litellm.responses(
         model="chatgpt/gpt-6.1-sol",
         input=_CITY_QUESTION,
         text={"format": {"type": "json_object"}},
         stream=stream,
         client=HTTPHandler(
-            client=httpx.Client(transport=httpx.MockTransport(_completed_codex_upstream('{"city": "Paris"}')))
+            client=httpx.Client(
+                transport=httpx.MockTransport(
+                    _completed_codex_upstream('{"city": "Paris"}', echoed_instructions=echoed_instructions)
+                )
+            )
         ),
         **kwargs,
     )
@@ -1194,6 +1202,18 @@ def test_json_object_reply_shows_the_callers_instructions_after_they_move_into_i
     replies: Final = _json_object_replies(stream, instructions=_JSON_INSTRUCTION, turn_off_message_logging=redacted)
 
     assert [reply.instructions for reply in replies] == [f"{get_chatgpt_default_instructions()}\n\n{_JSON_INSTRUCTION}"]
+
+
+@pytest.mark.usefixtures("chatgpt_token_dir")
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+def test_json_object_reply_keeps_instructions_chatgpt_echoes_when_they_are_not_the_codex_base_prompt(
+    stream: bool,
+) -> None:
+    echoed: Final = "Instructions ChatGPT echoed back."
+
+    replies: Final = _json_object_replies(stream, echoed_instructions=echoed, instructions=_JSON_INSTRUCTION)
+
+    assert [reply.instructions for reply in replies] == [echoed]
 
 
 _HOOK_INSTRUCTION: Final = "Reply in JSON with the key city only."
