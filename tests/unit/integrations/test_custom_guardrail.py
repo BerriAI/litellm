@@ -2965,6 +2965,226 @@ class TestApplyGuardrailStyleDeploymentDispatch:
         assert guardrail.apply_called is False
 
 
+_EMAIL: Final = "jane.doe@example.com"
+_PROMPT: Final = f"Repeat back this email address: {_EMAIL}"
+
+
+class _EmailMaskingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="mask-email", event_hook=GuardrailEventHooks.pre_call, default_on=False)
+        self.runs = 0
+
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        self.runs += 1
+        return {**inputs, "texts": [text.replace(_EMAIL, "[EMAIL]") for text in inputs.get("texts") or []]}
+
+
+_PROVIDER_REPLIES: Final = {
+    "/chat/completions": {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "gpt-5.4-nano",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    },
+    "/messages": {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-haiku-5-5",
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    },
+    "/responses": {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 0,
+        "status": "completed",
+        "model": "gpt-5.4-nano",
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_1",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+            }
+        ],
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    },
+    "/embeddings": {
+        "object": "list",
+        "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+        "model": "text-embedding-3-small",
+        "usage": {"prompt_tokens": 1, "total_tokens": 1},
+    },
+}
+
+
+class TestFallbackModelLevelGuardrailRunsOnEveryEndpoint:
+    """A fallback model's own masking guardrail masks the request it receives once, on every endpoint, not only chat."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("model", "send", "caller_metadata"),
+        [
+            pytest.param(
+                "openai/gpt-5.4-nano",
+                lambda router: router.acompletion(model="primary", messages=[{"role": "user", "content": _PROMPT}]),
+                None,
+                id="chat_completions",
+            ),
+            pytest.param(
+                "anthropic/claude-haiku-5-5",
+                lambda router: router.aanthropic_messages(
+                    model="primary",
+                    max_tokens=16,
+                    metadata={"user_id": "user-1"},
+                    messages=[{"role": "user", "content": _PROMPT}],
+                ),
+                {"user_id": "user-1"},
+                id="anthropic_messages",
+            ),
+            pytest.param(
+                "openai/gpt-5.4-nano",
+                lambda router: router.aanthropic_messages(
+                    model="primary", max_tokens=16, messages=[{"role": "user", "content": _PROMPT}]
+                ),
+                None,
+                id="anthropic_messages_bridged_to_openai",
+            ),
+            pytest.param(
+                "openai/gpt-5.4-nano",
+                lambda router: router.aresponses(model="primary", input=_PROMPT, metadata={"team": "qa"}),
+                {"team": "qa"},
+                id="responses",
+            ),
+            pytest.param(
+                "anthropic/claude-haiku-5-5",
+                lambda router: router.aresponses(model="primary", input=_PROMPT),
+                None,
+                id="responses_bridged_to_anthropic",
+            ),
+            pytest.param(
+                "openai/text-embedding-3-small",
+                lambda router: router.aembedding(model="primary", input=[_PROMPT]),
+                None,
+                id="embeddings",
+            ),
+        ],
+    )
+    async def test_fallback_request_reaches_provider_masked(
+        self, model, send, caller_metadata, monkeypatch: pytest.MonkeyPatch
+    ):
+        guardrail: Final = _EmailMaskingGuardrail()
+        primary_bodies, guarded_bodies = await _send_through_fallback(
+            model, send, guardrail, primary_guardrails=None, monkeypatch=monkeypatch
+        )
+
+        assert primary_bodies and all(_EMAIL in body for body in primary_bodies)
+        assert len(guarded_bodies) == 1
+        assert _EMAIL not in guarded_bodies[0]
+        assert "[EMAIL]" in guarded_bodies[0]
+        assert guardrail.runs == 1
+        assert json.loads(guarded_bodies[0]).get("metadata") == caller_metadata
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("model", "send"),
+        [
+            pytest.param(
+                "openai/gpt-5.4-nano",
+                lambda router: router.acompletion(model="primary", messages=[{"role": "user", "content": _PROMPT}]),
+                id="chat_completions",
+            ),
+            pytest.param(
+                "anthropic/claude-haiku-5-5",
+                lambda router: router.aanthropic_messages(
+                    model="primary", max_tokens=16, messages=[{"role": "user", "content": _PROMPT}]
+                ),
+                id="anthropic_messages",
+            ),
+            pytest.param(
+                "openai/gpt-5.4-nano",
+                lambda router: router.aresponses(model="primary", input=_PROMPT),
+                id="responses",
+            ),
+        ],
+    )
+    async def test_fallback_scans_again_when_primary_has_the_same_guardrail(
+        self, model, send, monkeypatch: pytest.MonkeyPatch
+    ):
+        guardrail: Final = _EmailMaskingGuardrail()
+        primary_bodies, guarded_bodies = await _send_through_fallback(
+            model, send, guardrail, primary_guardrails=["mask-email"], monkeypatch=monkeypatch
+        )
+
+        assert primary_bodies and guarded_bodies
+        assert not any(_EMAIL in body for body in (*primary_bodies, *guarded_bodies))
+
+
+async def _send_through_fallback(
+    model: str,
+    send,
+    guardrail: CustomGuardrail,
+    primary_guardrails: list[str] | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[str], list[str]]:
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    import litellm
+
+    received: Final[list[tuple[str, str]]] = []
+
+    async def provider(request: web.Request) -> web.Response:
+        deployment: Final = request.match_info["deployment"]
+        received.append((deployment, await request.text()))
+        if deployment == "primary":
+            return web.json_response({"error": {"message": "primary down", "type": "overloaded_error"}}, status=503)
+        return web.json_response(next(reply for suffix, reply in _PROVIDER_REPLIES.items() if request.path.endswith(suffix)))
+
+    app: Final = web.Application()
+    app.router.add_post("/{deployment}/{tail:.*}", provider)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    api_base_suffix: Final = "" if model.startswith("anthropic/") else "/v1"
+    primary_params: Final = {
+        "model": model,
+        "api_key": "test-key",
+        **({} if primary_guardrails is None else {"guardrails": primary_guardrails}),
+    }
+    async with TestServer(app) as server:
+        base: Final = str(server.make_url(""))
+        router: Final = litellm.Router(
+            model_list=[
+                {"model_name": "primary", "litellm_params": {**primary_params, "api_base": f"{base}/primary{api_base_suffix}"}},
+                {
+                    "model_name": "guarded",
+                    "litellm_params": {
+                        "model": model,
+                        "api_key": "test-key",
+                        "api_base": f"{base}/guarded{api_base_suffix}",
+                        "guardrails": ["mask-email"],
+                    },
+                },
+            ],
+            fallbacks=[{"primary": ["guarded"]}],
+            num_retries=0,
+        )
+        await send(router)
+
+    return (
+        [body for deployment, body in received if deployment == "primary"],
+        [body for deployment, body in received if deployment == "guarded"],
+    )
+
+
 class TestOnlyScanNewMessages:
     """Incremental guardrail scanning: only send text segments not already scanned this session."""
 

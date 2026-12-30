@@ -1,6 +1,7 @@
 import contextlib
 import contextvars
 import copy
+import functools
 import hashlib
 import json
 import os
@@ -24,7 +25,7 @@ from typing import (
 )
 
 import httpx
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
@@ -55,6 +56,7 @@ from litellm.types.llms.openai import AllMessageValues
 from litellm.types.proxy.guardrails.guardrail_hooks.base import GuardrailConfigModel
 from litellm.types.utils import (
     CallTypes,
+    CallTypesLiteral,
     GenericGuardrailAPIInputs,
     GuardrailStatus,
     GuardrailTracingDetail,
@@ -101,6 +103,7 @@ _WEB_SEARCH_DENIED_MARKER: Final = f"web_search_denied:{_PRE_CALL_EXECUTED_TOKEN
 _PRE_CALL_RAISED_TOKEN: Final = secrets.token_hex(16)
 _DEPLOYMENT_HOOK_RAN_TOKEN: Final = secrets.token_hex(16)
 _POST_CALL_CHECKED_TOKEN: Final = secrets.token_hex(16)
+_DEPLOYMENT_PRE_CALL_TOKEN: Final = secrets.token_hex(16)
 
 _GUARDRAIL_BLOCK_STATUS_CODES: Final = frozenset({400, 403, 422})
 
@@ -531,6 +534,29 @@ def _request_is_streaming(data: object, event_type: GuardrailEventHooks | None =
     return (
         data.get("stream") is True
         or data.get(SERVER_STREAMING_CLASSIFICATION_KEY) is SERVER_STREAMING_CLASSIFICATION_MARKER
+    )
+
+
+_CALL_TYPE_LITERAL: Final[TypeAdapter[CallTypesLiteral]] = TypeAdapter(CallTypesLiteral)
+
+
+def _call_type_literal(call_type: CallTypes) -> CallTypesLiteral | None:
+    try:
+        return _CALL_TYPE_LITERAL.validate_python(call_type.value)
+    except ValidationError:
+        return None
+
+
+@functools.cache
+def _guardrail_call_types() -> Mapping[CallTypes, CallTypesLiteral]:
+    from litellm.llms import load_guardrail_translation_mappings
+
+    return MappingProxyType(
+        {
+            call_type: literal
+            for call_type in load_guardrail_translation_mappings()
+            if (literal := _call_type_literal(call_type)) is not None
+        }
     )
 
 
@@ -1417,27 +1443,46 @@ class CustomGuardrail(CustomLogger):
         if self.should_run_guardrail(data=kwargs, event_type=GuardrailEventHooks.pre_call) is not True:
             return kwargs
 
-        # CHECK IF GUARDRAIL REJECTS THE REQUEST
-        if call_type == CallTypes.completion or call_type == CallTypes.acompletion:
-            target: Final = self._deployment_hook_target()
-            if target is not self:
-                kwargs["guardrail_to_apply"] = self
-            try:
-                result: Final = await target.async_pre_call_hook(
-                    user_api_key_dict=_user_api_key_auth_from_request(kwargs),
-                    cache=dc,
-                    data=kwargs,
-                    call_type="completion" if call_type == CallTypes.completion else "acompletion",
-                )
-            finally:
-                self._record_deployment_hook_run(kwargs)
+        guardrail_call_type: Final = None if call_type is None else _guardrail_call_types().get(call_type)
+        if guardrail_call_type is None or self._ran_for_bridging_call(kwargs, guardrail_call_type):
+            return kwargs
 
-            if result is not None and isinstance(result, dict):
-                result_messages: Final = result.get("messages")
-                if result_messages is not None:  # update for any pii / masking logic
-                    kwargs["messages"] = result_messages
+        target: Final = self._deployment_hook_target()
+        if target is not self:
+            kwargs["guardrail_to_apply"] = self
+        try:
+            result: Final = await target.async_pre_call_hook(
+                user_api_key_dict=_user_api_key_auth_from_request(kwargs),
+                cache=dc,
+                data=kwargs,
+                call_type=guardrail_call_type,
+            )
+        finally:
+            self._record_deployment_hook_run(kwargs)
 
+        _record_guardrail_marker(kwargs, self._deployment_pre_call_marker(guardrail_call_type))
+        if isinstance(result, dict):
+            kwargs.update(
+                {
+                    key: value
+                    for key, value in _REQUEST_FIELDS.validate_python(result).items()
+                    if key in _PRE_CALL_CONTENT_KEYS and value is not None
+                }
+            )
         return kwargs
+
+    def _deployment_pre_call_marker(self, call_type: CallTypesLiteral) -> str | None:
+        return self._marker(f"{_DEPLOYMENT_PRE_CALL_TOKEN}:{call_type}")
+
+    def _ran_for_bridging_call(self, data: Mapping[str, object], call_type: CallTypesLiteral) -> bool:
+        """Whether this attempt's call of another API already ran this guardrail, so this call is that one
+        bridged into a second API and its request was scanned. A retry or fallback attempt repeats the
+        original call type, so it scans its own request again."""
+        return any(
+            _request_carries_marker(data, self._deployment_pre_call_marker(other))
+            for other in _guardrail_call_types().values()
+            if other != call_type
+        )
 
     async def async_pre_call_hook_on_messages(
         self,

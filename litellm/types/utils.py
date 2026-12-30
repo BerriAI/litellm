@@ -903,6 +903,16 @@ CallTypesLiteral = Literal[
     "acreate_realtime_transcription_session",
     "acreate_realtime_translation_client_secret",
     "arealtime_translation_calls",
+    "create_video",
+    "acreate_video",
+    "video_generation",
+    "avideo_generation",
+    "video_remix",
+    "avideo_remix",
+    "video_edit",
+    "avideo_edit",
+    "video_extension",
+    "avideo_extension",
 ]
 
 MCP_GUARDRAIL_CALL_TYPES: Final[frozenset[str]] = frozenset(
