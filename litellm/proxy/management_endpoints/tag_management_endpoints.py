@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Final, Protocol, TypedDict, overload, runtime_
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import ConfigDict, TypeAdapter
 
+from litellm import constants
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
@@ -166,6 +167,8 @@ class _DailyTagSpendTableClient(Protocol):
         where: Mapping[str, object] | None = None,
         min: Mapping[str, object] | None = None,
         max: Mapping[str, object] | None = None,
+        order: Sequence[Mapping[str, object]] | None = None,
+        take: int | None = None,
     ) -> "Sequence[_DailyTagSpendGroupByRow]": ...
 
 
@@ -683,9 +686,15 @@ async def list_tags(
         None,
         description="Optional end date (YYYY-MM-DD). Must be given with start_date.",
     ),
+    limit: int = Query(
+        constants.USAGE_TOP_TAGS_DEFAULT,
+        description="Number of dynamic tags to return, highest spend first. Stored tags are always returned.",
+        ge=1,
+        le=constants.USAGE_TOP_TAGS_MAX,
+    ),
 ):
     """
-    List all available tags with their budget information.
+    List the available tags with their budget information.
     """
     from litellm.proxy.proxy_server import prisma_client
 
@@ -716,6 +725,8 @@ async def list_tags(
             where=dynamic_tag_where,
             min={"created_at": True},
             max={"updated_at": True},
+            order=[{"_sum": {"spend": "desc"}}, {"_sum": {"api_requests": "desc"}}, {"tag": "asc"}],
+            take=limit,
         )
 
         used_tag_names: Final = [row["tag"] for row in dynamic_tag_rows if row["tag"]]

@@ -13,6 +13,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from prisma.actions import LiteLLM_VerificationTokenActions
 
+from litellm import constants
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.proxy_server import app
 from litellm.proxy.utils import PrismaClient
@@ -1334,6 +1335,8 @@ async def test_internal_user_list_tags_only_returns_tags_used_by_their_keys():
                 },
                 min={"created_at": True},
                 max={"updated_at": True},
+                order=[{"_sum": {"spend": "desc"}}, {"_sum": {"api_requests": "desc"}}, {"tag": "asc"}],
+                take=constants.USAGE_TOP_TAGS_DEFAULT,
             )
             mock_db.litellm_tagtable.find_many.assert_awaited_once_with(
                 where={"tag_name": {"in": ["stored-owned-tag", "dynamic-owned-tag"]}},
@@ -1630,6 +1633,46 @@ async def test_get_tag_daily_activity_requires_database_connection():
 
     assert exc_info.value.status_code == 500
     assert exc_info.value.detail == "Database not connected"
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_take"),
+    [("", constants.USAGE_TOP_TAGS_DEFAULT), ("?limit=25", 25)],
+)
+def test_list_tags_caps_the_dynamic_tags_read_from_the_database(query: str, expected_take: int) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="test-user-123", user_role=LitellmUserRoles.PROXY_ADMIN
+    )
+    try:
+        with patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma:
+            mock_prisma.db = Mock()
+            mock_prisma.db.litellm_tagtable.find_many = AsyncMock(return_value=[])
+            group_by_mock = AsyncMock(return_value=[])
+            mock_prisma.db.litellm_dailytagspend.group_by = group_by_mock
+
+            response = client.get(f"/tag/list{query}")
+
+            assert response.status_code == 200
+            assert group_by_mock.await_args.kwargs["take"] == expected_take
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_list_tags_rejects_a_limit_above_the_maximum() -> None:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="test-user-123", user_role=LitellmUserRoles.PROXY_ADMIN
+    )
+    try:
+        response = client.get(f"/tag/list?limit={constants.USAGE_TOP_TAGS_MAX + 1}")
+        assert response.status_code == 422
+    finally:
+        app.dependency_overrides.clear()
 
 
 @pytest.mark.asyncio
@@ -2017,7 +2060,9 @@ class _StoredTagTable:
 
 
 class _NoDynamicTagSpend:
-    async def group_by(self, by: object, where: object, min: object, max: object) -> list[object]:
+    async def group_by(
+        self, by: object, where: object, min: object, max: object, order: object, take: object
+    ) -> list[object]:
         return []
 
 

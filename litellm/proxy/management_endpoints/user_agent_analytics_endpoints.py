@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Final
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import ConfigDict, TypeAdapter
 
+from litellm import constants
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -576,6 +577,12 @@ async def get_tag_summary(
         default=None,
         description="Filter by multiple specific tags (optional, takes precedence over tag_filter)",
     ),
+    limit: int = Query(
+        default=constants.USAGE_TOP_TAGS_DEFAULT,
+        description="Number of tags to return, most requests first",
+        ge=1,
+        le=constants.USAGE_TOP_TAGS_MAX,
+    ),
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """
@@ -586,6 +593,7 @@ async def get_tag_summary(
         end_date: End date for the analytics period (YYYY-MM-DD)
         tag_filter: Optional filter to specific tag (legacy)
         tag_filters: Optional filter to multiple specific tags (takes precedence over tag_filter)
+        limit: Number of tags to return, most requests first
 
     Returns:
         TagSummaryResponse: Summary analytics data by tag
@@ -632,10 +640,13 @@ async def get_tag_summary(
         LEFT JOIN "LiteLLM_VerificationToken" vt ON dts.api_key = vt.token
         {where_clause}
         GROUP BY dts.tag
-        ORDER BY total_requests DESC
+        ORDER BY total_requests DESC, dts.tag
+        LIMIT ${len(params) + 1}
         """
 
-        db_response: Final = _TAG_SUMMARY_ROWS.validate_python(await _query_raw(prisma_client, sql_query, *params))
+        db_response: Final = _TAG_SUMMARY_ROWS.validate_python(
+            await _query_raw(prisma_client, sql_query, *params, limit)
+        )
 
         results: Final = [
             TagSummaryMetrics(
