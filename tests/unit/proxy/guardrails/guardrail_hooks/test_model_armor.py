@@ -7266,6 +7266,29 @@ async def test_post_call_masks_each_text_block_of_a_messages_reply_in_its_own_pl
 
 
 @pytest.mark.asyncio
+async def test_post_call_masks_each_copy_of_a_repeated_messages_text_block_by_its_own_place():
+    guardrail, _ = _messages_guardrail(
+        [{"sanitizationResult": _armor_redaction("[PERSON_NAME]\n owns the account. Ask \nDana Reyes\n for access.")}],
+        mask_response_content=True,
+    )
+    reply: Final = _messages_reply(
+        {"type": "text", "text": "Dana Reyes"},
+        {"type": "text", "text": " owns the account. Ask "},
+        {"type": "text", "text": "Dana Reyes"},
+        {"type": "text", "text": " for access."},
+    )
+
+    await _run_messages_post_call(guardrail, reply)
+
+    assert [block["text"] for block in cast(list[dict[str, str]], reply["content"])] == [
+        "[PERSON_NAME]",
+        " owns the account. Ask ",
+        "Dana Reyes",
+        " for access.",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_post_call_puts_a_messages_redaction_that_no_longer_lines_up_on_the_first_text_block():
     guardrail, handler = _messages_guardrail(
         [{"sanitizationResult": _armor_redaction("Mail [EMAIL_ADDRESS] or call [PHONE]")}],

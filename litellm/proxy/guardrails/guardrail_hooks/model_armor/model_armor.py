@@ -100,13 +100,18 @@ def _changed_line_indexes(original: Sequence[str], redacted: Sequence[str]) -> r
     return range(prefix, len(original) - suffix)
 
 
-def _redaction_by_text(texts: Sequence[str], redaction: str) -> Mapping[str, str] | None:
+def _redaction_by_position(texts: Sequence[str], redaction: str) -> tuple[str, ...] | None:
     lines: Final = redaction.split("\n")
     counts: Final = tuple(text.count("\n") + 1 for text in texts)
     if len(lines) != sum(counts):
         return None
     starts: Final = accumulate(counts, initial=0)
-    return {text: "\n".join(lines[start : start + count]) for text, start, count in zip(texts, starts, counts)}
+    return tuple("\n".join(lines[start : start + count]) for start, count in zip(starts, counts))
+
+
+def _redaction_by_text(texts: Sequence[str], redaction: str) -> Mapping[str, str] | None:
+    by_position: Final = _redaction_by_position(texts, redaction)
+    return None if by_position is None else dict(zip(texts, by_position))
 
 
 def _texts_changed_by(texts: Sequence[str], redacted: str) -> frozenset[str]:
@@ -156,10 +161,7 @@ def _anthropic_masked_blocks(blocks: Sequence[object], redaction: str) -> list[o
     """
     text_blocks: Final = _anthropic_text_blocks(blocks)
     texts: Final = tuple(text for _, _, text in text_blocks)
-    by_text: Final = _redaction_by_text(texts, redaction)
-    rewrites: Final = (
-        tuple(by_text[text] for text in texts) if by_text is not None else (redaction, *repeat("", len(texts) - 1))
-    )
+    rewrites: Final = _redaction_by_position(texts, redaction) or (redaction, *repeat("", len(texts) - 1))
     rewritten: Final = {
         index: _rewritten_text_block(fields, text, rewrite)
         for (index, fields, text), rewrite in zip(text_blocks, rewrites)
