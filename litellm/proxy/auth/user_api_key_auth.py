@@ -448,12 +448,14 @@ async def user_budget_served_model(
     llm_router: litellm.Router | None,
     caller: UserAPIKeyAuth,
 ) -> str | Sequence[str] | None:
-    """The model a chat, completions, responses or messages request is served with through the caller's team, key,
-    global and router aliases, for the user's per-model budget. A JWT's body never passed through its team's router
-    aliases at auth as a key's did, so they are resolved here too."""
-    if request is None or llm_router is None or not isinstance(model, str):
+    """The model a chat, completions, responses, messages or persistent chat request is served with through the
+    caller's team, key, global and router aliases. Unlike `budget_served_model` it also resolves a body that auth
+    never rewrote through the router aliases, as a JWT's and default custom auth's are."""
+    if request is None or llm_router is None:
         return model
-    if not _serves_body_model(model, request_data, request):
+    if get_request_route_template(request) == _PERSISTENT_CHAT_TURN_ROUTE:
+        return await _persistent_chat_budget_model(request_data, llm_router, caller)
+    if not isinstance(model, str) or not _serves_body_model(model, request_data, request):
         return model
     return await _served_through_caller_aliases(model, llm_router, caller)
 
@@ -484,7 +486,7 @@ async def _served_through_caller_aliases(model: str, llm_router: litellm.Router,
         user_api_key_dict=caller, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
     )
     group_alias: Final[object] = settings.get("model_group_alias") if isinstance(settings, Mapping) else None
-    return request_served_model(model, caller, group_alias, llm_router)
+    return request_served_model(resolve_model_group_alias(group_alias, model) or model, caller, group_alias, llm_router)
 
 
 @dataclass(frozen=True, slots=True)
@@ -4730,7 +4732,7 @@ async def _run_post_custom_auth_checks(
         route=route, http_method=RouteChecks.get_request_method(request)
     ) or (
         is_model_cost_zero(
-            model=await budget_served_model(current_model, request_data, request, llm_router, valid_token),
+            model=await user_budget_served_model(current_model, request_data, request, llm_router, valid_token),
             llm_router=llm_router,
         )
         if current_model is not None and llm_router is not None

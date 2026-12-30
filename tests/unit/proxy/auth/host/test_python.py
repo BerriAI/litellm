@@ -818,7 +818,7 @@ _TEAM_MODEL_ALIASES: Final = {"team-alias": "gpt-a", "gpt-b": "gpt-c", "gpt-d": 
 _TEAM_ALIASED_ROW: Final = {
     "team_id": "team-a",
     "litellm_model_table": {"model_aliases": _TEAM_MODEL_ALIASES, "created_by": "admin", "updated_by": "admin"},
-    "router_settings": {"model_group_alias": {"router-alias": "gpt-a"}},
+    "router_settings": {"model_group_alias": {"router-alias": "gpt-a", "router-chain": "team-alias"}},
 }
 
 
@@ -883,7 +883,8 @@ async def _host_with_user_over_its_gpt_a_budget(
         ("team-alias", "/v1/messages", True),
         ("router-alias", "/v1/messages", True),
         ("team-alias", "/v1/chat/completions", True),
-        ("team-alias", "/v1/litellm-chat/vercel-ai/chat", False),
+        ("router-chain", "/v1/messages", True),
+        ("team-alias", "/v1/litellm-chat/vercel-ai/chat", True),
         (["gpt-b", "gpt-a"], "/v1/messages", True),
         ("gpt-b", "/v1/messages", False),
     ],
@@ -892,7 +893,8 @@ async def _host_with_user_over_its_gpt_a_budget(
         "team_model_alias",
         "team_router_settings_alias",
         "team_model_alias_on_chat_completions",
-        "team_model_alias_on_persistent_chat_which_serves_no_alias",
+        "team_router_alias_to_a_team_model_alias",
+        "team_model_alias_on_persistent_chat",
         "several_models_one_budgeted",
         "other_model",
     ],

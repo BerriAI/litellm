@@ -153,8 +153,8 @@ async def test_custom_auth_enforces_end_user_budget_when_common_checks_skipped()
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("body_model", "refused"),
-    [("gpt-a", True), ("team-alias", True), ("gpt-b", False)],
-    ids=["budgeted_model", "team_model_alias", "other_model"],
+    [("gpt-a", True), ("team-alias", True), ("gpt-free", True), ("gpt-b", False)],
+    ids=["budgeted_model", "team_model_alias", "team_alias_named_after_a_free_model", "other_model"],
 )
 async def test_custom_auth_user_over_its_model_budget_is_refused_on_a_team_alias_of_that_model(
     monkeypatch: pytest.MonkeyPatch, body_model: str, refused: bool
@@ -175,8 +175,18 @@ async def test_custom_auth_user_over_its_model_budget_is_refused_on_a_team_alias
         "llm_router",
         Router(
             model_list=[
-                {"model_name": name, "litellm_params": {"model": f"openai/{name}", "input_cost_per_token": 1e-6}}
-                for name in ("gpt-a", "gpt-b")
+                *(
+                    {"model_name": name, "litellm_params": {"model": f"openai/{name}", "input_cost_per_token": 1e-6}}
+                    for name in ("gpt-a", "gpt-b")
+                ),
+                {
+                    "model_name": "gpt-free",
+                    "litellm_params": {
+                        "model": "openai/gpt-free",
+                        "input_cost_per_token": 0.0,
+                        "output_cost_per_token": 0.0,
+                    },
+                },
             ]
         ),
     )
@@ -190,7 +200,9 @@ async def test_custom_auth_user_over_its_model_budget_is_refused_on_a_team_alias
             "route": Route("/v1/chat/completions", endpoint=lambda _: None),
         }
     )
-    token: Final = UserAPIKeyAuth(token="t1", user_id="u1", team_id="team-a", team_model_aliases={"team-alias": "gpt-a"})
+    token: Final = UserAPIKeyAuth(
+        token="t1", user_id="u1", team_id="team-a", team_model_aliases={"team-alias": "gpt-a", "gpt-free": "gpt-a"}
+    )
     user: Final = LiteLLM_UserTable(
         user_id="u1", user_role="internal_user", model_max_budget={"gpt-a": {"budget_limit": 1.0, "time_period": "1mo"}}
     )
@@ -505,7 +517,7 @@ def test_apply_budget_limits_copies_per_model_limits_onto_end_user_params():
     [
         ("free-key", {"free-key": "free-model"}, True, False),
         ("free-model", {"free-model": "paid-model"}, True, True),
-        ("free-key", {"free-key": "free-model"}, False, True),
+        ("free-key", {"free-key": "free-model"}, False, False),
     ],
 )
 async def test_custom_auth_judges_the_zero_cost_waiver_by_the_key_alias_target(
