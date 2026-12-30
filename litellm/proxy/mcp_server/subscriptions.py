@@ -590,6 +590,7 @@ class GatewaySubscriptions:
         self._legacy: Mapping[int, LegacySubscriptionSession] = {}
         self._legacy_started = asyncio.Event()
         self._initializing: Mapping[int, asyncio.Event] = {}
+        self._initializing_deadlines: Mapping[int, float] = {}
 
     async def listen(
         self,
@@ -636,18 +637,29 @@ class GatewaySubscriptions:
             return
         ready: Final = asyncio.Event()
         self._initializing = {**self._initializing, key: ready}
+        self._initializing_deadlines = {
+            **self._initializing_deadlines,
+            key: anyio.current_time() + MCP_TOOL_LISTING_TIMEOUT,
+        }
         try:
             yield True
         finally:
             ready.set()
+            self._initializing_deadlines = {
+                registered: deadline
+                for registered, deadline in self._initializing_deadlines.items()
+                if registered != key
+            }
             self._initializing = {
                 registered: event for registered, event in self._initializing.items() if registered != key
             }
 
     async def wait_initialized(self, ctx: ServerRequestContext) -> None:
-        ready: Final = self._initializing.get(id(ctx.session.client_params))
+        key: Final = id(ctx.session.client_params)
+        ready: Final = self._initializing.get(key)
         if ready is not None:
-            await ready.wait()
+            with anyio.CancelScope(deadline=self._initializing_deadlines.get(key, anyio.current_time())):
+                await ready.wait()
 
     async def has_targets(self, authorization: SubscriptionAuthorization) -> bool:
         return bool(await self._resolve_targets(await authorization()))
