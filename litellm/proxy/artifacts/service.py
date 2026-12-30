@@ -29,6 +29,7 @@ from typing_extensions import ReadOnly, TypedDict, assert_never
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
+from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.llms.base_llm.files.s3_storage_backend import S3_STORAGE_URL_PREFIX, S3StorageBackend, S3StorageSettings
 from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
@@ -38,6 +39,7 @@ from litellm.proxy.artifacts.domains import ArtifactDomains
 from litellm.proxy.artifacts.limits import UNLIMITED, Audience, Limit, Scope
 from litellm.proxy.list_api.common import escape_like
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.repeatable_read_transaction import RepeatableReadConnection, repeatable_read_transaction
 from litellm.repositories.table_repositories import ArtifactCommentRepository, ArtifactRepository
 from litellm.repositories.user_repository import UserRepository
 
@@ -1177,7 +1179,8 @@ async def list_visible(
     page, changed = await read(prisma_client)
     if not changed:
         return page
-    async with prisma_client.tx() as tx:
+    writer: Final = require_attributes(prisma_client.writer_db, RepeatableReadConnection, "_copy")
+    async with repeatable_read_transaction(writer, max_wait=timedelta(seconds=2), timeout=timedelta(seconds=5)) as tx:
         snapshot: Final = await limits.ListingSnapshot.start(tx)
         refreshed, _ = await read(snapshot)
         return refreshed
