@@ -203,7 +203,7 @@ def _without_dot_segment(kept: tuple[str, ...], segment: str) -> tuple[str, ...]
 
 
 def _each_segment_decoded_once(path: str) -> str:
-    segments: Final = (unquote(segment) for segment in path.split("/") if segment)
+    segments: Final = (unquote(segment) for segment in path.replace("\\", "/").split("/") if segment)
     return "/".join(reduce(_without_dot_segment, segments, ()))
 
 
