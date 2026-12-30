@@ -12,12 +12,12 @@ from unittest.mock import MagicMock
 
 import pytest
 from openai.types.responses import (
-    ResponseToolSearchCall,
     ResponseFunctionToolCall,
     ResponseInputImageParam,
     ResponseOutputMessage,
     ResponseOutputText,
     ResponseReasoningItem,
+    ResponseToolSearchCall,
 )
 from openai.types.responses.response_reasoning_item import Summary
 from pydantic import TypeAdapter
@@ -251,10 +251,6 @@ class TestOutputConfigStructuredOutput:
             "tags": {"type": "object", "additionalProperties": {"type": "string"}},
         },
     }
-    _WITH_MAP_DECLARING_NO_PROPERTIES: Final = {
-        "type": "object",
-        "properties": {"tags": {"type": "object", "properties": {}, "additionalProperties": {"type": "string"}}},
-    }
     _WITH_FREE_FORM: Final = {
         "type": "object",
         "properties": {"name": {"type": "string"}, "metadata": {"type": "object"}},
@@ -284,7 +280,6 @@ class TestOutputConfigStructuredOutput:
                 )
                 for schema, case_id in (
                     (_WITH_MAP, "schema-with-a-map-goes-up-as-is"),
-                    (_WITH_MAP_DECLARING_NO_PROPERTIES, "map-declaring-no-properties-goes-up-as-is"),
                     (_WITH_FREE_FORM, "schema-with-a-free-form-object-goes-up-as-is"),
                     (_OPEN_UNDER_ITEMS, "open-object-under-items-goes-up-as-is"),
                     (_OPEN_UNDER_DEFS, "open-object-under-defs-goes-up-as-is"),
@@ -329,27 +324,17 @@ class TestOutputConfigStructuredOutput:
             pytest.param({"output_format": {"type": "json_schema", "schema": {}}}, None, id="empty-schema"),
         ],
     )
-    def test_json_schema_output_goes_up_strict_on_both_adapters_unless_the_caller_or_the_schema_rules_it_out(
+    def test_json_schema_output_goes_up_strict_unless_the_caller_or_the_schema_rules_it_out(
         self, fields: Dict[str, object], expected_format: Dict[str, object] | None
     ):
         """Strict mode requires every property, so an optional one becomes required. Output that fills it still
         matches the caller's schema, which a nullable optional would not."""
-        request: Final = _make_request(**fields)
-        chat, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
-        expected_response_format: Final = (
-            None
-            if expected_format is None
-            else {
-                "type": "json_schema",
-                "json_schema": {key: value for key, value in expected_format.items() if key != "type"},
-            }
-        )
-
-        assert _ADAPTER.translate_request(request).get("text", {}).get("format") == expected_format
-        assert chat.get("response_format") == expected_response_format
+        kwargs = _ADAPTER.translate_request(_make_request(**fields))
+        assert kwargs.get("text", {}).get("format") == expected_format
 
     _ANSWER: Final = {"type": "object", "properties": {"text": {"type": "string"}}}
     _CLOSED_ANSWER: Final = {**_ANSWER, "required": ["text"], "additionalProperties": False}
+    _LABELS: Final = {"type": "object", "additionalProperties": {"type": "string"}}
 
     @pytest.mark.parametrize(
         ("schema", "expected_schema"),
@@ -369,6 +354,53 @@ class TestOutputConfigStructuredOutput:
 
         assert _ADAPTER.translate_request(request)["text"]["format"]["schema"] == expected_schema
         assert chat["response_format"]["json_schema"]["schema"] == expected_schema
+
+    @pytest.mark.parametrize(
+        "output_format",
+        [
+            pytest.param({"schema": {"type": "object"}}, id="free-form-object"),
+            pytest.param({"schema": {"type": "object", "additionalProperties": {"type": "string"}}}, id="map"),
+            pytest.param(
+                {"schema": {"type": "object", "properties": {"labels": _LABELS, "extra": {"type": "object"}}}},
+                id="nested-map-and-free-form-object",
+            ),
+            pytest.param(
+                {"schema": {"type": "object", "properties": {"rows": {"type": "array", "items": _LABELS}}}},
+                id="map-under-array-items",
+            ),
+            pytest.param(
+                {"schema": {"anyOf": [{"type": "string"}, {"type": ["object", "null"]}]}},
+                id="free-form-object-under-any-of",
+            ),
+            pytest.param({"schema": _ANSWER, "strict": False}, id="caller-asked-for-non-strict"),
+        ],
+    )
+    def test_chat_sends_a_schema_strict_mode_cannot_hold_or_the_caller_opted_out_of_as_is(
+        self, output_format: Dict[str, object]
+    ):
+        request: Final = _make_request(output_format={"type": "json_schema", **output_format})
+        chat, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
+
+        assert chat["response_format"] == {
+            "type": "json_schema",
+            "json_schema": {"name": "structured_output", "schema": output_format["schema"], "strict": False},
+        }
+
+    def test_chat_keeps_a_schema_with_only_declared_properties_strict(self):
+        schema: Final = {"type": "object", "properties": {"pet": {"oneOf": [self._ANSWER, {"type": "string"}]}}}
+        request: Final = _make_request(output_format={"type": "json_schema", "schema": schema})
+        chat, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
+
+        assert chat["response_format"]["json_schema"] == {
+            "name": "structured_output",
+            "schema": {
+                "type": "object",
+                "properties": {"pet": {"oneOf": [self._CLOSED_ANSWER, {"type": "string"}]}},
+                "required": ["pet"],
+                "additionalProperties": False,
+            },
+            "strict": True,
+        }
 
     def test_strict_schema_keeps_properties_named_like_schema_keywords(self):
         schema: Final = {

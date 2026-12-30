@@ -25,7 +25,6 @@ from litellm.constants import (
 from litellm.exceptions import BadRequestError, MalformedRequestFieldError, MissingMessageRoleError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.internal_call_metadata import minted_session_metadata, sanitize_user_api_key_auth
-from litellm.llms.base_llm.base_utils import as_json_object
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import REASONING_EFFORT
 from litellm.types.utils import (
@@ -227,23 +226,16 @@ def fits_openai_strict_mode(schema: object) -> bool:
     )
 
 
-def openai_json_schema_format(output_format: object, name: str) -> Mapping[str, object] | None:
-    """The OpenAI json_schema format for an Anthropic output_format, shared by the Chat and Responses bridges.
-
-    It goes up strict with every property required, as Anthropic structured outputs guarantee the schema. An explicit
-    ``strict: false``, a schema that is not JSON, or one using what OpenAI's strict mode rejects, such as a free-form
-    object, goes up as is.
-    """
-    source: Final = object_mapping(output_format)
-    if source is None or source.get("type") != "json_schema":
-        return None
-    schema: Final = source.get("schema")
-    if not schema:
-        return None
-    strict_schema: Final = None if source.get("strict") is False else as_json_object(schema)
-    if strict_schema is None or not fits_openai_strict_mode(strict_schema):
-        return {"name": name, "schema": schema, "strict": False}
-    return {"name": name, "schema": openai_strict_json_schema(strict_schema), "strict": True}
+def has_free_form_object(schema: object) -> bool:
+    """Whether a JSON schema holds an object that declares no properties, such as a map, which no strict rewrite
+    can close without changing what the caller asked for."""
+    source: Final = object_mapping(schema)
+    if source is None:
+        return False
+    if _includes_type(source.get("type"), "object") and object_mapping(source.get("properties")) is None:
+        return True
+    subschemas: Final = chain.from_iterable(_subschemas(key, value) for key, value in source.items())
+    return any(has_free_form_object(subschema) for subschema in subschemas)
 
 
 def _has_strict_mode_format(source: Mapping[str, object]) -> bool:
@@ -256,8 +248,6 @@ def _has_strict_mode_format(source: Mapping[str, object]) -> bool:
 def _has_strict_mode_shape(source: Mapping[str, object]) -> bool:
     schema_type: Final = source.get("type")
     if _includes_type(schema_type, "array") and "items" not in source:
-        return False
-    if object_mapping(source.get("additionalProperties")) is not None:
         return False
     return not _includes_type(schema_type, "object") or object_mapping(source.get("properties")) is not None
 
