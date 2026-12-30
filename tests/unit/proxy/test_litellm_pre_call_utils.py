@@ -9,6 +9,7 @@ import os
 import time
 import uuid
 from collections.abc import Awaitable, Mapping, Sequence
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -35,6 +36,7 @@ from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
     EXACT_CACHE_PARTITION_METADATA_KEY,
+    INTERNAL_KWARG_PREFIX,
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
     SERVER_STREAMING_CLASSIFICATION_KEY,
     SERVER_STREAMING_CLASSIFICATION_MARKER,
@@ -54,7 +56,11 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     TRUSTED_CALLBACK_VARS_FIELD,
     initialize_standard_callback_dynamic_params,
 )
-from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
+from litellm.litellm_core_utils.internal_call_metadata import (
+    ITPM_COUNTER_KEY,
+    ITPM_RESERVED_KEY,
+    MODEL_ACCESS_GROUP_METADATA_KEY,
+)
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -90,6 +96,9 @@ from litellm.proxy.litellm_pre_call_utils import (
 )
 from litellm.proxy.pricing_currency import ReferenceRateLookup
 from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting, get_logging_payload
+from litellm.redis.stores.connection import connect
+from litellm.redis.stores.router_usage import CounterIncrement, RouterUsageStore, UsageCounter
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import refund_stale_reservation_before_retry
 from litellm.types.caching import ExactCacheScope, LiteLLMCacheType
 from litellm.types.litellm_params import AGENTIC_LOOP_KWARG_NAMES, PROMPT_MANAGEMENT_APPLIED_FIELD
 from litellm.types.proxy.auth.special_headers import SpecialHeaders
@@ -12014,6 +12023,38 @@ async def test_add_litellm_data_to_request_strips_router_reserved_stamps_from_js
     assert "original_model_group" not in updated["metadata"]
     assert "request_retry_count" not in updated["metadata"]
     assert updated["metadata"]["client_key"] == "client_value"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/v1/responses", "/v1/chat/completions"])
+async def test_caller_metadata_cannot_settle_a_forged_io_token_reservation(route: str) -> None:
+    """The router settles any io-token reservation it finds in the request metadata, so a caller
+    naming another deployment's counter there could drive that counter negative for every key."""
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+
+    counter: Final = UsageCounter("global_router", "shared-deployment", "openai/itpm-limited", "00-00", "itpm")
+    usage: Final = RouterUsageStore(connect(None).router_usage())
+    usage.increment_local(CounterIncrement(counter, 100, 60))
+    forged: Final = {
+        ITPM_RESERVED_KEY: 1_000_000,
+        ITPM_COUNTER_KEY: asdict(counter),
+        f"{INTERNAL_KWARG_PREFIX}code_execution_enabled": True,
+        "client_key": "client_value",
+    }
+
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "itpm-limited", "input": "hi", "metadata": dict(forged), "litellm_metadata": dict(forged)},
+        request=_reserved_stamp_request(route),
+        user_api_key_dict=_reserved_stamp_key(),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+    refund_stale_reservation_before_retry(usage, updated)
+
+    assert usage.get_local(counter) == 100
+    assert updated["metadata"]["client_key"] == "client_value"
+    assert [key for key in updated["metadata"] if key.startswith(INTERNAL_KWARG_PREFIX)] == []
 
 
 @pytest.mark.asyncio
