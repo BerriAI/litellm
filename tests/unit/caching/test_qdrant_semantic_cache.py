@@ -1107,12 +1107,20 @@ def _qdrant_error(status_code: int, message: str) -> httpx.Response:
 @pytest.mark.parametrize(
     ("create_reply", "exists_after_create"),
     [
-        pytest.param(409, False, id="conflict-while-another-node-still-applies-the-create"),
-        pytest.param(400, True, id="older-qdrant-answers-400-for-an-existing-collection"),
+        pytest.param(
+            _qdrant_error(409, "Wrong input: Collection `race_collection` already exists!"),
+            False,
+            id="conflict-while-another-node-still-applies-the-create",
+        ),
+        pytest.param(
+            _qdrant_error(500, "Service internal error: 0 of 0 read operations failed"),
+            True,
+            id="another-failed-create-while-the-collection-exists",
+        ),
     ],
 )
 def test_qdrant_semantic_cache_uses_the_collection_another_worker_created_first(
-    create_reply: int, exists_after_create: bool
+    create_reply: httpx.Response, exists_after_create: bool
 ):
     from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
 
@@ -1120,21 +1128,17 @@ def test_qdrant_semantic_cache_uses_the_collection_another_worker_created_first(
         qdrant.get(f"{RACE_COLLECTION_URL}/exists").mock(
             side_effect=[_qdrant_reply({"exists": False}), _qdrant_reply({"exists": exists_after_create})]
         )
-        qdrant.put(RACE_COLLECTION_URL).mock(
-            return_value=_qdrant_error(create_reply, "Wrong input: Collection `race_collection` already exists!")
-        )
-        qdrant.get(RACE_COLLECTION_URL).mock(return_value=_qdrant_reply({"status": "green"}))
+        qdrant.put(RACE_COLLECTION_URL).mock(return_value=create_reply)
         payload_index = qdrant.put(f"{RACE_COLLECTION_URL}/index").mock(
             return_value=_qdrant_reply({"status": "acknowledged"})
         )
 
-        cache = QdrantSemanticCache(
+        QdrantSemanticCache(
             collection_name="race_collection",
             qdrant_api_base=QDRANT_TEST_BASE,
             similarity_threshold=0.8,
         )
 
-    assert cache.collection_info["result"] == {"status": "green"}
     assert payload_index.called
 
 
@@ -1169,3 +1173,25 @@ def test_qdrant_semantic_cache_exists_check_failure_names_the_qdrant_message():
                 qdrant_api_base=QDRANT_TEST_BASE,
                 similarity_threshold=0.8,
             )
+
+
+def test_qdrant_semantic_cache_create_failure_keeps_its_message_when_the_recheck_fails():
+    from litellm.caching.qdrant_semantic_cache import QdrantSemanticCache
+
+    with respx.mock() as qdrant:
+        qdrant.get(f"{RACE_COLLECTION_URL}/exists").mock(
+            side_effect=[
+                _qdrant_reply({"exists": False}),
+                _qdrant_error(503, "Service Unavailable: node is not ready"),
+            ]
+        )
+        qdrant.put(RACE_COLLECTION_URL).mock(return_value=_qdrant_error(400, "Wrong input: bad quantization"))
+
+        with pytest.raises(ValueError, match=r"race_collection: HTTP 400 .*bad quantization") as raised:
+            QdrantSemanticCache(
+                collection_name="race_collection",
+                qdrant_api_base=QDRANT_TEST_BASE,
+                similarity_threshold=0.8,
+            )
+
+    assert "node is not ready" in str(raised.value.__cause__)
