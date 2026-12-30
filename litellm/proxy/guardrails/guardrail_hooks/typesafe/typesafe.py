@@ -25,6 +25,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,  # pyright: ignore[reportUnknownVariableType]  # decorator is untyped in custom_guardrail
 )
 from litellm.litellm_core_utils.prompt_templates.factory import group_tool_exchanges
+from litellm.llms.base_llm.decisions.transformation import without_systemone_refusals
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # helper is untyped in http_handler
@@ -309,7 +310,7 @@ class TypeSafeGuardrail(CustomGuardrail):
             )
             return None
         try:
-            return _JEV_RESPONSE_ADAPTER.validate_python(body)
+            return _JEV_RESPONSE_ADAPTER.validate_python(without_systemone_refusals(body))
         except ValidationError:
             self._handle_failure(
                 "TypeSafe evaluation service returned unexpected response shape",

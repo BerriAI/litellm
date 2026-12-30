@@ -514,7 +514,7 @@ async def test_opencode_go_systemone_uses_go_systemone_endpoint(
 
 
 @pytest.mark.asyncio
-async def test_systemone_refusal_answer_is_returned_after_one_billed_call(
+async def test_systemone_refusal_answer_is_left_out_after_one_billed_call(
     opencode_catalog: None, cost_recorder: CostRecorder, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("OPENCODE_API_KEY", "console-key")
