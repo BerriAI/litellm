@@ -110,7 +110,7 @@ def _server(
             "url": "https://tickets.example.com/mcp",
             "auth_type": MCPAuth.bearer_token,
             "authentication_token": "default-credential",
-            "additional_auth": parsed or None,
+            "auth_profiles": parsed or None,
             **overrides,
         }
     )
@@ -164,7 +164,7 @@ def test_a_grant_to_an_unknown_profile_is_missing_never_the_default(granted: str
 @pytest.mark.parametrize("granted", ("Build", "ops", ""))
 def test_a_named_grant_on_a_server_with_no_profiles_is_missing_never_the_default(granted: str) -> None:
     server: Final = _server(profiles=())
-    assert server.additional_auth is None
+    assert server.auth_profiles is None
     assert select_auth_profile(server, (_grants({"tickets": granted}),)) == MissingProfile("tickets", granted)
     assert select_auth_profile(server, (_grants({"tickets": "default"}),)) is None
 
@@ -254,7 +254,7 @@ def test_no_grant_or_the_default_grant_on_such_a_host_selects_the_default_creden
 def test_two_profiles_whose_ids_match_the_grant_ignoring_case_are_ambiguous_never_first_wins() -> None:
     first: Final = StaticAuthProfile.model_validate({"id": "Ops", "auth_type": "basic", "auth_value": "one"})
     second: Final = StaticAuthProfile.model_validate({"id": "ops", "auth_type": "basic", "auth_value": "two"})
-    server: Final = _server(profiles=(), overrides={"additional_auth": (first, second)})
+    server: Final = _server(profiles=(), overrides={"auth_profiles": (first, second)})
     assert select_auth_profile(server, (_grants({"tickets": "OPS"}),)) == AmbiguousProfile("tickets", "OPS")
     assert select_auth_profile(server, (_grants({"tickets": "default"}),)) is None
 
@@ -745,7 +745,7 @@ async def test_a_failed_grant_lookup_refuses_a_server_with_profiles(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "overrides",
-    ({"additional_auth": ()}, {"auth_profiles_unreadable": True}),
+    ({"auth_profiles": ()}, {"auth_profiles_unreadable": True}),
     ids=("emptied-profile-set", "unreadable-profile-set"),
 )
 async def test_unreadable_grants_refuse_a_server_whose_profile_set_is_not_known_to_be_absent(
@@ -842,7 +842,7 @@ async def test_resolve_effective_servers_preflights_cold_oauth_profiles_concurre
 async def test_an_empty_profile_set_refuses_only_a_caller_whose_grant_names_a_profile(
     carriers: tuple[ProfileGrants, ...], refusal: MissingProfile | None
 ) -> None:
-    server: Final = _server(profiles=(), overrides={"additional_auth": ()})
+    server: Final = _server(profiles=(), overrides={"auth_profiles": ()})
     resolved: Final = await resolve_effective_server(server, None, _Source(carriers))
     assert (resolved == refusal) if refusal is not None else (resolved is server)
 
@@ -954,7 +954,7 @@ async def test_resolving_a_grant_that_matches_two_profiles_is_unusable() -> None
         for name in ("Ops", "ops")
     )
     resolved: Final = await resolve_effective_server(
-        _server(profiles=(), overrides={"additional_auth": twins}), None, _Source((_grants({"tickets": "ops"}),))
+        _server(profiles=(), overrides={"auth_profiles": twins}), None, _Source((_grants({"tickets": "ops"}),))
     )
     assert resolved == AmbiguousProfile("tickets", "ops")
 

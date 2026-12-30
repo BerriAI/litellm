@@ -25,6 +25,7 @@ from openai.types.audio.transcription_create_params import (
 )
 from openai.types.batch_usage import BatchUsage, InputTokensDetails, OutputTokensDetails
 from openai.types.chat.chat_completion import ChatCompletion as ChatCompletion
+from openai.types.completion_choice import CompletionChoice
 from openai.types.completion_usage import (
     CompletionTokensDetails,
     CompletionUsage,
@@ -580,6 +581,7 @@ class CostMapCapabilityInfo(TypedDict, total=False):
     supports_bedrock_chat_completions_minimal_reasoning_effort: ReadOnly[bool | None]
     supports_bedrock_converse_reasoning_effort_block: ReadOnly[bool | None]
     supports_bedrock_converse_tool_result_images: ReadOnly[bool | None]
+    bedrock_supports_converse_tool_max_items_above_10000: ReadOnly[bool | None]
     bedrock_supports_converse_ultrafast_service_tier: ReadOnly[bool | None]
     bedrock_supports_converse_unsigned_reasoning_replay: ReadOnly[bool | None]
     supports_bedrock_invoke_messages: ReadOnly[bool | None]
@@ -1343,6 +1345,10 @@ class ChoiceLogprobs(OpenAIObject):
     def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
+
+
+class RebuiltStreamLogprobs(ChoiceLogprobs, frozen=True):
+    """Logprobs joined from a stream's chunks, which describe the provider's text and not a rewritten copy of it"""
 
 
 def _sdk_logprobs_as_dict(logprobs: object) -> object:
@@ -2736,6 +2742,30 @@ class TextChoices(OpenAIObject):
             return self.dict()
 
 
+def _as_streaming_text_choice(choice: object) -> TextChoices | None:
+    if isinstance(choice, TextChoices):
+        return choice.model_copy()
+    if isinstance(choice, CompletionChoice):
+        return TextChoices(**choice.model_dump())
+    if not isinstance(choice, dict):
+        return None
+    if "text" not in choice and ("delta" in choice or "message" in choice):
+        return None
+    try:
+        return TextChoices(**choice)
+    except ValidationError:
+        return TextChoices(**{**choice, "logprobs": None})
+
+
+def _streaming_text_choices(choices: object) -> Sequence[TextChoices]:
+    if not isinstance(choices, list | tuple):
+        return [TextChoices()]
+    text_choices: Final = [
+        text_choice for text_choice in map(_as_streaming_text_choice, choices) if text_choice is not None
+    ]
+    return text_choices or [TextChoices()]
+
+
 class TextCompletionResponse(OpenAIObject):
     """
     {
@@ -2786,7 +2816,7 @@ class TextCompletionResponse(OpenAIObject):
     ) -> None:
         if stream:
             object = "text_completion.chunk"
-            choices = [TextChoices()]
+            choices = _streaming_text_choices(choices)
         else:
             object = "text_completion"
             if choices is not None and isinstance(choices, list):
@@ -2960,12 +2990,13 @@ class ImageUsage(BaseLiteLLMOpenAIResponseObject):
 
 from openai.types.images_response import ImagesResponse as OpenAIImageResponse
 
-_IMAGE_RENDER_SETTINGS: Final = frozenset(("output_format", "size", "quality", "background"))
+_IMAGE_FIELDS_OMITTED_WHEN_UNSET: Final = frozenset(("output_format", "size", "quality", "background", "model"))
 
 
 class ImageResponse(OpenAIImageResponse, BaseLiteLLMOpenAIResponseObject):
     _hidden_params: dict = {}
     svg_usage: ImageSVGUsage | None = None
+    model: str | None = None
 
     @property
     def hidden_params(self) -> dict[str, object]:  # mutable-ok: API requires mutation
@@ -2992,7 +3023,9 @@ class ImageResponse(OpenAIImageResponse, BaseLiteLLMOpenAIResponseObject):
         if serialized is None:
             return raw
         return {
-            key: value for key, value in serialized.items() if value is not None or key not in _IMAGE_RENDER_SETTINGS
+            key: value
+            for key, value in serialized.items()
+            if value is not None or key not in _IMAGE_FIELDS_OMITTED_WHEN_UNSET
         }
 
     @field_serializer("data")
@@ -3066,7 +3099,14 @@ class ImageResponse(OpenAIImageResponse, BaseLiteLLMOpenAIResponseObject):
             total_tokens=0,
         )
         svg_usage: Final = _parse_image_svg_usage(kwargs.get("svg_usage"))
-        super().__init__(created=created, data=_data, usage=_usage, svg_usage=svg_usage)
+        model: Final = kwargs.get("model")
+        super().__init__(
+            created=created,
+            data=_data,
+            usage=_usage,
+            svg_usage=svg_usage,
+            model=model if isinstance(model, str) else None,
+        )
 
         self.background = kwargs.get("background", None)
         self.quality = kwargs.get("quality", None)
@@ -3165,6 +3205,9 @@ class TranscriptionResponse(OpenAIObject):
 
     def set_audio_transcription_duration(self, duration: float) -> None:
         self._hidden_params["audio_transcription_duration"] = duration
+
+    def set_audio_transcription_billed_seconds(self, seconds: float) -> None:
+        self._hidden_params["audio_transcription_billed_seconds"] = seconds
 
     def report_duration_usage_when_provider_sent_none(self, duration: object) -> None:
         if self.usage is None and isinstance(duration, (int, float)) and duration > 0:
@@ -4944,6 +4987,7 @@ class LlmProviders(str, Enum):
     V0 = "v0"
     VISPARK = "vispark"
     MORPH = "morph"
+    OPENCODE = "opencode"
     OPENCODE_GO = "opencode_go"
     LAMBDA_AI = "lambda_ai"
     INCEPTION = "inception"
