@@ -428,6 +428,8 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         )
         limiter: Final = self.limiter
         stash: Final = claim_request_stash_for_data(data)
+        if call_type == CallTypes.aresponses_websocket.value and stash.socket_admitted_at is None:
+            stash.socket_admitted_at = current_time(limiter)
         if (
             call_type == CallTypes.call_mcp_tool.value
             and shared is not None
@@ -486,7 +488,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
                 _PreCallHost(limiter, data, ctx, auth),
             )
         finally:
-            self._stash_descriptors(stash, state, ceiling)
+            self._stash_descriptors(stash, state, ceiling, None if auth is None else auth.api_key)
             stash.socket_turn_owner = _socket_turn_owner(_member(view, Field.limiter_request.value))
             mirror_rate_limit_response(self.bridge, state)
 
@@ -517,6 +519,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         stash: "RequestRateLimiterStash",
         state: "ParallelRequestLimiterState",
         ceiling: PTUTeamCeiling | None,
+        api_key: str | None,
     ) -> None:
         descriptors: Final = _descriptors().validate_python(self.bridge.descriptors(state))
         stash.tpm_limited_tags = frozenset(  # rebind-ok: the Python settlement reads the native's tag scopes here
@@ -524,11 +527,26 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
             for descriptor in descriptors
             if descriptor["key"] == "tag" and (descriptor["rate_limit"] or {}).get("tokens_per_unit") is not None
         )
+        stash.rpm_limited_tags = frozenset(  # rebind-ok: a socket's later turns charge the native's tag RPM scopes here
+            _limited_tag(descriptor, api_key)
+            for descriptor in descriptors
+            if descriptor["key"] in _TAG_DESCRIPTOR_KEYS
+            and (descriptor["rate_limit"] or {}).get("requests_per_unit") is not None
+        )
         stash.socket_agent_windows = tuple(  # rebind-ok: the socket settlement reads the native's agent windows here
             descriptor for descriptor in descriptors if descriptor["key"] in _AGENT_DESCRIPTOR_KEYS
         )
         if ceiling is not None and any(descriptor["key"] == PTU_TEAM_DESCRIPTOR_KEY for descriptor in descriptors):
             stash.ptu_ceiling = ceiling  # rebind-ok: the next pre_call line and settlement read the held ceiling
+
+
+_TAG_DESCRIPTOR_KEYS: Final = frozenset(("tag", "tag_per_key"))
+
+
+def _limited_tag(descriptor: "RateLimitDescriptor", api_key: str | None) -> str:
+    """A ``tag_per_key`` scope is keyed ``<api key>:<tag>``, a ``tag`` scope by the tag itself."""
+    value: Final = descriptor["value"]
+    return value.removeprefix(f"{api_key}:") if descriptor["key"] == "tag_per_key" else value
 
 
 def _fields(view: object, ctx: CallContext[object], reads: frozenset[Field]) -> Mapping[str, object]:
