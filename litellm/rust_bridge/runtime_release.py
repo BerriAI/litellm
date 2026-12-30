@@ -17,6 +17,11 @@ class UnknownSdkRelease:
 
 
 @dataclass(frozen=True, slots=True)
+class UnknownRuntimeRelease:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
 class NoRuntime:
     pass
 
@@ -26,7 +31,7 @@ class OtherRelease:
     runtime: str
 
 
-Verdict: TypeAlias = SameRelease | UnknownSdkRelease | NoRuntime | OtherRelease
+Verdict: TypeAlias = SameRelease | UnknownSdkRelease | UnknownRuntimeRelease | NoRuntime | OtherRelease
 
 
 def judge(sdk: str, runtime: str | None) -> Verdict:
@@ -39,13 +44,25 @@ def judge(sdk: str, runtime: str | None) -> Verdict:
     return OtherRelease(runtime)
 
 
+def judge_again(
+    refused: NoRuntime | OtherRelease, *, importable: bool, sdk_beside: frozenset[str], runtime_beside: frozenset[str]
+) -> Verdict:
+    match refused:
+        case NoRuntime():
+            return UnknownRuntimeRelease() if importable else refused
+        case OtherRelease():
+            return SameRelease() if sdk_beside & runtime_beside else refused
+        case _:
+            assert_never(refused)
+
+
 def repair(sdk: str) -> str:
     return "uv sync --frozen" if sdk == UNKNOWN else f"python -m pip install litellm-runtime==={sdk}"
 
 
 def refusal(sdk: str, verdict: Verdict) -> ImportError | None:
     match verdict:
-        case SameRelease() | UnknownSdkRelease():
+        case SameRelease() | UnknownSdkRelease() | UnknownRuntimeRelease():
             return None
         case NoRuntime():
             return ImportError(f"Missing LiteLLM runtime. Run '{repair(sdk)}'.")

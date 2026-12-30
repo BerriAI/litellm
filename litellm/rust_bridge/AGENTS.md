@@ -67,9 +67,11 @@
   - A `#[pyclass]` that names its module names `litellm.rust_bridge._rust`, so a native class keeps the `__module__` it had before the split. Only the module's own `__name__` reads `litellm_runtime._rust`
   - `_rust.pyi` stays in this package and is the stub for that name
   - Name `litellm_runtime` only in `__init__.py`, in packaging, and in the checks that load the extension file out of a wheel. Everything else imports `litellm.rust_bridge._rust`
-- `runtime_release.py` is the one place that decides whether an installed runtime loads. `judge` names the four cases and `refusal` turns the two refused ones into the import error
+- `runtime_release.py` is the one place that decides whether an installed runtime loads. `judge` names the cases, `judge_again` takes a second look at a refused one, and `refusal` turns the two refused ones into the import error
   - The SDK loads only the runtime whose version string equals its own. An older runtime, a newer one, a prerelease, and a local build of the same version are all refused, with the command that installs the right one
   - An SDK with no installed version, such as a source tree on the path, has nothing to compare and loads the installed runtime
+  - A runtime that imports but has no metadata, such as packages copied into a vendor directory without their `.dist-info`, has nothing to compare either and loads
+  - `pip install --target --upgrade` leaves the older `.dist-info` beside the new one, and metadata can report either. When the first versions found differ, the runtime still loads if the SDK and runtime metadata in those same directories share a release
   - `__init__.py` asks before it loads the extension, and `import litellm` imports this package, so a missing or refused runtime fails `import litellm` with that error
 - Import it with `from litellm.rust_bridge import _rust` and use the attributes `_rust.pyi` declares
 - Never add a `None` branch, `getattr` default or stand-in class for a missing extension. A missing runtime is the import error above, never a Python fallback

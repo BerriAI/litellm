@@ -8,9 +8,11 @@ from litellm.rust_bridge.runtime_release import (
     NoRuntime,
     OtherRelease,
     SameRelease,
+    UnknownRuntimeRelease,
     UnknownSdkRelease,
     Verdict,
     judge,
+    judge_again,
     refusal,
 )
 
@@ -36,7 +38,48 @@ def test_the_sdk_accepts_only_the_runtime_released_at_its_own_version(
     assert judge(sdk, runtime) == verdict
 
 
-@pytest.mark.parametrize("verdict", [SameRelease(), UnknownSdkRelease()])
+@pytest.mark.parametrize(
+    ("refused", "importable", "sdk_beside", "runtime_beside", "verdict"),
+    [
+        pytest.param(NoRuntime(), True, frozenset(), frozenset(), UnknownRuntimeRelease(), id="runtime copied in without metadata"),
+        pytest.param(NoRuntime(), False, frozenset({SDK}), frozenset(), NoRuntime(), id="no runtime module"),
+        pytest.param(
+            OtherRelease(SDK),
+            True,
+            frozenset({"1.110.0", SDK}),
+            frozenset({SDK}),
+            SameRelease(),
+            id="metadata of an older SDK left beside the installed one",
+        ),
+        pytest.param(
+            OtherRelease("1.110.0"),
+            True,
+            frozenset({SDK}),
+            frozenset({"1.110.0", SDK}),
+            SameRelease(),
+            id="metadata of an older runtime left beside the installed one",
+        ),
+        pytest.param(
+            OtherRelease("1.110.0"),
+            True,
+            frozenset({SDK}),
+            frozenset({"1.110.0"}),
+            OtherRelease("1.110.0"),
+            id="other release with no leftover metadata",
+        ),
+    ],
+)
+def test_a_refused_runtime_still_loads_when_the_metadata_is_gone_or_an_upgrade_left_older_metadata_behind(
+    refused: NoRuntime | OtherRelease,
+    importable: bool,
+    sdk_beside: frozenset[str],
+    runtime_beside: frozenset[str],
+    verdict: Verdict,
+) -> None:
+    assert judge_again(refused, importable=importable, sdk_beside=sdk_beside, runtime_beside=runtime_beside) == verdict
+
+
+@pytest.mark.parametrize("verdict", [SameRelease(), UnknownSdkRelease(), UnknownRuntimeRelease()])
 def test_an_accepted_runtime_loads_without_an_error(verdict: Verdict) -> None:
     assert refusal(SDK, verdict) is None
 

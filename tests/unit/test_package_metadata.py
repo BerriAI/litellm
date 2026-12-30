@@ -1,5 +1,8 @@
+import importlib.metadata
 import sys
+from collections.abc import Iterable
 from importlib import import_module
+from importlib.metadata import Distribution, DistributionFinder, MetadataPathFinder, PackageNotFoundError
 from modulefinder import ModuleFinder
 from pathlib import Path
 from typing import Final
@@ -95,6 +98,47 @@ def test_runtime_repair_excludes_incompatible_local_build(tmp_path: Path, monkey
     assert repair.name == "litellm-runtime"
     assert version in repair.specifier
     assert local not in repair.specifier
+
+
+def _runtime_metadata(directory: Path, release: str) -> None:
+    dist: Final = directory / f"litellm_runtime-{release}.dist-info"
+    dist.mkdir(parents=True)
+    (dist / "METADATA").write_text(f"Metadata-Version: 2.4\nName: litellm-runtime\nVersion: {release}\n")
+
+
+def test_runtime_loads_when_a_target_upgrade_left_older_runtime_metadata_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm._version import version
+
+    def target_listing_the_older_release_first() -> Path:
+        for attempt in range(64):
+            target = tmp_path / str(attempt)
+            older = f"1.0.{attempt}"
+            for release in (older, version) if attempt % 2 else (version, older):
+                _runtime_metadata(target, release)
+            if next(iter(importlib.metadata.distributions(name="litellm-runtime", path=[str(target)]))).version == older:
+                return target
+        pytest.fail("no directory listed the older runtime metadata first")
+
+    monkeypatch.syspath_prepend(str(target_listing_the_older_release_first()))
+    monkeypatch.delitem(sys.modules, "litellm.rust_bridge", raising=False)
+
+    assert import_module("litellm.rust_bridge")._rust.__name__ == "litellm_runtime._rust"
+
+
+def test_runtime_loads_when_it_was_copied_in_without_its_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    installed: Final = MetadataPathFinder.find_distributions
+
+    def without_runtime_metadata(context: DistributionFinder.Context) -> Iterable[Distribution]:
+        return () if context.name == "litellm-runtime" else installed(context)
+
+    monkeypatch.setattr(MetadataPathFinder, "find_distributions", without_runtime_metadata)
+    monkeypatch.delitem(sys.modules, "litellm.rust_bridge", raising=False)
+    with pytest.raises(PackageNotFoundError):
+        importlib.metadata.version("litellm-runtime")
+
+    assert import_module("litellm.rust_bridge")._rust.__name__ == "litellm_runtime._rust"
 
 
 def test_a_bundler_scanning_source_imports_collects_the_native_runtime() -> None:
