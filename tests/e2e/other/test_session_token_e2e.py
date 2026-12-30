@@ -1,6 +1,6 @@
 """Live e2e: UI/CLI session tokens are accepted only while valid and only when minted as session tokens.
 
-The runner mints its own session tokens under the proxy's salt key, so the valid and expired cases run in
+The runner mints its own session tokens under the proxy's salt key and master key, so the valid and expired cases run in
 seconds instead of waiting out a real login's expiry.
 """
 
@@ -25,7 +25,8 @@ from e2e_metadata import Domain, Subject, meta
 
 pytestmark = pytest.mark.e2e
 
-LOGIN_TOKEN_KEY: Final = hmac.digest(b"litellm-login-token:v1", MASTER_KEY.encode(), "sha256").hex()
+SALT_KEY: Final = os.environ.get("LITELLM_SALT_KEY") or MASTER_KEY
+LOGIN_TOKEN_KEY: Final = hmac.digest(SALT_KEY.encode(), b"litellm-login-token:v1" + MASTER_KEY.encode(), "sha256").hex()
 SESSION_TOKEN_PREFIX: Final = "litellm_login_"
 ENCRYPTED_PREFIX: Final = "litellm_enc::"
 
