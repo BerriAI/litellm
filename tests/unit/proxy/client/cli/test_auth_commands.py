@@ -2960,7 +2960,11 @@ class TestPkcePrintToken:
         assert saved["refresh_token"] == "llm_srefresh_rotated"
 
     def _renew_read_only_then_writable(
-        self, token_dir: Path, vault: FakeSecretVault, through_the_cli_group: bool = False
+        self,
+        token_dir: Path,
+        vault: FakeSecretVault,
+        through_the_cli_group: bool = False,
+        read_only_mode: int = 0o500,
     ) -> tuple[Result, Result]:
         renewing_session: Final = functools.partial(_FakeSession, _FakeHttpResponse(200, PKCE_TOKEN_RESPONSE))
 
@@ -2972,9 +2976,10 @@ class TestPkcePrintToken:
             return self.runner.invoke(print_token, obj={"secret_vault": vault})
 
         with patch("litellm.proxy.client.cli.commands.auth.requests.Session", renewing_session):
-            token_dir.chmod(0o500)
+            token_dir.chmod(read_only_mode)
             try:
                 while_read_only: Final = run_print_token()
+                assert stat.S_IMODE(token_dir.stat().st_mode) == read_only_mode
             finally:
                 token_dir.chmod(0o700)
             once_writable: Final = run_print_token()
@@ -2993,15 +2998,18 @@ class TestPkcePrintToken:
         assert sorted(path.name for path in token_dir.iterdir()) == ["token.json"]
 
     @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+    @pytest.mark.parametrize("read_only_mode", [0o500, 0o555], ids=["owner-only", "group-readable"])
     def test_print_token_keeps_the_refresh_token_while_the_token_directory_is_read_only(
-        self, isolated_home: Path, secret_vault_factory: type[FakeSecretVault]
+        self, isolated_home: Path, secret_vault_factory: type[FakeSecretVault], read_only_mode: int
     ) -> None:
         vault: Final = secret_vault_factory()
         due_for_renewal: Final = _pkce_record(expires_at=time.time() + CLI_TOKEN_FRESHNESS_BUFFER_SECONDS / 2)
         save_cli_token(CliTokenRecord(**due_for_renewal), vault=vault)
         token_dir: Final = isolated_home / ".litellm"
 
-        while_read_only, once_writable = self._renew_read_only_then_writable(token_dir, vault)
+        while_read_only, once_writable = self._renew_read_only_then_writable(
+            token_dir, vault, read_only_mode=read_only_mode
+        )
 
         assert while_read_only.exit_code == 0, while_read_only.output
         assert while_read_only.stdout == "sk-cli-old\n"
@@ -3025,6 +3033,26 @@ class TestPkcePrintToken:
         assert "Fix that and run this command again" in while_read_only.stderr
         assert "Run 'lite" not in while_read_only.stderr
         self._assert_renewed_with_the_unspent_refresh_token(once_writable, token_dir, vault)
+
+    def test_print_token_leaves_the_token_directory_mode_alone_when_the_proxy_refuses_the_refresh(
+        self, isolated_home: Path, secret_vault_factory: type[FakeSecretVault]
+    ) -> None:
+        vault: Final = secret_vault_factory()
+        due_for_renewal: Final = _pkce_record(expires_at=time.time() + CLI_TOKEN_FRESHNESS_BUFFER_SECONDS / 2)
+        save_cli_token(CliTokenRecord(**due_for_renewal), vault=vault)
+        token_dir: Final = isolated_home / ".litellm"
+        token_dir.chmod(0o755)
+        refusing_session: Final = functools.partial(
+            _FakeSession, _FakeHttpResponse(400, {"error": "invalid_grant", "error_description": "revoked"})
+        )
+
+        with patch("litellm.proxy.client.cli.commands.auth.requests.Session", refusing_session):
+            result: Final = self.runner.invoke(print_token, obj={"secret_vault": vault})
+
+        assert result.exit_code == 0, result.output
+        assert result.stdout == "sk-cli-old\n"
+        assert "Could not renew the key: token request failed with 400: revoked" in result.stderr
+        assert stat.S_IMODE(token_dir.stat().st_mode) == 0o755
 
     @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
     def test_commands_and_key_providers_keep_working_after_expiry_in_a_read_only_token_directory(

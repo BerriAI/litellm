@@ -210,8 +210,11 @@ def _print_token(
     )
 
 
-def _no_file_growth() -> None:
-    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+def _file_size_limit(limit: int) -> Callable[[], None]:
+    def apply() -> None:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+
+    return apply
 
 
 @pytest.mark.timeout(60)
@@ -347,12 +350,14 @@ def test_print_token_leaves_the_refresh_token_unspent_while_the_token_directory_
 
 
 @pytest.mark.timeout(60)
-def test_print_token_leaves_the_refresh_token_unspent_when_no_file_may_grow(
+@pytest.mark.parametrize("file_size_limit", [0, 128], ids=["no-file-may-grow", "smaller-than-a-token-record"])
+def test_print_token_leaves_the_refresh_token_unspent_when_files_cannot_grow_enough(
     tmp_path: Path,
     token_endpoint: _TokenEndpoint,
+    file_size_limit: int,
 ) -> None:
     _seed(tmp_path, token_endpoint.origin)
-    refused: Final = _print_token(tmp_path, token_endpoint.origin, preexec_fn=_no_file_growth)
+    refused: Final = _print_token(tmp_path, token_endpoint.origin, preexec_fn=_file_size_limit(file_size_limit))
     assert refused.returncode == 1
     assert "refused a write (File too large)" in refused.stderr
     assert token_endpoint.requests == []
