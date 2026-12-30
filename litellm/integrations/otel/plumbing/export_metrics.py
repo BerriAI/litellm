@@ -251,7 +251,9 @@ class _CountedBatchProcessor(BatchSpanProcessor):
     exported, so each one carries a finalizer that the exporter disarms. A finalizer can run in the middle of
     any other call, so it only notes the loss, and the count is recorded by the next call that is not one.
 
-    ``span_exporter`` stays the destination's own exporter, as on any batch processor.
+    ``span_exporter`` stays the destination's own exporter, as on any batch processor, unless the SDK itself
+    keeps its exporter there. Until 1.34 it assigned that attribute in its constructor and exported through it,
+    so there it holds the counting exporter, as it does on a simple processor.
     """
 
     def __init__(self, exporter: SpanExporter, recorder: SpanExportRecorder, target: ExportTarget) -> None:
@@ -262,6 +264,7 @@ class _CountedBatchProcessor(BatchSpanProcessor):
         self._being_queued: Final[set[int]] = set()  # mutable-ok: only the spans an on_end is handing to the queue
         self._shut_down = False
         self._destination_exporter: Final = exporter
+        self._exporter_the_sdk_keeps_here: SpanExporter | None = None
         super().__init__(
             _CountingExporter(exporter, recorder, target, _while_alive(weakref.WeakMethod(self._handed_to_exporter)))
         )
@@ -269,7 +272,12 @@ class _CountedBatchProcessor(BatchSpanProcessor):
 
     @property
     def span_exporter(self) -> SpanExporter:
-        return self._destination_exporter
+        kept_here: Final = self._exporter_the_sdk_keeps_here
+        return kept_here if kept_here is not None else self._destination_exporter
+
+    @span_exporter.setter
+    def span_exporter(self, exporter: SpanExporter) -> None:
+        self._exporter_the_sdk_keeps_here = exporter
 
     def on_end(self, span: ReadableSpan) -> None:
         awaited: Final = not self._shut_down and span.context is not None and span.context.trace_flags.sampled

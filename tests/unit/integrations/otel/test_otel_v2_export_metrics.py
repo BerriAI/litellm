@@ -33,6 +33,7 @@ from litellm.integrations.otel.plumbing.export_metrics import (
     ExportScope,
     ExportTarget,
     SpanExportMetrics,
+    _CountingExporter,
     _PrometheusCounters,
     counted_processor,
     prometheus_export_counters,
@@ -638,6 +639,25 @@ def test_a_discarded_batch_processor_is_freed_at_once_without_the_cycle_collecto
             gc.enable()
     assert counted.prometheus(EXPORTED, **ARIZE_LABELS) == 1
     assert counted.prometheus(DROPPED, **ARIZE_LABELS, reason="queue_full") == 0
+
+
+def test_an_sdk_that_keeps_its_exporter_on_the_batch_processor_and_exports_through_it_is_still_counted(
+    counted: Counted,
+):
+    """Until 1.34 the SDK's batch processor assigned ``span_exporter`` in its constructor and exported through it."""
+    destination: Final = _ScriptedExporter(SpanExportResult.SUCCESS)
+    processor: Final = counted_processor(destination, False, counted.recorder, ARIZE_TENANT)
+    assert processor.span_exporter is destination
+    handed_to_the_sdk: Final = _CountingExporter(destination, counted.recorder, ARIZE_TENANT)
+
+    processor.span_exporter = handed_to_the_sdk
+    processor.span_exporter.export(
+        [ReadableSpan("kept", context=SpanContext(7, 1, is_remote=False, trace_flags=TraceFlags(TraceFlags.SAMPLED)))]
+    )
+    processor.shutdown()
+
+    assert processor.span_exporter is handed_to_the_sdk
+    assert counted.prometheus(EXPORTED, **ARIZE_LABELS) == 1
 
 
 class _RecordsHowItIsShutDown(SpanExporter):
