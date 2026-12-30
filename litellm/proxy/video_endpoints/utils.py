@@ -230,6 +230,14 @@ async def video_list_target(
     return VideoListTarget() if deployment is None else VideoListTarget(pinned=_pinned(deployment))
 
 
+def with_upstream_list_cursor(
+    query_params: Mapping[str, str],
+) -> dict[str, str]:  # mutable-ok: the list call's query_params kwarg is a dict
+    after: Final = query_params.get("after")
+    upstream: Final = None if after is None else id_safe_name(decode_video_id_with_provider(after).get("video_id"))
+    return {**query_params, "after": upstream} if upstream else dict(query_params)
+
+
 def video_list_failure(
     error: ProxyException, target: VideoListTarget, custom_llm_provider: str | None
 ) -> ProxyException:

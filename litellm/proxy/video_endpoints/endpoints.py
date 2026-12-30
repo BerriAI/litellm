@@ -35,6 +35,7 @@ from litellm.proxy.video_endpoints.utils import (
     video_list_failure,
     video_list_target,
     video_reference_to_id,
+    with_upstream_list_cursor,
 )
 from litellm.types.videos.utils import (
     decode_character_id_with_provider,
@@ -205,7 +206,7 @@ async def video_list(
         ),
     )
     data: Final[dict[str, object]] = {
-        "query_params": dict(request.query_params),
+        "query_params": with_upstream_list_cursor(request.query_params),
         **({"custom_llm_provider": custom_llm_provider} if custom_llm_provider else {}),
         **({"model": target.model} if target.model else {}),
     }

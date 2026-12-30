@@ -679,6 +679,20 @@ async def test_list__query_params_and_no_provider(harness):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cursor",
+    [
+        pytest.param(encode_video_id_with_provider("job-7", "queue-video", "dep-queue", deployment_id="dep-queue"), id="stamped"),
+        pytest.param("job-7", id="raw"),
+    ],
+)
+async def test_list__a_listed_id_sent_back_as_the_after_cursor_reaches_the_provider_as_its_own_id(harness, cursor):
+    await call_list(harness, query={"after": cursor, "limit": "2"})
+
+    assert harness.processor_data()["query_params"] == {"after": "job-7", "limit": "2"}
+
+
+@pytest.mark.asyncio
 async def test_list__provider_from_header(harness):
     harness.provider_from_headers.return_value = "bedrock"
 
