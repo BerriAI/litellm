@@ -32,6 +32,7 @@ from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     normalize_drop_params,
 )
+from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_values
 from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
@@ -74,6 +75,8 @@ from litellm.llms.openai.decisions.transformation import (
     ir_to_openai_response,
     openai_input_to_ir,
     openai_request_to_ir,
+    openai_unknown_parameter,
+    with_openai_error_hint,
 )
 from litellm.types.decisions import (
     DecisionQuestion,
@@ -1882,9 +1885,38 @@ def _format_native_response(
     return formatted
 
 
-async def _asend_native(call: NativeOpenAIDecisionsCall) -> OpenAIDecisionResponse:
+_FIELDS_DROP_PARAMS_KEEPS: Final = frozenset(("model", "input", "questions"))
+_SENT_BODY_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_DROP_PARAMS_HINT: Final = (
+    "To drop it, set `litellm.drop_params=True` or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
+)
+
+
+def _body_without(body: Mapping[str, object], name: str) -> Mapping[str, object] | None:
+    if name in _FIELDS_DROP_PARAMS_KEEPS:
+        return None
+    if name in body:
+        return MappingProxyType({field: value for field, value in body.items() if field != name})
+    sent: Final = _SENT_BODY_ADAPTER.validate_python(json_value(body))
+    trimmed: Final = delete_nested_values(sent, (name,))
+    return MappingProxyType(dict(trimmed)) if trimmed != sent else None
+
+
+def _next_native_attempt(
+    call: NativeOpenAIDecisionsCall, error: BaseLLMException
+) -> NativeOpenAIDecisionsCall | BaseLLMException:
+    name: Final = openai_unknown_parameter(error)
+    body: Final = None if name is None else _body_without(call.body, name)
+    if body is None:
+        return error
+    if not _drops_params(call.litellm_params):
+        return with_openai_error_hint(error, _DROP_PARAMS_HINT)
+    return replace(call, body=body)
+
+
+def _native_post_attempt(call: NativeOpenAIDecisionsCall) -> httpx.Response | BaseLLMException:
     try:
-        raw_response: Final = await _HANDLER.apost_decisions(
+        return _HANDLER.post_decisions(
             model=call.model,
             custom_llm_provider=call.custom_llm_provider,
             logging_obj=call.logging_obj,
@@ -1897,6 +1929,52 @@ async def _asend_native(call: NativeOpenAIDecisionsCall) -> OpenAIDecisionRespon
             timeout=call.timeout,
             litellm_params=call.litellm_params,
         )
+    except BaseLLMException as error:
+        return error
+
+
+async def _anative_post_attempt(call: NativeOpenAIDecisionsCall) -> httpx.Response | BaseLLMException:
+    try:
+        return await _HANDLER.apost_decisions(
+            model=call.model,
+            custom_llm_provider=call.custom_llm_provider,
+            logging_obj=call.logging_obj,
+            provider_config=call.provider_config,
+            body=call.body,
+            logged_body=call.body,
+            api_base=call.api_base,
+            api_key=call.api_key,
+            headers=call.headers,
+            timeout=call.timeout,
+            litellm_params=call.litellm_params,
+        )
+    except BaseLLMException as error:
+        return error
+
+
+def _post_native(call: NativeOpenAIDecisionsCall) -> httpx.Response:
+    outcome: Final = _native_post_attempt(call)
+    if isinstance(outcome, httpx.Response):
+        return outcome
+    retry: Final = _next_native_attempt(call, outcome)
+    if isinstance(retry, BaseLLMException):
+        raise retry
+    return _post_native(retry)
+
+
+async def _apost_native(call: NativeOpenAIDecisionsCall) -> httpx.Response:
+    outcome: Final = await _anative_post_attempt(call)
+    if isinstance(outcome, httpx.Response):
+        return outcome
+    retry: Final = _next_native_attempt(call, outcome)
+    if isinstance(retry, BaseLLMException):
+        raise retry
+    return await _apost_native(retry)
+
+
+async def _asend_native(call: NativeOpenAIDecisionsCall) -> OpenAIDecisionResponse:
+    try:
+        raw_response: Final = await _apost_native(call)
         response: Final = call.provider_config.parse_native_response(call.custom_llm_provider, raw_response)
     except Exception as error:
         raise _map_upstream_exception(error, call) from error
@@ -1905,19 +1983,7 @@ async def _asend_native(call: NativeOpenAIDecisionsCall) -> OpenAIDecisionRespon
 
 def _send_native(call: NativeOpenAIDecisionsCall) -> OpenAIDecisionResponse:
     try:
-        raw_response: Final = _HANDLER.post_decisions(
-            model=call.model,
-            custom_llm_provider=call.custom_llm_provider,
-            logging_obj=call.logging_obj,
-            provider_config=call.provider_config,
-            body=call.body,
-            logged_body=call.body,
-            api_base=call.api_base,
-            api_key=call.api_key,
-            headers=call.headers,
-            timeout=call.timeout,
-            litellm_params=call.litellm_params,
-        )
+        raw_response: Final = _post_native(call)
         response: Final = call.provider_config.parse_native_response(call.custom_llm_provider, raw_response)
     except Exception as error:
         raise _map_upstream_exception(error, call) from error

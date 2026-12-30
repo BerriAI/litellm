@@ -8442,3 +8442,259 @@ def test_openai_rejects_a_request_whose_only_input_is_a_dropped_pdf(
         )
 
     assert not route.called
+
+
+def _unknown_parameter_error(param: str) -> Mapping[str, object]:
+    # The 400 body OpenAI's and Azure's /v1/decisions send for a field they do not know, read live 2026-12-29
+    return {
+        "error": {
+            "message": f"Unknown parameter: '{param}'.",
+            "type": "invalid_request_error",
+            "param": param,
+            "code": "unknown_parameter",
+        }
+    }
+
+
+def _sent_at(body: object, path: tuple[str | int, ...]) -> bool:
+    match path:
+        case ():
+            return True
+        case (str() as key, *rest) if isinstance(body, dict) and key in body:
+            return _sent_at(body[key], tuple(rest))
+        case (int() as index, *rest) if isinstance(body, list) and index < len(body):
+            return _sent_at(body[index], tuple(rest))
+        case _:
+            return False
+
+
+def _refusing(*refused: tuple[str, tuple[str | int, ...]]) -> Callable[[httpx.Request], httpx.Response]:
+    def answer(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        param: Final = next((param for param, path in refused if _sent_at(body, path)), None)
+        if param is None:
+            return httpx.Response(200, json=_OPENAI_PREDICATE_RESPONSE)
+        return httpx.Response(400, json=_unknown_parameter_error(param))
+
+    return answer
+
+
+_RUBRIC_QUESTIONS: Final[tuple[Mapping[str, object], ...]] = ({**_PREDICATE_QUESTIONS[0], "rubric": "strict"},)
+_FIELDS_OPENAI_REFUSES: Final[tuple[tuple[str, tuple[str | int, ...]], ...]] = (
+    ("instructions", ("instructions",)),
+    ("prompt_cache_kee", ("prompt_cache_kee",)),
+    ("questions[0].rubric", ("questions", 0, "rubric")),
+)
+_NATIVE_DEPLOYMENTS: Final[tuple[tuple[str, str, Mapping[str, object]], ...]] = (
+    ("openai/gpt-6-luna", _OPENAI_DECISIONS_URL, MappingProxyType({})),
+    (
+        "azure/luna-deployment",
+        "https://decisions.openai.azure.com/openai/v1/decisions",
+        MappingProxyType({"api_base": "https://decisions.openai.azure.com"}),
+    ),
+)
+
+
+def _native_deployment_caller(
+    through_router: bool, model: str, connection: Mapping[str, object], **litellm_params: object
+) -> tuple[object, Mapping[str, object]]:
+    if not through_router:
+        return litellm, MappingProxyType({"model": model, "api_key": "caller-key", **connection, **litellm_params})
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "decider",
+                "litellm_params": {"model": model, "api_key": "deployment-key", **connection, **litellm_params},
+            }
+        ],
+        num_retries=0,
+    )
+    return router, MappingProxyType({"model": "decider"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_default_base")
+@pytest.mark.parametrize("through_router", (False, True), ids=("sdk", "router"))
+@pytest.mark.parametrize("method", ("decisions", "adecisions"))
+@pytest.mark.parametrize(("model", "url", "connection"), _NATIVE_DEPLOYMENTS, ids=("openai", "azure"))
+async def test_drop_params_sends_again_without_each_field_the_provider_says_it_does_not_know(
+    through_router: bool,
+    method: str,
+    model: str,
+    url: str,
+    connection: Mapping[str, object],
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(url).mock(side_effect=_refusing(*_FIELDS_OPENAI_REFUSES))
+    target, request = _native_deployment_caller(through_router, model, connection, drop_params=True)
+
+    response: Final = await _decide(
+        target,
+        method,
+        **request,
+        input="review",
+        questions=list(_RUBRIC_QUESTIONS),
+        safety_identifier=_SAFETY_IDENTIFIER,
+        instructions="Answer strictly.",
+        prompt_cache_kee="reviews",
+    )
+
+    known: Final = {"model": model.split("/")[1], "input": "review", "safety_identifier": _SAFETY_IDENTIFIER}
+    with_rubric: Final = {**known, "questions": list(_RUBRIC_QUESTIONS)}
+    assert [json.loads(call.request.content) for call in route.calls] == [
+        {**with_rubric, "instructions": "Answer strictly.", "prompt_cache_kee": "reviews"},
+        {**with_rubric, "prompt_cache_kee": "reviews"},
+        with_rubric,
+        {**known, "questions": list(_PREDICATE_QUESTIONS)},
+    ]
+    assert response.answers == OpenAIDecisionResponse.model_validate(_OPENAI_PREDICATE_RESPONSE).answers
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_default_base")
+@pytest.mark.parametrize("through_router", (False, True), ids=("sdk", "router"))
+@pytest.mark.parametrize("method", ("decisions", "adecisions"))
+@pytest.mark.parametrize(("model", "url", "connection"), _NATIVE_DEPLOYMENTS, ids=("openai", "azure"))
+async def test_without_drop_params_the_providers_unknown_parameter_400_comes_back_with_a_drop_params_hint(
+    through_router: bool,
+    method: str,
+    model: str,
+    url: str,
+    connection: Mapping[str, object],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    route: Final = respx_mock.post(url).mock(side_effect=_refusing(("instructions", ("instructions",))))
+    target, request = _native_deployment_caller(through_router, model, connection)
+
+    with pytest.raises(litellm.BadRequestError) as caught:
+        await _decide(
+            target, method, **request, input="review", questions=_PREDICATE_QUESTIONS, instructions="Be terse."
+        )
+
+    assert route.call_count == 1
+    assert "Unknown parameter: 'instructions'. To drop it, set `litellm.drop_params=True`" in caught.value.message
+    assert caught.value.status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_default_base")
+@pytest.mark.parametrize("through_router", (False, True), ids=("sdk", "router"))
+@pytest.mark.parametrize("method", ("decisions", "adecisions"))
+async def test_drop_params_still_forwards_a_field_the_provider_takes(
+    through_router: bool, method: str, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post(_OPENAI_DECISIONS_URL).mock(
+        side_effect=_refusing(("instructions", ("instructions",)))
+    )
+    target, request = _native_deployment_caller(through_router, "openai/gpt-6-luna", {}, drop_params=True)
+
+    await _decide(target, method, **request, input="review", questions=_PREDICATE_QUESTIONS, **_UNKNOWN_FIELD)
+
+    assert route.call_count == 1
+    assert json.loads(route.calls[0].request.content) == {
+        "model": "gpt-6-luna",
+        "input": "review",
+        "questions": list(_PREDICATE_QUESTIONS),
+        **_UNKNOWN_FIELD,
+    }
+
+
+@pytest.mark.usefixtures("openai_default_base")
+@pytest.mark.parametrize(
+    ("param", "path", "calls"),
+    (
+        ("input", ("input",), 1),
+        ("questions", ("questions",), 1),
+        ("model", ("model",), 1),
+        ("questions[0].never_sent", ("questions",), 1),
+        ("instructions", ("questions",), 1),
+    ),
+    ids=("input", "questions", "model", "nested_field_not_sent", "top_level_field_not_sent"),
+)
+def test_drop_params_sends_no_more_once_the_named_field_cannot_be_dropped(
+    param: str, path: tuple[str | int, ...], calls: int, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post(_OPENAI_DECISIONS_URL).mock(side_effect=_refusing((param, path)))
+
+    with pytest.raises(litellm.BadRequestError, match=re.escape(f"Unknown parameter: '{param}'.")):
+        litellm.decisions(
+            model="openai/gpt-6-luna",
+            api_key="caller-key",
+            input="review",
+            questions=_PREDICATE_QUESTIONS,
+            drop_params=True,
+        )
+
+    assert route.call_count == calls
+
+
+@pytest.mark.usefixtures("openai_default_base")
+def test_drop_params_sends_once_more_when_the_provider_names_a_field_it_was_already_sent_without(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_OPENAI_DECISIONS_URL).respond(400, json=_unknown_parameter_error("instructions"))
+
+    with pytest.raises(litellm.BadRequestError, match=re.escape("Unknown parameter: 'instructions'.")):
+        litellm.decisions(
+            model="openai/gpt-6-luna",
+            api_key="caller-key",
+            input="review",
+            questions=_PREDICATE_QUESTIONS,
+            instructions="Be terse.",
+            drop_params=True,
+        )
+
+    assert [json.loads(call.request.content).get("instructions") for call in route.calls] == ["Be terse.", None]
+
+
+class _OutcomeRecordingLogger(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.successes: list[Mapping[str, object]] = []
+        self.failures: list[Mapping[str, object]] = []
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.successes.append(kwargs)
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.failures.append(kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_default_base", "decisions_pricing_fields")
+async def test_a_drop_params_resend_logs_and_bills_only_the_call_that_succeeded(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording_logger: Final = _OutcomeRecordingLogger()
+    monkeypatch.setattr(litellm, "callbacks", [recording_logger])
+    route: Final = respx_mock.post(_OPENAI_DECISIONS_URL).mock(
+        side_effect=_refusing(("instructions", ("instructions",)))
+    )
+
+    response: Final = await litellm.adecisions(
+        model="openai/gpt-6-luna",
+        api_key="caller-key",
+        input="review",
+        questions=_PREDICATE_QUESTIONS,
+        instructions="Be terse.",
+        drop_params=True,
+    )
+    await _drain_logging_worker()
+
+    succeeded_body: Final = json.loads(route.calls.last.request.content)
+    assert route.call_count == 2
+    assert "instructions" not in succeeded_body
+    assert recording_logger.failures == []
+    assert len(recording_logger.successes) == 1
+    logged: Final = recording_logger.successes[0]
+    assert logged["additional_args"]["complete_input_dict"] == succeeded_body
+    assert logged["standard_logging_object"]["response_cost"] == pytest.approx(
+        _INPUT_TOKENS * _GPT_6_LUNA_DECISIONS_INPUT_RATE
+    )
+    assert response.usage is not None and response.usage.input_tokens == _INPUT_TOKENS

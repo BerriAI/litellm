@@ -1,11 +1,13 @@
 from collections.abc import Mapping, Sequence
+from http import HTTPStatus
 from typing import Final
 
 import httpx
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 import litellm
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.decisions.transformation import (
     BaseDecisionsConfig,
     DecisionsResponseValidationError,
@@ -66,6 +68,60 @@ from litellm.types.decisions import (
 )
 
 _OPENAI_RESPONSE_ADAPTER: Final[TypeAdapter[OpenAIDecisionResponse]] = TypeAdapter(OpenAIDecisionResponse)
+_UNKNOWN_PARAMETER_CODE: Final = "unknown_parameter"
+
+
+class _OpenAIErrorDetail(BaseModel):
+    message: object = None
+    code: object = None
+    param: object = None
+
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+
+class _OpenAIErrorBody(BaseModel):
+    error: _OpenAIErrorDetail
+
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+
+_OPENAI_ERROR_ADAPTER: Final[TypeAdapter[_OpenAIErrorBody]] = TypeAdapter(_OpenAIErrorBody)
+
+
+def _openai_error_body(error: BaseLLMException) -> _OpenAIErrorBody | None:
+    if error.status_code != HTTPStatus.BAD_REQUEST:
+        return None
+    try:
+        return _OPENAI_ERROR_ADAPTER.validate_json(error.message)
+    except ValidationError:
+        return None
+
+
+def openai_unknown_parameter(error: BaseLLMException) -> str | None:
+    body: Final = _openai_error_body(error)
+    if body is None or body.error.code != _UNKNOWN_PARAMETER_CODE:
+        return None
+    return body.error.param if isinstance(body.error.param, str) and body.error.param else None
+
+
+def with_openai_error_hint(error: BaseLLMException, hint: str) -> BaseLLMException:
+    body: Final = _openai_error_body(error)
+    if body is None:
+        return error
+    message: Final = body.error.message
+    hinted: Final = body.model_copy(
+        update={"error": body.error.model_copy(update={"message": f"{message} {hint}" if message else hint})}
+    )
+    return BaseLLMException(
+        status_code=error.status_code,
+        message=hinted.model_dump_json(),
+        headers=error.response.headers,
+        request=error.request,
+        response=error.response,
+        status_code_is_synthesized=error.status_code_is_synthesized,
+    )
+
+
 _SINGLE_OPTION: Final = UnsupportedDecisionsRequest(
     reason="OpenAI needs at least 2 choices or levels on every choice or score question"
 )
