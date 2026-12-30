@@ -6,15 +6,18 @@ import pytest
 from litellm.proxy._types import ProxyException
 from litellm.proxy.openai_files_endpoints.batch_file_validation import (
     BATCH_LINE_SHAPE,
+    BEDROCK_PASSTHROUGH_BATCH_LINE_SHAPE,
     PASSTHROUGH_BATCH_LINE_SHAPE,
     BatchFileEmpty,
     BatchFileInvalidJsonLine,
+    BatchFileInvalidLineField,
     BatchFileLineNotObject,
     BatchFileMissingLineKey,
     BatchFileTooLarge,
     BatchFileTooManyRecords,
     BatchFileWrongExtension,
     check_batch_file_upload,
+    passthrough_batch_line_shape,
     raise_batch_file_validation_failure,
 )
 from litellm.proxy.openai_files_endpoints.file_usage_caps import FileUsageLimit
@@ -248,3 +251,68 @@ def test_record_limit_applies_to_passthrough_rows():
     assert check_batch_file_upload(
         "batch.jsonl", content, None, PASSTHROUGH_BATCH_LINE_SHAPE, RECORD_LIMIT_3
     ) == BatchFileTooManyRecords(limit=RECORD_LIMIT_3)
+
+
+NATIVE_BEDROCK_LINE = (
+    b'{"recordId": "rec-1", "modelInput": {"anthropic_version": "bedrock-2023-05-31", '
+    b'"max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}}'
+)
+
+
+def test_bedrock_passthrough_keys_accept_native_bedrock_rows():
+    content = NATIVE_BEDROCK_LINE + b"\n" + NATIVE_BEDROCK_LINE + b"\n"
+    assert passthrough_batch_line_shape("bedrock") is BEDROCK_PASSTHROUGH_BATCH_LINE_SHAPE
+    assert passthrough_batch_line_shape("vertex_ai") is PASSTHROUGH_BATCH_LINE_SHAPE
+    assert check_batch_file_upload("batch.jsonl", content, None, BEDROCK_PASSTHROUGH_BATCH_LINE_SHAPE) is None
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (
+            NATIVE_BEDROCK_LINE + b"\n" + VALID_LINE + b"\n",
+            BatchFileMissingLineKey(line_number=2, key="recordId", line_shape=BEDROCK_PASSTHROUGH_BATCH_LINE_SHAPE),
+        ),
+        (
+            b'{"recordId": "rec-1"}\n',
+            BatchFileMissingLineKey(line_number=1, key="modelInput", line_shape=BEDROCK_PASSTHROUGH_BATCH_LINE_SHAPE),
+        ),
+        (
+            b'{"recordId": "", "modelInput": {"prompt": "hi"}}\n',
+            BatchFileInvalidLineField(
+                line_number=1,
+                key="recordId",
+                reason="must be a non-empty string",
+                line_shape=BEDROCK_PASSTHROUGH_BATCH_LINE_SHAPE,
+            ),
+        ),
+        (
+            b'{"recordId": "rec-1", "modelInput": "not-an-object"}\n',
+            BatchFileInvalidLineField(
+                line_number=1,
+                key="modelInput",
+                reason="must be a JSON object",
+                line_shape=BEDROCK_PASSTHROUGH_BATCH_LINE_SHAPE,
+            ),
+        ),
+    ],
+    ids=["missing-record-id", "missing-model-input", "empty-record-id", "non-object-model-input"],
+)
+def test_bedrock_passthrough_validation_rejects_malformed_rows(content, expected):
+    assert check_batch_file_upload("batch.jsonl", content, None, BEDROCK_PASSTHROUGH_BATCH_LINE_SHAPE) == expected
+
+
+def test_bedrock_passthrough_invalid_field_maps_to_400_proxy_exception():
+    with pytest.raises(ProxyException) as exc_info:
+        raise_batch_file_validation_failure(
+            BatchFileInvalidLineField(
+                line_number=2,
+                key="modelInput",
+                reason="must be a JSON object",
+                line_shape=BEDROCK_PASSTHROUGH_BATCH_LINE_SHAPE,
+            )
+        )
+    assert exc_info.value.code == "400"
+    assert exc_info.value.param == "modelInput"
+    assert "line 2" in exc_info.value.message
+    assert "must be a JSON object" in exc_info.value.message

@@ -15,7 +15,7 @@ import tempfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, BinaryIO, Final, NoReturn, TypeAlias
+from typing import TYPE_CHECKING, BinaryIO, Final, Literal, NoReturn, TypeAlias
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException
@@ -27,6 +27,10 @@ from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import SupportsGet, as_str_mapping, require_get, unpackable_mapping
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.openai_files_endpoints.native_batch_guardrails import (
+    NativeScanProjection,
+    project_bedrock_model_input,
+)
 from litellm.types.llms.openai import BatchGuardrailRecord, BatchGuardrailReport
 from litellm.types.utils import CallTypes, CallTypesLiteral
 
@@ -98,6 +102,7 @@ _BODY_SHAPE_CALL_TYPES: Final = (
 @dataclass(frozen=True, slots=True)
 class UnparseableRecord:
     line_number: int
+    field: str = "body"
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +110,7 @@ class UnscannableRecord:
     line_number: int
     custom_id: str | None
     url: str | None
+    native_provider: Literal["bedrock"] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,9 +203,15 @@ def _rejected(message: str) -> HTTPException:
 def raise_public(failure: BatchScanFailure) -> NoReturn:
     """Map a scan failure onto the 400 contract the files endpoint already returns."""
     match failure:
-        case UnparseableRecord(line_number=line_number):
+        case UnparseableRecord(line_number=line_number, field=field):
             raise _rejected(
-                f"The 'body' of batch input line {line_number} is not an object, so guardrails cannot be applied to it"
+                f"The '{field}' of batch input line {line_number} is not an object, so guardrails cannot be applied to it"
+            )
+        case UnscannableRecord(line_number=line_number, custom_id=custom_id, url=url, native_provider="bedrock"):
+            raise _rejected(
+                f"Batch input line {line_number}{_describe(custom_id)} has a native Bedrock 'modelInput' shape "
+                "that pre-call guardrails cannot safely scan (unsupported schema or non-text content block). "
+                "The file was not forwarded to the provider."
             )
         case UnscannableRecord(line_number=line_number, custom_id=custom_id, url=url):
             raise _rejected(
@@ -329,8 +341,9 @@ def _custom_id_of(payload: SupportsGet) -> str | None:
 
     The batch spec asks for a string, but callers do send numbers, and reporting those as null
     would leave the one field a caller reconciles on empty for exactly the records it needs.
+    Native Bedrock rows identify records with ``recordId`` instead of ``custom_id``.
     """
-    custom_id: Final = payload.get("custom_id")
+    custom_id: Final = payload.get("custom_id") if payload.get("custom_id") is not None else payload.get("recordId")
     if isinstance(custom_id, str):
         # A lone surrogate parses out of the file but cannot be encoded back out, and this value
         # is echoed in the response, so rendering it would fail the whole upload with a 500.
@@ -362,18 +375,44 @@ def build_scan_metadata(request_metadata: Mapping[str, object]) -> Mapping[str, 
     return MappingProxyType({key: value for key, value in request_metadata.items() if key in _SCAN_METADATA_KEYS})
 
 
-async def _scan_record(
+@dataclass(frozen=True, slots=True)
+class _PreparedScanTarget:
+    custom_id: str | None
+    call_type: CallTypesLiteral
+    body: Mapping[str, object]
+    native_projection: NativeScanProjection | None = None
+    native_model_input: Mapping[str, object] | None = None
+
+
+def _prepare_scan_target(
     record: _ParsedRecord,
-    scan_metadata: Mapping[str, object],
-    user_api_key_dict: UserAPIKeyAuth,
-    proxy_logging_obj: ProxyLogging,
-) -> _ScanOutcome | None:
-    payload: Final = require_get(record.payload)
+    payload: SupportsGet,
+    native_provider: Literal["bedrock"] | None,
+) -> _PreparedScanTarget | BatchScanFailure:
+    custom_id: Final = _custom_id_of(payload)
+    if native_provider == "bedrock":
+        model_input: Final = as_str_mapping(payload.get("modelInput"))
+        if not isinstance(model_input, dict):
+            return UnparseableRecord(line_number=record.line_number, field="modelInput")
+        projection: Final = project_bedrock_model_input(model_input)
+        if projection is None:
+            return UnscannableRecord(
+                line_number=record.line_number,
+                custom_id=custom_id,
+                url=None,
+                native_provider="bedrock",
+            )
+        return _PreparedScanTarget(
+            custom_id=custom_id,
+            call_type=projection.call_type,
+            body=projection.scan_body(),
+            native_projection=projection,
+            native_model_input=model_input,
+        )
+
     body: Final = as_str_mapping(payload.get("body"))
     if not isinstance(body, dict):
         return UnparseableRecord(line_number=record.line_number)
-
-    custom_id: Final = _custom_id_of(payload)
     url: Final = payload.get("url")
     call_type: Final = _scannable_call_type(url, body)
     if call_type is None:
@@ -382,8 +421,28 @@ async def _scan_record(
             custom_id=custom_id,
             url=url if isinstance(url, str) else None,
         )
+    return _PreparedScanTarget(custom_id=custom_id, call_type=call_type, body=body)
 
-    scan_input: Final[dict[str, object]] = copy.deepcopy(body)  # mutable-ok: pre_call_hook mutates the dict it is given
+
+async def _scan_record(
+    record: _ParsedRecord,
+    scan_metadata: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+    proxy_logging_obj: ProxyLogging,
+    native_provider: Literal["bedrock"] | None = None,
+) -> _ScanOutcome | None:
+    payload: Final = require_get(record.payload)
+    target: Final = _prepare_scan_target(record, payload, native_provider)
+    if not isinstance(target, _PreparedScanTarget):
+        return target
+
+    body: Final = target.body
+    custom_id: Final = target.custom_id
+    call_type: Final = target.call_type
+
+    scan_input: Final[dict[str, object]] = copy.deepcopy(  # mutable-ok: pre_call_hook mutates the dict it is given
+        dict(body)
+    )
     own_injected: Final = MappingProxyType({key: body[key] for key in _INJECTED_KEYS if key in body})
     for injected in _INJECTED_KEYS:
         scan_input.pop(injected, None)
@@ -424,6 +483,22 @@ async def _scan_record(
     for injected in _INJECTED_KEYS:
         scanned.pop(injected, None)
     scanned.update(own_injected)
+
+    if target.native_projection is not None and target.native_model_input is not None:
+        redacted_model_input: Final = target.native_projection.apply_redactions(scanned, target.native_model_input)
+        if redacted_model_input is None:
+            return UnscannableRecord(
+                line_number=record.line_number,
+                custom_id=custom_id,
+                url=None,
+                native_provider="bedrock",
+            )
+        return _Redaction(
+            line_number=record.line_number,
+            custom_id=custom_id,
+            text=json.dumps({**unpackable_mapping(payload), "modelInput": redacted_model_input}),
+        )
+
     return _Redaction(
         line_number=record.line_number,
         custom_id=custom_id,
@@ -436,10 +511,14 @@ async def _scan_window(
     scan_metadata: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
     proxy_logging_obj: ProxyLogging,
+    native_provider: Literal["bedrock"] | None = None,
 ) -> tuple[tuple[int, _ScanOutcome | BaseException], ...]:
     """``return_exceptions=True`` so one record raising never leaves its siblings unobserved."""
     outcomes: Final = await asyncio.gather(
-        *(_scan_record(record, scan_metadata, user_api_key_dict, proxy_logging_obj) for record in window),
+        *(
+            _scan_record(record, scan_metadata, user_api_key_dict, proxy_logging_obj, native_provider)
+            for record in window
+        ),
         return_exceptions=True,
     )
     return tuple((record.line_number, outcome) for record, outcome in zip(window, outcomes) if outcome is not None)
@@ -471,6 +550,7 @@ async def scan_batch_input_file(
     request_metadata: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
     proxy_logging_obj: ProxyLogging,
+    native_provider: Literal["bedrock"] | None = None,
 ) -> BatchScanFailure | BatchScanResult:
     """
     Stream a batch input file and run the pre-call guardrail chain against every record.
@@ -493,7 +573,7 @@ async def scan_batch_input_file(
         if window:
             scanned.append(len(window))
             for line_number, outcome in await _scan_window(
-                tuple(window), scan_metadata, user_api_key_dict, proxy_logging_obj
+                tuple(window), scan_metadata, user_api_key_dict, proxy_logging_obj, native_provider
             ):
                 if isinstance(outcome, _Redaction):
                     changes.append(_spool(redactions, outcome))

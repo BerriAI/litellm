@@ -3747,3 +3747,39 @@ def test_file_format_selects_only_its_own_parser() -> None:
     assert vertex(entry) == bu.count_entry_tokens({"body": {"input": "hello world"}})
     assert vertex({"body": {"input": "hello"}}) is None
     assert bu.batch_row_counter(BatchInputFormat.UNKNOWN) is None
+
+
+def test_bedrock_llama_native_batch_output_extracts_usage_and_bills_batch_cost() -> None:
+    rows = [
+        {
+            "recordId": "llama-1",
+            "modelOutput": {
+                "generation": "Paris",
+                "prompt_token_count": 120,
+                "generation_token_count": 30,
+                "stop_reason": "stop",
+            },
+        },
+        {
+            "recordId": "llama-err",
+            "error": {"errorCode": 429, "errorMessage": "Throttled"},
+        },
+    ]
+    model_info: Final = {
+        "input_cost_per_token_batches": 0.000001,
+        "output_cost_per_token_batches": 0.000002,
+    }
+
+    result: Final = bu.batch_cost_and_usage(
+        file_content_dictionary=rows,
+        custom_llm_provider="bedrock",
+        model_name="bedrock/meta.llama3-3-70b-instruct-v1:0",
+        model_info=model_info,
+    )
+
+    assert result.successful_requests == 1
+    assert result.failed_requests == 1
+    assert result.usage.prompt_tokens == 120
+    assert result.usage.completion_tokens == 30
+    assert result.usage.total_tokens == 150
+    assert result.cost == pytest.approx(120 * 0.000001 + 30 * 0.000002)
