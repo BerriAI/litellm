@@ -6448,11 +6448,17 @@ _STRUCTURED_REPLY_IN_PROMPT: Final = re.compile(r"""json|yaml|\{\s*["']""", re.I
 _ROLES_THE_CALLER_DOES_NOT_WRITE: Final = frozenset({"assistant", "tool", "function"})
 
 
-def _caller_wants_json_or_yaml(messages: Sequence[Mapping[str, object]] | None) -> bool:
-    from litellm.litellm_core_utils.prompt_templates.common_utils import get_semantic_cache_prompt_from_messages
+def _mentions_json_or_yaml(message: Mapping[str, object]) -> bool:
+    from litellm.litellm_core_utils.prompt_templates.common_utils import content_parts
 
+    parts: Final = tuple(as_str_mapping(part) or {} for part in content_parts(message))
+    texts: Final = (message.get("content"), *(part.get("text") for part in parts))
+    return any(isinstance(text, str) and _STRUCTURED_REPLY_IN_PROMPT.search(text) for text in texts)
+
+
+def _caller_wants_json_or_yaml(messages: Sequence[Mapping[str, object]] | None) -> bool:
     return any(
-        _STRUCTURED_REPLY_IN_PROMPT.search(get_semantic_cache_prompt_from_messages((message,)))
+        _mentions_json_or_yaml(message)
         for message in messages or ()
         if message.get("role") not in _ROLES_THE_CALLER_DOES_NOT_WRITE
     )

@@ -1,4 +1,5 @@
 import base64
+import functools
 import io
 import itertools
 import json
@@ -1258,8 +1259,9 @@ async def test_ollama_leaves_the_reply_alone_when_it_never_offered_the_json_answ
         {"role": "user", "content": "Answer in the form {'answer': string}."},
         {"role": "user", "content": [{"type": "text", "text": "Give me that as json"}]},
         {"role": "system", "content": "Always reply in YAML."},
+        {"role": "system", "content": [{"text": "Be terse."}, {"text": "Always reply in JSON."}]},
     ],
-    ids=["system", "developer_example", "user_python_example", "user_text_part", "yaml"],
+    ids=["system", "developer_example", "user_python_example", "user_text_part", "yaml", "system_untyped_part"],
 )
 async def test_ollama_does_not_ask_for_its_own_reply_form_when_the_caller_talks_about_json_or_yaml(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, mode: str, message: Mapping[str, object]
@@ -1272,6 +1274,21 @@ async def test_ollama_does_not_ask_for_its_own_reply_form_when_the_caller_talks_
     assert outcome == _Outcome(content=reply, reasoning="", calls=(), finish_reason="stop")
     assert '{"reply_to_user": ' not in str(body["prompt"])
     assert body["format"] == "json"
+
+
+async def test_ollama_accepts_deeply_nested_system_content(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    nested: Final = functools.reduce(
+        lambda content, _: [{"type": "tool_result", "content": content}], range(1000), [{"type": "text", "text": "hi"}]
+    )
+    messages: Final = [{"role": "system", "content": nested}, *_RESULT_HISTORY]
+
+    _, outcome = await _ask_ollama(
+        respx_mock, monkeypatch, "sync", '{"reply_to_user": "sunny"}', messages, tools=[_WEATHER_TOOL]
+    )
+
+    assert outcome == _Outcome(content="sunny", reasoning="", calls=(), finish_reason="stop")
 
 
 @pytest.mark.parametrize("role", ["assistant", "tool"])
