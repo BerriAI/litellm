@@ -39,6 +39,8 @@ class DailySpendTable:
     # holds usage stored without a user, which may be somebody else's.
     carries_user_id: bool = False
     user_id_column: str = "user_id"
+    # A row that holds usage of a release without the user column keeps its NULL user for good.
+    keeps_older_rows_null: bool = False
     parent_id_columns: tuple[str, ...] = ()
     # The customer table arbitrates on a bounded hash of its identity (model group
     # included) stored in ``id``, so three long customer ids never exceed an index entry
@@ -62,6 +64,7 @@ DAILY_SPEND_TABLES: Final[Mapping[DailySpendEntity, DailySpendTable]] = MappingP
             entity_id_column="team_id",
             carries_user_id=True,
             user_id_column="sole_user_id",
+            keeps_older_rows_null=True,
         ),
         "org": DailySpendTable(
             name="LiteLLM_DailyOrganizationSpend",
@@ -320,10 +323,11 @@ def build_bulk_upsert(
     )
     stored_user: Final = f'{quoted_table}."{table.user_id_column}"'
     new_user: Final = f'EXCLUDED."{table.user_id_column}"'
+    user_of_older_usage: Final = stored_user if table.keeps_older_rows_null else "''"
     stored_usage: Final = " OR ".join(f'{quoted_table}."{column}" > 0' for column in _USAGE_COLUMNS)
     user_id_update: Final = (
         f', "{table.user_id_column}" = CASE WHEN {new_user} IS NULL THEN {stored_user} '
-        f"WHEN {stored_user} IS NULL AND ({stored_usage}) THEN '' "
+        f"WHEN {stored_user} IS NULL AND ({stored_usage}) THEN {user_of_older_usage} "
         f"WHEN COALESCE({stored_user}, {new_user}) = {new_user} THEN {new_user} ELSE '' END"
         if table.carries_user_id
         else ""

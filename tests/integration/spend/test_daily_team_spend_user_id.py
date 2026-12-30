@@ -73,11 +73,12 @@ def test_a_stored_row_names_a_user_only_while_all_of_its_usage_is_theirs(
     [(5, 0, 0, 0.0), (0, 5, 0, 0.0), (0, 0, 5, 0.0), (0, 0, 0, 0.25)],
     ids=["prompt_tokens_only", "completion_tokens_only", "requests_only", "spend_only"],
 )
-def test_a_user_never_takes_over_the_usage_an_older_release_stored(
+def test_a_row_with_usage_an_older_release_stored_never_names_a_user(
     database: psycopg.Connection, prompt_tokens: int, completion_tokens: int, requests: int, spend: float
 ) -> None:
     team: Final = f"team-{uuid4().hex}"
     database.execute(WRITTEN_BY_AN_OLDER_RELEASE, (team, prompt_tokens, completion_tokens, requests, spend))
-    _flush(database, _row(team, ALICE))
+    for write in (ALICE, ALICE, BOB):
+        _flush(database, _row(team, write))
 
-    assert database.execute(STORED, (team,)).fetchall() == [("", requests + 1)]
+    assert database.execute(STORED, (team,)).fetchall() == [(None, requests + 3)]

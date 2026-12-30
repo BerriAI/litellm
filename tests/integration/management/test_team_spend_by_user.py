@@ -163,6 +163,10 @@ STORE_USER_OF_ROWS: Final = (
     'UPDATE "LiteLLM_DailyTeamSpend" SET sole_user_id = %s'
     " WHERE team_id = %s AND api_key = %s AND date = %s AND model = %s"
 )
+STORE_NO_USER_LIKE_AN_OLDER_RELEASE: Final = (
+    'UPDATE "LiteLLM_DailyTeamSpend" SET sole_user_id = NULL WHERE team_id = %s'
+)
+ROWS_OF_TEAM: Final = 'SELECT COUNT(*)::int AS rows FROM "LiteLLM_DailyTeamSpend" WHERE team_id = %s'
 LOG_REQUESTS: Final = (
     'INSERT INTO "LiteLLM_SpendLogs" (request_id, call_type, api_key, "startTime", "endTime", team_id, "user", spend,'
     " prompt_tokens, completion_tokens, total_tokens, status)"
@@ -391,7 +395,9 @@ def test_spend_per_user_is_read_from_the_daily_rollup_once_the_spend_logs_are_go
 def test_spend_per_user_answers_while_the_spend_logs_table_is_locked(gateway: Gateway, scenario: Scenario) -> None:
     team, _ = _team_with_rollup_rows(scenario, 0)
     member: Final = _member(scenario, team)
-    _insert_rows_storing_a_user((seeded_row(TEAM_SPEND, "team_id", team, member.stored_key, DAY),))
+    row: Final = seeded_row(TEAM_SPEND, "team_id", team, member.stored_key, DAY)
+    _insert_rows_storing_a_user((row,))
+    insert_daily_rows((_daily_total(team, member.stored_key, DAY, 0, "row-without-usage"),))
     with locked_table(SPEND_LOGS_TABLE):
         answer: Final = _spend_by_user(gateway, (team,), DAY, DAY)
     assert _reported(answer) == [pytest.approx(_seeded(team, member.user, member.email, 1))]
@@ -800,8 +806,7 @@ def test_a_key_both_releases_wrote_on_the_upgrade_day_is_split_from_its_spend_lo
     team: Final = _team_with_old_usage(scenario)
     members: Final = {name: _member(scenario, team) for name in ("owner", "first", "second")}
     key: Final = members["owner"].stored_key
-    insert_daily_rows((_daily_total(team, "", OLD_DAY, 1),))
-    _insert_rows_storing_a_user((_daily_total(team, key, UPGRADE_DAY, 2, "both-releases-wrote"),))
+    insert_daily_rows((_daily_total(team, "", OLD_DAY, 1), _daily_total(team, key, UPGRADE_DAY, 2, "old-release")))
     _insert_rows_storing_a_user((_daily_total(team, key, UPGRADE_DAY, 3, "stored-user"),), members["first"].user)
     _log_requests(team, key, UPGRADE_DAY, {members[name].user: requests for name, requests in logged.items()})
     rows: Final = _reported(_spend_by_user(gateway, (team,), OLD_DAY, UPGRADE_DAY))
@@ -816,7 +821,7 @@ def test_days_after_the_upgrade_keep_shared_usage_under_the_key_owner_next_to_ol
 ) -> None:
     team: Final = _team_with_old_usage(scenario)
     team_without_old_days: Final = _team_with_old_usage(scenario)
-    team_idle_over_the_upgrade: Final = _team_with_old_usage(scenario)
+    team_rolled_back: Final = _team_with_old_usage(scenario)
     owner: Final = _member(scenario, team)
     owner_without_old_days: Final = _member(scenario, team_without_old_days)
     user: Final = _member(scenario, team)
@@ -824,14 +829,14 @@ def test_days_after_the_upgrade_keep_shared_usage_under_the_key_owner_next_to_ol
         (
             _daily_total(team, owner.stored_key, OLD_DAY, 2),
             _daily_total(team, "", OLD_DAY, 6),
-            _daily_total(team_idle_over_the_upgrade, "", OLD_DAY, 1),
+            _daily_total(team_rolled_back, "", OLD_DAY, 1),
+            _daily_total(team_rolled_back, "", NEW_DAY, 1),
         )
     )
     _insert_rows_storing_a_user((_daily_total(team, owner.stored_key, UPGRADE_DAY, 1),), owner.user)
     _insert_rows_storing_a_user(
         (
             _daily_total(team, owner.stored_key, NEW_DAY, 4),
-            _daily_total(team_idle_over_the_upgrade, "", NEW_DAY, 1),
             _daily_total(team_without_old_days, owner_without_old_days.stored_key, OLD_DAY, 3),
             _daily_total(team_without_old_days, "", OLD_DAY, 7),
         )
@@ -841,7 +846,7 @@ def test_days_after_the_upgrade_keep_shared_usage_under_the_key_owner_next_to_ol
     _log_requests(team_without_old_days, "", OLD_DAY, {user.user: 7})
     _log_requests(team, owner.stored_key, NEW_DAY, {user.user: 4})
     _log_requests(team_without_old_days, owner_without_old_days.stored_key, OLD_DAY, {user.user: 3})
-    teams: Final = (team, team_without_old_days, team_idle_over_the_upgrade)
+    teams: Final = (team, team_without_old_days, team_rolled_back)
     answer: Final = _spend_by_user(gateway, teams, OLD_DAY, NEW_DAY)
     assert _older_usage_by_key_owner(answer) is False
     assert _reported(answer) == [
@@ -849,7 +854,48 @@ def test_days_after_the_upgrade_keep_shared_usage_under_the_key_owner_next_to_ol
         pytest.approx(_seeded(team_without_old_days, "", None, 7)),
         pytest.approx(_seeded(team, owner.user, owner.email, 5)),
         pytest.approx(_seeded(team_without_old_days, owner_without_old_days.user, owner_without_old_days.email, 3)),
-        pytest.approx(_seeded(team_idle_over_the_upgrade, "", None, 2)),
+        pytest.approx(_seeded(team_rolled_back, "", None, 2)),
+    ]
+
+
+def test_a_day_only_the_new_release_wrote_reads_the_same_in_every_range(gateway: Gateway, scenario: Scenario) -> None:
+    team: Final = _team_with_old_usage(scenario)
+    owner: Final = _member(scenario, team)
+    first: Final = _member(scenario, team)
+    second: Final = _member(scenario, team)
+    insert_daily_rows((_daily_total(team, owner.stored_key, OLD_DAY, 3),))
+    _insert_rows_storing_a_user((_daily_total(team, owner.stored_key, NEW_DAY, 2),))
+    _log_requests(team, owner.stored_key, OLD_DAY, {first.user: 3})
+    _log_requests(team, owner.stored_key, NEW_DAY, {first.user: 1, second.user: 1})
+    alone, with_old_days = (
+        _requests_per_user(_reported(_spend_by_user(gateway, (team,), start, NEW_DAY))) for start in (NEW_DAY, OLD_DAY)
+    )
+    assert alone == {(team, owner.user): 2}
+    assert with_old_days == {(team, owner.user): 2, (team, first.user): 3}
+
+
+@pytest.mark.shares_worker_state
+def test_a_row_both_releases_wrote_names_each_user_in_a_range_of_that_day_alone(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    today: Final = datetime.now(UTC).date()
+    with wire_server(answering_model_discovery(_answer)) as wire, gateway.scenario() as scenario:
+        model: Final = _priced_model(scenario, wire.url)
+        team: Final = scenario.team(models=[model])
+        owner: Final = _member(scenario, team)
+        before: Final = _member(scenario, team)
+        after: Final = _member(scenario, team)
+        with owned_proxy(gateway, tmp_path, {}, config=_config_with_mapped_users(tmp_path)) as candidate:
+            _chat_as(candidate, model, owner.key, before.user)
+            _rolled_up(team, 1)
+            write_rows(STORE_NO_USER_LIKE_AN_OLDER_RELEASE, (team,))
+            _chat_as(candidate, model, owner.key, after.user)
+            _rolled_up(team, 2)
+            eventually(lambda: read_rows(LOGGED, (team,)), lambda rows: rows[0]["logged"] == 2, seconds=70)
+            assert read_rows(ROWS_OF_TEAM, (team,)) == [{"rows": 1}]
+            rows: Final = _reported(_spend_by_user(candidate, (team,), str(today), str(datetime.now(UTC).date())))
+    assert sorted(rows, key=lambda row: str(row["user_id"])) == [
+        pytest.approx(_served(team, member, 1)) for member in sorted((before, after), key=lambda member: member.user)
     ]
 
 

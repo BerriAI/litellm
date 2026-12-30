@@ -18345,7 +18345,6 @@ def _team_key_spend(
         "successful_requests": requests - 1,
         "failed_requests": 1,
         "from_old_release": False,
-        "from_new_release": True,
     }
 
 
@@ -18771,7 +18770,6 @@ def _day_usage(
         "failed_requests": 0,
         "date": date,
         "from_old_release": old,
-        "from_new_release": not old,
     }
 
 
@@ -18787,36 +18785,14 @@ def _requests_shown(rows: Sequence[Mapping[str, object]]) -> dict[tuple[object, 
     }
 
 
-def test_old_team_days_are_the_days_an_old_release_wrote_and_each_teams_first_day_with_a_stored_user():
-    from litellm.proxy.management_endpoints.team_endpoints import old_team_days
-
-    daily = (
-        _day_usage("2026-09-05", "sk-a", 1),
-        _day_usage("2026-09-03", "sk-a", 1),
-        _day_usage("2026-09-01", "sk-a", 1, old=True),
-        _day_usage("2026-09-02", "sk-b", 1, old=True),
-        _day_usage("2026-09-04", "", 1, team_id="team-beta", old=True),
-        _day_usage("2026-09-05", "", 1, team_id="team-beta"),
-        _day_usage("2026-09-06", "", 1, team_id="team-beta"),
-    )
-
-    assert old_team_days(daily) == {
-        ("team-alpha", "2026-09-01"),
-        ("team-alpha", "2026-09-02"),
-        ("team-alpha", "2026-09-03"),
-        ("team-beta", "2026-09-04"),
-        ("team-beta", "2026-09-05"),
-    }
-
-
-def test_spend_with_users_from_logs_splits_only_the_unnamed_usage_of_old_days():
+def test_spend_with_users_from_logs_splits_only_the_usage_an_old_release_wrote():
     from litellm.proxy.management_endpoints.team_endpoints import spend_with_users_from_logs
 
     old, upgrade, new = "2026-09-01", "2026-09-02", "2026-09-03"
     daily = (
         _day_usage(old, "sk-shared", 5, old=True),
         _day_usage(old, "", 4, old=True),
-        _day_usage(upgrade, "sk-shared", 3),
+        _day_usage(upgrade, "sk-shared", 3, old=True),
         _day_usage(upgrade, "sk-alice", 2, "alice"),
         _day_usage(new, "sk-shared", 7),
     )
@@ -18867,6 +18843,52 @@ def test_spend_with_users_from_logs_keeps_stored_users_and_never_shows_less_than
     assert sum(row["spend"] for row in rows) == 0.25 * max(6, sum(logged.values()))
 
 
+def _day_results(user_id: str, succeeded: int, failed: int, spend: float, old: bool = False) -> dict[str, object]:
+    return {
+        **_day_usage("2026-09-01", "sk-shared", succeeded + failed, user_id, old=old),
+        "successful_requests": succeeded,
+        "failed_requests": failed,
+        "spend": spend,
+    }
+
+
+@pytest.mark.parametrize(
+    "logged,shown",
+    [
+        (
+            (_day_results("alice", 10, 0, 1.0), _day_results("bob", 1, 3, 0.5)),
+            {"alice": (10, 0, 10, 0.5), "bob": (4, 1, 3, 0.5), "": (10, 9, 1, 3.0)},
+        ),
+        (
+            (_day_results("alice", 9, 0, 3.0), _day_results("bob", 1, 0, 0.75)),
+            {"alice": (10, 0, 10, 0.5), "bob": (2, 2, 0, 0.5), "": (12, 8, 4, 3.0)},
+        ),
+        (
+            (_day_results("alice", 3, 8, 0.25), _day_results("carol", 12, 0, 1.0)),
+            {"alice": (11, 3, 8, 0.25), "bob": (2, 2, 0, 0.5), "carol": (12, 12, 0, 1.0), "": (0, 0, 0, 2.25)},
+        ),
+    ],
+    ids=["stored_rows_hold_as_many_requests", "stored_rows_hold_more_requests", "each_source_for_some_users"],
+)
+def test_spend_with_users_from_logs_shows_only_results_that_fit_together(
+    logged: Sequence[Mapping[str, object]], shown: Mapping[str, tuple[int, int, int, float]]
+):
+    from litellm.proxy.management_endpoints.team_endpoints import spend_with_users_from_logs
+
+    daily = (
+        _day_results("", 8, 4, 3.0, old=True),
+        _day_results("alice", 0, 10, 0.5),
+        _day_results("bob", 2, 0, 0.5),
+    )
+
+    rows = spend_with_users_from_logs(daily, logged)
+
+    assert {
+        row["user_id"]: (row["api_requests"], row["successful_requests"], row["failed_requests"], row["spend"])
+        for row in rows
+    } == shown
+
+
 def test_spend_with_users_from_logs_shows_no_row_for_a_rounding_difference():
     from litellm.proxy.management_endpoints.team_endpoints import spend_with_users_from_logs
 
@@ -18899,7 +18921,7 @@ async def test_get_team_spend_by_user_names_the_users_of_old_days_from_the_spend
     old, day = "2026-09-01", "2026-09-02"
     daily = [
         _day_usage(old, "sk-shared", 2, old=True),
-        _day_usage(day, "sk-shared", 1),
+        _day_usage(day, "sk-shared", 1, old=True),
         _day_usage(old, "", 1, old=True),
     ]
     logs = {

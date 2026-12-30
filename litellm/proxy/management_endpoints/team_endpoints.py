@@ -8088,8 +8088,9 @@ _TEAM_ROLLUP_SQL: Final = f"""
         SUM(api_requests)::bigint AS api_requests,
         SUM(successful_requests)::bigint AS successful_requests,
         SUM(failed_requests)::bigint AS failed_requests,
-        BOOL_OR(sole_user_id IS NULL) AS from_old_release,
-        BOOL_OR(sole_user_id IS NOT NULL) AS from_new_release
+        BOOL_OR(
+            sole_user_id IS NULL AND (api_requests > 0 OR prompt_tokens > 0 OR completion_tokens > 0 OR spend > 0)
+        ) AS from_old_release
     FROM "LiteLLM_DailyTeamSpend"
     WHERE team_id = ANY($1::text[]) AND date >= $2 AND date <= $3 AND api_key <> '{PTU_SENTINEL_API_KEY}'
 """
@@ -8147,7 +8148,6 @@ class _TeamUserSpendDbRow(TypedDict):
 
 class _TeamRollupDbRow(_TeamUserSpendDbRow):
     from_old_release: ReadOnly[bool]
-    from_new_release: ReadOnly[bool]
 
 
 class _LoggedDayDbRow(_TeamUserSpendDbRow):
@@ -8161,21 +8161,6 @@ class _TeamDayDbRow(_TeamRollupDbRow):
 _TEAM_USER_SPEND_ROWS: Final = TypeAdapter(tuple[_TeamRollupDbRow, ...])
 _TEAM_DAY_ROWS: Final = TypeAdapter(tuple[_TeamDayDbRow, ...])
 _LOGGED_DAY_ROWS: Final = TypeAdapter(tuple[_LoggedDayDbRow, ...])
-
-
-def old_team_days(daily: Sequence[_TeamDayDbRow]) -> frozenset[tuple[str, str]]:
-    """
-    The days of each team that a release which stored no user wrote to. The first day with a stored user is one of
-    them, since the new release turns the NULL user of a row that both releases wrote into an empty one.
-    """
-    first_day_with_a_user: Final = {
-        row["team_id"]: row["date"]
-        for row in sorted(daily, key=lambda row: row["date"], reverse=True)
-        if row["from_new_release"]
-    }
-    return frozenset((row["team_id"], row["date"]) for row in daily if row["from_old_release"]).union(
-        first_day_with_a_user.items()
-    )
 
 
 def _counters(row: _TeamUserSpendDbRow) -> tuple[float, ...]:
@@ -8224,14 +8209,19 @@ def _usage_of_a_key_on_an_old_day(
         in_logs
         if every_request_logged
         else {
-            user: tuple(map(max, in_logs.get(user, _NO_USAGE), stored.get(user, _NO_USAGE)))
+            user: max(stored.get(user, _NO_USAGE), in_logs.get(user, _NO_USAGE), key=lambda usage: usage[3])
             for user in stored.keys() | in_logs.keys()
         }
     )
-    left_over: Final = tuple(max(have - shown, 0) for have, shown in zip(held, _total(named.values())))
     yield from (_usage_row(team_id, user, "", counters) for user, counters in named.items())
-    if left_over[0] > _LEAST_SPEND_SHOWN or any(left_over[1:]):
-        yield _usage_row(team_id, "", api_key, left_over)
+    spend, prompt_tokens, completion_tokens, requests, _, failures = (
+        max(have - shown, 0) for have, shown in zip(held, _total(named.values()))
+    )
+    if spend > _LEAST_SPEND_SHOWN or any((prompt_tokens, completion_tokens, requests)):
+        failed: Final = min(failures, requests)
+        yield _usage_row(
+            team_id, "", api_key, (spend, prompt_tokens, completion_tokens, requests, requests - failed, failed)
+        )
 
 
 def _key_and_day(row: _LoggedDayDbRow | _TeamDayDbRow) -> tuple[str, str, str]:
@@ -8241,7 +8231,6 @@ def _key_and_day(row: _LoggedDayDbRow | _TeamDayDbRow) -> tuple[str, str, str]:
 def spend_with_users_from_logs(
     daily: Sequence[_TeamDayDbRow], logged: Sequence[_LoggedDayDbRow]
 ) -> tuple[_TeamUserSpendDbRow, ...]:
-    old_days: Final = old_team_days(daily)
     daily_of: Final = {
         key: tuple(rows) for key, rows in itertools.groupby(sorted(daily, key=_key_and_day), key=_key_and_day)
     }
@@ -8251,7 +8240,7 @@ def spend_with_users_from_logs(
     return tuple(
         chain.from_iterable(
             _usage_of_a_key_on_an_old_day(rows, logged_of.get(key, ()))
-            if key[:2] in old_days and any(not row["user_id"] for row in rows)
+            if any(row["from_old_release"] for row in rows)
             else rows
             for key, rows in daily_of.items()
         )
@@ -8274,8 +8263,7 @@ async def _spend_with_old_days(
         daily: Final = _TEAM_DAY_ROWS.validate_python(
             await read("LiteLLM_DailyTeamSpend", _TEAM_USER_SPEND_BY_DAY_SQL, start_date, end_date)
         )
-        old_days: Final = old_team_days(daily)
-        unnamed: Final = tuple(row for row in daily if not row["user_id"] and (row["team_id"], row["date"]) in old_days)
+        unnamed: Final = tuple(row for row in daily if row["from_old_release"])
         days: Final = tuple(date.fromisoformat(row["date"]) for row in unnamed)
         keys: Final = tuple(sorted(frozenset(row["api_key"] for row in unnamed if row["api_key"])))
         has_keyless: Final = any(not row["api_key"] for row in unnamed)
