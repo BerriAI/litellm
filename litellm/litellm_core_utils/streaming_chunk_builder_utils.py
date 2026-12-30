@@ -800,8 +800,8 @@ class ChunkProcessor:
         """Pair each tool call delta with the call it belongs to.
 
         An upstream that leaves `index` out, as Gemini's OpenAI-compatible endpoint does, sends every parallel call
-        on index 0. A function delta with a name and a new id starts another call on that index only once the
-        arguments so far are complete JSON, since a call that is still mid-arguments is being re-announced.
+        on index 0. A function delta with a name, arguments, and a new id starts another call on that index only once
+        the arguments so far are complete JSON, since anything else is the same call being announced again.
         """
         pending_arguments: Final[dict[tuple[int, int], list[str]]] = {}  # mutable-ok: filled while walking the deltas
         last_ids: Final[dict[tuple[int, int], object]] = {}  # mutable-ok: filled while walking the deltas
@@ -822,16 +822,19 @@ class ChunkProcessor:
                         tool_call.get("index", 0) if isinstance(tool_call, dict) else getattr(tool_call, "index", 0),
                     )
                     delta_id = _field_of(tool_call, "id")
+                    delta_arguments = _field_of(_field_of(tool_call, "function"), "arguments")
                     if delta_id:
+                        announces_a_call = bool(delta_arguments) and any(
+                            name_kind == "name" for name_kind, _ in _iter_name_pieces(tool_call)
+                        )
                         if (
-                            any(name_kind == "name" for name_kind, _ in _iter_name_pieces(tool_call))
+                            announces_a_call
                             and last_ids.get(slot) not in (None, delta_id)
                             and _is_complete_json("".join(pending_arguments.get(slot, ())))
                         ):
                             call_counts[slot] = call_counts.get(slot, 0) + 1
                             pending_arguments.pop(slot, None)
                         last_ids[slot] = delta_id
-                    delta_arguments = _field_of(_field_of(tool_call, "function"), "arguments")
                     if isinstance(delta_arguments, str):
                         pending_arguments.setdefault(slot, []).append(delta_arguments)
                     yield (*slot, call_counts.get(slot, 0)), tool_call
