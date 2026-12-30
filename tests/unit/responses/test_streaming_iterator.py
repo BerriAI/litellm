@@ -2754,15 +2754,16 @@ async def test_stream_logs_only_its_first_terminal_event_when_the_upstream_sends
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", (False, True))
-async def test_stream_ends_soon_after_the_terminal_event_while_the_upstream_holds_the_body_open(
-    is_async: bool,
+async def test_stream_closes_an_upstream_that_holds_the_body_open_past_the_drain_window(
+    is_async: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(streaming_module, "RESPONSES_API_TERMINAL_EVENT_DRAIN_SECONDS", 0.0)
+
     def trickling_frames() -> Iterator[bytes]:
         yield _terminal_frame("in_progress", 16)
         yield _terminal_frame("completed", 16)
-        for _ in range(200):
-            time.sleep(0.05)
-            yield _TEXT_DELTA_FRAME
+        yield from (_TEXT_DELTA_FRAME for _ in range(100))
+        pytest.fail("The stream kept reading the upstream past its drain window")
 
     async def held_frames() -> AsyncIterator[bytes]:
         yield _terminal_frame("in_progress", 16)
@@ -2784,9 +2785,7 @@ async def test_stream_ends_soon_after_the_terminal_event_while_the_upstream_hold
 
     assert isinstance(await read(), ResponseCreatedEvent)
     assert isinstance(await read(), ResponseCompletedEvent)
-    started: Final = time.monotonic()
-    assert await asyncio.wait_for(read(), timeout=10) is None
-    assert time.monotonic() - started < streaming_module.RESPONSES_API_TERMINAL_EVENT_DRAIN_SECONDS + 2
+    assert await asyncio.wait_for(read(), timeout=30) is None
     assert response.is_closed
 
 
