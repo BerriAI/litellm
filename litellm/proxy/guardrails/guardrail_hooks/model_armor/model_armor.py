@@ -136,18 +136,36 @@ def _anthropic_text_blocks(blocks: Sequence[object]) -> tuple[tuple[int, Mapping
 
 
 def _anthropic_message_text(blocks: Sequence[object]) -> str:
-    return "".join(text for _, _, text in _anthropic_text_blocks(blocks))
+    return "\n".join(text for _, _, text in _anthropic_text_blocks(blocks))
 
 
-def _anthropic_blocks_with_text(blocks: Sequence[object], text: str) -> list[object]:  # mutable-ok: a JSON array
-    """``blocks`` with ``text`` on the first text block and every later text block dropped."""
-    (first_index, first_fields, _), *later = _anthropic_text_blocks(blocks)
-    dropped: Final = frozenset(index for index, _, _ in later)
-    return [
-        {**first_fields, "text": text} if index == first_index else block
-        for index, block in enumerate(blocks)
-        if index not in dropped
-    ]
+def _rewritten_text_block(fields: Mapping[str, object], text: str, rewrite: str) -> Mapping[str, object] | None:
+    if rewrite == text:
+        return fields
+    if not rewrite:
+        return None
+    return {key: value for key, value in fields.items() if key != "citations"} | {"text": rewrite}
+
+
+def _anthropic_masked_blocks(blocks: Sequence[object], redaction: str) -> list[object]:  # mutable-ok: a JSON array
+    """``blocks`` with each text block rewritten to its own lines of ``redaction``, which covers them all joined.
+
+    A rewritten block loses its citations, as a masked stream does, since each quotes source text the redaction
+    may have just replaced, and one rewritten to nothing is dropped, since Anthropic rejects an empty text block on
+    the next turn. A redaction that no longer lines up with the blocks goes whole on the first one instead.
+    """
+    text_blocks: Final = _anthropic_text_blocks(blocks)
+    texts: Final = tuple(text for _, _, text in text_blocks)
+    by_text: Final = _redaction_by_text(texts, redaction)
+    rewrites: Final = (
+        tuple(by_text[text] for text in texts) if by_text is not None else (redaction, *repeat("", len(texts) - 1))
+    )
+    rewritten: Final = {
+        index: _rewritten_text_block(fields, text, rewrite)
+        for (index, fields, text), rewrite in zip(text_blocks, rewrites)
+    }
+    delivered: Final = (rewritten.get(index, block) for index, block in enumerate(blocks))
+    return [block for block in delivered if block is not None]
 
 
 def _anthropic_tool_use_ids(blocks: Sequence[object]) -> frozenset[str]:
@@ -169,7 +187,7 @@ def _anthropic_tool_call_text(index: int, block: object) -> str | None:
 def _anthropic_reply_text(blocks: Sequence[object]) -> str:
     """Text to scan in a Messages reply: what chat scans for the same turn, its text then its tool calls."""
     tool_calls: Final = (_anthropic_tool_call_text(index, block) for index, block in enumerate(blocks))
-    return "".join((_anthropic_message_text(blocks), *filter(None, tool_calls)))
+    return "\n".join(filter(None, (_anthropic_message_text(blocks), *tool_calls)))
 
 
 @runtime_checkable
@@ -1164,11 +1182,6 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
     async def _mask_anthropic_message_text(
         self, response: object, scanned: str, sanitized: str, request_data: Mapping[str, object]
     ) -> None:
-        """Put the redaction on the first text block and drop the rest, as the Responses path spreads it.
-
-        The redaction covers every text block joined, so it cannot be split back across them, and a blanked
-        block would make the client's next turn fail, since Anthropic rejects an empty text block.
-        """
         message: Final = as_str_mapping(response)
         blocks: Final = _anthropic_message_blocks(response)
         if message is None or blocks is None or not isinstance(response, dict):
@@ -1181,7 +1194,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         )
         if not message_sanitized or message_sanitized == message_text:
             return
-        response["content"] = _anthropic_blocks_with_text(blocks, message_sanitized)  # rebind-ok: the masked reply
+        response["content"] = _anthropic_masked_blocks(blocks, message_sanitized)  # rebind-ok: the masked reply
         if "stop_details" in message:
             response["stop_details"] = redacted_stop_details(  # rebind-ok: its explanation can quote the masked text
                 message["stop_details"], keep_explanations=False

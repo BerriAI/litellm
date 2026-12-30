@@ -7203,12 +7203,14 @@ async def test_post_call_blocks_a_flagged_non_streaming_messages_reply():
     assert _texts_sent_to_armor(handler) == ["Contact jane@example.com"]
 
 
+@pytest.mark.parametrize("tool_block_type", ["tool_use", "server_tool_use", "mcp_tool_use"])
 @pytest.mark.asyncio
-async def test_post_call_blocks_a_messages_reply_whose_only_output_is_a_tool_call():
+async def test_post_call_blocks_a_messages_reply_whose_only_output_is_a_tool_call(tool_block_type: str):
     guardrail, handler = _messages_guardrail([_flagged_armor_response()])
+    tool_call: Final = {**_LOOKUP_TOOL_USE, "type": tool_block_type}
 
     with pytest.raises(HTTPException):
-        await _run_messages_post_call(guardrail, _messages_reply(_LOOKUP_TOOL_USE, stop_reason="tool_use"))
+        await _run_messages_post_call(guardrail, _messages_reply(tool_call, stop_reason="tool_use"))
 
     assert "jane@example.com" in _texts_sent_to_armor(handler)[0]
     assert "lookup" in _texts_sent_to_armor(handler)[0]
@@ -7227,7 +7229,44 @@ async def test_post_call_passes_a_clean_messages_reply_unchanged_after_scanning_
 
 
 @pytest.mark.asyncio
-async def test_post_call_masks_every_text_block_of_a_messages_reply_into_one_non_empty_block():
+async def test_post_call_masks_each_text_block_of_a_messages_reply_in_its_own_place():
+    guardrail, handler = _messages_guardrail(
+        [
+            {"sanitizationResult": _armor_redaction("the text and the web search query, rewritten")},
+            {"sanitizationResult": _armor_redaction("Let me check.\nBilling mail is [EMAIL_ADDRESS].\nInvoices go out monthly.")},
+        ],
+        mask_response_content=True,
+    )
+    cited: Final = {"type": "char_location", "cited_text": "Invoices go out monthly.", "document_index": 0}
+    search: Final = {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "billing"}}
+    results: Final = {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []}
+    untouched: Final = {"type": "text", "text": "Invoices go out monthly.", "citations": [cited]}
+    reply: Final = _messages_reply(
+        {"type": "text", "text": "Let me check."},
+        search,
+        results,
+        {
+            "type": "text",
+            "text": "Billing mail is jane@example.com.",
+            "citations": [{"type": "char_location", "cited_text": "jane@example.com", "document_index": 0}],
+        },
+        untouched,
+    )
+
+    await _run_messages_post_call(guardrail, reply)
+
+    assert _texts_sent_to_armor(handler)[1] == "Let me check.\nBilling mail is jane@example.com.\nInvoices go out monthly."
+    assert reply["content"] == [
+        {"type": "text", "text": "Let me check."},
+        search,
+        results,
+        {"type": "text", "text": "Billing mail is [EMAIL_ADDRESS]."},
+        untouched,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_post_call_puts_a_messages_redaction_that_no_longer_lines_up_on_the_first_text_block():
     guardrail, handler = _messages_guardrail(
         [{"sanitizationResult": _armor_redaction("Mail [EMAIL_ADDRESS] or call [PHONE]")}],
         mask_response_content=True,
@@ -7235,7 +7274,11 @@ async def test_post_call_masks_every_text_block_of_a_messages_reply_into_one_non
     thinking: Final = {"type": "thinking", "thinking": "plan", "signature": "sig"}
     reply: Final = _messages_reply(
         thinking,
-        {"type": "text", "text": "Mail jane@example.com"},
+        {
+            "type": "text",
+            "text": "Mail jane@example.com",
+            "citations": [{"type": "char_location", "cited_text": "jane@example.com", "document_index": 0}],
+        },
         {"type": "text", "text": " or call 415-555-0134", "citations": None},
         stop_details={"type": "refusal", "category": None, "explanation": "it quotes jane@example.com"},
         safeguard_results=[{"classifier": "pii", "explanation": "it quotes jane@example.com"}],
@@ -7243,7 +7286,7 @@ async def test_post_call_masks_every_text_block_of_a_messages_reply_into_one_non
 
     await _run_messages_post_call(guardrail, reply)
 
-    assert _texts_sent_to_armor(handler) == ["Mail jane@example.com or call 415-555-0134"]
+    assert _texts_sent_to_armor(handler) == ["Mail jane@example.com\n or call 415-555-0134"]
     assert reply["content"] == [thinking, {"type": "text", "text": "Mail [EMAIL_ADDRESS] or call [PHONE]"}]
     assert "jane@example.com" not in json.dumps(reply)
     assert cast(dict[str, object], reply["stop_details"])["explanation"] is None
