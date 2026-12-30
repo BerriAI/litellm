@@ -649,6 +649,7 @@ mod tests {
             request: Arc::default(),
             deployment: Arc::new(Deployment::from_spec(spec).unwrap()),
             name: "primary".to_owned(),
+            logged_as: None,
             model_group: "primary".to_owned(),
             routed: None,
             target_order: None,

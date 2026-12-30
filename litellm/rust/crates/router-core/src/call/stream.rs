@@ -32,7 +32,7 @@ use crate::{
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(from = "Document")]
 pub struct StreamOrigin {
-    target: Target,
+    target: Box<Target>,
     /// `fallback_depth` of the attempt.
     depth: u32,
     level: u32,
@@ -78,14 +78,14 @@ struct Document {
 impl From<Document> for StreamOrigin {
     fn from(document: Document) -> Self {
         Self {
-            target: Target {
+            target: Box::new(Target {
                 group: document.group,
                 order: document.order,
                 params: document.params.map(Arc::new),
                 routed: document.routed,
                 failover_excluded: document.failover_excluded.into(),
                 ..Target::default()
-            },
+            }),
             depth: document.depth,
             level: document.level,
             deployment_id: document.deployment_id,
@@ -156,10 +156,10 @@ impl StreamOrigin {
     /// The origin of the response `attempt` of `target` returned.
     pub(super) fn of(target: Target, deployment_id: Option<String>, attempt: &Attempt) -> Self {
         Self {
-            target: Target {
+            target: Box::new(Target {
                 failover_excluded: attempt.failover_excluded.clone(),
                 ..target
-            },
+            }),
             depth: attempt.fallback_depth,
             level: attempt.fallback_level,
             deployment_id,
@@ -438,7 +438,7 @@ impl<H: RouterHost> Call<'_, H> {
             at: origin.at(),
             chain: &mut chain,
             failures: origin.failures(),
-            target: origin.target,
+            target: *origin.target,
         };
         self.fall_back(level, failed).await
     }
@@ -464,7 +464,7 @@ impl<H: RouterHost> Call<'_, H> {
             snapshot,
             op,
             request,
-            target: origin.target.clone(),
+            target: (*origin.target).clone(),
             at: origin.at(),
             chain: &mut chain,
             failures: origin.failures(),
@@ -634,10 +634,10 @@ impl TakeOver<'_> {
             &op,
             &request,
             StreamOrigin {
-                target: Target {
+                target: Box::new(Target {
                     failover_excluded,
-                    ..origin.target
-                },
+                    ..*origin.target
+                }),
                 ..origin
             },
             failed,
