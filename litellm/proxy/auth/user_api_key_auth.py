@@ -152,6 +152,7 @@ from litellm.proxy.auth.auth_utils import (
     request_fallback_model_names,
     request_fields_for_body_check,
     route_in_additonal_public_routes,
+    router_alias_of,
     router_settings_fallback_model_names,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import (
@@ -541,7 +542,9 @@ async def body_check_served_models(
             dict.fromkeys(
                 (
                     *request_fallback_model_names(request_data),
-                    *router_settings_fallback_model_names(router_settings, (*selected_names, *models), request_data),
+                    *router_settings_fallback_model_names(
+                        router_settings, (*selected_names, *models), request_data, router_alias_of(llm_router)
+                    ),
                 )
             )
         ),

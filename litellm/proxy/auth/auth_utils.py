@@ -3,7 +3,7 @@ import json
 import os
 import re
 import sys
-from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache, lru_cache, partial
@@ -1323,9 +1323,13 @@ def _iter_fallback_field_values(request_body: Mapping[str, object]) -> Iterator[
                 yield source.get(field)
 
 
-def _iter_fallback_targets(value: object, depth: int) -> Iterator[str | Mapping[str, object]]:
+def _iter_fallback_targets(
+    value: object, depth: int, *, reject_too_deep: bool = True
+) -> Iterator[str | Mapping[str, object]]:
     if depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
-        raise ValueError("Rejected Request: fallback nesting exceeds the allowed validation depth.")
+        if reject_too_deep:
+            raise ValueError("Rejected Request: fallback nesting exceeds the allowed validation depth.")
+        return
     if not isinstance(value, list):
         return
     for item in value:
@@ -1337,10 +1341,10 @@ def _iter_fallback_targets(value: object, depth: int) -> Iterator[str | Mapping[
                 yield item
             if isinstance(item.get("model"), str):
                 for field in _FALLBACK_FIELDS:
-                    yield from _iter_fallback_targets(item.get(field), depth + 1)
+                    yield from _iter_fallback_targets(item.get(field), depth + 1, reject_too_deep=reject_too_deep)
             else:
                 for target_list in values:
-                    yield from _iter_fallback_targets(target_list, depth + 1)
+                    yield from _iter_fallback_targets(target_list, depth + 1, reject_too_deep=reject_too_deep)
 
 
 def _reject_client_chosen_federation(litellm_params: Mapping[str, object], *, manages_deployments: bool) -> None:
@@ -1434,15 +1438,25 @@ def model_name_holds_a_newline(name: object) -> bool:
 class _RouterSettingsFallbacks:
     router_settings: Mapping[str, object]
     fields: tuple[str, ...]
+    alias_of: Callable[[str], str | None]
+    requested: tuple[str, ...]
+
+
+def _with_aliases(names: Iterable[str], alias_of: Callable[[str], str | None]) -> tuple[str, ...]:
+    pairs: Final = chain.from_iterable((name, alias_of(name)) for name in names)
+    return tuple(dict.fromkeys(name for name in pairs if name is not None))
 
 
 def _router_settings_fallback_targets(fallbacks: _RouterSettingsFallbacks, model: str) -> Iterator[str]:
     from litellm.router_api import fallback_targets
 
+    lookup: Final = _with_aliases((model, *fallbacks.requested), fallbacks.alias_of)
     targets: Final = chain.from_iterable(
-        fallback_targets(fallbacks.router_settings.get(field), (model,)) for field in fallbacks.fields
+        fallback_targets(fallbacks.router_settings.get(field), lookup) for field in fallbacks.fields
     )
-    nested: Final = chain.from_iterable(_iter_fallback_targets([target], 0) for target in targets)
+    nested: Final = chain.from_iterable(
+        _iter_fallback_targets([target], 0, reject_too_deep=False) for target in targets
+    )
     return (name for target in nested if (name := fallback_target_model_name(target)) is not None)
 
 
@@ -1457,10 +1471,20 @@ def _router_settings_fallback_hop(
     return next_hop, reached | next_hop
 
 
+def router_alias_of(llm_router: Router | None) -> Callable[[str], str | None]:
+    if llm_router is None:
+        return lambda _name: None
+    return partial(llm_router.registry().resolve, kind="alias")
+
+
 def router_settings_fallback_model_names(
-    router_settings: Mapping[str, object], models: tuple[str, ...], request_body: Mapping[str, object]
+    router_settings: Mapping[str, object],
+    models: tuple[str, ...],
+    request_body: Mapping[str, object],
+    alias_of: Callable[[str], str | None],
 ) -> tuple[str, ...]:
-    """The groups key or team router_settings fallbacks send `models` to, matched the way the router matches them.
+    """The groups key or team router_settings fallbacks send `models` to, matched the way the router matches them:
+    each hop's chain is looked up under the hop, its config alias, and the requested models.
 
     A fallback field the request sets itself, top level or in user_config, replaces the key's for that request.
     """
@@ -1468,6 +1492,8 @@ def router_settings_fallback_model_names(
     fallbacks: Final = _RouterSettingsFallbacks(
         router_settings=router_settings,
         fields=tuple(field for field in _FALLBACK_FIELDS if field not in request_body and field not in user_config),
+        alias_of=alias_of,
+        requested=models,
     )
     start: Final = frozenset(models)
     hops: Final = accumulate(repeat(fallbacks), _router_settings_fallback_hop, initial=(start, start))
@@ -1964,10 +1990,10 @@ def _iter_pinned_field_paths(request_body: Mapping[str, object]) -> Iterator[str
 
 
 def _caller_fallback_target_bodies(request_body: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
-    yield from (target for target in iter_request_fallback_targets(request_body) if isinstance(target, Mapping))
-    user_config: Final = _coerce_metadata_to_dict(request_body.get("user_config"))
-    if user_config is not None:
-        yield from _iter_user_config_fallback_targets(user_config)
+    user_config: Final = _coerce_metadata_to_dict(request_body.get("user_config")) or MappingProxyType({})
+    values: Final = chain(_iter_fallback_field_values(request_body), map(user_config.get, _USER_CONFIG_FALLBACK_FIELDS))
+    targets: Final = chain.from_iterable(_iter_fallback_targets(value, 0, reject_too_deep=False) for value in values)
+    return (target for target in targets if isinstance(target, Mapping))
 
 
 def caller_pinned_field_paths(request_body: Mapping[str, object], route: str | None) -> tuple[str, ...]:

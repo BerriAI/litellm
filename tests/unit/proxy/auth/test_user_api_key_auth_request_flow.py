@@ -14195,6 +14195,12 @@ async def test_only_a_proxy_admin_may_name_a_stored_credential_in_a_request_body
             True,
         ),
         ({}, "smart-router", None, True),
+        (
+            {"router_settings": {"fallbacks": [{"no-vertex": ["cheap"]}, {"no-vertex-backup": ["pinned-vertex"]}]}},
+            "no-vertex",
+            None,
+            False,
+        ),
     ],
     ids=[
         "plain_group",
@@ -14206,6 +14212,7 @@ async def test_only_a_proxy_admin_may_name_a_stored_credential_in_a_request_body
         "router_settings_generic_fallback_to_pinned_vertex",
         "request_fallbacks_replace_the_router_settings_fallback",
         "strategy_router_leaves_the_field_to_its_tiers",
+        "router_settings_fallback_chain_through_a_config_alias",
     ],
 )
 async def test_body_vertex_fields_are_checked_against_every_model_the_key_can_be_served_by(
@@ -14250,7 +14257,8 @@ async def test_body_vertex_fields_are_checked_against_every_model_the_key_can_be
                         "complexity_router_config": {"tiers": {"SIMPLE": "pinned-vertex"}},
                     },
                 },
-            ]
+            ],
+            model_group_alias={"cheap": "no-vertex-backup"},
         ),
         "llm_model_list": None,
         "user_api_key_cache": key_cache,

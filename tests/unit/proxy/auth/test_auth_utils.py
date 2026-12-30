@@ -9422,7 +9422,8 @@ _KEY_FALLBACK_AND_CONTEXT_WINDOW_FALLBACK: Final = {
         ({"fallbacks": [{"openai/requested": ["first"]}, {"first": ["second"]}]}, {}, ("first", "second")),
         ({"fallbacks": [{"another-model": ["pinned"]}]}, {}, ()),
         ({"fallbacks": [{"*": ["generic"]}]}, {}, ("generic",)),
-        ({"fallbacks": [{"*": ["generic"]}, {"openai/requested": ["specific"]}, {"specific": []}]}, {}, ("specific",)),
+        ({"fallbacks": [{"*": ["generic"]}, {"openai/requested": ["specific"]}]}, {}, ("specific",)),
+        ({"fallbacks": [{"openai/requested": ["cheap"]}, {"backup": ["pinned"]}]}, {}, ("cheap", "pinned")),
         ({"fallbacks": [{"requested": ["pinned"]}]}, {}, ("pinned",)),
         ({"fallbacks": [{"another-model": ["unused"], "openai/requested": ["pinned"]}]}, {}, ()),
         ({"fallbacks": ["pinned"]}, {}, ("pinned",)),
@@ -9442,6 +9443,7 @@ _KEY_FALLBACK_AND_CONTEXT_WINDOW_FALLBACK: Final = {
         "another_models_fallback",
         "generic",
         "generic_behind_a_specific_chain",
+        "chained_through_a_config_alias",
         "keyed_without_the_provider_prefix",
         "only_the_first_key_of_an_entry",
         "plain_list",
@@ -9456,7 +9458,12 @@ _KEY_FALLBACK_AND_CONTEXT_WINDOW_FALLBACK: Final = {
 def test_router_settings_fallbacks_count_only_what_the_router_would_send_the_requested_model_to(
     router_settings: dict[str, object], request_body: dict[str, object], expected: tuple[str, ...]
 ) -> None:
-    assert router_settings_fallback_model_names(router_settings, ("openai/requested",), request_body) == expected
+    config_aliases: Final = {"cheap": "backup"}
+
+    assert (
+        router_settings_fallback_model_names(router_settings, ("openai/requested",), request_body, config_aliases.get)
+        == expected
+    )
 
 
 @pytest.mark.parametrize("param", _VERTEX_TARGET_PARAMS)
