@@ -7,6 +7,7 @@ Common utilities used across bedrock chat/embedding/image generation
 import contextlib
 import functools
 import json
+import operator
 import re
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -58,7 +59,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_values
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
-from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
+from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry, VersionCached
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     schema_property_count,
@@ -74,7 +75,12 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.request_metadata import bedrock_request_metadata_is_owned
 from litellm.secret_managers.main import get_secret, get_secret_str
 from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
-from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, AwsAuthParams
+from litellm.types.llms.bedrock import (
+    AWS_AUTH_PARAM_KEYS,
+    AwsAuthParams,
+    BedrockConverseReasoningSigner,
+    BedrockConverseReasoningTarget,
+)
 from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams
 from litellm.types.utils import is_litellm_owned_kwarg
 
@@ -1418,6 +1424,11 @@ def _bedrock_price_map_flag(model: str, flag: str) -> bool:
     return any(entry is not None and entry.get(flag) is True for entry in _bedrock_price_map_entries(model))
 
 
+def _bedrock_price_map_str(model: str, field: str) -> str | None:
+    values: Final = (None if entry is None else entry.get(field) for entry in _bedrock_price_map_entries(model))
+    return next((value for value in values if isinstance(value, str)), None)
+
+
 def _loaded_catalog_reasoning_effort_levels(model: str) -> tuple[Sequence[object], ...]:
     catalog: Final = GetModelCostMap.loaded_model_cost_map()
     keys: Final = (GetModelCostMap.loaded_model_cost_map_key(key) for key in _bedrock_price_map_keys(model))
@@ -1571,6 +1582,38 @@ def bedrock_converse_supports_tool_result_images(model: str) -> bool:
     if not entries:
         return True
     return all(entry.get("supports_bedrock_converse_tool_result_images") is not False for entry in entries)
+
+
+BEDROCK_NON_PDF_DOCUMENT_CACHE_POINT_FLAG: Final = "bedrock_supports_converse_cache_point_after_non_pdf_document"
+
+
+def bedrock_converse_supports_cache_point_after_non_pdf_document(
+    model: str, model_info: Mapping[str, object] | None = None
+) -> bool:
+    """Whether Converse takes a cachePoint right after a non-PDF document with no earlier cachePoint in its message.
+
+    ``bedrock_supports_converse_cache_point_after_non_pdf_document`` decides, the deployment's ``model_info`` first
+    and then the price map. Where neither states it, only a model whose id names Claude, which answers 400, is taken
+    to refuse it, the way the tool cache point setting falls back on the Nova name, so Nova (checked live), any
+    family nobody checked, and an application inference profile ARN with no base_model keep their request as sent.
+    """
+    deployment: Final = (
+        None if model_info is None else lax_bool(model_info.get(BEDROCK_NON_PDF_DOCUMENT_CACHE_POINT_FLAG))
+    )
+    if deployment is not None:
+        return deployment
+    price_map_keys: Final = _bedrock_price_map_keys(model)
+    keys: Final = (*price_map_keys, *map(get_bedrock_base_model, price_map_keys))
+    rows: Final = (_model_cost_row_as_read(key) for key in keys)
+    mapped: Final = next(
+        (
+            flag
+            for row in rows
+            if row is not None and (flag := lax_bool(row.get(BEDROCK_NON_PDF_DOCUMENT_CACHE_POINT_FLAG))) is not None
+        ),
+        None,
+    )
+    return mapped if mapped is not None else not _is_claude_behind_any_region_prefix(model)
 
 
 _BEDROCK_INVOKE_BODY_FLAGS: Final = frozenset({"supports_bedrock_invoke_messages", "supports_bedrock_invoke_prompt"})
@@ -2065,6 +2108,27 @@ def is_bedrock_responses_project_access_denial(error: Exception) -> bool:
     )
 
 
+def without_param_bedrock_responses_rejected(
+    error: Exception, optional_params: Mapping[str, object], *, drop_params: bool
+) -> Mapping[str, object] | None:
+    """A bridged chat request without the one param bedrock-runtime's Responses API answered 400 for and Converse
+    served: a ``service_tier`` the model lacks, which Converse callers drop with ``drop_params``, or the ``strict``
+    flag on a tool schema OpenAI's strict mode refuses, which Converse never sent for these models."""
+    if getattr(error, "status_code", None) != 400:
+        return None
+    message: Final = str(error)
+    tier: Final = optional_params.get("service_tier")
+    if (
+        drop_params
+        and isinstance(tier, str)
+        and f"'{tier}' is not supported for 'service_tier' on this model" in message
+    ):
+        return {key: value for key, value in optional_params.items() if key != "service_tier"}
+    if "invalid_function_parameters" in message:
+        return _without_strict_tools(optional_params, supports_strict_tools=True)
+    return None
+
+
 DROP_DISABLED_REASONING_EFFORT_WARNING: Final = (
     "Dropping %s=%r for Bedrock model=%r (drop_params=True) because the model map marks that level unsupported. "
     "Send a level the model supports."
@@ -2186,16 +2250,67 @@ def bedrock_model_name_without_provider(model: str) -> str:
     return name if separator and provider.isalnum() else base
 
 
-def bedrock_converse_accepts_redacted_thinking(model: str, base_model: str | None) -> bool:
-    """
-    Whether ``reasoningContent.redactedContent`` may be replayed to this Converse target.
+_REASONING_SIGNERS: Final = frozenset({"oai", "amazon", "xai"})
 
-    Only Claude takes it back. Nova, Llama, DeepSeek and gpt-oss 400 on it (checked live in us-west-2 on
-    2026-10-14), so every other target keeps dropping the block. A model id that names its model decides on
-    its own. An ARN that hides its model, like an application inference profile, falls back to the
-    deployment's ``base_model`` and counts as non-Claude without one.
+
+def bedrock_converse_reasoning_target(
+    model: str, base_model: str | None, model_info: Mapping[str, object] | None = None
+) -> BedrockConverseReasoningTarget:
     """
-    return _is_claude(_converse_target_model(model, base_model))
+    Whose rules a Converse request follows for replayed signed reasoning.
+
+    Claude takes back base64 of its own ``data``. A model whose cost map entry sets ``bedrock_converse_reasoning_signer``
+    takes back only the ``redactedContent`` and ``reasoningText.signature`` that signer signed, since GPT, Ergo, Grok and
+    Claude 400 on each other's (us-east-1, 2026-12-03 to 2026-12-06). Nova, Llama, DeepSeek and gpt-oss 400 on
+    ``redactedContent`` (checked live in us-west-2 on 2026-10-14), so every other target drops the block. A model id or
+    an inference profile ARN that names its model decides on its own. An ARN that hides its model, like an application
+    inference profile, falls back to the deployment's ``base_model`` and is ``"other"`` without one. A bare or
+    region-prefixed id without a row of its own, such as ``xai.grok-4.6``, takes its cross-region profiles' signer.
+    The deployment's ``model_info.bedrock_converse_reasoning_signer`` wins over the cost map when it is ``oai``,
+    ``amazon`` or ``xai``.
+    """
+    cost_map_target: Final = _cost_map_reasoning_target(model, base_model)
+    deployment_signer: Final = _deployment_reasoning_signer(model_info)
+    if deployment_signer is None or cost_map_target == "claude":
+        return cost_map_target
+    return BedrockConverseReasoningSigner(name=deployment_signer)
+
+
+@VersionCached
+def _cost_map_reasoning_target(model: str, base_model: str | None) -> BedrockConverseReasoningTarget:
+    target: Final = _converse_target_model(model, base_model)
+    if _is_claude(target):
+        return "claude"
+    signer: Final = _converse_reasoning_signer(extract_model_name_from_bedrock_arn(target))
+    return "other" if signer is None else BedrockConverseReasoningSigner(name=signer)
+
+
+def _deployment_reasoning_signer(model_info: Mapping[str, object] | None) -> str | None:
+    match (model_info or {}).get("bedrock_converse_reasoning_signer"):
+        case None:
+            return None
+        case str() as signer if signer in _REASONING_SIGNERS:
+            return signer
+        case signer:
+            verbose_logger.warning(
+                "Ignored model_info.bedrock_converse_reasoning_signer=%r, which is none of %s",
+                signer,
+                ", ".join(sorted(_REASONING_SIGNERS)),
+            )
+            return None
+
+
+def _converse_reasoning_signer(model: str) -> str | None:
+    model_id: Final = get_bedrock_base_model(model)
+    candidates: Final = (
+        model,
+        model_id,
+        *(f"{region}.{model_id}" for region in get_bedrock_cross_region_inference_regions()),
+    )
+    signers: Final = (
+        _bedrock_price_map_str(candidate, "bedrock_converse_reasoning_signer") for candidate in candidates
+    )
+    return next((signer for signer in signers if signer is not None), None)
 
 
 def bedrock_converse_target_unidentified(model: str, base_model: str | None) -> bool:
@@ -2444,7 +2559,8 @@ TASK_BUDGET_BETAS: Final = frozenset({ANTHROPIC_BETA_HEADER_VALUES.TASK_BUDGETS_
 def task_budget_betas(output_config: object) -> frozenset[str]:
     """Bedrock takes the task budgets beta only next to a task budget and answers 400 "invalid beta flag" to it on
     a Claude without task budgets such as Opus 4.1, so the beta is forwarded per request and not by the beta table."""
-    if isinstance(output_config, Mapping) and output_config.get("task_budget") is not None:  # pyright: ignore[reportUnknownMemberType]  # a bare request mapping
+    config: Final = as_str_mapping(output_config)
+    if config is not None and config.get("task_budget") is not None:
         return TASK_BUDGET_BETAS
     return frozenset()
 
@@ -2466,22 +2582,138 @@ def bedrock_supports_per_turn_effort(model: str, litellm_params: object) -> bool
     )
 
 
-def supports_bedrock_prompt_cache_ttl(model: str) -> bool:
+def supports_bedrock_prompt_cache_ttl(model: str, model_info: Mapping[str, object] | None = None) -> bool:
     """
-    Whether Bedrock accepts a ``ttl`` ("5m"/"1h") on prompt ``cache_control``
-    for this model, decided by ``cache_creation_input_token_cost_above_1hr`` on
-    the model's or its base model's cost-map entry.
+    Whether Bedrock accepts a ``ttl`` ("5m"/"1h") on prompt ``cache_control`` for this model.
+
+    The deployment's ``model_info`` decides only through a ``bedrock_supports_prompt_cache_ttl`` bool. Otherwise the
+    model's cost-map entry decides (as named, then without its route prefix, so ``invoke/us.<model>`` reads
+    ``us.<model>``), then its base model's: an entry's ``bedrock_supports_prompt_cache_ttl`` bool, else
+    yes when it prices the 1h cache write (``cache_creation_input_token_cost_above_1hr``). With no verdict anywhere the
+    ttl is not supported.
     """
-    return any(
-        (litellm.model_cost.get(candidate) or {}).get("cache_creation_input_token_cost_above_1hr") is not None
-        for candidate in (model, get_bedrock_base_model(model))
+    return _prompt_cache_ttl_supported((model,), model_info)
+
+
+def bedrock_cache_point_ttl_supported(
+    model: str | None, deployment_model: str | None = None, model_info: Mapping[str, object] | None = None
+) -> bool:
+    return _prompt_cache_ttl_supported(
+        tuple(candidate for candidate in (model, deployment_model) if candidate is not None), model_info
     )
 
 
-def bedrock_cache_point_ttl_supported(model: str | None, deployment_model: str | None = None) -> bool:
-    return any(
-        supports_bedrock_prompt_cache_ttl(candidate) for candidate in (model, deployment_model) if candidate is not None
+def declared_bedrock_prompt_cache_ttl(model_info: Mapping[str, object] | None) -> bool | None:
+    declared: Final = None if model_info is None else model_info.get(_PROMPT_CACHE_TTL_FLAG)
+    return declared if isinstance(declared, bool) else None
+
+
+def bedrock_one_hour_cache_write_priced(models: tuple[str, ...]) -> bool:
+    entries: Final = _prompt_cache_ttl_map_entries(models)
+    return any(entry is not None and entry.get(_ONE_HOUR_CACHE_WRITE_PRICE) is not None for entry in entries)
+
+
+BEDROCK_PROMPT_CACHE_TTL_PROVIDERS: Final = frozenset({"bedrock", "bedrock_mantle"})
+
+
+def bedrock_route_keeps_prompt_cache_ttl(
+    custom_llm_provider: str, model: str, base_model: object, model_info: Mapping[str, object] | None
+) -> bool:
+    """Whether a call to ``model`` keeps a cache ``ttl``. On Bedrock Mantle the decision reads the model id the
+    Mantle wire sends, whether ``model`` still carries the ``bedrock_mantle/`` and region prefixes or not."""
+    sent_model: Final = _mantle_sent_model_id(model) if custom_llm_provider == "bedrock_mantle" else model
+    return bedrock_cache_point_ttl_supported(bedrock_capability_model(sent_model, base_model), sent_model, model_info)
+
+
+def _mantle_sent_model_id(model: str) -> str:
+    from litellm.llms.bedrock_mantle.common_utils import split_mantle_region_prefix
+
+    resolved: Final = split_mantle_region_prefix(model.removeprefix("bedrock_mantle/"))[1]
+    return resolved.replace("mantle/", "", 1)
+
+
+CacheControlRewrite: TypeAlias = Callable[[Mapping[str, object]], object]
+
+
+def with_bedrock_cache_controls(request: Mapping[str, object], rewrite: CacheControlRewrite) -> Mapping[str, object]:
+    """``request`` with ``rewrite`` applied to the ``cache_control`` of each tool, system block, message content block
+    and block inside a ``tool_result``'s ``content``. ``rewrite`` returns the control it was given to leave it as it
+    is. Only the lists and dicts on the way to a control it changes are copied, so the caller's own objects keep
+    their controls for a retry on another deployment."""
+    sections: Final = (
+        ("tools", _each_rebuilt(request.get("tools"), functools.partial(_with_cache_control, rewrite=rewrite))),
+        ("system", _each_rebuilt(request.get("system"), functools.partial(_with_cache_control, rewrite=rewrite))),
+        (
+            "messages",
+            _each_rebuilt(request.get("messages"), functools.partial(_message_with_cache_controls, rewrite=rewrite)),
+        ),
     )
+    changed: Final = {key: value for key, value in sections if value is not request.get(key)}
+    return {**request, **changed} if changed else request
+
+
+def _each_rebuilt(value: object, rebuild: Callable[[object], object]) -> object:
+    items: Final = as_object_list(value)
+    if items is None:
+        return value
+    rebuilt: Final = tuple(map(rebuild, items))
+    return value if all(map(operator.is_, rebuilt, items)) else list(rebuilt)
+
+
+def _with_cache_control(block: object, rewrite: CacheControlRewrite) -> object:
+    if not _is_str_keyed_dict(block):
+        return block
+    cache_control: Final = as_str_mapping(block.get("cache_control"))
+    if cache_control is None:
+        return block
+    rewritten: Final = rewrite(cache_control)
+    return block if rewritten is cache_control else {**block, "cache_control": rewritten}
+
+
+def _message_with_cache_controls(message: object, rewrite: CacheControlRewrite) -> object:
+    if not _is_str_keyed_dict(message):
+        return message
+    content: Final = message.get("content")
+    rebuilt: Final = _each_rebuilt(content, functools.partial(_content_block_with_cache_controls, rewrite=rewrite))
+    return message if rebuilt is content else {**message, "content": rebuilt}
+
+
+def _content_block_with_cache_controls(block: object, rewrite: CacheControlRewrite) -> object:
+    marked: Final = _with_cache_control(block, rewrite)
+    if not _is_str_keyed_dict(marked) or marked.get("type") != "tool_result":
+        return marked
+    content: Final = marked.get("content")
+    rebuilt: Final = _each_rebuilt(content, functools.partial(_with_cache_control, rewrite=rewrite))
+    return marked if rebuilt is content else {**marked, "content": rebuilt}
+
+
+_PROMPT_CACHE_TTL_FLAG: Final = "bedrock_supports_prompt_cache_ttl"
+_ONE_HOUR_CACHE_WRITE_PRICE: Final = "cache_creation_input_token_cost_above_1hr"
+
+
+def _prompt_cache_ttl_map_keys(model: str) -> tuple[str, ...]:
+    routed: Final = strip_bedrock_routing_prefix(model)
+    if routed in get_bedrock_cross_region_inference_regions():
+        return (model, routed)
+    return (model, routed, get_bedrock_base_model(model))
+
+
+def _prompt_cache_ttl_map_entries(models: tuple[str, ...]) -> Iterator[Mapping[str, object] | None]:
+    keys: Final = tuple(dict.fromkeys(chain.from_iterable(map(_prompt_cache_ttl_map_keys, models))))
+    return map(_model_cost_entry, keys)
+
+
+def _prompt_cache_ttl_supported(models: tuple[str, ...], model_info: Mapping[str, object] | None) -> bool:
+    map_verdicts: Final = map(_prompt_cache_ttl_verdict, _prompt_cache_ttl_map_entries(models))
+    verdicts: Final = chain((declared_bedrock_prompt_cache_ttl(model_info),), map_verdicts)
+    return next((verdict for verdict in verdicts if verdict is not None), False)
+
+
+def _prompt_cache_ttl_verdict(entry: Mapping[str, object] | None) -> bool | None:
+    declared: Final = declared_bedrock_prompt_cache_ttl(entry)
+    if declared is not None or entry is None:
+        return declared
+    return True if entry.get(_ONE_HOUR_CACHE_WRITE_PRICE) is not None else None
 
 
 def is_claude_4_5_on_bedrock(model: str) -> bool:

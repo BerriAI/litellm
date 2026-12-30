@@ -1061,7 +1061,7 @@ def compress(
             original_messages,
             normalized_messages,
             model,
-            ranking_target,
+            compression_target,
             kept_tool_call_tokens=sum(left_out for _whole, left_out in tool_exchange_costs),
             kept_indices=kept_indices,
         )
