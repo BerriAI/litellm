@@ -86,11 +86,13 @@ def _litellm_proxy_credentials(
     litellm_params: GenericLiteLLMParams | None,
 ) -> tuple[str | None, str | None]:
     passed_explicitly: Final = custom_llm_provider is not None or api_key is not None or api_base is not None
-    if passed_explicitly or litellm_params is None or litellm_params.use_litellm_proxy is not True:
+    if passed_explicitly or litellm_params is None or not litellm_params.api_key:
         return api_key, api_base
-    if not litellm_params.api_key:
-        return api_key, api_base
-    return litellm_params.api_key, litellm_params.api_base
+    if litellm_params.use_litellm_proxy is True:
+        return litellm_params.api_key, litellm_params.api_base
+    if litellm_params.api_base and not get_secret_str("LITELLM_PROXY_API_BASE"):
+        return litellm_params.api_key, litellm_params.api_base
+    return api_key, api_base
 
 
 def is_openai_compatible_endpoint(api_base: str) -> bool:

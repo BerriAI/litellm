@@ -2618,3 +2618,31 @@ async def test_aresponses_under_the_global_litellm_proxy_switch_keeps_the_env_pr
 
     assert upstream.call_count == 1
     assert upstream.calls.last.request.headers["authorization"] == "Bearer env-key"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("env_switch", "module_switch"), [("True", False), ("False", True)], ids=["env-var", "module-flag"]
+)
+async def test_aresponses_under_the_global_litellm_proxy_switch_without_an_env_base_sends_the_callers_key_to_its_base(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    env_switch: str,
+    module_switch: bool,
+) -> None:
+    monkeypatch.setenv("LITELLM_PROXY_API_KEY", "env-key")
+    monkeypatch.delenv("LITELLM_PROXY_API_BASE", raising=False)
+    monkeypatch.setenv("USE_LITELLM_PROXY", env_switch)
+    monkeypatch.setattr(litellm, "use_litellm_proxy", module_switch)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post(url__regex=r"^http://caller-proxy\.example/.*responses$").mock(
+        return_value=httpx.Response(200, json=_minimal_responses_api_payload("resp_proxy", "gpt-6.3-astra"))
+    )
+
+    await litellm.aresponses(
+        model="openai/gpt-6.3-astra", input="hi", api_key="caller-key", api_base="http://caller-proxy.example"
+    )
+
+    assert upstream.call_count == 1
+    assert upstream.calls.last.request.headers["authorization"] == "Bearer caller-key"

@@ -981,3 +981,30 @@ def test_use_litellm_proxy_resolves_the_key_and_base_carried_in_litellm_params(
     )
 
     assert (provider, key, base) == ("litellm_proxy", *expected)
+
+
+@pytest.mark.parametrize(
+    ("params_key", "params_base", "expected"),
+    [
+        ("caller-key", "http://caller-proxy.example", ("caller-key", "http://caller-proxy.example")),
+        (None, "http://caller-proxy.example", ("env-key", None)),
+        ("caller-key", None, ("env-key", None)),
+    ],
+    ids=["key-and-base", "base-only-keeps-env-key", "key-only-keeps-env-key"],
+)
+def test_global_litellm_proxy_switch_without_an_env_base_pairs_a_calls_own_key_with_its_own_base(
+    params_key: str | None,
+    params_base: str | None,
+    expected: tuple[str, str | None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("USE_LITELLM_PROXY", "True")
+    monkeypatch.setenv("LITELLM_PROXY_API_KEY", "env-key")
+    monkeypatch.delenv("LITELLM_PROXY_API_BASE", raising=False)
+
+    _, provider, key, base = get_llm_provider(
+        model="openai/gpt-6.3-astra",
+        litellm_params=LiteLLM_Params(model="openai/gpt-6.3-astra", api_key=params_key, api_base=params_base),
+    )
+
+    assert (provider, key, base) == ("litellm_proxy", *expected)
