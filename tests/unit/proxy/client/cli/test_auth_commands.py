@@ -1465,6 +1465,7 @@ class TestFileFallbackStorage:
 
 
 RELOGIN_CLOCK: Final = 1_800_000_000.0
+RENEWAL_CLOCK: Final = 1_800_000_000.0
 
 
 class TestKeychainBackedCommands:
@@ -2999,11 +3000,12 @@ class TestPkcePrintToken:
 
     @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
     @pytest.mark.parametrize("read_only_mode", [0o500, 0o555], ids=["owner-only", "group-readable"])
+    @time_machine.travel(RENEWAL_CLOCK, tick=False)
     def test_print_token_keeps_the_refresh_token_while_the_token_directory_is_read_only(
         self, isolated_home: Path, secret_vault_factory: type[FakeSecretVault], read_only_mode: int
     ) -> None:
         vault: Final = secret_vault_factory()
-        due_for_renewal: Final = _pkce_record(expires_at=time.time() + CLI_TOKEN_FRESHNESS_BUFFER_SECONDS / 2)
+        due_for_renewal: Final = _pkce_record(expires_at=RENEWAL_CLOCK + CLI_TOKEN_FRESHNESS_BUFFER_SECONDS / 2)
         save_cli_token(CliTokenRecord(**due_for_renewal), vault=vault)
         token_dir: Final = isolated_home / ".litellm"
 
@@ -3018,11 +3020,12 @@ class TestPkcePrintToken:
 
     @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
     @pytest.mark.parametrize("through_the_cli_group", [False, True], ids=["print-token", "lite-auth-print-token"])
+    @time_machine.travel(RENEWAL_CLOCK, tick=False)
     def test_print_token_after_expiry_in_a_read_only_token_directory_asks_for_a_writable_folder_not_a_new_sign_in(
         self, isolated_home: Path, secret_vault_factory: type[FakeSecretVault], through_the_cli_group: bool
     ) -> None:
         vault: Final = secret_vault_factory()
-        save_cli_token(CliTokenRecord(**_pkce_record(expires_at=time.time() - 1)), vault=vault)
+        save_cli_token(CliTokenRecord(**_pkce_record(expires_at=RENEWAL_CLOCK - 1)), vault=vault)
         token_dir: Final = isolated_home / ".litellm"
 
         while_read_only, once_writable = self._renew_read_only_then_writable(token_dir, vault, through_the_cli_group)
@@ -3034,11 +3037,12 @@ class TestPkcePrintToken:
         assert "Run 'lite" not in while_read_only.stderr
         self._assert_renewed_with_the_unspent_refresh_token(once_writable, token_dir, vault)
 
+    @time_machine.travel(RENEWAL_CLOCK, tick=False)
     def test_print_token_leaves_the_token_directory_mode_alone_when_the_proxy_refuses_the_refresh(
         self, isolated_home: Path, secret_vault_factory: type[FakeSecretVault]
     ) -> None:
         vault: Final = secret_vault_factory()
-        due_for_renewal: Final = _pkce_record(expires_at=time.time() + CLI_TOKEN_FRESHNESS_BUFFER_SECONDS / 2)
+        due_for_renewal: Final = _pkce_record(expires_at=RENEWAL_CLOCK + CLI_TOKEN_FRESHNESS_BUFFER_SECONDS / 2)
         save_cli_token(CliTokenRecord(**due_for_renewal), vault=vault)
         token_dir: Final = isolated_home / ".litellm"
         token_dir.chmod(0o755)
@@ -3055,11 +3059,12 @@ class TestPkcePrintToken:
         assert stat.S_IMODE(token_dir.stat().st_mode) == 0o755
 
     @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+    @time_machine.travel(RENEWAL_CLOCK, tick=False)
     def test_commands_and_key_providers_keep_working_after_expiry_in_a_read_only_token_directory(
         self, isolated_home: Path, secret_vault_factory: type[FakeSecretVault]
     ) -> None:
         vault: Final = secret_vault_factory()
-        save_cli_token(CliTokenRecord(**_pkce_record(expires_at=time.time() - 1)), vault=vault)
+        save_cli_token(CliTokenRecord(**_pkce_record(expires_at=RENEWAL_CLOCK - 1)), vault=vault)
         token_dir: Final = isolated_home / ".litellm"
         provider: Final = stored_pkce_key_provider(PKCE_BASE_URL, "sk-cli-old", vault)
         assert provider is not None
