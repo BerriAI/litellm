@@ -93,14 +93,30 @@ def test_a_listed_guardrail_that_is_loaded_starts() -> None:
 _HOOKS_ONLY: Final = CustomGuardrail(
     guardrail_name="hooks-only", event_hook=GuardrailEventHooks.pre_call, default_on=True
 )
+
+
+class _UnlicensedGuardrail(CustomGuardrail):
+    def should_run_guardrail(self, data: object, event_type: GuardrailEventHooks) -> bool:
+        raise RuntimeError("tag modes need a license.")
+
+
+_UNLICENSED: Final = _UnlicensedGuardrail(
+    guardrail_name="unlicensed", event_hook=GuardrailEventHooks.pre_call, default_on=True
+)
 _GUARDRAIL_PROBLEMS: Final = pytest.mark.parametrize(
     ("listed", "active", "problems"),
     [
         (["gone", "loaded", "missing"], (_content_filter("loaded"),), ("'gone' is not", "'missing' is not")),
         (["hooks-only"], (_HOOKS_ONLY,), ("'hooks-only' (CustomGuardrail) has no apply_guardrail",)),
         ([], (_HOOKS_ONLY,), ("'hooks-only' (CustomGuardrail) has no apply_guardrail",)),
+        ([], (_UNLICENSED, _HOOKS_ONLY), ("'unlicensed'", "tag modes need a license", "'hooks-only'")),
     ],
-    ids=["not_loaded", "listed_with_llm_call_hooks_only", "default_on_with_llm_call_hooks_only"],
+    ids=[
+        "not_loaded",
+        "listed_with_llm_call_hooks_only",
+        "default_on_with_llm_call_hooks_only",
+        "default_on_with_a_failing_run_check",
+    ],
 )
 
 

@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -5,6 +6,7 @@ import json
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Final, Literal
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -13,6 +15,7 @@ from pydantic import JsonValue
 from starlette.types import Message, Scope
 
 import litellm
+from litellm.caching.dual_cache import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -20,7 +23,9 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import ProxyException
 from litellm.proxy.guardrails.anthropic_inference_hooks.endpoints import INFERENCE_HOOKS_ROUTE, router
 from litellm.proxy.guardrails.anthropic_inference_hooks.settings import INFERENCE_HOOKS_REGISTRY
+from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.integrations.slack_alerting import AlertType
 from litellm.types.proxy.guardrails.anthropic_inference_hooks import AnthropicInferenceHooksSettings
 from litellm.types.utils import GenericGuardrailAPIInputs
 
@@ -42,6 +47,11 @@ class _WordGuardrail(CustomGuardrail):
         if any("outage" in text for text in inputs["texts"]):
             raise httpx.ConnectError("refused")
         return inputs
+
+
+class _UnlicensedGuardrail(_WordGuardrail):
+    def should_run_guardrail(self, data: object, event_type: GuardrailEventHooks) -> bool:
+        raise RuntimeError("tag modes need a license")
 
 
 class _VerdictLog(CustomLogger):
@@ -235,3 +245,38 @@ async def test_a_listed_guardrail_that_is_not_loaded_fails_every_frame_not_block
 
     monkeypatch.setattr(litellm, "callbacks", [_word_guardrail(), _word_guardrail("late", default_on=False)])
     assert (await _send("about sparrows")).json() == {"action": "allow"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "status"), [("about sparrows", 200), ("about bluebird", 200), ("about an outage", 503)]
+)
+@pytest.mark.parametrize("callbacks", [(), (_RejectsKeylessRequests(),)], ids=["logged", "not_logged"])
+async def test_an_answered_frame_is_never_alerted_as_hanging(
+    monkeypatch: pytest.MonkeyPatch, text: str, status: int, callbacks: tuple[CustomLogger, ...]
+) -> None:
+    alerts: Final = ProxyLogging(user_api_key_cache=DualCache())
+    alerts.update_values(alerting=["slack"], alerting_threshold=0, alert_types=[AlertType.llm_requests_hanging])
+    send_alert: Final = AsyncMock()
+    monkeypatch.setattr(alerts.slack_alerting_instance, "send_alert", send_alert)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", alerts)
+    monkeypatch.setattr(proxy_server, "general_settings", {"completion_model": "a-model"})
+    monkeypatch.setattr(litellm, "callbacks", [_word_guardrail(), *callbacks])
+
+    assert (await _send(text)).status_code == status
+    await asyncio.sleep(0.01)
+    await alerts.slack_alerting_instance.hanging_request_check.send_alerts_for_hanging_requests()
+    sent: Final = [call.kwargs["alert_type"] for call in send_alert.await_args_list]
+    assert AlertType.llm_requests_hanging not in sent
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_whose_run_check_fails_fails_every_frame_not_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    unlicensed: Final = _UnlicensedGuardrail(
+        guardrail_name="unlicensed", event_hook=GuardrailEventHooks.pre_call, default_on=True
+    )
+    monkeypatch.setattr(litellm, "callbacks", [unlicensed, _word_guardrail()])
+    clean: Final = await _send("about sparrows")
+    assert clean.status_code == 503 and "'unlicensed'" in clean.text and "action" not in clean.json(), clean.text
+    blocked: Final = await _send("about bluebird")
+    assert (blocked.status_code, blocked.json()["action"]) == (200, "deny"), blocked.text

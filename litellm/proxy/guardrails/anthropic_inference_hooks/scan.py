@@ -69,7 +69,15 @@ class UncallableGuardrail:
     class_name: str
 
 
-GuardrailProblem: TypeAlias = UnknownGuardrail | UncallableGuardrail
+@dataclass(frozen=True, slots=True)
+class UndecidedGuardrail:
+    """A ``default_on`` guardrail that raised when asked whether it runs on prompts, so it cannot be left out."""
+
+    name: str
+    reason: str
+
+
+GuardrailProblem: TypeAlias = UnknownGuardrail | UncallableGuardrail | UndecidedGuardrail
 
 
 def active_guardrails() -> tuple[CustomGuardrail, ...]:
@@ -82,6 +90,13 @@ def _runs_on_every_prompt(guardrail: CustomGuardrail) -> bool:
         guardrail.should_run_guardrail(data={"metadata": {}, "stream": stream}, event_type=stage) is True
         for stage, stream in product(_PROMPT_STAGES, (True, False))
     )
+
+
+def _run_by_default(guardrail: CustomGuardrail) -> CustomGuardrail | UndecidedGuardrail | None:
+    try:
+        return guardrail if _runs_on_every_prompt(guardrail) else None
+    except Exception as error:  # noqa: BLE001  # guardrail code raises anything, an unlicensed tag mode for one
+        return UndecidedGuardrail(_name(guardrail), str(error))
 
 
 def _named(name: str, active: Sequence[CustomGuardrail]) -> CustomGuardrail | UnknownGuardrail:
@@ -97,17 +112,16 @@ def select_guardrails(
 ) -> tuple[CustomGuardrail | GuardrailProblem, ...]:
     """The guardrails a frame is checked by, with a problem in the place of each one that cannot check it."""
     listed: Final = tuple(_named(name, active) for name in dict.fromkeys(settings.guardrails))
+    not_listed: Final = tuple(guardrail for guardrail in active if not any(guardrail is other for other in listed))
     default_on: Final = tuple(
-        guardrail
-        for guardrail in active
-        if not any(guardrail is other for other in listed) and _runs_on_every_prompt(guardrail)
+        _run_by_default(guardrail) for guardrail in not_listed if not is_compression_guardrail(guardrail)
     )
     return tuple(
-        guardrail
-        if isinstance(guardrail, UnknownGuardrail) or guardrail.uses_apply_guardrail_interface()
-        else UncallableGuardrail(_name(guardrail), type(guardrail).__name__)
-        for guardrail in (*listed, *default_on)
-        if not is_compression_guardrail(guardrail)
+        UncallableGuardrail(_name(chosen), type(chosen).__name__)
+        if isinstance(chosen, CustomGuardrail) and not chosen.uses_apply_guardrail_interface()
+        else chosen
+        for chosen in (*listed, *default_on)
+        if chosen is not None and not is_compression_guardrail(chosen)
     )
 
 
@@ -127,8 +141,9 @@ def _failing_closed(guardrail: CustomGuardrail) -> CustomGuardrail:
 class _AskedGuardrail:
     """``guardrail`` as the Messages translation calls it, with two replies the translation misreads put right.
 
-    An emptied field reads as nothing to change there, so it is raised as the rewrite it asks for. An equal copy of the
-    structured messages reads as a rewrite, and writing it back reshapes the request, so it is swapped for the original.
+    An emptied field, or another number of tool calls, reads as nothing to change there, so it is raised as the rewrite
+    it asks for. An equal copy of the structured messages reads as a rewrite, and writing it back reshapes the request,
+    so it is swapped for the original.
     """
 
     def __init__(self, guardrail: CustomGuardrail) -> None:
@@ -147,12 +162,16 @@ class _AskedGuardrail:
     ) -> GenericGuardrailAPIInputs:
         self.was_asked = True
         given: Final = tuple(field for field in _REPLACEABLE_FIELDS if inputs.get(field))
+        calls_given: Final = len(inputs.get("tool_calls") or ())
         messages: Final = inputs.get("structured_messages")
         messages_before: Final = copy.deepcopy(messages)
         returned: Final = await _failing_closed(self._guardrail).apply_guardrail(
             inputs=inputs, request_data=request_data, input_type=input_type, logging_obj=logging_obj
         )
         if any(returned.get(field) is not None and not returned.get(field) for field in given):
+            raise unappliable_request_rewrite(self._guardrail.guardrail_name)
+        calls: Final = returned.get("tool_calls")
+        if calls_given and calls is not None and len(calls) != calls_given:
             raise unappliable_request_rewrite(self._guardrail.guardrail_name)
         if messages is not None and returned.get("structured_messages") == messages_before:
             return {**returned, "structured_messages": messages}
@@ -216,6 +235,8 @@ async def _run(guardrail: CustomGuardrail | GuardrailProblem, frame: TranscriptF
             return GuardrailRun(Failed(name, "not loaded"))
         case UncallableGuardrail(name=name):
             return GuardrailRun(Failed(name, "cannot be called directly"))
+        case UndecidedGuardrail(name=name, reason=reason):
+            return GuardrailRun(Failed(name, reason))
         case CustomGuardrail():
             asked: Final = _AskedGuardrail(guardrail)
             request_data: Final = _gateway_request(frame)

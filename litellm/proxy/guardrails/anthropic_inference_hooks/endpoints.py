@@ -122,14 +122,17 @@ class _LoggedCall:
 async def _start_log(
     request: Request, caller: UserAPIKeyAuth, hook_log: Mapping[str, object], runs: Sequence[GuardrailRun]
 ) -> _LoggedCall | None:
-    """The log record of a decided verdict, or None when it could not be set up, which must not cost the verdict."""
-    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    """The log record of a decided verdict, or None when it could not be set up, which must not cost the verdict.
+
+    The set-up starts the hanging-request alert of a call, and a decided verdict has nothing left to wait for.
+    """
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing, request_litellm_call_id
     from litellm.proxy.proxy_server import general_settings_view, proxy_config, proxy_logging_obj, version
 
+    processing: Final = ProxyBaseLLMRequestProcessing(
+        data={"metadata": {"spend_logs_metadata": {"anthropic_inference_hook": hook_log}}}
+    )
     try:
-        processing: Final = ProxyBaseLLMRequestProcessing(
-            data={"metadata": {"spend_logs_metadata": {"anthropic_inference_hook": hook_log}}}
-        )
         prepared: Final = await processing.common_processing_pre_call_logic(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # returns a bare dict
             request=request,
             general_settings={**general_settings_view(), "enforced_params": None},
@@ -147,6 +150,9 @@ async def _start_log(
     except Exception:  # noqa: BLE001  # request checks and custom callbacks raise anything
         verbose_proxy_logger.exception("Anthropic Inference hooks: this verdict is returned but will not be logged")
         return None
+    finally:
+        call_id: Final = request_litellm_call_id(processing.data)  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # a bare dict
+        await proxy_logging_obj.update_request_status(litellm_call_id=call_id, status="success")
     return call
 
 

@@ -26,6 +26,11 @@ _CLEAN: Final = "Summarize the quarterly report."
 _ALLOW: Final = {"action": "allow"}
 _CARD: Final = "4111 1111 1111 1111"
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
+_FIRST_CALL_ONLY: Final = (
+    "def apply_guardrail(inputs, request_data, input_type):\n"
+    '    calls = inputs.get("tool_calls") or []\n'
+    "    return modify(tool_calls=[calls[0]]) if len(calls) > 1 else allow()\n"
+)
 
 
 def _content_filter(name: str, mode: str, *, default_on: bool = True, **rules: JsonValue) -> dict[str, JsonValue]:
@@ -269,6 +274,15 @@ def lenient(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
         [
             _content_filter("mask-badge", "pre_call", patterns=_pattern("badge_number", r"BADGE-\d{6}", "MASK")),
             _content_filter("block-badge", "pre_call", patterns=_pattern("vip_badge", r"BADGE-000001", "BLOCK")),
+            {
+                "guardrail_name": "one-call-only",
+                "litellm_params": {
+                    "guardrail": "custom_code",
+                    "mode": "pre_call",
+                    "default_on": True,
+                    "custom_code": _FIRST_CALL_ONLY,
+                },
+            },
         ],
         [],
     )
@@ -354,15 +368,23 @@ def test_a_guardrail_that_could_not_check_the_prompt_is_an_error_not_a_verdict(s
                 "default_action": "allow",
             },
         ),
+        (
+            "unlicensed-tag-mode",
+            {
+                "guardrail": "litellm_content_filter",
+                "mode": {"tags": {"finance": "pre_call"}},
+                "blocked_words": _word("bluebird"),
+            },
+        ),
     ],
 )
 def test_a_guardrail_that_cannot_check_a_prompt_leaves_the_proxy_up_and_fails_the_frame(
     gateway: Gateway, tmp_path: Path, name: str, params: dict[str, JsonValue]
 ) -> None:
-    guardrail: Final = {"guardrail_name": name, "litellm_params": {**params, "mode": "pre_call", "default_on": True}}
+    guardrail: Final = {"guardrail_name": name, "litellm_params": {"mode": "pre_call", "default_on": True, **params}}
     config: Final = _write_config(tmp_path, {"signing_secret": "os.environ/HOOK_SECRET"}, [guardrail], [])
     frame: Final = _prompt(_CLEAN)
-    with owned_proxy(gateway, tmp_path, {"HOOK_SECRET": _SECRET}, config=config) as proxy:
+    with owned_proxy(gateway, tmp_path, {"HOOK_SECRET": _SECRET, "LITELLM_LICENSE": ""}, config=config) as proxy:
         response: Final = _send(proxy, frame)
         assert response.status_code == 503 and name in response.text, response.text
         assert _hook_log(_logged(proxy, frame))["failed"] == [name]
@@ -480,6 +502,20 @@ def test_with_block_on_redaction_off_a_redaction_is_allowed_and_logged(lenient: 
     logged: Final = _hook_log(entry)
     assert (logged["verdict"], logged["redacted_by"]) == ("allow", ["mask-badge"]), entry
     assert "BADGE-123456" not in json.dumps(entry)
+
+
+@pytest.mark.parametrize(("calls", "redacted_by"), [(1, []), (2, ["one-call-only"])])
+def test_a_guardrail_that_drops_one_of_the_tool_calls_is_logged_as_a_redaction(
+    lenient: Gateway, calls: int, redacted_by: list[str]
+) -> None:
+    blocks: Final[list[JsonValue]] = [
+        {"type": "tool_use", "id": f"toolu_{number}", "tool_name": "search", "input": {"query": f"report {number}"}}
+        for number in range(calls)
+    ]
+    frame: Final = _frame([{"role": "assistant", "content": blocks}], "tool_call")
+    response: Final = _send(lenient, frame)
+    assert (response.status_code, response.json()) == (200, _ALLOW), response.text
+    assert _hook_log(_logged(lenient, frame))["redacted_by"] == redacted_by
 
 
 def test_a_masking_guardrail_does_not_hide_text_from_a_later_blocking_one(lenient: Gateway) -> None:

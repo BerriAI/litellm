@@ -204,6 +204,15 @@ def test_a_tag_scoped_guardrail_runs_only_when_its_default_mode_checks_prompts(
     assert select_guardrails(_settings(), (guardrail,)) == ((guardrail,) if runs else ())
 
 
+def test_a_tag_scoped_guardrail_without_a_license_fails_the_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", False)
+    tagged: Final = _Guardrail("tagged")
+    tagged.event_hook = Mode(tags={"finance": "pre_call"})
+    selected: Final = select_guardrails(_settings(), (tagged, _Guardrail("blocker", _blocking_on_ana)))
+    runs: Final = asyncio.run(scan_frame(selected, _frame({"type": "text", "text": "call Ana"})))
+    assert [(type(run.outcome), run.outcome.guardrail) for run in runs] == [(Failed, "tagged"), (Blocked, "blocker")]
+
+
 @pytest.mark.parametrize("scope", ["streaming", "non_streaming"])
 def test_a_guardrail_for_one_kind_of_stream_runs(scope: str) -> None:
     guardrail: Final = _Guardrail("scoped")
@@ -211,12 +220,16 @@ def test_a_guardrail_for_one_kind_of_stream_runs(scope: str) -> None:
     assert select_guardrails(_settings(), (guardrail,)) == (guardrail,)
 
 
+@pytest.mark.parametrize("mode", [GuardrailEventHooks.pre_call, Mode(tags={"finance": "pre_call"})])
 @pytest.mark.parametrize("listed", [(), ("squeeze",)])
-def test_a_compression_guardrail_never_runs(listed: tuple[str, ...]) -> None:
+def test_a_compression_guardrail_never_runs(
+    monkeypatch: pytest.MonkeyPatch, listed: tuple[str, ...], mode: GuardrailEventHooks | Mode
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", False)
     compressor: Final = HeadroomGuardrail(
         api_base="http://compressor.invalid",
         guardrail_name="squeeze",
-        event_hook=GuardrailEventHooks.pre_call,
+        event_hook=mode,
         default_on=True,
     )
     assert select_guardrails(_settings(*listed), (compressor,)) == ()
@@ -447,9 +460,53 @@ def test_a_guardrail_that_empties_what_it_was_given_wanted_to_redact(field: str)
     assert _outcomes(emptied, frame=_RICH_FRAME) == (Redacted("g", ()),)
 
 
-def test_a_guardrail_that_replaces_every_text_with_one_message_wanted_to_redact() -> None:
-    replaced: Final = _Guardrail("g", _returning(lambda inputs: {**inputs, "texts": ["not allowed"]}))
-    assert _outcomes(replaced, frame=_RICH_FRAME) == (Redacted("g", ()),)
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda inputs: {**inputs, "texts": ["not allowed"]},
+        lambda inputs: {**copy.deepcopy(inputs), "texts": inputs["texts"][1:]},
+        lambda inputs: {"texts": inputs["texts"][1:]},
+    ],
+    ids=["one_message_for_all", "fewer_texts_beside_an_equal_copy", "fewer_texts_alone"],
+)
+def test_a_guardrail_that_returns_fewer_texts_wanted_to_redact(
+    change: Callable[[GenericGuardrailAPIInputs], object],
+) -> None:
+    assert _outcomes(_Guardrail("g", _returning(change)), frame=_RICH_FRAME) == (Redacted("g", ()),)
+
+
+def _dropping_the_first_call_in_place(inputs: GenericGuardrailAPIInputs) -> GenericGuardrailAPIInputs:
+    del inputs["tool_calls"][0]
+    return inputs
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda inputs: {**inputs, "tool_calls": inputs["tool_calls"][:1]},
+        lambda inputs: {**copy.deepcopy(inputs), "tool_calls": inputs["tool_calls"][1:]},
+        lambda inputs: {"tool_calls": inputs["tool_calls"][:1]},
+        lambda inputs: {**inputs, "tool_calls": [*inputs["tool_calls"], inputs["tool_calls"][0]]},
+        _dropping_the_first_call_in_place,
+    ],
+    ids=["fewer", "fewer_beside_an_equal_copy", "fewer_alone", "more", "fewer_in_place"],
+)
+@pytest.mark.parametrize("frame_type", ["prompt", "tool_call"])
+def test_a_guardrail_that_returns_another_number_of_tool_calls_wanted_to_redact(
+    frame_type: str, change: Callable[[GenericGuardrailAPIInputs], object]
+) -> None:
+    frame: Final = _frame(
+        {"type": "tool_use", "id": "toolu_1", "tool_name": "mail", "input": {"to": "Ana"}},
+        {"type": "tool_use", "id": "toolu_2", "tool_name": "search", "input": {"query": "Bo"}},
+        frame_type=frame_type,
+    )
+    assert _outcomes(_Guardrail("g", _returning(change)), frame=frame) == (Redacted("g", ()),)
+
+
+def test_tool_calls_returned_for_a_frame_without_any_are_not_a_redaction() -> None:
+    call: Final = {"id": "x", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+    inventing: Final = _Guardrail("g", _returning(lambda inputs: {**inputs, "tool_calls": [call]}))
+    assert _outcomes(inventing) == (Passed("g"),)
 
 
 @pytest.mark.parametrize("reply", [None, "allow", 7])

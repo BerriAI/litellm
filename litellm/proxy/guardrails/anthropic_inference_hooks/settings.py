@@ -6,6 +6,7 @@ from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.proxy.guardrails.anthropic_inference_hooks.scan import (
     GuardrailProblem,
     UncallableGuardrail,
+    UndecidedGuardrail,
     UnknownGuardrail,
     active_guardrails,
     select_guardrails,
@@ -33,6 +34,8 @@ def _described(problem: GuardrailProblem) -> str:
             return f"'{name}' is not a guardrail loaded from the config file's guardrails list"
         case UncallableGuardrail(name=name, class_name=class_name):
             return f"'{name}' ({class_name}) has no apply_guardrail, so it cannot check a prompt outside an LLM call"
+        case UndecidedGuardrail(name=name, reason=reason):
+            return f"'{name}' raised when asked whether it runs on prompts: {reason.strip().rstrip('.')}"
 
 
 def parse_inference_hooks_settings(
@@ -43,8 +46,9 @@ def parse_inference_hooks_settings(
 ) -> AnthropicInferenceHooksSettings | None:
     """Parse ``general_settings.anthropic_inference_hooks``. Raises when the setting itself is unusable.
 
-    A listed guardrail that is not loaded, or one the route runs that has no ``apply_guardrail``, is logged, and raises
-    only with ``fail_on_invalid_guardrail``. Without it the route fails the frames that guardrail should have checked.
+    A listed guardrail that is not loaded, one the route runs that has no ``apply_guardrail``, or one that raises when
+    asked whether it runs, is logged, and raises only with ``fail_on_invalid_guardrail``. Without it the route fails the
+    frames that guardrail should have checked.
     A ``default_on`` guardrail that failed to load is not seen here.
     """
     if raw_settings is None:
