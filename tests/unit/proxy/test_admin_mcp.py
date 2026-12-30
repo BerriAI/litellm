@@ -438,7 +438,9 @@ def test_loopback_http_public_origin_starts(management_app: FastAPI, monkeypatch
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
-@pytest.mark.parametrize("configured,listed", [(None, {"list_keys"}), ("*", {"list_keys", "widgets"})])
+@pytest.mark.parametrize(
+    "configured,listed", [(None, {"list_keys", "gadgets"}), ("*", {"list_keys", "widgets", "gadgets"})]
+)
 def test_hosted_server_lists_the_connector_tools_unless_told_to_list_all(
     management_app: FastAPI, monkeypatch: pytest.MonkeyPatch, configured: str | None, listed: set[str]
 ) -> None:
@@ -450,6 +452,12 @@ def test_hosted_server_lists_the_connector_tools_unless_told_to_list_all(
     async def widgets() -> dict[str, str]:
         return {}
 
+    @management_app.get(
+        "/gadgets", openapi_extra={**route_category(RouteCategory.MANAGEMENT), "x-litellm-admin-mcp": True}
+    )
+    async def gadgets() -> dict[str, str]:
+        return {}
+
     with TestClient(management_app, base_url="http://localhost:4000") as client:
         response: Final = client.post(
             "/admin/mcp",
@@ -457,7 +465,7 @@ def test_hosted_server_lists_the_connector_tools_unless_told_to_list_all(
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
         )
     assert response.status_code == 200, response.text
-    assert {tool["name"] for tool in response.json()["result"]["tools"]} & {"list_keys", "widgets"} == listed
+    assert {tool["name"] for tool in response.json()["result"]["tools"]} & {"list_keys", "widgets", "gadgets"} == listed
 
 
 def _hosted_tool_names(app: FastAPI, credential: str) -> set[str]:
