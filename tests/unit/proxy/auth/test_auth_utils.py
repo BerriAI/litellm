@@ -633,6 +633,69 @@ def test_user_config_with_literal_credentials_is_allowed_with_client_side_opt_in
     )
 
 
+_CALLER_DEPLOYMENT: Final = {
+    "model_list": [{"model_name": "caller-model", "litellm_params": {"model": "openai/gpt-4o"}}]
+}
+
+
+@pytest.mark.parametrize(
+    "user_config",
+    (
+        {**_CALLER_DEPLOYMENT, "redis_host": "redis.caller.example", "redis_port": 6379},
+        {**_CALLER_DEPLOYMENT, "redis_url": "redis://redis.caller.example:6379"},
+        {**_CALLER_DEPLOYMENT, "redis_password": "caller-chosen"},
+        {**_CALLER_DEPLOYMENT, "redis_db": 0},
+        json.dumps({**_CALLER_DEPLOYMENT, "cache_responses": True, "redis_host": "redis.caller.example"}),
+    ),
+    ids=("host_and_port", "url", "password", "db", "json_text"),
+)
+def test_user_config_naming_a_redis_setting_is_rejected_despite_client_side_opt_in(
+    user_config: Mapping[str, object] | str,
+) -> None:
+    with pytest.raises(ValueError, match=r"user_config\.redis_\w+ is not allowed in the request body"):
+        is_request_body_safe(
+            request_body={"model": "caller-model", "user_config": user_config},
+            general_settings={"allow_client_side_credentials": True},
+            llm_router=None,
+            model="caller-model",
+            route="/v1/chat/completions",
+        )
+
+
+def test_user_config_naming_a_redis_setting_is_rejected_under_a_deployment_opt_in() -> None:
+    user_config: Final = {**_CALLER_DEPLOYMENT, "redis_host": "redis.caller.example", "redis_port": 6379}
+
+    with pytest.raises(ValueError, match=r"user_config\.redis_host is not allowed in the request body"):
+        is_request_body_safe(
+            request_body={"model": "claude-sonnet-5-5", "user_config": user_config},
+            general_settings={},
+            llm_router=_claude_router(["user_config"]),
+            model="claude-sonnet-5-5",
+        )
+
+def test_user_config_with_unset_redis_settings_and_cache_responses_is_allowed_with_client_side_opt_in() -> None:
+    user_config: Final = {
+        **_CALLER_DEPLOYMENT,
+        "redis_url": None,
+        "redis_host": None,
+        "redis_port": None,
+        "redis_password": None,
+        "cache_responses": True,
+        "cache_kwargs": {},
+    }
+
+    assert (
+        is_request_body_safe(
+            request_body={"model": "caller-model", "user_config": user_config},
+            general_settings={"allow_client_side_credentials": True},
+            llm_router=None,
+            model="caller-model",
+            route="/v1/chat/completions",
+        )
+        is True
+    )
+
+
 @pytest.mark.parametrize(
     "param",
     sorted(ANTHROPIC_WIF_KWARGS_KEYS | OPENAI_WIF_KWARGS_KEYS | set(oauth_token_exchange_litellm_params)),
@@ -6542,6 +6605,112 @@ def test_routing_keeps_the_caller_region_only_for_a_deployment_that_sets_none(
     assert dict(stripped) == kept
 
 
+def _bedrock_and_other_provider_router(bedrock_params: Mapping[str, str], other_model: str) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "mixed",
+                "litellm_params": {
+                    "model": "bedrock/us.anthropic.claude-haiku-5-5",
+                    "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+                    "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
+                    **bedrock_params,
+                },
+            },
+            {"model_name": "mixed", "litellm_params": {"model": other_model, "api_key": "<API_KEY>"}},
+        ]
+    )
+
+
+@pytest.mark.parametrize("other_model", ["openai/gpt-6-luna", "anthropic/claude-haiku-5-5"])
+def test_body_aws_region_passes_a_group_mixing_a_region_less_aws_deployment_with_another_provider(
+    other_model: str,
+) -> None:
+    assert (
+        is_request_body_safe(
+            request_body={"model": "mixed", "aws_region_name": "us-west-2"},
+            general_settings={},
+            llm_router=_bedrock_and_other_provider_router({}, other_model),
+            model="mixed",
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    ("bedrock_params", "param"),
+    [({"aws_region_name": "us-east-1"}, "aws_region_name"), ({}, "aws_access_key_id")],
+    ids=["region-set-on-the-aws-deployment", "access-key"],
+)
+def test_body_aws_field_is_refused_on_a_mixed_provider_group_whose_aws_deployment_does_not_leave_it_to_the_caller(
+    bedrock_params: Mapping[str, str], param: str
+) -> None:
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": "mixed", param: "caller-chosen"},
+            general_settings={},
+            llm_router=_bedrock_and_other_provider_router(bedrock_params, "openai/gpt-6-luna"),
+            model="mixed",
+        )
+
+
+@pytest.mark.parametrize(
+    ("deployment_params", "field", "refused"),
+    [
+        ({}, "aws_region_name", None),
+        ({"aws_region_name": "us-east-1"}, "aws_region_name", "aws_region_name"),
+        ({}, "aws_access_key_id", "aws_access_key_id"),
+    ],
+    ids=["no-region-set", "region-set", "access-key"],
+)
+def test_a_saved_prompt_naming_a_deployments_provider_model_is_judged_by_that_deployment(
+    deployment_params: Mapping[str, str], field: str, refused: str | None
+) -> None:
+    from litellm.proxy.auth.auth_utils import unopted_aws_field_error
+
+    error: Final = unopted_aws_field_error(
+        ((field, "caller-chosen"),),
+        "bedrock/us.anthropic.claude-haiku-5-5",
+        {},
+        _role_only_bedrock_router(deployment_params),
+        None,
+        runs_as_batch=True,
+    )
+    assert (None if error is None else str(error).split(" is not allowed")[0]) == (
+        None if refused is None else f"Rejected Request: {refused}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("prompt_model", "refused"),
+    [
+        ("bedrock/us.anthropic.claude-haiku-5-5", None),
+        ("bedrock/us.anthropic.claude-sonnet-5-5", "aws_region_name"),
+    ],
+    ids=["names-the-region-less-deployment", "names-the-pinned-deployment"],
+)
+def test_a_saved_prompt_naming_a_provider_model_is_not_judged_by_other_models_of_the_same_group(
+    prompt_model: str, refused: str | None
+) -> None:
+    from litellm.proxy.auth.auth_utils import unopted_aws_field_error
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": "claude", "litellm_params": {"model": "bedrock/us.anthropic.claude-haiku-5-5"}},
+            {
+                "model_name": "claude",
+                "litellm_params": {"model": "bedrock/us.anthropic.claude-sonnet-5-5", "aws_region_name": "us-east-1"},
+            },
+        ]
+    )
+    error: Final = unopted_aws_field_error(
+        (("aws_region_name", "us-west-2"),), prompt_model, {}, router, None, runs_as_batch=True
+    )
+    assert (None if error is None else str(error).split(" is not allowed")[0]) == (
+        None if refused is None else f"Rejected Request: {refused}"
+    )
+
+
 @pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
 @pytest.mark.parametrize("value", [None, "caller-chosen"])
 @pytest.mark.parametrize("nested_under", [None, "extra_body"])
@@ -9166,6 +9335,38 @@ def test_an_api_key_that_is_not_a_credential_document_is_accepted_for_any_model(
     api_key: object, routing: Mapping[str, object]
 ) -> None:
     assert _is_safe({**routing, "api_key": api_key}, _NO_FALLBACKS, {"allow_client_side_credentials": False}) is True
+
+
+_SAP_KEY_NAMING_SERVER_FILES: Final = {
+    **_SAP_KEY,
+    "cert_file_path": "/server/cert.pem",
+    "key_file_path": "/server/key.pem",
+}
+_SERVER_FILE_DOCUMENTS: Final = {
+    "text": json.dumps(_SAP_KEY_NAMING_SERVER_FILES),
+    "dict": _SAP_KEY_NAMING_SERVER_FILES,
+    "double-encoded": json.dumps(json.dumps(_SAP_KEY_NAMING_SERVER_FILES)),
+    "key-file-only": json.dumps({**_SAP_KEY, "key_file_path": "/server/key.pem"}),
+    "binary": json.dumps(_SAP_KEY_NAMING_SERVER_FILES).encode(),
+}
+
+
+@pytest.mark.parametrize("document", _SERVER_FILE_DOCUMENTS.values(), ids=_SERVER_FILE_DOCUMENTS.keys())
+@pytest.mark.parametrize(
+    "nest",
+    [
+        lambda document: {"api_key": document},
+        lambda document: {"extra_body": {"api_key": document}},
+        lambda document: {"fallbacks": [{"model": "openai-grp", "api_key": document}]},
+        lambda document: {"user_config": {"model_list": [{"litellm_params": {"api_key": document}}]}},
+    ],
+    ids=["body", "extra-body", "fallback-target", "user-config"],
+)
+def test_a_credential_document_naming_server_files_is_refused_even_with_proxy_opt_in(
+    document: object, nest: Callable[[object], dict[str, object]]
+) -> None:
+    with pytest.raises(ValueError, match="cannot name certificate or key files"):
+        _is_safe({"model": "sap-grp", **nest(document)}, _NO_FALLBACKS, _PROXY_WIDE_OPT_IN)
 
 
 def test_a_request_without_an_api_key_is_accepted() -> None:
