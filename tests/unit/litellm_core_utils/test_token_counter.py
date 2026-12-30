@@ -37,6 +37,8 @@ from litellm import token_counter as token_counter_old
 from litellm.constants import (
     DEFAULT_IMAGE_HEIGHT,
     DEFAULT_IMAGE_WIDTH,
+    GEMINI_HIGH_PDF_PAGE_TOKENS,
+    GEMINI_PDF_PAGE_TOKENS,
     HUGGINGFACE_TOKENIZER_LOAD_RETRY_SECONDS,
     PDF_MAX_XOBJECT_DRAWS_PER_PAGE,
     TOKEN_COUNTER_MAX_CONCURRENT_COUNTS,
@@ -58,6 +60,7 @@ from litellm.litellm_core_utils.token_counter import (
     _resolve_exact_count,
     _stated_capability,
     calculate_img_tokens,
+    count_pdf_file_tokens,
     deployment_input_tokens,
     estimate_image_tokens,
     estimate_media_block_tokens,
@@ -4035,6 +4038,20 @@ def test_a_file_parts_detail_raises_gemini_3_pdf_pages_to_the_high_rate_and_neve
     assert _pdf_cost("google/gemini-3.8-flash", two_pages, asking) == 2 * page_tokens
     assert _pdf_cost("vertex_ai/gemini-2.5-flash", two_pages, asking) == 2 * 258
     assert _pdf_cost("my-private-model", two_pages, asking) == _pdf_cost("my-private-model", two_pages, _as_pdf_file)
+
+
+@pytest.mark.parametrize(
+    ("detail", "page_tokens"),
+    [("high", GEMINI_HIGH_PDF_PAGE_TOKENS), ("low", GEMINI_PDF_PAGE_TOKENS), (None, GEMINI_PDF_PAGE_TOKENS)],
+)
+def test_a_held_responses_pdfs_detail_raises_its_gemini_3_pages_like_a_chat_file(detail: str | None, page_tokens: int):
+    two_pages: Final = _pdf_base64((_REVENUE_LINE, _HEADCOUNT_LINE))
+    file_value: Final = {
+        "file_data": "data:application/pdf;base64," + two_pages,
+        **({"detail": detail} if detail is not None else {}),
+    }
+
+    assert count_pdf_file_tokens("gemini/gemini-3.8-flash", file_value) == 2 * page_tokens
 
 
 _BEDROCK_DEEPSEEK_R1_MODELS: Final = ("bedrock/us.deepseek.r1-v1:0", "bedrock/converse/deepseek.r1-v1:0")

@@ -3403,8 +3403,9 @@ def count_pdf_file_tokens(
     count_function: Final = _get_count_function(model, custom_tokenizer)
     filename: Final = file_value.get("filename")
     file_data: Final = file_value.get("file_data")
+    pdf_pricing: Final = _file_pdf_pricing(pdf_page_pricing(model), gemini_file_detail(file_value))
     pdf_tokens: Final = (
-        _count_inline_pdf_tokens(file_data, count_function, pdf_page_pricing(model), media_models)
+        _count_inline_pdf_tokens(file_data, count_function, pdf_pricing, media_models)
         if isinstance(file_data, str)
         else None
     )
