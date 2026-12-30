@@ -16,7 +16,7 @@ from cachetools import TTLCache
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
 from pydantic import JsonValue, TypeAdapter
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, QueryParams
 from starlette.responses import JSONResponse
 from starlette.routing import Mount
 from starlette.types import Receive, Scope, Send
@@ -224,6 +224,7 @@ async def get_admin_mcp_permissions(
     *,
     scoped: bool = False,
     org_admin: bool = False,
+    connector_names: bool = True,
 ) -> AdminMCPPermissions:
     app: Final = _scope_app(request.scope)
     if isinstance(app, FastAPI):
@@ -231,8 +232,12 @@ async def get_admin_mcp_permissions(
     routes: Final = dict(_admin_routes(app))
     operations: Final = _operations(routes)
     native: Final = {(operation.method, operation.path): operation for operation in operations.values()}
+    # The hosted server lists its own names only: a connector name can match a hosted tool on another route
+    aliases: Final = connector_names and QueryParams(request.url.query).get("mcp_names") != "native"
     connector: Final = tuple(
-        replace(native[target], name=name) for name, target in CONNECTOR_TOOL_ROUTES.items() if target in native
+        replace(native[target], name=name)
+        for name, target in (CONNECTOR_TOOL_ROUTES.items() if aliases else ())
+        if target in native
     )
     usable: Final = tuple(
         operation
@@ -361,7 +366,7 @@ async def _authorize_hosted_caller(
             )
         )
         permissions: Final = await get_admin_mcp_permissions(
-            auth, request, tool, path, scoped=tool is None, org_admin=is_org_admin
+            auth, request, tool, path, scoped=tool is None, org_admin=is_org_admin, connector_names=False
         )
         if tool is not None and permissions.action_allowed is not True:
             raise AdminError("This credential cannot access this operation.", 403)
@@ -669,7 +674,12 @@ async def admin_mcp_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             reset: Final = invoked.set("")
             try:
                 response: Final = await client.get(
-                    "/user/info", params={"admin_mcp": "true", **({"mcp_tool": tool, "mcp_path": path} if tool else {})}
+                    "/user/info",
+                    params={
+                        "admin_mcp": "true",
+                        "mcp_names": "native",
+                        **({"mcp_tool": tool, "mcp_path": path} if tool else {}),
+                    },
                 )
             finally:
                 invoked.reset(reset)
