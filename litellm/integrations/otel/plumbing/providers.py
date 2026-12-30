@@ -1,6 +1,5 @@
 """Provider / exporter factory + the Baggage span processor."""
 
-import itertools
 import json
 import queue
 import threading
@@ -8,7 +7,9 @@ import time
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from hashlib import sha256
+from itertools import chain, starmap
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
@@ -84,6 +85,7 @@ from litellm.integrations.otel.plumbing.context import (
     ending_span_masked_observations,
     exporting_request_destinations,
     request_destinations,
+    request_disabled_backends,
     request_disables,
     request_metadata,
     request_traces_excluded,
@@ -1027,6 +1029,14 @@ def _for_destination(
     return _SpanView(source, resource, kept, events, status, parent=source.parent)
 
 
+@dataclass(frozen=True, slots=True)
+class _OperatorExporter:
+    sink: _SinkKey
+    scope: "OtelSpanScope"
+    opt_out_names: frozenset[str]
+    excluded_db_systems: frozenset[str]
+
+
 class TenantFanOutSpanProcessor(SpanProcessor):
     """Export every finished span to each destination this request resolved.
 
@@ -1056,9 +1066,9 @@ class TenantFanOutSpanProcessor(SpanProcessor):
         langfuse_mapped: bool = True,
         *,
         operator_datastore_sinks: "Mapping[str, Mapping[_SinkKey, OtelSpanScope]]" = MappingProxyType({}),
-        generic_sinks: frozenset[_SinkKey] = frozenset(),
+        operator_exporters: tuple[_OperatorExporter, ...] = (),
     ) -> None:
-        self._generic_sinks: Final = generic_sinks
+        self._operator_exporters: Final = operator_exporters
         self._operator_sinks: Final = operator_sinks
         self._operator_datastore_sinks: Final = operator_datastore_sinks
         self._langfuse_mapped: Final = langfuse_mapped
@@ -1269,15 +1279,21 @@ class TenantFanOutSpanProcessor(SpanProcessor):
         names the operator's own project would otherwise have every span written
         there twice, once by the operator's exporter and once by the fan-out. The
         operator's exporter may itself be narrowed to the model calls, in which case
-        the rest of the tree is still the fan-out's to deliver, and so is the whole
-        tree when the request turned off the only exporter writing there.
+        the rest of the tree is still the fan-out's to deliver. A request that turned
+        backends off is judged by the exporters it left on.
         """
         sink: Final = _sink_key(destination.endpoint, destination.headers)
         if destination.callback_name in suppressed or sink is None:
             return False
-        if sink in self._generic_sinks and request_disables(GENERIC_OTEL_NAMES):
-            return False
         system: Final = ending_datastore_for(span.context) if self._operator_datastore_sinks else None
+        if request_disabled_backends():
+            return any(
+                exporter.sink == sink
+                and _in_scope(span, exporter.scope)
+                and system not in exporter.excluded_db_systems
+                and not request_disables(exporter.opt_out_names)
+                for exporter in self._operator_exporters
+            )
         sinks: Final = (
             self._operator_datastore_sinks.get(system, self._operator_sinks) if system else self._operator_sinks
         )
@@ -1984,9 +2000,12 @@ class _RequestExclusionSampler(Sampler):
 
 
 class _OperatorTracerProvider(TracerProvider):
-    def __init__(self, config: OpenTelemetryV2Config, excluded_db_systems: frozenset[str]) -> None:
+    def __init__(
+        self, config: OpenTelemetryV2Config, excluded_db_systems: frozenset[str], callback_name: str | None
+    ) -> None:
         super().__init__(resource=build_resource(config))
         self.excluded_db_systems: Final = excluded_db_systems
+        self.callback_name: Final = callback_name
 
 
 def build_tracer_provider(
@@ -2035,7 +2054,7 @@ def build_tracer_provider(
         else frozenset()
     )
     provider: Final = (
-        _OperatorTracerProvider(config, excluded_db_systems)
+        _OperatorTracerProvider(config, excluded_db_systems, callback_name)
         if tenant_overrides and exporter is None
         else TracerProvider(resource=build_resource(config))
     )
@@ -2137,7 +2156,7 @@ def attach_tenant_fan_out(
                 default_capture=_operator_capture_mode(operator_configs),
                 default_capture_by_backend=MappingProxyType(dict(_owned_capture_modes(operator_configs))),
                 langfuse_mapped=any(_maps_langfuse(config) for config in operator_configs[:1]),
-                generic_sinks=_generic_sinks(operator_configs),
+                operator_exporters=tuple(chain.from_iterable(starmap(_operator_exporters, operators))),
             )
         )
 
@@ -2222,16 +2241,18 @@ def operator_sink_scopes(*configs: OpenTelemetryV2Config) -> 'Mapping[_SinkKey, 
     return MappingProxyType({key: _widest(scope for other, scope in scoped if other == key) for key, _ in scoped})
 
 
-def _generic_sinks(configs: Iterable[OpenTelemetryV2Config]) -> frozenset[_SinkKey]:
-    """The accounts only the operator's ``OTEL_*`` exporters write to."""
-    specs: Final = tuple(itertools.chain.from_iterable(config.exporters for config in configs))
-    written: Final = tuple(
-        (spec.owner, _sink_key(spec.endpoint, parse_headers(spec.headers)))
-        for spec in specs
-        if _exports_to_the_wire(spec)
-    )
-    owned: Final = frozenset(sink for owner, sink in written if owner is not None)
-    return frozenset(sink for owner, sink in written if owner is None and sink is not None) - owned
+def _operator_exporters(source: TracerProvider, config: OpenTelemetryV2Config) -> Iterator[_OperatorExporter]:
+    """The exporters ``source`` was built with that write to a fixed account."""
+    operator: Final = source if isinstance(source, _OperatorTracerProvider) else None
+    for spec in config.exporters:
+        sink = _sink_key(spec.endpoint, parse_headers(spec.headers))
+        if sink is not None and _exports_to_the_wire(spec):
+            yield _OperatorExporter(
+                sink=sink,
+                scope=_operator_scope(config, spec),
+                opt_out_names=opt_out_names(config, operator.callback_name if operator else None, spec.owner),
+                excluded_db_systems=operator.excluded_db_systems if operator else frozenset(),
+            )
 
 
 def _operator_scope(config: OpenTelemetryV2Config, spec: ExporterSpec) -> "OtelSpanScope":
