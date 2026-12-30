@@ -1,8 +1,8 @@
 """Create the first proxy admin on a proxy that runs with `general_settings.disable_master_key`.
 
 While no proxy admin exists, startup prints a one-time setup token to stderr. The token is kept encrypted with the
-salt key in `LiteLLM_Config`, so every worker and pod prints the same one, and it stops working once it is used or
-an admin exists. The claim waits for a database lock that startup only tries, so one claim creates one admin and a
+salt key in `LiteLLM_Config`, so every pod and restart prints the same one. It works once, and never while an admin
+exists. The claim waits for a database lock that startup only tries, so one claim creates one admin and a
 held lock never stops a pod from starting.
 """
 
@@ -76,7 +76,7 @@ def _banner(token: str) -> str:
     return (
         f"\n{rule}\n"
         "The master key is disabled and this proxy has no proxy admin yet. Create the first one with this\n"
-        "one-time setup token. It stops working once it is used or a proxy admin exists.\n\n"
+        "one-time setup token. It works once, and never while a proxy admin exists.\n\n"
         f"    curl -X POST <proxy url>{FIRST_ADMIN_ROUTE} -H 'Content-Type: application/json' -d '{body}'\n\n"
         "On a split deployment, send it to the backend that serves the Admin UI, not the gateway.\n"
         f"{rule}\n"
@@ -168,8 +168,8 @@ async def create_first_admin(data: FirstAdminRequest) -> FirstAdminResponse:
     """
     Create the first proxy admin and its key with the one-time setup token the proxy prints at startup.
 
-    Answers only when `general_settings.disable_master_key` is on. The token works once, and stops working as soon
-    as any proxy admin exists. Leave out `user_id` to get a generated one.
+    Answers only when `general_settings.disable_master_key` is on. The token works once, and never while any
+    proxy admin exists. Leave out `user_id` to get a generated one.
     """
     from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
 
