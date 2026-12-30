@@ -2091,9 +2091,12 @@ class TestListPassthroughIdsFromDb:
         route = f"/openai_passthrough/v1/models{cut}\\..\\{listed}"
         assert is_passthrough_list_route("openai", "GET", route) is True
 
+    @pytest.mark.parametrize("spelling", ["models%252F..;x%252F{listed}", "models/..;x%252f{listed}"])
     @pytest.mark.parametrize("listed", ["files", "batches"])
-    def test_is_passthrough_list_route_reads_a_dot_segment_with_path_parameters_as_the_provider_does(self, listed):
-        route = f"/openai_passthrough/v1/models%252F..;x%252F{listed}"
+    def test_is_passthrough_list_route_reads_a_dot_segment_with_path_parameters_as_the_provider_does(
+        self, spelling, listed
+    ):
+        route = "/openai_passthrough/v1/" + spelling.format(listed=listed)
         assert is_passthrough_list_route("openai", "GET", route) is True
 
     def test_is_passthrough_list_route_refuses_a_route_that_never_finishes_decoding(self):
