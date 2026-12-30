@@ -200,14 +200,14 @@ def credentials_param_fields(value: object) -> Mapping[str, object]:
     return _CREDENTIALS_PARAM_FIELDS.validate_python(value) if isinstance(value, Mapping) else MappingProxyType({})
 
 
-def _carries_a_secret(credentials: object) -> bool:
+def credentials_param_carries_secret(credentials: object) -> bool:
     fields: Final = credentials_param_fields(credentials)
     return any(not is_blank_credential(fields.get(secret)) for secret in CREDENTIALS_PARAM_SECRETS)
 
 
 def _caller_brings_credential(request: Mapping[str, object]) -> bool:
     return any(not is_blank_credential(request.get(key)) for key in _CALLER_CREDENTIAL_PARAMS) or any(
-        _carries_a_secret(request.get(key)) for key in _CREDENTIALS_PARAMS
+        credentials_param_carries_secret(request.get(key)) for key in _CREDENTIALS_PARAMS
     )
 
 
@@ -216,7 +216,7 @@ def _credentials_blocks(params: Mapping[str, object]) -> tuple[Mapping[str, obje
 
 
 def _is_url_only(fields: Mapping[str, object]) -> bool:
-    return not is_blank_credential(fields.get("url")) and not _carries_a_secret(fields)
+    return not is_blank_credential(fields.get("url")) and not credentials_param_carries_secret(fields)
 
 
 def _first_set(fields: Mapping[str, object], *names: str) -> object:
@@ -228,7 +228,7 @@ def _with_block_secrets_lifted(
 ) -> dict[str, object]:  # mutable-ok: the attempt's own copy of the deployment params
     kept: Final = {key: value for key, value in deployment_params.items() if key not in _CREDENTIALS_PARAMS}
     block: Final = next(
-        (fields for fields in _credentials_blocks(deployment_params) if _carries_a_secret(fields)), None
+        (fields for fields in _credentials_blocks(deployment_params) if credentials_param_carries_secret(fields)), None
     )
     if block is None:
         return kept
@@ -454,9 +454,9 @@ def _holds_token(fields: Mapping[str, object]) -> bool:
     return any(not is_blank_credential(fields.get(token)) for token in _CREDENTIALS_PARAM_TOKENS)
 
 
-def sends_watsonx_deployment_token_to_request_endpoint(
+def watsonx_endpoint_refusal(
     litellm_params: Mapping[str, object], request_kwargs: Mapping[str, object]
-) -> bool:
+) -> BadRequestError | None:
     from litellm.litellm_core_utils.get_llm_provider_logic import declared_provider
 
     model: Final = litellm_params.get("model")
@@ -464,32 +464,39 @@ def sends_watsonx_deployment_token_to_request_endpoint(
     if declared_provider(
         model if isinstance(model, str) else None, provider if isinstance(provider, str) else None
     ) not in _WATSONX_PROVIDERS or _caller_brings_credential(request_kwargs):
-        return False
+        return None
     stored: Final = _named_credential_values(request_kwargs, (litellm_params,))
     own: Final = _own_watsonx_endpoints(litellm_params, stored)
     blocks: Final = (*_credentials_blocks(litellm_params), *_credentials_blocks(stored))
-    token_blocks: Final = tuple(fields for fields in blocks if _holds_token(fields))
-    token_follows_any_endpoint: Final = any(
+    uses_token: Final = any(
         configures_credential(key, request_kwargs, litellm_params) for key in _DEPLOYMENT_CREDENTIALS_A_CALLER_REPLACES
-    ) or any(is_blank_credential(fields.get("url")) for fields in token_blocks)
-    requested: Final = (
-        _any_endpoints(request_kwargs) if token_follows_any_endpoint else _block_endpoints(request_kwargs)
-    )
-    return (token_follows_any_endpoint or bool(token_blocks)) and any(
-        _names_other_watsonx_endpoint(litellm_params, own, key, endpoint) for key, endpoint in requested
-    )
-
-
-def watsonx_request_endpoint_error() -> BadRequestError:
-    return BadRequestError(
-        message=(
-            "This watsonx deployment uses its own token or zen_api_key, so a call to an api_base, base_url, or "
-            "watsonx_credentials url other than the deployment's own must bring its own api_key, token, or "
-            "zen_api_key."
-        ),
-        llm_provider=LlmProviders.WATSONX.value,
-        model=None,
-    )
+    ) or any(_holds_token(fields) and is_blank_credential(fields.get("url")) for fields in blocks)
+    if uses_token and any(
+        _names_other_watsonx_endpoint(litellm_params, own, key, endpoint)
+        for key, endpoint in _any_endpoints(request_kwargs)
+    ):
+        return BadRequestError(
+            message=(
+                "This watsonx deployment uses its own token or zen_api_key, so a call to an api_base, base_url, or "
+                "watsonx_credentials url other than the deployment's own must bring its own api_key, token, or "
+                "zen_api_key."
+            ),
+            llm_provider=LlmProviders.WATSONX.value,
+            model=None,
+        )
+    if any(
+        _names_other_watsonx_endpoint(litellm_params, own, key, endpoint)
+        for key, endpoint in _block_endpoints(request_kwargs)
+    ):
+        return BadRequestError(
+            message=(
+                "A watsonx_credentials url other than the deployment's own must come with the call's own api_key, "
+                "token, or zen_api_key in the same request."
+            ),
+            llm_provider=LlmProviders.WATSONX.value,
+            model=None,
+        )
+    return None
 
 
 def get_dynamic_litellm_params(litellm_params: dict, request_kwargs: Mapping[str, object]) -> dict[str, object]:
@@ -546,8 +553,9 @@ def get_dynamic_litellm_params(litellm_params: dict, request_kwargs: Mapping[str
             llm_provider=LlmProviders.GIGACHAT.value,
             model=None,
         )
-    if sends_watsonx_deployment_token_to_request_endpoint(app_params, request_kwargs):
-        raise watsonx_request_endpoint_error()
+    watsonx_refusal: Final = watsonx_endpoint_refusal(app_params, request_kwargs)
+    if watsonx_refusal is not None:
+        raise watsonx_refusal
 
     # update litellm_params with clientside credentials
     for key in clientside_credential_keys:

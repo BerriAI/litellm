@@ -9,6 +9,7 @@ import respx
 
 import litellm
 from litellm.llms.watsonx.common_utils import generate_iam_token, iam_token_cache
+from litellm.types.router import RouterRateLimitError
 from litellm.types.utils import CredentialItem
 
 
@@ -830,7 +831,72 @@ def test_a_url_only_caller_block_naming_another_endpoint_needs_the_callers_own_c
     routes: Final = _router_with_stored_credentials(monkeypatch, respx_mock)
     monkeypatch.setenv("WATSONX_TOKEN", "host-token")
 
-    with pytest.raises(litellm.BadRequestError, match="must bring its own api_key, token, or zen_api_key"):
+    with pytest.raises(litellm.BadRequestError, match="must come with the call's own api_key, token, or zen_api_key"):
         _call_through_router(route, deployment_params, {"watsonx_credentials": {"url": "https://caller.example"}})
 
     assert routes["caller.example"].call_count == 0
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("route", ("chat", "embedding", "rerank"))
+@pytest.mark.parametrize(
+    ("deployment_params", "env"),
+    (({**_HOST_BASE, "api_key": "deploy-apikey"}, {}), (_HOST_BASE, {"WATSONX_APIKEY": "host-apikey"})),
+    ids=("deployment api key", "host key"),
+)
+def test_a_url_only_caller_block_naming_another_endpoint_is_refused_on_any_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    route: str,
+    deployment_params: dict[str, object],
+    env: dict[str, str],
+):
+    routes: Final = _router_with_stored_credentials(monkeypatch, respx_mock)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    with pytest.raises(litellm.BadRequestError, match="must come with the call's own api_key, token, or zen_api_key"):
+        _call_through_router(route, deployment_params, {"watsonx_credentials": {"url": "https://caller.example"}})
+    _call_through_router(route, deployment_params, {"watsonx_credentials": {"url": "https://wx.example"}})
+
+    assert routes["caller.example"].call_count == 0
+    assert routes["wx.example"].calls.last.request.headers["authorization"].startswith("Bearer iam-for-")
+
+
+def _rejects_the_deployments_token(request: httpx.Request) -> httpx.Response:
+    if "bad-deploy" in request.headers["authorization"]:
+        return httpx.Response(401, json={"errors": [{"code": "authentication_token_not_valid", "message": "bad"}]})
+    return httpx.Response(200, json=_EMBEDDING_RESPONSE)
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_a_url_only_caller_block_still_cools_down_a_deployment_whose_own_token_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    _use_watsonx_env(monkeypatch, {})
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    served: Final = respx_mock.route(host="wx.example").mock(side_effect=_rejects_the_deployments_token)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "wx",
+                "litellm_params": {
+                    "model": "watsonx/ibm/slate-30m-english-rtrvr",
+                    "watsonx_credentials": {"url": "https://wx.example", "token": f"bad-deploy-token-{n}"},
+                },
+            }
+            for n in (1, 2)
+        ],
+        allowed_fails=1,
+        cooldown_time=300,
+        num_retries=0,
+    )
+
+    for _ in range(4):
+        with pytest.raises(litellm.AuthenticationError):
+            router.embedding(model="wx", input="hi", watsonx_credentials={"url": "https://wx.example"})
+    calls_before: Final = served.call_count
+    with pytest.raises(RouterRateLimitError):
+        router.embedding(model="wx", input="hi", watsonx_credentials={"url": "https://wx.example"})
+
+    assert served.call_count == calls_before

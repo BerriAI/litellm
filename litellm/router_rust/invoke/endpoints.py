@@ -35,8 +35,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     UPSTREAM_BOUND_PARAMS,
     aws_identity_fields_a_caller_key_pair_clears,
     blank_request_credentials_over_configured,
-    sends_watsonx_deployment_token_to_request_endpoint,
-    watsonx_request_endpoint_error,
+    watsonx_endpoint_refusal,
     without_credentials_the_caller_replaced,
 )
 from litellm.litellm_core_utils.core_helpers import (
@@ -1037,8 +1036,9 @@ def _deployment_params(
     plan: Plan, deployment: Mapping[str, object], request: Mapping[str, object]
 ) -> dict[str, object]:  # mutable-ok: the attempt's own copy of the deployment params
     litellm_params: Final = as_dict(deployment.get("litellm_params"))
-    if sends_watsonx_deployment_token_to_request_endpoint(litellm_params, request):
-        raise watsonx_request_endpoint_error()
+    watsonx_refusal: Final = watsonx_endpoint_refusal(litellm_params, request)
+    if watsonx_refusal is not None:
+        raise watsonx_refusal
     params: Final = without_credentials_the_caller_replaced(litellm_params, request)
     return as_dict(store_search_params(params)) if plan.host_op in _VECTOR_STORE_SEARCH_OPS else params
 
