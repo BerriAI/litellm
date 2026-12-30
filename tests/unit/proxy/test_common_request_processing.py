@@ -15153,7 +15153,7 @@ class TestApplyStreamUsageTracking:
 
         assert data["stream_options"] == top_level_stream_options
 
-    @pytest.mark.parametrize("malformed", [False, "off", 3, ["include_usage"]])
+    @pytest.mark.parametrize("malformed", [False, "off", 3, ["include_usage"], {"include_usage": "false"}])
     def test_a_malformed_extra_body_stream_options_reaches_the_provider_as_sent(self, malformed: object):
         data: Final = {"stream": True, "extra_body": {"stream_options": malformed}}
 

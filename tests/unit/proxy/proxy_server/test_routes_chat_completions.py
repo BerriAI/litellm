@@ -202,9 +202,15 @@ class _BilledTokensLogger(CustomLogger):
         ),
     ],
 )
-async def test_a_chat_stream_whose_extra_body_turns_usage_off_still_bills_the_usage_the_provider_reports(
-    app, auth_as, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, stream_fields: dict[str, object]
-) -> None:
+async def _stream_through_the_proxy(
+    app,
+    auth_as,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    general_settings: Mapping[str, object],
+    stream_fields: Mapping[str, object],
+    logger: _BilledTokensLogger,
+) -> tuple[list[dict[str, object]], Mapping[str, object], tuple[object, object]]:
     sent: Final = SimpleQueue[Mapping[str, object]]()
     respx_mock.post(f"{_USAGE_API_BASE}/chat/completions").mock(side_effect=_provider_stream(sent))
     router: Final = Router(
@@ -215,14 +221,13 @@ async def test_a_chat_stream_whose_extra_body_turns_usage_off_still_bills_the_us
             }
         ]
     )
-    logger: Final = _BilledTokensLogger()
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "callbacks", [logger])
     for name, value in (
         ("llm_router", router),
         ("llm_model_list", router.registry().all()),
         ("prisma_client", None),
-        ("general_settings", {}),
+        ("general_settings", dict(general_settings)),
         ("user_model", None),
     ):
         monkeypatch.setattr(proxy_server, name, value)
@@ -237,11 +242,67 @@ async def test_a_chat_stream_whose_extra_body_turns_usage_off_still_bills_the_us
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy") as proxy:
             response: Final = await proxy.post("/v1/chat/completions", json=payload)
     await asyncio.wait_for(logger.logged.wait(), timeout=5)
+    logger.logged.clear()
 
+    assert response.status_code == 200
     frames: Final = [
         json.loads(line.removeprefix("data: ")) for line in response.text.splitlines() if line.startswith("data: {")
     ]
-    assert response.status_code == 200
-    assert sent.get_nowait()["stream_options"] == {"include_usage": True}
-    assert logger.billed.get_nowait() == (_PROVIDER_USAGE["prompt_tokens"], _PROVIDER_USAGE["completion_tokens"])
+    return frames, sent.get_nowait(), logger.billed.get_nowait()
+
+
+@pytest.mark.parametrize(
+    "stream_fields",
+    [
+        pytest.param({"extra_body": {"stream_options": {"include_usage": False}}}, id="extra-body-turns-usage-off"),
+        pytest.param({"extra_body": {"stream_options": None}}, id="extra-body-nulls-stream-options"),
+        pytest.param(
+            {"stream_options": {"include_usage": True}, "extra_body": {"stream_options": {"include_usage": False}}},
+            id="extra-body-overrides-top-level-usage-request",
+        ),
+    ],
+)
+async def test_a_chat_stream_whose_extra_body_turns_usage_off_still_bills_the_usage_the_provider_reports(
+    app, auth_as, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, stream_fields: dict[str, object]
+) -> None:
+    frames, sent, billed = await _stream_through_the_proxy(
+        app, auth_as, monkeypatch, respx_mock, {}, stream_fields, _BilledTokensLogger()
+    )
+
+    assert sent["stream_options"] == {"include_usage": True}
+    assert billed == (_PROVIDER_USAGE["prompt_tokens"], _PROVIDER_USAGE["completion_tokens"])
     assert [frame["usage"] for frame in frames if frame.get("usage")] == []
+
+
+def _usage_frame_choice_counts(frames: list[dict[str, object]]) -> list[object]:
+    return [len(frame["choices"]) for frame in frames if frame.get("usage") and isinstance(frame["choices"], list)]
+
+
+@pytest.mark.parametrize(
+    "extra_body_stream_options",
+    [pytest.param({"include_usage": False}, id="usage-off"), pytest.param(None, id="null")],
+)
+async def test_a_proxy_that_always_includes_stream_usage_keeps_the_usage_chunk_shape_when_extra_body_sets_stream_options(
+    app,
+    auth_as,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    extra_body_stream_options: dict[str, object] | None,
+) -> None:
+    always_include: Final = {"always_include_stream_usage": True}
+    logger: Final = _BilledTokensLogger()
+    without_extra_body, _, _ = await _stream_through_the_proxy(
+        app, auth_as, monkeypatch, respx_mock, always_include, {}, logger
+    )
+    with_extra_body, _, _ = await _stream_through_the_proxy(
+        app,
+        auth_as,
+        monkeypatch,
+        respx_mock,
+        always_include,
+        {"extra_body": {"stream_options": extra_body_stream_options}},
+        logger,
+    )
+
+    assert _usage_frame_choice_counts(without_extra_body)
+    assert _usage_frame_choice_counts(with_extra_body) == _usage_frame_choice_counts(without_extra_body)

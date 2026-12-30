@@ -1238,25 +1238,37 @@ def stream_usage_tracking_updates(
     if (
         route_type not in _STREAM_USAGE_TRACKED_ROUTES
         or extra_body is None
-        or not _sets_stream_options_object(extra_body)
+        or not _sets_well_formed_stream_options(extra_body)
     ):
         return for_top_level
     for_extra_body: Final = sent_body_stream_usage_updates(
         {**data, "stream_options": extra_body["stream_options"]}, general_settings, route_type, supports_stream_options
     )
     flags: Final = {key: value for key, value in for_extra_body.items() if key != "stream_options"}
+    proxy_set_top_level_usage: Final = for_top_level.get(STREAM_USAGE_INJECTED_FIELD) is True and not _asks_for_usage(
+        extra_body["stream_options"]
+    )
     extra_body_stream_options: Final = _stream_options_update(for_extra_body)
     return {
         **flags,
+        **({STREAM_USAGE_INJECTED_FIELD: True} if proxy_set_top_level_usage else {}),
         **_stream_options_update(for_top_level),
         **({"extra_body": {**extra_body, **extra_body_stream_options}} if extra_body_stream_options else {}),
     }
 
 
-def _sets_stream_options_object(extra_body: Mapping[str, object]) -> bool:
-    return "stream_options" in extra_body and (
-        extra_body["stream_options"] is None or as_str_mapping(extra_body["stream_options"]) is not None
-    )
+def _sets_well_formed_stream_options(extra_body: Mapping[str, object]) -> bool:
+    if "stream_options" not in extra_body:
+        return False
+    if extra_body["stream_options"] is None:
+        return True
+    stream_options: Final = as_str_mapping(extra_body["stream_options"])
+    return stream_options is not None and isinstance(stream_options.get("include_usage", False), bool)
+
+
+def _asks_for_usage(stream_options: object) -> bool:
+    options: Final = as_str_mapping(stream_options)
+    return options is not None and options.get("include_usage") is True
 
 
 def _stream_options_update(updates: Mapping[str, object]) -> Mapping[str, object]:
