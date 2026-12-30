@@ -312,6 +312,38 @@ describe("MCPToolArgumentsForm", () => {
     await expect(submit(ref)).resolves.toEqual({ options: { offset: 0 } });
   });
 
+  it("sends no optional JSON field whose seed would lack a number or boolean the schema requires", async () => {
+    const properties: InputSchema["properties"] = {
+      paging: {
+        type: "object",
+        properties: { limit: { type: "integer" }, include_archived: { type: "boolean" } },
+        required: ["limit", "include_archived"],
+      },
+      ids: { type: "array", items: { type: "integer" }, minItems: 1 },
+      window: {
+        type: "object",
+        properties: { size: { type: "integer", default: 5 } },
+        required: ["size"],
+      },
+    };
+
+    await expect(submit(renderForm({ type: "object", properties, required: [] }))).resolves.toEqual({
+      window: { size: 5 },
+    });
+  });
+
+  it("still seeds a required JSON field so the user has a template to complete", async () => {
+    const ref = renderForm({
+      type: "object",
+      properties: {
+        paging: { type: "object", properties: { limit: { type: "integer" } }, required: ["limit"] },
+      },
+      required: ["paging"],
+    });
+
+    await expect(submit(ref)).resolves.toEqual({ paging: {} });
+  });
+
   it("shows the empty state and submits nothing when the schema has no properties", async () => {
     const ref = renderForm({ type: "object" } as InputSchema);
 
