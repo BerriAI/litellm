@@ -7771,6 +7771,16 @@ def get_utc_datetime() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc)
 
 
+def _ollama_server_reports_max_tokens(model: str) -> bool:
+    row: Final = _builtin_cost_map().get(model)
+    return (
+        row is not None
+        and model.partition("/")[0] in OLLAMA_PROVIDERS
+        and row.get("max_output_tokens") is None
+        and not lists_any((model,))
+    )
+
+
 def get_max_tokens(model: str) -> int | None:
     """
     Get the maximum number of output tokens allowed for a given model.
@@ -7809,8 +7819,7 @@ def get_max_tokens(model: str) -> int | None:
             return None
 
     try:
-        row: Final = _builtin_cost_map().get(model)
-        if row is not None and model.partition("/")[0] in OLLAMA_PROVIDERS and row.get("max_output_tokens") is None:
+        if _ollama_server_reports_max_tokens(model):
             return get_model_info(model)["max_output_tokens"]
         if model in litellm.model_cost:
             entry: Final = _get_model_info_from_model_cost(model)

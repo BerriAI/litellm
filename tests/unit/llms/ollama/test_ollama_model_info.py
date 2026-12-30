@@ -2596,7 +2596,10 @@ def test_max_tokens_of_a_price_registered_model_stays_the_server_window_once_a_r
     _register_prices("ollama_chat/routed-probe", "ollama_chat")
     litellm.Router(
         model_list=[
-            {"model_name": "routed", "litellm_params": {"model": "ollama_chat/routed-probe", "api_base": _CALL_API_BASE}}
+            {
+                "model_name": "routed",
+                "litellm_params": {"model": "ollama_chat/routed-probe", "api_base": _CALL_API_BASE},
+            }
         ]
     )
 
@@ -2612,6 +2615,20 @@ def test_max_tokens_of_a_price_registered_model_is_unknown_when_the_server_looku
     _register_prices("ollama_chat/unreachable-probe", "ollama_chat")
 
     assert litellm.get_max_tokens("ollama_chat/unreachable-probe") is None
+
+
+def _bare_output_limit(ollama_key: str) -> int | None:
+    row: Final = litellm.model_cost.get(ollama_key.partition("/")[2])
+    return row.get("max_output_tokens") if isinstance(row, dict) else None
+
+
+def test_max_tokens_of_a_listed_ollama_model_without_an_output_limit_is_its_bare_names_limit() -> None:
+    ollama_keys: Final = tuple(key for key in litellm.model_cost if key.startswith("ollama/"))
+    unlimited: Final = tuple(key for key in ollama_keys if not litellm.model_cost[key].get("max_output_tokens"))
+    expected: Final = {key: _bare_output_limit(key) for key in unlimited if _bare_output_limit(key) is not None}
+
+    assert expected
+    assert {key: litellm.get_max_tokens(key) for key in expected} == expected
 
 
 @pytest.mark.respx(assert_all_called=False)

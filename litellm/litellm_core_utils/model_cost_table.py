@@ -263,6 +263,13 @@ class _Failure(Generic[R]):
     late_answers: int
     row: tuple[str, int] | None
 
+    def still_answers(self, late_answers: int) -> bool:
+        return (
+            self.late_answers == late_answers
+            and time.monotonic() - self.failed_at < FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS
+            and (self.row is None or row_fingerprint(self.row[0]) == self.row[1])
+        )
+
 
 class LookupUnanswered(Exception):
     """A lookup that is still running after its caller's wait ended."""
@@ -485,12 +492,7 @@ class VersionCached(Generic[P, R]):
             named: Final = tuple(sorted(kwargs.items()))
             key: Final = (clears.count, version, args, named)
             recent: Final = failures.get(key)
-            if (
-                recent is not None
-                and recent.late_answers == late_answers
-                and time.monotonic() - recent.failed_at < FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS
-                and (recent.row is None or row_fingerprint(recent.row[0]) == recent.row[1])
-            ):
+            if recent is not None and recent.still_answers(late_answers):
                 return recent.value
 
             def answer(
