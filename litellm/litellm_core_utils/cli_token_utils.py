@@ -215,7 +215,7 @@ def probe_cli_token_store() -> CredentialNotSaved | None:
         ensure_private_dir(path.parent)
         discard_staged_json(stage_private_json(str(path), {}))
     except OSError as error:
-        return CredentialNotSaved(str(error))
+        return CredentialNotSaved(f"{path.parent} refused a write ({error.strerror or error})")
     return None
 
 

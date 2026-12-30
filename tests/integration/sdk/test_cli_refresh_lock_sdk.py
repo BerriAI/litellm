@@ -336,14 +336,14 @@ def test_print_token_leaves_the_refresh_token_unspent_while_the_token_directory_
         directory.chmod(0o700)
     assert refused.returncode == 1
     assert refused.stdout == ""
-    assert "Make that folder writable and run this command again" in refused.stderr
-    assert "Key expired" not in refused.stderr
+    assert "Key expired and was not renewed, because" in refused.stderr
+    assert "refused a write (Permission denied)" in refused.stderr
+    assert "Run 'lite" not in refused.stderr
     assert token_endpoint.requests == []
     renewed: Final = _print_token(tmp_path, token_endpoint.origin)
     assert renewed.returncode == 0, renewed.stderr
     assert renewed.stdout == f"{FRESH_KEY}\n"
     assert [form["refresh_token"] for form in token_endpoint.requests] == [[REFRESH_TOKEN]]
-
 
 
 @pytest.mark.timeout(60)
@@ -354,7 +354,7 @@ def test_print_token_leaves_the_refresh_token_unspent_when_no_file_may_grow(
     _seed(tmp_path, token_endpoint.origin)
     refused: Final = _print_token(tmp_path, token_endpoint.origin, preexec_fn=_no_file_growth)
     assert refused.returncode == 1
-    assert "the CLI credential store refused a write" in refused.stderr
+    assert "refused a write (File too large)" in refused.stderr
     assert token_endpoint.requests == []
     renewed: Final = _print_token(tmp_path, token_endpoint.origin)
     assert renewed.returncode == 0, renewed.stderr
