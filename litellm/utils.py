@@ -2672,8 +2672,24 @@ _SYNC_RETRIES_NEED_TENACITY: Final = (
 _LoggedCall = TypeVar("_LoggedCall", bound=Callable[..., object])
 
 
-def _subscription_plan(args: tuple[object, ...], kwargs: Mapping[str, object]) -> SubscriptionWithApiKey | None:
-    if not kwargs.get("litellm_credential_name"):
+# A Claude subscription only answers Messages, so files, batches and skills keep the deployment api key.
+_SPENDS_CLAUDE_SUBSCRIPTION: Final = frozenset(
+    {
+        "completion",
+        "acompletion",
+        "text_completion",
+        "atext_completion",
+        "responses",
+        "aresponses",
+        "anthropic_messages",
+    }
+)
+
+
+def _subscription_plan(
+    operation: str, args: tuple[object, ...], kwargs: Mapping[str, object]
+) -> SubscriptionWithApiKey | None:
+    if operation not in _SPENDS_CLAUDE_SUBSCRIPTION or not kwargs.get("litellm_credential_name"):
         return None
     from litellm.llms.claude_subscription_preference import subscription_with_api_key
 
@@ -2682,7 +2698,8 @@ def _subscription_plan(args: tuple[object, ...], kwargs: Mapping[str, object]) -
 
 def _subscription_first(call: _LoggedCall) -> _LoggedCall:
     def spend(*args: object, **kwargs: object) -> object:  # kwargs-ok: forwards the public call shape
-        plan: Final = _subscription_plan(args, kwargs)
+        # `client` copies the public entry point's name onto this wrapper
+        plan: Final = _subscription_plan(spend.__name__, args, kwargs)
         return call(*args, **kwargs) if plan is None else plan.run(lambda request: call(*args, **request))
 
     return cast("_LoggedCall", spend)  # cast-ok: same signature as the wrapped call
@@ -2692,7 +2709,8 @@ def _async_subscription_first(call: _LoggedCall) -> _LoggedCall:
     run: Final = cast("Callable[..., Awaitable[object]]", call)  # cast-ok: only decorates coroutine functions
 
     async def spend(*args: object, **kwargs: object) -> object:  # kwargs-ok: forwards the public call shape
-        plan: Final = _subscription_plan(args, kwargs)
+        # `client` copies the public entry point's name onto this wrapper
+        plan: Final = _subscription_plan(spend.__name__, args, kwargs)
         return await (run(*args, **kwargs) if plan is None else plan.arun(lambda request: run(*args, **request)))
 
     return cast("_LoggedCall", spend)  # cast-ok: same signature as the wrapped call
@@ -7901,6 +7919,20 @@ _get_model_cost_key = get_model_cost_key
 
 def _get_model_info_from_model_cost(key: str) -> dict[str, object]:
     return litellm.model_cost[key]
+
+
+def model_cost_row_provider(model: str) -> str | None:
+    """The provider named by the model's own ``litellm.model_cost`` row, when it has one."""
+    key: Final = get_model_cost_key(model)
+    provider: Final = None if key is None else _get_model_info_from_model_cost(key).get("litellm_provider")
+    return provider if isinstance(provider, str) else None
+
+
+def model_cost_row_flag(model: str, flag: str) -> bool | None:
+    """What the model's own ``litellm.model_cost`` row says for a true or false field, None when it does not say."""
+    key: Final = get_model_cost_key(model)
+    value: Final = None if key is None else _get_model_info_from_model_cost(key).get(flag)
+    return value if isinstance(value, bool) else None
 
 
 def _check_provider_match(model_info: dict, custom_llm_provider: str | None) -> bool:
