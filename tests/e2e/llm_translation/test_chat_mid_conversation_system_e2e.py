@@ -31,6 +31,7 @@ built from the typed content blocks shared in ``models.py``.
 from __future__ import annotations
 
 import time
+from typing import Final
 
 import pytest
 from pydantic import BaseModel
@@ -73,8 +74,8 @@ def _cacheable_system_turn(marker: str) -> RichMessage:
     about 5400 tokens whatever the marker tokenizes to: repeated in all 300
     paragraphs, a marker that tokenized short left the prompt near 3900 tokens,
     which Haiku 4.5 never caches."""
-    paragraphs = " ".join(f"Reference paragraph {index} of these notes." for index in range(600))
-    text = f"Reference notes for run {marker}. {paragraphs}"
+    paragraphs: Final = " ".join(f"Reference paragraph {index} of these notes." for index in range(600))
+    text: Final = f"Reference notes for run {marker}. {paragraphs}"
     return RichMessage(role="system", content=[TextBlock(text=text, cache_control=CacheControl())])
 
 
