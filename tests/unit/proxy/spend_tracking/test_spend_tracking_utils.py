@@ -2,6 +2,7 @@ import asyncio
 import datetime
 import itertools
 import json
+import os
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
@@ -29,6 +30,7 @@ from litellm.constants import (
     LITTELM_CLI_SERVICE_ACCOUNT_NAME,
     LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
+    MAX_SPEND_LOG_JSON_DEPTH,
     MAX_SPEND_LOG_MODEL_NAME_LENGTH,
     PROXY_STAMPED_AGENT_METADATA_KEYS,
     REDACTED_BY_LITELM_STRING,
@@ -107,6 +109,7 @@ from litellm.types.utils import (
     StandardLoggingPayloadErrorInformation,
     StandardLoggingVectorStoreRequest,
 )
+from tests.test_litellm_rust.support.child_interpreter import run_child_interpreter
 
 
 @pytest.mark.parametrize("call_type", ("completion", "anthropic_messages", "pass_through_endpoint"))
@@ -1648,14 +1651,52 @@ def test_stored_request_body_nested_as_deep_as_the_proxy_accepts_is_what_safe_du
     assert stored == safe_dumps(request_body)
 
 
+_STORED_BODY_UNDER_A_RAISED_MAX_RECURSE_DEPTH: Final = """
+import sys
+from functools import reduce
+
+from litellm.constants import MAX_SPEND_LOG_JSON_DEPTH
+from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+from litellm.proxy.common_utils.http_parsing_utils import MAX_JSON_NESTING
+from litellm.proxy.spend_tracking.legacy_spend_log_rows import _get_proxy_server_request_for_spend_logs_payload
+
+request_body = {"metadata": reduce(lambda inner, _: {"a": inner}, range(MAX_JSON_NESTING - 2), {"leaf": 1})}
+stored = _get_proxy_server_request_for_spend_logs_payload(
+    metadata={}, litellm_params={"proxy_server_request": {"body": request_body}}
+)
+sys.exit(0 if stored == safe_dumps(request_body, MAX_SPEND_LOG_JSON_DEPTH) else 1)
+"""
+
+
+def test_a_raised_max_recurse_depth_still_stores_the_body_cut_at_the_spend_log_depth():
+    environment: Final = {
+        **os.environ,
+        "DEFAULT_MAX_RECURSE_DEPTH": str(10 * MAX_SPEND_LOG_JSON_DEPTH),
+        "STORE_PROMPTS_IN_SPEND_LOGS": "true",
+    }
+
+    finished: Final = run_child_interpreter(_STORED_BODY_UNDER_A_RAISED_MAX_RECURSE_DEPTH, env=environment, timeout=300)
+
+    assert finished.returncode == 0, finished.stderr[-3000:]
+
+
 @pytest.mark.parametrize("with_lists", [False, True], ids=["dicts", "dicts_and_lists"])
-def test_request_body_cleanup_keeps_up_with_safe_dumps_at_a_raised_max_depth(with_lists: bool):
-    raised_max_depth: Final = 600
-    request_body: Final = {"metadata": _nested_containers(MAX_JSON_NESTING - 1, with_lists)}
+def test_error_information_nested_as_deep_as_the_proxy_accepts_is_cut_like_safe_dumps(
+    monkeypatch: pytest.MonkeyPatch, with_lists: bool
+):
+    monkeypatch.setenv("STORE_PROMPTS_IN_SPEND_LOGS", "true")
+    error_information: Final = cast(
+        StandardLoggingPayloadErrorInformation,
+        {
+            "error_class": "APIError",
+            "error_message": "upstream failed",
+            "provider_specific_fields": _nested_containers(MAX_JSON_NESTING - 1, with_lists),
+        },
+    )
 
-    sanitized: Final = _sanitize_request_body_for_spend_logs_payload(request_body, max_depth=raised_max_depth)
+    sanitized: Final = sanitize_error_information_for_spend_logs(error_information)
 
-    assert sanitized == safe_json_structure(request_body, raised_max_depth)
+    assert sanitized == safe_json_structure(error_information, MAX_SPEND_LOG_JSON_DEPTH)
 
 
 @patch("litellm.proxy.spend_tracking.spend_tracking_utils.should_store_prompts_and_responses_in_spend_logs")

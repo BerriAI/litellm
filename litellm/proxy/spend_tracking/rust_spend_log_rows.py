@@ -19,7 +19,7 @@ import litellm
 from litellm._uuid import uuid
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
-    DEFAULT_MAX_RECURSE_DEPTH,
+    MAX_SPEND_LOG_JSON_DEPTH,
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_INHERITED_METADATA_KEY,
 )
@@ -161,7 +161,7 @@ def _str_mapping(value: object) -> Mapping[str, object] | None:
 
 
 def _bounded(value: object) -> object:
-    return safe_json_structure(value)
+    return safe_json_structure(value, MAX_SPEND_LOG_JSON_DEPTH)
 
 
 _UNSTRIPPED_SESSION_KEYS: Final = frozenset({"litellm_session_id", CALLER_SESSION_ID_METADATA_KEY})
@@ -215,10 +215,10 @@ def _metadata(metadata: Mapping[str, object]) -> Mapping[str, object]:
 def _request_body(value: object, path: frozenset[int] = frozenset(), depth: int = 0) -> object:
     identity: Final = id(value)
     if isinstance(value, BaseModel):
-        return {PYTHON_OBJECT_KEY: safe_json_structure(value, DEFAULT_MAX_RECURSE_DEPTH - depth)}
+        return {PYTHON_OBJECT_KEY: safe_json_structure(value, MAX_SPEND_LOG_JSON_DEPTH - depth)}
     if not isinstance(value, dict | list):
-        return safe_json_structure(value, DEFAULT_MAX_RECURSE_DEPTH - depth)
-    if depth > DEFAULT_MAX_RECURSE_DEPTH:
+        return safe_json_structure(value, MAX_SPEND_LOG_JSON_DEPTH - depth)
+    if depth > MAX_SPEND_LOG_JSON_DEPTH:
         return "MaxDepthExceeded"
     if identity in path:
         return "CircularReference Detected"

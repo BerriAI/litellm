@@ -19,7 +19,6 @@ from litellm.constants import (
     BILLED_RETRY_ATTEMPT_METADATA_KEY,
     CALLER_SESSION_ID_METADATA_KEY,
     CLI_SESSION_KEY_PREFIX,
-    DEFAULT_MAX_RECURSE_DEPTH,
     EMPTY_MAPPING,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     KUBERNETES_POD_ROUTING_KEY,
@@ -28,6 +27,7 @@ from litellm.constants import (
     LITELLM_TRUNCATION_DB_SAFEGUARD_NOTE,
     LITTELM_CLI_SERVICE_ACCOUNT_NAME,
     LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME,
+    MAX_SPEND_LOG_JSON_DEPTH,
     MAX_STRING_LENGTH_COMPACTION_SUMMARY_IN_DB,
     REDACTED_BY_LITELM_STRING,
     ROUTE_CALL_TYPE_METADATA_KEY,
@@ -697,7 +697,7 @@ def _without_incoherent_prefix_block_hashes(payload: SpendLogsPayload) -> SpendL
     retained_spend: Final = {key: value for key, value in spend_logs_metadata.items() if key != "prefix_block_hashes"}
     status: Final = {"prefix_block_hashes_status": "token_count_mismatch"} if hashes is not None else {}
     retained: Final = {**metadata, "spend_logs_metadata": {**retained_spend, **status}}
-    return {**payload, "metadata": safe_dumps(retained, non_finite_as_null=True)}
+    return {**payload, "metadata": safe_dumps(retained, MAX_SPEND_LOG_JSON_DEPTH, non_finite_as_null=True)}
 
 
 def get_logging_payload(
@@ -1106,7 +1106,7 @@ def _sanitize_request_body_for_spend_logs_payload(
     max_string_length_prompt_in_db: int | None = None,
     mask_credentials: bool = True,
     keep_compaction_blocks: bool = False,
-    max_depth: int = DEFAULT_MAX_RECURSE_DEPTH,
+    max_depth: int = MAX_SPEND_LOG_JSON_DEPTH,
 ) -> dict[str, object]:
     """
     Recursively sanitize request body to prevent logging large base64 strings or other large values.
@@ -1647,4 +1647,4 @@ def spend_log_row_with_retained_metadata(
         return row
     metadata: Final = _SPEND_LOGS_METADATA_ADAPTER.validate_json(metadata_json)
     retained: Final = {name: value for name, value in metadata.items() if fields.keeps(name)}
-    return {**row, "metadata": safe_dumps(retained, non_finite_as_null=True)}
+    return {**row, "metadata": safe_dumps(retained, MAX_SPEND_LOG_JSON_DEPTH, non_finite_as_null=True)}
