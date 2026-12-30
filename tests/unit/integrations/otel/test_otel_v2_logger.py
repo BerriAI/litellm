@@ -294,6 +294,35 @@ def test_provider_model_as_request_model_keeps_the_known_name_of_a_failed_pass_t
 
 
 @pytest.mark.parametrize(
+    ("url", "body", "expected"),
+    [
+        ("https://api.anthropic.com/v1/messages", {"model": "claude-haiku-4-5"}, "claude-haiku-4-5"),
+        ("https://google.test/v1beta/models/gemini-flash-latest:generateContent", {}, "gemini-flash-latest"),
+        ("https://google.test/v1beta/models/embedder:embedContent", {"model": "models/embedder"}, "embedder"),
+        ("https://foundry.test/models/chat/completions", {}, "served-model"),
+        ("https://foundry.test/models/chat/completions", None, "served-model"),
+    ],
+    ids=["body", "google-url", "google-body", "no-model-sent", "no-body"],
+)
+def test_provider_model_as_request_model_reports_the_model_a_pass_through_call_sent(
+    url: str, body: dict[str, str] | None, expected: str
+) -> None:
+    logger, exporter = _logger(
+        config=OpenTelemetryV2Config(exporter="in_memory", provider_model_as_request_model=True)
+    )
+    kwargs: Final = {
+        **_kwargs(_payload(model="served-model", model_group="requested-group")),
+        "model": "served-model",
+        "passthrough_logging_payload": {"url": url, "request_body": body},
+    }
+
+    _emit_llm(logger, kwargs, ambient=None)
+
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes[GenAI.REQUEST_MODEL] == expected
+
+
+@pytest.mark.parametrize(
     ("yaml_settings", "expected"),
     [
         ({}, True),

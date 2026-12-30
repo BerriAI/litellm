@@ -20,6 +20,8 @@ DISPATCHED: Final = {
     "azure": "my-azure-deployment",
     "bedrock": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
 }
+ANTHROPIC_SENT: Final = "claude-haiku-4-5"
+GEMINI_SENT: Final = "gemini-flash-latest"
 USAGE: Final = {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}
 
 
@@ -42,6 +44,31 @@ def _upstream(request: Request) -> Reply:
                     "stopReason": "end_turn",
                     "usage": {"inputTokens": 5, "outputTokens": 1, "totalTokens": 6},
                     "metrics": {"latencyMs": 1},
+                }
+            ).encode()
+        )
+    if request.target.startswith("/v1/messages"):
+        return Reply(
+            body=json.dumps(
+                {
+                    "id": "msg_" + uuid.uuid4().hex,
+                    "type": "message",
+                    "role": "assistant",
+                    "model": f"{ANTHROPIC_SENT}-20251001",
+                    "content": [{"type": "text", "text": "ok"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 5, "output_tokens": 1},
+                }
+            ).encode()
+        )
+    if ":generateContent" in request.target:
+        candidate: Final = {"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}
+        return Reply(
+            body=json.dumps(
+                {
+                    "candidates": [candidate],
+                    "modelVersion": "gemini-3.8-flash",
+                    "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 1, "totalTokenCount": 6},
                 }
             ).encode()
         )
@@ -124,8 +151,32 @@ def rig(
         ]
         path: Final = directory / "config.yaml"
         path.write_text(yaml.safe_dump(config))
-        with owned_proxy(gateway, directory, {"LITELLM_OTEL_V2": "1"}, config=path) as proxy:
+        environment: Final = {
+            "LITELLM_OTEL_V2": "1",
+            "ANTHROPIC_API_BASE": provider.url,
+            "ANTHROPIC_API_KEY": "synthetic",
+            "GEMINI_API_BASE": provider.url,
+            "GEMINI_API_KEY": "synthetic",
+        }
+        with owned_proxy(gateway, directory, environment, config=path) as proxy:
             yield Rig(proxy=proxy, sink=audit_sinks.operator, groups=groups, enabled=enabled)
+
+
+def _llm_span(rig: Rig, start: int, call_id: str) -> Mapping[str, JsonValue]:
+    def find() -> Mapping[str, JsonValue] | None:
+        return next(
+            (
+                span["attributes"]
+                for span in recorded_spans(rig.sink, start)[1]
+                if span["attributes"].get("litellm.call_id") == call_id
+                and "gen_ai.operation.name" in span["attributes"]
+            ),
+            None,
+        )
+
+    attributes: Final = eventually(find, lambda found: found is not None, seconds=60)
+    assert attributes is not None
+    return attributes
 
 
 @pytest.mark.parametrize(
@@ -155,20 +206,33 @@ def test_llm_span_request_model_follows_the_setting(
     start, _ = recorded_spans(rig.sink)
     response: Final = rig.proxy.request("POST", route, body)
     assert response.status_code == status, response.text
-    call_id: Final = response.headers["x-litellm-call-id"]
-
-    def llm_span() -> Mapping[str, JsonValue] | None:
-        return next(
-            (
-                span["attributes"]
-                for span in recorded_spans(rig.sink, start)[1]
-                if span["attributes"].get("litellm.call_id") == call_id
-                and "gen_ai.operation.name" in span["attributes"]
-            ),
-            None,
-        )
-
-    attributes: Final = eventually(llm_span, lambda found: found is not None, seconds=60)
-    assert attributes is not None
+    attributes: Final = _llm_span(rig, start, response.headers["x-litellm-call-id"])
     observed: Final = (attributes["gen_ai.request.model"], attributes.get("litellm.model_group"))
     assert observed == ((DISPATCHED[provider], group) if rig.enabled else (group, None)), attributes
+
+
+@pytest.mark.parametrize(
+    ("route", "body", "sent"),
+    [
+        (
+            "/anthropic/v1/messages",
+            {"model": ANTHROPIC_SENT, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]},
+            ANTHROPIC_SENT,
+        ),
+        (
+            f"/gemini/v1beta/models/{GEMINI_SENT}:generateContent",
+            {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+            GEMINI_SENT,
+        ),
+    ],
+    ids=["anthropic", "gemini"],
+)
+def test_pass_through_llm_span_names_the_model_that_was_sent(
+    rig: Rig, route: str, body: dict[str, JsonValue], sent: str
+) -> None:
+    start, _ = recorded_spans(rig.sink)
+    response: Final = rig.proxy.request("POST", route, body, headers={"x-goog-api-key": rig.proxy.key})
+    assert response.status_code == 200, response.text
+    attributes: Final = _llm_span(rig, start, response.headers["x-litellm-call-id"])
+    observed: Final = (attributes["gen_ai.request.model"], attributes.get("litellm.model_group"))
+    assert observed == (sent, sent if rig.enabled else None), attributes
