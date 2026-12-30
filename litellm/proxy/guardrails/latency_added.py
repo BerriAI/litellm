@@ -9,9 +9,10 @@ import asyncio
 import math
 import time
 import types
+from bisect import bisect_left, bisect_right
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import chain
+from itertools import accumulate, chain
 from typing import Final, TypeVar
 
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
@@ -48,17 +49,43 @@ def _runs_during(mode: object) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
+class _Steps:
+    """When one run's steps held the event loop, in the order they ran, with the loop time held before each step."""
+
+    began: tuple[float, ...]
+    ended: tuple[float, ...]
+    held_before: tuple[float, ...]
+
+    @classmethod
+    def of(cls, steps: Sequence[tuple[float, float]]) -> "_Steps":
+        return cls(
+            began=tuple(began for began, _ in steps),
+            ended=tuple(ended for _, ended in steps),
+            held_before=tuple(accumulate((ended - began for began, ended in steps), initial=0.0)),
+        )
+
+    def held_between(self, since: float, until: float) -> float:
+        first: Final = bisect_right(self.ended, since)
+        last: Final = bisect_left(self.began, until)
+        if first >= last:
+            return 0.0
+        held: Final = self.held_before[last] - self.held_before[first]
+        return max(0.0, held - max(0.0, since - self.began[first]) - max(0.0, self.ended[last - 1] - until))
+
+
+@dataclass(frozen=True, slots=True)
 class _Holds:
-    """When one guardrail run held the event loop, counted from ``since``. A run with no steps never yielded, so it held
-    the loop, and the call beside it, for its whole run."""
+    """The part of one guardrail run a record is charged for, from ``since`` to ``until``, and when that run held the
+    event loop. A run with no steps never yielded, so it held the loop, and the call beside it, for its whole run."""
 
     since: float
-    steps: tuple[tuple[float, float], ...] | None
+    until: float
+    steps: _Steps | None
 
     def before(self, until: float) -> float:
         if self.steps is None:
             return math.inf
-        return sum(max(0.0, min(ended, until) - max(began, self.since)) for began, ended in self.steps)
+        return self.steps.held_between(self.since, min(until, self.until))
 
 
 class CallBeside:
@@ -100,11 +127,10 @@ class CallBeside:
     def _end(self, _: "asyncio.Task[_T]") -> None:
         self.ended_at = time.time()
 
-    def _wait_past_call(self, start: object, end: float) -> float:
+    def _wait_past_call(self, holds: _Holds) -> float:
         if self.ended_at is None:
             return 0.0
-        counted_from: Final = max(start, self.ended_at) if isinstance(start, float) else self.ended_at
-        return max(0.0, end - counted_from)
+        return max(0.0, holds.until - max(holds.since, self.ended_at))
 
     def record_latency_added(self) -> None:
         """Stamp the during runs the hook task started by ``start_during`` logged. A list or tag mode is logged as
@@ -117,17 +143,17 @@ class CallBeside:
                 continue
             if not isinstance(end := run.get("end_time"), float) or end < self.opened_at:
                 continue
-            if (added := self._latency_added(run, end, call_end)) is not None:
+            if (added := self._latency_added(run, call_end)) is not None:
                 run["latency_added"] = added
         self._during_runs.clear()
         self._holds.clear()
 
-    def _latency_added(self, run: Mapping[str, object], end: float, call_end: float) -> float | None:
+    def _latency_added(self, run: Mapping[str, object], call_end: float) -> float | None:
         holds: Final = self._holds.get(id(run))
         if holds is None:
             return None
-        held: Final = holds.before(min(end, call_end))
-        counted: Final = held + self._wait_past_call(run.get("start_time"), end)
+        held: Final = holds.before(call_end)
+        counted: Final = held + self._wait_past_call(holds)
         whole: Final = run.get("duration")
         if isinstance(whole, float):
             return min(counted, whole)
@@ -149,17 +175,29 @@ def _checks_in_its_own_task(guardrail: object) -> bool:
     return module.startswith(_SHIPPED) and not module.startswith(_RUNS_USER_CODE)
 
 
-def _charged_from(record: Mapping[str, object], first: bool) -> float:
-    start: Final = record.get("start_time")
-    return start if isinstance(start, float) and not first else -math.inf
+def _float_or(value: object, default: float) -> float:
+    return value if isinstance(value, float) else default
+
+
+def _charged(
+    records: Sequence[Mapping[str, object]], started: float, ended: float
+) -> Iterator[tuple[Mapping[str, object], float, float]]:
+    """Each record with the part of its run it is charged for: from its start, or the run's start for the first record,
+    until the next record starts, or the run ends for the last, and never before its own end."""
+    for index, record in enumerate(records):
+        since = started if index == 0 else _float_or(record.get("start_time"), -math.inf)
+        end = _float_or(record.get("end_time"), -math.inf)
+        upto = ended if index == len(records) - 1 else _float_or(records[index + 1].get("start_time"), end)
+        yield record, since, max(end, upto)
 
 
 class GuardrailRun:
-    """One during guardrail run beside a call: the records it logs, and when its own steps held the event loop. The
-    first record is charged the run's loop time from the run's start, since the work the run did before it, such as
-    collecting the request's text, is that scan's too. Each later record is charged the loop time from its own start,
-    so scans logged by one run do not count each other's work. A run that never yields holds the loop, and the call
-    beside it, for its whole run."""
+    """One during guardrail run beside a call: the records it logs, and when its own steps held the event loop. Each
+    record is charged the run's time from its own start until the next record starts, so scans logged by one run do not
+    count each other's work. The first record is charged from the run's start, since the work the run did before it,
+    such as collecting the request's text, is that scan's too, and the last until the run ends, since the work after it,
+    such as building the logged record, is too. A run that never yields holds the loop, and the call beside it, for its
+    whole run."""
 
     __slots__ = ("_beside", "_clock", "_collecting", "_records", "_steps", "handed_off", "yielded")
 
@@ -190,6 +228,7 @@ class GuardrailRun:
         """Await ``run``, timing its steps when it is a native coroutine; any other awaitable runs untimed."""
         if not _is_native_coroutine(run):
             return await run
+        started: Final = self._clock()
         collecting: Final = during_records.set(self)
         try:
             return await self._timed_steps(run)
@@ -197,9 +236,9 @@ class GuardrailRun:
             during_records.reset(collecting)
             self._collecting = False
             if not self.handed_off:
-                steps: Final = tuple(self._steps) if self.yielded else None
-                for index, record in enumerate(_records(self._records)):
-                    self._beside.hold(record, _Holds(_charged_from(record, first=index == 0), steps))
+                steps: Final = _Steps.of(self._steps) if self.yielded else None
+                for record, since, until in _charged(tuple(_records(self._records)), started, self._clock()):
+                    self._beside.hold(record, _Holds(since, until, steps))
 
     @types.coroutine
     def _timed_steps(self, run: Awaitable[_T]) -> Generator[object, object, _T]:

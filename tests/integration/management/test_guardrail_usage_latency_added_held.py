@@ -1,8 +1,9 @@
 """A shipped during_call guardrail whose own work holds the event loop before the model call's request goes out keeps
 that request back, and when its vendor then answers after that call ended, the caller waits for both. The Guardrails
 Monitor counts the two added together. The guardrail is generic_guardrail_api, whose request to its vendor grows with
-the prompt. Loop time a run holds while the provider works, before the model call ends, counts too. The guardrail there
-is Presidio, parsing a long list of detections from its analyzer."""
+the prompt. Loop time a run holds while the provider works, before the model call ends, counts too, and so does the
+work it does after its record's end time, such as building that record. The guardrail there is Presidio, parsing a
+long list of detections from its analyzer and logging them."""
 
 import json
 import threading
@@ -40,6 +41,7 @@ _ANONYMIZE_SECONDS: Final = 1.5
 _WORDS: Final = 30_000
 _PER_WORD: Final = 3
 _REQUESTS: Final = 3
+_CALLER_SLACK: Final = 0.25
 _MARK: Final = b"held-mark-"
 _MARK_LENGTH: Final = len(_MARK) + 32
 
@@ -285,12 +287,14 @@ def test_a_during_call_run_that_holds_the_loop_before_the_call_and_outlasts_it_c
 @dataclass(frozen=True, slots=True)
 class _Parse:
     """One request Presidio scanned: when the model call's request reached the provider, when Presidio started and
-    finished reading its analyzer's detections, when the provider answered, and what the run stored."""
+    finished reading its analyzer's detections, when the provider answered, when the caller got the reply, and what the
+    run stored."""
 
     request_out: float
     parse_began: float
     parse_ended: float
     answered: float
+    received: float
     run: Mapping[str, JsonValue]
 
     @property
@@ -302,32 +306,44 @@ class _Parse:
         return self.parse_ended - self.parse_began
 
 
-def _parse(rig: _Rig, mark: str, run: Mapping[str, JsonValue]) -> _Parse:
+def _parse(rig: _Rig, mark: str, received: float, run: Mapping[str, JsonValue]) -> _Parse:
     return _Parse(
         request_out=rig.seen.get("provider", mark),
         parse_began=rig.seen.get("analyze", mark) + _ANALYZE_SECONDS,
         parse_ended=rig.seen.get("anonymize", mark),
         answered=rig.seen.get("answered", mark),
+        received=received,
         run=run,
     )
 
 
+def _scanned(rig: _Rig, mark: str) -> tuple[int, float]:
+    status: Final = rig.owned.gateway.request(
+        "POST", "/v1/chat/completions", _scan_body(mark), key=rig.keys[_PRESIDIO]
+    ).status_code
+    return status, time.time()
+
+
 def test_a_during_call_run_that_holds_the_loop_while_the_provider_works_counts_that_time(rig: _Rig) -> None:
     marks: Final = tuple(_mark() for _ in range(_REQUESTS))
-    statuses: Final = tuple(
-        rig.owned.gateway.request("POST", "/v1/chat/completions", _scan_body(mark), key=rig.keys[_PRESIDIO]).status_code
-        for mark in marks
-    )
-    assert statuses == (200,) * _REQUESTS, statuses
+    replies: Final = tuple(_scanned(rig, mark) for mark in marks)
+    assert tuple(status for status, _ in replies) == (200,) * _REQUESTS, replies
     detail, stored = eventually(
         lambda: (_detail(rig, _PRESIDIO), _stored_runs(rig, _PRESIDIO)),
         lambda observed: len(observed[1]) == _REQUESTS and observed[0]["requestsEvaluated"] >= _REQUESTS,
         seconds=70,
     )
     in_order: Final = sorted(stored, key=lambda run: _seconds(run, "start_time"))
-    parses: Final = tuple(_parse(rig, mark, run) for mark, run in zip(marks, in_order, strict=True))
+    parses: Final = tuple(
+        _parse(rig, mark, received, run) for mark, (_, received), run in zip(marks, replies, in_order, strict=True)
+    )
     assert all(parse.request_out < parse.parse_began for parse in parses), parses
     assert all(parse.parse_ended < parse.answered and parse.parse >= 0.15 for parse in parses), parses
     assert all(parse.past_answer > 0.5 for parse in parses), parses
     assert all(_seconds(parse.run, "latency_added") - parse.past_answer >= parse.parse / 2 for parse in parses), parses
+    assert all(
+        _seconds(parse.run, "latency_added")
+        >= min(_seconds(parse.run, "duration"), parse.received - parse.answered) - _CALLER_SLACK
+        for parse in parses
+    ), parses
     assert all(_seconds(parse.run, "latency_added") <= _seconds(parse.run, "duration") for parse in parses), parses

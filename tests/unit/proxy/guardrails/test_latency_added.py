@@ -1,4 +1,5 @@
 import asyncio
+import time
 import types
 from collections.abc import Awaitable, Callable, Generator
 from typing import Final
@@ -419,6 +420,70 @@ async def test_the_first_record_of_a_run_counts_the_loop_time_its_run_held_befor
     beside.record_latency_added()
 
     assert _runs(request)[0]["latency_added"] == 0.375
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("run_starts", "added"),
+    [(_CALL_END - 2.0, 0.25), (_CALL_END - 0.5, 0.25)],
+    ids=["before the call ends", "past the call's end"],
+)
+async def test_the_last_record_of_a_run_counts_the_work_its_run_did_after_that_record_ended(
+    run_starts: float, added: float
+) -> None:
+    request: Final[dict[str, object]] = {}
+    beside: Final = _ended_call()
+    clock: Final = _Clock(run_starts)
+
+    async def guardrail() -> None:
+        await _vendor_reply(clock, 0.5)
+        _log(request, GuardrailEventHooks.during_call, clock.now, start_time=run_starts, duration=0.5)
+        clock.now += 0.25
+
+    await _timed(beside, guardrail, clock)
+    beside.record_latency_added()
+
+    assert _runs(request)[0]["latency_added"] == added
+
+
+@pytest.mark.asyncio
+async def test_a_record_of_a_run_counts_the_work_its_run_did_until_the_next_record_started() -> None:
+    request: Final[dict[str, object]] = {}
+    beside: Final = _ended_call()
+    clock: Final = _Clock(_CALL_END - 4.0)
+
+    async def guardrail() -> None:
+        first_started: Final = clock.now
+        await _vendor_reply(clock, 0.5)
+        _log(request, GuardrailEventHooks.during_call, clock.now, start_time=first_started, duration=0.5)
+        clock.now += 0.125
+        second_started: Final = clock.now
+        await _vendor_reply(clock, 0.5)
+        _log(request, GuardrailEventHooks.during_call, clock.now, start_time=second_started, duration=0.5)
+
+    await _timed(beside, guardrail, clock)
+    beside.record_latency_added()
+
+    assert [run["latency_added"] for run in _runs(request)] == [0.125, 0.0]
+
+
+@pytest.mark.asyncio
+async def test_stamping_a_run_that_logs_a_record_per_vendor_call_takes_time_in_line_with_its_records() -> None:
+    request: Final[dict[str, object]] = {}
+    beside: Final = _ended_call()
+
+    async def guardrail() -> None:
+        for _ in range(3000):
+            started = time.time()
+            await asyncio.sleep(0)
+            _log(request, GuardrailEventHooks.during_call, time.time(), start_time=started, duration=0.0)
+
+    await _timed(beside, guardrail)
+    stamping: Final = time.perf_counter()
+    beside.record_latency_added()
+
+    assert time.perf_counter() - stamping < 0.5
+    assert len(_runs(request)) == 3000
 
 
 @pytest.mark.asyncio

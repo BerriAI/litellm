@@ -513,7 +513,9 @@ def test_a_during_call_record_that_starts_after_the_model_call_ended_counts_only
         for run in document_scans
     ), by_start
     assert all(
-        _seconds(run, "latency_added") == pytest.approx(_seconds(run, "end_time") - _seconds(run, "start_time"))
+        _seconds(run, "end_time") - _seconds(run, "start_time") - 0.001
+        <= _seconds(run, "latency_added")
+        <= _seconds(run, "duration")
         for run in text_scans
     ), by_start
     assert detail["avgLatency"] == pytest.approx(_mean_ms(stored, "latency_added"), abs=0.1), (detail, stored)
