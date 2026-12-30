@@ -272,15 +272,70 @@ def test_perplexity_bills_a_referenced_definition_as_if_it_were_written_out(defi
     assert _perplexity_parameters(referenced) == _perplexity_parameters(written_out)
 
 
-def test_perplexity_writes_a_recursive_definition_out_once_and_keeps_its_inner_reference() -> None:
+# Measured on 2026-12-30: a category tree whose Node $refs itself billed 494 sent as is and 494 normalized with its
+# $defs and $refs kept, against 553 with one level written out
+def test_perplexity_keeps_a_recursive_definition_and_its_references_and_closes_every_object_in_it() -> None:
     node_ref: Final = {"$ref": "#/$defs/Node"}
     sent: Final = {
         "type": "object",
         "properties": {"root": node_ref},
-        "$defs": {"Node": {"type": "object", "properties": {"child": node_ref}}},
+        "$defs": {"Node": {"type": "object", "properties": {"children": {"type": "array", "items": node_ref}}}},
     }
 
-    assert json.loads(_perplexity_parameters(sent))["properties"]["root"]["properties"]["child"] == node_ref
+    billed: Final = json.loads(_perplexity_parameters(sent))
+
+    assert billed["properties"]["root"] == node_ref
+    assert billed["$defs"]["Node"] == {
+        "type": "object",
+        "properties": {"children": {"type": "array", "items": node_ref}},
+        "required": ["children"],
+        "additionalProperties": False,
+    }
+
+
+def test_perplexity_keeps_references_whose_written_out_schema_would_explode() -> None:
+    levels: Final = 20
+    definitions: Final = {
+        f"D{level}": {"type": "object", "properties": {side: {"$ref": f"#/$defs/D{level + 1}"} for side in "ab"}}
+        for level in range(levels)
+    }
+    sent: Final = {
+        "type": "object",
+        "properties": {"x": {"$ref": "#/$defs/D0"}},
+        "$defs": {**definitions, f"D{levels}": {"type": "string"}},
+    }
+
+    billed: Final = _perplexity_parameters(sent)
+
+    assert len(billed) < 4 * len(json.dumps(sent))
+    assert json.loads(billed)["properties"]["x"] == {"$ref": "#/$defs/D0"}
+
+
+def test_perplexity_writes_out_a_reference_under_additional_properties() -> None:
+    sent: Final = {
+        "type": "object",
+        "properties": {"items": {"type": "object", "additionalProperties": {"$ref": "#/$defs/Meta"}}},
+        "$defs": {"Meta": _ADDRESS_SCHEMA},
+    }
+
+    billed: Final = json.loads(_perplexity_parameters(sent))
+
+    assert "$defs" not in billed
+    assert billed["properties"]["items"]["additionalProperties"]["properties"] == _ADDRESS_SCHEMA["properties"]
+
+
+# Measured on 2026-12-30: a Pydantic-style schema billed 427 with its title keywords and 427 without them
+def test_perplexity_leaves_out_title_keywords_and_keeps_a_property_named_title() -> None:
+    sent: Final = {
+        "title": "Book",
+        "type": "object",
+        "properties": {"title": {"title": "Title", "type": "string"}},
+    }
+
+    billed: Final = json.loads(_perplexity_parameters(sent))
+
+    assert "title" not in billed
+    assert billed["properties"] == {"title": {"type": "string"}}
 
 
 def test_perplexity_keeps_properties_named_like_definition_keys() -> None:

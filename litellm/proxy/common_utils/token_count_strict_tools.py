@@ -1,4 +1,6 @@
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from functools import partial, reduce
+from graphlib import CycleError, TopologicalSorter
 from itertools import chain
 from types import MappingProxyType
 from typing import Final
@@ -11,6 +13,7 @@ _DEFINITION_KEYS: Final = ("$defs", "definitions")
 _NAMED_SUBSCHEMAS: Final = ("properties", *_DEFINITION_KEYS)
 _LISTED_SUBSCHEMAS: Final = ("anyOf", "oneOf", "allOf")
 _REF_PREFIXES: Final = tuple(f"#/{key}/" for key in _DEFINITION_KEYS)
+_MAX_INLINED_SCHEMA_NODES: Final = 2048
 
 
 def _subschemas(schema: Mapping[str, object]) -> Iterable[object]:
@@ -45,26 +48,67 @@ def _ref_name(node: Mapping[str, object]) -> str | None:
     return next((ref.removeprefix(prefix) for prefix in _REF_PREFIXES if ref.startswith(prefix)), None)
 
 
-def _inlined_schema(value: object, definitions: Mapping[str, object], expanding: frozenset[str]) -> object:
+def _mapped_subschemas(schema: Mapping[str, object], walk: Callable[[object], object]) -> Mapping[str, object]:
+    return {key: _mapped_child(key, value, walk) for key, value in schema.items()}
+
+
+def _mapped_child(key: str, value: object, walk: Callable[[object], object]) -> object:
+    if key in ("items", "additionalProperties"):
+        return walk(value) if as_str_mapping(value) is not None else value
+    named: Final = as_str_mapping(value) if key in _NAMED_SUBSCHEMAS else None
+    if named is not None:
+        return {name: walk(schema) for name, schema in named.items()}
+    branches: Final = as_object_list(value) if key in _LISTED_SUBSCHEMAS else None
+    return value if branches is None else [walk(branch) for branch in branches]
+
+
+def _ref_names(value: object) -> Iterator[str]:
+    node: Final = as_str_mapping(value)
+    if node is not None:
+        name: Final = _ref_name(node)
+        yield from () if name is None else (name,)
+        yield from chain.from_iterable(map(_ref_names, node.values()))
+    listed: Final = as_object_list(value) if node is None else None
+    yield from chain.from_iterable(map(_ref_names, listed or ()))
+
+
+def _expanded_nodes(value: object, sizes: Mapping[str, int]) -> int:
+    node: Final = as_str_mapping(value)
+    listed: Final = as_object_list(value) if node is None else None
+    if node is None:
+        return sum(_expanded_nodes(item, sizes) for item in listed or ())
+    name: Final = _ref_name(node)
+    if name is not None and name in sizes:
+        return sizes[name]
+    return 1 + sum(_expanded_nodes(child, sizes) for child in node.values())
+
+
+def _definition_order(definitions: Mapping[str, object]) -> tuple[str, ...] | None:
+    graph: Final = {name: frozenset(_ref_names(schema)) & definitions.keys() for name, schema in definitions.items()}
+    try:
+        return tuple(TopologicalSorter(graph).static_order())
+    except CycleError:
+        return None
+
+
+def _with_definition_size(definitions: Mapping[str, object], sizes: Mapping[str, int], name: str) -> Mapping[str, int]:
+    return MappingProxyType({**sizes, name: _expanded_nodes(definitions[name], sizes)})
+
+
+def _definition_sizes(order: Iterable[str], definitions: Mapping[str, object]) -> Mapping[str, int]:
+    no_sizes: Final[Mapping[str, int]] = MappingProxyType({})
+    return reduce(partial(_with_definition_size, definitions), order, no_sizes)
+
+
+def _inlined_schema(value: object, definitions: Mapping[str, object]) -> object:
     node: Final = as_str_mapping(value)
     if node is None:
         return value
     name: Final = _ref_name(node)
-    target: Final = None if name is None or name in expanding else as_str_mapping(definitions.get(name))
-    if name is not None and target is not None:
-        resolved: Final = {**target, **{key: child for key, child in node.items() if key != "$ref"}}
-        return _inlined_schema(resolved, definitions, expanding | {name})
-    return {key: _inlined_child(key, child, definitions, expanding) for key, child in node.items()}
-
-
-def _inlined_child(key: str, value: object, definitions: Mapping[str, object], expanding: frozenset[str]) -> object:
-    if key == "items":
-        return _inlined_schema(value, definitions, expanding)
-    properties: Final = as_str_mapping(value) if key == "properties" else None
-    if properties is not None:
-        return {name: _inlined_schema(schema, definitions, expanding) for name, schema in properties.items()}
-    branches: Final = as_object_list(value) if key in _LISTED_SUBSCHEMAS else None
-    return value if branches is None else [_inlined_schema(branch, definitions, expanding) for branch in branches]
+    target: Final = None if name is None else as_str_mapping(definitions.get(name))
+    if target is not None:
+        return _inlined_schema({**target, **{key: child for key, child in node.items() if key != "$ref"}}, definitions)
+    return _mapped_subschemas(node, lambda child: _inlined_schema(child, definitions))
 
 
 def _definition_entries(schema: Mapping[str, object]) -> Iterable[tuple[str, object]]:
@@ -73,11 +117,14 @@ def _definition_entries(schema: Mapping[str, object]) -> Iterable[tuple[str, obj
 
 def _with_refs_inlined(schema: Mapping[str, object]) -> Mapping[str, object]:
     definitions: Final = MappingProxyType(dict(_definition_entries(schema)))
-    if not definitions:
+    order: Final = _definition_order(definitions) if definitions else None
+    if order is None:
         return schema
     without_definitions: Final = {key: value for key, value in schema.items() if key not in _DEFINITION_KEYS}
-    inlined: Final = as_str_mapping(_inlined_schema(without_definitions, definitions, frozenset()))
-    return without_definitions if inlined is None else inlined
+    if _expanded_nodes(without_definitions, _definition_sizes(order, definitions)) > _MAX_INLINED_SCHEMA_NODES:
+        return schema
+    inlined: Final = as_str_mapping(_inlined_schema(without_definitions, definitions))
+    return schema if inlined is None or next(_ref_names(inlined), None) is not None else inlined
 
 
 def _without_strict(tool: Mapping[str, object]) -> Mapping[str, object]:
@@ -89,20 +136,9 @@ def _perplexity_subschema(value: object, requires_every_property: bool) -> objec
     return value if schema is None else _perplexity_schema(schema, requires_every_property)
 
 
-def _perplexity_child(key: str, value: object, requires_every_property: bool) -> object:
-    if key == "items":
-        return _perplexity_subschema(value, requires_every_property)
-    properties: Final = as_str_mapping(value) if key == "properties" else None
-    if properties is not None:
-        return {name: _perplexity_subschema(schema, requires_every_property) for name, schema in properties.items()}
-    branches: Final = as_object_list(value) if key in _LISTED_SUBSCHEMAS else None
-    return (
-        value if branches is None else [_perplexity_subschema(branch, requires_every_property) for branch in branches]
-    )
-
-
 def _perplexity_schema(schema: Mapping[str, object], requires_every_property: bool) -> Mapping[str, object]:
-    walked: Final = {key: _perplexity_child(key, value, requires_every_property) for key, value in schema.items()}
+    untitled: Final = {key: value for key, value in schema.items() if key != "title"}
+    walked: Final = _mapped_subschemas(untitled, lambda child: _perplexity_subschema(child, requires_every_property))
     if not _types_an_object(walked.get("type")):
         return walked
     properties: Final = as_str_mapping(walked.get("properties"))
