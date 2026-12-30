@@ -80,6 +80,8 @@ function ValueControl({
 
   if (rule.kind === "enum") {
     const strVal = typeof value === "string" ? value : "";
+    const enumOptions = rule.enumOptions ?? [];
+    const selectedLabel = enumOptions.find((opt) => (opt.value || "__unset__") === (strVal || "__unset__"))?.label;
     return (
       <Select
         value={strVal || "__unset__"}
@@ -87,10 +89,10 @@ function ValueControl({
         disabled={disabled}
       >
         <SelectTrigger className="max-w-sm">
-          <SelectValue />
+          <SelectValue>{selectedLabel}</SelectValue>
         </SelectTrigger>
         <SelectContent>
-          {(rule.enumOptions ?? []).map((opt) => (
+          {enumOptions.map((opt) => (
             <SelectItem key={opt.value || "__unset__"} value={opt.value || "__unset__"}>
               {opt.label}
             </SelectItem>
@@ -139,6 +141,11 @@ function normalizeValueForSave(rule: PolicyRuleDefinition, value: PolicyRuleValu
     return parsed.length > 0 ? parsed : undefined;
   }
   return value;
+}
+
+function formatTeamOptionLabel(teams: readonly ScopeTeamOption[], teamId: string): string {
+  const match = teams.find((team) => team.team_id === teamId);
+  return match?.team_alias || match?.team_id || teamId;
 }
 
 export default function PolicyRuleEditor({ summary, teams, canEdit, saving, onSave, onCancel }: PolicyRuleEditorProps) {
@@ -270,7 +277,9 @@ export default function PolicyRuleEditor({ summary, teams, canEdit, saving, onSa
                 }}
               >
                 <SelectTrigger className="w-28">
-                  <SelectValue />
+                  <SelectValue>
+                    {addingScopeType === "team" ? t("agentPolicies.scope.team") : t("agentPolicies.scope.org")}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="team">{t("agentPolicies.scope.team")}</SelectItem>
@@ -281,7 +290,9 @@ export default function PolicyRuleEditor({ summary, teams, canEdit, saving, onSa
               {addingScopeType === "team" && teams.length > 0 ? (
                 <Select value={addingScopeId} onValueChange={(v) => setAddingScopeId(v ?? "")}>
                   <SelectTrigger className="w-56">
-                    <SelectValue placeholder={t("agentPolicies.scope.selectTeam")} />
+                    <SelectValue placeholder={t("agentPolicies.scope.selectTeam")}>
+                      {addingScopeId ? formatTeamOptionLabel(teams, addingScopeId) : undefined}
+                    </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
                     {teams.map((team) => (

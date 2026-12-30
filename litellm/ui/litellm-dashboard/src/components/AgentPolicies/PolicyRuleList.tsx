@@ -101,7 +101,11 @@ export default function PolicyRuleList({
             onValueChange={(v) => onViewAsTeamChange(v === "__everyone__" ? null : v)}
           >
             <SelectTrigger className="h-8 w-56 text-xs" aria-label={t("agentPolicies.rules.viewAsLabel")}>
-              <SelectValue />
+              <SelectValue>
+                {viewAsTeamId
+                  ? teams.find((team) => team.team_id === viewAsTeamId)?.team_alias || viewAsTeamId
+                  : t("agentPolicies.rules.everyoneOption")}
+              </SelectValue>
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="__everyone__">{t("agentPolicies.rules.everyoneOption")}</SelectItem>
