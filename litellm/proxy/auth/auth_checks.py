@@ -740,8 +740,12 @@ def _bills_a_provider_stated_cost(deployments: Sequence[DeploymentTypedDict]) ->
     return any(_deployment_bills_provider_stated_cost(deployment) for deployment in deployments)
 
 
+def _deployment_model_info(deployment: DeploymentTypedDict) -> Mapping[str, object]:
+    return _MODEL_INFO.validate_python(deployment.get("model_info") or _NO_MODEL_INFO)
+
+
 def _deployment_bills_provider_stated_cost(deployment: DeploymentTypedDict) -> bool:
-    model_info: Final = _MODEL_INFO.validate_python(deployment.get("model_info") or _NO_MODEL_INFO)
+    model_info: Final = _deployment_model_info(deployment)
     litellm_params: Final = deployment["litellm_params"]
     model_id: Final = model_info.get("id")
     return use_custom_pricing_for_model(
@@ -773,7 +777,7 @@ def _is_cost_explicitly_configured(deployments: Sequence[DeploymentTypedDict]) -
 
 def _deployment_rate_card(deployment: DeploymentTypedDict) -> RateCard | None:
     """The rate card of the cost map row a deployment registered under its id."""
-    model_id: Final = (deployment.get("model_info") or _EMPTY_COST_ENTRY).get("id")
+    model_id: Final = _deployment_model_info(deployment).get("id")
     return rate_card(model_id) if isinstance(model_id, str) else None
 
 
