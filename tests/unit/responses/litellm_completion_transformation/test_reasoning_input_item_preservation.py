@@ -1709,6 +1709,37 @@ async def test_a_claude_turn_with_code_execution_goes_back_to_anthropic_in_the_o
     assert follow_up[1] == {"role": "assistant", "content": list(written)}, json.dumps(follow_up[1])
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("written", "reasoning"),
+    [
+        pytest.param((_bash("calc", "echo 3379"), _bash_result("calc", "3379\n"), _INVENTORY_LOOKUP), None, id="code-run"),
+        pytest.param((_thinking("sig-plan"), _INVENTORY_LOOKUP), _HIGH_EFFORT, id="thinking"),
+    ],
+)
+async def test_a_follow_up_resending_a_reasoning_item_keeps_the_cache_mark_its_last_message_point_places(
+    written: tuple[dict[str, object], ...], reasoning: Mapping[str, object] | None
+) -> None:
+    server: Final = _ScriptedClaudeTurn(written)
+
+    await _claude_turn_then_follow_up(
+        server,
+        reasoning=reasoning,
+        request_fields={"cache_control_injection_points": [{"location": "message", "index": -1}]},
+    )
+
+    follow_up: Final = server.request_bodies[1]["messages"]
+    assert isinstance(follow_up, list)
+    marked: Final = [
+        block.get("type")
+        for block in chain.from_iterable(
+            message["content"] if isinstance(message["content"], list) else () for message in follow_up
+        )
+        if block.get("cache_control")
+    ]
+    assert marked == ["text"]
+
+
 _SCRIPT_WRITTEN_THEN_RUN: Final = (
     _editor_create("write"),
     _editor_created("write"),

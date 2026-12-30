@@ -424,7 +424,7 @@ class ResponsesAPIRequestUtils:
             return []
         if isinstance(input, str):
             return [{"role": "user", "content": input}]
-        return [item for item in input if isinstance(item, dict) and "role" in item]
+        return [item for item in input if isinstance(item, dict) and item.get("type") != "reasoning" and "role" in item]
 
     @staticmethod
     def merge_prompt_management_input(
