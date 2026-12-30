@@ -77,7 +77,7 @@ from litellm.litellm_core_utils.model_response_utils import (
 from litellm.litellm_core_utils.redact_messages import LiteLLMLoggingObject, drop_token_ids
 from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tier
 from litellm.litellm_core_utils.thread_pool_executor import executor
-from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
+from litellm.llms.base_llm.base_model_iterator import InBodyStreamError, UpstreamAbortError, upstream_abort_error
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.first_output_deadline import first_output_miss_or
 from litellm.llms.custom_httpx.stream_close import close_if_supported
@@ -516,6 +516,16 @@ def _is_transport_timeout(error: BaseException) -> bool:
     return isinstance(error, httpx.TimeoutException) or (
         isinstance(error, Timeout) and isinstance(error.__cause__, httpx.TimeoutException)
     )
+
+
+def _is_stream_timeout(error: BaseException) -> bool:
+    cause: Final = error.__cause__
+    return _is_transport_timeout(error) or (isinstance(cause, InBodyStreamError) and cause.frame.status_code == 408)
+
+
+def _in_body_frame_status(error: BaseException) -> int | None:
+    cause: Final = error.__cause__
+    return cause.frame.status_code if isinstance(cause, InBodyStreamError) else None
 
 
 def _skips_stream_fallback(status_code: int | None) -> bool:
@@ -3265,6 +3275,7 @@ class CustomStreamWrapper:
         except Exception as e:
             surfaced_error: Final = first_output_miss_or(self._surfaced_error(e))
             traceback_exception: Final = traceback.format_exc()
+            self._keep_error_frame_usage(e)
             self._record_partial_usage_for_failure()
             # LOG FAILURE - handle streaming failure logging in the _next_ object, remove `handle_failure` once it's deprecated
             if not is_resent_failure(surfaced_error):
@@ -3518,6 +3529,7 @@ class CustomStreamWrapper:
         self._handle_stream_fallback_error(surfaced_error)
 
     async def _dispatch_stream_failure(self, e: Exception, traceback_exception: str) -> None:
+        self._keep_error_frame_usage(e)
         try:
             if litellm.disable_token_counter is True and self.chunks:
                 await finish_even_if_cancelled(asyncify(self._record_partial_usage_for_failure)())
@@ -3589,6 +3601,11 @@ class CustomStreamWrapper:
             return None
         cost: Final[object] = self.logging_obj.model_call_details.get("response_cost")
         return recorded, cost if isinstance(cost, float) else 0.0
+
+    def _keep_error_frame_usage(self, error: BaseException) -> None:
+        cause: Final = error.__cause__
+        if isinstance(cause, InBodyStreamError) and cause.frame.usage is not None:
+            self.chunks.append(ModelResponseStream(choices=[], model=self.model, usage=cause.frame.usage))
 
     def _record_partial_usage_for_failure(self) -> None:
         """
@@ -3791,13 +3808,15 @@ class CustomStreamWrapper:
 
         mapped_status_code: Final = _normalize_status_code(mapped_exception)
         original_status_code: Final = _normalize_status_code(e)
+        frame_status_code: Final = _in_body_frame_status(e)
+        deciding_status_codes: Final = (
+            (mapped_status_code, original_status_code) if frame_status_code is None else (frame_status_code,)
+        )
 
         # Raise non-retriable client errors directly (skip fallback).
         # Exception: 429 (rate-limit) IS retriable/transient — allow it
         # through so the Router can switch to a different model group.
-        if not _is_transport_timeout(e) and (
-            _skips_stream_fallback(mapped_status_code) or _skips_stream_fallback(original_status_code)
-        ):
+        if not _is_stream_timeout(e) and any(map(_skips_stream_fallback, deciding_status_codes)):
             raise mapped_exception
 
         raise MidStreamFallbackError(

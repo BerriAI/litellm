@@ -1,13 +1,17 @@
 from collections.abc import Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, cast
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, NonNegativeInt, ValidationError
 from typing_extensions import TypedDict
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm.constants import STREAM_SSE_DONE_STRING, VLLM_STREAM_PROMPT_FIELDS
-from litellm.litellm_core_utils.core_helpers import attribute_or_none, loads_json_object
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, loads_json_object
 from litellm.litellm_core_utils.hidden_params import set_extra_attribute, stored_attribute
+from litellm.litellm_core_utils.provider_error_fields import redact_prompt_fields_from_provider_error
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.sse_lines import is_sse_payload_line
 
@@ -16,13 +20,16 @@ if TYPE_CHECKING:
 from litellm.types.llms.openai import ChatCompletionRedactedThinkingBlock, ChatCompletionThinkingBlock
 from litellm.types.utils import (
     Choices,
+    CompletionTokensDetailsWrapper,
     Delta,
     GenericStreamingChunk,
     Message,
     ModelResponse,
     ModelResponseStream,
+    PromptTokensDetailsWrapper,
     RebuiltStreamLogprobs,
     StreamingChoices,
+    Usage,
 )
 
 
@@ -142,6 +149,108 @@ def raise_on_upstream_abort(chunk: object) -> None:
         return
     if any(choice.finish_reason == "abort" for choice in choices):
         raise upstream_abort_error()
+
+
+UPSTREAM_ERROR_WITHOUT_MESSAGE: Final = "The provider streamed an error event without a message"
+_STANDARD_ERROR_FIELDS: Final = frozenset({"type", "code", "param"})
+
+
+@dataclass(frozen=True, slots=True)
+class StreamErrorFrame:
+    status_code: int
+    message: str
+    body: Mapping[str, object] | None
+    usage: Usage | None = None
+
+
+class _FrameUsage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    prompt_tokens: NonNegativeInt
+    completion_tokens: NonNegativeInt
+    total_tokens: NonNegativeInt | None = None
+    prompt_tokens_details: PromptTokensDetailsWrapper | None = None
+    completion_tokens_details: CompletionTokensDetailsWrapper | None = None
+
+
+def _frame_usage(usage: object) -> Usage | None:
+    try:
+        validated: Final = _FrameUsage.model_validate(usage)
+    except ValidationError:
+        return None
+    return Usage(
+        prompt_tokens=validated.prompt_tokens,
+        completion_tokens=validated.completion_tokens,
+        total_tokens=validated.total_tokens,
+        prompt_tokens_details=validated.prompt_tokens_details,
+        completion_tokens_details=validated.completion_tokens_details,
+    )
+
+
+def _standard_error_fields(error_object: Mapping[str, object], message: str) -> Mapping[str, object]:
+    return MappingProxyType(
+        {**{key: value for key, value in error_object.items() if key in _STANDARD_ERROR_FIELDS}, "message": message}
+    )
+
+
+def _frame_message(error_object: Mapping[str, object]) -> str:
+    message: Final = error_object.get("message")
+    if isinstance(message, str) and message.strip():
+        return message
+    verbose_logger.warning(
+        "The provider streamed an error event without a message: %s",
+        redact_prompt_fields_from_provider_error(error_object),
+    )
+    return UPSTREAM_ERROR_WITHOUT_MESSAGE
+
+
+class InBodyStreamError(Exception):
+    def __init__(self, frame: StreamErrorFrame) -> None:
+        super().__init__(frame.message)
+        self.frame: Final = frame
+
+
+_CLIENT_ERROR_TYPE_STATUS: Final = MappingProxyType(
+    {
+        "invalid_request_error": 400,
+        "authentication_error": 401,
+        "permission_error": 403,
+        "not_found_error": 404,
+        "rate_limit_error": 429,
+    }
+)
+
+
+def _digit_code(code: str) -> int | None:
+    return int(code) if len(code) == 3 and code.isdecimal() else None
+
+
+def _code_status(code: object) -> int | None:
+    status: Final = code if isinstance(code, int) else _digit_code(code) if isinstance(code, str) else None
+    return status if status is not None and 400 <= status < 600 else None
+
+
+def _error_status_code(error_object: Mapping[str, object]) -> int:
+    error_type: Final = error_object.get("type")
+    return _code_status(error_object.get("code")) or (
+        _CLIENT_ERROR_TYPE_STATUS.get(error_type, 500) if isinstance(error_type, str) else 500
+    )
+
+
+def stream_error_frame(chunk: Mapping[str, object]) -> StreamErrorFrame | None:
+    error: Final = chunk.get("error")
+    if not error:
+        return None
+    error_object: Final = as_str_mapping(error)
+    usage: Final = _frame_usage(chunk.get("usage"))
+    if error_object is None:
+        return StreamErrorFrame(status_code=500, message=str(error), body=None, usage=usage)
+    message: Final = _frame_message(error_object)
+    return StreamErrorFrame(
+        status_code=_error_status_code(error_object),
+        message=message,
+        body=error_object if error_object.get("message") == message else _standard_error_fields(error_object, message),
+        usage=usage,
+    )
 
 
 class BaseModelResponseIterator:

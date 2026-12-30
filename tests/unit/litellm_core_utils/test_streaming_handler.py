@@ -43,17 +43,21 @@ from litellm.litellm_core_utils.streaming_handler import (
 )
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator as AnthropicModelResponseIterator
 from litellm.llms.azure_ai.chat.transformation import AzureAIChatCompletionResponseIterator
-from litellm.llms.base_llm.base_model_iterator import UPSTREAM_ABORT_MESSAGE
-from litellm.llms.custom_httpx.http_handler import HTTPHandler, MaskedHTTPStatusError
+from litellm.llms.base_llm.base_model_iterator import UPSTREAM_ABORT_MESSAGE, UPSTREAM_ERROR_WITHOUT_MESSAGE
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, MaskedHTTPStatusError
 from litellm.llms.databricks.chat.transformation import DatabricksChatResponseIterator
 from litellm.llms.databricks.streaming_utils import ModelResponseIterator as OpenAILikeModelResponseIterator
+from litellm.llms.groq.chat.transformation import GroqChatCompletionStreamingHandler
 from litellm.llms.hosted_vllm.chat.transformation import HostedVLLMChatConfig
 from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler
+from litellm.llms.openai_like.chat.handler import make_call as openai_like_make_call
 from litellm.llms.openrouter.chat.transformation import OpenRouterChatCompletionStreamingHandler
 from litellm.llms.vertex_ai.common_utils import VertexAIError
+from litellm.llms.xai.chat.transformation import XAIChatCompletionStreamingHandler
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
     ModelResponseIterator as GeminiModelResponseIterator,
 )
+from litellm.proxy.common_utils.openai_error_payload import openai_error_param, relayed_provider_specific_fields
 from litellm.responses.mcp.chat_completions_handler import _add_mcp_metadata_to_response
 from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.utils import (
@@ -1921,6 +1925,421 @@ async def test_aborted_stream_raises_on_every_route_and_keeps_the_error_a_route_
     assert str(excinfo.value.original_exception) == expected_message
     assert excinfo.value.original_exception.llm_provider == provider
     assert recorder.error_classes.get(timeout=5) == expected_error_class
+
+
+_ERROR_FRAME_ROUTES: Final = MappingProxyType(
+    {
+        "http_handler": _RAW_SSE_ITERATORS["http_handler"],
+        "azure_ai": _RAW_SSE_ITERATORS["azure_ai"],
+        "databricks": _RAW_SSE_ITERATORS["databricks"],
+        "vertex_model_garden": _RAW_SSE_ITERATORS["openai_like"],
+        "openai_like": ("maritalk", OpenAILikeModelResponseIterator),
+        "groq": ("groq", GroqChatCompletionStreamingHandler),
+    }
+)
+
+
+def _error_frame_stream_wrapper(
+    route: str,
+    prefix: str,
+    error: object,
+    async_stream: bool,
+    logging_obj: Logging,
+    *,
+    null_choices: bool = False,
+    usage: object = None,
+) -> CustomStreamWrapper:
+    content_events: Final = (
+        (
+            {
+                "id": "chatcmpl-error-frame",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "test-model",
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": prefix}, "finish_reason": None}],
+            },
+        )
+        if prefix
+        else ()
+    )
+    error_event: Final = {
+        **({"choices": None} if null_choices else {}),
+        "error": error,
+        **({"usage": usage} if usage is not None else {}),
+    }
+    raw_response: Final = httpx.Response(
+        200,
+        content="".join(f"data: {json.dumps(event)}\n\n" for event in (*content_events, error_event))
+        + "data: [DONE]\n\n",
+        headers={"content-type": "text/event-stream"},
+        request=httpx.Request("POST", "https://provider.example/v1/chat/completions"),
+    )
+    provider, iterator = _ERROR_FRAME_ROUTES[route]
+    return CustomStreamWrapper(
+        completion_stream=iterator(
+            streaming_response=raw_response.aiter_lines() if async_stream else raw_response.iter_lines(),
+            sync_stream=not async_stream,
+        ),
+        model="test-model",
+        logging_obj=logging_obj,
+        custom_llm_provider=provider,
+    )
+
+
+@pytest.mark.parametrize("async_stream", [False, True])
+@pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
+@pytest.mark.parametrize("prefix", ["", "Partial answer"])
+@pytest.mark.parametrize(("code", "status_code"), [(503, 503), ("408", 408)])
+async def test_in_body_server_error_frame_raises_a_fallback_error_with_the_frame_status_and_message(
+    async_stream: bool, route: str, prefix: str, code: int | str, status_code: int, logging_obj: Logging
+) -> None:
+    error: Final = {
+        "object": "error",
+        "message": "Request running timeout reached.",
+        "type": "SERVICE_UNAVAILABLE",
+        "param": None,
+        "code": code,
+    }
+    response: Final = _error_frame_stream_wrapper(route, prefix, error, async_stream, logging_obj)
+
+    with pytest.raises(MidStreamFallbackError, match="Request running timeout reached") as excinfo:
+        _chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
+
+    assert excinfo.value.is_pre_first_chunk is (not prefix)
+    assert excinfo.value.generated_content == prefix
+    assert getattr(excinfo.value.original_exception, "status_code", None) == status_code
+
+
+@pytest.mark.parametrize("async_stream", [False, True])
+@pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
+@pytest.mark.parametrize("code", [400, "400"])
+async def test_in_body_client_error_frame_raises_that_client_error_without_fallback(
+    async_stream: bool, route: str, code: int | str, logging_obj: Logging
+) -> None:
+    error: Final = {"message": "Unknown field 'foo'.", "type": "invalid_request_error", "code": code}
+    response: Final = _error_frame_stream_wrapper(route, "Partial answer", error, async_stream, logging_obj)
+
+    with pytest.raises(litellm.BadRequestError, match=r" - Unknown field 'foo'\.$") as excinfo:
+        _chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
+
+    assert not isinstance(excinfo.value, MidStreamFallbackError)
+    assert excinfo.value.status_code == 400
+
+
+@pytest.mark.parametrize("async_stream", [False, True])
+@pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
+@pytest.mark.parametrize("prefix", ["", "Partial answer"])
+async def test_in_body_error_frame_with_null_choices_keeps_its_status_and_message(
+    async_stream: bool, route: str, prefix: str, logging_obj: Logging
+) -> None:
+    error: Final = {"message": "Upstream overloaded", "code": 503}
+    response: Final = _error_frame_stream_wrapper(
+        route, prefix, error, async_stream, logging_obj, null_choices=True
+    )
+
+    with pytest.raises(MidStreamFallbackError, match="Upstream overloaded") as excinfo:
+        _chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
+
+    assert getattr(excinfo.value.original_exception, "status_code", None) == 503
+
+
+@pytest.mark.parametrize("async_stream", [False, True])
+@pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
+@pytest.mark.parametrize(
+    ("error", "status_code", "message"),
+    [
+        pytest.param("Generation aborted.", 500, "Generation aborted.", id="bare_string"),
+        pytest.param(
+            {"code": 503, "detail": "session=s3cr3t-cookie"}, 503, UPSTREAM_ERROR_WITHOUT_MESSAGE, id="no_message_field"
+        ),
+        pytest.param(
+            {"message": "  ", "code": 503, "detail": "session=s3cr3t-cookie"},
+            503,
+            UPSTREAM_ERROR_WITHOUT_MESSAGE,
+            id="blank_message",
+        ),
+    ],
+)
+async def test_in_body_error_frame_without_a_message_string_never_copies_the_raw_error_object_into_the_message(
+    async_stream: bool, route: str, error: object, status_code: int, message: str, logging_obj: Logging
+) -> None:
+    response: Final = _error_frame_stream_wrapper(route, "Partial answer", error, async_stream, logging_obj)
+
+    with pytest.raises(MidStreamFallbackError) as excinfo:
+        _chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
+
+    assert str(excinfo.value.original_exception).endswith(f" - {message}")
+    assert "s3cr3t-cookie" not in str(excinfo.value)
+    assert "s3cr3t-cookie" not in str(relayed_provider_specific_fields(excinfo.value.original_exception))
+    assert getattr(excinfo.value.original_exception, "status_code", None) == status_code
+
+
+@pytest.mark.parametrize("async_stream", [False, True])
+@pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
+async def test_in_body_server_error_frame_worded_as_a_timeout_still_falls_back_on_its_own_status(
+    async_stream: bool, route: str, logging_obj: Logging
+) -> None:
+    response: Final = _error_frame_stream_wrapper(
+        route,
+        "Partial answer",
+        {"message": "Request timed out while generating", "type": "server_error", "code": 500},
+        async_stream,
+        logging_obj,
+    )
+
+    with pytest.raises(MidStreamFallbackError, match="timed out") as excinfo:
+        _chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
+
+    assert excinfo.value.generated_content == "Partial answer"
+
+
+@pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
+async def test_in_body_error_frame_without_a_message_keeps_the_raw_error_object_in_the_operator_log(
+    route: str, logging_obj: Logging, caplog: pytest.LogCaptureFixture
+) -> None:
+    response: Final = _error_frame_stream_wrapper(
+        route,
+        "Partial answer",
+        {"code": 503, "trace": "worker-7 KVCacheFull", "input": "USER-PROMPT-ECHO"},
+        True,
+        logging_obj,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"), pytest.raises(MidStreamFallbackError):
+        _chunks: Final = [chunk async for chunk in response]
+
+    warnings: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert any("worker-7 KVCacheFull" in message for message in warnings)
+    assert not any("USER-PROMPT-ECHO" in message for message in warnings)
+
+
+@pytest.mark.parametrize("async_stream", [False, True])
+@pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
+@pytest.mark.parametrize("prefix", ["", "Partial answer"])
+async def test_in_body_error_frame_usage_is_billed_on_the_failed_attempt(
+    async_stream: bool, route: str, prefix: str, logging_obj: Logging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    response: Final = _error_frame_stream_wrapper(
+        route,
+        prefix,
+        {"message": "Backend failed.", "code": 503},
+        async_stream,
+        logging_obj,
+        usage={
+            "prompt_tokens": 11,
+            "completion_tokens": 7,
+            "total_tokens": 18,
+            "prompt_tokens_details": {"cached_tokens": 9},
+        },
+    )
+
+    with pytest.raises(MidStreamFallbackError, match="Backend failed"):
+        _chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
+
+    billed: Final = logging_obj.model_call_details["combined_usage_object"]
+    assert (billed.prompt_tokens, billed.completion_tokens) == (11, 7)
+    assert billed.prompt_tokens_details.cached_tokens == 9
+
+
+@pytest.mark.parametrize("async_stream", [False, True])
+async def test_xai_in_body_error_frame_with_null_choices_keeps_its_status_and_message(
+    async_stream: bool, logging_obj: Logging
+) -> None:
+    raw_response: Final = httpx.Response(
+        200,
+        content='data: {"choices": null, "error": {"message": "Upstream overloaded", "code": 503}}\n\ndata: [DONE]\n\n',
+        headers={"content-type": "text/event-stream"},
+        request=httpx.Request("POST", "https://provider.example/v1/chat/completions"),
+    )
+    response: Final = CustomStreamWrapper(
+        completion_stream=XAIChatCompletionStreamingHandler(
+            streaming_response=raw_response.aiter_lines() if async_stream else raw_response.iter_lines(),
+            sync_stream=not async_stream,
+        ),
+        model="test-model",
+        logging_obj=logging_obj,
+        custom_llm_provider="xai",
+    )
+
+    with pytest.raises(MidStreamFallbackError, match="Upstream overloaded") as excinfo:
+        _chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
+
+    assert getattr(excinfo.value.original_exception, "status_code", None) == 503
+
+
+@pytest.mark.parametrize("async_stream", [False, True])
+async def test_in_body_error_frame_with_negative_usage_bills_none_of_it(
+    async_stream: bool, logging_obj: Logging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_token_counter", True)
+    response: Final = _error_frame_stream_wrapper(
+        "azure_ai",
+        "",
+        {"message": "Backend failed.", "code": 503},
+        async_stream,
+        logging_obj,
+        usage={"prompt_tokens": -100000, "completion_tokens": -5000},
+    )
+
+    with pytest.raises(MidStreamFallbackError, match="Backend failed"):
+        _chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
+
+    assert "combined_usage_object" not in logging_obj.model_call_details
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        {"prompt_tokens": "eleven", "completion_tokens": 7},
+        {"prompt_tokens": 11, "completion_tokens": 7, "prompt_tokens_details": "cached"},
+        "not a usage object",
+    ],
+)
+async def test_in_body_error_frame_with_malformed_usage_still_raises_the_frame_error(
+    usage: object, logging_obj: Logging
+) -> None:
+    response: Final = _error_frame_stream_wrapper(
+        "azure_ai", "", {"message": "Backend failed.", "code": 503}, True, logging_obj, usage=usage
+    )
+
+    with pytest.raises(MidStreamFallbackError, match="Backend failed") as excinfo:
+        _chunks: Final = [chunk async for chunk in response]
+
+    assert getattr(excinfo.value.original_exception, "status_code", None) == 503
+
+
+class _ClosingSSEBody(httpx.AsyncByteStream):
+    def __init__(self, events: tuple[bytes, ...]) -> None:
+        self.events: Final = events
+        self.closed: bool = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for event in self.events:
+            yield event
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+async def test_openai_like_stream_ending_on_an_error_frame_releases_its_upstream_response(
+    logging_obj: Logging,
+) -> None:
+    body: Final = _ClosingSSEBody(
+        (
+            b'data: {"error": {"message": "Backend failed.", "code": 503}}\n\n',
+            b"data: [DONE]\n\n",
+        )
+    )
+    client: Final = AsyncHTTPHandler(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, stream=body, headers={"content-type": "text/event-stream"})
+        )
+    )
+    completion_stream: Final = await openai_like_make_call(
+        client=client,
+        api_base="https://provider.example/v1/chat/completions",
+        headers={},
+        data="{}",
+        model="test-model",
+        messages=[{"role": "user", "content": "Hey"}],
+        logging_obj=logging_obj,
+    )
+    response: Final = CustomStreamWrapper(
+        completion_stream=completion_stream,
+        model="test-model",
+        logging_obj=logging_obj,
+        custom_llm_provider="maritalk",
+    )
+
+    with pytest.raises(MidStreamFallbackError, match="Backend failed"):
+        _chunks: Final = [chunk async for chunk in response]
+
+    assert body.closed
+
+
+@pytest.mark.parametrize("async_stream", [False, True])
+@pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
+async def test_in_body_error_frame_keeps_its_param_and_text_code_in_the_client_error(
+    async_stream: bool, route: str, logging_obj: Logging
+) -> None:
+    error: Final = {
+        "message": "Invalid schema for function 'get_weather'.",
+        "type": "invalid_request_error",
+        "param": "tools",
+        "code": "invalid_function_parameters",
+    }
+    response: Final = _error_frame_stream_wrapper(route, "Partial answer", error, async_stream, logging_obj)
+
+    with pytest.raises(litellm.BadRequestError) as excinfo:
+        _chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
+
+    assert not isinstance(excinfo.value, MidStreamFallbackError)
+    assert excinfo.value.status_code == 400
+    assert openai_error_param(excinfo.value) == "tools"
+    assert relayed_provider_specific_fields(excinfo.value) == {"code": "invalid_function_parameters"}
+
+
+_NON_NUMERIC_CODES: Final = pytest.mark.parametrize(
+    "code_fields",
+    [{"code": "backend_code"}, {"code": None}, {}, {"code": "4" * 5000}],
+    ids=["text_code", "null_code", "no_code", "oversized_digit_code"],
+)
+
+
+@pytest.mark.parametrize("async_stream", [False, True])
+@pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
+@_NON_NUMERIC_CODES
+@pytest.mark.parametrize(
+    ("error_type", "error_class", "status_code"),
+    [
+        ("invalid_request_error", litellm.BadRequestError, 400),
+        ("authentication_error", litellm.AuthenticationError, 401),
+        ("permission_error", litellm.PermissionDeniedError, 403),
+        ("not_found_error", litellm.NotFoundError, 404),
+    ],
+)
+async def test_in_body_error_frame_without_a_numeric_code_takes_its_client_status_from_the_error_type(
+    async_stream: bool,
+    route: str,
+    code_fields: dict[str, str | None],
+    error_type: str,
+    error_class: type[litellm.APIError],
+    status_code: int,
+    logging_obj: Logging,
+) -> None:
+    error: Final = {"message": "Rejected by the backend.", "type": error_type, **code_fields}
+    response: Final = _error_frame_stream_wrapper(route, "Partial answer", error, async_stream, logging_obj)
+
+    with pytest.raises(error_class, match=r" - Rejected by the backend\.$") as excinfo:
+        _chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
+
+    assert not isinstance(excinfo.value, MidStreamFallbackError)
+    assert excinfo.value.status_code == status_code
+
+
+@pytest.mark.parametrize("async_stream", [False, True])
+@pytest.mark.parametrize("route", _ERROR_FRAME_ROUTES)
+@_NON_NUMERIC_CODES
+@pytest.mark.parametrize(
+    ("error_type", "status_code"),
+    [("rate_limit_error", 429), ("server_error", 500), (None, 500)],
+)
+async def test_in_body_error_frame_without_a_numeric_code_or_a_client_error_type_falls_back(
+    async_stream: bool,
+    route: str,
+    code_fields: dict[str, str | None],
+    error_type: str | None,
+    status_code: int,
+    logging_obj: Logging,
+) -> None:
+    error: Final = {"message": "Backend failed.", "type": error_type, **code_fields}
+    response: Final = _error_frame_stream_wrapper(route, "Partial answer", error, async_stream, logging_obj)
+
+    with pytest.raises(MidStreamFallbackError, match="Backend failed") as excinfo:
+        _chunks: Final = [chunk async for chunk in response] if async_stream else list(response)
+
+    assert getattr(excinfo.value.original_exception, "status_code", None) == status_code
 
 
 @pytest.mark.parametrize("async_stream", [False, True])

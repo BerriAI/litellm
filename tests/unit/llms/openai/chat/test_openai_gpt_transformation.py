@@ -382,6 +382,7 @@ class TestOpenAIChatCompletionStreamingHandler:
     def test_chunk_parser_error_payload_without_usable_code_maps_to_500(self):
         """OpenAI-style error payloads may carry a string code (e.g.
         "invalid_api_key") or none at all; those must map to 500, not crash."""
+        from litellm.llms.base_llm.base_model_iterator import UPSTREAM_ERROR_WITHOUT_MESSAGE
         from litellm.llms.openai.common_utils import OpenAIError
 
         handler = OpenAIChatCompletionStreamingHandler(
@@ -403,7 +404,7 @@ class TestOpenAIChatCompletionStreamingHandler:
         with pytest.raises(OpenAIError) as excinfo:
             handler.chunk_parser({"error": {"type": "overloaded", "code": 503}})
         assert excinfo.value.status_code == 503
-        assert excinfo.value.message == '{"type": "overloaded", "code": 503}'
+        assert excinfo.value.message == UPSTREAM_ERROR_WITHOUT_MESSAGE
 
     def test_chunk_parser_tolerates_null_error_field(self):
         """A chunk that carries "error": null alongside real data must parse
