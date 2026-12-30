@@ -14,11 +14,11 @@ import re
 import time
 import types
 from collections import Counter
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping, Sequence, Set
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Iterable, Mapping, Sequence, Set
 from copy import copy
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol
+from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol, TypeVar
 
 import httpx
 from fastapi import FastAPI, HTTPException
@@ -600,7 +600,7 @@ if MCP_AVAILABLE:
     from mcp_types.methods import CLIENT_REQUESTS, SPEC_CLIENT_METHODS
 
     from litellm.proxy.mcp_server import operations
-    from litellm.proxy.mcp_server.auth_profile_selection import resolve_effective_servers
+    from litellm.proxy.mcp_server.auth_profile_selection import hold_last_grant_read, resolve_effective_servers
     from litellm.proxy.mcp_server.contracts import OperationContext
     from litellm.proxy.mcp_server.interactions import InteractionOperation
     from litellm.proxy.mcp_server.operations import (
@@ -655,6 +655,7 @@ if MCP_AVAILABLE:
         ListMCPToolsRestAPIResponseObject,
     )
     from litellm.proxy.mcp_server.sse_transport import SseServerTransport
+    from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 
     def _gateway_create_initialization_options(
         self: "MCPProtocolServer[object]",
@@ -1180,6 +1181,7 @@ if MCP_AVAILABLE:
         async with _legacy_operation_context(ctx, trace=False) as context:
             return await operations.GatewayOperations().execute(DiscoverRequest(params=params), context)
 
+    from mcp.shared.subscriptions import SUBSCRIPTION_ID_META_KEY
     from mcp.types import (
         EmptyResult,
         NotificationParams,
@@ -1189,7 +1191,7 @@ if MCP_AVAILABLE:
         UnsubscribeRequestParams,
     )
 
-    from litellm.proxy.mcp_server.artifact_tools import artifact_database_connected, artifact_tool_definitions
+    from litellm.proxy.mcp_server.artifact_tools import artifact_database_connected, granted_artifact_tools
     from litellm.proxy.mcp_server.subscriptions import GatewaySubscriptions, SubscriptionAuthorization
 
     subscriptions: Final = GatewaySubscriptions()
@@ -1231,11 +1233,32 @@ if MCP_AVAILABLE:
             authorization: Final = SubscriptionAuthorization(initial, authorize, _owner_fingerprint_for)
             yield authorization
 
+    _Served = TypeVar("_Served")
+
+    async def _serve_until_exit_signal(serve: Coroutine[object, object, _Served]) -> _Served | None:
+        """A stream that stays open while its client is connected would hold the proxy open, so end it once the proxy is told to exit."""
+        serve_task: Final = asyncio.ensure_future(serve)
+        exit_task: Final = asyncio.ensure_future(GracefulShutdownManager.wait_for_exit_signal())
+        try:
+            await asyncio.wait((serve_task, exit_task), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            serve_task.cancel()
+            exit_task.cancel()
+            await asyncio.gather(serve_task, exit_task, return_exceptions=True)
+        return None if serve_task.cancelled() else serve_task.result()
+
     async def listen_subscriptions(
         ctx: ServerRequestContext, params: SubscriptionsListenRequestParams
     ) -> SubscriptionsListenResult:
         async with _subscription_authorization(ctx) as authorization:
-            return await subscriptions.listen(ctx, params, authorization, authorization.owner)
+            result: Final = await _serve_until_exit_signal(
+                subscriptions.listen(ctx, params, authorization, authorization.owner)
+            )
+        return (
+            result
+            if result is not None
+            else SubscriptionsListenResult(_meta={SUBSCRIPTION_ID_META_KEY: ctx.request_id})
+        )
 
     async def legacy_notifications(ctx: ServerRequestContext, params: NotificationParams) -> None:
         if _mcp_proxy_mode.get():
@@ -1246,7 +1269,7 @@ if MCP_AVAILABLE:
                     # A caller whose only tools are the gateway's own artifact tools has no upstream to listen to.
                     if (
                         artifact_database_connected()
-                        and await artifact_tool_definitions((await authorization()).user_api_key_auth)
+                        and await granted_artifact_tools((await authorization()).user_api_key_auth)
                         and not await subscriptions.has_targets(authorization)
                     ):
                         return
@@ -2756,6 +2779,7 @@ if MCP_AVAILABLE:
 
     async def handle_streamable_http_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through StreamableHTTP."""
+        hold_last_grant_read()
         try:
             reject_disallowed_mcp_origin(StarletteRequest(scope))
             bad_version: Final = unsupported_protocol_version(scope)
@@ -3116,7 +3140,10 @@ if MCP_AVAILABLE:
                             media_type="application/json",
                         )(scope, receive, send)
                         return
-                    await target_manager.handle_request(scope, receive, local_send)
+                    if scope.get("method") == "GET":
+                        await _serve_until_exit_signal(target_manager.handle_request(scope, receive, local_send))
+                    else:
+                        await target_manager.handle_request(scope, receive, local_send)
                     if use_stateful and session_id and scope.get("method") == "DELETE":
                         _remove_stateful_session_tracking(session_id)
 
@@ -3299,13 +3326,18 @@ if MCP_AVAILABLE:
                 ):
                     request_token: Final = legacy_subscription_request.set(StarletteRequest(scope))
                     try:
-                        await serve_loop(
-                            server,
-                            read_stream,
-                            write_stream,
-                            lifespan_state=connection_auth,
-                            init_options=server.create_initialization_options(),
-                        )
+                        try:
+                            await _serve_until_exit_signal(
+                                serve_loop(
+                                    server,
+                                    read_stream,
+                                    write_stream,
+                                    lifespan_state=connection_auth,
+                                    init_options=server.create_initialization_options(),
+                                )
+                            )
+                        finally:
+                            await write_stream.aclose()
                     finally:
                         legacy_subscription_request.reset(request_token)
 

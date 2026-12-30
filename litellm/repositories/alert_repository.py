@@ -14,7 +14,7 @@ from typing import (
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 from typing_extensions import LiteralString
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.models.alert import (
     METRIC_ALERT_TYPES,
     SUMMARY_ALERT_TYPES,
@@ -312,7 +312,7 @@ class AlertRepository:
                 rows: Final = _HISTORY_ROWS.validate_python(await transaction.query_raw(query, json.dumps(requested)))
             return tuple(_view(alert, rows) for alert in alerts)
         except (PrismaError, TimeoutError, ValueError) as error:
-            verbose_proxy_logger.warning("Alert Usage history unavailable (%s)", type(error).__name__)
+            verbose_db_logger.warning("Alert Usage history unavailable (%s)", type(error).__name__)
             return tuple(AlertView.model_validate(alert.model_dump()) for alert in alerts)
 
 

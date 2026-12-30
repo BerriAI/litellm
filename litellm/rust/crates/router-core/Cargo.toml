@@ -27,5 +27,10 @@ tracing.workspace = true
 veil.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 rstest.workspace = true
 tokio.workspace = true
+
+[[bench]]
+name = "model_list"
+harness = false

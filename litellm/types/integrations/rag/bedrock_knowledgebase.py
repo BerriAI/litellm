@@ -73,25 +73,7 @@ class BedrockKBImplicitFilterConfiguration(TypedDict, total=False):
     metadataAttributes: list[BedrockKBMetadataAttribute] | None
     modelArn: str | None
 
-
-class BedrockKBSelectiveModeConfiguration(TypedDict, total=False):
-    """Configuration for selective mode in reranking."""
-
     # This can be expanded based on actual requirements
-
-
-class BedrockKBMetadataConfiguration(TypedDict, total=False):
-    """Metadata configuration for reranking."""
-
-    selectionMode: str | None
-    selectiveModeConfiguration: BedrockKBSelectiveModeConfiguration | None
-
-
-class BedrockKBModelConfiguration(TypedDict, total=False):
-    """Model configuration for reranking."""
-
-    additionalModelRequestFields: dict[str, object] | None
-    modelArn: str | None
 
 
 class BedrockKBRerankingConfiguration(TypedDict, total=False):
@@ -133,25 +115,8 @@ class BedrockKBRetrievalQuery(TypedDict, total=False):
     image: ReadOnly[BedrockKBInputImage]
 
 
-class BedrockKBGuardrailConfiguration(TypedDict, total=False):
-    """Configuration for guardrails."""
-
-    guardrailId: str | None
-    guardrailVersion: str | None
-
-
 class BedrockKBUserContext(TypedDict):
     userId: ReadOnly[str]
-
-
-class BedrockKBRequest(TypedDict, total=False):
-    """Complete request structure for Bedrock Knowledge Base retrieval."""
-
-    guardrailConfiguration: BedrockKBGuardrailConfiguration | None
-    nextToken: str | None
-    retrievalConfiguration: BedrockKBRetrievalConfiguration | None
-    retrievalQuery: BedrockKBRetrievalQuery
-    userContext: ReadOnly[BedrockKBUserContext | None]
 
 
 #########################################################################
