@@ -407,7 +407,19 @@ def supported_decisions_providers() -> tuple[str, ...]:
 
 def _decisions_provider_config(model: str, custom_llm_provider: str) -> BaseDecisionsConfig | None:
     provider: Final = next((member for member in LlmProviders if member.value == custom_llm_provider), None)
-    return None if provider is None else ProviderConfigManager.get_provider_decisions_config(model, provider)
+    if provider is None:
+        return ProviderConfigManager.get_custom_provider_decisions_config(model, custom_llm_provider)
+    return ProviderConfigManager.get_provider_decisions_config(model, provider)
+
+
+def _connection_check_config(model: str, custom_llm_provider: str) -> BaseDecisionsConfig | None:
+    """The config for a deployment or request model that still carries its provider prefix.
+
+    A plugin's `decisions_config` takes the model as the call sends it upstream, without the prefix.
+    """
+    if any(member.value == custom_llm_provider for member in LlmProviders):
+        return _decisions_provider_config(model, custom_llm_provider)
+    return _decisions_provider_config(model.removeprefix(f"{custom_llm_provider}/"), custom_llm_provider)
 
 
 def get_decisions_provider_config(model: str, custom_llm_provider: str) -> BaseDecisionsConfig:
@@ -431,7 +443,7 @@ def validate_router_connection(model: str, provider: str | None, request: Mappin
     if provider is None or not isinstance(api_base, str) or not api_base:
         return
     api_key: Final = request.get("api_key")
-    provider_config: Final = get_decisions_provider_config(model, provider)
+    provider_config: Final = _connection_check_config(model, provider) or get_decisions_provider_config(model, provider)
     try:
         provider_config.validate_client_connection(api_base, api_key if isinstance(api_key, str) else None)
     except ValueError as error:
@@ -525,7 +537,7 @@ def _connection_refusal(litellm_params: Mapping[str, object]) -> litellm.BadRequ
 def _validate_deployment_connection(litellm_params: Mapping[str, object]) -> None:
     model: Final = litellm_params.get("model")
     provider: Final = provider_for_generic_call(litellm_params)
-    if not isinstance(model, str) or provider is None or _decisions_provider_config(model, provider) is None:
+    if not isinstance(model, str) or provider is None or _connection_check_config(model, provider) is None:
         return
     validate_router_connection(model, provider, litellm_params)
 
