@@ -1291,7 +1291,17 @@ def test_health_checks_skip_billed_media_by_the_mode_the_probe_would_run():
     )
 
 
-@pytest.mark.parametrize("model", ("huggingface/acme/llm", "lemonade/local-llm", "ollama/unmapped-local-llm"))
+@pytest.mark.parametrize(
+    "model",
+    (
+        "huggingface/acme/llm",
+        "lemonade/local-llm",
+        "ollama/unmapped-local-llm",
+        "huggingface/*",
+        "lemonade/*",
+        "ollama/*",
+    ),
+)
 def test_working_out_which_checks_bill_media_calls_no_provider(model: str):
     deployment: Final = {"litellm_params": {"model": model}, "model_info": {"id": "local"}}
 

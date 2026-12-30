@@ -211,18 +211,10 @@ def _health_check_requires_audio_output(
     base_model: Final = model_info.get("base_model") or probe_params.get("base_model")
     checked_model: Final = base_model if isinstance(base_model, str) and model == deployment_model else model
     checked_model_prefix: Final = checked_model.partition("/")[0]
-    return _supports_audio_output(
-        checked_model, checked_model_prefix if checked_model_prefix in _AUDIO_OUTPUT_PROBE_PROVIDERS else provider
+    return litellm.supports_audio_output(
+        model=checked_model,
+        custom_llm_provider=checked_model_prefix if checked_model_prefix in _AUDIO_OUTPUT_PROBE_PROVIDERS else provider,
     )
-
-
-def _uncached_supports_audio_output(model: str, custom_llm_provider: str) -> bool:
-    return litellm.supports_audio_output(model=model, custom_llm_provider=custom_llm_provider)
-
-
-_supports_audio_output: Final = VersionCached(
-    _uncached_supports_audio_output, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE
-)
 
 
 def _health_check_audio_output_params(

@@ -206,14 +206,18 @@ def _wildcard_route(wildcard: str, custom_llm_provider: str) -> tuple[str, str, 
     return provider_prefix, route_prefix, model_regex
 
 
+def _cost_map_chat_row(model: str, custom_llm_provider: str) -> bool:
+    return any(cost_map_entry(name).get("mode") == "chat" for name in (model, f"{custom_llm_provider}/{model}"))
+
+
 def wildcard_serves_only_models_priced_per_clip(wildcard: str, custom_llm_provider: str) -> bool:
-    from litellm.litellm_core_utils.llm_request_utils import rank_chat_models_from_llm_provider
+    from litellm.utils import bundled_provider_models
 
     provider_prefix, _, model_regex = _wildcard_route(wildcard, custom_llm_provider)
     served: Final = tuple(
-        ranked_model.model
-        for ranked_model in rank_chat_models_from_llm_provider(custom_llm_provider)
-        if model_regex.fullmatch(ranked_model.model.removeprefix(provider_prefix))
+        model
+        for model in bundled_provider_models(custom_llm_provider)
+        if model_regex.fullmatch(model.removeprefix(provider_prefix)) and _cost_map_chat_row(model, custom_llm_provider)
     )
     return bool(served) and all(_priced_per_generated_clip(model, custom_llm_provider) for model in served)
 
