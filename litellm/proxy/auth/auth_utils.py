@@ -459,6 +459,14 @@ _DEPLOYMENT_LIST: Final = TypeAdapter(tuple[DeploymentTypedDict, ...], config=Co
 def _model_group_deployments(
     model: str, llm_router: Router, team_id: str | None = None
 ) -> Sequence[DeploymentTypedDict]:
+    return _routed_group_deployments(model, llm_router, team_id) or _deployments_serving_litellm_model(
+        model, llm_router, team_id
+    )
+
+
+def _routed_group_deployments(
+    model: str, llm_router: Router, team_id: str | None = None
+) -> Sequence[DeploymentTypedDict]:
     registry: Final = llm_router.registry()
     provider_group: Final = model.split("/", 1)[0]
     if team_id is not None and registry.routing_group(model) is None:
@@ -470,7 +478,7 @@ def _model_group_deployments(
     return (
         registry.deployments(model, source="routed_group", team_id=team_id)
         or (registry.deployments(provider_group, team_id=team_id) if provider_group in provider_list else None)
-        or _deployments_serving_litellm_model(model, llm_router, team_id)
+        or ()
     )
 
 
@@ -950,7 +958,7 @@ def _routed_opt_in_hop(
 ) -> tuple[frozenset[str], frozenset[str]]:
     frontier, reached = frontier_and_reached
     llm_router, team_id = router_and_team
-    deployments: Final = chain.from_iterable(_model_group_deployments(model, llm_router, team_id) for model in frontier)
+    deployments: Final = chain.from_iterable(_routed_group_deployments(model, llm_router, team_id) for model in frontier)
     routed_groups: Final = frozenset(deployment["model_name"] for deployment in deployments) - reached
     fallbacks: Final = frozenset[str]().union(
         *(router_fallback_model_names(name, llm_router, _EVERY_FALLBACK_TYPE) for name in routed_groups)

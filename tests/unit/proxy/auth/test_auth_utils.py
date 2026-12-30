@@ -6580,6 +6580,36 @@ def test_a_saved_prompt_naming_a_deployments_provider_model_is_judged_by_that_de
     )
 
 
+@pytest.mark.parametrize(
+    ("prompt_model", "refused"),
+    [
+        ("bedrock/us.anthropic.claude-haiku-5-5", None),
+        ("bedrock/us.anthropic.claude-sonnet-5-5", "aws_region_name"),
+    ],
+    ids=["names-the-region-less-deployment", "names-the-pinned-deployment"],
+)
+def test_a_saved_prompt_naming_a_provider_model_is_not_judged_by_other_models_of_the_same_group(
+    prompt_model: str, refused: str | None
+) -> None:
+    from litellm.proxy.auth.auth_utils import unopted_aws_field_error
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": "claude", "litellm_params": {"model": "bedrock/us.anthropic.claude-haiku-5-5"}},
+            {
+                "model_name": "claude",
+                "litellm_params": {"model": "bedrock/us.anthropic.claude-sonnet-5-5", "aws_region_name": "us-east-1"},
+            },
+        ]
+    )
+    error: Final = unopted_aws_field_error(
+        (("aws_region_name", "us-west-2"),), prompt_model, {}, router, None, runs_as_batch=True
+    )
+    assert (None if error is None else str(error).split(" is not allowed")[0]) == (
+        None if refused is None else f"Rejected Request: {refused}"
+    )
+
+
 @pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
 @pytest.mark.parametrize("value", [None, "caller-chosen"])
 @pytest.mark.parametrize("nested_under", [None, "extra_body"])
