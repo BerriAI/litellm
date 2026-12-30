@@ -15,7 +15,7 @@ from typing import Final, Literal, cast
 
 import anthropic
 import openai
-from anthropic.types import MessageParam, OutputConfigParam, ThinkingConfigParam, ToolParam
+from anthropic.types import Message, MessageParam, OutputConfigParam, ThinkingConfigParam, ToolUnionParam
 from e2e_metadata import step
 from llm_translation.sdk_clients import NO_PROXY_CACHE
 from model_launch.replies import Call, Reply, chat_reply, messages_reply, responses_reply
@@ -280,11 +280,14 @@ def hold_responses(
     stream: bool,
     resend_history: bool,
     summary: bool = True,
+    before_turn: Callable[[int], None] | None = None,
 ) -> Transcript:
     history: tuple[ResponseInputItemParam, ...] = ()  # rebind-ok: the conversation grows by one turn per request
     previous: str | None = None  # rebind-ok: each request points at the response before it
     recorded: tuple[tuple[Reply, ...], ...] = ()  # rebind-ok: one entry per finished user turn
-    for turn in turns:
+    for index, turn in enumerate(turns):
+        if before_turn is not None:
+            before_turn(index)
         pending: tuple[ResponseInputItemParam, ...] = ({"role": "user", "content": turn.prompt},)
         replies: tuple[Reply, ...] = ()  # rebind-ok: one entry per request in this turn
         for _ in range(MAX_REQUESTS_PER_TURN):
@@ -456,11 +459,14 @@ ENABLED_THINKING_BUDGET: Final = 4096
 
 @dataclass(frozen=True, slots=True)
 class MessagesClient:
-    """How a /v1/messages client shapes what it sends: its thinking mode, cache breakpoints, and stop sequences."""
+    """How a /v1/messages client shapes what it sends: its thinking mode, cache breakpoints, stop sequences, the
+    provider's own server tools next to the turn's function tools, and request fields the gateway reads."""
 
     thinking: ThinkingMode = "adaptive"
     cache_control: bool = False
     stop_sequences: tuple[str, ...] = ()
+    server_tools: tuple[ToolUnionParam, ...] = ()
+    extra_body: Mapping[str, object] = MappingProxyType({})
 
 
 PLAIN_MESSAGES_CLIENT: Final = MessagesClient()
@@ -476,8 +482,11 @@ def _thinking(mode: ThinkingMode) -> ThinkingConfigParam | anthropic.Omit:
             return anthropic.omit
 
 
-def _messages_extra_body(mode: ThinkingMode) -> dict[str, object]:
-    return {**NO_PROXY_CACHE, **({"thinking": {"type": "between_tools"}} if mode == "between_tools" else {})}
+def _messages_extra_body(messages_client: MessagesClient) -> dict[str, object]:
+    between_tools: Final = (
+        {"thinking": {"type": "between_tools"}} if messages_client.thinking == "between_tools" else {}
+    )
+    return {**NO_PROXY_CACHE, **between_tools, **messages_client.extra_body}
 
 
 def _output_config(turn: Turn) -> OutputConfigParam:
@@ -487,8 +496,26 @@ def _output_config(turn: Turn) -> OutputConfigParam:
     return {"effort": "high", "format": {"type": "json_schema", "schema": schema}}
 
 
-def _messages_tools(turn: Turn) -> list[ToolParam]:
-    return [{"name": tool.name, "description": tool.description, "input_schema": tool.schema()} for tool in turn.tools]
+def _messages_tools(turn: Turn, messages_client: MessagesClient) -> list[ToolUnionParam]:
+    return [
+        *({"name": tool.name, "description": tool.description, "input_schema": tool.schema()} for tool in turn.tools),
+        *messages_client.server_tools,
+    ]
+
+
+APPLIED_GUARDRAILS_HEADER: Final = "x-litellm-applied-guardrails"
+
+
+@dataclass(frozen=True, slots=True)
+class _Answer:
+    message: Message
+    applied_guardrails: frozenset[str]
+    safeguard_reviewed: bool
+
+
+def _guardrail_names(headers: Mapping[str, str]) -> frozenset[str]:
+    header: Final = headers[APPLIED_GUARDRAILS_HEADER] if APPLIED_GUARDRAILS_HEADER in headers else ""
+    return frozenset(name.strip() for name in header.split(",") if name.strip())
 
 
 def _message(
@@ -499,11 +526,11 @@ def _message(
     messages_client: MessagesClient,
     *,
     stream: bool,
-) -> anthropic.types.Message:
-    tools: Final = _messages_tools(turn)
+) -> _Answer:
+    tools: Final = _messages_tools(turn, messages_client)
     stop_sequences: Final = list(messages_client.stop_sequences)
     if not stream:
-        return client.messages.create(
+        raw: Final = client.messages.with_raw_response.create(
             model=model,
             messages=list(messages),
             tools=tools if tools else anthropic.omit,
@@ -511,8 +538,10 @@ def _message(
             thinking=_thinking(messages_client.thinking),
             output_config=_output_config(turn),
             stop_sequences=stop_sequences if stop_sequences else anthropic.omit,
-            extra_body=_messages_extra_body(messages_client.thinking),
+            extra_body=_messages_extra_body(messages_client),
         )
+        message: Final = raw.parse()
+        return _Answer(message, _guardrail_names(raw.headers), "safeguard_results" in (message.model_extra or {}))
     with client.messages.stream(
         model=model,
         messages=list(messages),
@@ -521,9 +550,12 @@ def _message(
         thinking=_thinking(messages_client.thinking),
         output_config=_output_config(turn),
         stop_sequences=stop_sequences if stop_sequences else anthropic.omit,
-        extra_body=_messages_extra_body(messages_client.thinking),
+        extra_body=_messages_extra_body(messages_client),
     ) as events:
-        return events.get_final_message()
+        deltas: Final = tuple(event.delta for event in events if event.type == "message_delta")
+        streamed: Final = events.get_final_message()
+        applied: Final = _guardrail_names(events.response.headers)
+    return _Answer(streamed, applied, any("safeguard_results" in (delta.model_extra or {}) for delta in deltas))
 
 
 def _messages_sent(history: Sequence[MessageParam], messages_client: MessagesClient) -> Sequence[MessageParam]:
@@ -542,19 +574,25 @@ def hold_messages(
     *,
     stream: bool,
     messages_client: MessagesClient = PLAIN_MESSAGES_CLIENT,
+    before_turn: Callable[[int], None] | None = None,
 ) -> Transcript:
     history: tuple[MessageParam, ...] = ()  # rebind-ok: the conversation grows by one turn per request
     recorded: tuple[tuple[Reply, ...], ...] = ()  # rebind-ok: one entry per finished user turn
-    for turn in turns:
+    for index, turn in enumerate(turns):
+        if before_turn is not None:
+            before_turn(index)
         history = (*history, {"role": "user", "content": turn.prompt})
         replies: tuple[Reply, ...] = ()  # rebind-ok: one entry per request in this turn
         for _ in range(MAX_REQUESTS_PER_TURN):
-            message = _message(
+            answer = _message(
                 client, model, turn, _messages_sent(history, messages_client), messages_client, stream=stream
             )
+            message = answer.message
             if message.stop_reason == "refusal":
                 raise ModelRefused(repr(message))
-            reply = messages_reply(message)
+            reply = messages_reply(
+                message, applied_guardrails=answer.applied_guardrails, safeguard_reviewed=answer.safeguard_reviewed
+            )
             history = (
                 *history,
                 cast(

@@ -5,13 +5,13 @@ deployment per test."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Final, Literal
 
 import pytest
 from e2e_config import unique_marker
-from e2e_metadata import Capability, Domain, Mode, Route, Subject, meta
+from e2e_metadata import Capability, Domain, Mode, Provider, Route, Subject, meta
 from lifecycle import ResourceManager
 from llm_translation.sdk_clients import SdkClients
 from model_launch.conversations import (
@@ -93,14 +93,29 @@ def _runs(leg: Leg, provider_route: LaunchRoute) -> bool:
     return not leg.previous_response_id or provider_route in STORES_RESPONSES
 
 
+def _pairs(where: Where, route: LaunchRoute | None) -> Iterator[tuple[str, LaunchRoute]]:
+    listed: Final[tuple[tuple[str, LaunchRoute], ...]] = tuple(
+        launch for launch in LAUNCH_MODELS.launches() if where(*launch)
+    )
+    if route is None:
+        return iter(listed)
+    return ((model, route) for model in dict.fromkeys(model for model, _ in listed))
+
+
 def launches(
     leg: Leg,
     *,
     where: Where = every_route,
     capabilities: tuple[Capability, ...] = (Capability.FUNCTION_CALLING, Capability.REASONING),
+    route: LaunchRoute | None = None,
+    through: tuple[Provider, ...] = (),
+    with_models: tuple[str, ...] = (),
+    domain: Domain = Domain.LLM_TRANSLATION,
 ) -> pytest.MarkDecorator:
     """One test per launch model and route, with the id `<model>-<route>`, since the release line builds select the
-    launches a pull request adds with `-k "[<model>-<route>]"`."""
+    launches a pull request adds with `-k "[<model>-<route>]"`. `route` runs each model `where` selects on that route
+    instead of the ones it is listed on, `through` names the providers a hop in front of the route adds, and
+    `with_models` the other models the test drives."""
     return pytest.mark.parametrize(
         ("model", "provider_route"),
         [
@@ -110,17 +125,17 @@ def launches(
                 id=f"{model}-{provider_route}",
                 marks=meta(
                     Subject(
-                        domain=Domain.LLM_TRANSLATION,
+                        domain=domain,
                         route=leg.route,
-                        providers=(provider_for(provider_route),),
-                        models=(model,),
+                        providers=(provider_for(provider_route), *through),
+                        models=(model, *with_models),
                         capabilities=capabilities,
                         mode=leg.mode,
                     )
                 ),
             )
-            for model, provider_route in LAUNCH_MODELS.launches()
-            if where(model, provider_route) and _runs(leg, provider_route)
+            for model, provider_route in _pairs(where, route)
+            if _runs(leg, provider_route)
         ],
     )
 
@@ -149,6 +164,7 @@ class Launch:
         chat_client: ChatClient = PLAIN_CHAT_CLIENT,
         messages_client: MessagesClient = PLAIN_MESSAGES_CLIENT,
         summary: bool = True,
+        before_turn: Callable[[int], None] | None = None,
     ) -> Transcript:
         match leg.endpoint:
             case "responses":
@@ -160,6 +176,7 @@ class Launch:
                     stream=leg.stream,
                     resend_history=not leg.previous_response_id,
                     summary=summary,
+                    before_turn=before_turn,
                 )
             case "chat":
                 return hold_chat(
@@ -173,6 +190,7 @@ class Launch:
                     stock,
                     stream=leg.stream,
                     messages_client=messages_client,
+                    before_turn=before_turn,
                 )
 
 
