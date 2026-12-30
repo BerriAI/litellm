@@ -1805,6 +1805,41 @@ async def test_newer_log_replaces_the_empty_file_that_the_failed_try_of_the_olde
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("data_lake", ["entra"], indirect=True)
+@pytest.mark.parametrize("retry_stores_the_older_log", [True, False])
+async def test_entra_log_sent_after_a_failed_upload_waits_for_the_retry_of_its_file_and_replaces_what_it_left(
+    data_lake, retry_stores_the_older_log: bool
+):
+    logger: Final = AzureBlobStorageLogger(clock=lambda: 1_000.0)
+    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
+    older, newer = _two_logs_of_one_file()
+    retry_goes_on: Final = asyncio.Event()
+
+    async def only_the_retry_is_slow() -> None:
+        del data_lake.slow["call-1.json"]
+        _ = await retry_goes_on.wait()
+
+    data_lake.append_fails_once.extend(["call-1.json"] * (1 if retry_stores_the_older_log else 2))
+    logger.log_queue.append(older)
+    await logger.flush_queue()
+    data_lake.slow["call-1.json"] = only_the_retry_is_slow
+    retry: Final = asyncio.create_task(logger.retry_held_logs())
+    while "call-1.json" in data_lake.slow:
+        await asyncio.sleep(0)
+    data_lake.busy_once.append("chatcmpl-1.json")
+    logger.log_queue.extend([_queued_log(*_chat_events("chatcmpl-1")[0]), newer])
+
+    await asyncio.wait_for(logger.flush_queue(), timeout=5)
+    retry_goes_on.set()
+    await retry
+    await logger.retry_held_logs()
+
+    assert json.loads(next(content for path, content in data_lake.files.items() if "call-1" in path))["status"] == (
+        "success"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_lake", ["entra"], indirect=True)
 async def test_newer_log_held_untried_replaces_the_empty_file_the_older_log_of_its_flush_left(data_lake):
     logger: Final = _logger_holding_a_token()
     data_lake.busy_once.extend(["chatcmpl-1.json", "chatcmpl-2.json"])

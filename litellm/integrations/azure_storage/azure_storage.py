@@ -181,10 +181,11 @@ _file_a_retry_may_replace: Final[ContextVar[str | None]] = ContextVar(
 
 @dataclass(slots=True)
 class _UploadReport:
-    """What one upload tells the code that started it: the ETag of the file it created, and for a failure the
+    """What one upload tells the code that started it: the ETags of the file it created and stored, and for a failure the
     account key upload method logged without raising, whether storage refused it because the file had changed"""
 
     created_etag: str | None = None
+    stored_etag: str | None = None
     account_key_refusal: bool | None = None
 
 
@@ -508,14 +509,16 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         """With Entra ID a flush used to send nothing after its first failed upload, so the logs after one are
         sent the way a retry is, and never write over a file that is already stored. Such a log may still replace
         the empty file that a failed try of an older log of its file left. A retry of an older log of the file that
-        is in flight is stopped first, so this log is sent now, as it was before there were retries"""
+        is in flight is stopped first, so this log is sent now, as it was before there were retries. A log that is
+        sent the way a retry is waits for that retry instead, and then replaces only what the retry left"""
         after_a_failure: Final = not self.azure_storage_account_key and any(log is not None for log in earlier)
-        tried: Final = not (after_a_failure and _storage_is_failing(earlier))
         file_path: Final = self._file_path_of(item)
-        in_flight: Final = self._retry_in_flight
-        if tried and in_flight is not None and in_flight[0] == file_path:
-            _ = in_flight[1].cancel()
-            _ = await asyncio.wait((in_flight[1],))
+        older_retry: Final = self._retry_in_flight if (self._retry_in_flight or ("",))[0] == file_path else None
+        waits: Final = after_a_failure and older_retry is not None
+        tried: Final = not (waits or after_a_failure and _storage_is_failing(earlier))
+        if tried and older_retry is not None:
+            _ = older_retry[1].cancel()
+            _ = await asyncio.wait((older_retry[1],))
         left_by_an_older_try: Final = (
             held.created_etag for held in self._held if self._file_path_of(held) == file_path
         )
@@ -527,7 +530,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         kept: Final = await self._upload_or_keep(log) if tried else log
         if kept is not None:
             self._hold(kept, tried)
-        return kept
+        return None if waits else kept
 
     def _hold(self, log: AzureStorageLogQueueItem, tried: bool) -> None:
         """A failed try may have reached storage, and an older log of the same file sent after it would write over
@@ -567,9 +570,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
                 )
 
     async def _retried(self, item: AzureStorageLogQueueItem, now: float) -> AzureStorageLogQueueItem | None:
-        """The retry runs as its own task so that a flush with a newer log of the file can stop it. A flush may
-        also have held a newer log of the file untried while this retry ran, in place of the retried one. The
-        newer log is then the one to replace the empty file this retry left"""
+        """The retry runs as its own task so that a flush with a newer log of the file can stop it"""
         file_path: Final = self._file_path_of(item)
         upload: Final = asyncio.ensure_future(self._upload_or_keep(item, now))
         self._retry_in_flight = (file_path, upload)
@@ -580,16 +581,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             self._retry_in_flight = None
         kept: Final = None if upload.cancelled() else upload.result()
         still_held: Final = () if kept is None or kept.retry_at < now else (kept,)
-        replaced: Final = kept is not None and not any(held is item for held in self._held)
-        left: Final = kept.created_etag if kept is not None and replaced else None
-        self._held[:] = chain.from_iterable(
-            still_held
-            if held is item
-            else (replace(held, created_etag=left),)
-            if left is not None and self._file_path_of(held) == file_path
-            else (held,)
-            for held in self._held
-        )
+        self._held[:] = chain.from_iterable(still_held if held is item else (held,) for held in self._held)
         return kept
 
     def _file_path_of(self, item: AzureStorageLogQueueItem) -> str:
@@ -645,9 +637,11 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         refusal: Final = await self._refusal_of_the_upload(attempt, may_replace, report)
         if refusal is None:
             self._forget_older_logs_of(attempt)
+            self._leave_the_file_to_newer_logs(attempt, report.stored_etag)
             return None
         if may_replace is not None and refusal:
             return None
+        self._leave_the_file_to_newer_logs(attempt, report.created_etag or attempt.created_etag)
         now: Final = max(self._clock(), retried_at)  # a clock set back mid-retry must not read as an hour gone
         first_failed_at: Final = now if attempt.first_failed_at is None else attempt.first_failed_at
         return replace(
@@ -658,6 +652,17 @@ class AzureBlobStorageLogger(CustomBatchLogger):
                 first_failed_at + _MAX_RETRY_AGE_SECONDS,
             ),
             created_etag=report.created_etag or attempt.created_etag,
+        )
+
+    def _leave_the_file_to_newer_logs(self, log: AzureStorageLogQueueItem, etag: str | None) -> None:
+        """A flush may hold a newer log of the file untried while this upload runs. That log is sent later than
+        its flush, so it may only replace the file exactly as this upload left it"""
+        file_path: Final = self._file_path_of(log)
+        self._held[:] = (
+            replace(held, created_etag=etag)
+            if held.queued > log.queued and self._file_path_of(held) == file_path
+            else held
+            for held in self._held
         )
 
     async def _refusal_of_the_upload(
@@ -767,8 +772,12 @@ class AzureBlobStorageLogger(CustomBatchLogger):
                 "Authorization": f"Bearer {self.azure_auth_token}",
                 **({"If-Match": created_etag} if created_etag and _file_a_retry_may_replace.get() else {}),
             }
-            response: Final = await client.patch(f"{base_url}?action=flush&position={position}", headers=headers)
-            response.raise_for_status()
+            response: Final[httpx.Response] = await client.patch(
+                f"{base_url}?action=flush&position={position}", headers=headers
+            )
+            _ = response.raise_for_status()
+            if report is not None:
+                report.stored_etag = dict(response.headers).get("etag")
             verbose_logger.debug("Successfully flushed data")
         except Exception as e:
             verbose_logger.exception("Error flushing data: %s", e)
@@ -961,9 +970,14 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         )
         etag: Final = _report_the_file_created((as_str_mapping(created) or {}).get("etag"))
         await file_client.append_data(data=content, offset=0, length=len(content))
-        if may_replace is None or etag is None:
-            await file_client.flush_data(position=len(content), offset=0)
-            return
-        await file_client.flush_data(
-            position=len(content), offset=0, etag=etag, match_condition=MatchConditions.IfNotModified
+        flushed: Final = await (
+            file_client.flush_data(position=len(content), offset=0)
+            if may_replace is None or etag is None
+            else file_client.flush_data(
+                position=len(content), offset=0, etag=etag, match_condition=MatchConditions.IfNotModified
+            )
         )
+        report: Final = _report_of_the_upload.get()
+        stored_etag: Final = (as_str_mapping(flushed) or {}).get("etag")
+        if report is not None and isinstance(stored_etag, str):
+            report.stored_etag = stored_etag
