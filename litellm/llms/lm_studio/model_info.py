@@ -10,6 +10,7 @@ from pydantic import BeforeValidator, ConfigDict, Field, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.openai_like.model_info import discovery_fetch_lock
 from litellm.types.llms.base import LiteLLMBaseModel
 
 RESPONSE_REUSE_SECONDS: Final = 60
@@ -118,23 +119,39 @@ async def get_lm_studio_model_info(
         "lm_studio_model_info:"
         + hashlib.sha256(json.dumps((str(current_url), sorted(headers.items()))).encode()).hexdigest()
     )
+    async with discovery_fetch_lock(cache_key):
+        models: Final = await _cached_or_fetched_models(
+            cache_key=cache_key,
+            cache=cache,
+            client=client,
+            current_url=current_url,
+            legacy_url=base.copy_with(raw_path=prefix + b"/api/v0/models" + separator + query, fragment=None),
+            headers=headers,
+        )
+    return None if models is None else models.token_limits(model)
+
+
+async def _cached_or_fetched_models(
+    *,
+    cache_key: str,
+    cache: _MetadataCache,
+    client: AsyncHTTPHandler,
+    current_url: httpx.URL,
+    legacy_url: httpx.URL,
+    headers: Mapping[str, str],
+) -> _ModelsV1 | _ModelsV0 | None:
     cached: Final[object] = cache.get_cache(cache_key)
     if isinstance(cached, _Unavailable):
         return None
     if isinstance(cached, (_ModelsV1, _ModelsV0)):
-        return cached.token_limits(model)
-    models: Final = await _fetch_models(
-        client=client,
-        current_url=current_url,
-        legacy_url=base.copy_with(raw_path=prefix + b"/api/v0/models" + separator + query, fragment=None),
-        headers=headers,
-    )
+        return cached
+    models: Final = await _fetch_models(client=client, current_url=current_url, legacy_url=legacy_url, headers=headers)
     if models is None:
         verbose_logger.debug("Could not discover LM Studio model token limits")
         cache.set_cache(cache_key, _Unavailable(), ttl=RESPONSE_REUSE_SECONDS)
         return None
     cache.set_cache(cache_key, models, ttl=RESPONSE_REUSE_SECONDS)
-    return models.token_limits(model)
+    return models
 
 
 async def _fetch_models(
@@ -151,12 +168,12 @@ async def _fetch_models(
 
 
 async def _get(*, client: AsyncHTTPHandler, url: httpx.URL, headers: Mapping[str, str]) -> httpx.Response:
-    return await client.get(  # pyright: ignore[reportUnknownMemberType]  # untyped options
-        url=str(url),
-        headers=dict(headers),
+    return await client.get_with_response_limit(
+        str(url),
+        headers=httpx.Headers(headers),
         timeout=httpx.Timeout(5.0),
+        max_bytes=2 * 1024 * 1024,
         follow_redirects=False,
-        max_response_bytes=2 * 1024 * 1024,
     )
 
 
@@ -170,8 +187,4 @@ def _parse(response: httpx.Response, shape: type[_Models]) -> _Models | None:
 
 
 def _token_limits(context: int | None) -> Mapping[str, int] | None:
-    return (
-        MappingProxyType({"max_tokens": context, "max_input_tokens": context, "max_output_tokens": context})
-        if context is not None
-        else None
-    )
+    return MappingProxyType({"max_input_tokens": context}) if context is not None else None

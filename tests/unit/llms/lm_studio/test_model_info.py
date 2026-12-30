@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Mapping
 from typing import Final
 from unittest.mock import Mock
@@ -69,15 +70,12 @@ async def test_matches_loaded_instances_without_using_theoretical_limits(model: 
     if model == "incomplete":
         assert result is None
         return
-    assert result == (
-        {}
-        if expected is None
-        else {"max_tokens": expected, "max_input_tokens": expected, "max_output_tokens": expected}
-    )
+    assert result == ({} if expected is None else {"max_input_tokens": expected})
 
 
 @pytest.mark.parametrize("base_path", ("", "/v1/", "/api/v1", "/api/v0"))
 @pytest.mark.parametrize("prefix", ("/tenant", "/tenant%2Fid"))
+@pytest.mark.parametrize("query", ("tenant=one%2Ftwo", "tenant=one%2Ftwo&flag=&tag=a&tag=b"))
 @pytest.mark.parametrize(
     "current_api_response",
     (
@@ -87,16 +85,16 @@ async def test_matches_loaded_instances_without_using_theoretical_limits(model: 
     ),
 )
 async def test_legacy_fallback_preserves_origin_and_proxy_prefix(
-    base_path: str, prefix: str, current_api_response: httpx.Response
+    base_path: str, prefix: str, query: str, current_api_response: httpx.Response
 ) -> None:
     def respond(request: httpx.Request) -> httpx.Response:
         assert request.url.host == "backend.test"
         assert request.headers["authorization"] == "Bearer local-key"
-        assert request.url.query == b"tenant=one%2Ftwo"
+        assert request.url.query == query.encode()
         assert request.url.fragment == ""
-        if request.url.raw_path == f"{prefix}/api/v1/models?tenant=one%2Ftwo".encode():
+        if request.url.raw_path == f"{prefix}/api/v1/models?{query}".encode():
             return current_api_response
-        assert request.url.raw_path == f"{prefix}/api/v0/models?tenant=one%2Ftwo".encode()
+        assert request.url.raw_path == f"{prefix}/api/v0/models?{query}".encode()
         return httpx.Response(
             200,
             json={
@@ -114,16 +112,16 @@ async def test_legacy_fallback_preserves_origin_and_proxy_prefix(
         cache: Final = InMemoryCache()
         result: Final = await get_lm_studio_model_info(
             model="org/model",
-            api_base=f"https://backend.test{prefix}{base_path}?tenant=one%2Ftwo#ignored",
+            api_base=f"https://backend.test{prefix}{base_path}?{query}#ignored",
             headers={"authorization": "Bearer local-key"},
             client=handler,
             cache=cache,
         )
-        assert result == {"max_tokens": 4096, "max_input_tokens": 4096, "max_output_tokens": 4096}
+        assert result == {"max_input_tokens": 4096}
         assert (
             await get_lm_studio_model_info(
                 model="unloaded",
-                api_base=f"https://backend.test{prefix}{base_path}?tenant=one%2Ftwo#ignored",
+                api_base=f"https://backend.test{prefix}{base_path}?{query}#ignored",
                 headers={"authorization": "Bearer local-key"},
                 client=handler,
                 cache=cache,
@@ -187,7 +185,7 @@ async def test_embedding_models_advertise_no_limits_since_lm_studio_truncates_th
     assert limits == {
         "org/embedder": {},
         "embedder-copy": {},
-        "org/chat": {"max_tokens": 4096, "max_input_tokens": 4096, "max_output_tokens": 4096},
+        "org/chat": {"max_input_tokens": 4096},
     }
 
 
@@ -276,6 +274,48 @@ async def test_server_without_the_model_loaded_is_known_to_have_no_limits() -> N
             == {}
         )
         assert responder.call_count == 1
+
+
+async def test_concurrent_lookups_on_one_server_share_one_request() -> None:
+    calls: Final = Mock()
+    release: Final = asyncio.Event()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        calls()
+        await release.wait()
+        return httpx.Response(
+            200,
+            json={
+                "models": [
+                    {
+                        "key": f"org/m{i}",
+                        "loaded_instances": [{"id": f"org/m{i}", "config": {"context_length": 1024 * i}}],
+                    }
+                    for i in (1, 2, 3)
+                ]
+            },
+        )
+
+    handler: Final = AsyncHTTPHandler()
+    await handler.client.aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        handler.client = client
+        cache: Final = InMemoryCache()
+        lookups: Final = asyncio.gather(
+            *(
+                get_lm_studio_model_info(
+                    model=f"org/m{i}", api_base="https://backend.test/v1", headers={}, client=handler, cache=cache
+                )
+                for i in (1, 2, 3)
+            )
+        )
+        for _ in range(200):
+            await asyncio.sleep(0)
+        release.set()
+        results: Final = await lookups
+
+    assert results == [{"max_input_tokens": 1024}, {"max_input_tokens": 2048}, {"max_input_tokens": 3072}]
+    assert calls.call_count == 1
 
 
 async def test_cache_is_scoped_to_server_and_credentials_and_refreshes_context() -> None:

@@ -325,9 +325,9 @@ def _upstream_models_response(provider: str, context: int) -> httpx.Response:
     )
 
 
-@pytest.mark.parametrize("provider", ("hosted_vllm", "lm_studio"))
+@pytest.mark.parametrize(("provider", "discovered_output"), (("hosted_vllm", 8192), ("lm_studio", None)))
 async def test_discovered_limits_outlast_their_cache_ttl_while_refreshes_fail(
-    provider: str, monkeypatch: pytest.MonkeyPatch
+    provider: str, discovered_output: int | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
     clock: Final = Mock(return_value=0.0)
@@ -361,18 +361,18 @@ async def test_discovered_limits_outlast_their_cache_ttl_while_refreshes_fail(
         clock.return_value = 2 * MODEL_INFO_REFRESH_SECONDS + 1
         router.cache.in_memory_cache.flush_cache()
         await router.arefresh_model_info(client=handler)
-        assert router.get_configured_token_limits("local") == (8192, 8192)
+        assert router.get_configured_token_limits("local") == (8192, discovered_output)
         clock.return_value = 3 * MODEL_INFO_REFRESH_SECONDS + 1
         router.cache.in_memory_cache.flush_cache()
         await router.arefresh_model_info(client=handler)
-        assert router.get_configured_token_limits("local") == (8192, 8192)
+        assert router.get_configured_token_limits("local") == (8192, discovered_output)
         group: Final = router.get_model_group_info("local")
         assert group is not None
         assert group.max_input_tokens == 8192
     publish(litellm.model_cost)
 
 
-@pytest.mark.parametrize("provider", ("hosted_vllm", "openai", "openai_like", "text-completion-openai", "lm_studio"))
+@pytest.mark.parametrize("provider", ("hosted_vllm", "openai", "openai_like", "text-completion-openai"))
 async def test_discovered_limits_are_isolated_overridable_and_refreshable(
     provider: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -380,24 +380,9 @@ async def test_discovered_limits_are_isolated_overridable_and_refreshable(
     upstream_limit: Final = iter((8192, 4096, 16384, 2048))
 
     def respond(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == ("/api/v1/models" if provider == "lm_studio" else "/v1/models")
+        assert request.url.path == "/v1/models"
         assert request.headers["authorization"] == "Bearer local-key"
-        limit: Final = next(upstream_limit)
-        return httpx.Response(
-            200,
-            json=(
-                {
-                    "models": [
-                        {
-                            "key": "org/local-model",
-                            "loaded_instances": [{"id": "org/local-model", "config": {"context_length": limit}}],
-                        }
-                    ]
-                }
-                if provider == "lm_studio"
-                else {"data": [{"id": "org/local-model", "max_model_len": limit}]}
-            ),
-        )
+        return httpx.Response(200, json={"data": [{"id": "org/local-model", "max_model_len": next(upstream_limit)}]})
 
     router: Final = Router(
         model_list=[
@@ -6715,6 +6700,33 @@ async def test_lm_studio_malformed_metadata_preserves_limits_until_recovery(
             router.health().store.in_memory_cache.flush_cache()
             await router.aapply(ChangeSet(refresh_model_info=True, refresh_client=handler))
             assert router.registry().group("alias", field="token_limits") == (expected, 123)
+
+
+async def test_lm_studio_discovery_reports_only_the_loaded_input_window(local_model_cost_map: None) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "alias",
+                "litellm_params": {"model": "lm_studio/org/model", "api_base": "https://backend.test/v1"},
+                "model_info": {"id": "lm-deployment"},
+            }
+        ]
+    )
+    loaded: Final = {
+        "models": [{"key": "org/model", "loaded_instances": [{"id": "org/model", "config": {"context_length": 4096}}]}]
+    }
+    handler: Final = AsyncHTTPHandler()
+    await handler.client.aclose()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=loaded))
+    ) as client:
+        handler.client = client
+        await router.aapply(ChangeSet(refresh_model_info=True, refresh_client=handler))
+    shown: Final = router.get_router_model_info(id="lm-deployment", deployment=None, received_model_name="alias")
+    assert (shown["max_input_tokens"], shown.get("max_output_tokens"), shown.get("max_tokens")) == (4096, None, None)
+    assert router.registry().group("alias", field="token_limits") == (4096, None)
+    assert router.model_list[0]["model_info"].get("max_input_tokens") is None
+    assert litellm.model_cost.get("lm_studio/org/model", {}).get("max_input_tokens") is None
 
 
 async def test_lm_studio_refresh_without_server_does_not_send_api_key(
