@@ -501,7 +501,8 @@ describe("MCPToolsetsTab with roles", () => {
 
   it.each([
     { permissions: [], offered: false },
-    { permissions: ["mcp.toolset.write"], offered: true },
+    { permissions: ["mcp.toolset.create"], offered: true },
+    { permissions: ["mcp.toolset.update", "mcp.toolset.delete"], offered: false },
   ])("offers an internal user holding $permissions a new toolset: $offered", ({ permissions, offered }) => {
     held.permissions = permissions;
     vi.mocked(useMCPToolsets).mockReturnValue({ data: [], isLoading: false } as unknown as ReturnType<
@@ -524,7 +525,7 @@ describe("MCPToolsetsTab with roles", () => {
     { flags: [true, false], offered: ["docs"] },
     { flags: [undefined, undefined], offered: ["docs", "LiteLLM Artifacts"] },
   ])("offers the tools of $offered when the servers are marked $flags", async ({ flags, offered }) => {
-    held.permissions = ["mcp.toolset.write"];
+    held.permissions = ["mcp.toolset.create", "mcp.toolset.update"];
     vi.mocked(useMCPToolsets).mockReturnValue({ data: [], isLoading: false } as unknown as ReturnType<
       typeof useMCPToolsets
     >);
@@ -564,7 +565,7 @@ describe("MCPToolsetsTab with roles", () => {
   };
 
   const renderAsRoleHolder = (tools: MCPToolset["tools"] | null) => {
-    held.permissions = ["mcp.toolset.write"];
+    held.permissions = ["mcp.toolset.create", "mcp.toolset.update"];
     vi.mocked(networking.listMCPTools).mockImplementation(async (_token, serverId) =>
       serverId in roleCatalogs
         ? { tools: roleCatalogs[serverId], error: null }

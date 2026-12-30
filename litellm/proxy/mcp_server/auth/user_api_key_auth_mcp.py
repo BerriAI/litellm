@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import json
 import re
 import secrets
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterator, Mapping, Sequence
@@ -94,6 +95,7 @@ from litellm.proxy.mcp_server.utils import (
     asgi_scope_fields,
     strip_known_server_prefix,
 )
+from litellm.proxy.request_auth_context import record_request_caller
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.strict_cache_refill import strict_cache_refill
 from litellm.repositories.table_repositories import (
@@ -742,6 +744,7 @@ class CatalogEntitlements:
         self.teams = _EntitlementReads[LiteLLM_TeamTable]()
         self.permissions = _EntitlementReads[LiteLLM_ObjectPermissionTable | None]()
         self.user_permission_ids = _EntitlementReads[str | None]()
+        self.toolset_grants = _EntitlementReads[Mapping[str, Sequence[str]]]()
         self.source_grants = _EntitlementReads[
             tuple[UserAPIKeyAuth, tuple[tuple[UserAPIKeyAuth, MCPServerAccess], ...]]
         ]()
@@ -757,6 +760,7 @@ class CatalogEntitlements:
             self.teams.cancel_pending()
             self.permissions.cancel_pending()
             self.user_permission_ids.cancel_pending()
+            self.toolset_grants.cancel_pending()
             self.source_grants.cancel_pending()
             self.open_servers.cancel_pending()
             self.caller_servers.cancel_pending()
@@ -1994,6 +1998,7 @@ class MCPRequestHandler:
         from litellm.proxy.auth.route_checks import RouteChecks
 
         admitted.budget_reservation = None
+        record_request_caller(admitted)
         try:
             RouteChecks.should_call_route(route=route, valid_token=admitted, request=request)
             await run_centralized_common_checks(
@@ -2740,18 +2745,14 @@ class MCPRequestHandler:
         return [(source, granted & frozenset(scope)) for source, granted in grants]
 
     @staticmethod
-    async def _toolset_scope(auth: UserAPIKeyAuth) -> dict[str, list[str]] | None:
+    async def _toolset_scope(auth: UserAPIKeyAuth) -> Mapping[str, Sequence[str]] | None:
         """The ``server_id -> tools`` a namespaced toolset route pinned this subject to via
         ``mcp_toolset_id``, or None on the aggregate scope. Every source's servers and tools are
         intersected with it, so the route narrows a team grant exactly as it narrows the user's own."""
         if auth.mcp_toolset_id is None:
             return None
-        from litellm.proxy.mcp_server.mcp_server_manager import (
-            global_mcp_server_manager,
-        )
-
-        return await global_mcp_server_manager.resolve_toolset_tool_permissions(
-            toolset_ids=[auth.mcp_toolset_id], requires_fresh_policy=auth.requires_fresh_policy
+        return await MCPRequestHandler._read_toolset_grants(
+            [auth.mcp_toolset_id], requires_fresh_policy=auth.requires_fresh_policy
         )
 
     @staticmethod
@@ -3453,6 +3454,26 @@ class MCPRequestHandler:
         return await snapshot.permissions.get((permission_id, fresh), load)
 
     @staticmethod
+    async def _read_toolset_grants(
+        toolset_ids: Sequence[str], *, requires_fresh_policy: bool
+    ) -> Mapping[str, Sequence[str]]:
+        from litellm.proxy.mcp_server.mcp_server_manager import (
+            global_mcp_server_manager,
+        )
+
+        async def load() -> Mapping[str, Sequence[str]]:
+            return await global_mcp_server_manager.resolve_toolset_tool_permissions(
+                toolset_ids=list(toolset_ids), requires_fresh_policy=requires_fresh_policy
+            )
+
+        snapshot: Final = _catalog_entitlements.get()
+        # A cached read can turn a database fault into {}, so only fresh reads, which raise, are shared
+        if snapshot is None or not requires_fresh_policy:
+            return await load()
+        # JSON, not a joining character: ids are free text
+        return await snapshot.toolset_grants.get((json.dumps(sorted(toolset_ids)), ""), load)
+
+    @staticmethod
     async def _toolset_tool_permissions(
         object_permission: LiteLLM_ObjectPermissionTable | None,
         *,
@@ -3466,14 +3487,10 @@ class MCPRequestHandler:
         nothing (deleted or unknown ids, a swallowed DB fault, or a toolset with no tools): that is a
         KNOWN restriction with unknown contents, and every caller already turns this error into deny
         rather than letting the level read as unrestricted."""
-        from litellm.proxy.mcp_server.mcp_server_manager import (
-            global_mcp_server_manager,
-        )
-
         if object_permission is None or not object_permission.mcp_toolsets:
             return _EMPTY_TOOLSET_GRANTS
-        resolved: Final = await global_mcp_server_manager.resolve_toolset_tool_permissions(
-            toolset_ids=object_permission.mcp_toolsets,
+        resolved: Final = await MCPRequestHandler._read_toolset_grants(
+            object_permission.mcp_toolsets,
             requires_fresh_policy=requires_fresh_policy,
         )
         if not resolved:
@@ -3831,9 +3848,8 @@ class MCPRequestHandler:
         key_toolset_ids: Final = (key_obj_perm.mcp_toolsets or []) if key_obj_perm else []
         key_toolset_tools: Final = (
             (
-                await global_mcp_server_manager.resolve_toolset_tool_permissions(
-                    toolset_ids=key_toolset_ids,
-                    requires_fresh_policy=user_api_key_auth.requires_fresh_policy,
+                await MCPRequestHandler._read_toolset_grants(
+                    key_toolset_ids, requires_fresh_policy=user_api_key_auth.requires_fresh_policy
                 )
             ).get(server_id)
             if key_toolset_ids
@@ -4133,9 +4149,8 @@ class MCPRequestHandler:
             toolset_servers: Final = (
                 list(
                     (
-                        await global_mcp_server_manager.resolve_toolset_tool_permissions(
-                            toolset_ids=toolset_ids,
-                            requires_fresh_policy=user_api_key_auth.requires_fresh_policy,
+                        await MCPRequestHandler._read_toolset_grants(
+                            toolset_ids, requires_fresh_policy=user_api_key_auth.requires_fresh_policy
                         )
                     ).keys()
                 )

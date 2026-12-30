@@ -258,7 +258,6 @@ async def registrations(db: Connection) -> Targets | None:
             ).fetchall()
     except psycopg.Error:
         return None
-    # One read for every listed agent.
     credentials: Final = _saved_credentials()
     # The registry uses the first configured name unless the database owns it.
     configured: Final = {
