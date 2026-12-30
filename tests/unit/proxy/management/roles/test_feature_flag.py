@@ -38,7 +38,7 @@ def test_ui_settings_say_whether_roles_are_on(monkeypatch: pytest.MonkeyPatch) -
     on: Final = client.get("/get/ui_settings")
 
     assert off.status_code == on.status_code == 200
-    assert (off.json()["enable_roles"], on.json()) == (False, {**off.json(), "enable_roles": True})
+    assert (off.json()["enable_custom_roles"], on.json()) == (False, {**off.json(), "enable_custom_roles": True})
 
 
 def _app(includes: int) -> FastAPI:
@@ -78,5 +78,5 @@ def test_the_api_docs_say_once_that_a_gated_route_is_beta_and_needs_the_setting(
     documented: Final = TestClient(_app(includes)).get("/openapi.json").json()["paths"]["/v1/gated"]["get"]
 
     assert documented["description"] == (
-        "Do the gated thing.\n\nBeta: answers 404 unless `general_settings.enable_roles` is true."
+        "Do the gated thing.\n\nBeta: answers 404 unless `general_settings.enable_custom_roles` is true."
     )

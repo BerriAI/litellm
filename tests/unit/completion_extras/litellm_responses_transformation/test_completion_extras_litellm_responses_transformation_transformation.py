@@ -8645,6 +8645,29 @@ def test_bedrock_system_prompt_that_changed_since_the_last_turn_leaves_the_cache
     ] == ["system" if in_input else "user" for in_input in expected_in_input]
 
 
+_LONG_RULES: Final = "Never round a part count. " * 400
+
+
+@pytest.mark.parametrize(
+    ("systems", "expected_in_input"),
+    [
+        (tuple(f"{_LONG_RULES}Current time: {minute}." for minute in range(5)), (True,) * 5),
+        (tuple(f"You are agent {'AB'[turn % 2]}. {_LONG_RULES}" for turn in range(6)), (True,) * 6),
+        (tuple(f"Time {minute}. " + "Be brief. " * 33 for minute in range(5)), (True, True, True, False, False)),
+    ],
+    ids=["long_prompt_with_a_changing_end", "long_prompts_of_two_agents_taking_turns", "prompt_the_chat_outgrows"],
+)
+def test_bedrock_system_prompt_longer_than_the_conversation_keeps_its_cached_place_in_input(
+    systems: tuple[str, ...], expected_in_input: tuple[bool, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "bedrock/qa-native", {"supported_endpoints": ["/v1/responses"]})
+    first_question: Final = f"question for a chat of {len(systems)} turns whose prompt starts {systems[0][:40]}"
+    requests: Final = [_bedrock_turn(system, turn, first_question) for turn, system in enumerate(systems, 1)]
+    assert [request.get("instructions") for request in requests] == [
+        None if in_input else system for system, in_input in zip(systems, expected_in_input, strict=True)
+    ]
+
+
 def test_bedrock_chats_that_share_their_history_keep_their_own_stable_system_prompts_in_input(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -9863,3 +9886,92 @@ def test_bridge_adds_the_clock_and_deadline_only_for_a_backend_that_takes_persis
     assert cast(Mapping[str, object], request["reasoning"]).get("experimental") == persistent["experimental"]
     assert any(tool.get("type") == "clock" for tool in sent_tools) is adds_persistent_requirements
     assert bool(timing_items) is adds_persistent_requirements
+
+
+def test_streamed_bedrock_reasoning_signature_carries_its_origin_so_it_replays_only_to_that_model():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+        reasoning_origin_for,
+    )
+    from litellm.litellm_core_utils.prompt_templates.common_utils import encrypted_reasoning_signature
+
+    encrypted: Final = "gAAAA-bedrock-reasoning"
+    origin: Final = reasoning_origin_for("bedrock", "us.openai.gpt-5.6-sol")
+    assert origin is not None
+    done: Final = {
+        "type": "response.output_item.done",
+        "output_index": 0,
+        "item": {
+            "type": "reasoning",
+            "id": "rs_bedrock",
+            "encrypted_content": encrypted,
+            "summary": [{"type": "summary_text", "text": "Oslo is colder."}],
+        },
+    }
+    result: Final = OpenAiResponsesToChatCompletionStreamIterator(
+        streaming_response=None, sync_stream=True, streams_reasoning_signatures=True, reasoning_origin=origin
+    ).chunk_parser(done)
+    assert result.choices[0].delta.thinking_blocks == [
+        {
+            "type": "thinking",
+            "thinking": "Oslo is colder.",
+            "signature": encrypted_reasoning_signature(f"{origin}{encrypted}"),
+            "index": 0,
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "target_provider,target_model,replayed",
+    [
+        ("bedrock", "us.openai.gpt-5.6-sol", ["gAAAA-bedrock-reasoning"]),
+        ("bedrock", "us.openai.gpt-6.1-sol", []),
+        ("openai", "gpt-6.2-sol", []),
+    ],
+)
+def test_bedrock_reasoning_stored_with_a_tool_search_replays_only_to_the_model_that_minted_it(
+    target_provider: str, target_model: str, replayed: list[str]
+):
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+        ReasoningReplayTarget,
+        reasoning_origin_for,
+    )
+
+    minted_by: Final = reasoning_origin_for("bedrock", "us.openai.gpt-5.6-sol")
+    search_call: Final = {
+        "type": "tool_search_call",
+        "id": "ts_1",
+        "call_id": "call_search",
+        "arguments": {"query": "weather"},
+        "status": "completed",
+        "execution": "server",
+    }
+    input_items, _ = LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(
+        [
+            {"role": "user", "content": "weather in Oslo"},
+            {
+                "role": "assistant",
+                "content": None,
+                "provider_specific_fields": {
+                    "tool_search_items": [
+                        {
+                            "type": "reasoning",
+                            "id": "rs_1",
+                            "summary": [],
+                            "encrypted_content": f"{minted_by}gAAAA-bedrock-reasoning",
+                        },
+                        search_call,
+                    ]
+                },
+            },
+            {"role": "user", "content": "and Bergen"},
+        ],
+        replay_tool_search=True,
+        replay_to=ReasoningReplayTarget(origin=reasoning_origin_for(target_provider, target_model)),
+    )
+
+    assert [
+        item["encrypted_content"] for item in input_items if isinstance(item, dict) and item.get("type") == "reasoning"
+    ] == replayed
+    assert search_call in input_items
