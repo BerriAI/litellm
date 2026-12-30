@@ -1252,6 +1252,16 @@ def strip_client_guardrail_information(data: dict[str, object]) -> None:  # muta
             )
 
 
+def _caller_metadata_buckets(data: Mapping[str, object]) -> tuple[object, ...]:
+    caller_litellm_params: Final = object_mapping(data.get("litellm_params"))
+    nested: Final = (
+        ()
+        if caller_litellm_params is None
+        else (caller_litellm_params.get("metadata"), caller_litellm_params.get("litellm_metadata"))
+    )
+    return data.get("metadata"), data.get("litellm_metadata"), *nested
+
+
 def _strip_router_reserved_metadata(
     data: dict[str, object],  # mutable-ok: strips in place on the request body the pre-call pipeline threads through
 ) -> None:
@@ -4065,8 +4075,7 @@ async def add_litellm_data_to_request(
     # guardrails, spend tracking, audit logs, and identity resolution. Strip
     # by prefix so new ``user_api_key_*`` fields added in the future are
     # covered without per-key maintenance.
-    for _meta_key in ("metadata", "litellm_metadata"):
-        _user_meta = data.get(_meta_key)
+    for _user_meta in _caller_metadata_buckets(_REQUEST_FIELDS.validate_python(data)):
         if isinstance(_user_meta, dict):
             _strip_untrusted_request_header_controls(
                 _user_meta.get("headers"),

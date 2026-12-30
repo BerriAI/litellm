@@ -2540,3 +2540,53 @@ async def test_a_reservation_another_worker_process_signed_refunds_nothing(
     refund_stale_reservation_before_retry(usage, {"litellm_params": {"metadata": copied}})
 
     assert usage.get_local(counter) == left_reserved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tampered",
+    [
+        {ITPM_RESERVED_KEY: 1_000_000},
+        {ITPM_COUNTER_KEY: asdict(_io("io-other-deployment-id", "bedrock_mantle/test", "itpm", "00-00"))},
+    ],
+    ids=["reserved-amount", "counter"],
+)
+async def test_a_signed_reservation_whose_amount_or_counter_was_changed_refunds_nothing(
+    tampered: Mapping[str, object],
+) -> None:
+    usage: Final = _memory_usage()
+    counter: Final = _io("io-tampered-id", "bedrock_mantle/test", "itpm", "00-00")
+    other: Final = _io("io-other-deployment-id", "bedrock_mantle/test", "itpm", "00-00")
+    usage.increment_local(CounterIncrement(counter, 10, 60))
+    usage.increment_local(CounterIncrement(other, 10, 60))
+
+    refund_stale_reservation_before_retry(
+        usage, {"litellm_params": {"metadata": {**_router_stash(10, counter), **tampered}}}
+    )
+
+    assert (usage.get_local(counter), usage.get_local(other)) == (10, 10)
+
+
+@pytest.mark.asyncio
+async def test_an_unsigned_reservation_with_a_negative_amount_charges_nothing_on_success() -> None:
+    usage: Final = _memory_usage()
+    counter: Final = _io("io-negative-id", "bedrock_mantle/test", "itpm", _current_minute())
+    forged: Final = {ITPM_RESERVED_KEY: -1_000_000, ITPM_COUNTER_KEY: asdict(counter)}
+    response: Final = ModelResponse(
+        choices=[{"message": {"role": "assistant", "content": "ok"}, "index": 0, "finish_reason": "stop"}],
+        usage=Usage(prompt_tokens=4, completion_tokens=1, total_tokens=5),
+    )
+
+    await async_io_token_reconcile_success(usage, {"metadata": forged}, response)
+
+    assert usage.get_local(counter) is None
+
+
+def test_a_reservation_id_does_not_show_how_long_the_worker_has_been_up() -> None:
+    issued_ms: Final = int(
+        _router_stash(1, _io("io-clock-id", "bedrock_mantle/test", "itpm", "00-00"))[IO_TOKEN_RESERVATION_ID_KEY].split(
+            "."
+        )[1]
+    )
+
+    assert abs(issued_ms - int(time.monotonic() * 1000)) > 60_000

@@ -12043,7 +12043,13 @@ async def test_caller_metadata_cannot_settle_a_forged_io_token_reservation(route
     }
 
     updated: Final = await add_litellm_data_to_request(
-        data={"model": "itpm-limited", "input": "hi", "metadata": dict(forged), "litellm_metadata": dict(forged)},
+        data={
+            "model": "itpm-limited",
+            "input": "hi",
+            "metadata": dict(forged),
+            "litellm_metadata": dict(forged),
+            "litellm_params": {"metadata": dict(forged), "litellm_metadata": dict(forged)},
+        },
         request=_reserved_stamp_request(route),
         user_api_key_dict=_reserved_stamp_key(),
         proxy_config=MagicMock(),
@@ -12054,7 +12060,10 @@ async def test_caller_metadata_cannot_settle_a_forged_io_token_reservation(route
 
     assert usage.get_local(counter) == 100
     assert updated["metadata"]["client_key"] == "client_value"
-    assert [key for key in updated["metadata"] if key.startswith(INTERNAL_KWARG_PREFIX)] == []
+    caller_buckets: Final = (updated["metadata"], *updated["litellm_params"].values())
+    assert [
+        key for bucket in caller_buckets for key in bucket if key.startswith(INTERNAL_KWARG_PREFIX)
+    ] == []  # comprehension-ok: flatten the caller's buckets
 
 
 @pytest.mark.asyncio

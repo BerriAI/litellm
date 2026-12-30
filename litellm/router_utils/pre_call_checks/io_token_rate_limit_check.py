@@ -87,6 +87,7 @@ _SETTLE_WINDOW_SECONDS: Final = RoutingArgsTTL * 2
 _SETTLED_RESERVATIONS: Final = _SettledReservations(window=_SETTLE_WINDOW_SECONDS)
 
 _RESERVATION_SIGNING_SECRET: Final = secrets.token_bytes(32)
+_RESERVATION_CLOCK_OFFSET_MS: Final = secrets.randbelow(10**12)
 _SIGNED_RESERVATION_FIELDS: Final = (
     ITPM_RESERVED_KEY,
     OTPM_RESERVED_KEY,
@@ -515,7 +516,8 @@ def _reservation(
             OTPM_COUNTER_KEY: None if otpm is None else asdict(otpm),
         }
     )
-    stamp: Final = f"{uuid.uuid4().hex}.{int((time.monotonic() if issued_at is None else issued_at) * 1000)}"
+    issued_ms: Final = int((time.monotonic() if issued_at is None else issued_at) * 1000) + _RESERVATION_CLOCK_OFFSET_MS
+    stamp: Final = f"{uuid.uuid4().hex}.{issued_ms}"
     return MappingProxyType({**fields, IO_TOKEN_RESERVATION_ID_KEY: f"{stamp}.{_reservation_mac(stamp, fields)}"})
 
 
@@ -523,7 +525,7 @@ def _reservation_mac(stamp: str, fields: Mapping[str, object]) -> str:
     signed: Final = json.dumps(
         [stamp, *(fields.get(field) for field in _SIGNED_RESERVATION_FIELDS)], sort_keys=True, default=str
     )
-    return hmac.new(_signing_key(os.getpid()), signed.encode(), hashlib.sha256).hexdigest()
+    return hmac.new(_signing_key(os.getpid()), signed.encode(), hashlib.sha256).hexdigest()[:32]
 
 
 @functools.cache
@@ -544,7 +546,7 @@ def _issued_at(stash: Mapping[str, object]) -> float | None:
         return None
     if not hmac.compare_digest(mac.encode(), _reservation_mac(stamp, stash).encode()):
         return None
-    return int(issued_ms) / 1000
+    return (int(issued_ms) - _RESERVATION_CLOCK_OFFSET_MS) / 1000
 
 
 def _stash_reservation_in_metadata(request: _IoTokenRateLimitRequest | None, reservation: Mapping[str, object]) -> None:
