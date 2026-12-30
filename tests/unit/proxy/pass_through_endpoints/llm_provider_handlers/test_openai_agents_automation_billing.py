@@ -1,4 +1,5 @@
 import asyncio
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -2113,22 +2114,22 @@ class _SlowDeleteCreatorTable(_CreatorTable):
 @pytest.mark.asyncio
 async def test_a_delete_answers_without_waiting_for_its_creator_record_to_be_forgotten(local_model_cost_map: None):
     creators: Final = _SlowDeleteCreatorTable()
-    proxy: Final = _proxy(_AgentsApi({}), creators=creators)
+    proxy: Final = _proxy(_AgentsApi({}), creators=creators, record_wait_seconds=5)
     await _create_automation(proxy)
 
-    await asyncio.wait_for(
-        _relay(
-            proxy,
-            f"{AUTOMATIONS_URL}/{AUTOMATION_ID}",
-            {},
-            {"id": AUTOMATION_ID, "object": "agent.automation.deleted", "deleted": True},
-            method="DELETE",
-        ),
-        timeout=1,
+    started: Final = time.monotonic()
+    await _relay(
+        proxy,
+        f"{AUTOMATIONS_URL}/{AUTOMATION_ID}",
+        {},
+        {"id": AUTOMATION_ID, "object": "agent.automation.deleted", "deleted": True},
+        method="DELETE",
     )
+    answered_after: Final = time.monotonic() - started
     creators.answer.set()
-
     await _until(lambda: AUTOMATION_ID not in creators.rows)
+
+    assert answered_after < 1, "the delete waited on removing the creator row"
 
 
 class _FailingFirstUpdateCreatorTable(_CreatorTable):
