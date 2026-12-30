@@ -23,7 +23,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
-from decimal import Decimal
+from fractions import Fraction
 from functools import lru_cache
 from types import MappingProxyType
 from typing import Annotated, Any, Final
@@ -643,7 +643,7 @@ def _actual_tokens(kind: CounterKind, billable_input: int, completion_tokens: in
         case "itpm":
             return billable_input
         case "wtpm":
-            return billable_input + math.ceil(Decimal(str(output_token_weight)) * completion_tokens)
+            return billable_input + math.ceil(Fraction(str(output_token_weight)) * completion_tokens)
         case _:
             return completion_tokens
 

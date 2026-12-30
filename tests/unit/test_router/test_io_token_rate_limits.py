@@ -7,6 +7,7 @@ import contextvars
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import asdict
 from datetime import datetime, timezone
+from decimal import Context, localcontext
 from types import MappingProxyType
 from typing import Final, Literal
 from unittest.mock import AsyncMock
@@ -2642,7 +2643,8 @@ async def test_a_weighted_budget_counts_input_cache_writes_and_weighted_output_o
         check, _weighted_deployment(weighted_tpm=1000, **limits), delivery == "async", max_tokens=400
     )
 
-    await _deliver_success(check, delivery, request, dict(_CACHED_CLAUDE_REPLY))
+    with localcontext(Context(prec=2)):
+        await _deliver_success(check, delivery, request, dict(_CACHED_CLAUDE_REPLY))
 
     settled: Final = usage.get_local(_weighted_key("wtpm"))
     assert settled == 7 + counted
