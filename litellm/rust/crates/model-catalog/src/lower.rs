@@ -162,20 +162,20 @@ fn token_tiers_billed(wire: &EntryWire) -> Option<TierBilled> {
     })
 }
 
-/// Whether a flat price bills beside the token tiers. A tier with a plain input price supplies the
-/// input and cache rates of its band and every band above it, and its output when it prices one.
-/// Below the first such tier Python billed from the flat prices, so while the first tier has no
-/// plain input the flat input and cache rates stand, in every service tier, and while it prices no
-/// output the standard flat output and the flat reasoning stand. When no tier has a plain input the
-/// whole row stands, a service tier's flat output and the long-lived and explicit cache prices
-/// included, since no tier band above could read them in its place. A banded flat price never
-/// bills beside tiers, except banded reasoning while no tier names an output or reasoning price
+/// Whether a flat price bills beside the token tiers. As on main, only a standard, unbanded flat
+/// price does, apart from flat reasoning in any service tier while the first tier bills none and
+/// banded reasoning while no tier names an output or reasoning price. A tier with a plain input
+/// price supplies the input and cache rates of its band and every band above it, and its output
+/// when it prices one. Below the first such tier Python billed from the flat prices, so while the
+/// first tier has no plain input the flat input and cache rates stand, and while it prices no
+/// output the flat output stands. When no tier has a plain input the explicit and long-lived cache
+/// prices stand too, since no tier band above could read them in its place
 fn kept_beside_tiers(flat: &FlatKey, tiers: &TierBilled) -> bool {
     if matches!(flat.tier, Some(TierSuffix::Batches | TierSuffix::Decisions)) {
         return true;
     }
     let first_tier_bills = |meter: &Meter| tiers.first_band.contains(meter);
-    let no_tier_bills_input = !tiers.any_band.contains(&TEXT_INPUT);
+    let standard_and_unbanded = flat.band == Band::Base && flat.tier.is_none();
     match &flat.meter {
         Meter::Input(InputUnit::Token(TokenKind::Text))
         | Meter::CacheRead {
@@ -186,7 +186,7 @@ fn kept_beside_tiers(flat: &FlatKey, tiers: &TierBilled) -> bool {
             kind: TokenKind::Text,
             ttl: CacheTtl::Default,
         } => {
-            flat.band == Band::Base
+            standard_and_unbanded
                 && !first_tier_bills(&TEXT_INPUT)
                 && !first_tier_bills(&flat.meter)
         }
@@ -197,11 +197,13 @@ fn kept_beside_tiers(flat: &FlatKey, tiers: &TierBilled) -> bool {
         | Meter::CacheWrite {
             kind: TokenKind::Text,
             ..
-        } => flat.band == Band::Base && no_tier_bills_input && !first_tier_bills(&flat.meter),
-        Meter::Output(OutputUnit::Token(TokenKind::Text)) => {
-            flat.band == Band::Base
-                && (flat.tier.is_none() || no_tier_bills_input)
+        } => {
+            standard_and_unbanded
+                && !tiers.any_band.contains(&TEXT_INPUT)
                 && !first_tier_bills(&flat.meter)
+        }
+        Meter::Output(OutputUnit::Token(TokenKind::Text)) => {
+            standard_and_unbanded && !first_tier_bills(&flat.meter)
         }
         Meter::Output(OutputUnit::ReasoningToken) if flat.band == Band::Base => {
             !first_tier_bills(&flat.meter)
@@ -1159,7 +1161,7 @@ mod tests {
 
     #[rstest]
     fn a_tier_with_a_suffixed_input_keeps_its_plain_output_and_cache_prices() {
-        use ServiceTier::{Priority, Standard};
+        use ServiceTier::Standard;
 
         assert_eq!(
             billed(json!({
@@ -1178,7 +1180,6 @@ mod tests {
             })),
             [
                 (TEXT_INPUT, Standard, Band::Base, 8e-7),
-                (TEXT_INPUT, Priority, Band::Base, 9e-6),
                 (TEXT_OUTPUT, Standard, Band::Base, 4e-6),
                 (REASONING, Standard, Band::Base, 4e-6),
                 (CACHE_READ, Standard, Band::Base, 1e-7),
@@ -1345,8 +1346,8 @@ mod tests {
 
     #[rstest]
     #[case::standard(ServiceTier::Standard, [8e-7, 3.2e-6, 9e-6])]
-    #[case::priority(ServiceTier::Priority, [1.6e-6, 6.4e-6, 9e-6])]
-    fn tiers_without_a_plain_input_leave_every_flat_price_of_the_row(
+    #[case::priority(ServiceTier::Priority, [8e-7, 3.2e-6, 9e-6])]
+    fn tiers_without_a_plain_input_bill_every_service_tier_at_the_standard_flat_prices(
         #[case] tier: ServiceTier,
         #[case] expected: [f64; 3],
     ) {
