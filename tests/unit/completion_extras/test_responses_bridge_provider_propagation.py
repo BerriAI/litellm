@@ -296,6 +296,21 @@ def test_azure_entra_credentials_never_reach_the_bridged_responses_request_body(
             {"text": {"verbosity": "low"}, "access_programs": {"cyber": "standard"}},
             id="verbosity_beside_an_unknown_field",
         ),
+        pytest.param(
+            {"extra_body": {"verbosity": "low", "text": {"format": {"type": "text"}}}},
+            {"text": {"verbosity": "low", "format": {"type": "text"}}},
+            id="verbosity_before_text",
+        ),
+        pytest.param(
+            {"extra_body": {"text": {"format": {"type": "text"}}, "verbosity": "low"}},
+            {"text": {"verbosity": "low", "format": {"type": "text"}}},
+            id="verbosity_after_text",
+        ),
+        pytest.param(
+            {"verbosity": "low", "extra_body": {"text": {"format": {"type": "text"}}}},
+            {"text": {"verbosity": "low", "format": {"type": "text"}}},
+            id="top_level_verbosity_beside_nested_text",
+        ),
         pytest.param({"extra_body": {"max_tokens": 900}}, {"max_output_tokens": 900}, id="max_tokens"),
         pytest.param(
             {"extra_body": {"max_completion_tokens": 900}}, {"max_output_tokens": 900}, id="max_completion_tokens"

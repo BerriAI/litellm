@@ -1809,6 +1809,8 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     responses_api_request,
                     MappingProxyType({"verbosity": value}),  # pyright: ignore[reportUnknownArgumentType]  # untyped value
                 )
+            elif key == "text" and (text_fields := as_str_mapping(value)) is not None:
+                responses_api_request["text"] = self._merge_text(responses_api_request, text_fields)
             elif key == "tool_choice":
                 responses_api_request["tool_choice"] = self._normalize_tool_choice_for_responses_api(value)
             elif key == "stream_options":
