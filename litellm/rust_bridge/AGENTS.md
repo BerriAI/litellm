@@ -67,7 +67,7 @@
   - A `#[pyclass]` that names its module names `litellm.rust_bridge._rust`, so a native class keeps the `__module__` it had before the split. Only the module's own `__name__` reads `litellm_runtime._rust`
   - `_rust.pyi` stays in this package and is the stub for that name
   - Name `litellm_runtime` only in `__init__.py`, in packaging, and in the checks that load the extension file out of a wheel. Everything else imports `litellm.rust_bridge._rust`
-- `runtime_release.py` is the one place that decides whether an installed runtime loads. `judge` compares the two releases and `refusal` turns a rejected pair into the import error
+- `runtime_release.py` is the one place that decides whether an installed runtime loads. `refusal` compares the two releases and returns the import error for a pair that must not load
   - The SDK loads only the runtime whose version string equals its own. An older runtime, a newer one, a prerelease, and a local build of the same version are all refused, with the command that installs the right one
   - A runtime wheel supplies its own release even when paired with an editable SDK. Only an editable or source SDK can accept a runtime identified by metadata alone. A stamped SDK refuses an unstamped runtime even if the install records claim a match
   - An SDK with no installed version, such as a source tree on the path, has nothing to compare and loads the installed runtime

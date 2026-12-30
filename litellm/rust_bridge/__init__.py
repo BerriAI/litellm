@@ -4,9 +4,9 @@ import sys
 from importlib import import_module
 from typing import TYPE_CHECKING, Final
 
-from litellm._version import Release, WheelRelease, installed_release, release, version
+from litellm._version import Release, WheelRelease, installed_release, release
 from litellm.rust_bridge.configuration import rust
-from litellm.rust_bridge.runtime_release import judge, refusal
+from litellm.rust_bridge.runtime_release import refusal
 
 if TYPE_CHECKING:
     from . import _rust as _rust
@@ -16,14 +16,10 @@ else:
         try:
             from litellm_runtime._release import version as runtime_version
         except ModuleNotFoundError as error:
-            if error.name == "litellm_runtime":
-                return None
-            if error.name == "litellm_runtime._release":
-                return installed_release("litellm-runtime")
-            raise
+            return None if error.name == "litellm_runtime" else installed_release("litellm-runtime")
         return WheelRelease(runtime_version)
 
-    _refusal: Final = refusal(version, judge(release, _runtime_release()))
+    _refusal: Final = refusal(release, _runtime_release())
     if _refusal is not None:
         raise _refusal
 

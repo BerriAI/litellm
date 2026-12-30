@@ -38,11 +38,11 @@ A stock backend cannot build these projects from their folders
 - `staging.py` holds the copy for `litellm-core` and `litellm-proxy`. It honors `.gitignore`, so a local secret or build output never reaches an archive
 - A manifest must keep `build-backend = "build_backend"` directly above `backend-path = ["."]`. The copy replaces exactly those two lines and stops the build when it cannot find them
 - `litellm-core` and `litellm-proxy` take their version from the root manifest when they are built, and `litellm-core` takes its `litellm-runtime` pin from it too. `litellm-runtime` uses the version in its own manifest
-- The copy runs `uv version`, so these projects build with `uv build`. A frontend without `uv` on `PATH` cannot build them from the checkout. It can still build a wheel from a source archive
+- The backends run `uv version`, so these projects build with `uv build`. A frontend without `uv` on `PATH` cannot build them from the checkout. It can still build a wheel from a source archive
 - `uv` warns that `tool.uv.build-backend` is configured while another backend is named. That table is read by `uv_build` when it builds the staged copy
 - The root `litellm` backend is `.github/packaging/build_backend.py`. It maps the CLI and dashboard to their installed locations and stamps the wheel release
 
-Both SDK wheels and the runtime wheel carry their release in `_release.py` inside the import package. Set the release in the manifests before building the archives. The core and runtime backends stage the release alongside their Python sources for both wheels and source archives. The full SDK adds it when mapping the wheel and writing RECORD. The source SDK declares `version = None` in the same module so editable installs use metadata. A missing module means the SDK is incomplete.
+Both SDK wheels and the runtime wheel carry their release in `_release.py` inside the import package. Set the release in the manifests before building the archives. Editing the version inside an unpacked core or runtime archive leaves the old release in `_release.py`, and the wheel built from it is refused or reports the wrong version. The core and runtime backends stage the release alongside their Python sources for both wheels and source archives. The full SDK adds it when mapping the wheel and writing RECORD. The source SDK declares `version = None` in the same module so editable installs use metadata. A missing module means the SDK is incomplete.
 
 The crates would build with stock Maturin if everything they compile in lived under `litellm/rust`. That would remove the `litellm-proxy` and `litellm-runtime` backends, and it means changing where the cost map is read from
 

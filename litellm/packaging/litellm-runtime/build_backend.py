@@ -29,21 +29,14 @@ from maturin import (
     prepare_metadata_for_build_wheel as prepare_metadata_for_build_wheel,
 )
 
-if sys.version_info >= (3, 11):
-    import tomllib
-else:
-    import tomli as tomllib
-
 PACKAGE: Final = Path(__file__).resolve().parent
 ROOT: Final = PACKAGE.parents[2]
 CHECKOUT_BACKEND: Final = 'build-backend = "build_backend"\nbackend-path = ["."]'
 
 
 def stage_runtime(stage: Path, rust: str) -> None:
-    template: Final = (PACKAGE / "pyproject.toml").read_text()
-    manifest: Final = staged_manifest(template, rust)
-    version: Final = tomllib.loads(manifest)["project"]["version"]
-    (stage / "pyproject.toml").write_text(manifest)
+    version: Final = subprocess.check_output(["uv", "version", "--short"], cwd=PACKAGE, text=True).strip()
+    (stage / "pyproject.toml").write_text(staged_manifest((PACKAGE / "pyproject.toml").read_text(), rust))
     shutil.copyfile(ROOT / "LICENSE", stage / "LICENSE")
     package: Final = stage / "litellm_runtime"
     package.mkdir()
