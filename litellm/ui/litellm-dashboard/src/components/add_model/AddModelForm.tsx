@@ -301,7 +301,10 @@ const AddModelForm: React.FC<AddModelFormProps> = ({
                         {(control) => (
                           <SearchSelect
                             inputId={control.id}
-                            options={getProviderPickerOptions(providerOptions, selectedProvider)}
+                            options={getProviderPickerOptions(
+                              providerOptions,
+                              typeof control.value === "string" ? control.value : null,
+                            )}
                             emptyText={providerMetadataErrorText ?? t("addModel.addModelForm.noProvidersFound")}
                             placeholder={
                               isProviderMetadataLoading
