@@ -14,20 +14,22 @@ Flow:
 import json
 import time
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Final, TypeAlias, cast  # noqa: TID251  # see cast-ok markers
+from asyncio import CancelledError
+from collections.abc import Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager
+from itertools import chain
+from typing import Final, TypeAlias, cast  # noqa: TID251  # see cast-ok markers
 
 from pydantic import TypeAdapter
-from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm._internal_context import is_internal_call
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import require_attributes
+from litellm.litellm_core_utils.hidden_params import served_from_cache
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
 from litellm.types.llms.openai import ResponseOutputItem, ResponsesAPIResponse
 from litellm.types.vector_stores import VectorStoreSearchResult
-
-if TYPE_CHECKING:
-    from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 
 # Keep ToolParam broad so we stay compatible with both dict and Pydantic forms
 ToolParam: TypeAlias = object
@@ -37,28 +39,9 @@ FILE_SEARCH_FUNCTION_NAME: Final = "litellm_file_search"
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
-class FileSearchToolCallArgs(TypedDict):
-    queries: ReadOnly[NotRequired[object]]
-    query: ReadOnly[NotRequired[object]]
-    vector_store_id: ReadOnly[NotRequired[object]]
-
-
 # ---------------------------------------------------------------------------
 # Detection
 # ---------------------------------------------------------------------------
-
-
-def should_use_emulated_file_search(
-    tools: Iterable[object] | None,
-    provider_config: "BaseResponsesAPIConfig | None",
-) -> bool:
-    """Return True when there is a file_search tool and the provider can't handle it natively."""
-    if not tools:
-        return False
-    has_fs: Final = any(isinstance(t, dict) and t.get("type") == "file_search" for t in tools)
-    if not has_fs:
-        return False
-    return provider_config is None or not provider_config.supports_native_file_search()
 
 
 # ---------------------------------------------------------------------------
@@ -332,18 +315,22 @@ def _build_message_output(
     }
 
 
+def _output_texts(item: object) -> Iterable[str]:
+    if _get_field(item, "type") != "message":
+        return
+    for block in parts_of(_get_field(item, "content")):
+        if _get_field(block, "type") == "output_text":
+            raw = _get_field(block, "text")
+            yield "" if raw is None else str(raw)
+
+
 def _extract_text_from_responses_output(response: ResponsesAPIResponse) -> str:
-    """Pull the assistant's text from the provider's response."""
-    for item in response.output:
-        item_type = item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
-        if item_type == "message":
-            content = item.get("content") if isinstance(item, dict) else getattr(item, "content", [])
-            for block in content or []:
-                block_type = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
-                if block_type == "output_text":
-                    raw = block.get("text") if isinstance(block, dict) else getattr(block, "text", "")
-                    return str(raw) if raw is not None else ""
-    return ""
+    """
+    Pull the assistant's text from the provider's response. A model that thinks
+    between sentences gets one message item per stretch of text, so the answer
+    is every message item's text in order.
+    """
+    return "".join(chain.from_iterable(map(_output_texts, parts_of(response.output))))
 
 
 def _synthesize_responses_api_response(
@@ -391,6 +378,17 @@ def _synthesize_responses_api_response(
 # ---------------------------------------------------------------------------
 # Main entry point
 # ---------------------------------------------------------------------------
+
+
+@contextmanager
+def _first_round_billed_on_failure(logging_obj: object, first_response: ResponsesAPIResponse) -> Generator[None]:
+    try:
+        yield
+    except (Exception, CancelledError):
+        if isinstance(logging_obj, LiteLLMLoggingObj) and not served_from_cache(first_response):
+            rounds: Final = (logging_obj.served_round(first_response), logging_obj.round_recorded_for_failure())
+            logging_obj.record_served_rounds_for_failure(tuple(served for served in rounds if served is not None))
+        raise
 
 
 async def _call_aresponses(input, model: str, tools, **kwargs):  # pragma: no cover – thin wrapper for patching in tests
@@ -589,49 +587,50 @@ async def aresponses_with_emulated_file_search(
             message_output=_build_message_output(response_text, []),
         )
 
-    # 4. Execute each file_search tool call
-    file_search_call_id: Final = f"fs_{uuid.uuid4().hex[:24]}"
-    tool_results, all_queries, all_results = await _execute_file_search_tool_calls(
-        file_search_calls=file_search_calls,
-        all_vs_ids=all_vs_ids,
-        input=input,
-        file_search_call_id=file_search_call_id,
-    )
-
-    # 5. Build follow-up input: original messages + ALL first-response output items + tool results
-    follow_up_input: Final = _build_follow_up_input(
-        input=input,
-        first_response=first_response,
-        tool_results=tool_results,
-    )
-
-    # 6. Follow-up call — provider writes the final answer given search results.
-    # Also an internal sub-call; billing is suppressed so the outer call fires once.
-    is_internal_call.set(True)
-    try:
-        final_response: Final[ResponsesAPIResponse] = cast(
-            ResponsesAPIResponse,
-            await _call_aresponses(
-                input=follow_up_input,
-                model=model,
-                tools=None,  # no tools needed for the answer step
-                **call_kwargs,
-            ),
+    with _first_round_billed_on_failure(kwargs.get("litellm_logging_obj"), first_response):
+        # 4. Execute each file_search tool call
+        file_search_call_id: Final = f"fs_{uuid.uuid4().hex[:24]}"
+        tool_results, all_queries, all_results = await _execute_file_search_tool_calls(
+            file_search_calls=file_search_calls,
+            all_vs_ids=all_vs_ids,
+            input=input,
+            file_search_call_id=file_search_call_id,
         )
-    finally:
-        is_internal_call.set(_prev_internal)
 
-    # 7. Synthesize OpenAI-format output
-    response_text = _extract_text_from_responses_output(final_response)
+        # 5. Build follow-up input: original messages + ALL first-response output items + tool results
+        follow_up_input: Final = _build_follow_up_input(
+            input=input,
+            first_response=first_response,
+            tool_results=tool_results,
+        )
 
-    return _synthesize_responses_api_response(
-        original_response=final_response,
-        file_search_call_output=_build_file_search_call_output(
-            call_id=file_search_call_id,
-            queries=all_queries or [str(input)],
-            results=all_results,
-            include_search_results=_include_search_results,
-        ),
-        message_output=_build_message_output(response_text, all_results),
-        first_response=first_response,
-    )
+        # 6. Follow-up call — provider writes the final answer given search results.
+        # Also an internal sub-call; billing is suppressed so the outer call fires once.
+        is_internal_call.set(True)
+        try:
+            final_response: Final[ResponsesAPIResponse] = cast(
+                ResponsesAPIResponse,
+                await _call_aresponses(
+                    input=follow_up_input,
+                    model=model,
+                    tools=None,  # no tools needed for the answer step
+                    **call_kwargs,
+                ),
+            )
+        finally:
+            is_internal_call.set(_prev_internal)
+
+        # 7. Synthesize OpenAI-format output
+        response_text = _extract_text_from_responses_output(final_response)
+
+        return _synthesize_responses_api_response(
+            original_response=final_response,
+            file_search_call_output=_build_file_search_call_output(
+                call_id=file_search_call_id,
+                queries=all_queries or [str(input)],
+                results=all_results,
+                include_search_results=_include_search_results,
+            ),
+            message_output=_build_message_output(response_text, all_results),
+            first_response=first_response,
+        )

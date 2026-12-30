@@ -17,11 +17,12 @@ Configure two separate guardrails if you need both surfaces scanned. Each
 request is sent with the ``X-Cisco-AI-Defense-API-Key`` header.
 """
 
+import asyncio
 import json
 import os
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from itertools import chain, starmap
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
@@ -60,6 +61,7 @@ from litellm.proxy.common_utils.callback_utils import (
     add_guardrail_to_applied_guardrails_header,
 )
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.utils import (
     Choices,
     Delta,
@@ -99,6 +101,21 @@ _MCP_CALL_TYPES: Final[tuple[str, ...]] = ("mcp_call", "call_mcp_tool")
 _ACTION_BLOCK: Final = "block"
 _ACTION_REDACT: Final = "redact"
 _ACTION_ALLOW: Final = "allow"
+_ACTIONS_BY_STRICTNESS: Final = (_ACTION_ALLOW, _ACTION_REDACT, _ACTION_BLOCK)
+
+
+def _strictness(action: object) -> int:
+    return next((rank for rank, known in enumerate(_ACTIONS_BY_STRICTNESS) if known == action), -1)
+
+
+@dataclass(frozen=True, slots=True)
+class _ChatScan:
+    """One finished chat inspection request, before its verdict is applied."""
+
+    outcome: object
+    message_order: tuple[int, ...]
+    start_time: datetime
+    end_time: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +124,8 @@ class _ScanContext:
 
     surface: str
     direction: str
+    message_order: tuple[int, ...] = ()
+    keep_stricter_verdict: bool = False
     trailing_assistant_as_prompt: bool = False
 
 
@@ -433,25 +452,79 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             return response
 
         response_messages: Final = self._extract_response_messages(response)
-        if not response_messages:
+        custom_tool_calls: Final = tuple(
+            item
+            for item in (self._field_list(response, "output") if isinstance(response, ResponsesAPIResponse) else ())
+            if self._field(item, "type") == "custom_tool_call" and self._field(item, "input")
+        )
+        if not response_messages and not custom_tool_calls:
             verbose_proxy_logger.debug(
                 "Cisco AI Defense guardrail: no response content to scan, skipping post-call analysis"
             )
             return response
 
-        request_messages: Final = self._extract_inspect_messages_from_request(data)
-        conversation: Final = request_messages + response_messages
-
-        await self._inspect_chat(
-            messages=conversation,
-            request_data=data,
-            user_api_key_dict=user_api_key_dict,
-            direction="output",
-            response_obj=response,
-        )
+        if response_messages:
+            request_messages: Final = self._extract_inspect_messages_from_request(data)
+            await self._inspect_chat(
+                messages=request_messages + response_messages,
+                request_data=data,
+                user_api_key_dict=user_api_key_dict,
+                direction="output",
+                response_obj=response,
+            )
+        await self._inspect_custom_tool_inputs(custom_tool_calls, data, user_api_key_dict)
 
         add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
         return response
+
+    async def _inspect_custom_tool_inputs(
+        self,
+        custom_tool_calls: Sequence[object],
+        request_data: dict[str, object],  # mutable-ok: the shared inspection records its verdict on the request
+        user_api_key_dict: UserAPIKeyAuth,
+    ) -> None:
+        inputs: Final = tuple(
+            (custom_tool_call, text)
+            for custom_tool_call in custom_tool_calls
+            if isinstance(text := self._field(custom_tool_call, "input"), str)
+        )
+        scans: Final = await asyncio.gather(
+            *(
+                self._send_chat_inspection(
+                    [{"role": "assistant", "content": text}], request_data, user_api_key_dict, "output"
+                )
+                for _, text in inputs
+            )
+        )
+        errors: Final = tuple(
+            self._apply_custom_tool_scan(custom_tool_call, text, scan, request_data)
+            for (custom_tool_call, text), scan in zip(inputs, scans)
+        )
+        first_error: Final = next((error for error in errors if error is not None), None)
+        if first_error is not None:
+            raise first_error
+
+    def _apply_custom_tool_scan(
+        self,
+        custom_tool_call: object,
+        text: str,
+        scan: _ChatScan,
+        request_data: dict[str, object],  # mutable-ok: the shared inspection records its verdict on the request
+    ) -> HTTPException | None:
+        message: Final = Message(content=text)
+        try:
+            self._apply_chat_scan(
+                scan,
+                request_data,
+                "output",
+                ModelResponse(choices=[Choices(message=message)]),
+                keep_stricter_verdict=True,
+            )
+        except HTTPException as error:
+            return error
+        if message.content != text:
+            self._set_field(custom_tool_call, "input", message.content)
+        return None
 
     async def async_post_call_streaming_iterator_hook(
         self,
@@ -809,52 +882,77 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         direction: str = "input",
         response_obj: object = None,
     ) -> object:
-        scan_result: Final = await self._send_chat_inspection(
-            messages, request_data, user_api_key_dict, _ScanContext(surface="chat", direction=direction), response_obj
-        )
+        scan: Final = await self._send_chat_inspection(messages, request_data, user_api_key_dict, direction)
+        scan_result: Final = self._apply_chat_scan(scan, request_data, direction, response_obj)
         prompt_turn: Final = self._relabeled_prompt_turn(request_data) if direction == "input" else None
         if prompt_turn is None:
             return scan_result
-        return await self._send_chat_inspection(
-            prompt_turn,
-            request_data,
-            user_api_key_dict,
-            _ScanContext(surface="chat", direction=direction, trailing_assistant_as_prompt=True),
-            response_obj,
+        prompt_scan: Final = await self._send_chat_inspection(prompt_turn, request_data, user_api_key_dict, direction)
+        return self._apply_chat_scan(
+            prompt_scan, request_data, direction, response_obj, trailing_assistant_as_prompt=True
         )
 
     async def _send_chat_inspection(
         self,
         messages: Sequence[Mapping[str, str]],
-        request_data: dict[str, object],
+        request_data: dict[str, object],  # mutable-ok: the shared payload builder takes a dict
         user_api_key_dict: UserAPIKeyAuth,
-        context: _ScanContext,
-        response_obj: object,
-    ) -> object:
-        url: Final = f"{self.api_base}{self.inspect_path}"
-        payload: Final = self._build_chat_payload(messages, request_data, user_api_key_dict)
-        start_time: Final = datetime.now()
-        try:
-            inspect_response: Final = await self._post_inspection(url=url, payload=payload, surface="chat")
-        except HTTPException:
-            # Re-raise; _post_inspection only raises CiscoAIDefenseGuardrailAPIError,
-            # but be defensive in case downstream evolves.
-            raise
-        except Exception as exc:
-            return self._handle_api_error(
-                exc,
-                request_data=request_data,
-                start_time=start_time,
-                surface="chat",
-                direction=context.direction,
-            )
+        direction: str,
+    ) -> _ChatScan:
+        message_order: Final = (
+            self._instructions_first_order(messages) if direction == "input" else tuple(range(len(messages)))
+        )
+        payload: Final = self._build_chat_payload(
+            [messages[index] for index in message_order], request_data, user_api_key_dict
+        )
+        start_time: Final = datetime.now(timezone.utc)
+        outcome: Final = await self._chat_inspection_outcome(payload)
+        return _ChatScan(outcome, message_order, start_time, datetime.now(timezone.utc))
 
+    async def _chat_inspection_outcome(
+        self,
+        payload: dict[str, object],  # mutable-ok: the shared request sender takes a dict
+    ) -> object:
+        try:
+            return await self._post_inspection(
+                url=f"{self.api_base}{self.inspect_path}", payload=payload, surface="chat"
+            )
+        except Exception as exc:
+            return exc
+
+    def _apply_chat_scan(
+        self,
+        scan: _ChatScan,
+        request_data: dict[str, object],  # mutable-ok: the verdict is recorded on the request
+        direction: str,
+        response_obj: object,
+        keep_stricter_verdict: bool = False,
+        trailing_assistant_as_prompt: bool = False,
+    ) -> object:
+        if isinstance(scan.outcome, HTTPException):
+            raise scan.outcome
+        if isinstance(scan.outcome, Exception):
+            return self._handle_api_error(
+                scan.outcome,
+                request_data=request_data,
+                start_time=scan.start_time,
+                surface="chat",
+                direction=direction,
+                end_time=scan.end_time,
+            )
         return self._finalize_inspection(
-            inspect_response=inspect_response,
+            inspect_response=scan.outcome,
             request_data=request_data,
-            context=context,
-            start_time=start_time,
+            context=_ScanContext(
+                surface="chat",
+                direction=direction,
+                message_order=scan.message_order,
+                keep_stricter_verdict=keep_stricter_verdict,
+                trailing_assistant_as_prompt=trailing_assistant_as_prompt,
+            ),
+            start_time=scan.start_time,
             response_obj=response_obj,
+            end_time=scan.end_time,
         )
 
     def _build_chat_payload(
@@ -1106,6 +1204,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         context: _ScanContext,
         start_time: datetime,
         response_obj: object = None,
+        end_time: datetime | None = None,
     ) -> object:
         """Parse, log, and (optionally) raise/redact on the Cisco verdict.
 
@@ -1143,6 +1242,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 start_time=start_time,
                 surface=context.surface,
                 direction=context.direction,
+                end_time=end_time,
             )
 
         # Unwrap the JSON-RPC ``result`` envelope used by the MCP inspect
@@ -1176,8 +1276,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             action = _ACTION_ALLOW
         verdict = replace(verdict, action=action)
 
-        end_time: Final = datetime.now()
-        duration: Final = (end_time - start_time).total_seconds()
+        finished_at: Final = end_time or datetime.now()
+        duration: Final = (finished_at - start_time).total_seconds()
 
         if context.surface == "mcp":
             logging_event_type = (
@@ -1198,12 +1298,12 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         self.add_standard_logging_guardrail_information_to_request_data(
             guardrail_provider=self._PROVIDER_NAME,
             guardrail_json_response=self._sanitize_response_for_logging(
-                inspect_response, surface=context.surface, action=action
+                inspect_response, surface=context.surface, action=action, message_order=context.message_order
             ),
             request_data=request_data,
             guardrail_status=("guardrail_intervened" if action in (_ACTION_BLOCK, _ACTION_REDACT) else "success"),
             start_time=start_time.timestamp(),
-            end_time=end_time.timestamp(),
+            end_time=finished_at.timestamp(),
             duration=duration,
             masked_entity_count=self._extract_masked_entity_count(verdict.rules),
             event_type=logging_event_type,
@@ -1262,6 +1362,9 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             return
         scan_suffix: Final = "_trailing_assistant" if context.trailing_assistant_as_prompt else ""
         prefix: Final = f"cisco_ai_defense_{context.surface}_{context.direction}{scan_suffix}"
+        stored_action: Final = CiscoAIDefenseGuardrail._field(request_data.get("metadata"), f"{prefix}_action")
+        if context.keep_stricter_verdict and _strictness(stored_action) >= _strictness(verdict.action):
+            return
         metadata_store[f"{prefix}_is_safe"] = verdict.is_safe
         if verdict.action:
             metadata_store[f"{prefix}_action"] = verdict.action
@@ -1292,6 +1395,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         inspect_response: object,
         surface: str,
         action: str | None = None,
+        message_order: tuple[int, ...] = (),
     ) -> dict[str, object]:
         """Drop bulky / privacy-sensitive fields, recursing into nested dicts.
 
@@ -1301,24 +1405,47 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         """
         if not is_str_keyed_dict(inspect_response):
             return {"surface": surface, **({"action": action} if action else {})}
-        sanitized: Final = cls._strip_sensitive_keys(inspect_response)
+        sanitized: Final = cls._strip_sensitive_keys(inspect_response, message_order)
         sanitized["surface"] = surface
         if action:
             sanitized["action"] = action
         return sanitized
 
     @classmethod
-    def _strip_sensitive_keys(cls, d: Mapping[str, object]) -> dict[str, object]:
+    def _strip_sensitive_keys(cls, d: Mapping[str, object], message_order: tuple[int, ...] = ()) -> dict[str, object]:
         """Recursively strip privacy-sensitive keys from a verdict dict."""
         out: Final[dict[str, object]] = {}
         for key, value in d.items():
             if key.startswith("_") or key in cls._REDACTED_LOG_KEYS:
                 continue
             if isinstance(value, dict):
-                out[key] = cls._strip_sensitive_keys(value)
+                out[key] = cls._strip_sensitive_keys(value, message_order)
+            elif key in cls._MESSAGE_FINDING_KEYS and (findings := parts_of(value)):
+                out[key] = [cls._finding_in_request_order(finding, message_order) for finding in findings]
             else:
                 out[key] = value
         return out
+
+    _MESSAGE_FINDING_KEYS = frozenset({"detected_spans", "detected_pii"})
+
+    @classmethod
+    def _finding_in_request_order(cls, finding: object, message_order: tuple[int, ...]) -> object:
+        if not is_str_keyed_dict(finding):
+            return finding
+        index: Final = finding.get("message_index")
+        position: Final = cls._message_position(index)
+        if position is None or position >= len(message_order):
+            return finding
+        request_index: Final = message_order[position]
+        return {**finding, "message_index": str(request_index) if isinstance(index, str) else request_index}
+
+    @staticmethod
+    def _message_position(index: object) -> int | None:
+        if isinstance(index, str) and index.isascii() and index.isdigit():
+            return int(index)
+        if isinstance(index, int) and not isinstance(index, bool) and index >= 0:
+            return index
+        return None
 
     # ------------------------------------------------------------------
     # Verdict extraction helpers (sanitized content + JSON-RPC errors)
@@ -1515,9 +1642,18 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 return self._set_mcp_tool_response_text(response_obj, verdict.sanitized_text)
             return False
         if context.surface == "chat" and context.direction == "input":
+            sanitized_messages: Final = verdict.sanitized_messages
+            in_request_order: Final = (
+                None
+                if sanitized_messages is None
+                else [
+                    sanitized_messages[position]
+                    for position in self._reply_positions(context.message_order, len(sanitized_messages))
+                ]
+            )
             if context.trailing_assistant_as_prompt:
-                return self._redact_trailing_assistant_turn(request_data, verdict.sanitized_messages)
-            return self._redact_chat_input(request_data, verdict.sanitized_text, verdict.sanitized_messages)
+                return self._redact_trailing_assistant_turn(request_data, in_request_order)
+            return self._redact_chat_input(request_data, verdict.sanitized_text, in_request_order)
         if context.surface == "chat" and context.direction == "output":
             return self._redact_chat_output(response_obj, verdict.sanitized_text, verdict.sanitized_messages)
         return False
@@ -1645,6 +1781,22 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             for message in messages
             if not (isinstance(message, dict) and cls._is_instruction_role(message.get("role")))
         ]
+
+    @staticmethod
+    def _instructions_first_order(messages: Sequence[Mapping[str, str]]) -> tuple[int, ...]:
+        """AI Defense reads a conversation ending in a system message as a model response and skips prompt rules."""
+        return tuple(
+            sorted(
+                range(len(messages)),
+                key=lambda index: not CiscoAIDefenseGuardrail._is_instruction_role(messages[index].get("role")),
+            )
+        )
+
+    @staticmethod
+    def _reply_positions(message_order: tuple[int, ...], reply_length: int) -> tuple[int, ...]:
+        if reply_length != len(message_order):
+            return tuple(range(reply_length))
+        return tuple(sorted(range(reply_length), key=message_order.__getitem__))
 
     @staticmethod
     def _is_instruction_role(role: object) -> bool:
@@ -1963,6 +2115,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         start_time: datetime | None = None,
         surface: str = "chat",
         direction: str = "input",
+        end_time: datetime | None = None,
     ) -> dict[str, object]:
         verbose_proxy_logger.error(
             "Cisco AI Defense guardrail (%s): API communication failed: %s",
@@ -1971,8 +2124,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         )
 
         if request_data is not None and start_time is not None:
-            end_time: Final = datetime.now()
-            duration: Final = (end_time - start_time).total_seconds()
+            finished_at: Final = end_time or datetime.now()
+            duration: Final = (finished_at - start_time).total_seconds()
             if surface == "mcp":
                 evt = GuardrailEventHooks.during_mcp_call if direction == "output" else GuardrailEventHooks.pre_mcp_call
             else:
@@ -1987,7 +2140,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 request_data=request_data,
                 guardrail_status="guardrail_failed_to_respond",
                 start_time=start_time.timestamp(),
-                end_time=end_time.timestamp(),
+                end_time=finished_at.timestamp(),
                 duration=duration,
                 event_type=evt,
             )
@@ -2227,6 +2380,13 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         if isinstance(obj, dict):
             return obj.get(key)
         return getattr(obj, key, None)
+
+    @staticmethod
+    def _set_field(obj: object, key: str, value: object) -> None:
+        if isinstance(obj, dict):
+            obj[key] = value  # rebind-ok: a redaction must land on the reply it scanned
+        else:
+            setattr(obj, key, value)
 
     @classmethod
     def _field_list(cls, obj: object, key: str) -> list[object]:

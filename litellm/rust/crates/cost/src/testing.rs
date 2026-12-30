@@ -82,6 +82,7 @@ pub(crate) fn tier_call(tier: ServiceTier) -> CallContext {
         non_global_endpoint: false,
         speed: None,
         inference_geo: None,
+        completion_window: None,
         at: "2026-08-26T07:00:00Z".parse().unwrap(),
         overlay: None,
     }

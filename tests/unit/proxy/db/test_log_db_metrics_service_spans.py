@@ -21,6 +21,7 @@ import litellm
 from litellm._service_logger import ServiceLogging, ServiceTypes
 from litellm.integrations.datadog.datadog import DataDogLogger
 from litellm.integrations.opentelemetry import OpenTelemetry, OpenTelemetryConfig
+from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.log_db_metrics import log_db_metrics
 from litellm.proxy.db.prisma_client import _PrismaDrainTracker, _TrackedPrismaEngine
 from litellm.proxy import proxy_server
@@ -235,6 +236,8 @@ async def test_a_prisma_error_is_reported_as_a_db_failure_and_reraised(rig: _Rig
         (httpx.ConnectError("Failed to connect"), True),
         (httpx.TimeoutException("Request timed out"), True),
         (ClientNotConnectedError(), True),
+        (DBLookupDeadlineExceeded("team", 0.1), True),
+        (asyncio.TimeoutError(), False),
     ],
 )
 async def test_only_db_errors_are_reported_as_db_failures(rig: _Rig, error: Exception, is_db_error: bool) -> None:

@@ -16,6 +16,7 @@ from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines
 from litellm.types.llms.base import LiteLLMPydanticObjectBase
 
 SANDBOX_MAX_OUTPUT_BYTES: Final = 10 * 1024 * 1024
+SANDBOX_EXPIRES_AT_KEY: Final = "expires_at"
 
 
 class ContainerHandle(LiteLLMPydanticObjectBase):

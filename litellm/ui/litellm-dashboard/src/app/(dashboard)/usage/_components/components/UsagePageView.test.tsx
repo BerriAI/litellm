@@ -1,17 +1,22 @@
 import { useAgents } from "@/app/(dashboard)/hooks/agents/useAgents";
+import {
+  usePromptCacheAlertsEnabled,
+  useSpendReconciliationEnabled,
+} from "@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeatures";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import useIsOrgAdmin from "@/app/(dashboard)/hooks/useIsOrgAdmin";
 import { useCurrentUser } from "@/app/(dashboard)/hooks/users/useCurrentUser";
 import { useInfiniteUsers } from "@/app/(dashboard)/hooks/users/useUsers";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
+import type { UseQueryResult } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UrlUpdateEvent } from "nuqs/adapters/testing";
 import { chooseSelectOption, renderWithProviders, testQueryClient } from "@/../tests/test-utils";
 import { toast } from "@/lib/toast";
 import { processActivityData } from "@/components/activity_metrics";
-import type { Organization } from "@/components/networking";
+import type { Organization, UserInfoV2Response } from "@/components/networking";
 import type { ModelActivityData } from "@/components/UsagePage/types";
 import * as networking from "@/components/networking";
 import { STACKED_USAGE_PALETTE } from "@/components/shared/charts";
@@ -250,6 +255,11 @@ vi.mock("@/components/EntityUsageExport", () => ({
 
 vi.mock("@/components/liteadmin/LiteAdmin", () => ({
   AriaUsageTrigger: () => <a href="/aria">Ask Aria</a>,
+}));
+
+vi.mock("@/app/(dashboard)/hooks/uiSettings/useExperimentalCostFeatures", () => ({
+  useSpendReconciliationEnabled: vi.fn(() => true),
+  usePromptCacheAlertsEnabled: vi.fn(() => true),
 }));
 
 vi.mock("@/app/(dashboard)/hooks/agents/useAgents", () => ({
@@ -906,6 +916,82 @@ describe("UsagePage", () => {
       expect(overview().queryByRole("button", { name: /Investigate .* failed requests/ })).not.toBeInTheDocument();
     },
   );
+
+  describe("spend against the signed-in user's budget", () => {
+    const spendCell = () => overview().getByRole("group", { name: "Spend" });
+    const setCurrentUser = (data?: Partial<UserInfoV2Response>) =>
+      mockUseCurrentUser.mockReturnValue({ data, isLoading: false, error: null } as Partial<
+        UseQueryResult<UserInfoV2Response>
+      > as UseQueryResult<UserInfoV2Response>);
+    const setOwnBudget = () => setCurrentUser({ user_id: "user-123", max_budget: 50 });
+
+    it("shows the budget beside the user's own spend in Your Usage", async () => {
+      setOwnBudget();
+      renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?view=my-usage" });
+      await waitFor(() => expect(spendCell()).toHaveTextContent("of $50.00 budget"));
+    });
+
+    it("shows the budget to a non-admin, who only ever sees their own spend", async () => {
+      setOwnBudget();
+      mockUseAuthorized.mockReturnValue({ ...nonAdminSession, userId: "user-123", userRole: "Internal User" });
+      renderWithProviders(<UsagePage {...defaultProps} />);
+      await waitFor(() => expect(spendCell()).toHaveTextContent("of $50.00 budget"));
+    });
+
+    it("says when the user has no budget in Your Usage", async () => {
+      renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?view=my-usage" });
+      await waitFor(() => expect(spendCell()).toHaveTextContent("No budget set"));
+    });
+
+    it("does not say no budget is set when the user is limited by budget windows", async () => {
+      setCurrentUser({
+        user_id: "user-123",
+        max_budget: null,
+        budget_limits: [{ budget_duration: "1d", max_budget: 5 }],
+      });
+      renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?view=my-usage" });
+      await waitFor(() => expect(spendCell()).toHaveTextContent("For the selected period"));
+      expect(spendCell()).not.toHaveTextContent("No budget set");
+    });
+
+    it("shows the max budget when the user also has budget windows", async () => {
+      setCurrentUser({
+        user_id: "user-123",
+        max_budget: 50,
+        budget_limits: [{ budget_duration: "1d", max_budget: 5 }],
+      });
+      renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?view=my-usage" });
+      await waitFor(() => expect(spendCell()).toHaveTextContent("of $50.00 budget"));
+    });
+
+    it("adds rollover credit to the budget", async () => {
+      setCurrentUser({ user_id: "user-123", max_budget: 50, effective_max_budget: 62.5 });
+      renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?view=my-usage" });
+      await waitFor(() => expect(spendCell()).toHaveTextContent("of $62.50 budget"));
+    });
+
+    it("shows a zero budget as a real limit", async () => {
+      setCurrentUser({ user_id: "user-123", max_budget: 0 });
+      renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?view=my-usage" });
+      await waitFor(() => expect(spendCell()).toHaveTextContent("of $0.00 budget"));
+    });
+
+    it("keeps the period hint until the signed-in user has loaded", async () => {
+      setCurrentUser(undefined);
+      renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?view=my-usage" });
+      await waitFor(() => expect(spendCell()).toHaveTextContent("For the selected period"));
+    });
+
+    it.each(["", "?user=user-001"])(
+      "keeps the admin's budget away from spend that is not theirs %s",
+      async (searchParams) => {
+        setOwnBudget();
+        renderWithProviders(<UsagePage {...defaultProps} />, { searchParams });
+        await waitFor(() => expect(spendCell()).toHaveTextContent("For the selected period"));
+        expect(spendCell()).not.toHaveTextContent("budget");
+      },
+    );
+  });
 
   it.each([
     ["View all models", "Model Activity"],
@@ -1774,6 +1860,42 @@ describe("UsagePage", () => {
       expect(screen.getByRole("menuitem", { name: "Errors" })).toBeInTheDocument();
       expect(screen.getByRole("menuitem", { name: "Provider Cost Reconciliation Beta" })).toBeInTheDocument();
     });
+
+    it.each([
+      { reconciliation: false, promptCaching: false },
+      { reconciliation: true, promptCaching: false },
+      { reconciliation: false, promptCaching: true },
+    ])("shows each experimental cost view only under its own flag: %j", async ({ reconciliation, promptCaching }) => {
+      vi.mocked(useSpendReconciliationEnabled).mockReturnValue(reconciliation);
+      vi.mocked(usePromptCacheAlertsEnabled).mockReturnValue(promptCaching);
+      const user = userEvent.setup();
+      renderWithProviders(<UsagePage {...defaultProps} />, { searchParams: "?tab=reconciliation" });
+
+      expect(await screen.findByRole("tab", { name: "Overview" })).toHaveAttribute(
+        "aria-selected",
+        String(!reconciliation),
+      );
+      expect(screen.queryAllByRole("tab", { name: /Prompt Caching/ })).toHaveLength(promptCaching ? 1 : 0);
+      await user.click(screen.getByRole("button", { name: /More|Provider Cost Reconciliation/ }));
+      expect(await screen.findByRole("menuitem", { name: "Errors" })).toBeInTheDocument();
+      expect(screen.queryAllByRole("menuitem", { name: /Provider Cost Reconciliation/ })).toHaveLength(
+        reconciliation ? 1 : 0,
+      );
+      vi.mocked(useSpendReconciliationEnabled).mockReturnValue(true);
+      vi.mocked(usePromptCacheAlertsEnabled).mockReturnValue(true);
+    });
+
+    it.each([{ promptCaching: true }, { promptCaching: false }])(
+      "shows the low cache hit banner on Overview only under the prompt cache flag: %j",
+      async ({ promptCaching }) => {
+        vi.mocked(usePromptCacheAlertsEnabled).mockReturnValue(promptCaching);
+        renderWithProviders(<UsagePage {...defaultProps} />);
+
+        expect(await screen.findByText("Top Virtual Keys")).toBeInTheDocument();
+        expect(screen.queryAllByText(/Prompt caching alert: 1 model/)).toHaveLength(promptCaching ? 1 : 0);
+        vi.mocked(usePromptCacheAlertsEnabled).mockReturnValue(true);
+      },
+    );
 
     it("does not render the Wrapped banner on Usage", async () => {
       renderWithProviders(<UsagePage {...defaultProps} />);

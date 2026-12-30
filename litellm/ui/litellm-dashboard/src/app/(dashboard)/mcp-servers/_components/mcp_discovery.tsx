@@ -8,9 +8,11 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/in
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/cva.config";
 import { fetchDiscoverableMCPServers } from "@/components/networking";
-import { DiscoverableMCPServer, DiscoverMCPServersResponse } from "@/components/mcp_tools/types";
+import { DiscoverableMCPServer, DiscoverMCPServersResponse, MCPServer } from "@/components/mcp_tools/types";
+import { CatalogServers } from "./CatalogInstall/CatalogServers";
 import { mcpLogoImg } from "./CreateMCPServer";
 import { resolveLogoSrc } from "@/lib/assetPaths";
+import { PROXY_ADMIN_TRANSPORTS } from "./mcpAccess";
 
 const ALL_CATEGORIES = "All";
 const CATEGORY_LABELS = new Map<string, ParseKeys>([
@@ -24,6 +26,7 @@ const CATEGORY_LABELS = new Map<string, ParseKeys>([
   ["System", "mcpServers.discovery.categories.system"],
   ["Finance", "mcpServers.discovery.categories.finance"],
   ["E-Commerce", "mcpServers.discovery.categories.eCommerce"],
+  ["Google Workspace", "mcpServers.discovery.categories.googleWorkspace"],
   ["Other", "mcpServers.discovery.otherCategory"],
 ]);
 
@@ -33,6 +36,12 @@ interface MCPDiscoveryProps {
   onSelectServer: (server: DiscoverableMCPServer) => void;
   onCustomServer: () => void;
   accessToken: string | null;
+  canInstall: boolean;
+  remoteOnly?: boolean;
+  existing: MCPServer[];
+  accessGroups: string[];
+  onInstalled: () => Promise<{ data?: MCPServer[] } | undefined>;
+  onAddClient: (client: NonNullable<DiscoverableMCPServer["oauth_client"]>) => void;
 }
 
 const INITIAL_COLORS = [
@@ -52,12 +61,55 @@ function getInitialAvatar(name: string) {
   return { initial, backgroundClass: INITIAL_COLORS[colorIndex] };
 }
 
+const ServerLogo: React.FC<{ server: DiscoverableMCPServer }> = ({ server }) => {
+  const avatar = getInitialAvatar(server.title || server.name);
+  return (
+    <>
+      {server.icon_url ? (
+        <img
+          src={resolveLogoSrc(server.icon_url)}
+          alt={server.title}
+          className="mr-3 size-5 shrink-0 object-contain"
+          onError={(e) => {
+            const target = e.currentTarget;
+            target.style.display = "none";
+            const next = target.nextElementSibling as HTMLElement;
+            if (next) next.style.display = "flex";
+          }}
+        />
+      ) : null}
+      <div
+        className={cn(
+          "mr-3 size-5 shrink-0 items-center justify-center rounded-sm text-[11px] font-semibold text-white",
+          avatar.backgroundClass,
+          server.icon_url ? "hidden" : "flex",
+        )}
+      >
+        {avatar.initial}
+      </div>
+    </>
+  );
+};
+
+const ServerLabel: React.FC<{ server: DiscoverableMCPServer }> = ({ server }) => (
+  <>
+    <ServerLogo server={server} />
+    <span className="flex-1 truncate text-sm">{server.title || server.name}</span>
+  </>
+);
+
 const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
   isVisible,
   onClose,
   onSelectServer,
   onCustomServer,
   accessToken,
+  canInstall,
+  remoteOnly,
+  existing,
+  accessGroups,
+  onInstalled,
+  onAddClient,
 }) => {
   const { t } = useTranslation();
   const categoryLabel = (category: string) => {
@@ -66,6 +118,7 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
   };
   const [servers, setServers] = useState<DiscoverableMCPServer[]>([]);
   const [categories, setCategories] = useState<string[]>([]);
+  const [showProxyUrlWarning, setShowProxyUrlWarning] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
@@ -77,8 +130,11 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
       setError(null);
       fetchDiscoverableMCPServers(accessToken)
         .then((data: DiscoverMCPServersResponse) => {
-          setServers(data.servers || []);
-          setCategories(data.categories || []);
+          const offered = (data.servers || []).filter((s) => !remoteOnly || !PROXY_ADMIN_TRANSPORTS.has(s.transport));
+          const used = new Set(offered.map((s) => s.category));
+          setServers(offered);
+          setCategories((data.categories || []).filter((category) => !remoteOnly || used.has(category)));
+          setShowProxyUrlWarning(data.proxy_base_url_configured === false);
         })
         .catch((err: Error) => {
           setError(err.message || t("mcpServers.discovery.errors.loadFailed"));
@@ -87,7 +143,7 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
           setLoading(false);
         });
     }
-  }, [isVisible, accessToken, t]);
+  }, [isVisible, accessToken, remoteOnly, t]);
 
   useEffect(() => {
     if (isVisible) {
@@ -122,6 +178,9 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
     }
     return groups;
   }, [filteredServers]);
+
+  const offersInstall = canInstall && servers.some((server) => server.one_click);
+  const loaded = !loading && !error;
 
   return (
     <Dialog open={isVisible} onOpenChange={(open) => !open && onClose()}>
@@ -198,9 +257,24 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
             </div>
           )}
 
+          {loaded && offersInstall && (
+            <CatalogServers
+              accessToken={accessToken}
+              servers={filteredServers}
+              existing={existing}
+              accessGroups={accessGroups}
+              showProxyUrlWarning={showProxyUrlWarning}
+              renderLogo={(server) => <ServerLogo server={server} />}
+              categoryLabel={categoryLabel}
+              onInstalled={onInstalled}
+              onOpenForm={onSelectServer}
+              onAddClient={onAddClient}
+            />
+          )}
+
           {/* Server list grouped by category — 2 columns */}
-          {!loading &&
-            !error &&
+          {loaded &&
+            !offersInstall &&
             Object.entries(groupedServers).map(([category, categoryServers]) => (
               <div key={category} className="mb-4">
                 <div className="mb-1 border-b border-border py-1.5 text-[11px] font-medium tracking-wider text-muted-foreground uppercase">
@@ -208,38 +282,19 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
                 </div>
                 <div className="grid grid-cols-2 gap-x-4">
                   {categoryServers.map((server) => {
-                    const avatar = getInitialAvatar(server.title || server.name);
                     return (
-                      <div
+                      <button
+                        type="button"
+                        aria-label={server.title || server.name}
                         key={server.name}
                         onClick={() => onSelectServer(server)}
-                        className="flex cursor-pointer items-center rounded-md px-2.5 py-2 transition-colors hover:bg-accent"
+                        className="flex min-w-0 items-center rounded-md px-2.5 py-2 text-left transition-colors hover:bg-accent"
                       >
-                        {server.icon_url ? (
-                          <img
-                            src={resolveLogoSrc(server.icon_url)}
-                            alt={server.title}
-                            className="mr-3 size-5 shrink-0 object-contain"
-                            onError={(e) => {
-                              const target = e.currentTarget;
-                              target.style.display = "none";
-                              const next = target.nextElementSibling as HTMLElement;
-                              if (next) next.style.display = "flex";
-                            }}
-                          />
-                        ) : null}
-                        <div
-                          className={cn(
-                            "mr-3 size-5 shrink-0 items-center justify-center rounded-sm text-[11px] font-semibold text-white",
-                            avatar.backgroundClass,
-                            server.icon_url ? "hidden" : "flex",
-                          )}
-                        >
-                          {avatar.initial}
-                        </div>
-                        <span className="flex-1 truncate text-sm">{server.title || server.name}</span>
-                        <span className="ml-2 shrink-0 text-sm text-muted-foreground">&#8250;</span>
-                      </div>
+                        <ServerLabel server={server} />
+                        <span aria-hidden className="ml-2 shrink-0 text-sm text-muted-foreground">
+                          &#8250;
+                        </span>
+                      </button>
                     );
                   })}
                 </div>
