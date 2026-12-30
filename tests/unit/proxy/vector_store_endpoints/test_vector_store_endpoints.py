@@ -4118,6 +4118,25 @@ _OPENAI_REPLIES: Final = {
     },
     ("POST", "/v1/vector_stores"): _OPENAI_STORE,
 }
+_QA_MODEL_LIST: Final[tuple[DeploymentTypedDict, ...]] = (
+    {
+        "model_name": "gpt-qa",
+        "litellm_params": {"model": "openai/gpt-5.5", "api_key": _GRANTED_OPENAI_DEPLOYMENT_KEY},
+    },
+    {
+        "model_name": "claude-qa",
+        "litellm_params": {"model": "anthropic/claude-haiku-4-5", "api_key": "anthropic-deployment-key"},
+    },
+    {
+        "model_name": "azure-qa",
+        "litellm_params": {
+            "model": "azure/gpt-5.5",
+            "api_base": "https://qa-azure.example",
+            "api_key": "azure-deployment-key",
+            "api_version": "2025-04-01-preview",
+        },
+    },
+)
 _MODEL_LESS_VECTOR_STORE_CALLS: Final = (
     pytest.param("GET", "/v1/vector_stores", None, id="list"),
     pytest.param("GET", f"/v1/vector_stores/{_PROVIDER_NATIVE_STORE}", None, id="retrieve"),
@@ -4131,7 +4150,12 @@ _MODEL_LESS_VECTOR_STORE_CALLS: Final = (
 def _openai_upstream_reply(request: "httpx.Request") -> "httpx.Response":
     import httpx
 
-    return httpx.Response(200, json=_OPENAI_REPLIES[(request.method, request.url.path)])
+    other_store_reply: Final = (
+        _OPENAI_REPLIES[("POST", f"/v1/vector_stores/{_PROVIDER_NATIVE_STORE}/search")]
+        if request.url.path.endswith("/search")
+        else _OPENAI_STORE
+    )
+    return httpx.Response(200, json=_OPENAI_REPLIES.get((request.method, request.url.path), other_store_reply))
 
 
 async def _call_vector_store_route(
@@ -4141,6 +4165,7 @@ async def _call_vector_store_route(
     path: str,
     body: Mapping[str, object] | None,
     registered_stores: Sequence[LiteLLM_ManagedVectorStore] = (),
+    model_list: Sequence[DeploymentTypedDict] = _QA_MODEL_LIST,
 ) -> tuple["httpx.Response", tuple["httpx.Request", ...]]:
     import httpx
     import respx
@@ -4160,28 +4185,14 @@ async def _call_vector_store_route(
     monkeypatch.delenv("OPENAI_API_BASE", raising=False)
     monkeypatch.setattr(litellm, "vector_store_registry", VectorStoreRegistry(list(registered_stores)))
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr(
-        proxy_server,
-        "llm_router",
-        litellm.Router(
-            model_list=[
-                {
-                    "model_name": "gpt-qa",
-                    "litellm_params": {"model": "openai/gpt-5.5", "api_key": _GRANTED_OPENAI_DEPLOYMENT_KEY},
-                },
-                {
-                    "model_name": "claude-qa",
-                    "litellm_params": {"model": "anthropic/claude-haiku-4-5", "api_key": "anthropic-deployment-key"},
-                },
-            ]
-        ),
-    )
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=list(model_list)))
     monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(proxy_server.user_api_key_cache))
     app: Final = FastAPI()
     app.include_router(router)
     app.dependency_overrides[user_api_key_auth] = authorized
     with respx.mock(assert_all_called=False) as upstream:
         upstream.route(host="api.openai.com").mock(side_effect=_openai_upstream_reply)
+        upstream.route(host="qa-azure.example").mock(side_effect=_openai_upstream_reply)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway") as client:
             response: Final = await client.request(method, path, json=body)
         return response, tuple(call.request for call in upstream.calls)
@@ -4228,6 +4239,13 @@ async def test_a_key_granted_an_openai_deployment_reaches_vector_stores_with_tha
         ),
         pytest.param(
             UserAPIKeyAuth(api_key="hashed", models=["all-team-models"]), 200, [_PROCESS_OPENAI_KEY], id="all_team"
+        ),
+        pytest.param(UserAPIKeyAuth(api_key="hashed", models=["*"]), 200, [_PROCESS_OPENAI_KEY], id="star"),
+        pytest.param(
+            UserAPIKeyAuth(api_key="hashed", team_id="team-1", team_models=["*"]),
+            200,
+            [_PROCESS_OPENAI_KEY],
+            id="team_star",
         ),
         pytest.param(
             UserAPIKeyAuth(api_key="hashed", team_id="team-1", team_models=["all-proxy-models"]),
@@ -4333,12 +4351,10 @@ async def test_a_registered_store_a_model_limited_key_may_access_keeps_working(
 
 
 @pytest.mark.asyncio
-async def test_a_managed_vector_store_id_is_left_to_the_managed_store_hook(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_only_search_leaves_a_managed_vector_store_id_to_the_managed_store_hook(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from litellm.llms.base_llm.managed_resources.utils import encode_unified_id, generate_unified_id_string
-    from litellm.proxy import proxy_server
-    from litellm.proxy.vector_store_endpoints.endpoints import (
-        _update_request_data_with_litellm_managed_vector_store_registry,
-    )
 
     managed_id: Final = encode_unified_id(
         generate_unified_id_string(
@@ -4349,19 +4365,114 @@ async def test_a_managed_vector_store_id_is_left_to_the_managed_store_hook(monke
             model_id="claude-qa",
         )
     )
-    monkeypatch.setattr(litellm, "vector_store_registry", None)
-    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=[]))
     claude_only: Final = UserAPIKeyAuth(api_key="hashed-claude-key", models=["claude-qa"])
 
-    managed_request: Final = await _update_request_data_with_litellm_managed_vector_store_registry(
-        data={"vector_store_id": managed_id}, vector_store_id=managed_id, user_api_key_dict=claude_only
+    search, search_upstream = await _call_vector_store_route(
+        monkeypatch, claude_only, "POST", f"/v1/vector_stores/{managed_id}/search", {"query": "q"}
     )
-    with pytest.raises(HTTPException) as provider_native:
-        await _update_request_data_with_litellm_managed_vector_store_registry(
-            data={"vector_store_id": _PROVIDER_NATIVE_STORE},
-            vector_store_id=_PROVIDER_NATIVE_STORE,
-            user_api_key_dict=claude_only,
-        )
+    retrieve, retrieve_upstream = await _call_vector_store_route(
+        monkeypatch, claude_only, "GET", f"/v1/vector_stores/{managed_id}", None
+    )
+    update, update_upstream = await _call_vector_store_route(
+        monkeypatch,
+        claude_only,
+        "POST",
+        f"/v1/vector_stores/{managed_id}",
+        {"vector_store_id": _PROVIDER_NATIVE_STORE, "metadata": {"team": "docs"}},
+    )
 
-    assert managed_request == {"vector_store_id": managed_id}
-    assert provider_native.value.status_code == 403
+    assert search.status_code == 200, search.text
+    assert [request.url.path for request in search_upstream] == [f"/v1/vector_stores/{managed_id}/search"]
+    assert (retrieve.status_code, retrieve_upstream) == (403, ())
+    assert (update.status_code, update_upstream) == (403, ())
+
+
+@pytest.mark.asyncio
+async def test_an_update_goes_to_the_store_in_its_path_whatever_its_body_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="hashed-gpt-key", models=["gpt-qa"]),
+        "POST",
+        f"/v1/vector_stores/{_PROVIDER_NATIVE_STORE}",
+        {"vector_store_id": "vs_named_in_the_body", "metadata": {"team": "docs"}},
+    )
+
+    assert response.status_code == 200, response.text
+    assert [request.url.path for request in upstream_requests] == [f"/v1/vector_stores/{_PROVIDER_NATIVE_STORE}"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller_fields",
+    [
+        pytest.param({"api_key": "   "}, id="blank_api_key"),
+        pytest.param({"litellm_credential_name": "a-credential-nobody-stored"}, id="credential_name"),
+    ],
+)
+async def test_a_blank_key_or_a_credential_name_does_not_let_a_model_limited_key_past_the_check(
+    monkeypatch: pytest.MonkeyPatch, caller_fields: Mapping[str, object]
+) -> None:
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="hashed-claude-key", models=["claude-qa"]),
+        "POST",
+        "/v1/vector_stores",
+        {"name": "docs", **caller_fields},
+    )
+
+    assert response.status_code == 403, response.text
+    assert upstream_requests == ()
+
+
+@pytest.mark.asyncio
+async def test_a_model_limited_key_naming_a_model_it_may_use_runs_on_that_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="hashed-azure-key", models=["azure-qa"]),
+        "POST",
+        "/v1/vector_stores",
+        {"name": "docs", "model": "azure-qa"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert [(request.url.host, request.headers.get("api-key")) for request in upstream_requests] == [
+        ("qa-azure.example", "azure-deployment-key")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_granted_call_does_not_keep_a_stored_credential_the_caller_named(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.types.utils import CredentialItem
+
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="proxy-openai-credential",
+                credential_values={"api_key": "stored-credential-key"},
+                credential_info={},
+            )
+        ],
+    )
+
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="hashed-gpt-key", models=["gpt-on-the-proxy-key"]),
+        "POST",
+        "/v1/vector_stores",
+        {"name": "docs", "litellm_credential_name": "proxy-openai-credential"},
+        model_list=(
+            *_QA_MODEL_LIST,
+            {"model_name": "gpt-on-the-proxy-key", "litellm_params": {"model": "openai/gpt-5.5"}},
+        ),
+    )
+
+    assert response.status_code == 200, response.text
+    assert _bearer_tokens(upstream_requests) == [_PROCESS_OPENAI_KEY]

@@ -437,13 +437,6 @@ async def model_less_vector_store_credentials(
     user_api_key_dict: UserAPIKeyAuth,
     custom_llm_provider: str,
 ) -> ProxyProviderCredentials | GrantedDeploymentCredentials | NoGrantedDeployment:
-    """
-    The credentials a vector store call that names no model and no registered store runs on.
-
-    A caller whose key and team allow every model keeps the proxy's own provider credentials. A caller
-    limited to some models gets the credentials of a deployment of that provider it may use, and none when
-    it may use no deployment of that provider, so it never reaches the proxy's own account through them.
-    """
     from litellm.proxy.auth.auth_checks import caller_has_model_allowlist
 
     if not caller_has_model_allowlist(user_api_key_dict):

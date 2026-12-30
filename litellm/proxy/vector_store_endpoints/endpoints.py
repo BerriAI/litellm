@@ -152,10 +152,9 @@ def _requested_provider(data: Mapping[str, object]) -> str:
     return provider if isinstance(provider, str) and provider else LlmProviders.OPENAI.value
 
 
-def _carries_own_provider_credentials(data: Mapping[str, object]) -> bool:
-    return any(
-        isinstance(value, str) and value.strip() for value in (data.get("api_key"), data.get("litellm_credential_name"))
-    )
+def _carries_own_provider_key(data: Mapping[str, object]) -> bool:
+    api_key: Final = data.get("api_key")
+    return isinstance(api_key, str) and bool(api_key.strip())
 
 
 async def _with_model_less_caller_credentials(
@@ -163,13 +162,16 @@ async def _with_model_less_caller_credentials(
 ) -> Mapping[str, object]:
     from litellm.proxy.proxy_server import llm_router
 
-    if data.get("model") or _carries_own_provider_credentials(data):
+    if data.get("model") or _carries_own_provider_key(data):
         return data
     match await model_less_vector_store_credentials(llm_router, user_api_key_dict, _requested_provider(data)):
         case ProxyProviderCredentials():
             return data
         case GrantedDeploymentCredentials(credentials=credentials):
-            return {**{key: value for key, value in data.items() if key != "api_base"}, **credentials}
+            return {
+                **{key: value for key, value in data.items() if key not in ("api_base", "litellm_credential_name")},
+                **credentials,
+            }
         case NoGrantedDeployment(custom_llm_provider=provider):
             raise HTTPException(
                 status_code=403,
@@ -184,6 +186,7 @@ async def _update_request_data_with_litellm_managed_vector_store_registry(
     user_api_key_dict: UserAPIKeyAuth | None = None,
     *,
     include_search_defaults: bool = True,
+    leaves_managed_ids_to_hook: bool = False,
 ) -> dict[str, object] | dict[str, str]:
     """
     Update the request data with the litellm managed vector store registry.
@@ -193,6 +196,7 @@ async def _update_request_data_with_litellm_managed_vector_store_registry(
         vector_store_id: ID of the vector store
         user_api_key_dict: User API key authentication info for access control
         include_search_defaults: Merge search defaults before hooks when no fallback plan applies
+        leaves_managed_ids_to_hook: Leave a managed id unchecked here, since the managed vector store hook routes it
 
     Raises:
         HTTPException: If user doesn't have access to the vector store
@@ -201,7 +205,7 @@ async def _update_request_data_with_litellm_managed_vector_store_registry(
         vector_store_id=vector_store_id
     )
     if vector_store_to_run is None:
-        if user_api_key_dict is None or is_base64_encoded_unified_id(vector_store_id):
+        if user_api_key_dict is None or (leaves_managed_ids_to_hook and is_base64_encoded_unified_id(vector_store_id)):
             return data
         return dict(await _with_model_less_caller_credentials(data, user_api_key_dict))
     if user_api_key_dict is not None:
@@ -274,6 +278,7 @@ async def vector_store_search(
                 vector_store_id=vector_store_id,
                 user_api_key_dict=user_api_key_dict,
                 include_search_defaults=fallback_plan is None,
+                leaves_managed_ids_to_hook=True,
             ),
             caller_body.get("extra_body"),
         )
@@ -610,8 +615,7 @@ async def vector_store_update(
     )
 
     data = await read_request_body(request=request)  # rebind-ok: pre-existing rebinding on a rename-only line
-    if "vector_store_id" not in data:
-        data["vector_store_id"] = vector_store_id
+    data["vector_store_id"] = vector_store_id
     data[VECTOR_STORE_CALLER_METADATA_KWARG] = callers_metadata_snapshot(
         await read_raw_json_body(request), VectorStoreWriteBody.model_validate(data)
     )

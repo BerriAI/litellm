@@ -5636,8 +5636,9 @@ def _resolve_key_models_for_auth_check(valid_token: UserAPIKeyAuth) -> list[str]
 
 
 def caller_has_model_allowlist(valid_token: UserAPIKeyAuth) -> bool:
+    grants_every_model: Final = frozenset((SpecialModelNames.all_proxy_models.value, "*"))
     return any(
-        bool(models) and SpecialModelNames.all_proxy_models.value not in models
+        bool(models) and grants_every_model.isdisjoint(models)
         for models in (_resolve_key_models_for_auth_check(valid_token), valid_token.team_models or [])
     )
 
