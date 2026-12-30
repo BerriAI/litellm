@@ -183,10 +183,22 @@ def _carries_shared_credentials(litellm_params: LiteLLM_Params) -> bool:
 def _catch_all_listing_provider(name_pattern: str, litellm_params: LiteLLM_Params) -> str | None:
     if not (_carries_shared_credentials(litellm_params) and resolve_check_provider_endpoint(None, litellm_params)):
         return "*"
+    if litellm_params.custom_llm_provider == LlmProviders.CUSTOM_OPENAI.value and litellm_params.api_base:
+        return LlmProviders.OPENAI.value
     if litellm_params.custom_llm_provider:
         return litellm_params.custom_llm_provider
     name_provider, has_provider_prefix, _ = name_pattern.partition("/")
     return name_provider if has_provider_prefix and name_provider in LLM_PROVIDER_PREFIXES else None
+
+
+def _id_a_catch_all_routes_to(served_model_id: str, provider: str, litellm_params: LiteLLM_Params | None) -> str:
+    provider_id_prefix: Final = f"{provider}/"
+    bare_model_id: Final = served_model_id.removeprefix(provider_id_prefix)
+    if provider not in LLM_PROVIDER_PREFIXES or litellm_params is None:
+        return bare_model_id
+    if litellm_params.model != "*" or litellm_params.custom_llm_provider:
+        return bare_model_id
+    return bare_model_id if inferred_provider(bare_model_id) == provider else f"{provider_id_prefix}{bare_model_id}"
 
 
 def _listing_provider(name_pattern: str, name_provider: str, litellm_params: LiteLLM_Params | None) -> str | None:
@@ -1400,11 +1412,14 @@ def _known_models_from_wildcard(
             for wc_model in wildcard_models
             if wc_model.removeprefix(provider_id_prefix).startswith(model_prefix)
         ]
-        if filtered_wildcard_models or _lists_served_model_ids(provider, litellm_params):
+        if filtered_wildcard_models or _lists_served_model_ids(listed_provider, litellm_params):
             wildcard_models = filtered_wildcard_models
         else:
             # add model prefix to wildcard models
-            wildcard_models = [f"{model_prefix}{model.removeprefix(provider_id_prefix)}" for model in wildcard_models]
+            wildcard_models = [
+                f"{model_prefix}{_id_a_catch_all_routes_to(model, provider, litellm_params)}"
+                for model in wildcard_models
+            ]
 
     listed_ids: Final = tuple(
         dict.fromkeys(

@@ -578,6 +578,36 @@ def test_a_sync_streamed_fallback_nobody_reads_is_logged_as_successful_once_it_i
     assert events.events == [("success", "a")]
 
 
+def test_a_streamed_fallback_dropped_between_runs_leaves_the_callers_event_loop_in_place(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: Final = _FallbackEvents()
+    monkeypatch.setattr(litellm, "callbacks", [events])
+    host: Final = ScriptedHost()
+    host.answer("openai/a", rate_limit())
+    host.answer("openai/b", chat_stream("hel", "lo"))
+    core: Final = _core_falling_back(host)
+
+    async def left_after_the_first_chunk() -> object:
+        stream: Final = await core.acompletion(model="a", messages=MESSAGES, stream=True)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # endpoint method
+        _ = await anext(aiter(stream))  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # an async stream
+        return stream  # pyright: ignore[reportUnknownVariableType]  # see above
+
+    callers_loop: Final = asyncio.new_event_loop()
+    asyncio.set_event_loop(callers_loop)
+    try:
+        stream = callers_loop.run_until_complete(left_after_the_first_chunk())
+        del stream
+        host.raised.clear()
+        _ = gc.collect()
+
+        assert events.events == [("success", "a")]
+        assert asyncio.get_event_loop() is callers_loop
+    finally:
+        asyncio.set_event_loop(None)
+        callers_loop.close()
+
+
 @pytest.mark.parametrize(
     ("fallback_stream", "logged"),
     (

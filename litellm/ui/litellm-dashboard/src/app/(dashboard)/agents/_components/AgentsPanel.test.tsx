@@ -71,7 +71,7 @@ describe("AgentsPanel", () => {
       uiConfig.agent_discovery_enabled = true;
       const user = userEvent.setup();
       render(<AgentsPanel accessToken="test-token" userRole={userRole} isViewOnly={isViewOnly} />);
-      await user.click(await screen.findByRole("tab", { name: "Discovered" }));
+      await user.click(await screen.findByRole("tab", { name: /^Discovered/ }));
       expect(await screen.findByText(inventory)).toBeVisible();
       expect(screen.queryByRole("switch")).not.toBeInTheDocument();
       await user.click(screen.getByRole("tab", { name: "Registered" }));
@@ -99,7 +99,7 @@ describe("AgentsPanel", () => {
     render(<AgentsPanel accessToken="test-token" userRole="proxy_admin" />);
     await user.click(await screen.findByRole("switch"));
     await waitFor(() => expect(screen.queryByText("billing-assistant")).not.toBeInTheDocument());
-    await user.click(screen.getByRole("tab", { name: "Discovered" }));
+    await user.click(screen.getByRole("tab", { name: /^Discovered/ }));
     expect(await screen.findByText("Linkable: billing-assistant")).toBeVisible();
   });
 
@@ -108,7 +108,7 @@ describe("AgentsPanel", () => {
     const user = userEvent.setup();
     render(<AgentsPanel accessToken="test-token" userRole="proxy_admin" proposerId="sam" />);
     expect(await screen.findByRole("button", { name: "Deploy" })).toBeVisible();
-    await user.click(screen.getByRole("tab", { name: "Discovered" }));
+    await user.click(screen.getByRole("tab", { name: /^Discovered/ }));
     expect(await screen.findByText("Cloud inventory")).toBeVisible();
     expect(screen.queryByRole("button", { name: "Deploy" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("tab", { name: "Registered" }));
@@ -145,7 +145,7 @@ describe("AgentsPanel", () => {
     render(<AgentsPanel accessToken="test-token" userRole="proxy_admin" />);
     await user.click(await screen.findByRole("button", { name: "agent-1" }));
     expect(await screen.findByTestId("agent-info")).toBeVisible();
-    await user.click(screen.getByRole("tab", { name: "Discovered" }));
+    await user.click(screen.getByRole("tab", { name: /^Discovered/ }));
     await user.click(await screen.findByRole("tab", { name: "Registered" }));
     expect(await screen.findByRole("table")).toBeVisible();
     expect(screen.queryByTestId("agent-info")).not.toBeInTheDocument();
@@ -178,9 +178,9 @@ describe("AgentsPanel", () => {
     const onUrlUpdate = vi.fn<OnUrlUpdateFunction>();
     render(<AgentsPanel accessToken="test-token" userRole="proxy_admin" />, { onUrlUpdate });
     expect(screen.getByRole("tab", { name: "Registered" })).toHaveAttribute("aria-selected", "true");
-    await user.click(screen.getByRole("tab", { name: "Discovered" }));
+    await user.click(screen.getByRole("tab", { name: /^Discovered/ }));
     expect(onUrlUpdate.mock.lastCall?.[0].queryString).toBe("?discovered=true");
-    expect(screen.getByRole("tab", { name: "Discovered" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: /^Discovered.*Beta$/ })).toHaveAttribute("aria-selected", "true");
     await user.click(screen.getByRole("tab", { name: "Registered" }));
     expect(onUrlUpdate.mock.lastCall?.[0].queryString).toBe("");
   });

@@ -345,7 +345,6 @@ class AzureAIAgentsConfig(BaseConfig):
             params: Final = {**(litellm_params or {}), "azure_scope": "https://ai.azure.com/.default"}
             return agent_own_azure_ad_token(params) or get_azure_ad_token(GenericLiteLLMParams(**params))
 
-        # A blank api_key is no key
         bearer: Final = api_key or entra_token()
         if bearer is None:
             raise ValueError(

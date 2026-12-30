@@ -54,10 +54,10 @@ ROUTES: Final[Mapping[str, Callable[[str], object]]] = MappingProxyType(
         "gemini-chat": _completion("gemini/gemini-pro-latest", api_key=FAKE_KEY),
         "gemini-chat-stream": _completion("gemini/gemini-pro-latest", stream=True, api_key=FAKE_KEY),
         "mistral-chat": _completion("mistral/mistral-large-latest", api_key=FAKE_KEY),
-        "gigachat-chat": _completion("gigachat/GigaChat-2-Max", api_key=FAKE_KEY),
+        "gigachat-chat": _completion("gigachat/GigaChat-2-Max", gigachat_access_token=FAKE_KEY),
         "bedrock-titan-embedding": _embedding("bedrock/amazon.titan-embed-text-v2:0", **FAKE_AWS),
         "gemini-embedding": _embedding("gemini/gemini-embedding-2", api_key=FAKE_KEY),
-        "gigachat-embedding": _embedding("gigachat/Embeddings-2", api_key=FAKE_KEY),
+        "gigachat-embedding": _embedding("gigachat/Embeddings-2", gigachat_access_token=FAKE_KEY),
         "volcengine-embedding": _embedding("volcengine/doubao-embedding-text-240715", api_key=FAKE_KEY),
         "ollama-embedding": _embedding("ollama/nomic-embed-text"),
         "oobabooga-chat": _completion("oobabooga/local-model"),
@@ -109,7 +109,6 @@ ROUTES: Final[Mapping[str, Callable[[str], object]]] = MappingProxyType(
 def test_api_base_with_a_trailing_slash_reaches_the_gateway_path_with_single_slashes(
     received_paths: Callable[[], tuple[str, ...]], route: Callable[[str], object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("GIGACHAT_ACCESS_TOKEN", FAKE_KEY)
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     with contextlib.suppress(Exception):
         route(f"http://{GATEWAY_HOST}{GATEWAY_PATH}")

@@ -4,7 +4,6 @@ Support for gpt model family
 
 import asyncio
 import json
-import os
 from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from types import MappingProxyType
@@ -35,6 +34,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     fill_empty_content_on_reasoning_only_assistant_messages,
     get_tool_call_names,
     hoist_images_from_tool_messages,
+    message_with_file_parts_as_image_urls,
     messages_with_file_parts_as_image_urls,
     strip_litellm_response_only_fields,
     strip_replayed_tool_call_response_only_fields,
@@ -93,7 +93,12 @@ from litellm.types.utils import (
 )
 from litellm.utils import convert_to_model_response_object, declares_system_first
 
-from ..common_utils import OpenAIError, RelayOnlyBodyOpenAIError, without_cache_control
+from ..common_utils import (
+    OpenAIError,
+    RelayOnlyBodyOpenAIError,
+    openai_api_base_from_secrets,
+    without_cache_control,
+)
 from ..workload_identity import get_workload_identity_bearer_token, resolve_openai_workload_identity_config
 
 if TYPE_CHECKING:
@@ -125,7 +130,7 @@ def _pdf_data_url(url: str) -> str:
 
 
 def _resolved_openai_api_base(api_base: str | None) -> str | None:
-    return api_base or litellm.api_base or os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE")
+    return api_base or litellm.api_base or openai_api_base_from_secrets()
 
 
 def targets_openai_hosted_endpoint(custom_llm_provider: str | None, api_base: str | None) -> bool:
@@ -156,6 +161,48 @@ def _targets_google_openai_compatible_endpoint(custom_llm_provider: str | None, 
     if hostname is None:
         return False
     return hostname in (GEMINI_API_HOST, VERTEX_AI_GLOBAL_HOST) or hostname.endswith(VERTEX_AI_REGIONAL_HOST_SUFFIX)
+
+
+_GEMINI_COST_MAP_PROVIDERS: Final = frozenset({"gemini", "vertex_ai-language-models"})
+
+
+def _mapping_or_empty(node: object) -> Mapping[str, object]:
+    return node if isinstance(node, Mapping) else {}  # pyright: ignore[reportUnknownVariableType]  # read per key
+
+
+def _untyped_cost_map() -> object:
+    return litellm.model_cost  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # loaded untyped
+
+
+def _cost_map_entry(model: str) -> Mapping[str, object]:
+    return _mapping_or_empty(_mapping_or_empty(_untyped_cost_map()).get(model))
+
+
+def _is_gemini_model_on_generic_openai_compatible_provider(custom_llm_provider: str | None, model: str) -> bool:
+    if custom_llm_provider not in GENERIC_OPENAI_COMPATIBLE_PROVIDERS:
+        return False
+    if _cost_map_entry(model).get("litellm_provider") in _GEMINI_COST_MAP_PROVIDERS:
+        return True
+    return "gemini" in model.lower()
+
+
+def _tool_result_file_parts_as_image_urls(messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+    return tuple(
+        cast(AllMessageValues, message_with_file_parts_as_image_urls(message))  # cast-ok: same message, image parts
+        if message["role"] == "tool"
+        else message
+        for message in messages
+    )
+
+
+def _messages_for_endpoint(
+    messages: Sequence[AllMessageValues], custom_llm_provider: str | None, api_base: str | None, model: str
+) -> Sequence[AllMessageValues]:
+    if _targets_google_openai_compatible_endpoint(custom_llm_provider, api_base):
+        return messages_with_file_parts_as_image_urls(messages)
+    if _is_gemini_model_on_generic_openai_compatible_provider(custom_llm_provider, model):
+        return _tool_result_file_parts_as_image_urls(messages)
+    return messages
 
 
 def _roles(messages: Sequence[AllMessageValues]) -> tuple[str, ...]:
@@ -872,11 +919,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         request_litellm_params: Final = _OBJECT_MAPPING.validate_python(litellm_params)
         custom_llm_provider: Final = _litellm_params_str(request_litellm_params, "custom_llm_provider")
         api_base: Final = _litellm_params_str(request_litellm_params, "api_base")
-        endpoint_messages: Final = (
-            list(messages_with_file_parts_as_image_urls(messages))
-            if _targets_google_openai_compatible_endpoint(custom_llm_provider, api_base)
-            else messages
-        )
+        endpoint_messages: Final = list(_messages_for_endpoint(messages, custom_llm_provider, api_base, model))
         raw_transformed_messages: Final = self._transform_messages(
             messages=list(
                 self._prompt_cache_breakpoints_as_cache_control(
