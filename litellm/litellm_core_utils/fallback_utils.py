@@ -251,6 +251,20 @@ def _is_fallback_attempt(request_kwargs: Mapping[str, object], call_type: str) -
     return call_type == CallTypes.completion.value and request_kwargs.get(FALLBACK_ATTEMPT_KWARG) is True
 
 
+def open_fallback_attempt_stream(request_kwargs: Mapping[str, object], response: object) -> None:
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+
+    if request_kwargs.get(FALLBACK_ATTEMPT_KWARG) is True and isinstance(response, CustomStreamWrapper):
+        response.fetch_sync_stream()  # pyright: ignore[reportUnknownMemberType]  # untyped method
+
+
+async def aopen_fallback_attempt_stream(request_kwargs: Mapping[str, object], response: object) -> None:
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+
+    if request_kwargs.get(FALLBACK_ATTEMPT_KWARG) is True and isinstance(response, CustomStreamWrapper):
+        await response.fetch_stream()  # pyright: ignore[reportUnknownMemberType]  # untyped method
+
+
 def checked_fallback_attempt(request_kwargs: Mapping[str, object], call_type: str, response: object) -> object:
     if not _is_fallback_attempt(request_kwargs, call_type):
         return response
