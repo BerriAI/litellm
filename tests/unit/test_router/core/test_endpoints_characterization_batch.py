@@ -403,6 +403,23 @@ async def test_acancel_batch_routes_with_litellm_metadata(make_core: MakeCore, h
     assert response._hidden_params["model_id"] == "d1"
 
 
+ROUTED_BATCH_AND_FILE_REQUESTS: Final[Mapping[str, Callable[[], Mapping[str, object]]]] = {
+    "acreate_batch": lambda: {"input_file_id": "f", "endpoint": "/v1/chat/completions", "completion_window": "24h"},
+    "acancel_batch": lambda: {"batch_id": "b1"},
+    "acreate_file": lambda: {"file": _jsonl(), "purpose": "batch"},
+}
+
+
+@pytest.mark.parametrize("endpoint", sorted(ROUTED_BATCH_AND_FILE_REQUESTS))
+async def test_routed_batch_and_file_calls_run_on_the_deployments_provider_over_the_callers(
+    make_core: MakeCore, host: EndpointHost, endpoint: str
+):
+    core: Final = make_core(model_list=[deployment("g", "d1", model="azure/d1", api_base="https://d1.example")])
+    await getattr(core, endpoint)(model="g", custom_llm_provider="openai", **ROUTED_BATCH_AND_FILE_REQUESTS[endpoint]())
+    call: Final = host.calls[0]
+    assert (call.op, call.deployment_id, call.kwargs["custom_llm_provider"]) == (endpoint, "d1", "azure"), call.kwargs
+
+
 async def test_alist_batches_merges_the_lists_of_every_deployment(make_core: MakeCore, host: EndpointHost):
     host.answer("openai/d1", SimpleNamespace(first_id="a", last_id="b", data=[1, 2], has_more=False))
     host.answer("openai/d2", SimpleNamespace(first_id="c", last_id="d", data=[3], has_more=True))

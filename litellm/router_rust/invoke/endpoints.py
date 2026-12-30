@@ -1155,10 +1155,10 @@ def _attempt_call(
             )
             final = {  # rebind-ok: rebound as the Python router rebinds it
                 **data,
-                "custom_llm_provider": _provider(core, data),
                 "caching": caching,
                 "client": model_client(core, plan, deployment, kwargs),
                 **kwargs,
+                "custom_llm_provider": _provider(core, data),
             }
             return AttemptCall(plan.host_op, final, kwargs, str(data.get("model")), group)
         case "generic":
@@ -1178,11 +1178,12 @@ def _attempt_call(
             if endpoint and isinstance(endpoint, str):
                 kwargs["endpoint"] = endpoint.replace(requested, model_name)
             kwargs["model"] = model_name
+            provider: Final = _generic_provider(data)
             final = {  # rebind-ok: rebound as the Python router rebinds it
                 **data,
-                "custom_llm_provider": _generic_provider(data),
                 "caching": caching,
                 **kwargs,
+                "custom_llm_provider": kwargs.get("custom_llm_provider") if provider is None else provider,
             }
             return AttemptCall(plan.host_op, final, kwargs, model_name, group)
         case "moderation":
@@ -3030,10 +3031,10 @@ class RustEndpoints:
                     "acreate_file",
                     {
                         **data,
-                        "custom_llm_provider": provider,
                         "caching": self._cache_responses,
                         "client": model_client(self._core, PLANS["acreate_file"], deployment, kwargs_copy),  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values
                         **kwargs_copy,
+                        "custom_llm_provider": provider,
                     },  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values
                 )
             self.counters.success_calls[model_name] += 1

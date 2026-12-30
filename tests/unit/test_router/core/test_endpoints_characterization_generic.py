@@ -1459,6 +1459,31 @@ async def test_sync_vector_store_file_endpoints_never_route_even_with_a_model(
     )
 
 
+async def test_avector_store_create_with_a_model_runs_on_the_deployments_provider_over_the_callers(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=[deployment("g", "d1", model="azure/d1", api_base="https://d1.example")])
+    await core.avector_store_create(model="g", name="n", custom_llm_provider="openai")
+    call: Final = host.calls[0]
+    assert (call.op, call.deployment_id, call.kwargs["custom_llm_provider"]) == ("vs.acreate", "d1", "azure")
+
+
+def test_sync_generic_call_runs_on_the_deployments_provider_over_the_callers(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(model_list=[deployment("g", "d1", model="azure/d1", api_base="https://d1.example")])
+    core.vector_store_search(model="g", vector_store_id="v", query="q", custom_llm_provider="openai")
+    call: Final = host.calls[0]
+    assert (call.op, call.deployment_id, call.kwargs["custom_llm_provider"]) == ("vs.search", "d1", "azure")
+
+
+def test_sync_generic_call_keeps_the_callers_provider_when_the_deployment_names_none(
+    make_core: MakeCore, host: EndpointHost
+):
+    core: Final = make_core(model_list=[deployment("*", "d1", model="*")])
+    core.vector_store_search(model="my-unmapped-model", vector_store_id="v", query="q", custom_llm_provider="milvus")
+    call: Final = host.calls[0]
+    assert (call.op, call.deployment_id, call.kwargs["custom_llm_provider"]) == ("vs.search", "d1", "milvus")
+
+
 async def test_avector_store_create_with_a_model_routes_with_metadata_and_no_model_group(
     make_core: MakeCore, host: EndpointHost
 ):
