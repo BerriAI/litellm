@@ -29,7 +29,7 @@ litellm/caching/
 
 ## Embeddings and shared Redis memory
 
-A batch such as `["red", "blue"]` and the literal text `"['red', 'blue']"` have separate cache entries. This also applies to token arrays and text such as `"[11, 22]"`. Lists of text or token IDs and bracketed strings use new keys, so the first lookup after upgrading may fetch a fresh embedding.
+A batch such as `["red", "blue"]` and the literal text `"['red', 'blue']"` have separate cache entries. This also applies to token arrays and content blocks. Lists, dictionaries, and strings enclosed in square brackets or braces use new keys for the `input` parameter. The first lookup after upgrading may miss, including on other endpoints that use `input`.
 
 The response cache stores embeddings per input item. A batched embeddings request with N inputs writes N keys, each holding a full vector. A batch job over unique texts gets almost no cache hits, yet it can fill a Redis instance. Once Redis reaches `maxmemory`, a `volatile-lru` policy evicts any key with a TTL, and that includes the proxy's rate limit counters, spend and budget state, and auth cache entries when they share the instance. A shorter cache TTL does not prevent this, since the cache can still fill memory before keys expire.
 

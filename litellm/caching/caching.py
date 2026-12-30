@@ -41,7 +41,7 @@ from litellm.constants import (
     SEMANTIC_CACHE_POLICY_KEY,
 )
 from litellm.integrations.otel.runtime import phase_span
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes, require_attributes
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, require_attributes
 from litellm.litellm_core_utils.hidden_params import recorded_model_prefix
 from litellm.litellm_core_utils.model_param_helper import (
     ModelParamHelper,
@@ -302,11 +302,12 @@ def _level_holds_large_str(level: tuple[object, ...], visited: frozenset[int], d
 
 
 def _input_key_field(value: object) -> str:
-    """Retire both sides of a legacy key shared by a list and its literal text."""
-    items: Final = as_object_list(value)
-    if items and isinstance(items[0], (str, int, list)):
+    """Retire both sides of a legacy key shared by a structured input and its literal text."""
+    if isinstance(value, list):
         return "input_list"
-    if isinstance(value, str) and value.startswith("[") and value.endswith("]"):
+    if isinstance(value, dict):
+        return "input_dict"
+    if isinstance(value, str) and len(value) >= 2 and value[0] + value[-1] in ("[]", "{}"):
         return "input_text"
     return "input"
 
