@@ -4841,8 +4841,12 @@ def test_chat_completion_on_converse_answers_400_naming_a_claude_toolset_a_non_c
             "bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:provisioned-model/agent",
             {"base_model": "anthropic.claude-sonnet-5-5"},
         ),
+        (
+            "bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent",
+            {"base_model": "claude-opus-4-1"},
+        ),
     ],
-    ids=["application-profile", "provisioned-throughput"],
+    ids=["application-profile", "provisioned-throughput", "application-profile-with-unlisted-claude-base-model"],
 )
 def test_chat_completion_on_converse_sends_a_claude_toolset_to_an_arn_that_names_no_model(
     respx_mock: respx.Router, model: str, litellm_params: dict[str, str]
