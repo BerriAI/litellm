@@ -46,6 +46,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     client_pricing_metadata_fields_stripped_for,
     metadata_variable_name_for_route,
     normalized_metadata_object,
+    without_client_callback_credentials,
 )
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
@@ -165,6 +166,13 @@ def _without_client_pricing(body: Mapping[str, object], user: UserAPIKeyAuth) ->
         else {"litellm_metadata": _without_fields(claimed, client_pricing_metadata_fields_stripped_for(user))}
     )
     return {**_without_fields(body, client_pricing_fields_stripped_for(user)), **stripped_claim}
+
+
+def _with_object_provider_metadata(body: Mapping[str, object], endpoint: BatchEndpoint) -> Mapping[str, object]:
+    metadata: Final = body.get("metadata")
+    if not isinstance(metadata, str) or metadata_variable_name_for_route(endpoint) == "metadata":
+        return body
+    return {**body, "metadata": normalized_metadata_object("metadata", metadata)}
 
 
 def _caller_tags(fields: Mapping[str, object], key: str = "tags") -> tuple[str, ...]:
@@ -778,7 +786,9 @@ class LiteLLMExecutedBatchRunner:
         return RowOutcome(custom_id=line.custom_id, status_code=200, body=body, succeeded=True)
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
-        body: Final = _without_client_pricing(line.body, run.user_api_key_dict)
+        body: Final = without_client_callback_credentials(
+            _with_object_provider_metadata(_without_client_pricing(line.body, run.user_api_key_dict), run.endpoint)
+        )
         params: Final = MappingProxyType(
             {
                 **_without_proxy_owned_metadata(body),
