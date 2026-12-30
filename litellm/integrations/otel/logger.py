@@ -93,6 +93,7 @@ from litellm.integrations.otel.plumbing.metrics import (
 from litellm.integrations.otel.plumbing.named_trace import named_trace_of, named_trace_scope, sdk_named_trace_id
 from litellm.integrations.otel.plumbing.providers import (
     LITELLM_TRACER_NAME,
+    any_destination_captures_content,
     attach_tenant_fan_out,
     build_tracer_provider,
     get_event_logger,
@@ -105,7 +106,6 @@ from litellm.integrations.otel.plumbing.routing import TenantTracerCache
 from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
 from litellm.litellm_core_utils.dot_notation_indexing import get_nested_value
 from litellm.proxy.request_auth_context import REQUEST_AUTH
-from litellm.types.utils import captures_span_content
 
 if TYPE_CHECKING:
     from opentelemetry.metrics import MeterProvider
@@ -318,9 +318,8 @@ class OpenTelemetryV2(CustomLogger):
         """Whether content is captured: for ``span``, a destination that already dropped
         its trace no longer asks for any."""
         trace_id: Final = span.get_span_context().trace_id if span is not None else 0
-        return self.config.capture_span_content or any(
-            captures_span_content(destination.capture_message_content)
-            for destination in exporting_request_destinations(trace_id)
+        return self.config.capture_span_content or any_destination_captures_content(
+            exporting_request_destinations(trace_id), _published_v2_provider or self.tracer_provider
         )
 
     # ====================================================================== #
