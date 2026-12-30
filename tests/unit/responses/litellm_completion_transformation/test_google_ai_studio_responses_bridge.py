@@ -58,7 +58,7 @@ async def test_mock_basic_google_ai_studio_responses_api_with_tools():
         assert call_kwargs["web_search_options"]["user_location"] is None
 
         # Verify other expected parameters
-        assert call_kwargs["model"] == "gemini-2.5-flash"
+        assert call_kwargs["model"] == request_model
         assert len(call_kwargs["messages"]) == 1
         assert call_kwargs["messages"][0]["role"] == "user"
         assert (
