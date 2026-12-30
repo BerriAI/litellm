@@ -3,6 +3,7 @@ import copy
 import hashlib
 import itertools
 import json
+import math
 import re
 import secrets
 import time
@@ -2503,6 +2504,14 @@ def _signed_in_without_a_key(caller: UserAPIKeyAuth) -> bool:
     return caller.jwt_claims is not None or caller.authenticated_by_custom_auth or caller.via_trusted_header
 
 
+def _finite_float(value: str) -> float | None:
+    try:
+        parsed: Final = float(value)
+    except ValueError:
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
 class LiteLLMProxyRequestSetup:
     @staticmethod
     def get_tenant_logging_metadata(user_api_key_dict: UserAPIKeyAuth) -> TenantLoggingMetadata:
@@ -2555,13 +2564,13 @@ class LiteLLMProxyRequestSetup:
         header_value: Final = headers.get(header_name, None)
         if header_value is None:
             return None
-        try:
-            return float(header_value)
-        except ValueError:
+        parsed: Final = _finite_float(header_value)
+        if parsed is None:
             raise HTTPException(
                 status_code=400,
-                detail=f"Invalid {header_name} header: {header_value!r}. Expected a number.",
-            ) from None
+                detail=f"Invalid {header_name} header: {header_value!r}. Expected a finite number.",
+            )
+        return parsed
 
     @staticmethod
     def _get_num_retries_from_request(headers: Mapping[str, str]) -> int | None:
