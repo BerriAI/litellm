@@ -1,7 +1,7 @@
 #### Container Endpoints #####
 
 from collections.abc import Mapping
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import TypeAdapter
@@ -30,8 +30,26 @@ from litellm.proxy.container_endpoints.ownership import (
 )
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 
+if TYPE_CHECKING:
+    from litellm.proxy.utils import ProxyLogging
+
 router: Final = APIRouter()
-_GENERAL_SETTINGS: Final = TypeAdapter(Mapping[str, object])
+_STRING_KEYED: Final = TypeAdapter(Mapping[str, object])
+
+
+async def _logged_owner_refusal(
+    refusal: HTTPException,
+    request_data: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+    proxy_logging_obj: "ProxyLogging",
+) -> HTTPException:
+    transformed: Final = await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # bare dict in sig
+        request_data=dict(request_data),
+        original_exception=refusal,
+        user_api_key_dict=user_api_key_dict,
+        dispatched_call_type="acreate_container",
+    )
+    return transformed if transformed is not None else refusal
 
 
 @router.post(
@@ -96,14 +114,6 @@ async def create_container(
         version,
     )
 
-    require_container_owner_scope(
-        LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
-            _GENERAL_SETTINGS.validate_python(general_settings),
-            user_api_key_dict.model_copy(),
-            dict(request.headers.items()),
-        )
-    )
-
     # Read request body
     data: Final = await read_request_body(request=request)
 
@@ -118,6 +128,19 @@ async def create_container(
 
     # Add custom_llm_provider to data
     data["custom_llm_provider"] = custom_llm_provider
+
+    try:
+        require_container_owner_scope(
+            LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
+                _STRING_KEYED.validate_python(general_settings),
+                user_api_key_dict.model_copy(),
+                dict(request.headers.items()),
+            )
+        )
+    except HTTPException as refusal:
+        raise await _logged_owner_refusal(
+            refusal, _STRING_KEYED.validate_python(data), user_api_key_dict, proxy_logging_obj
+        ) from None
 
     # Process request using ProxyBaseLLMRequestProcessing
     processor: Final = ProxyBaseLLMRequestProcessing(data=data)
