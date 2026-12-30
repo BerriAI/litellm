@@ -15,7 +15,7 @@ use crate::{
         Caller, CallerKind, Principal,
         jwt::{
             AgentMode, AutoRegisteredJwt, ClaimIdentity, JwtIdentity, JwtMapping, JwtOutcome,
-            Provisioning, Team, TeamSettings, UserInfo, agent, caller, claims, org,
+            Provisioning, Team, TeamSettings, User, UserInfo, agent, caller, claims, org,
             team::{self, Joined},
             user::{self, ResolvedUser},
         },
@@ -372,7 +372,7 @@ async fn resolve_jwt_principal<H: AuthHost>(
                 .await?,
             &claimed.unreadable_claim,
         ) {
-            (None, Some(team_id)) => {
+            (None, Some(team_id)) if !is_proxy_admin(&caller, user.as_ref()) => {
                 return Err(TeamDenial::TeamNotFound {
                     team_id: team_id.clone(),
                 }
@@ -432,6 +432,13 @@ async fn bind_team_member<H: AuthHost>(
     }
 }
 
+fn is_proxy_admin<R: Rows>(caller: &Caller<R>, user: Option<&User<R::User>>) -> bool {
+    caller.agent.is_none()
+        && user.is_some_and(|user| {
+            user.user_role.as_deref() == Some(<&str>::from(LitellmRole::ProxyAdmin))
+        })
+}
+
 fn identity_of<R: Rows>(claims: Map<String, Value>, principal: Principal<R>) -> Authorized<R> {
     let Principal {
         caller,
@@ -449,10 +456,7 @@ fn identity_of<R: Rows>(claims: Map<String, Value>, principal: Principal<R>) -> 
         grants,
         join_withheld,
     } = principal;
-    let is_proxy_admin = caller.agent.is_none()
-        && user.as_ref().is_some_and(|user| {
-            user.user_role.as_deref() == Some(<&str>::from(LitellmRole::ProxyAdmin))
-        });
+    let is_proxy_admin = is_proxy_admin(&caller, user.as_ref());
     let user_email = user
         .as_ref()
         .and_then(|user| user.user_email.clone().filter(|text| !text.is_empty()))
@@ -1029,20 +1033,31 @@ mod tests {
     const DEFAULTS_TO_NEW: &str = r#"{"sub": "u1"}"#;
 
     #[rstest]
-    #[case::no_team(CLAIMS_NEW, TeamRead::Unreadable, true, &[], unreadable_claim_denied(), &[])]
+    #[case::no_team(CLAIMS_NEW, TeamRead::Unreadable, true, "internal_user", &[], unreadable_claim_denied(), &[])]
     #[case::one_team(
-        CLAIMS_NEW, TeamRead::Unreadable, true, &["home"], Ok(Some("home")),
+        CLAIMS_NEW, TeamRead::Unreadable, true, "internal_user", &["home"], Ok(Some("home")),
         &["team home upsert", "membership u1 home", "add_member u1 home"]
     )]
-    #[case::two_teams(CLAIMS_NEW, TeamRead::Unreadable, true, &["home", "other"], unreadable_claim_denied(), &[])]
+    #[case::two_teams(CLAIMS_NEW, TeamRead::Unreadable, true, "internal_user", &["home", "other"], unreadable_claim_denied(), &[])]
     #[case::only_team_gone(
-        CLAIMS_NEW, TeamRead::Unreadable, true, &["gone"], unreadable_claim_denied(), &["team gone upsert"]
+        CLAIMS_NEW, TeamRead::Unreadable, true, "internal_user", &["gone"], unreadable_claim_denied(), &["team gone upsert"]
     )]
-    #[case::absent_claim_without_a_team(CLAIMS_NEW, TeamRead::Absent, true, &[], Ok(None), &[])]
-    #[case::unreadable_claim_without_upsert(CLAIMS_NEW, TeamRead::Unreadable, false, &[], Ok(None), &[])]
-    #[case::default_team_without_a_team(DEFAULTS_TO_NEW, TeamRead::Unreadable, true, &[], unreadable_claim_denied(), &[])]
+    #[case::absent_claim_without_a_team(CLAIMS_NEW, TeamRead::Absent, true, "internal_user", &[], Ok(None), &[])]
+    #[case::unreadable_claim_without_upsert(CLAIMS_NEW, TeamRead::Unreadable, false, "internal_user", &[], Ok(None), &[])]
+    #[case::default_team_without_a_team(DEFAULTS_TO_NEW, TeamRead::Unreadable, true, "internal_user", &[], unreadable_claim_denied(), &[])]
     #[case::default_team_with_one_team(
-        DEFAULTS_TO_NEW, TeamRead::Unreadable, true, &["home"], Ok(Some("home")),
+        DEFAULTS_TO_NEW, TeamRead::Unreadable, true, "internal_user", &["home"], Ok(Some("home")),
+        &["team home upsert", "membership u1 home", "add_member u1 home"]
+    )]
+    #[case::proxy_admin_without_a_team(CLAIMS_NEW, TeamRead::Unreadable, true, "proxy_admin", &[], Ok(None), &[])]
+    #[case::proxy_admin_in_two_teams(
+        CLAIMS_NEW, TeamRead::Unreadable, true, "proxy_admin", &["home", "other"], Ok(None), &[]
+    )]
+    #[case::proxy_admin_defaulting_to_the_team(
+        DEFAULTS_TO_NEW, TeamRead::Unreadable, true, "proxy_admin", &[], Ok(None), &[]
+    )]
+    #[case::proxy_admin_in_one_team(
+        CLAIMS_NEW, TeamRead::Unreadable, true, "proxy_admin", &["home"], Ok(Some("home")),
         &["team home upsert", "membership u1 home", "add_member u1 home"]
     )]
     #[tokio::test]
@@ -1050,6 +1065,7 @@ mod tests {
         #[case] token: &str,
         #[case] claimed: TeamRead<String>,
         #[case] team_id_upsert: bool,
+        #[case] user_role: &str,
         #[case] user_teams: &[&str],
         #[case] expected: Result<Option<&str>, Error>,
         #[case] fallback_calls: &[&str],
@@ -1060,7 +1076,7 @@ mod tests {
                 ("home", team("home")),
                 ("other", team("other")),
             ]),
-            users: HashMap::from([("u1", user("u1", "internal_user", user_teams))]),
+            users: HashMap::from([("u1", user("u1", user_role, user_teams))]),
             ..host(serde_json::from_str(token).unwrap())
         };
         let settings = settings(JwtAuthSettings {

@@ -15,10 +15,10 @@ def test_a_person_holds_a_role_once_and_loses_it_when_deleted(scenario: Scenario
     user_id: Final = f"role-holder-{uuid.uuid4().hex}"
     write_rows('INSERT INTO "LiteLLM_UserTable" (user_id) VALUES (%s)', (user_id,))
     scenario.cleanups.callback(write_rows, DELETE_USER, (user_id,))
-    write_rows(ASSIGN, (user_id, "mcp-viewer", "admin"))
+    write_rows(ASSIGN, (user_id, "some-role", "admin"))
     with pytest.raises(psycopg.errors.UniqueViolation):
-        write_rows(ASSIGN, (user_id, "mcp-viewer", "admin"))
-    assert read_rows(HELD, (user_id,)) == [{"role_id": "mcp-viewer"}]
+        write_rows(ASSIGN, (user_id, "some-role", "admin"))
+    assert read_rows(HELD, (user_id,)) == [{"role_id": "some-role"}]
 
     write_rows(DELETE_USER, (user_id,))
     assert read_rows(HELD, (user_id,)) == []
@@ -26,4 +26,4 @@ def test_a_person_holds_a_role_once_and_loses_it_when_deleted(scenario: Scenario
 
 def test_a_role_is_held_only_by_someone_who_exists() -> None:
     with pytest.raises(psycopg.errors.ForeignKeyViolation):
-        write_rows(ASSIGN, ("nobody", "mcp-viewer", "admin"))
+        write_rows(ASSIGN, ("nobody", "some-role", "admin"))
