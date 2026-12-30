@@ -1,6 +1,8 @@
 import json
+from collections.abc import AsyncIterator
 from typing import Final
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -77,3 +79,50 @@ def test_propagates_provider_errors_without_retrying(respx_mock: MockRouter, mon
     assert response.json() == {"error": "rate limited"}
     assert response.headers["retry-after"] == "2"
     assert upstream.call_count == 1
+
+
+@pytest.mark.parametrize("suffix", ("", "/upload-files", "/sample/start", "/sample/status", "/download-files"))
+def test_batch_is_disabled_with_other_inference_endpoints(suffix: str) -> None:
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    assert RouteChecks.is_llm_api_route(f"/sarvam{_PATH}{suffix}")
+
+
+@pytest.mark.asyncio
+async def test_oversized_chunked_batch_is_rejected_before_authentication() -> None:
+    from litellm.proxy.proxy_server import app
+
+    async def chunks() -> AsyncIterator[bytes]:
+        yield b'{"job_parameters":"'
+        yield b"x" * (1 * 1024 * 1024)
+        pytest.fail("The proxy kept reading an oversized upload")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response: Final = await client.post(
+            f"/sarvam{_PATH}", content=chunks(), headers={"content-type": "application/json"}
+        )
+
+    assert response.status_code == 413
+
+
+@pytest.mark.parametrize(
+    ("configured", "requested", "expected"),
+    (
+        ("", "https://example.com/done", 403),
+        ("http://example.com/done", "http://example.com/done", 403),
+        ("https://example.com/done", "https://example.com/other", 403),
+        ("https://example.com/done", "https://example.com/done", 202),
+    ),
+)
+def test_only_configured_https_callbacks_are_forwarded(
+    configured: str, requested: str, expected: int, respx_mock: MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SARVAM_API_KEY", "<API_KEY>")
+    monkeypatch.setenv("SARVAM_BATCH_CALLBACK_URL", configured)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(f"https://api.sarvam.ai{_PATH}").respond(202, json={})
+    body: Final = {"callback": {"url": requested, "auth_token": "<TOKEN>"}}
+    with TestClient(_app(LitellmUserRoles.PROXY_ADMIN)) as client:
+        response: Final = client.post(f"/sarvam{_PATH}", json=body)
+    assert response.status_code == expected
+    assert [json.loads(call.request.content) for call in upstream.calls] == ([body] if expected == 202 else [])

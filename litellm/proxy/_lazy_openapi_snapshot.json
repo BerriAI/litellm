@@ -64654,7 +64654,8 @@
           "summary": "Create sarvam transcription job",
           "tags": [
             "sarvam_batch_stt"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         }
       },
       "/sarvam/speech-to-text/job/v1/download-files": {
@@ -64708,7 +64709,8 @@
           "summary": "Get sarvam download urls",
           "tags": [
             "sarvam_batch_stt"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         }
       },
       "/sarvam/speech-to-text/job/v1/upload-files": {
@@ -64762,7 +64764,8 @@
           "summary": "Get sarvam upload urls",
           "tags": [
             "sarvam_batch_stt"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         }
       },
       "/sarvam/speech-to-text/job/v1/{job_id}/start": {
@@ -64823,7 +64826,8 @@
           "summary": "Start sarvam transcription job",
           "tags": [
             "sarvam_batch_stt"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         }
       },
       "/sarvam/speech-to-text/job/v1/{job_id}/status": {
@@ -64874,7 +64878,8 @@
           "summary": "Get sarvam transcription job status",
           "tags": [
             "sarvam_batch_stt"
-          ]
+          ],
+          "x-litellm-route-category": "inference"
         }
       }
     }

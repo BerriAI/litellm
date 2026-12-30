@@ -1,10 +1,13 @@
+from collections.abc import Mapping
 from typing import Final
 
-from fastapi import APIRouter, Request, Response
-from pydantic import BaseModel, ConfigDict, ValidationError
+from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel, ConfigDict, HttpUrl, JsonValue, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy.pass_through_endpoints.sarvam_admin import AdminKey, ResourceID, sarvam_admin_request
+from litellm.secret_managers.main import get_secret_str
 
 _PATH: Final = "/speech-to-text/job/v1"
 _FILES_BODY: Final = {
@@ -52,6 +55,27 @@ _START_BODY: Final = {
 router: Final = APIRouter(prefix=f"/sarvam{_PATH}", tags=["Sarvam"])
 
 
+_JOB_INPUT: Final = TypeAdapter(Mapping[str, JsonValue])
+
+
+def _check_callback(body: bytes) -> None:
+    if not body:
+        return
+    try:
+        payload: Final = _JOB_INPUT.validate_json(body)
+        if "callback" not in payload:
+            return
+        callback: Final = as_str_mapping(payload["callback"]) or {}
+        destination: Final = callback.get("url")
+        if isinstance(destination, str) and destination == get_secret_str("SARVAM_BATCH_CALLBACK_URL"):
+            url: Final = HttpUrl(destination)
+            if url.scheme == "https" and url.username is None and url.password is None:
+                return
+    except ValidationError:
+        raise HTTPException(status_code=400, detail="Invalid job request or callback URL.") from None
+    raise HTTPException(status_code=403, detail="Use the HTTPS callback URL configured by the proxy administrator.")
+
+
 class _JobState(BaseModel):
     model_config = ConfigDict(frozen=True)
     job_id: str
@@ -59,6 +83,8 @@ class _JobState(BaseModel):
 
 
 async def _job_response(request: Request, path: str, key: str) -> Response:
+    if request.method == "POST":
+        _check_callback(await request.body())
     response: Final = await sarvam_admin_request(request, path, key)
     if response.status_code < 300:
         try:
