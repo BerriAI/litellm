@@ -34,7 +34,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm import anthropic_beta_headers_manager
-from litellm._logging import verbose_logger
+from litellm._logging import redact_aws_sigv4_echoes, verbose_logger
 from litellm.caching.caching_handler import LLMCachingHandler
 from litellm.constants import (
     ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS,
@@ -1204,7 +1204,9 @@ def _upstream_failure(
         headers: Final = _UPSTREAM_HEADERS.validate_python(getattr(error, "headers", None))
     except ValidationError:
         return None
-    masked: Final = mask_echoed_credentials(mask_sensitive_info(text), _sent_credentials(request))
+    masked: Final = mask_echoed_credentials(
+        redact_aws_sigv4_echoes(mask_sensitive_info(text)), _sent_credentials(request)
+    )
     if not headers:
         return status, masked, headers
     # Python's `MaskedHTTPStatusError` drops the wire's content-encoding and states the decoded body's

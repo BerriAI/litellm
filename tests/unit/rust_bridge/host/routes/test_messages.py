@@ -781,6 +781,32 @@ def test_upstream_failure_masks_the_key_the_call_sent(credentials: Mapping[str, 
     assert dict(_get_response_headers(mapped) or {})["content-length"] == str(len(body.encode()))
 
 
+def test_upstream_failure_redacts_an_aws_signing_echo_when_sent_header_values_name_its_lines() -> None:
+    session_token: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+    canonical_request: Final = (
+        "'POST\\n/model/m/invoke\\n\\nhost:bedrock-runtime.us-west-2.amazonaws.com\\nx-amz-date:20261230T000000Z"
+        f"\\nx-amz-security-token:{session_token}\\n\\nhost;x-amz-date;x-amz-security-token\\n{'a' * 64}'"
+    )
+    body: Final = (
+        '{"message":"The request signature we calculated does not match the signature you provided.'
+        f'\\n\\nThe Canonical String for this request should have been\\n{canonical_request}\\n"}}'
+    )
+    upstream: Final = ValueError(403, body)
+    upstream.headers = [("content-type", "application/json")]  # pyright: ignore[reportAttributeAccessIssue]  # set by the native host
+
+    mapped: Final = messages_host.map_failure(
+        upstream,
+        {
+            "model": "bedrock/us.anthropic.claude-sonnet-5-6",
+            "extra_headers": {"x-api-key": "x-amz-security-token", "api-key": "x-amz-date"},
+        },
+        "bedrock",
+    )
+
+    assert "The request signature we calculated does not match" in str(mapped)
+    assert session_token not in str(mapped)
+
+
 @pytest.mark.parametrize("status", [200, 500])
 def test_upstream_failure_without_wire_headers_states_no_headers(status: int) -> None:
     from litellm.litellm_core_utils.exception_mapping_utils import _get_response_headers
