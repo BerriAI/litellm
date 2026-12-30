@@ -12045,6 +12045,7 @@ def test_a_refused_tool_loop_priced_per_second_pays_for_the_time_it_took(
 
     assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx([0.01, 0.02, 0.01])
     assert logging_obj.discarded_reply_ms is None
+    assert not logging_obj.zero_cost_warned
 
 
 @pytest.mark.parametrize("custom_price_wins", [False, True])

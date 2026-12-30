@@ -4466,7 +4466,8 @@ class Logging(LiteLLMLoggingBaseClass):
         if reply_ms is None or discarded.cache_hit:
             return served_at
         timed: Final = self._price_for_duration(discarded.response, reply_ms)
-        return served_at if timed.cost == self._price_for_duration(discarded.response, 0.0).cost else timed
+        a_second_longer: Final = self._price_for_duration(discarded.response, reply_ms + 1000.0)
+        return served_at if timed.cost == a_second_longer.cost else timed
 
     def _price_for_duration(self, response: object, reply_ms: float) -> UncachedPrice:
         self.discarded_reply_ms = reply_ms
@@ -4502,7 +4503,7 @@ class Logging(LiteLLMLoggingBaseClass):
         second charges each reply the time since the one before it, so the loop pays for the time it took."""
         ends: Final = tuple(reply.elapsed_ms for reply in replies)
         durations: Final[tuple[float | None, ...]] = (
-            (None,) if len(ends) == 1 else tuple(max(0.0, end - start) for start, end in zip((0.0, *ends), ends))
+            (None,) if len(ends) == 1 else tuple(max(1.0, end - start) for start, end in zip((0.0, *ends), ends))
         )
         rounds: Final = tuple(each for each in map(self._discarded_round, replies, durations) if each is not None)
         fee_payer: Final = next((index for index, each in enumerate(rounds) if each.fixed_margin), None)
