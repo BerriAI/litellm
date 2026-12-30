@@ -1,11 +1,16 @@
 import asyncio
+import copy
 import types
 from collections.abc import Awaitable, Callable, Generator
 from typing import Final
 
 import pytest
 
-from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.cost.shared.guardrail_cost import distinct_guardrail_entries, new_guardrail_entries
+from litellm.integrations.custom_guardrail import (
+    CustomGuardrail,
+    _append_slg_to_litellm_params,  # pyright: ignore[reportPrivateUsage]  # the logging object's merge of request records
+)
 from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail import CustomCodeGuardrail
 from litellm.proxy.guardrails.latency_added import CallBeside, GuardrailRun
 from litellm.types.guardrails import GuardrailEventHooks, Mode
@@ -615,3 +620,36 @@ async def test_the_watched_call_marks_when_it_ended() -> None:
     await asyncio.gather(call)
 
     assert beside.ended_at is not None
+
+
+async def _stamped_and_a_copy_taken_before() -> tuple[dict[str, object], dict[str, object]]:
+    request: Final[dict[str, object]] = {}
+    beside: Final = _ended_call()
+    await _during(beside, lambda: _log(request, GuardrailEventHooks.during_call, _CALL_END + 0.375, duration=1.625))
+    copied: Final = copy.deepcopy(request)
+    beside.record_latency_added()
+    (stamped,) = _runs(request)
+    (copied_run,) = _runs(copied)
+    return stamped, copied_run
+
+
+@pytest.mark.asyncio
+async def test_a_copy_a_fallback_took_before_the_run_was_stamped_is_the_same_run() -> None:
+    stamped, copied = await _stamped_and_a_copy_taken_before()
+    other_run: Final = {**copied, "end_time": _CALL_END + 0.5}
+
+    assert (stamped["latency_added"], copied["latency_added"]) == (0.375, None)
+    assert distinct_guardrail_entries((stamped, copied, other_run)) == (stamped, other_run)
+    assert new_guardrail_entries((stamped,), (copied, other_run)) == (other_run,)
+    assert new_guardrail_entries((copied,), (stamped,)) == ()
+
+
+@pytest.mark.asyncio
+async def test_a_stamped_record_takes_the_place_of_its_copy_on_the_logged_call() -> None:
+    stamped, copied = await _stamped_and_a_copy_taken_before()
+    logged: Final[list[object]] = [copied]
+
+    _append_slg_to_litellm_params({"metadata": {"standard_logging_guardrail_information": logged}}, [stamped])
+
+    assert len(logged) == 1
+    assert logged[0] is stamped

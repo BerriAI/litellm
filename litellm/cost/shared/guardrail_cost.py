@@ -1,8 +1,8 @@
 import math
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from functools import partial
 from itertools import chain
-from typing import Annotated, Final, cast  # noqa: TID251  # types a marked dict copy as its TypedDict
+from typing import Annotated, Final, TypeVar, cast  # noqa: TID251  # types a marked dict copy as its TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 from typing_extensions import TypeIs  # noqa: TID251  # TypeIs reaches typing only on 3.13
@@ -131,6 +131,35 @@ def is_str_keyed_dict(
     value: object,
 ) -> TypeIs[dict[str, object]]:  # guard-ok: JSON object keys are str  # mutable-ok: the caller edits this dict in place
     return isinstance(value, dict)
+
+
+_EntryT = TypeVar("_EntryT")
+
+
+def _unstamped(entry: object) -> object:
+    """``entry`` as it was logged, before the proxy stamped the ``latency_added`` it set to None then. A fallback or a
+    route adapter can copy a during record in between, and that copy is the same guardrail run."""
+    if is_str_keyed_dict(entry) and entry.get("latency_added") is not None:
+        return {**entry, "latency_added": None}
+    return entry
+
+
+def distinct_guardrail_entries(entries: Sequence[_EntryT]) -> tuple[_EntryT, ...]:
+    """``entries`` with each guardrail run once, keeping its first entry."""
+    runs: Final = tuple(map(_unstamped, entries))
+    return tuple(entry for index, entry in enumerate(entries) if runs[index] not in runs[:index])
+
+
+def new_guardrail_entries(known: Sequence[object], entries: Iterable[_EntryT]) -> tuple[_EntryT, ...]:
+    """The entries whose guardrail run ``known`` does not hold."""
+    runs: Final = tuple(map(_unstamped, known))
+    return tuple(entry for entry in entries if _unstamped(entry) not in runs)
+
+
+def unstamped_copy_index(entries: Sequence[object], entry: object) -> int | None:
+    """Where ``entries`` hold a copy of ``entry`` taken before the proxy stamped its ``latency_added``, if they do."""
+    run: Final = _unstamped(entry)
+    return entries.index(run) if run is not entry and run in entries else None
 
 
 def _trace_field(response: object, field: str) -> Mapping[str, object] | None:

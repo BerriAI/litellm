@@ -29,7 +29,7 @@ from pydantic import BaseModel, TypeAdapter
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.caching import DualCache
-from litellm.cost.shared.guardrail_cost import proxy_recorded, proxy_recorded_entries
+from litellm.cost.shared.guardrail_cost import proxy_recorded, proxy_recorded_entries, unstamped_copy_index
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
@@ -2232,8 +2232,12 @@ def _append_slg_to_litellm_params(lp: object, entries: Sequence[object]) -> None
     existing: Final = lp["metadata"].setdefault("standard_logging_guardrail_information", [])
     already_logged: Final = frozenset(map(id, existing))
     for entry in entries:
-        if id(entry) not in already_logged and entry not in existing:
+        if id(entry) in already_logged or entry in existing:
+            continue
+        if (copied := unstamped_copy_index(existing, entry)) is None:
             existing.append(entry)
+        else:
+            existing[copied] = entry
 
 
 def _guardrail_log_in(metadata: object) -> list[object] | None:

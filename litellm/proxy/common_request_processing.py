@@ -76,9 +76,11 @@ from litellm.constants import (
     UNSAFE_PROXY_RESPONSE_HEADERS,
 )
 from litellm.cost.shared.guardrail_cost import (
+    distinct_guardrail_entries,
     guardrail_entries,
     guardrail_information_cost,
     is_str_keyed_dict,
+    new_guardrail_entries,
     object_items,
     object_mapping,
     proxy_recorded_entries,
@@ -548,7 +550,7 @@ def _guardrail_entries_for_headers(
             if metadata is not None
         )
     )
-    return tuple(entry for index, entry in enumerate(entries) if entry not in entries[:index])
+    return distinct_guardrail_entries(entries)
 
 
 def _failed_finalization_guardrail_cost(
@@ -567,7 +569,7 @@ def _failed_finalization_guardrail_cost(
         raw: Final = (object_mapping(bucket) or {}).get("standard_logging_guardrail_information")
         entries: Final = guardrail_entries(raw) if include_custom else proxy_recorded_entries(raw)
         # Logging can mirror an entire bucket. Equal charges within one bucket are separate calls.
-        return billed + tuple(entry for entry in entries if entry not in billed)
+        return billed + new_guardrail_entries(billed, entries)
 
     billed: Final = reduce(append_bucket, buckets, ())
     return guardrail_information_cost(billed)
