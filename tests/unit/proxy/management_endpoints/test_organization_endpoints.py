@@ -21,10 +21,12 @@ from litellm.proxy._types import (
     LitellmUserRoles,
     OrganizationAddMemberResponse,
     OrganizationMemberAddRequest,
+    OrgMember,
     ProxyErrorTypes,
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.common_utils.openai_error_payload import proxy_exception_for
 from tests.unit.proxy.management_endpoints.jwt_key_mapping_doubles import (
     CascadingJWTMappingTable,
     JWTMappingRow,
@@ -2629,6 +2631,7 @@ class _OrgMemberTables:
     async def tx(self, *, timeout: timedelta, **_: object) -> AsyncIterator[SimpleNamespace]:
         staged: Final = copy(self)
         yield SimpleNamespace(
+            execute_raw=AsyncMock(return_value=0),
             litellm_budgettable=SimpleNamespace(create=staged._create_budget),
             litellm_organizationmembership=SimpleNamespace(create=staged._create_membership),
         )
@@ -2958,6 +2961,58 @@ async def test_a_fifth_budgeted_add_starts_once_one_of_the_four_before_it_ends(m
         release.set()
     await asyncio.gather(*adds)
     assert {row.user_id for row in tables.memberships} == {user.user_id for user in users}
+
+
+@pytest.mark.asyncio
+async def test_a_budgeted_add_that_finds_no_place_in_time_gives_up_without_taking_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints.organization_endpoints import _MemberBudget, add_member_to_organization
+
+    users: Final = tuple(LiteLLM_UserTable(user_id=f"u{number}") for number in range(10))
+    tables: Final = _HeldOrgMemberTables(users=users)
+
+    def start(user: LiteLLM_UserTable) -> asyncio.Task[object]:
+        return asyncio.create_task(
+            _add_org_members(
+                monkeypatch,
+                tables,
+                member={"role": "internal_user", "user_id": user.user_id},
+                max_budget_in_organization=7.0,
+            )
+        )
+
+    stuck: Final = [start(user) for user in users[:4]]
+    await _run_until_blocked()
+    late: Final = asyncio.create_task(
+        add_member_to_organization(
+            member=OrgMember(role=LitellmUserRoles.INTERNAL_USER, user_id="u4"),
+            organization_id="org-1",
+            prisma_client=tables,
+            member_budget=_MemberBudget(7.0, created_by=UserAPIKeyAuth(user_id="admin")),
+            budget_wait=timedelta(milliseconds=50),
+        )
+    )
+    await asyncio.wait((late,), timeout=1)
+
+    assert late.done()
+    refused: Final = proxy_exception_for(cast(Exception, late.exception()), default_status_code=500)
+    assert (refused.type, refused.code) == (ProxyErrorTypes.no_db_connection, "503")
+
+    for release in tables.open_transactions:
+        release.set()
+    await asyncio.gather(*stuck)
+    again: Final = [start(user) for user in users[5:]]
+    await _run_until_blocked()
+    assert len(tables.open_transactions) == 4 + 4
+
+    for release in tables.open_transactions:
+        release.set()
+    await _run_until_blocked()
+    for release in tables.open_transactions:
+        release.set()
+    await asyncio.gather(*again)
+    assert "u4" not in {row.user_id for row in tables.memberships}
 
 
 @pytest.mark.asyncio

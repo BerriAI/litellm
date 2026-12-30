@@ -54,6 +54,8 @@ from litellm.proxy.common_utils.openai_error_payload import proxy_exception_for
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.connection_budget import prisma_connection_limit
+from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded, LoopBoundSemaphore
+from litellm.proxy.db.rollup_lock_timeout import lock_timeout_sql
 from litellm.proxy.management_endpoints.budget_management_endpoints import (
     new_budget,
     update_budget,
@@ -354,10 +356,11 @@ _BUDGET_SETTABLE_FIELDS: Final = (
 )
 _MEMBER_ADD_MAX_WAIT: Final = timedelta(seconds=25)
 _MEMBER_ADD_TIMEOUT: Final = timedelta(seconds=60)  # over the 30s the database client waits for any reply
+_MEMBER_ADD_WAIT: Final = timedelta(seconds=29.5)  # for a place and then for locks, just under those 30s
 # A waiting add holds a connection, and everything else needs the rest of the pool
-_MEMBER_ADD_SLOTS: Final = asyncio.Semaphore(4)
+_MEMBER_ADD_SLOTS: Final = LoopBoundSemaphore(4)
 # Creating the user takes a second connection, and adds that each hold one could wait on each other for it
-_NEW_USER_ADD_SLOT: Final = asyncio.Semaphore(1)
+_NEW_USER_ADD_SLOT: Final = LoopBoundSemaphore(1)
 _ORG_COLUMN_FIELDS: Final = frozenset({"organization_alias", "models"})
 _ORG_METADATA_FIELDS: Final = tuple(
     field for field in LiteLLM_ManagementEndpoint_MetadataFields if field not in _BUDGET_SETTABLE_FIELDS
@@ -1557,8 +1560,22 @@ class _AlreadyMember(Exception):
 
 
 @asynccontextmanager
+async def _place(slots: LoopBoundSemaphore, until: float) -> AsyncGenerator[None]:
+    held: Final = slots.current()
+    remaining: Final = until - asyncio.get_running_loop().time()
+    try:
+        await asyncio.wait_for(held.acquire(), remaining)
+    except asyncio.TimeoutError as e:
+        raise DBLookupDeadlineExceeded("free organization member add", remaining) from e
+    try:
+        yield
+    finally:
+        held.release()
+
+
+@asynccontextmanager
 async def _saved_member_budget(
-    member_budget: _MemberBudget | None, prisma_client: PrismaClient, *, creates_user: bool
+    member_budget: _MemberBudget | None, prisma_client: PrismaClient, *, creates_user: bool, wait: timedelta
 ) -> AsyncGenerator[tuple[OrganizationMembershipRepository, Mapping[str, str]]]:
     """Save the budget, then yield where to save its membership. The budget is undone when the block raises"""
     if member_budget is None:
@@ -1578,11 +1595,14 @@ async def _saved_member_budget(
             raise
         return
 
+    clock: Final = asyncio.get_running_loop().time
+    until: Final = clock() + wait.total_seconds()
     async with (
-        _NEW_USER_ADD_SLOT if creates_user else nullcontext(),
-        _MEMBER_ADD_SLOTS,
+        _place(_NEW_USER_ADD_SLOT, until) if creates_user else nullcontext(),
+        _place(_MEMBER_ADD_SLOTS, until),
         prisma_client.db.tx(max_wait=_MEMBER_ADD_MAX_WAIT, timeout=_MEMBER_ADD_TIMEOUT) as tx,
     ):
+        await tx.execute_raw(lock_timeout_sql(max(1_000, int((until - clock()) * 1_000))))
         transaction: Final = TransactionDatabase(tx)
         await new_budget(budget_obj=budget, user_api_key_dict=member_budget.created_by, transaction=transaction)
         yield OrganizationMembershipRepository(transaction), linked
@@ -1903,6 +1923,7 @@ async def add_member_to_organization(
     prisma_client: PrismaClient,
     member_budget: _MemberBudget | None = None,
     may_match_email: bool = False,
+    budget_wait: timedelta = _MEMBER_ADD_WAIT,
 ) -> tuple[LiteLLM_UserTable, LiteLLM_OrganizationMembershipTable] | None:
     """
     Add a member to an organization, or return None when they are already in it
@@ -1958,7 +1979,9 @@ async def add_member_to_organization(
             if existing_membership is not None:
                 return None
 
-        async with _saved_member_budget(member_budget, prisma_client, creates_user=existing_user is None) as (
+        async with _saved_member_budget(
+            member_budget, prisma_client, creates_user=existing_user is None, wait=budget_wait
+        ) as (
             membership_repository,
             budget,
         ):
