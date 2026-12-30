@@ -251,6 +251,10 @@ class TestOutputConfigStructuredOutput:
             "tags": {"type": "object", "additionalProperties": {"type": "string"}},
         },
     }
+    _WITH_MAP_DECLARING_NO_PROPERTIES: Final = {
+        "type": "object",
+        "properties": {"tags": {"type": "object", "properties": {}, "additionalProperties": {"type": "string"}}},
+    }
     _WITH_FREE_FORM: Final = {
         "type": "object",
         "properties": {"name": {"type": "string"}, "metadata": {"type": "object"}},
@@ -280,6 +284,7 @@ class TestOutputConfigStructuredOutput:
                 )
                 for schema, case_id in (
                     (_WITH_MAP, "schema-with-a-map-goes-up-as-is"),
+                    (_WITH_MAP_DECLARING_NO_PROPERTIES, "map-declaring-no-properties-goes-up-as-is"),
                     (_WITH_FREE_FORM, "schema-with-a-free-form-object-goes-up-as-is"),
                     (_OPEN_UNDER_ITEMS, "open-object-under-items-goes-up-as-is"),
                     (_OPEN_UNDER_DEFS, "open-object-under-defs-goes-up-as-is"),

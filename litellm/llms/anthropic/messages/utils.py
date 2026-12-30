@@ -257,6 +257,8 @@ def _has_strict_mode_shape(source: Mapping[str, object]) -> bool:
     schema_type: Final = source.get("type")
     if _includes_type(schema_type, "array") and "items" not in source:
         return False
+    if object_mapping(source.get("additionalProperties")) is not None:
+        return False
     return not _includes_type(schema_type, "object") or object_mapping(source.get("properties")) is not None
 
 
