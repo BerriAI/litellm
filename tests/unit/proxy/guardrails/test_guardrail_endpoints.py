@@ -2613,13 +2613,14 @@ async def test_apply_guardrail_execution_error(mocker):
     mock_user_auth = UserAPIKeyAuth()
 
     # Call endpoint and expect ProxyException
-    with ThreadPoolExecutor(max_workers=1) as executor, pytest.raises(ProxyException) as exc_info:
+    with ThreadPoolExecutor(max_workers=1) as executor:
         mocker.patch("litellm.litellm_core_utils.thread_pool_executor.executor", executor)
-        await apply_guardrail(
-            fastapi_request=mocker.Mock(),
-            request=request,
-            user_api_key_dict=mock_user_auth,
-        )
+        with pytest.raises(ProxyException) as exc_info:
+            await apply_guardrail(
+                fastapi_request=mocker.Mock(),
+                request=request,
+                user_api_key_dict=mock_user_auth,
+            )
 
     # Verify error is properly handled
     assert "Bedrock guardrail failed" in str(exc_info.value.message)
