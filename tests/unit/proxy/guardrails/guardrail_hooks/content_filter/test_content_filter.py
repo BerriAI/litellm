@@ -17,9 +17,13 @@ from litellm.constants import (
     CONTENT_FILTER_STREAMING_SCAN_CONTEXT_CHARS,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field
+from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
     ContentFilterGuardrail,
+)
+from litellm.responses.litellm_completion_transformation.streaming_iterator import (
+    LiteLLMCompletionStreamingIterator,
 )
 from litellm.types.guardrails import (
     BlockedWord,
@@ -32,6 +36,7 @@ from litellm.types.llms.openai import (
     ResponseCompletedEvent,
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
+    ResponsesAPIStreamingResponse,
 )
 from litellm.types.proxy.guardrails.guardrail_hooks.litellm_content_filter import (
     ContentFilterCategoryConfig,
@@ -4011,6 +4016,120 @@ async def test_streaming_hook_blocks_a_word_split_across_responses_api_events() 
     assert exc_info.value.status_code == 400
     assert "kumquat" in str(exc_info.value.detail)
 
+
+
+def _native_openai_responses_stream(*deltas: str) -> AsyncIterator[ResponsesAPIStreamingResponse]:
+    message: Final = {"type": "message", "id": "msg_1", "status": "in_progress", "role": "assistant", "content": []}
+    text_part: Final = {"type": "output_text", "text": "", "annotations": []}
+    response: Final = {"id": "resp_1", "object": "response", "created_at": 0, "model": "gpt-4.1-mini", "output": []}
+    text: Final = "".join(deltas)
+    done_message: Final = {**message, "status": "completed", "content": [{**text_part, "text": text}]}
+    raw_events: Final = (
+        {"type": "response.created", "sequence_number": 0, "response": {**response, "status": "in_progress"}},
+        {"type": "response.in_progress", "sequence_number": 1, "response": {**response, "status": "in_progress"}},
+        {"type": "response.output_item.added", "sequence_number": 2, "output_index": 0, "item": message},
+        {
+            "type": "response.content_part.added",
+            "sequence_number": 3,
+            "item_id": "msg_1",
+            "output_index": 0,
+            "content_index": 0,
+            "part": text_part,
+        },
+        *(
+            {
+                "type": "response.output_text.delta",
+                "sequence_number": 4 + index,
+                "item_id": "msg_1",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": delta,
+            }
+            for index, delta in enumerate(deltas)
+        ),
+        {"type": "response.output_text.done", "item_id": "msg_1", "output_index": 0, "content_index": 0, "text": text},
+        {
+            "type": "response.content_part.done",
+            "item_id": "msg_1",
+            "output_index": 0,
+            "content_index": 0,
+            "part": {**text_part, "text": text},
+        },
+        {"type": "response.output_item.done", "output_index": 0, "item": done_message},
+        {"type": "response.completed", "response": {**response, "status": "completed", "output": [done_message]}},
+    )
+    config: Final = OpenAIResponsesAPIConfig()
+    return _replay(
+        tuple(
+            config.transform_streaming_response(model="gpt-4.1-mini", parsed_chunk=event, logging_obj=MagicMock())
+            for event in raw_events
+        )
+    )
+
+
+class _ChatCompletionStream:
+    def __init__(self, chunks: tuple[ModelResponseStream, ...]) -> None:
+        self._chunks: Final = iter(chunks)
+        self.logging_obj: Final = MagicMock()
+
+    def __aiter__(self) -> "_ChatCompletionStream":
+        return self
+
+    async def __anext__(self) -> ModelResponseStream:
+        chunk: Final = next(self._chunks, None)
+        if chunk is None:
+            raise StopAsyncIteration
+        return chunk
+
+
+def _bridged_chat_completion_responses_stream(*deltas: str) -> AsyncIterator[ResponsesAPIStreamingResponse]:
+    chunks: Final = tuple(
+        ModelResponseStream(
+            id="chatcmpl-1",
+            model="claude-sonnet-4-6",
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(role="assistant", content=delta),
+                    finish_reason="stop" if index == len(deltas) - 1 else None,
+                )
+            ],
+        )
+        for index, delta in enumerate(deltas)
+    )
+    return LiteLLMCompletionStreamingIterator(
+        model="claude-sonnet-4-6",
+        litellm_custom_stream_wrapper=_ChatCompletionStream(chunks),  # pyright: ignore[reportArgumentType]  # the iterator only reads the wrapper's chunks and logging_obj
+        request_input="Name a fruit.",
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+
+
+async def _replay(events: tuple[ResponsesAPIStreamingResponse, ...]) -> AsyncGenerator[ResponsesAPIStreamingResponse, None]:
+    for event in events:
+        yield event
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "responses_stream",
+    [_native_openai_responses_stream, _bridged_chat_completion_responses_stream],
+    ids=["native", "chat completion bridge"],
+)
+async def test_streaming_hook_blocks_a_word_before_any_responses_api_event_reaches_the_client(
+    responses_stream: Callable[..., AsyncIterator[ResponsesAPIStreamingResponse]],
+) -> None:
+    guarded: Final = _fruit_word_filter().async_post_call_streaming_iterator_hook(
+        user_api_key_dict=UserAPIKeyAuth(request_route="/v1/responses"),
+        response=responses_stream("A kum", "quat tart"),
+        request_data={},
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await anext(guarded)
+
+    assert exc_info.value.status_code == 400
+    assert "kumquat" in str(exc_info.value.detail)
 
 @pytest.mark.asyncio
 async def test_streaming_hook_blocks_a_word_split_across_text_completion_chunks():
