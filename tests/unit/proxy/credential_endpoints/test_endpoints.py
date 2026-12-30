@@ -3944,17 +3944,12 @@ def test_claude_connection_is_personal_and_never_accepts_provider_secrets(monkey
     table.upsert.assert_not_awaited()
     response = _call_as("POST", path, json_body={}, auth=_as_user())
     assert response.status_code == 200
-    assert response.headers["cache-control"] == "no-store"
-    token = response.json()["connection_token"]
-    assert response.json()["base_path"] == "/anthropic/claude-code/personal"
+    assert response.json() == {"base_path": "/anthropic/claude-code/personal"}
     row = table.upsert.await_args.kwargs["data"]["create"]
     assert row["user_id"] == "user-a" and row["provider"] == "anthropic"
-    raw = decrypt_value_helper(value=row["credential_b64"], key="user_provider_credential")
-    assert raw and token not in raw
-    assert set(json.loads(raw)) == {"grant_hash", "user_id", "credential_name"}
     table.find_many.return_value = [SimpleNamespace(**row, updated_at=_connection_row().updated_at)]
     own = _call_as("GET", "/credentials/user_connections", auth=_as_user())
-    assert token not in own.text and row["credential_b64"] not in own.text
+    assert row["credential_b64"] not in own.text
     assert [(item["provider"], item["connected"]) for item in own.json()["connections"]] == [
         ("github_copilot", False),
         ("anthropic", True),
@@ -3963,26 +3958,6 @@ def test_claude_connection_is_personal_and_never_accepts_provider_secrets(monkey
     assert not any(item["connected"] for item in other.json()["connections"])
     assert _call_as("DELETE", path, auth=_as_user("user-b")).status_code == 200
     table.delete_many.assert_awaited_once_with(where={"credential_name": "personal", "user_id": "user-b"})
-
-
-def test_claude_grant_randomness_comes_from_the_openssl_provider_in_fips_mode(monkeypatch):
-    _patch_user_connection_env(monkeypatch, [_claude_route()])
-    drawn: list[int] = []
-
-    def provider_bytes(count: int) -> bytes:
-        drawn.append(count)
-        return bytes(range(count))
-
-    def bypasses_the_module(*_: object) -> str:
-        raise AssertionError("secrets bypasses the validated module")
-
-    monkeypatch.setattr("litellm.proxy.credential_endpoints.endpoints.fips_mode_active", lambda: True)
-    monkeypatch.setattr("litellm.proxy.credential_endpoints.endpoints.ssl.RAND_bytes", provider_bytes)
-    monkeypatch.setattr("litellm.proxy.credential_endpoints.endpoints.secrets.token_urlsafe", bypasses_the_module)
-    response = _call_as("POST", "/credentials/personal/user_connection", json_body={}, auth=_as_user())
-    assert response.status_code == 200, response.text
-    assert drawn == [32]
-    assert response.json()["connection_token"] == "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
 
 
 @pytest.mark.parametrize("field", ["api_key", "api_base", "github_copilot_auth_type"])

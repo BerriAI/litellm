@@ -74,6 +74,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
     without_persistent_reasoning_items,
 )
 from litellm.litellm_core_utils.tool_fields import drop_policy, qualified_member_name
+from litellm.llms.azure_ai.common_utils import AZURE_ENTRA_LITELLM_PARAM_KEYS
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.bridges.completion_transformation import (
     CompletionTransformationBridge,
@@ -268,24 +269,7 @@ def _effort_with_requested_summary(nested_effort: object, top_level_effort: obje
 _LIFTED_EXTRA_BODY_PARAMS: Final = frozenset({*ResponsesAPIOptionalRequestParams.__annotations__, "reasoning_effort"})
 _RESERVED_EXTRA_BODY_PARAMS: Final = frozenset({"conversation", "input", "model"})
 _AZURE_PROVIDERS: Final = frozenset({"azure", "azure_ai"})
-# Entra ID auth params (mirrors AZURE_ENTRA_LITELLM_PARAM_KEYS in
-# litellm/llms/azure_ai/common_utils.py, plus the token provider callable).
-# completion() parks these in extra_body for _complete_azure() to consume;
-# the Responses bridge bypasses that path, so they must not be forwarded
-# into the upstream request body, where Azure rejects them (and a literal
-# token would be serialized into the body).
-_AZURE_AUTH_EXTRA_BODY_PARAMS: Final = frozenset(
-    {
-        "azure_ad_token",
-        "azure_ad_token_provider",
-        "azure_password",
-        "azure_scope",
-        "azure_username",
-        "client_id",
-        "client_secret",
-        "tenant_id",
-    }
-)
+_AZURE_AUTH_EXTRA_BODY_PARAMS: Final = AZURE_ENTRA_LITELLM_PARAM_KEYS | frozenset({"azure_ad_token_provider"})
 _REASONING_PARAMS: Final = frozenset({"reasoning", "reasoning_effort"})
 
 

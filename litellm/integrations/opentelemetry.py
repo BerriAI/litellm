@@ -36,7 +36,7 @@ from litellm.integrations.otel.mappers.utils import MessageToolCall, drop_none
 from litellm.integrations.otel.model.baggage import promoted_metadata
 from litellm.integrations.otel.model.db_endpoint import db_span_attributes
 from litellm.integrations.otel.model.metadata import flatten_metadata
-from litellm.integrations.otel.model.semconv import LiteLLM, Metric, MetricBuckets
+from litellm.integrations.otel.model.semconv import GenAI, LiteLLM, Metric, MetricBuckets
 from litellm.integrations.otel.model.utils import as_str
 from litellm.integrations.otel.plumbing.histograms import create_histogram
 from litellm.integrations.otel.plumbing.otlp_tls import resolve_otlp_http_tls
@@ -384,6 +384,19 @@ def resolve_metric_attribute_filter(
 
 
 _resolve_metric_attribute_filter = resolve_metric_attribute_filter
+
+
+def _request_model(kwargs: Mapping[str, object]) -> str | None:
+    """The sync cache-hit path logs ``<provider>/<model>`` while the miss and the
+    async hit log ``<model>``, so a sync hit drops that prefix."""
+    request_model: Final = as_str(kwargs.get("model"))
+    if not request_model or (as_str_mapping(kwargs.get("standard_logging_object")) or {}).get("cache_hit") is not True:
+        return request_model
+    litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
+    provider: Final = as_str(litellm_params.get("custom_llm_provider"))
+    if litellm_params.get("acompletion") is not False or not provider:
+        return request_model
+    return request_model.removeprefix(f"{provider}/")
 
 
 def _provider_label(custom_llm_provider: object) -> str | None:
@@ -1941,7 +1954,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 self._gen_ai_operation_name(kwargs) if self._gen_ai_semconv_latest_experimental else "chat"
             ),
             "gen_ai.system": provider,
-            "gen_ai.request.model": kwargs.get("model"),
+            "gen_ai.request.model": _request_model(_JSON_OBJECT.validate_python(kwargs)),
             "gen_ai.framework": "litellm",
         }
 
@@ -2825,6 +2838,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                         )
             self.safe_set_attribute(span=span, key=LiteLLM.CACHE_HIT, value=cache_hit)
             if cache_hit:
+                self.safe_set_attribute(span=span, key=GenAI.RESPONSE_CACHED, value=True)
                 saved_cache_cost: Final = cache_view.get("saved_cache_cost")
                 if isinstance(saved_cache_cost, (int, float)):
                     self.safe_set_attribute(span=span, key=LiteLLM.SAVED_CACHE_COST, value=saved_cache_cost)
@@ -2833,7 +2847,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             #############################################
 
             # The name of the LLM a request is being made to
-            request_model: Final = as_str(_OPAQUE_VALUE.validate_python(kwargs.get("model")))
+            request_model: Final = _request_model(_JSON_OBJECT.validate_python(kwargs))
             if request_model:
                 self.safe_set_attribute(
                     span=span,
