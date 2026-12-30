@@ -28,6 +28,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     get_credentials_for_model,
     is_litellm_executed_batch,
     map_raw_file_ids_to_unified,
+    model_less_alias_by_row_model,
     model_less_provider_credentials,
     model_less_team_deployment,
     prepare_data_with_credentials,
@@ -959,6 +960,19 @@ async def test_a_restricted_key_resolves_the_team_deployment_its_wildcard_or_mod
 
     assert credentials is not None
     assert credentials["api_key"] == "team-openai-key"
+
+
+@pytest.mark.asyncio
+async def test_a_raw_batch_on_a_team_deployment_maps_its_rows_to_the_team_public_model_name():
+    alias_by_row_model: Final = await model_less_alias_by_row_model(
+        _team_openai_router("team-gpt", "openai/gpt-4o"),
+        UserAPIKeyAuth(
+            api_key="test-key", user_id="test-user", team_id="team-a", team_models=["team-gpt"], models=["team-gpt"]
+        ),
+        "openai",
+    )
+
+    assert alias_by_row_model == {"gpt-4o": "team-gpt"}
 
 
 @pytest.mark.asyncio

@@ -155,6 +155,20 @@ def _batch_create_routing_model(data: Mapping[str, object]) -> str | None:
     return header_model if isinstance(header_model, str) and header_model else None
 
 
+async def _model_less_alias_by_row_model(
+    user_api_key_dict: UserAPIKeyAuth | None, custom_llm_provider: str, data: Mapping[str, object]
+) -> Mapping[str, str]:
+    from litellm.proxy.openai_files_endpoints.common_utils import (
+        carries_explicit_credentials,
+        model_less_alias_by_row_model,
+    )
+    from litellm.proxy.proxy_server import llm_router
+
+    if user_api_key_dict is None or carries_explicit_credentials(data):
+        return MappingProxyType({})
+    return await model_less_alias_by_row_model(llm_router, user_api_key_dict, custom_llm_provider)
+
+
 def _batch_create_provider(data: Mapping[str, object]) -> str:
     """The provider a model-less batch create goes to, which the batches endpoint resolves into the body first."""
     provider: Final = data.get("custom_llm_provider")
@@ -1414,7 +1428,11 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             )
             alias_by_deployment_row_model: Final = self._routing_alias_by_row_model(routing_model)
             routing_alias_by_row_model: Final = (
-                MappingProxyType({}) if is_managed_file else alias_by_deployment_row_model
+                MappingProxyType({})
+                if is_managed_file
+                else alias_by_deployment_row_model
+                if routing_model is not None
+                else await _model_less_alias_by_row_model(user_api_key_dict, custom_llm_provider, data or {})
             )
             summary: Final = await self._batch_input_summary(
                 file_id=file_id,

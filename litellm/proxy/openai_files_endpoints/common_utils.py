@@ -136,6 +136,13 @@ class TeamProviderDeployment:
     credentials: Mapping[str, object]
 
 
+@dataclass(frozen=True, slots=True)
+class _ModelLessDeployment:
+    lookup_id: str
+    public_model_name: str
+    credentials: Mapping[str, object]
+
+
 @runtime_checkable
 class ManagedFileIdResolver(Protocol):
     async def get_unified_file_ids_for_provider_file_ids(
@@ -614,15 +621,57 @@ async def model_less_provider_credentials(
     deployment for the provider, any deployment the caller is granted for it
     answers. None means the caller falls back to environment credentials.
     """
+    deployment: Final = await _model_less_deployment(llm_router, user_api_key_dict, custom_llm_provider)
+    return None if deployment is None else deployment.credentials
+
+
+async def model_less_alias_by_row_model(
+    llm_router: Optional["Router"],
+    user_api_key_dict: "UserAPIKeyAuth",
+    custom_llm_provider: str,
+) -> Mapping[str, str]:
+    """
+    Map the model a batch row names for the deployment ``model_less_provider_credentials``
+    sends a call that names no model to, back to that deployment's public model name, so
+    the rows of a raw batch run there are checked and charged as that model.
+    """
+    deployment: Final = await _model_less_deployment(llm_router, user_api_key_dict, custom_llm_provider)
+    if deployment is None or llm_router is None:
+        return MappingProxyType({})
+    deployment_model: Final = _deployment_model(llm_router.registry(), deployment.lookup_id, user_api_key_dict.team_id)
+    if deployment_model is None:
+        return MappingProxyType({})
+    return MappingProxyType(
+        {batch_row_model_for_deployment(deployment_model, custom_llm_provider): deployment.public_model_name}
+    )
+
+
+async def _model_less_deployment(
+    llm_router: Optional["Router"],
+    user_api_key_dict: "UserAPIKeyAuth",
+    custom_llm_provider: str,
+) -> _ModelLessDeployment | None:
     if llm_router is None:
         return None
     team_deployments: Final = _team_provider_deployments(llm_router, user_api_key_dict, custom_llm_provider)
     if not team_deployments:
-        return _accessible_provider_credentials(llm_router, user_api_key_dict, custom_llm_provider)
+        return _accessible_provider_deployment(llm_router, user_api_key_dict, custom_llm_provider)
     team_deployment: Final = await _model_less_pick(
         team_deployments, custom_llm_provider, llm_router, user_api_key_dict
     )
-    return None if team_deployment is None else team_deployment.credentials
+    return (
+        None
+        if team_deployment is None
+        else _ModelLessDeployment(
+            team_deployment.deployment_id, team_deployment.public_model_name, team_deployment.credentials
+        )
+    )
+
+
+def _deployment_model(registry: "RouterRegistry", lookup_id: str, team_id: str | None) -> str | None:
+    credentials: Final = as_str_mapping(registry.credentials(lookup_id, form="with_provider", team_id=team_id))
+    model: Final = None if credentials is None else credentials.get("model")
+    return model if isinstance(model, str) else None
 
 
 async def team_deployment_as_the_caller_reaches_it(
@@ -1010,11 +1059,11 @@ def _team_provider_deployments(
     )
 
 
-def _accessible_provider_credentials(
+def _accessible_provider_deployment(
     llm_router: "Router",
     user_api_key_dict: "UserAPIKeyAuth",
     custom_llm_provider: str,
-) -> Mapping[str, object] | None:
+) -> _ModelLessDeployment | None:
     from litellm.proxy._types import SpecialModelNames
     from litellm.proxy.auth.auth_checks import is_model_allowed_by_pattern
     from litellm.proxy.auth.model_checks import get_complete_model_list
@@ -1058,7 +1107,7 @@ def _accessible_provider_credentials(
     )
     return next(
         (
-            credentials
+            _ModelLessDeployment(model_id, model_id, credentials)
             for model_id in dict.fromkeys(itertools.chain(granted_models, deployments_granted_by_wildcard))
             if (credentials := _provider_credentials(registry, model_id, team_id, custom_llm_provider)) is not None
         ),

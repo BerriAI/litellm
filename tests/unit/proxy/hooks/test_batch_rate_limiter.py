@@ -11,6 +11,7 @@ import json
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
+from types import MappingProxyType
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock
 
@@ -2513,6 +2514,67 @@ async def test_key_without_the_alias_cannot_batch_rows_naming_its_deployment_mod
         )
 
     assert denied.value.status_code == 403
+
+
+_RAW_BATCH: Final = MappingProxyType({"input_file_id": "file-abc123"})
+
+
+@pytest.mark.asyncio
+async def test_key_granted_only_the_alias_can_batch_a_raw_file_whose_rows_name_its_deployment_model(
+    alias_routed_batch: respx.MockRouter,
+):
+    alias_routed_batch.get(_ROUTED_FILE_URL).mock(
+        side_effect=_serve_file_to_the_deployment_key((_row_naming(_DEPLOYMENT_MODEL),))
+    )
+    _, _, batch_limiter = _make_limiters()
+
+    usage: Final = await batch_limiter.count_input_file_usage(
+        file_id=_RAW_BATCH["input_file_id"],
+        user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-batch"), models=[_BATCH_ALIAS]),
+        data=dict(_RAW_BATCH),
+    )
+
+    assert usage.per_model_usage[(_BATCH_ALIAS, _DEPLOYMENT_MODEL)]["request_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_key_granted_only_the_alias_cannot_smuggle_another_model_into_a_raw_file(
+    alias_routed_batch: respx.MockRouter,
+):
+    alias_routed_batch.get(_ROUTED_FILE_URL).mock(
+        side_effect=_serve_file_to_the_deployment_key((_row_naming(_DEPLOYMENT_MODEL), _row_naming("another-model")))
+    )
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as denied:
+        await batch_limiter.count_input_file_usage(
+            file_id=_RAW_BATCH["input_file_id"],
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-batch"), models=[_BATCH_ALIAS]),
+            data=dict(_RAW_BATCH),
+        )
+
+    assert denied.value.status_code == 403
+    assert "model=another-model" in str(denied.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_a_raw_file_sent_with_the_callers_own_provider_key_is_checked_by_the_model_its_rows_name(
+    alias_routed_batch: respx.MockRouter,
+):
+    alias_routed_batch.get(_ROUTED_FILE_URL).mock(
+        return_value=httpx.Response(200, content=_rows_jsonl((_row_naming(_DEPLOYMENT_MODEL),)))
+    )
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as denied:
+        await batch_limiter.count_input_file_usage(
+            file_id=_RAW_BATCH["input_file_id"],
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-batch"), models=[_BATCH_ALIAS]),
+            data={**_RAW_BATCH, "api_key": "callers-own-provider-key"},
+        )
+
+    assert denied.value.status_code == 403
+    assert f"model={_DEPLOYMENT_MODEL}" in str(denied.value.detail)
 
 
 @pytest.mark.asyncio
