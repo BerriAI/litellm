@@ -1450,6 +1450,13 @@ def request_fallback_model_names(request_body: Mapping[str, object]) -> tuple[st
     )
 
 
+def sdk_fallback_model_names(request_body: Mapping[str, object]) -> tuple[str, ...]:
+    nested: Final = chain.from_iterable(
+        _sdk_context_window_fallback_targets(target) for target in iter_routed_fallback_targets(request_body)
+    )
+    return tuple(dict.fromkeys((*nested, *_sdk_context_window_fallback_targets(request_body))))
+
+
 def routed_fallback_model_names(request_body: Mapping[str, object]) -> frozenset[str]:
     return frozenset(
         name
