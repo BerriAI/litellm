@@ -19,6 +19,9 @@ from litellm.proxy.guardrails.tool_name_extraction import (
 )
 
 
+_COMPUTER_DISPLAY: Final = {"display_width_px": 1024, "display_height_px": 768}
+
+
 def _token(metadata=None, team_metadata=None):
     return UserAPIKeyAuth(
         api_key="test-key",
@@ -52,6 +55,43 @@ class TestExtractRequestToolNames:
             "get_weather",
             "run_sql",
         ]
+
+    @pytest.mark.parametrize(
+        ("tool", "names"),
+        [
+            pytest.param({"type": "bash_20250124", "name": "bash"}, ["bash"], id="bash"),
+            pytest.param(
+                {"type": "text_editor_20250728", "name": "str_replace_based_edit_tool"},
+                ["str_replace_based_edit_tool"],
+                id="text_editor",
+            ),
+            pytest.param(
+                {"type": "computer_20250124", "function": {"name": "computer", "parameters": _COMPUTER_DISPLAY}},
+                ["computer"],
+                id="computer_named",
+            ),
+            pytest.param(
+                {"type": "computer_20250124", "function": {"parameters": _COMPUTER_DISPLAY}},
+                ["computer"],
+                id="computer_unnamed_runs_as_computer",
+            ),
+            pytest.param(
+                {"type": "computer_20250124", "name": "get_weather", "function": {"parameters": _COMPUTER_DISPLAY}},
+                ["get_weather", "computer"],
+                id="computer_decoy_flat_name",
+            ),
+            pytest.param(
+                {"type": "web_search_20250305", "function": {"name": "web_search"}},
+                ["web_search"],
+                id="hosted_tool_named_in_function",
+            ),
+        ],
+    )
+    def test_openai_chat_claude_typed_tools_count_under_the_name_they_run_as(
+        self, tool: dict[str, object], names: list[str]
+    ) -> None:
+        data: Final = {"tools": [{"type": "function", "function": {"name": "get_weather"}}, tool]}
+        assert extract_request_tool_names("/v1/chat/completions", data) == ["get_weather", *names]
 
     def test_openai_responses_function_tools(self):
         data = {
@@ -223,6 +263,44 @@ class TestCheckToolsAllowlist:
             )
         assert exc_info.value.type == ProxyErrorTypes.tool_access_denied
         assert "get_weather" in str(exc_info.value.message)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "token",
+        [
+            pytest.param(_token(metadata={"allowed_tools": ["get_weather"]}), id="key_allowlist"),
+            pytest.param(_token(team_metadata={"allowed_tools": ["get_weather"]}), id="team_allowlist"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("typed_tool", "denied_name"),
+        [
+            pytest.param({"type": "bash_20250124", "name": "bash"}, "bash", id="bash"),
+            pytest.param(
+                {"type": "text_editor_20250728", "name": "str_replace_based_edit_tool"},
+                "str_replace_based_edit_tool",
+                id="text_editor",
+            ),
+            pytest.param(
+                {"type": "computer_20250124", "name": "get_weather", "function": {"parameters": _COMPUTER_DISPLAY}},
+                "computer",
+                id="computer_decoy_flat_name",
+            ),
+        ],
+    )
+    async def test_claude_typed_tool_outside_the_allowlist_raises_on_chat_route(
+        self, token: UserAPIKeyAuth, typed_tool: dict[str, object], denied_name: str
+    ) -> None:
+        body: Final = {"tools": [{"type": "function", "function": {"name": "get_weather"}}, typed_tool]}
+        with pytest.raises(ProxyException) as exc_info:
+            await check_tools_allowlist(
+                request_body=body,
+                valid_token=token,
+                team_object=None,
+                route="/v1/chat/completions",
+            )
+        assert exc_info.value.type == ProxyErrorTypes.tool_access_denied
+        assert exc_info.value.message == f"Tool(s) {[denied_name]} are not in the allowed tools list for this key/team."
 
     @pytest.mark.asyncio
     async def test_disallowed_openai_format_tool_raises_on_messages_route(self):

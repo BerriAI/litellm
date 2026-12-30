@@ -48,6 +48,7 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
 from litellm.llms.base_llm.guardrail_translation.utils import (
     MessageTextSlot,
     blocked_chat_stream_usage,
+    chat_typed_tool_names,
     choice_payload,
     choice_refusal,
     effective_scan_only_tool_results_for_guardrail,
@@ -334,18 +335,19 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         return None if images else "no scannable content"
 
     def extract_request_tool_names(self, data: Mapping[str, object]) -> list[str]:
-        """Extract tool names from OpenAI chat completions request (tools[].function.name, functions[].name,
-        and the tools a replayed tool_search_output loads)."""
+        """Extract tool names from OpenAI chat completions request (tools[].function.name, the names Claude's typed
+        tools act under, functions[].name, and the tools a replayed tool_search_output loads)."""
         names: Final[list[str]] = []
         for tool in list_field(data, "tools"):
             if isinstance(tool, dict) and tool.get("type") == "function":
                 fn = tool.get("function")
                 if isinstance(fn, dict) and fn.get("name"):
                     names.append(str(fn["name"]))
+        typed_tool_names: Final = chain.from_iterable(map(chat_typed_tool_names, list_field(data, "tools")))
         for fn in list_field(data, "functions"):
             if isinstance(fn, dict) and fn.get("name"):
                 names.append(str(fn["name"]))
-        return [*names, *replayed_tool_search_tool_names(data)]
+        return [*names, *typed_tool_names, *replayed_tool_search_tool_names(data)]
 
     def _extract_inputs(
         self,

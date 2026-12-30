@@ -16,7 +16,11 @@ from openai.types.responses import ResponseFunctionWebSearch
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
-from litellm.types.llms.anthropic import ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX
+from litellm.types.llms.anthropic import (
+    ANTHROPIC_COMPUTER_TOOL_NAME,
+    ANTHROPIC_COMPUTER_TOOL_TYPE_PREFIX,
+    ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX,
+)
 from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicUsage
 from litellm.types.llms.gemini import GEMINI_SEARCH_TOOL_ID_PREFIX
 from litellm.types.llms.openai import AllMessageValues, ResponseAPIUsage
@@ -464,6 +468,24 @@ def anthropic_tool_names(tool: object) -> tuple[str, ...]:
         return ()
     function: Final = _dict_or_none(fields.get("function")) if fields.get("type") == "function" else None
     function_name: Final = function.get("name") if function is not None else None
+    return tuple(name for name in (fields.get("name"), function_name) if isinstance(name, str) and name)
+
+
+def chat_typed_tool_names(tool: object) -> tuple[str, ...]:
+    """Every name a non-function chat completions tool can act under. Claude's typed tools (bash, text editor,
+    computer, and the other hosted tools) carry a flat ``name`` or ``function.name``, and a computer tool whose
+    ``function`` has no name acts as ``computer``."""
+    fields: Final = _dict_or_none(tool)
+    tool_type: Final = None if fields is None else fields.get("type")
+    if fields is None or tool_type == "function":
+        return ()
+    function: Final = _dict_or_none(fields.get("function"))
+    unnamed_function_name: Final = (
+        ANTHROPIC_COMPUTER_TOOL_NAME
+        if isinstance(tool_type, str) and tool_type.startswith(ANTHROPIC_COMPUTER_TOOL_TYPE_PREFIX)
+        else None
+    )
+    function_name: Final = None if function is None else function.get("name", unnamed_function_name)
     return tuple(name for name in (fields.get("name"), function_name) if isinstance(name, str) and name)
 
 
