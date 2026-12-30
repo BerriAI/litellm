@@ -1,22 +1,30 @@
-"""Assistant text the caller received, per choice, so the logging payload stores the response a
-post-call guardrail rewrote rather than the provider response the proxy assembled before it ran."""
+"""Assistant output the caller received, per chat choice or Responses output item, so the logging payload stores
+the response a post-call guardrail rewrote rather than the provider response the proxy assembled before it ran."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from itertools import chain
-from typing import Final, Literal, NamedTuple, TypeVar
+from typing import Final, Literal, NamedTuple, TypeAlias, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.llms.openai import (
+    ResponseCompletedEvent,
+    ResponseFailedEvent,
+    ResponseIncompleteEvent,
+    ResponsesAPIResponse,
+)
 from litellm.types.utils import EmbeddingResponse, ModelResponse, ModelResponseStream, TextCompletionResponse
 
 SERVED_OUTPUT_TEXTS_KEY: Final = "served_output_texts"
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _JSON_LIST: Final = TypeAdapter(list[object])
+_OUTPUT_ITEMS: Final = TypeAdapter(tuple[object, ...])
 _Response = TypeVar("_Response")
 
 
@@ -29,6 +37,16 @@ ServedTexts = tuple[ServedChoiceText, ...]
 _TEXTS: Final = TypeAdapter(ServedTexts)
 
 
+@dataclass(frozen=True, slots=True)
+class ServedResponsesOutput:
+    items: tuple[object, ...]
+
+
+ServedOutput: TypeAlias = ServedTexts | ServedResponsesOutput
+_RESPONSES_TERMINAL_EVENTS: Final = (ResponseCompletedEvent, ResponseIncompleteEvent, ResponseFailedEvent)
+_OUTPUT_ITEM_IDENTITY: Final = ("type", "id")
+
+
 class _TextBlock(LiteLLMBaseModel):
     type: str
     text: str | None = None
@@ -39,14 +57,26 @@ class _AnthropicMessage(LiteLLMBaseModel):
     content: list[_TextBlock]
 
 
-class _ResponsesOutputItem(LiteLLMBaseModel):
+class _ResponsesContentPart(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
     type: str
-    content: list[_TextBlock] = Field(default=[])
+    text: str | None = None
+    refusal: str | None = None
+
+
+class _ResponsesMessage(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["message"]
+    content: tuple[_ResponsesContentPart, ...] = ()
 
 
 class _ResponsesResponse(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
     object: Literal["response"]
-    output: list[_ResponsesOutputItem]
+    output: tuple[object, ...]
 
 
 class _ChatChoices(LiteLLMBaseModel):
@@ -109,17 +139,30 @@ def _anthropic_message_text(response: dict[str, object]) -> str | None:
     return _joined_block_texts(message.content, text_type="text")
 
 
-def _responses_api_text(response: dict[str, object]) -> str | None:
+def _responses_api_output(response: Mapping[str, object]) -> ServedResponsesOutput | None:
     try:
-        parsed: Final = _ResponsesResponse.model_validate(response)
+        return ServedResponsesOutput(_ResponsesResponse.model_validate(response).output)
     except ValidationError:
         return None
-    texts: Final = tuple(
-        text
-        for item in parsed.output
-        if item.type == "message" and (text := _joined_block_texts(item.content, text_type="output_text")) is not None
+
+
+def _message_parts(item: object) -> tuple[_ResponsesContentPart, ...]:
+    try:
+        return _ResponsesMessage.model_validate(_as_json_object(item)).content
+    except ValidationError:
+        return ()
+
+
+def _responses_chat_texts(served: ServedResponsesOutput) -> ServedTexts | None:
+    parts: Final = tuple(chain.from_iterable(_message_parts(item) for item in served.items))
+    return _served_or_none(
+        (
+            ServedChoiceText(
+                _joined_text(tuple(part.text for part in parts if part.type == "output_text")),
+                _joined_text(tuple(part.refusal for part in parts if part.type == "refusal")),
+            ),
+        )
     )
-    return "".join(texts) if texts else None
 
 
 def _chat_dict_texts(response: dict[str, object]) -> ServedTexts | None:
@@ -130,9 +173,11 @@ def _chat_dict_texts(response: dict[str, object]) -> ServedTexts | None:
         return None
 
 
-def served_output_texts(response: object) -> ServedTexts | None:
+def served_output_texts(response: object) -> ServedOutput | None:
     if isinstance(response, ModelResponse):
         return _chat_texts(response)
+    if isinstance(response, ResponsesAPIResponse):
+        return ServedResponsesOutput(_output_items(response))
     if isinstance(response, EmbeddingResponse):
         return None
     mapping: Final = _as_json_object(response)
@@ -142,11 +187,24 @@ def served_output_texts(response: object) -> ServedTexts | None:
     if chat_texts is not None:
         return chat_texts
     anthropic_text: Final = _anthropic_message_text(mapping)
-    text: Final = anthropic_text if anthropic_text is not None else _responses_api_text(mapping)
-    return (ServedChoiceText(text),) if text is not None else None
+    if anthropic_text is not None:
+        return (ServedChoiceText(anthropic_text),)
+    return _responses_api_output(mapping)
 
 
-def served_stream_output_texts(chunks: Sequence[object]) -> ServedTexts | None:
+def _output_items(response: object) -> tuple[object, ...]:
+    try:
+        return _OUTPUT_ITEMS.validate_python(attribute_or_none(response, "output"))
+    except ValidationError:
+        return ()
+
+
+def _responses_stream_output(chunks: Sequence[object]) -> ServedResponsesOutput | None:
+    terminal: Final = next((chunk for chunk in reversed(chunks) if isinstance(chunk, _RESPONSES_TERMINAL_EVENTS)), None)
+    return ServedResponsesOutput(_output_items(terminal.response)) if terminal is not None else None
+
+
+def served_stream_output_texts(chunks: Sequence[object]) -> ServedOutput | None:
     chat_chunks: Final = tuple(chunk for chunk in chunks if isinstance(chunk, ModelResponseStream))
     if chunks and len(chat_chunks) == len(chunks):
         return _indexed_texts_by_choice(tuple(chain.from_iterable(_chat_chunk_texts(chunk) for chunk in chat_chunks)))
@@ -154,6 +212,9 @@ def served_stream_output_texts(chunks: Sequence[object]) -> ServedTexts | None:
         return _indexed_texts_by_choice(
             tuple(chain.from_iterable(_text_completion_chunk_texts(chunk) for chunk in chunks))
         )
+    responses_output: Final = _responses_stream_output(chunks)
+    if responses_output is not None:
+        return responses_output
     from litellm.llms.anthropic.messages.stream_assembly import (
         assemble_anthropic_sse_stream,
         is_anthropic_sse_stream,
@@ -191,10 +252,50 @@ def _indexed_texts_by_choice(indexed_texts: Sequence[tuple[int, ServedChoiceText
     return _served_or_none(tuple(_joined_choice_text(indexed_texts, index) for index in range(choice_count)))
 
 
-def record_served_output_texts(model_call_details: dict[str, object], texts: ServedTexts | None) -> None:
+def record_served_output_texts(model_call_details: dict[str, object], texts: ServedOutput | None) -> None:
     if texts is None:
         return
     model_call_details[SERVED_OUTPUT_TEXTS_KEY] = texts  # rebind-ok: model_call_details is the shared kwargs bag
+
+
+def _corresponds(logged_item: object, served_item: object) -> bool:
+    logged: Final = _as_json_object(logged_item)
+    served: Final = _as_json_object(served_item)
+    return (
+        logged is not None
+        and served is not None
+        and all(logged.get(key) == served.get(key) for key in _OUTPUT_ITEM_IDENTITY)
+    )
+
+
+def _served_output_items(logged_items: Sequence[object], served: ServedResponsesOutput) -> tuple[object, ...]:
+    return tuple(
+        served.items[index] if index < len(served.items) and _corresponds(item, served.items[index]) else item
+        for index, item in enumerate(logged_items)
+    )
+
+
+def _overlaid_output(logged: Mapping[str, object], served: ServedResponsesOutput) -> Mapping[str, object] | None:
+    try:
+        output: Final = _JSON_LIST.validate_python(logged.get("output"))
+    except ValidationError:
+        chat_texts: Final = _responses_chat_texts(served)
+        return None if chat_texts is None else _overlaid_choices(logged, chat_texts)
+    return {"output": [_as_json_object(item) or item for item in _served_output_items(output, served)]}
+
+
+def _overlaid_choices(logged: Mapping[str, object], served_texts: object) -> Mapping[str, object] | None:
+    try:
+        texts: Final = _TEXTS.validate_python(served_texts)
+        choices: Final = _JSON_LIST.validate_python(logged.get("choices"))
+    except ValidationError:
+        return None
+    return {
+        "choices": [
+            _choice_with_text(choice, texts[index]) if index < len(texts) else choice
+            for index, choice in enumerate(choices)
+        ]
+    }
 
 
 def overlay_served_output_texts(
@@ -205,21 +306,21 @@ def overlay_served_output_texts(
     logged: Final = _as_json_object(response_obj)
     if logged is None:
         return response_obj
-    try:
-        texts: Final = _TEXTS.validate_python(served_texts)
-        choices: Final = _JSON_LIST.validate_python(logged.get("choices"))
-    except ValidationError:
-        return response_obj
-    return {
-        **logged,
-        "choices": [
-            _choice_with_text(choice, texts[index]) if index < len(texts) else choice
-            for index, choice in enumerate(choices)
-        ],
-    }
+    overlaid: Final = (
+        _overlaid_output(logged, served_texts)
+        if isinstance(served_texts, ServedResponsesOutput)
+        else _overlaid_choices(logged, served_texts)
+    )
+    return response_obj if overlaid is None else {**logged, **overlaid}
 
 
 def with_served_output_texts(response: _Response, served_texts: object) -> _Response:
+    if isinstance(response, ResponsesAPIResponse) and isinstance(served_texts, ServedResponsesOutput):
+        logged_items: Final = _output_items(response)
+        output: Final = _served_output_items(logged_items, served_texts)
+        if all(served is logged for served, logged in zip(output, logged_items, strict=True)):
+            return response
+        return response.model_copy(update={"output": list(output)})
     if served_texts is None or not isinstance(response, ModelResponse):
         return response
     logged: Final = _as_json_object(response)

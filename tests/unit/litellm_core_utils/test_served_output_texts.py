@@ -1,6 +1,8 @@
+import json
 from typing import Final
 
 import pytest
+from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.served_output_texts import (
     SERVED_OUTPUT_TEXTS_KEY,
@@ -10,6 +12,14 @@ from litellm.litellm_core_utils.served_output_texts import (
     record_served_output_texts,
     served_output_texts,
     served_stream_output_texts,
+    with_served_output_texts,
+)
+from litellm.types.llms.openai import (
+    OutputTextDeltaEvent,
+    ResponseAPIUsage,
+    ResponseCompletedEvent,
+    ResponseIncompleteEvent,
+    ResponsesAPIResponse,
 )
 from litellm.types.utils import (
     Choices,
@@ -73,7 +83,8 @@ def test_served_output_texts_reads_each_response_shape():
             {"type": "message", "content": [{"type": "output_text", "text": MASKED}]},
         ],
     }
-    assert served_output_texts(responses_api) == _served(MASKED)
+    logged_responses_api: Final = json.loads(json.dumps(responses_api).replace(MASKED, RAW))
+    assert overlay_served_output_texts(logged_responses_api, served_output_texts(responses_api)) == responses_api
     assert served_output_texts({"data": [{"embedding": [0.1]}]}) is None
     assert served_output_texts("plain") is None
 
@@ -314,3 +325,138 @@ def test_an_embedding_response_serves_no_output_text() -> None:
     response: Final = EmbeddingResponse(model="text-embedding-3-small", data=[{"index": 0, "embedding": [0.5]}])
 
     assert served_output_texts(response) is None
+
+
+_TEXT_ITEM_ID: Final = "msg-1"
+_CALL_ITEM_ID: Final = "fc-1"
+
+
+def _responses_reply(text: str, city: str, *, response_id: str = "resp-1", input_tokens: int = 12) -> ResponsesAPIResponse:
+    return ResponsesAPIResponse(
+        id=response_id,
+        created_at=1,
+        object="response",
+        status="completed",
+        model="gpt-6.3-astra",
+        output=[
+            {
+                "type": "message",
+                "id": _TEXT_ITEM_ID,
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": text, "annotations": []}],
+            },
+            {
+                "type": "function_call",
+                "id": _CALL_ITEM_ID,
+                "call_id": "call-1",
+                "name": "get_weather",
+                "arguments": json.dumps({"city": city}),
+                "status": "completed",
+            },
+        ],
+        usage=ResponseAPIUsage(input_tokens=input_tokens, output_tokens=9, total_tokens=input_tokens + 9),
+    )
+
+
+def _served_reply_stream(reply: ResponsesAPIResponse) -> tuple[object, ...]:
+    return (
+        OutputTextDeltaEvent(
+            type="response.output_text.delta", item_id=_TEXT_ITEM_ID, output_index=0, content_index=0, delta="Card"
+        ),
+        ResponseCompletedEvent(type="response.completed", response=reply),
+    )
+
+
+def _output_texts(response: object) -> tuple[object, ...]:
+    reply: Final = TypeAdapter(dict[str, object]).validate_python(
+        response.model_dump() if isinstance(response, ResponsesAPIResponse) else response
+    )
+    items: Final = TypeAdapter(list[dict[str, object]]).validate_python(reply["output"])
+    return tuple(_item_text(item) for item in items)
+
+
+def _item_text(item: dict[str, object]) -> object:
+    if item["type"] != "message":
+        return item.get("arguments")
+    parts: Final = TypeAdapter(list[dict[str, object]]).validate_python(item["content"])
+    return parts[0]["text"]
+
+
+def test_a_served_responses_stream_overwrites_the_text_and_arguments_of_each_logged_item_it_matches():
+    served: Final = served_stream_output_texts(_served_reply_stream(_responses_reply(MASKED, "<CITY>")))
+    logged: Final = _responses_reply(RAW, "Paris", response_id="resp-provider", input_tokens=40)
+
+    overlaid: Final = with_served_output_texts(logged, served)
+    overlaid_dict: Final = overlay_served_output_texts(logged.model_dump(), served)
+
+    served_texts: Final = (MASKED, json.dumps({"city": "<CITY>"}))
+    assert _output_texts(overlaid) == served_texts
+    assert _output_texts(overlaid_dict) == served_texts
+    assert overlaid.id == "resp-provider" and overlaid.usage == logged.usage
+    assert isinstance(overlaid_dict, dict) and overlaid_dict["usage"] == logged.model_dump()["usage"]
+    assert _output_texts(logged) == (RAW, json.dumps({"city": "Paris"}))
+
+
+@pytest.mark.parametrize("field, served_value", [("id", "msg-other"), ("type", "reasoning")])
+def test_a_served_responses_item_with_another_type_or_id_leaves_the_logged_item_alone(
+    field: str, served_value: str
+) -> None:
+    served_reply: Final = _responses_reply(MASKED, "<CITY>")
+    mismatched: Final = served_reply.model_copy(
+        update={"output": [{**served_reply.model_dump()["output"][0], field: served_value}]}
+    )
+    logged: Final = _responses_reply(RAW, "Paris")
+    served: Final = served_stream_output_texts(_served_reply_stream(mismatched))
+
+    assert with_served_output_texts(logged, served) is logged
+    assert _output_texts(overlay_served_output_texts(logged.model_dump(), served)) == _output_texts(logged)
+
+
+def test_a_served_responses_stream_fills_the_text_and_refusal_of_a_chat_shaped_log():
+    served_reply: Final = ResponsesAPIResponse(
+        id="resp-1",
+        created_at=1,
+        object="response",
+        status="completed",
+        output=[
+            {"type": "reasoning", "id": "rs-1", "summary": []},
+            {
+                "type": "message",
+                "id": _TEXT_ITEM_ID,
+                "status": "completed",
+                "role": "assistant",
+                "content": [
+                    {"type": "output_text", "text": MASKED, "annotations": []},
+                    {"type": "refusal", "refusal": "No <CITY>."},
+                ],
+            },
+        ],
+    )
+    served: Final = served_stream_output_texts(_served_reply_stream(served_reply))
+    logged: Final = ModelResponse(
+        choices=[Choices(index=0, message=Message(content=RAW, refusal="No Paris.", role="assistant"))]
+    )
+
+    overlaid: Final = with_served_output_texts(logged, served)
+    overlaid_dict: Final = overlay_served_output_texts(_chat_dict(RAW), served)
+
+    assert (overlaid.choices[0].message.content, overlaid.choices[0].message.refusal) == (MASKED, "No <CITY>.")
+    assert served_output_texts(overlaid_dict) == _served(MASKED)
+
+
+@pytest.mark.parametrize(
+    "terminal",
+    [
+        ResponseCompletedEvent(type="response.completed", response=_responses_reply(RAW, "Paris")),
+        ResponseIncompleteEvent(type="response.incomplete", response=_responses_reply(MASKED, "<CITY>")),
+    ],
+)
+def test_a_responses_stream_is_served_as_its_last_terminal_event(terminal: object) -> None:
+    final_reply: Final = _responses_reply(MASKED, "<CITY>")
+    chunks: Final = (terminal, *_served_reply_stream(final_reply))
+
+    served: Final = served_stream_output_texts(chunks)
+
+    assert _output_texts(with_served_output_texts(_responses_reply(RAW, "Paris"), served)) == _output_texts(final_reply)
+    assert served_stream_output_texts(chunks[1:2]) is None
