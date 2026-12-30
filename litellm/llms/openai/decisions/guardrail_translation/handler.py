@@ -126,8 +126,26 @@ def _options_scan(options: object, path: JSONLeafPath) -> _Scan:
     )
 
 
+def _is_image_part(part: object) -> bool:
+    entries: Final = as_str_mapping(part) or {}
+    return entries.get("type", "input_image" if "image_url" in entries else None) == "input_image"
+
+
+def _instruction_part_scan(part: object, path: JSONLeafPath) -> _Scan:
+    return _Scan() if _is_image_part(part) else _free_form_scan(part, path)
+
+
+def _instructions_scan(instructions: object, path: JSONLeafPath) -> _Scan:
+    parts: Final = as_object_list(instructions)
+    if parts is None:
+        return _free_form_scan(instructions, path)
+    return _merged(tuple(_instruction_part_scan(part, (*path, index)) for index, part in enumerate(parts)))
+
+
 def _question_field_scan(key: str, value: object, path: JSONLeafPath) -> _Scan:
-    return _options_scan(value, path) if key in QUESTION_OPTION_LIST_FIELDS else _free_form_scan(value, path)
+    if key in QUESTION_OPTION_LIST_FIELDS:
+        return _options_scan(value, path)
+    return _instructions_scan(value, path) if key == "instructions" else _free_form_scan(value, path)
 
 
 def _question_scan(question: object, path: JSONLeafPath) -> _Scan:
@@ -251,11 +269,22 @@ def _message_image_urls(message: object) -> tuple[object, ...]:
     return tuple((as_str_mapping(part) or {}).get("image_url") for part in parts)
 
 
+def _question_entries(questions: object) -> tuple[object, ...]:
+    named: Final = as_str_mapping(questions)
+    return tuple(named.values()) if named is not None else tuple(as_object_list(questions) or ())
+
+
+def _question_image_urls(question: object) -> tuple[object, ...]:
+    parts: Final = as_object_list((as_str_mapping(question) or {}).get("instructions")) or ()
+    return tuple((as_str_mapping(part) or {}).get("image_url") for part in parts if _is_image_part(part))
+
+
 def _image_urls(data: Mapping[str, object]) -> tuple[str, ...]:
     urls: Final = (
         *map(_image_url, as_object_list(data.get("images")) or ()),
         *map(_asset_url, (as_str_mapping(data.get("assets")) or {}).values()),
         *chain.from_iterable(map(_message_image_urls, as_object_list(data.get("input")) or ())),
+        *chain.from_iterable(map(_question_image_urls, _question_entries(data.get("questions")))),
     )
     return tuple(url for url in urls if isinstance(url, str) and url)
 

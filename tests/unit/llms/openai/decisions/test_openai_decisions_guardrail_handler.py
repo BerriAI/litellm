@@ -368,6 +368,39 @@ async def test_an_image_in_a_tool_call_output_reaches_the_guardrail() -> None:
     assert guardrail.seen_images == (image,)
 
 
+_QUESTION_IMAGE: Final = "data:image/png;base64,iVBORw0KGgo4411"
+
+
+def _question_with_image(text: str) -> Mapping[str, object]:
+    return {
+        "type": "predicate",
+        "name": "matches",
+        "instructions": [
+            {"type": "input_text", "text": text},
+            {"type": "input_image", "image_url": _QUESTION_IMAGE, "detail": "low"},
+            {"image_url": _QUESTION_IMAGE},
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_an_image_in_question_instructions_reaches_image_checks_and_never_text_checks() -> None:
+    guardrail: Final = _RecordingGuardrail(masked="4411")
+
+    result: Final = await DecisionsHandler().process_input_messages(
+        {"model": "decider", "input": "Order 4411", "questions": [_question_with_image("Is 4411 this item?")]},
+        guardrail,
+    )
+
+    assert guardrail.seen_images == (_QUESTION_IMAGE, _QUESTION_IMAGE)
+    assert guardrail.seen_texts == ("Order 4411", "input_text", "Is 4411 this item?", "matches", "type", "text")
+    assert _without_metadata(result) == {
+        "model": "decider",
+        "input": "Order [MASKED]",
+        "questions": [_question_with_image("Is [MASKED] this item?")],
+    }
+
+
 @pytest.mark.parametrize(
     "request_body",
     (

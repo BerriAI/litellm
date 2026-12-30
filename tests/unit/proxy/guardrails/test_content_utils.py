@@ -1250,7 +1250,10 @@ _FIELDS_OUTSIDE_THE_CONVERSATION: Final[Mapping[str, object]] = {
         {
             "type": "choice",
             "name": "desk",
-            "instructions": [{"type": "input_text", "text": "Which desk owns ticket 4411?"}],
+            "instructions": [
+                {"type": "input_text", "text": "Which desk owns ticket 4411?"},
+                {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo4411"},
+            ],
             "notes": {"seen_in": "ticket 4411"},
             "choices": [{"value": "refunds", "description": "Refunds for 4411"}],
         }
@@ -1335,7 +1338,10 @@ async def test_guardrails_read_and_rewrite_every_field_a_decisions_request_forwa
             {
                 "type": "choice",
                 "name": "desk",
-                "instructions": [{"type": "input_text", "text": "Which desk owns ticket [MASKED]?"}],
+                "instructions": [
+                    {"type": "input_text", "text": "Which desk owns ticket [MASKED]?"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo4411"},
+                ],
                 "notes": {"seen_in": "ticket [MASKED]"},
                 "choices": [{"value": "refunds", "description": "Refunds for [MASKED]"}],
             }

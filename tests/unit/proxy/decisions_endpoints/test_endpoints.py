@@ -3339,6 +3339,52 @@ def test_a_guardrail_masks_every_field_openai_gets_from_a_decisions_request(
     }
 
 
+class _RecordingRequestGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="recording", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+        self.seen: list[GenericGuardrailAPIInputs] = []
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: object = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.seen.append(inputs)
+        return inputs
+
+
+_INSTRUCTION_IMAGE: Final = "data:image/png;base64,iVBORw0KGgoINSTRUCTION"
+
+
+def test_an_image_in_question_instructions_reaches_the_guardrail_as_an_image_and_openai_as_sent(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    guardrail: Final = _RecordingRequestGuardrail()
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    upstream: Final = _route_decider_to_openai(monkeypatch, respx_mock)
+    request_body: Final = _native_request(
+        questions=[
+            {
+                **_PREDICATE,
+                "instructions": [
+                    {"type": "input_text", "text": "Does the item look like this?"},
+                    {"type": "input_image", "image_url": _INSTRUCTION_IMAGE},
+                ],
+            }
+        ]
+    )
+
+    response: Final = client.post("/v1/decisions", json=request_body)
+
+    assert response.status_code == 200, response.text
+    assert [inputs.get("images") for inputs in guardrail.seen] == [[_INSTRUCTION_IMAGE]]
+    assert "Does the item look like this?" in guardrail.seen[0]["texts"]
+    assert not [text for text in guardrail.seen[0]["texts"] if _INSTRUCTION_IMAGE in text]
+    assert json.loads(upstream.calls[0].request.content) == {**request_body, "model": "gpt-6-luna"}
+
+
 _QUESTIONS_ONLY_OPENAI_CAN_TAKE: Final[Mapping[str, list[Mapping[str, object]]]] = {
     "unknown_field": [{**_PREDICATE, "rubric": {"weight": None, "note": "visible damage"}}],
     "unknown_type": [{"type": "ranking", "name": "remedy", "options": ["refund", "replace"]}],
