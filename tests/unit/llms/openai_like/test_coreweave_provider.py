@@ -97,6 +97,23 @@ def test_chat_preserves_model_namespace_and_bills_cached_input(respx_mock: respx
 
 @pytest.mark.usefixtures("local_model_cost_map")
 @pytest.mark.parametrize("drop_params", [False, True])
+def test_coreweave_inkling_2_small_forwards_reasoning_effort(respx_mock: respx.MockRouter, drop_params: bool) -> None:
+    model_id: Final = "thinkingmachines/Inkling-2-Small"
+    route: Final = respx_mock.post(f"{_BASE}/chat/completions").respond(
+        json=litellm.ModelResponse(model=model_id).model_dump()
+    )
+    litellm.completion(
+        model=f"coreweave/{model_id}",
+        api_key="explicit",
+        messages=[{"role": "user", "content": "Hi"}],
+        reasoning_effort="low",
+        drop_params=drop_params,
+    )
+    assert json.loads(route.calls.last.request.content)["reasoning_effort"] == "low"
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("drop_params", [False, True])
 def test_unlisted_coreweave_adapter_keeps_tools(respx_mock: respx.MockRouter, drop_params: bool) -> None:
     adapter: Final = "wandb-artifact:///team/project/adapter:v0"
     messages: Final = [{"role": "user", "content": "Call ping."}]
