@@ -23,7 +23,6 @@ import httpx2
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from fastapi import HTTPException
-from litellm_admin_mcp.server import create_http_app
 from litellm.proxy import proxy_server
 
 module_name: Final = {
@@ -59,7 +58,7 @@ async def verify_admin_tools(client: httpx2.AsyncClient) -> None:
         "/admin/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
     )
     assert discovery.status_code == 200, discovery.text
-    assert {"create_team", "get_team", "delete_teams"} <= {
+    assert {"new_team", "team_info", "delete_team"} <= {
         tool["name"] for tool in discovery.json()["result"]["tools"]
     }
 
@@ -76,12 +75,12 @@ async def verify_admin_tools(client: httpx2.AsyncClient) -> None:
 
     team_id: Final = "image-admin-mcp-team"
     created: Final = json.loads(await call_tool(
-        "create_team", {"body": {"team_id": team_id, "team_alias": team_id, "max_budget": 25}}
+        "new_team", {"body": {"team_id": team_id, "team_alias": team_id, "max_budget": 25}}
     ))
     assert created["team_id"] == team_id and created["max_budget"] == 25, created
-    read: Final = json.loads(await call_tool("get_team", {"query": {"team_id": team_id}}))
+    read: Final = json.loads(await call_tool("team_info", {"query": {"team_id": team_id}}))
     assert read["team_info"]["team_id"] == team_id and read["team_info"]["max_budget"] == 25, read
-    await call_tool("delete_teams", {"body": {"team_ids": [team_id]}})
+    await call_tool("delete_team", {"body": {"team_ids": [team_id]}})
     deleted: Final = await client.get("/team/info", headers=headers, params={"team_id": team_id})
     assert deleted.status_code == 404, deleted.text
     print("admin-mcp-tools-ok")

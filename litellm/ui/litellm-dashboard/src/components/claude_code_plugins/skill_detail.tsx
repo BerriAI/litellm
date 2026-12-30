@@ -2,6 +2,7 @@ import { displayDate } from "@/i18n/displayDate";
 import React, { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Check, Copy, Download, Link2, RefreshCw } from "lucide-react";
+import { Controller } from "react-hook-form";
 import { Trans, useTranslation } from "react-i18next";
 import { useClaudeCodeMarketplaceRequiresKey } from "@/app/(dashboard)/hooks/claudeCodeMarketplace/useClaudeCodeMarketplaceRequiresKey";
 import { cn } from "@/lib/cva.config";
@@ -11,7 +12,10 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
+import { useZodForm } from "@/lib/forms/useZodForm";
 import { toast } from "@/lib/toast";
+import { initialSkillRefreshValues, toSkillRefreshPayload } from "./skill-refresh/mapper";
+import { skillRefreshSchema } from "./skill-refresh/schema";
 import { SkillDownloads, skillDownloadsQueryKey } from "./SkillDownloads";
 import {
   buildMarketplaceSettingsSnippet,
@@ -21,13 +25,7 @@ import {
   getSourceLink,
   MARKETPLACE_KEY_PLACEHOLDER,
 } from "./helpers";
-import {
-  isPendingSkill,
-  type Plugin,
-  type SkillHubSkill,
-  type SkillMutationResponse,
-  type SkillRefreshRequest,
-} from "./types";
+import { isPendingSkill, type Plugin, type SkillHubSkill, type SkillMutationResponse } from "./types";
 import SkillVersionHistory from "./SkillVersionHistory";
 import SkillInstallDialog from "./SkillInstallDialog";
 import { userIdentityLabel, type UserIdentityLookup } from "@/app/(dashboard)/hooks/users/useUsers";
@@ -148,33 +146,25 @@ function SkillRefreshDialog({
   onRefreshed?: (response: SkillMutationResponse) => void;
 }) {
   const { t } = useTranslation();
-  const [refOverride, setRefOverride] = useState("");
-  const [repoToken, setRepoToken] = useState("");
-  const [submitting, setSubmitting] = useState(false);
+  const form = useZodForm(skillRefreshSchema, { defaultValues: initialSkillRefreshValues });
+  const submitting = form.formState.isSubmitting;
   const [error, setError] = useState<string | null>(null);
   const importSource = skill.import_source;
   if (!importSource) return null;
 
   const handleClose = (nextOpen: boolean) => {
     if (!nextOpen) {
-      setRefOverride("");
-      setRepoToken("");
+      form.setValue("ref", "");
+      form.setValue("accessToken", "");
       setError(null);
     }
     onOpenChange(nextOpen);
   };
 
-  const handleSubmit = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (submitting) return;
-    setSubmitting(true);
+  const submit = form.handleSubmit(async (values) => {
     setError(null);
     try {
-      const payload: SkillRefreshRequest = {
-        ...(refOverride.trim() ? { ref: refOverride.trim() } : {}),
-        ...(repoToken.trim() ? { access_token: repoToken.trim() } : {}),
-        ...(skill.updated_at ? { expected_updated_at: skill.updated_at } : {}),
-      };
+      const payload = toSkillRefreshPayload(values, skill.updated_at);
       const response = await refreshSkillHubSkill(accessToken, skill.name, payload);
       if (isPendingSkill(response)) {
         toast.success(t("skills.refresh.toasts.submitted"));
@@ -188,9 +178,11 @@ function SkillRefreshDialog({
       handleClose(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : t("skills.refresh.toasts.failed"));
-    } finally {
-      setSubmitting(false);
     }
+  });
+  const handleSubmit = (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!submitting) void submit(event);
   };
 
   return (
@@ -199,7 +191,7 @@ function SkillRefreshDialog({
         <DialogHeader>
           <DialogTitle>{t("skills.refresh.title")}</DialogTitle>
         </DialogHeader>
-        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+        <form onSubmit={handleSubmit} className="space-y-4">
           <div className="space-y-1">
             <div className="text-xs font-medium text-muted-foreground">{t("skills.refresh.sourceLabel")}</div>
             <div className="break-all rounded-md border border-border bg-muted/40 px-3 py-2 font-mono text-xs text-foreground">
@@ -211,11 +203,18 @@ function SkillRefreshDialog({
             <label htmlFor="skill-refresh-ref" className="text-sm font-medium text-foreground">
               {t("skills.refresh.refLabel")}
             </label>
-            <Input
-              id="skill-refresh-ref"
-              value={refOverride}
-              onChange={(e) => setRefOverride(e.target.value)}
-              placeholder={importSource.ref || "HEAD"}
+            <Controller
+              control={form.control}
+              name="ref"
+              render={({ field }) => (
+                <Input
+                  id="skill-refresh-ref"
+                  ref={field.ref}
+                  value={field.value}
+                  onChange={field.onChange}
+                  placeholder={importSource.ref || "HEAD"}
+                />
+              )}
             />
             <p className="text-xs text-muted-foreground">{t("skills.refresh.refHint")}</p>
           </div>
@@ -223,12 +222,19 @@ function SkillRefreshDialog({
             <label htmlFor="skill-refresh-token" className="text-sm font-medium text-foreground">
               {t("skills.refresh.accessTokenLabel")}
             </label>
-            <Input
-              id="skill-refresh-token"
-              type="password"
-              autoComplete="off"
-              value={repoToken}
-              onChange={(e) => setRepoToken(e.target.value)}
+            <Controller
+              control={form.control}
+              name="accessToken"
+              render={({ field }) => (
+                <Input
+                  id="skill-refresh-token"
+                  type="password"
+                  autoComplete="off"
+                  ref={field.ref}
+                  value={field.value}
+                  onChange={field.onChange}
+                />
+              )}
             />
             <p className="text-xs text-muted-foreground">{t("skills.refresh.accessTokenHint")}</p>
           </div>
