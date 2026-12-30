@@ -760,7 +760,9 @@ async def list_tags(
             where=dynamic_tag_where,
             min={"created_at": True},
             max={"updated_at": True},
-            order=[{"_sum": {"spend": "desc"}}, {"_sum": {"api_requests": "desc"}}, {"tag": "asc"}],
+            order=None
+            if limit is None
+            else [{"_sum": {"spend": "desc"}}, {"_sum": {"api_requests": "desc"}}, {"tag": "asc"}],
             take=limit,
         )
 

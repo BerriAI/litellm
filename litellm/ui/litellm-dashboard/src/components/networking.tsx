@@ -6775,15 +6775,13 @@ export const userAgentSummaryCall = async (
       return `${year}-${month}-${day}`;
     };
 
-    return await apiClient.get(`/tag/summary`, {
-      accessToken,
-      query: {
-        start_date: formatDate(startTime),
-        end_date: formatDate(endTime),
-        tag_filters: tagFilters && tagFilters.length > 0 ? tagFilters : undefined,
-        limit: USAGE_TOP_TAGS_LIMIT,
-      },
-    });
+    const query = {
+      start_date: formatDate(startTime),
+      end_date: formatDate(endTime),
+      tag_filters: tagFilters && tagFilters.length > 0 ? tagFilters : undefined,
+      limit: USAGE_TOP_TAGS_LIMIT,
+    };
+    return await apiClient.get(`/tag/summary`, { accessToken, query });
   } catch (error) {
     console.error("Failed to fetch user agent summary:", error);
     throw error;

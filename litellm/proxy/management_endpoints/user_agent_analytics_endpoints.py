@@ -629,8 +629,7 @@ async def get_tag_summary(
             where_clause += " AND dts.tag ILIKE $3"
             params.append(f"%{tag_filter}%")
 
-        sql_query: Final = f"""
-        SELECT * FROM (
+        tag_totals: Final = f"""
         SELECT 
             dts.tag,
             COUNT(DISTINCT vt.user_id) as unique_users,
@@ -643,14 +642,22 @@ async def get_tag_summary(
         LEFT JOIN "LiteLLM_VerificationToken" vt ON dts.api_key = vt.token
         {where_clause}
         GROUP BY dts.tag
+        """
+        sql_query: Final = (
+            f"{tag_totals} ORDER BY total_requests DESC"
+            if limit is None
+            else f"""
+        SELECT * FROM (
+        {tag_totals}
         ORDER BY (dts.tag LIKE 'User-Agent:%') DESC, total_requests DESC, dts.tag
-        LIMIT ${len(params) + 1}::bigint
+        LIMIT ${len(params) + 1}
         ) capped
         ORDER BY total_requests DESC, tag
         """
+        )
 
         db_response: Final = _TAG_SUMMARY_ROWS.validate_python(
-            await _query_raw(prisma_client, sql_query, *params, limit)
+            await _query_raw(prisma_client, sql_query, *params, *(() if limit is None else (limit,)))
         )
 
         results: Final = [

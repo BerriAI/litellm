@@ -7,6 +7,8 @@ import {
   dailyActivityKeySearchCall,
   dailyActivityModelTopKeysCall,
   switchToWorkerUrl,
+  tagListCall,
+  userAgentSummaryCall,
 } from "./networking";
 import type { DailyActivityEntity, DailyActivityRequest } from "./UsagePage/dailyActivityApi";
 
@@ -201,6 +203,22 @@ describe("dailyActivityAggregatedCall", () => {
 
     expect(requestedUrl(mockFetch, 0).searchParams.get("entity_limit")).toBe("1000");
     expect(requestedUrl(mockFetch, 1).searchParams.has("entity_limit")).toBe(false);
+  });
+});
+
+describe("tag reads", () => {
+  it.each([
+    ["the tag list with dates", () => tagListCall("token", start, end), "/tag/list"],
+    ["the tag list without dates", () => tagListCall("token"), "/tag/list"],
+    ["the tag summary", () => userAgentSummaryCall("token", start, end), "/tag/summary"],
+  ])("caps %s at 1000 tags", async (_name, read, path) => {
+    const mockFetch = captureFetch();
+
+    await read();
+
+    const url = requestedUrl(mockFetch);
+    expect(url.pathname).toBe(path);
+    expect(url.searchParams.get("limit")).toBe("1000");
   });
 });
 
