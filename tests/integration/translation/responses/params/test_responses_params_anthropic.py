@@ -1,6 +1,5 @@
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
-from types import MappingProxyType
+from dataclasses import dataclass, field, replace
 from typing import Final, get_type_hints
 
 import pytest
@@ -22,8 +21,6 @@ from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams
 
 STREAMING_PARAMS: Final = frozenset({"stream", "stream_options"})
 
-_UNCHANGED: Final[Mapping[str, JsonValue]] = MappingProxyType({})
-_NO_EXTRA_HEADERS: Final[Mapping[str, str]] = MappingProxyType({})
 _HOW_TO_DROP: Final = (
     "To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` "
     "in the proxy config."
@@ -71,9 +68,9 @@ class AnthropicParamContract:
     caller gets instead while drop_params is off when LiteLLM refuses the param."""
 
     refusal_unless_dropped: str | None = None
-    provider_request: Mapping[str, JsonValue] = _UNCHANGED
-    provider_headers: Mapping[str, str] = _NO_EXTRA_HEADERS
-    litellm_response: Mapping[str, JsonValue] = _UNCHANGED
+    provider_request: Mapping[str, JsonValue] = field(default_factory=dict)
+    provider_headers: Mapping[str, str] = field(default_factory=dict)
+    litellm_response: Mapping[str, JsonValue] = field(default_factory=dict)
 
 
 def _unsupported(param: str, *, bridge: bool) -> str:
