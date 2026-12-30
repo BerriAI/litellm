@@ -31,6 +31,7 @@ def _stock(slug, *, visibility="list", supported_in_api=True, upgrade=None, serv
         upgrade=CodexStockUpgrade(model=upgrade) if upgrade else None,
         service_tiers=tuple(CodexServiceTier(**tier) for tier in service_tiers),
         default_service_tier=default_tier,
+        additional_speed_tiers=["fast"] if service_tiers else [],
         model_messages={"instructions_template": f"{slug} prompt"},
     )
 
@@ -308,6 +309,12 @@ def test_body_leaves_out_the_entry_that_would_cross_the_byte_limit():
     assert body.listed + body.left_out == tuple(row.id for row in rows)
     assert body.left_out == ("model-5",)
     assert [entry["slug"] for entry in json.loads(body.json)["models"]] == list(body.listed)
+
+
+@pytest.mark.parametrize(("tiers", "speeds"), [(["priority"], ["fast"]), (["flex"], []), ([], [])])
+def test_speed_hint_follows_configured_service_tiers(tiers, speeds):
+    (entry,) = _models(_row("gpt-5.5", service_tiers=tiers))
+    assert entry["additional_speed_tiers"] == speeds
 
 
 def test_entries_offering_a_tier_survive_the_byte_limit_ahead_of_the_rest_and_keep_their_listing_place():
