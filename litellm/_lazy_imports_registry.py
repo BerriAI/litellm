@@ -10,6 +10,10 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
             {
                 "completion_cost": (".cost.entry", "completion_cost"),
                 "Router": (".router", "Router"),
+                "get_litellm_gateway_api_key": (
+                    ".litellm_core_utils.cli_token_utils",
+                    "get_litellm_gateway_api_key",
+                ),
                 "anthropic_messages": (".messages.dispatch", "anthropic_messages"),
                 "anthropic_messages_handler": (".messages.dispatch", "anthropic_messages_handler"),
                 "_arealtime": (".realtime_api.main", "_arealtime"),
