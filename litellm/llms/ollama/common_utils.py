@@ -364,16 +364,12 @@ class OllamaModelInfo(BaseLLMModelInfo):
     def _set_fields(row: Mapping[str, object]) -> frozenset[str]:
         return frozenset(field for field, value in row.items() if value is not None)
 
-    def _own_registrations(
-        self, rows: tuple[tuple[str, Mapping[str, object] | None], ...]
-    ) -> tuple[tuple[str, Mapping[str, object]], ...] | None:
-        unmapped: Final = tuple((key, row) for key, row in rows if row is not None)
-        if len(unmapped) != len(rows):
-            return None
-        own: Final = tuple(
-            (key, row) for key, row in unmapped if row.get("litellm_provider") in (None, self.custom_llm_provider)
-        )
-        return own if own or not unmapped else None
+    def _is_own_route_row(self, key: str, row: Mapping[str, object]) -> bool:
+        provider: Final = row.get("litellm_provider")
+        if provider is not None:
+            return provider == self.custom_llm_provider
+        route: Final = key.partition("/")[0] if "/" in key else None
+        return route not in OLLAMA_PROVIDERS or route == self.custom_llm_provider
 
     def completes_a_registration(self, model: str) -> bool:
         return self._registration_to_complete(model) is not None
@@ -388,12 +384,14 @@ class OllamaModelInfo(BaseLLMModelInfo):
         keys: Final = tuple(
             dict.fromkeys((*_KEYS_NAMING(model), *(name for name in _ollama_names(model) if name in registered)))
         )
-        registrations: Final = self._own_registrations(
-            tuple((key, runtime_registration(key, live if key in live else registered)) for key in keys)
-        )
-        if not registrations:
+        tables: Final = tuple((key, live if key in live else registered) for key in keys)
+        own_rows: Final = tuple((key, table) for key, table in tables if self._is_own_route_row(key, table[key]))
+        registrations: Final = tuple((key, runtime_registration(key, table)) for key, table in own_rows)
+        if any(row is None for _, row in registrations):
             return None
-        written_by_register_model: Final = tuple((key, row) for key, row in registrations if key in registered)
+        written_by_register_model: Final = tuple(
+            (key, row) for key, row in registrations if row is not None and key in registered
+        )
         if not written_by_register_model:
             return None
         key, registration = written_by_register_model[0]
