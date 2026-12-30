@@ -92,32 +92,6 @@ func parseAdditionalDropParams(raw string) ([]string, error) {
 	return names, nil
 }
 
-func customizeLiteLLMModelDiff(ctx context.Context, d *schema.ResourceDiff, m interface{}) error {
-	if err := validateAdditionalDropParams(ctx, d, m); err != nil {
-		return err
-	}
-	return skipAccessGroupsOnlyUpdate(d)
-}
-
-// State written before access_groups existed has no value for it, so under -refresh=false that alone would plan an update of every model.
-func skipAccessGroupsOnlyUpdate(d *schema.ResourceDiff) error {
-	state, config := d.GetRawState(), d.GetRawConfig()
-	if d.Id() == "" || state.IsNull() || config.IsNull() || !state.GetAttr("access_groups").IsNull() || !config.GetAttr("access_groups").IsNull() {
-		return nil
-	}
-	attrs := resourceLiteLLMModel().Schema
-	for _, key := range d.GetChangedKeysPrefix("") {
-		// The SDK drops write-only values from the plan after CustomizeDiff, so they are not a planned change.
-		if attr := attrs[key]; attr != nil && attr.WriteOnly {
-			continue
-		}
-		if !strings.HasPrefix(key, "access_groups.") {
-			return nil
-		}
-	}
-	return d.Clear("access_groups")
-}
-
 func validateAdditionalDropParams(_ context.Context, d *schema.ResourceDiff, _ interface{}) error {
 	params, _ := d.Get("additional_litellm_params").(map[string]interface{})
 	raw, set := params[additionalDropParamsKey].(string)

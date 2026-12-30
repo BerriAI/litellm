@@ -78,6 +78,8 @@ class CostMapSource:
     def remote(url: str, *, local_only: bool, offline: bool, use_http_settings: bool) -> CostMapSource | None: ...
     @property
     def shown_url(self) -> str: ...
+    @property
+    def reads_a_local_file(self) -> bool: ...
     def fetch_blocking(self, policy: FetchPolicy) -> RustFetched | RustFetchFailed: ...
 
 @final
@@ -3316,7 +3318,8 @@ class _HealthyStep(_Step):
 class _ReportedStep(_Step):
     kind: Literal["done"]
     cooled: bool
-    # The cooldown applied, in seconds; None when the deployment was not cooled down.
+    cooled_pod: str | None
+    # The cooldown applied, in seconds; None when neither the deployment nor a pod was cooled down.
     cooldown_time: float | None
 
 # The end of a `RouterCoreHandle.report_success`.

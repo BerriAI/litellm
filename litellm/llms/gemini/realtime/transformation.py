@@ -1219,16 +1219,6 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             event_id=str(uuid.uuid4()),
         )
 
-    def _is_new_content_delta(
-        self,
-        previous_messages: list[OpenAIRealtimeEvents] | None = None,
-    ) -> bool:
-        if previous_messages is None or len(previous_messages) == 0:
-            return True
-        if "type" in previous_messages[-1] and previous_messages[-1]["type"].endswith("delta"):
-            return False
-        return True
-
     def return_new_content_delta_events(
         self,
         response_id: str,
@@ -2571,6 +2561,9 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
 
     def builds_setup_from_session_update(self) -> bool:
         return True
+
+    def forwards_response_instructions(self) -> bool:
+        return False
 
     def session_configuration_request(self, model: str) -> str:
         """

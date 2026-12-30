@@ -15,7 +15,7 @@ from litellm import verbose_logger
 from litellm.constants import AWS_ERROR_TYPE_HEADER
 from litellm.litellm_core_utils.aws_event_stream import EventStreamTally
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.custom_httpx.http_handler import MaskedHTTPStatusError, mask_key_values
+from litellm.llms.custom_httpx.http_handler import MaskedHTTPStatusError, mask_sensitive_info
 from litellm.types.utils import GenericStreamingChunk as GChunk
 from litellm.types.utils import LlmProviders, StreamingChatCompletionChunk
 
@@ -273,7 +273,7 @@ def _masked_key_value(found: re.Match[str]) -> str:
 
 
 def _masked_error_text(text: str) -> str:
-    return _NAMED_KEY_VALUE.sub(_masked_key_value, mask_key_values(text))
+    return _NAMED_KEY_VALUE.sub(_masked_key_value, mask_sensitive_info(text))
 
 
 def _caller_status(

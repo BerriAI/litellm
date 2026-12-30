@@ -37,7 +37,8 @@ PARAMS: Final[Mapping[str, ParamKind]] = MappingProxyType(
             "cache_read_input_token_cost cache_creation_input_token_cost timeout temperature top_p".split(),
             "amount",
         ),
-        **dict.fromkeys(("max_tokens", "max_retries"), "count"),
+        "max_budget_per_session": "amount",
+        **dict.fromkeys(("max_tokens", "max_retries", "max_iterations"), "count"),
         **dict.fromkeys(("drop_params", "stream", "require_trace_id_on_calls_to_agent"), "flag"),
         "guardrails": "names",
         "extra_headers": "headers",
@@ -67,9 +68,8 @@ _PORT: Final = re.compile(r":\d*$")
 # Where an address may start: a ":" before a slash or backslash, or two of those in a row. URL parsers accept both
 # kinds of slash, any number of them, and drop the tabs and line breaks in between. A space does not count.
 _ADDRESS: Final = re.compile(r"(?::[\t\r\n]*[/\\]|[/\\][\t\r\n]*[/\\])(?:[\t\r\n]*[/\\])*[\t\r\n]*")
-# The forms ``public_url`` can read.
 _PLAIN_ADDRESS: Final = re.compile(r":///*|//(?!\s)")
-_PLAIN_VALUE: Final = re.compile(r"true|false|-?\d+(\.\d+)?(e-?\d+)?", re.IGNORECASE)
+_PLAIN_VALUE: Final = re.compile(r"true|false|[+-]?(\d+(\.\d*)?|\.\d+)(e[+-]?\d+)?", re.IGNORECASE)
 Path: TypeAlias = tuple[str, ...]
 
 

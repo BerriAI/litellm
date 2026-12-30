@@ -11,7 +11,7 @@ import pytest
 
 from botocore.exceptions import ClientError, ConnectionClosedError
 
-from litellm.llms.custom_httpx.http_handler import MaskedHTTPStatusError, decode_streamed_error_body
+from litellm.llms.custom_httpx.http_handler import MaskedHTTPStatusError, decode_error_body, mask_sensitive_info
 from litellm.llms.sagemaker.common_utils import AWSEventStreamDecoder, SagemakerError, client_error_details
 from litellm.llms.sagemaker.completion.transformation import SagemakerConfig
 from litellm.types.utils import GenericStreamingChunk as GChunk
@@ -836,7 +836,7 @@ MASKED_STATUS_ERROR = MaskedHTTPStatusError(HTTPX_STATUS_ERROR, message="masked 
 EMPTY_MASKED_STATUS_ERROR = MaskedHTTPStatusError(HTTPX_STATUS_ERROR, message="", text="")
 PLAIN_TEXT_MASKED_STATUS_ERROR = MaskedHTTPStatusError(HTTPX_STATUS_ERROR, text="upstream gateway error")
 STREAMED_MASKED_STATUS_ERROR = MaskedHTTPStatusError(
-    HTTPX_STATUS_ERROR, text=decode_streamed_error_body(b'{"Message": "bad streamed input"}')
+    HTTPX_STATUS_ERROR, text=mask_sensitive_info('{"Message": "bad streamed input"}')
 )
 PLAIN_ERROR = RuntimeError("plain failure")
 
@@ -1022,7 +1022,13 @@ def test_a_model_message_masks_key_values_in_escaped_or_unclosed_quotes_and_keep
 
 
 @pytest.mark.parametrize(
-    "wrap", [_masked, lambda error: MaskedHTTPStatusError(error, text=decode_streamed_error_body(error.response.content))]
+    "wrap",
+    [
+        _masked,
+        lambda error: MaskedHTTPStatusError(
+            error, text=mask_sensitive_info(decode_error_body(error.response.content, error.response))
+        ),
+    ],
 )
 def test_model_error_message_is_the_containers_own_without_the_aws_wrapper(wrap):
     error: Final = _sagemaker_http_error(

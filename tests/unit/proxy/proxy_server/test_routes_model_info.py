@@ -27,6 +27,7 @@ from fastapi.testclient import TestClient
 
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
+from litellm.llms.bedrock.common_utils import bedrock_chat_uses_native_structured_output
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ProxyModelTable, LitellmUserRoles, UserAPIKeyAuth
@@ -622,12 +623,25 @@ def test_model_info_reports_a_deployment_bedrock_native_output_opt_out(
 
 
 @pytest.mark.parametrize(
+    "by_default_key",
+    ["supports_bedrock_native_structured_output_by_default", "bedrock_supports_native_structured_output_by_default_v2"],
+    ids=["legacy-key", "v2-key"],
+)
+@pytest.mark.parametrize(
     ("model", "by_default"),
-    [("bedrock/us.anthropic.claude-opus-4-7", True), ("bedrock/us.anthropic.claude-sonnet-5", False)],
-    ids=["set-on-a-model-the-cost-map-leaves-on-the-json-tool", "unset-on-a-model-the-cost-map-makes-native"],
+    [
+        ("bedrock/us.anthropic.claude-opus-4-7", True),
+        ("bedrock/us.anthropic.claude-sonnet-5", False),
+        ("bedrock/us.anthropic.claude-opus-4-1-20250805-v1:0", True),
+    ],
+    ids=[
+        "set-on-a-model-the-cost-map-leaves-on-the-json-tool",
+        "unset-on-a-model-the-cost-map-makes-native",
+        "set-on-a-model-the-cost-map-gives-no-default",
+    ],
 )
 def test_model_info_ignores_a_deployment_by_default_key_the_router_reads_only_from_the_cost_map(
-    local_model_cost_map: None, model: str, by_default: bool
+    local_model_cost_map: None, model: str, by_default: bool, by_default_key: str
 ) -> None:
     def reported_native(deployment_model_info: dict[str, object]) -> object:
         return proxy_server._enrich_model_info_with_litellm_data(
@@ -638,8 +652,29 @@ def test_model_info_ignores_a_deployment_by_default_key_the_router_reads_only_fr
             }
         )["model_info"]["supports_native_structured_output"]
 
-    assert reported_native({"supports_bedrock_native_structured_output_by_default": by_default}) is reported_native(
-        {}
+    assert reported_native({by_default_key: by_default}) is reported_native({})
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["bedrock/us.anthropic.claude-sonnet-5", "bedrock/us-gov-west-1/anthropic.claude-opus-5"],
+    ids=["native-by-default", "json-tool-by-default"],
+)
+@pytest.mark.parametrize("deprecated_flag", [True, False], ids=["deprecated-opt-in", "deprecated-opt-out"])
+def test_model_info_reports_the_output_path_chat_takes_for_a_deprecated_deployment_flag(
+    local_model_cost_map: None, model: str, deprecated_flag: bool
+) -> None:
+    deployment_model_info: Final = {"supports_bedrock_native_structured_output": deprecated_flag}
+    info: Final = proxy_server._enrich_model_info_with_litellm_data(
+        {
+            "model_name": "claude",
+            "litellm_params": {"model": model},
+            "model_info": {"id": "claude-deployment", **deployment_model_info},
+        }
+    )["model_info"]
+
+    assert info["supports_native_structured_output"] is bedrock_chat_uses_native_structured_output(
+        model, "bedrock", deployment_model_info
     )
 
 
@@ -2699,6 +2734,60 @@ def test_v2_model_info_without_new_filters_returns_everything(client, auth_as, a
     payload = response.json()
     assert payload["total_count"] == 3
     assert len(payload["data"]) == 3
+
+
+@pytest.mark.parametrize(
+    ("params", "enriched_ids"),
+    [
+        ({"page": 2, "size": 1}, ["sales-wildcard"]),
+        ({"page": 2, "size": 1, "sortBy": "model_name"}, ["sales-1"]),
+        ({"page": 2, "size": 1, "sortBy": "costs"}, ["sales-1", "sales-wildcard", "plain-1"]),
+    ],
+)
+def test_v2_model_info_enriches_the_returned_page_unless_the_sort_reads_enriched_fields(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    access_group_router: None,
+    monkeypatch: pytest.MonkeyPatch,
+    params: Mapping[str, int | str],
+    enriched_ids: list[str],
+) -> None:
+    seen: Final[list[str]] = []
+
+    def enrich(model: Mapping[str, Mapping[str, str]], **kw: object) -> dict[str, object]:
+        seen.append(model["model_info"]["id"])
+        return {**model, "enriched": True}
+
+    monkeypatch.setattr(proxy_server, "_enrich_model_info_with_litellm_data", enrich)
+    with auth_as():
+        payload: Final[Mapping[str, list[dict[str, object]] | int]] = client.get("/v2/model/info", params=params).json()
+    rows: Final = payload["data"]
+    assert isinstance(rows, list)
+    assert [row.get("enriched") for row in rows] == [True], payload
+    assert payload["total_count"] == 3
+    assert seen == enriched_ids, "cost-map enrichment must run for the returned page only, not every deployment"
+
+
+def test_v2_model_info_debug_log_omits_credentials_of_rows_outside_the_page(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    access_group_router: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    header_value: Final = "-".join(["opaque", "upstream", "token"])
+    proxy_server.llm_model_list[0]["litellm_params"]["extra_headers"] = {"X-Auth-Token": header_value}
+    logged: Final[list[str]] = []
+
+    def record(msg: str, *args: object, **kw: object) -> None:
+        logged.append(msg % args)
+
+    monkeypatch.setattr(proxy_server.verbose_proxy_logger, "debug", record)
+    with auth_as():
+        payload: Final[dict[str, list[dict[str, dict[str, str]]]]] = client.get(
+            "/v2/model/info", params={"page": 2, "size": 1}
+        ).json()
+    assert [row["model_info"]["id"] for row in payload["data"]] == ["sales-wildcard"], payload
+    assert header_value not in "\n".join(logged), "rows left unmasked for a later page must not reach the debug log"
 
 
 def test_v2_model_info_access_group_filters_rows_and_total(client, auth_as, access_group_router):
