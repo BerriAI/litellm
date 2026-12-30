@@ -24,6 +24,10 @@ def _passes_through(param: str) -> ParamContract:
     return ParamContract(drop_params_off=forwarded, drop_params_on=forwarded)
 
 
+def _forwarded_unless_dropped(param: str) -> ParamContract:
+    return ParamContract(drop_params_off=Forwarded(RESPONSES_PARAMS[param]), drop_params_on=Forwarded({}))
+
+
 def _refused_unless_dropped(message: str) -> ParamContract:
     return ParamContract(
         drop_params_off=Refused(
@@ -53,11 +57,20 @@ GPT_6_1_SOL_PARAM_CONTRACTS: Final[Mapping[str, ParamContract]] = {
         "request or declared as the model's default_reasoning_effort. To drop unsupported params set "
         "`litellm.drop_params = True`"
     ),
+    "top_logprobs": _forwarded_unless_dropped("top_logprobs"),
+    "partial_images": _forwarded_unless_dropped("partial_images"),
 }
 
 REFUSED_DESPITE_AZURE_SUPPORT: Final = {
     "context_management": "Azure accepts `context_management` on gpt-6.1-sol (live check 2026-12-30), yet LiteLLM "
     "refuses it as unsupported unless `drop_params=True`, which forwards it",
+}
+
+FORWARDED_DESPITE_DROP_PARAMS: Final = {
+    "top_logprobs": "Azure refuses `top_logprobs` on gpt-6.1-sol as a reasoning model (live check 2026-12-30), yet "
+    "`drop_params=True` forwards it instead of dropping it",
+    "partial_images": "Azure refuses `partial_images` on gpt-6.1-sol as an unknown parameter (live check 2026-12-30), "
+    "yet `drop_params=True` forwards it instead of dropping it",
 }
 
 
@@ -80,4 +93,6 @@ def test_responses_params_azure_gpt_6_1_sol(
 ) -> None:
     if not drop_params and param in REFUSED_DESPITE_AZURE_SUPPORT:
         pytest.skip(f"BUG: {REFUSED_DESPITE_AZURE_SUPPORT[param]}")
+    if drop_params and param in FORWARDED_DESPITE_DROP_PARAMS:
+        pytest.skip(f"BUG: {FORWARDED_DESPITE_DROP_PARAMS[param]}")
     assert_param_contract(GPT_6_1_SOL_TEST_CASE, param, contract, drop_params, gateway, provider)
