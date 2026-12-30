@@ -92,10 +92,16 @@ _JSON_ENTRIES: Final = TypeAdapter(list[object])
 GAP_WORD_TOKENIZER: Final = re.compile(r"\b\w+\b")
 SENTENCE_TERMINATORS: Final = re.compile(r"[.!?]+")
 ESCAPED_LINE_BREAK: Final = re.compile(r"\\[nr]")
-WINDOWS_PATH_NAME: Final = r"""[^\s\\"'`<>|]+"""
+WINDOWS_PATH_NAME: Final = r"""[^\s\\"'`<>|:*?]+"""
+WINDOWS_PATH_FOLDER: Final = (
+    rf"""(?:[^\s\\"'`<>|:*?nr][^\s\\"'`<>|:*?]*(?: {WINDOWS_PATH_NAME}){{1,4}}|{WINDOWS_PATH_NAME})"""
+)
+WINDOWS_PATH_ROOT: Final = (
+    r"""(?:(?:(?<=\\[nrt])|\b)[A-Za-z]:|(?<![\w%])%[A-Za-z_][\w()]*%"""
+    r"""|(?<![\\\w])(?=(?P<unc>\\{1,2})(?P=unc)[\w$-])(?P=unc))"""
+)
 WINDOWS_PATH_OR_ESCAPED_LINE_BREAK: Final = re.compile(
-    rf"""(?P<path>(?:(?<=\\[nrt])|\b)[A-Za-z]:(?P<separator>\\+)"""
-    rf"""(?:{WINDOWS_PATH_NAME}(?: [A-Z0-9(]{WINDOWS_PATH_NAME}?){{0,3}}(?P=separator))*{WINDOWS_PATH_NAME})|\\[nr]"""
+    rf"""(?P<path>{WINDOWS_PATH_ROOT}(?P<separator>\\{{1,4}})(?:{WINDOWS_PATH_FOLDER}(?P=separator))*{WINDOWS_PATH_NAME})|\\[nr]"""
 )
 
 
@@ -387,7 +393,7 @@ def _unescape_line_breaks_outside_windows_paths(match: re.Match[str]) -> str:
     if path is None:
         return " \n"
     folders: Final = path.split(match["separator"])[1:]
-    return path if any(folder[0] not in "nr" for folder in folders) else ESCAPED_LINE_BREAK.sub(" \n", path)
+    return path if any(folder[:1] not in ("", "n", "r") for folder in folders) else ESCAPED_LINE_BREAK.sub(" \n", path)
 
 
 def _scan_views(text: str) -> tuple[str, ...]:
@@ -404,7 +410,7 @@ def _keyword_scan_views(text: str) -> tuple[str, ...]:
     break before "man". A path whose folder names all start with n or r stays ambiguous and is unescaped. Masking
     patterns keep every view, since masking a folder name costs nothing.
     """
-    if ":\\" not in text:
+    if ":\\" not in text and "%\\" not in text and "\\\\" not in text:
         return _scan_views(text)
     unescaped: Final = WINDOWS_PATH_OR_ESCAPED_LINE_BREAK.sub(_unescape_line_breaks_outside_windows_paths, text)
     return (text,) if unescaped == text else (text, unescaped)

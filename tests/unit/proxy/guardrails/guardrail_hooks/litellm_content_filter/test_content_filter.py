@@ -2187,7 +2187,13 @@ def _gender_filter() -> ContentFilterGuardrail:
         "Open C:\\Users\\nmen\\notes.txt and summarize it",
         "Restore D:\\backup\\rman tonight",
         "Run C:\\app\\oracle\\product\\19.0.0\\dbhome_1\\bin\\rman.exe target /",
-        "Backups live in C:\\Program Files\\Oracle\\rman",
+        "Backups live in C:\\Program Files (x86)\\Oracle\\rman",
+        "Open C:\\Users\\me\\New folder\\nmen.txt",
+        "Copy it to D:\\Backup 2\\rman",
+        "run c:\\oracle\\rman now",
+        "Run %ORACLE_HOME%\\bin\\rman.exe target /",
+        "Open \\\\fileserver\\backups\\rman now",
+        'Columns:\\tC:\\\\oracle\\\\rman',
         'Tool result: {"backup_dir": "C:\\\\oracle\\\\rman", "status": "ok"}',
         'Tool result: "C:\\\\logs\\\\app\\nC:\\\\oracle\\\\rman"',
     ],
@@ -2214,6 +2220,8 @@ async def test_windows_path_folder_starting_with_n_or_r_is_not_read_as_a_line_br
         '{"dir":"C:\\\\Users\\\\me","note":"\\nman"}',
         '["C:\\Users\\me","\\nman"]',
         'Tool result: "C:\\\\logs\\\\app\\nman"',
+        "Export:\\nC:\\data\\out.csv\\nStatus OK\\nwoman at the desk",
+        "Saved to C:\\temp Then Notes:\\nman the desk",
     ],
 )
 @pytest.mark.asyncio
