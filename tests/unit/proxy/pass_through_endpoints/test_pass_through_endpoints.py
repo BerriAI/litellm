@@ -7325,7 +7325,7 @@ async def test_pass_through_pre_call_hook_url_hides_every_query_value(
 
 
 class _TagModeGuardrail(CustomGuardrail):
-    def __init__(self, *, event_hook: Mode) -> None:
+    def __init__(self, *, event_hook: Mode | GuardrailEventHooks) -> None:
         super().__init__(guardrail_name="blocked-word", event_hook=event_hook, default_on=True)
 
     async def apply_guardrail(
@@ -7341,7 +7341,7 @@ class _TagModeGuardrail(CustomGuardrail):
 
 
 class _RefusingGuardrail(CustomGuardrail):
-    def __init__(self, *, event_hook: Mode) -> None:
+    def __init__(self, *, event_hook: Mode | GuardrailEventHooks) -> None:
         super().__init__(guardrail_name="refusing", event_hook=event_hook, default_on=True)
 
     async def async_pre_call_hook(
@@ -7351,7 +7351,7 @@ class _RefusingGuardrail(CustomGuardrail):
 
 
 async def _send_with_tag_mode(
-    mode: Mode, user_agent: str, body: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+    mode: Mode | GuardrailEventHooks, user_agent: str, body: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
 ) -> tuple[int, list[Mapping[str, object]]]:
     upstream_bodies: Final[list[Mapping[str, object]]] = []
 
@@ -7398,9 +7398,16 @@ _UA_TAG: Final = "User-Agent: claude-cli"
         pytest.param(Mode(tags={_UA_TAG: "during_call"}, default="pre_call"), "claude-cli/2.0", "hello", None, 200),
         pytest.param(Mode(tags={_UA_TAG: "during_call"}, default="pre_call"), "curl/8.0", "forbidden", None, 400),
         pytest.param(Mode(tags={_UA_TAG: "post_call"}, default="pre_call"), "claude-cli/2.0", "forbidden", None, 200),
-        pytest.param(Mode(tags={_UA_TAG: "during_call"}, default="post_call"), "claude-cli/2.0", "forbidden", None, 200),
-        pytest.param(Mode(tags={_UA_TAG: "during_call"}), "claude-cli/2.0", "forbidden", None, 200),
-        pytest.param(Mode(tags={"batch": "during_call"}, default="pre_call"), "curl/8.0", "forbidden", ["batch"], 200),
+        pytest.param(Mode(tags={_UA_TAG: "during_call"}, default="post_call"), "claude-cli/2.0", "forbidden", None, 400),
+        pytest.param(Mode(tags={_UA_TAG: "during_call"}, default="post_call"), "curl/8.0", "forbidden", None, 200),
+        pytest.param(
+            Mode(tags={_UA_TAG: "during_call"}, default="logging_only"), "claude-cli/2.0", "forbidden", None, 400
+        ),
+        pytest.param(Mode(tags={_UA_TAG: "during_call"}, default="logging_only"), "curl/8.0", "forbidden", None, 200),
+        pytest.param(Mode(tags={_UA_TAG: "during_call"}), "claude-cli/2.0", "forbidden", None, 400),
+        pytest.param(Mode(tags={"batch": "during_call"}, default="pre_call"), "curl/8.0", "forbidden", ["batch"], 400),
+        pytest.param(GuardrailEventHooks.during_call, "curl/8.0", "forbidden", None, 400),
+        pytest.param(GuardrailEventHooks.during_call, "curl/8.0", "hello", None, 200),
     ],
     ids=[
         "tag-moves-check-to-during-call",
@@ -7408,13 +7415,18 @@ _UA_TAG: Final = "User-Agent: claude-cli"
         "clean-prompt",
         "other-client",
         "tag-moves-check-to-post-call",
-        "default-never-checked-the-prompt",
+        "tag-picks-during-call-over-a-post-call-default",
+        "post-call-default-for-other-clients",
+        "tag-picks-during-call-over-a-logging-only-default",
+        "logging-only-default-for-other-clients",
         "no-default",
         "body-tag",
+        "plain-during-call",
+        "plain-during-call-clean-prompt",
     ],
 )
-async def test_pass_through_checks_the_prompt_when_a_user_agent_tag_moves_the_check_to_during_call(
-    mode: Mode,
+async def test_pass_through_checks_the_prompt_of_a_request_routed_to_during_call(
+    mode: Mode | GuardrailEventHooks,
     user_agent: str,
     prompt: str,
     body_tags: list[str] | None,
@@ -9096,9 +9108,18 @@ async def test_websocket_passthrough_team_guardrail_follows_the_key_team(key_tea
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("moved_to", "runs"), [("during_call", True), ("post_call", False)])
-async def test_websocket_passthrough_runs_a_check_a_user_agent_tag_moves_to_during_call(
-    moved_to: str, runs: bool, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("event_hook", "runs"),
+    [
+        (Mode(tags={_UA_TAG: "during_call"}, default="pre_call"), True),
+        (Mode(tags={_UA_TAG: "post_call"}, default="pre_call"), False),
+        (Mode(tags={_UA_TAG: "during_call"}, default="logging_only"), True),
+        (Mode(tags={"User-Agent: other-client": "during_call"}, default="logging_only"), False),
+        (GuardrailEventHooks.during_call, True),
+    ],
+)
+async def test_websocket_passthrough_runs_a_check_routed_to_during_call(
+    event_hook: Mode | GuardrailEventHooks, runs: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from starlette.websockets import WebSocketState
 
@@ -9107,9 +9128,7 @@ async def test_websocket_passthrough_runs_a_check_a_user_agent_tag_moves_to_duri
     monkeypatch.setattr(
         "litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache())
     )
-    monkeypatch.setattr(
-        litellm, "callbacks", [_RefusingGuardrail(event_hook=Mode(tags={_UA_TAG: moved_to}, default="pre_call"))]
-    )
+    monkeypatch.setattr(litellm, "callbacks", [_RefusingGuardrail(event_hook=event_hook)])
     connect: Final = MagicMock(return_value=upstream)
     monkeypatch.setattr("litellm.proxy.pass_through_endpoints.pass_through_endpoints.connect", connect)
     websocket: Final = MagicMock()

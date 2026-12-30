@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any, Dict, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,7 +12,7 @@ from fastapi import HTTPException
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.exceptions import RejectedRequestError
-from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_guardrail import CustomGuardrail, route_without_during_call_step
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.utils import ProxyLogging
@@ -1211,3 +1212,38 @@ async def test_body_aws_fields_are_judged_against_the_model_a_prompt_template_sw
         )
     assert int(rejection.value.code) == 401
     assert next(iter(body_fields)) in str(rejection.value)
+
+
+class _DuringCallOnlyGuardrail(CustomGuardrail):
+    def __init__(self, event_hook: GuardrailEventHooks | None) -> None:
+        super().__init__(guardrail_name="during-only", default_on=True, event_hook=event_hook)
+
+    async def async_moderation_hook(
+        self, data: dict, user_api_key_dict: UserAPIKeyAuth, call_type: CallTypesLiteral
+    ) -> None:
+        raise HTTPException(status_code=400, detail="blocked by its during-call check")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_hook", [GuardrailEventHooks.during_call, None])
+@pytest.mark.parametrize("without_during_call_step", [True, False])
+async def test_pre_call_step_runs_a_guardrail_with_only_a_during_call_hook_where_no_during_call_step_follows(
+    proxy_logging,
+    make_user_api_key_auth,
+    monkeypatch,
+    event_hook: GuardrailEventHooks | None,
+    without_during_call_step: bool,
+):
+    monkeypatch.setattr(litellm, "callbacks", [_DuringCallOnlyGuardrail(event_hook)])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+    route = route_without_during_call_step() if without_during_call_step else contextlib.nullcontext()
+    outcome = (
+        pytest.raises(HTTPException, match="blocked by its during-call check")
+        if without_during_call_step
+        else contextlib.nullcontext()
+    )
+
+    with route, outcome:
+        await proxy_logging.pre_call_hook(
+            user_api_key_dict=make_user_api_key_auth(), data=_secret_request(), call_type="pass_through_endpoint"
+        )
