@@ -509,8 +509,8 @@ def update_kwargs_with_default_litellm_params(
     caller_only_keys: frozenset[str] = frozenset(),
 ) -> None:
     """``_update_kwargs_with_default_litellm_params``: unset non-None defaults fill the request;
-    the ``metadata`` default fills the keys the request's metadata leaves unset, the router's caching
-    groups excepted, and a ``litellm_metadata`` default is never applied."""
+    the ``metadata`` default, with the ``litellm_metadata`` default under it, fills the keys the
+    request's metadata leaves unset, the router's caching groups excepted."""
     defaults: Final = without(
         without_retrieve_stream_defaults(shaping.default_litellm_params, kwargs), *caller_only_keys
     )
@@ -519,7 +519,17 @@ def update_kwargs_with_default_litellm_params(
             continue
         kwargs.setdefault(key, value)
     bucket: Final = metadata_bucket(kwargs, metadata_variable_name)
-    bucket.update(metadata_defaults_under_request(defaults=as_dict(defaults.get("metadata")), request_metadata=bucket))
+    bucket.update(metadata_defaults_under_request(defaults=_metadata_defaults(defaults), request_metadata=bucket))
+
+
+def _metadata_defaults(defaults: Mapping[str, object]) -> Mapping[str, object]:
+    metadata_default: Final = as_dict(defaults.get("metadata"))
+    litellm_metadata_default: Final = as_dict(defaults.get("litellm_metadata"))
+    return {
+        **litellm_metadata_default,
+        **metadata_default,
+        **metadata_defaults_under_request(defaults=litellm_metadata_default, request_metadata=metadata_default),
+    }
 
 
 # --- clientside credentials -------------------------------------------------------------------

@@ -560,6 +560,7 @@ async def test_a_default_tags_that_is_not_a_list_yields_to_the_request_tags(
     assert _metadata(host.calls[0].kwargs)["tags"] == sent_tags
 
 
+@pytest.mark.parametrize("default_name", ["metadata", "litellm_metadata"])
 @pytest.mark.parametrize(
     ("key", "request_value", "sent_value"),
     [
@@ -571,10 +572,10 @@ async def test_a_default_tags_that_is_not_a_list_yields_to_the_request_tags(
     ],
 )
 async def test_an_object_default_does_not_replace_a_value_the_request_set(
-    make_core: MakeCore, host: ScriptedHost, key: str, request_value: object, sent_value: object
+    make_core: MakeCore, host: ScriptedHost, default_name: str, key: str, request_value: object, sent_value: object
 ) -> None:
     core: Final = make_core(
-        model_list=[deployment("g", "d1")], default_litellm_params={"metadata": {key: {"k": "v"}}}
+        model_list=[deployment("g", "d1")], default_litellm_params={default_name: {key: {"k": "v"}}}
     )
     await core.acompletion(model="g", messages=MESSAGES, metadata={key: request_value})  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
     assert get_litellm_metadata_from_kwargs({"litellm_params": host.calls[0].kwargs})[key] == sent_value
@@ -587,17 +588,30 @@ async def test_an_object_default_does_not_replace_a_value_the_request_set(
         ("aresponses", {"litellm_metadata": {"requester_ip_address": "10.0.0.1"}}),
     ],
 )
-async def test_a_litellm_metadata_default_never_reaches_the_request_metadata(
+async def test_a_litellm_metadata_default_fills_only_what_the_request_and_the_metadata_default_leave_unset(
     make_core: MakeCore, host: ScriptedHost, route: str, request_metadata: Mapping[str, object]
 ) -> None:
     core: Final = make_core(
         model_list=[deployment("g", "d1")],
-        default_litellm_params={"litellm_metadata": {"requester_ip_address": "6.6.6.6", "env": "prod"}},
+        default_litellm_params={
+            "metadata": {"env": "metadata-default", "tags": ["metadata-tag"]},
+            "litellm_metadata": {
+                "requester_ip_address": "6.6.6.6",
+                "env": "litellm-metadata-default",
+                "team": "litellm-metadata-team",
+                "tags": ["litellm-metadata-tag"],
+            },
+        },
     )
     request: Final = {"messages": MESSAGES} if route == "acompletion" else {"input": "hi"}
     await getattr(core, route)(model="g", **request, **request_metadata)
     sent: Final = get_litellm_metadata_from_kwargs({"litellm_params": host.calls[0].kwargs})
-    assert (sent["requester_ip_address"], sent.get("env")) == ("10.0.0.1", None)
+    assert {key: sent.get(key) for key in ("requester_ip_address", "env", "team", "tags")} == {
+        "requester_ip_address": "10.0.0.1",
+        "env": "metadata-default",
+        "team": "litellm-metadata-team",
+        "tags": ["metadata-tag", "litellm-metadata-tag"],
+    }
 
 
 @pytest.mark.parametrize(
