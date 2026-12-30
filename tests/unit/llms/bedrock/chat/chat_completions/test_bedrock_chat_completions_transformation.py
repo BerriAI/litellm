@@ -3502,3 +3502,30 @@ def test_sync_tools_with_reasoning_stay_on_converse_where_no_param_is_rejected(l
 
     assert response.choices[0].message.content == "ok"
     assert [request.url.path for request in requests] == ["/model/global.openai.gpt-6-sol/converse"]
+
+
+async def test_bridged_chat_turn_cut_off_by_the_token_limit_keeps_cost_and_the_arguments_that_arrived_whole(
+    local_cost_map, fake_aws_env
+):
+    _, client = _async_recording_client(
+        json={
+            **RESPONSES_TOOL_CALL_JSON,
+            "model": "global.openai.gpt-6-sol",
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [_CUT_OFF_REPORT_CALL],
+        }
+    )
+
+    response = await litellm.acompletion(
+        model="bedrock/global.openai.gpt-6-sol",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        reasoning_effort="low",
+        tools=[GET_WEATHER_TOOL],
+        max_tokens=40,
+        client=client,
+    )
+
+    assert response.choices[0].finish_reason == "length"
+    assert response.choices[0].message.tool_calls[0].function.arguments == '{"city": "Paris"}'
+    assert response._hidden_params["response_cost"] > 0

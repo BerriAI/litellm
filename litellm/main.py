@@ -4904,27 +4904,34 @@ class _ResponsesBridgeParams:
     bridges_bedrock: bool
 
 
-def _whole_arguments(tool_call: ChatCompletionMessageToolCall) -> str:
-    arguments: Final = tool_call.function.arguments
+def _is_cut_off(tool_call: object) -> bool:
+    if not isinstance(tool_call, ChatCompletionMessageToolCall):
+        return False
     try:
-        parse_tool_call_arguments(arguments, tool_name=tool_call.function.name)
+        parse_tool_call_arguments(tool_call.function.arguments, tool_name=tool_call.function.name)
     except ValueError:
-        return json.dumps(members_received_whole(arguments))
-    return arguments
+        return True
+    return False
 
 
 def _with_whole_arguments_of_cut_off_tool_calls(answer: _DispatchedAnswer) -> _DispatchedAnswer:
     """Converse answered a tool call the output token limit cut off with the arguments that arrived whole, while
     bedrock-runtime's Responses API returns the cut-off JSON, which the /v1/messages adapter cannot parse."""
-    if not isinstance(answer, ModelResponse):
+    if not isinstance(answer, ModelResponse) or not any(
+        choice.finish_reason == "length" and any(map(_is_cut_off, choice.message.tool_calls or ()))
+        for choice in answer.choices
+    ):
         return answer
-    for choice in answer.choices:
-        if choice.finish_reason != "length":
-            continue
+    repaired: Final = answer.model_copy(deep=True)
+    for choice in repaired.choices:
         for tool_call in choice.message.tool_calls or ():
-            if isinstance(tool_call, ChatCompletionMessageToolCall):
-                tool_call.function.arguments = _whole_arguments(tool_call)
-    return answer
+            if (
+                choice.finish_reason == "length"
+                and isinstance(tool_call, ChatCompletionMessageToolCall)
+                and _is_cut_off(tool_call)
+            ):
+                tool_call.function.arguments = json.dumps(members_received_whole(tool_call.function.arguments))
+    return repaired
 
 
 async def _resent_without_param_bedrock_responses_rejected(
