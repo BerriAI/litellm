@@ -123,6 +123,53 @@ def test_invalid_pricing_is_rejected():
 
 
 @pytest.mark.parametrize(
+    ("priority", "expected"),
+    [
+        (-1, -1),
+        ("0", 0),
+        (" -3 ", -3),
+        (1.0, 1),
+        (2**63 - 1, 2**63 - 1),
+        ("high", None),
+        ("18446744073709551616", None),
+        ("1" * 5000, None),
+        (1e20, None),
+        (2**63, None),
+        (2.5, None),
+        (True, None),
+        (False, None),
+        ([1], None),
+    ],
+    ids=[
+        "integer",
+        "quoted_integer",
+        "padded_quoted_integer",
+        "whole_float",
+        "largest_router_int",
+        "word",
+        "quoted_past_64_bits",
+        "quoted_past_python_digit_limit",
+        "huge_float",
+        "int_past_64_bits",
+        "fraction",
+        "true",
+        "false",
+        "list",
+    ],
+)
+def test_a_deployment_keeps_any_codex_priority_and_reads_only_a_whole_number(
+    priority: object, expected: int | None
+) -> None:
+    deployment: Final = Deployment(
+        model_name="in-house-coder",
+        litellm_params=LiteLLM_Params(model="openai/gpt-5.4-mini"),
+        model_info={"codex_priority": priority},
+    )
+
+    assert deployment.model_info.codex_priority == expected
+
+
+@pytest.mark.parametrize(
     "value, expected",
     [
         (True, True),

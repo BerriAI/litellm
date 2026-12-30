@@ -16,7 +16,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Generic, Literal, NoReturn, Optional, Protocol, TypeAlias
@@ -46,10 +46,13 @@ from litellm.constants import (
 )
 from litellm.cost.shared.decisions_pricing import decisions_pricing_fields, decisions_request_price
 from litellm.cost.shared.pricing_bridge import rate_card
+from litellm.litellm_core_utils.access_windows import filter_reserved_deployments
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
+from litellm.litellm_core_utils.resource_ownership import is_proxy_admin
+from litellm.litellm_core_utils.routing_common_utils import team_may_use_deployment
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.tool_fields import DropPolicy
 from litellm.llms.base_llm.managed_resources.utils import (
@@ -139,6 +142,7 @@ from litellm.proxy.common_utils.user_api_key_cache import (
     get_management_object_ttl,
 )
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup, db_lookup_gate
+from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 from litellm.proxy.guardrails.tool_name_extraction import (
@@ -189,7 +193,7 @@ from litellm.repositories.user_repository import NewUserDefaults, UserRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
 from litellm.responses.additional_tools import additional_tools_in_input
 from litellm.router import Router
-from litellm.router_api import RegistryReader
+from litellm.router_api import RegistryReader, RouterRegistry
 from litellm.rust_bridge._rust import RateCard, RustDatabaseFailure
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.proxy.agent_identity import AgentStamp
@@ -420,6 +424,28 @@ def _route_requires_customer_headers(route: str, request: Request | None) -> boo
     ) and not RouteChecks.is_info_route(route)
 
 
+async def required_customer_header_names(
+    authenticated: UserAPIKeyAuth, prisma_client: PrismaClient | None, user_api_key_cache: UserApiKeyCache
+) -> tuple[str, ...]:
+    """The customer headers the proxy, the caller's team and the caller's key require on an inference request."""
+    from litellm.proxy import proxy_server
+
+    team: Final = (
+        await get_team_object(
+            team_id=authenticated.team_id, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache
+        )
+        if authenticated.team_id is not None and authenticated.team_id != UI_TEAM_ID
+        else None
+    )
+    return _required_customer_headers(
+        (
+            getattr(proxy_server, "general_settings", None),
+            _scope_metadata(team),
+            _scope_metadata(authenticated),
+        )
+    )
+
+
 async def missing_required_customer_header(
     request: Request | None,
     route: str,
@@ -428,26 +454,11 @@ async def missing_required_customer_header(
     user_api_key_cache: UserApiKeyCache,
 ) -> str | None:
     """The first header this route's required-customer-header policy needs that the request lacks, or None."""
-    from litellm.proxy import proxy_server
-
     if not _route_requires_customer_headers(route, request):
         return None
-    team: Final = (
-        await get_team_object(
-            team_id=authenticated.team_id, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache
-        )
-        if authenticated.team_id is not None and authenticated.team_id != UI_TEAM_ID
-        else None
-    )
     return _missing_customer_header(
         _REQUEST_HEADERS_ADAPTER.validate_python(safe_get_request_headers(request=request)),
-        _required_customer_headers(
-            (
-                getattr(proxy_server, "general_settings", None),
-                _scope_metadata(team),
-                _scope_metadata(authenticated),
-            )
-        ),
+        await required_customer_header_names(authenticated, prisma_client, user_api_key_cache),
     )
 
 
@@ -1644,6 +1655,7 @@ async def common_checks(
                 llm_router=llm_router,
                 user_object=user_object,
                 key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+                teamless_caller=teamless_caller_auth(valid_token),
             )
 
     if end_user_object is not None and end_user_object.models:
@@ -3075,34 +3087,6 @@ async def get_team_membership(
     return _membership_from_shared_load(await asyncio.shield(task))
 
 
-def model_in_access_group(model: str, team_models: list[str] | None, llm_router: Router | None) -> bool:
-    from collections import defaultdict
-
-    if team_models is None:
-        return True
-    if model in team_models:
-        return True
-
-    access_groups: dict[str, list[str]] = defaultdict(list)
-    if llm_router:
-        access_groups = llm_router.registry().access_groups(model_name=model)
-
-    if len(access_groups) > 0:  # check if token contains any model access groups
-        for idx, m in enumerate(
-            team_models
-        ):  # loop token models, if any of them are an access group add the access group
-            if m in access_groups:
-                return True
-
-    # Filter out models that are access_groups
-    filtered_models: Final = [m for m in team_models if m not in access_groups]
-
-    if model in filtered_models:
-        return True
-
-    return False
-
-
 def _should_check_db(key: str, last_db_access_time: LimitedSizeOrderedDict, db_cache_expiry: int) -> bool:
     """
     Prevent calling db repeatedly for items that don't exist in the db.
@@ -3821,9 +3805,10 @@ async def _find_team(
     team_id: str, prisma_client: PrismaClient, *, use_writer: bool
 ) -> LiteLLM_TeamTableCachedObj | None:
     asked_at: Final = time.monotonic_ns()
-    stored: Final = await bounded_db_lookup(
-        _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=use_writer), name="team"
-    )
+    async with db_span("_get_team_db_check", "LiteLLM_TeamTable"):
+        stored: Final = await bounded_db_lookup(
+            _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=use_writer), name="team"
+        )
     if stored is not None:
         _remember_the_writer_has_team(team_id)
     elif use_writer:
@@ -4567,11 +4552,14 @@ async def load_key_object(
     ``DBLookupDeadlineExceeded`` instead of parking it. ``check_db_only`` reads the writer and leaves the cache
     as it is.
     """
-    found: Final = await bounded_db_lookup(
-        _fetch_key(hashed_token, prisma_client, proxy_logging_obj, use_writer=check_db_only or strict_cache_refill()),
-        name="key",
-        deadline_seconds=deadline_seconds,
-    )
+    async with db_span("get_key_object", "LiteLLM_VerificationToken"):
+        found: Final = await bounded_db_lookup(
+            _fetch_key(
+                hashed_token, prisma_client, proxy_logging_obj, use_writer=check_db_only or strict_cache_refill()
+            ),
+            name="key",
+            deadline_seconds=deadline_seconds,
+        )
     if found is None:
         return None
     key: Final = UserAPIKeyAuth.model_validate(
@@ -4675,10 +4663,11 @@ async def get_jwt_key_mapping_object(
 
     Returns the hashed token (str) if a matching active mapping is found, else None.
     """
-    return await bounded_db_lookup(
-        JWTKeyMappingRepository(prisma_client).mapped_token(jwt_claim_name, jwt_claim_value, jwt_issuer),
-        name="jwt_key_mapping",
-    )
+    async with db_span("get_jwt_key_mapping_object", "LiteLLM_JWTKeyMapping"):
+        return await bounded_db_lookup(
+            JWTKeyMappingRepository(prisma_client).mapped_token(jwt_claim_name, jwt_claim_value, jwt_issuer),
+            name="jwt_key_mapping",
+        )
 
 
 @log_db_metrics
@@ -5201,20 +5190,62 @@ def _resolve_all_team_model_sentinel_for_auth_check(
     return list(dict.fromkeys(non_sentinel_models + proxy_models))
 
 
+def teamless_caller_auth(valid_token: UserAPIKeyAuth | None) -> UserAPIKeyAuth | None:
+    if valid_token is None or valid_token.team_id is not None or is_proxy_admin(valid_token):
+        return None
+    return valid_token
+
+
+def _serves_callers_without_a_team(deployment: Mapping[str, object]) -> bool:
+    return team_may_use_deployment((as_str_mapping(deployment.get("model_info")) or {}).get("team_id"), None)
+
+
+def _a_window_holds_back_a_teamless_deployment(registry: RouterRegistry, model: str) -> bool:
+    deployments: Final = tuple(registry.deployments(model, source="all"))
+    open_now: Final = filter_reserved_deployments(deployments, None, datetime.now(timezone.utc)).deployments
+    return any(_serves_callers_without_a_team(deployment) and deployment not in open_now for deployment in deployments)
+
+
+def _routing_serves_teamless_caller(registry: RouterRegistry, model: str, caller: UserAPIKeyAuth) -> bool:
+    request: Final = MappingProxyType({"model": model, "metadata": MappingProxyType({"user_api_key_auth": caller})})
+    try:
+        routable: Final = registry.deployments(model, source="routable", request=request)
+    except litellm.BadRequestError:
+        return True
+    if not routable or any(map(_serves_callers_without_a_team, routable)):
+        return True
+    return _a_window_holds_back_a_teamless_deployment(registry, model)
+
+
+def _model_access_groups(
+    model: str,
+    llm_router: RegistryReader,
+    models: Sequence[str],
+    team_id: str | None,
+    teamless_caller: UserAPIKeyAuth | None,
+) -> Mapping[str, Sequence[str]]:
+    registry: Final = llm_router.registry()
+    access_groups: Final = registry.access_groups(model_name=model, team_id=team_id)
+    if teamless_caller is None or not any(m in access_groups for m in models):
+        return access_groups
+    if _routing_serves_teamless_caller(registry, model, teamless_caller):
+        return access_groups
+    return MappingProxyType({})
+
+
 def check_model_access_helper(
     model: str,
     llm_router: RegistryReader | None,
     models: list[str],
     team_model_aliases: dict[str, str] | None = None,
     team_id: str | None = None,
+    teamless_caller: UserAPIKeyAuth | None = None,
 ) -> bool:
-    ## check if model in allowed model names
-    from collections import defaultdict
-
-    access_groups: dict[str, list[str]] = defaultdict(list)
-
-    if llm_router:
-        access_groups = llm_router.registry().access_groups(model_name=model, team_id=team_id)
+    access_groups: Final[Mapping[str, Sequence[str]]] = (
+        _model_access_groups(model, llm_router, models, team_id, teamless_caller)
+        if llm_router
+        else MappingProxyType({})
+    )
 
     models = _resolve_all_team_model_sentinel_for_auth_check(
         models=models,
@@ -5288,6 +5319,7 @@ def _can_object_call_model(
     object_type: Literal["user", "customer", "team", "key", "org", "project", "agent"] = "user",
     fallback_depth: int = 0,
     team_aliases_grant_access: bool = True,
+    teamless_caller: UserAPIKeyAuth | None = None,
 ) -> Literal[True]:
     """
     Checks if token can call a given model
@@ -5319,6 +5351,7 @@ def _can_object_call_model(
                 object_type=object_type,
                 fallback_depth=fallback_depth + 1,
                 team_aliases_grant_access=team_aliases_grant_access,
+                teamless_caller=teamless_caller,
             )
         return True
 
@@ -5389,6 +5422,7 @@ def _can_object_call_model(
             models=models,
             team_model_aliases=team_aliases_in_scope if team_aliases_grant_access else None,
             team_id=team_id,
+            teamless_caller=teamless_caller,
         ):
             return True
     if any(
@@ -5472,6 +5506,7 @@ async def can_agent_call_model(
             team_id=valid_token.team_id,
             object_type="agent",
             key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+            teamless_caller=teamless_caller_auth(valid_token),
         )
     await _check_agent_access_group_model_access(model=model, valid_token=valid_token, llm_router=llm_router)
     await _check_agent_caller_model_access(
@@ -5543,6 +5578,7 @@ async def _check_agent_access_group_model_access(
             team_id=valid_token.team_id,
             object_type="agent",
             key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+            teamless_caller=teamless_caller_auth(valid_token),
         )
     return True
 
@@ -5599,6 +5635,7 @@ async def _check_agent_caller_model_access(
         llm_router=llm_router,
         user_object=caller_user,
         key_model_aliases=caller_key_model_aliases,
+        teamless_caller=teamless_caller_auth(caller_auth.model_copy(update={"user_role": caller_user.user_role})),
     )
 
 
@@ -5904,6 +5941,7 @@ async def can_key_call_model(
             key_model_aliases=key_model_aliases_for_auth_check(valid_token),
             object_type="key",
             team_aliases_grant_access=inherits_team_models,
+            teamless_caller=teamless_caller_auth(valid_token),
         )
     except ProxyException:
         # Fallback: check key's access_group_ids
@@ -5923,6 +5961,7 @@ async def can_key_call_model(
                     key_model_aliases=key_model_aliases_for_auth_check(valid_token),
                     object_type="key",
                     team_aliases_grant_access=inherits_team_models,
+                    teamless_caller=teamless_caller_auth(valid_token),
                 )
         raise
 
@@ -5979,7 +6018,9 @@ async def _can_key_call_resolved_model(
 
     check_customer_model_access(model=model, valid_token=valid_token, llm_router=llm_router)
     if valid_token.customer_hierarchy is not None:
-        check_customer_hierarchy_model_access(valid_token.customer_hierarchy, model, llm_router)
+        check_customer_hierarchy_model_access(
+            valid_token.customer_hierarchy, model, llm_router, teamless_caller=teamless_caller_auth(valid_token)
+        )
     if not _key_inherits_team_models(valid_token):
         await can_key_call_model(
             model=model,
@@ -6250,6 +6291,7 @@ async def key_access_group_grants_model(
             team_id=valid_token.team_id if valid_token else None,
             key_model_aliases=key_model_aliases,
             object_type="key",
+            teamless_caller=teamless_caller_auth(valid_token),
         )
         return True
     except ProxyException:
@@ -6302,6 +6344,7 @@ def _can_customer_scope_call_model(
             models=list(models),
             key_model_aliases=key_model_aliases,
             object_type="customer",
+            teamless_caller=teamless_caller_auth(valid_token),
         )
 
     for name in (model,) if isinstance(model, str) else model:
@@ -6363,6 +6406,7 @@ async def can_user_call_model(
     llm_router: Router | None,
     user_object: LiteLLM_UserTable | None,
     key_model_aliases: Mapping[str, str] | None = None,
+    teamless_caller: UserAPIKeyAuth | None = None,
 ) -> Literal[True]:
     from litellm.proxy.auth.resolvers.grants import (
         RestrictedModelGrant,
@@ -6405,6 +6449,7 @@ async def can_user_call_model(
                 models=list(models),
                 key_model_aliases=key_model_aliases,
                 object_type="user",
+                teamless_caller=teamless_caller,
             )
 
 

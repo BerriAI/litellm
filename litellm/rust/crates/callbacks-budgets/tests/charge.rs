@@ -363,7 +363,10 @@ async fn a_reserved_team_member_counter_whose_team_id_holds_a_colon_is_charged_o
     .await;
 
     assert!(outcome.error.is_none());
-    assert_eq!(snapshot(&store).get(member), Some(&2.0));
+    assert_eq!(
+        snapshot(&store).get("spend:team_member:alice:org:engineering"),
+        Some(&2.0)
+    );
 }
 
 #[tokio::test]

@@ -1,5 +1,4 @@
 import asyncio
-import itertools
 import json
 import logging
 import math
@@ -226,7 +225,9 @@ def _batched_documents() -> tuple[str, ...]:
 _RELEVANT_SCORES: Final = {5: 0.91, 40: 0.95, 65: 0.83}
 
 
-def _scoring_endpoint(captured: list[httpx.Request], documents: tuple[str, ...]) -> Callable[[httpx.Request], httpx.Response]:
+def _scoring_endpoint(
+    captured: list[httpx.Request], documents: tuple[str, ...]
+) -> Callable[[httpx.Request], httpx.Response]:
     scores_by_text: Final = {text: _RELEVANT_SCORES.get(index, 0.01) for index, text in enumerate(documents)}
 
     def score(request: httpx.Request) -> httpx.Response:
@@ -353,7 +354,6 @@ async def test_a_failed_batch_stops_the_async_batches_after_it() -> None:
     assert [len(json.loads(request.content)["texts"]) for request in captured] == [32]
 
 
-
 _SLOW_REPLY_SECONDS: Final = 1.05
 
 
@@ -415,21 +415,43 @@ async def test_each_async_batch_is_signed_after_the_previous_reply_so_slow_batch
     assert _signed_at(second) >= math.floor(replied_at[0]) > _signed_at(first)
     assert _verified_sigv4_scope(second) == "eu-west-1/sagemaker"
 
-_TIMED_REPLY_SECONDS: Final = 1.0
+
+_TIMED_REPLY_SECONDS: Final = 1000.0
 _TIMEOUT_FOR_BOTH_BATCHES: Final = _TIMED_REPLY_SECONDS * 4
 _TIMEOUT_FOR_ONE_BATCH: Final = _TIMED_REPLY_SECONDS / 2
+
+
+class _SkippableClock:
+    """The real monotonic clock plus whatever a test skipped, so a reply can take 1000 seconds without the test waiting."""
+
+    def __init__(self) -> None:
+        self._real: Final = time.monotonic
+        self._skipped = 0.0
+
+    def monotonic(self) -> float:
+        return self._real() + self._skipped
+
+    def skip(self, seconds: float) -> None:
+        self._skipped += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _SkippableClock:
+    skippable: Final = _SkippableClock()
+    monkeypatch.setattr(time, "monotonic", skippable.monotonic)
+    return skippable
 
 
 def _read_timeout(request: httpx.Request) -> float:
     return request.extensions["timeout"]["read"]
 
 
-def _sync_rerank_of_33_slow_documents(timeout: float, captured: list[httpx.Request]) -> None:
+def _sync_rerank_of_33_slow_documents(timeout: float, captured: list[httpx.Request], clock: _SkippableClock) -> None:
     documents: Final = _batched_documents()[:33]
     score: Final = _scoring_endpoint(captured, documents)
 
     def score_slowly(request: httpx.Request) -> httpx.Response:
-        time.sleep(_TIMED_REPLY_SECONDS)
+        clock.skip(_TIMED_REPLY_SECONDS)
         return score(request)
 
     litellm.rerank(
@@ -444,12 +466,14 @@ def _sync_rerank_of_33_slow_documents(timeout: float, captured: list[httpx.Reque
     )
 
 
-async def _async_rerank_of_33_slow_documents(timeout: float, captured: list[httpx.Request]) -> None:
+async def _async_rerank_of_33_slow_documents(
+    timeout: float, captured: list[httpx.Request], clock: _SkippableClock
+) -> None:
     documents: Final = _batched_documents()[:33]
     score: Final = _scoring_endpoint(captured, documents)
 
     async def score_slowly(request: httpx.Request) -> httpx.Response:
-        await asyncio.sleep(_TIMED_REPLY_SECONDS)
+        clock.skip(_TIMED_REPLY_SECONDS)
         return score(request)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(score_slowly)) as async_client:
@@ -465,30 +489,32 @@ async def _async_rerank_of_33_slow_documents(timeout: float, captured: list[http
         )
 
 
-def test_each_sync_batch_gets_only_the_time_left_of_the_timeout() -> None:
+def test_each_sync_batch_gets_only_the_time_left_of_the_timeout(clock: _SkippableClock) -> None:
     captured: Final[list[httpx.Request]] = []
 
-    _sync_rerank_of_33_slow_documents(_TIMEOUT_FOR_BOTH_BATCHES, captured)
+    _sync_rerank_of_33_slow_documents(_TIMEOUT_FOR_BOTH_BATCHES, captured, clock)
 
     first, second = captured
     assert _read_timeout(first) <= _TIMEOUT_FOR_BOTH_BATCHES
     assert _read_timeout(second) <= _TIMEOUT_FOR_BOTH_BATCHES - _TIMED_REPLY_SECONDS
 
 
-def test_a_sync_rerank_whose_timeout_runs_out_between_batches_answers_timeout_without_sending_the_rest() -> None:
+def test_a_sync_rerank_whose_timeout_runs_out_between_batches_answers_timeout_without_sending_the_rest(
+    clock: _SkippableClock,
+) -> None:
     captured: Final[list[httpx.Request]] = []
 
     with pytest.raises(litellm.Timeout):
-        _sync_rerank_of_33_slow_documents(_TIMEOUT_FOR_ONE_BATCH, captured)
+        _sync_rerank_of_33_slow_documents(_TIMEOUT_FOR_ONE_BATCH, captured, clock)
 
     assert len(captured) == 1
 
 
 @pytest.mark.asyncio
-async def test_each_async_batch_gets_only_the_time_left_of_the_timeout() -> None:
+async def test_each_async_batch_gets_only_the_time_left_of_the_timeout(clock: _SkippableClock) -> None:
     captured: Final[list[httpx.Request]] = []
 
-    await _async_rerank_of_33_slow_documents(_TIMEOUT_FOR_BOTH_BATCHES, captured)
+    await _async_rerank_of_33_slow_documents(_TIMEOUT_FOR_BOTH_BATCHES, captured, clock)
 
     first, second = captured
     assert _read_timeout(first) <= _TIMEOUT_FOR_BOTH_BATCHES
@@ -496,22 +522,33 @@ async def test_each_async_batch_gets_only_the_time_left_of_the_timeout() -> None
 
 
 @pytest.mark.asyncio
-async def test_an_async_rerank_whose_timeout_runs_out_between_batches_answers_timeout_without_sending_the_rest() -> None:
+async def test_an_async_rerank_whose_timeout_runs_out_between_batches_answers_timeout_without_sending_the_rest(
+    clock: _SkippableClock,
+) -> None:
     captured: Final[list[httpx.Request]] = []
 
     with pytest.raises(litellm.Timeout):
-        await _async_rerank_of_33_slow_documents(_TIMEOUT_FOR_ONE_BATCH, captured)
+        await _async_rerank_of_33_slow_documents(_TIMEOUT_FOR_ONE_BATCH, captured, clock)
 
     assert len(captured) == 1
 
 
-_CREDENTIAL_REFRESH_SECONDS: Final = 0.4
-_SLOW_CREDENTIAL_PROCESS: Final = f"""
+_REFRESH_GIVES_UP_AFTER_SECONDS: Final = 30
+_CREDENTIAL_PROCESS_HELD_BY_THE_EVENT_LOOP: Final = f"""
 import json
+import os
+import sys
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
-time.sleep({_CREDENTIAL_REFRESH_SECONDS})
+here = Path(__file__).parent
+(here / f"refreshing-{{os.getpid()}}").touch()
+gives_up_at = time.monotonic() + {_REFRESH_GIVES_UP_AFTER_SECONDS}
+while not (here / f"event_loop_ran-{{os.getpid()}}").exists():
+    if time.monotonic() > gives_up_at:
+        sys.exit("the event loop did not run while the credentials were refreshing")
+    time.sleep(0.01)
 print(json.dumps({{
     "Version": 1,
     "AccessKeyId": "{_ACCESS_KEY}",
@@ -522,14 +559,11 @@ print(json.dumps({{
 """
 
 
-async def _event_loop_tick() -> float:
-    started: Final = time.monotonic()
-    await asyncio.sleep(0.01)
-    return time.monotonic() - started
-
-
-async def _longest_event_loop_stall(task: "asyncio.Future[object]") -> float:
-    return max([await _event_loop_tick() for _ in itertools.takewhile(lambda _: not task.done(), itertools.count())])
+async def _let_every_refresh_finish_from_the_event_loop(directory: Path, rerank: "asyncio.Future[object]") -> None:
+    while not rerank.done():
+        for refreshing in directory.glob("refreshing-*"):
+            (directory / refreshing.name.replace("refreshing", "event_loop_ran")).touch()
+        await asyncio.sleep(0.01)
 
 
 @pytest.mark.asyncio
@@ -537,7 +571,7 @@ async def test_async_rerank_signs_off_the_event_loop_so_a_slow_credential_refres
     tmp_path: Path,
 ) -> None:
     credential_process: Final = tmp_path / "slow_credentials.py"
-    credential_process.write_text(_SLOW_CREDENTIAL_PROCESS)
+    credential_process.write_text(_CREDENTIAL_PROCESS_HELD_BY_THE_EVENT_LOOP)
     (tmp_path / "config").write_text(
         f"[profile slow-refresh]\ncredential_process = {sys.executable} {credential_process}\n"
     )
@@ -563,13 +597,12 @@ async def test_async_rerank_signs_off_the_event_loop_so_a_slow_credential_refres
             client=AsyncHTTPHandler(client=async_client),
         )
     )
-    longest_stall: Final = await _longest_event_loop_stall(rerank)
+    await _let_every_refresh_finish_from_the_event_loop(tmp_path, rerank)
     await rerank
     await async_client.aclose()
 
     _, request = captured
     assert _verified_sigv4_scope(request) == "eu-west-1/sagemaker"
-    assert longest_stall < _CREDENTIAL_REFRESH_SECONDS / 2
 
 
 def test_tei_options_the_caller_sets_reach_every_batch() -> None:
@@ -623,7 +656,9 @@ def test_a_request_tei_would_reject_answers_400_without_calling_the_endpoint(
 
 def test_sagemaker_base_url_replaces_the_regional_url() -> None:
     captured: Final[list[httpx.Request]] = []
-    private_url: Final = "https://vpce-0abc.runtime.sagemaker.eu-west-1.vpce.amazonaws.com/endpoints/bge-reranker/invocations"
+    private_url: Final = (
+        "https://vpce-0abc.runtime.sagemaker.eu-west-1.vpce.amazonaws.com/endpoints/bge-reranker/invocations"
+    )
 
     litellm.rerank(
         model="sagemaker/bge-reranker",
@@ -643,7 +678,9 @@ def test_sagemaker_base_url_replaces_the_regional_url() -> None:
 
 def test_sagemaker_base_url_wins_over_api_base_like_sagemaker_chat() -> None:
     captured: Final[list[httpx.Request]] = []
-    private_url: Final = "https://vpce-0abc.runtime.sagemaker.eu-west-1.vpce.amazonaws.com/endpoints/bge-reranker/invocations"
+    private_url: Final = (
+        "https://vpce-0abc.runtime.sagemaker.eu-west-1.vpce.amazonaws.com/endpoints/bge-reranker/invocations"
+    )
 
     litellm.rerank(
         model="sagemaker/bge-reranker",
@@ -702,9 +739,7 @@ def test_a_reply_that_is_not_a_tei_rerank_list_answers_502_bad_gateway(reply: ob
             aws_region_name="eu-west-1",
             aws_access_key_id=_ACCESS_KEY,
             aws_secret_access_key=_SECRET_KEY,
-            client=HTTPHandler(
-                client=httpx.Client(transport=_endpoint([], lambda: httpx.Response(200, json=reply)))
-            ),
+            client=HTTPHandler(client=httpx.Client(transport=_endpoint([], lambda: httpx.Response(200, json=reply)))),
         )
 
     assert raised.value.status_code == 502

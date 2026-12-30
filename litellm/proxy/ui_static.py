@@ -35,7 +35,13 @@ from litellm._logging import verbose_proxy_logger
 from litellm.proxy.middleware.security_headers_middleware import SecurityHeadersMiddleware
 from litellm.types.proxy.discovery_endpoints.ui_discovery_endpoints import LITELLM_UI_CONFIG_PATH, UI_CONFIG_PATH
 
-_PACKAGED_UI_PATH: Final = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_experimental", "out")
+
+def _packaged_ui_path(proxy_directory: str) -> str:
+    installed: Final = os.path.join(proxy_directory, "_ui")
+    return installed if os.path.isdir(installed) else os.path.join(proxy_directory, "_experimental", "out")
+
+
+_PACKAGED_UI_PATH: Final = _packaged_ui_path(os.path.dirname(os.path.abspath(__file__)))
 _ASSET_PREFIX: Final = "/litellm-asset-prefix"
 _CONTROL_PLANE_UI_MARKER: Final = "litellm-control-plane-ui.txt"
 _REWRITABLE_ASSETS: Final = (".html", ".js", ".mjs", ".css", ".json", ".map", ".txt", ".svg", ".webmanifest")
