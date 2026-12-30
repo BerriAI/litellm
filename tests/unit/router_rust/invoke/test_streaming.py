@@ -11,12 +11,11 @@ import socket
 import sys
 import threading
 import time
-import types
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Iterator, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
-from types import MappingProxyType, SimpleNamespace
+from types import FrameType, MappingProxyType, SimpleNamespace
 from typing import Final, cast
 
 import anyio
@@ -58,7 +57,11 @@ from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator as AnthropicStreamIterator
 from litellm.llms.anthropic.messages.native import handler as python_messages
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
-from litellm.llms.custom_httpx.first_output_deadline import first_output_deadline_hooks, first_output_miss_or
+from litellm.llms.custom_httpx.first_output_deadline import (
+    FirstOutputDue,
+    first_output_deadline_hooks,
+    first_output_miss_or,
+)
 from litellm.llms.custom_httpx.sse_lines import iter_sse_lines
 from litellm.llms.custom_httpx.stream_close import (
     AsyncStreamThatClosesItsResponse,
@@ -1659,10 +1662,19 @@ def test_a_ctrl_c_that_does_not_wake_a_waiting_sync_chat_stream_still_shuts_down
         assert closed_while_silent.get_nowait(), "the stream ignores Ctrl+C while its upstream is silent"
 
 
+@dataclass(frozen=True, kw_only=True)
+class _DueOnceReading(FirstOutputDue):
+    reading: threading.Event
+
+    @property
+    def at(self) -> float:
+        return 0.0 if self.reading.is_set() else time.monotonic() + 5
+
+
 def test_a_sync_chat_stream_interrupted_as_its_first_output_deadline_passes_shuts_down_its_silent_connection(
     stream_attempt: StreamAttempt,
 ) -> None:
-    def interrupt_as_the_read_is_given_up(frame: types.FrameType, event: str, _arg: object) -> None:
+    def interrupt_as_the_read_is_given_up(frame: FrameType, event: str, _arg: object) -> None:
         if event == "call" and frame.f_code is concurrent.futures.Future.cancel.__code__:
             sys.setprofile(None)
             signal.raise_signal(signal.SIGINT)
@@ -1671,10 +1683,14 @@ def test_a_sync_chat_stream_interrupted_as_its_first_output_deadline_passes_shut
     with upstream, connection:
         body: Final = _ConnectionBody(connection)
         stream: Final = _cached_chat_stream(_openai_sdk_stream(_response_over(body, connection)))
+        missed: Final = _deadline_in(stream_attempt, 3600).due.missed
+        deadline: Final = SyncFirstOutputDeadline(
+            seconds=3600, due=_DueOnceReading(seconds=3600, missed=missed, reading=body.reading)
+        )
         sys.setprofile(interrupt_as_the_read_is_given_up)
         try:
             with pytest.raises(KeyboardInterrupt):
-                open_attempt_stream_sync(_chat_attempt(stream_attempt), stream, _deadline_in(stream_attempt, 1))
+                open_attempt_stream_sync(_chat_attempt(stream_attempt), stream, deadline)
         finally:
             sys.setprofile(None)
         readable, _, _ = select.select([upstream], [], [], 30)
