@@ -11902,6 +11902,27 @@ def test_a_refused_tool_loop_pays_the_fixed_margin_once(monkeypatch: pytest.Monk
     )
 
 
+@pytest.mark.parametrize("margin,fee", [({"fixed_amount": 0.5}, 0.5), ({"percentage": 0.1}, 0.0), ({}, 0.0)])
+def test_a_refused_tool_loop_with_stated_costs_pays_the_fixed_margin_once(
+    monkeypatch: pytest.MonkeyPatch, margin: dict[str, float], fee: float
+) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    monkeypatch.setattr(litellm, "cost_margin_config", {"edenai": margin} if margin else {})
+    now: Final = datetime.datetime.now()
+    reply: Final = _upstream_messages_reply({"input_tokens": 11, "output_tokens": 2})
+    logging_obj: Final = _logging_obj_answered_by(reply, False, "edenai")
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    for charge in (0.02, 0.04, 0.03):
+        logging_obj.record_upstream_charge(charge)
+        _schedule_async_success_logging(logging_obj, reply, now, now, False)
+        logging_obj.record_tool_loop_reply(reply)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx([0.02 + fee, 0.04, 0.03])
+
+
 def test_a_refused_tool_loop_prices_each_reply_a_provider_without_a_stated_cost_sent() -> None:
     from litellm.utils import _schedule_async_success_logging
 

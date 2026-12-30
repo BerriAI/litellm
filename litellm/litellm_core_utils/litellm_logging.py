@@ -95,6 +95,7 @@ from litellm.cost.shared.model_resolution import (
     pricing_entry_for_cost_calc,
     select_model_name_for_cost_calc,
 )
+from litellm.cost.shared.pricing_bridge import adjusted_cost
 from litellm.cost.shared.ptu import additional_headers_of, call_is_covered_by_ptu, deployment_model_info
 from litellm.cost.shared.response_costs import billed_flat_cost, provider_stated_cost_is_overridden
 from litellm.cost.shared.response_usage import decisions_usage, get_usage_object, served_service_tier
@@ -4483,7 +4484,11 @@ class Logging(LiteLLMLoggingBaseClass):
         if discarded.upstream_charge and not self._stated_cost_is_overridden(
             self.custom_pricing_for(discarded.response), self.get_router_model_id()
         ):
-            return _DiscardedRound(usage or Usage(), discarded.upstream_charge, 0.0)
+            provider: Final = self._model_call_details_view.get("custom_llm_provider")
+            fee: Final = adjusted_cost(
+                0.0, provider if isinstance(provider, str) else None, self.model
+            ).margin_fixed_amount
+            return _DiscardedRound(usage or Usage(), discarded.upstream_charge + fee, fee)
         if usage is None:
             return None
         self._route_priced_cost = discarded.route_cost
