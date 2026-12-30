@@ -67,7 +67,6 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import ManagementEndpointLoggingPayload, ProxyException, SpanAttributes
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.services import ServiceLoggerPayload, ServiceTypes
-from litellm.types.utils import ModelResponse
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from litellm.constants import (
     FAILED_PROMPT_TOKEN_ESTIMATE_KEY,
@@ -8284,6 +8283,7 @@ class TestOpentelemetryUnitTests:
         }
 
     def test_chat_response_tool_calls_are_recorded_per_call_on_the_span(self):
+        from litellm.types.utils import ModelResponse
 
         response: Final = ModelResponse(
             id="chatcmpl-tools",
