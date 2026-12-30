@@ -782,8 +782,11 @@ class LiteLLMExecutedBatchRunner:
         return None
 
     async def _check_access(self, run: _BatchRun, row: Mapping[str, object]) -> None:
-        caller: Final = await with_current_object_permissions(run.user_api_key_dict)
-        if names_vector_stores(row):
+        names_stores: Final = names_vector_stores(row)
+        caller: Final = (
+            await with_current_object_permissions(run.user_api_key_dict) if names_stores else run.user_api_key_dict
+        )
+        if names_stores:
             await vector_store_access_check_for_request(row, caller)
         await refuse_s3_media_the_key_may_not_read(row, caller, self.general_settings, self.managed_files)
         if run.endpoint == "/v1/responses":

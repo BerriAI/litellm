@@ -32,6 +32,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.auth_checks import delete_cache_key_object, delete_cache_team_object
 from litellm.proxy.batches_endpoints import litellm_executed_batches
 from litellm.proxy.batches_endpoints.litellm_executed_batches import (
     BatchEndpoint,
@@ -1739,6 +1740,41 @@ async def test_a_store_removed_from_the_key_grant_mid_batch_is_refused_from_the_
     harness.router.acompletion.assert_awaited_once()
 
 
+async def test_a_key_given_its_first_allowlist_mid_batch_is_refused_from_the_next_row_on(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    token: Final = "hashed-batch-key"
+    rust_auth_stores.key.rows[token] = {"token": token}
+    cache: Final = UserApiKeyCache()
+    harness: Final = make_runner(
+        content=jsonl(
+            row_for(CHAT_ENDPOINT, "first", vector_store_ids=["vs_granted"]),
+            row_for(CHAT_ENDPOINT, "second", vector_store_ids=["vs_granted"]),
+        ),
+        concurrency=1,
+        user=UserAPIKeyAuth(token=token, user_id="user-1"),
+    )
+
+    async def answer_while_an_admin_gives_the_key_its_first_allowlist(**_: object) -> ModelResponse:
+        rust_auth_stores.object_permission.seed("key-permission", key_grant("vs_other"))
+        rust_auth_stores.key.rows[token] = {"token": token, "object_permission_id": "key-permission"}
+        await delete_cache_key_object(token, cache, None)
+        return chat_response("first")
+
+    harness.router.acompletion.side_effect = answer_while_an_admin_gives_the_key_its_first_allowlist
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", cache),
+    ):
+        _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=1, total=2)
+    second: Final = row_response(harness, "second")
+    assert isinstance(second, dict)
+    assert (second["status_code"], second["body"]["error"]["type"]) == (401, "key_vector_store_access_denied")
+    harness.router.acompletion.assert_awaited_once()
+
+
 def team_grant(*vector_stores: str) -> LiteLLM_ObjectPermissionTable:
     return LiteLLM_ObjectPermissionTable(object_permission_id="team-permission", vector_stores=list(vector_stores))
 
@@ -1790,6 +1826,42 @@ async def test_another_teams_store_removed_from_the_team_grant_mid_batch_is_refu
         forbidden("Access denied: You do not have permission to access this vector store"),
     )
     harness.router.aresponses.assert_awaited_once()
+
+
+async def test_a_team_given_its_first_grant_mid_batch_reaches_the_store_it_lists_from_the_next_row_on(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    rust_auth_stores.team.rows["team-1"] = {"team_id": "team-1"}
+    cache: Final = UserApiKeyCache()
+    harness: Final = make_runner(
+        content=jsonl(
+            row_for("/v1/responses", "first"),
+            row_for("/v1/responses", "second", tools=file_search("vs_team_b")),
+        ),
+        concurrency=1,
+        user=UserAPIKeyAuth(api_key="sk-batch-key", user_id="user-1", team_id="team-1"),
+    )
+    reply: Final = harness.router.aresponses.return_value
+
+    async def answer_while_an_admin_grants_the_team_another_teams_store(**_: object) -> ModelResponse:
+        rust_auth_stores.object_permission.seed("team-permission", team_grant("vs_team_b"))
+        rust_auth_stores.team.rows["team-1"] = {"team_id": "team-1", "object_permission_id": "team-permission"}
+        await delete_cache_team_object("team-1", None, cache, None)
+        return reply
+
+    harness.router.aresponses.side_effect = answer_while_an_admin_grants_the_team_another_teams_store
+    registry: Final = VectorStoreRegistry(
+        [{"vector_store_id": "vs_team_b", "custom_llm_provider": "openai", "team_id": "team-b"}]
+    )
+    with (
+        patch.object(litellm, "vector_store_registry", registry),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", cache),
+    ):
+        _, finished = await harness.create_and_finish("/v1/responses")
+
+    assert finished.request_counts == BatchRequestCounts(completed=2, failed=0, total=2)
+    assert harness.router.aresponses.await_count == 2
 
 
 async def test_a_key_grant_the_database_does_not_answer_for_keeps_the_grant_the_batch_was_created_with(
