@@ -98,6 +98,7 @@ const OVERRIDE_PARAMS: &[&str] = &[
     "allow_legacy_cloud_file_ids",
     "sagemaker_base_url",
     "deployment_url",
+    "gigachat_auth_url",
     "nvcf_function_id",
     "use_ssl",
     "riva_offline",
@@ -289,6 +290,7 @@ mod tests {
 
     #[rstest]
     #[case::own("api_base", true)]
+    #[case::gigachat_token_url("gigachat_auth_url", true)]
     #[case::callback("langfuse_host", true)]
     #[case::blocked_callback("gcs_bucket_name", true)]
     #[case::extra_observability("wandb_api_key", true)]

@@ -171,6 +171,19 @@ def _ran_on_a_model_that_binds_thinking_blocks(spend_log: Mapping[str, object]) 
     )
 
 
+def _ran_on_a_route_reading_a_whole_tool_turn_as_one_with_a_remote_mcp_step(spend_log: Mapping[str, object]) -> bool:
+    from litellm.responses.litellm_completion_transformation.transformation import (
+        target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step,
+    )
+
+    fields: Final = as_str_mapping(spend_log) or {}
+    model: Final = fields.get("model")
+    provider: Final = fields.get("custom_llm_provider")
+    return target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step(
+        model if isinstance(model, str) else "", provider if isinstance(provider, str) else None
+    )
+
+
 def _with_only_the_newest_thinking_block(message: Message) -> Message:
     """Claude rejects thinking blocks resent side by side once the remote MCP step between them is gone."""
     blocks: Final = as_object_list(getattr(message, "thinking_blocks", None)) or ()
@@ -1157,6 +1170,10 @@ class ResponsesSessionHandler:
                 keep_tool_references=keep_tool_references,
                 request_has_remote_mcp=offered_remote_mcp,
                 target_binds_thinking_blocks=ran_on_a_model_that_binds_thinking_blocks,
+                target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step=(
+                    ran_on_a_model_that_binds_thinking_blocks
+                    and _ran_on_a_route_reading_a_whole_tool_turn_as_one_with_a_remote_mcp_step(spend_log)
+                ),
             )
             input_before_blank_tail: Final = without_blank_user_tail(stored_input)
             inference_continues_the_blank_tail: Final = empty_user_turn_text == "" and len(
