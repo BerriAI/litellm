@@ -929,9 +929,17 @@ def test_json_formatter_redacts_non_string_extra_values(extra):
         ("connecting to host 127.0.0.1", "127.0.0.1"),
         ("connecting to db-primary.internal", "db-primary.internal"),
         ("connecting to redis.corp", "redis.corp"),
+        ("Retrying...redis.internal:6379", "redis.internal"),
+        ("svc_db.internal refused the connection", "db.internal"),
+        ("connecting to 10.0.0.1.db.internal", "db.internal"),
+        ("connecting to v2.10.0.0.1-proxy", "10.0.0.1"),
     ),
 )
-def test_redact_internal_details_catches_paths_and_hostnames(text, leaked):
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+def test_redact_internal_details_catches_paths_and_hostnames(
+    monkeypatch: pytest.MonkeyPatch, native: bool, text, leaked
+):
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
     result = redact_internal_details(text)
     assert leaked not in result, f"{leaked!r} was not redacted"
     assert "REDACTED" in result
@@ -947,6 +955,28 @@ def test_redact_internal_details_leaves_public_hostnames_and_routes_alone():
     )
     for text in safe_strings:
         assert redact_internal_details(text) == text
+
+
+def _internal_redaction_cost(text: str) -> float:
+    def once() -> float:
+        started = time.perf_counter()
+        redact_internal_details(text)
+        return time.perf_counter() - started
+
+    return min(once() for _ in range(3))
+
+
+@pytest.mark.parametrize("piece", ("a.", "a-"), ids=("dotted", "hyphenated"))
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+def test_redact_internal_details_stays_linear_on_a_long_run_of_name_pieces(
+    monkeypatch: pytest.MonkeyPatch, native: bool, piece: str
+) -> None:
+    """Client errors echo caller text through this pass, so an 8x longer run of hostname pieces must
+    not cost anywhere near 64x more. The pattern this replaced cost 0.13 s at 2 KB and 5.7 s at 16 KB."""
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+    growth: Final = _internal_redaction_cost(piece * 8 * 1024) / _internal_redaction_cost(piece * 1024)
+
+    assert growth < 24.0, f"cost grew {growth:.1f}x for 8x the run length"
 
 
 def test_redact_internal_details_layers_on_top_of_credential_redaction():
