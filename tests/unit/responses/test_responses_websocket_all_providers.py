@@ -405,6 +405,50 @@ class TestManagedWebSocketHandlerIntegration:
         ]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("refused_before_the_provider", [True, False], ids=["guardrail-refusal", "provider-error"])
+    async def test_managed_socket_bills_a_turn_a_guardrail_refuses_inside_its_call_as_its_own_failed_request(
+        self, monkeypatch, refused_before_the_provider: bool
+    ):
+        import json
+        from unittest.mock import AsyncMock, MagicMock
+
+        import litellm
+        from litellm.constants import PROXY_REJECTED_BEFORE_ROUTING_KEY
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.responses.streaming_iterator import GuardedResponsesWsFrame, ManagedResponsesWebSocketHandler
+
+        failure: Final = ValueError("Violated guardrail policy")
+        if refused_before_the_provider:
+            setattr(failure, PROXY_REJECTED_BEFORE_ROUTING_KEY, True)
+        bill_refusal: Final = AsyncMock()
+
+        async def guard(frame: str) -> GuardedResponsesWsFrame:
+            return GuardedResponsesWsFrame(frame=frame, bill_refusal=bill_refusal)
+
+        monkeypatch.setattr(litellm, "aresponses", AsyncMock(side_effect=failure))
+        websocket: Final = MagicMock()
+        websocket.send_text = AsyncMock()
+        handler: Final = ManagedResponsesWebSocketHandler(
+            websocket=websocket,
+            model="anthropic/claude-sonnet-5-6",
+            logging_obj=Logging(
+                model="anthropic/claude-sonnet-5-6",
+                messages=[],
+                stream=True,
+                call_type="aresponses",
+                start_time=0,
+                litellm_call_id="test-id",
+                function_id="test-func",
+            ),
+            frame_guard=guard,
+        )
+
+        await handler._process_response_create(json.dumps({"type": "response.create", "input": "hi"}))
+
+        assert json.loads(websocket.send_text.await_args_list[-1].args[0])["type"] == "error"
+        assert bill_refusal.await_args_list == ([((failure,),)] if refused_before_the_provider else [])
+
+    @pytest.mark.asyncio
     async def test_managed_socket_reports_a_turn_s_client_error_with_its_openai_type_code_and_param(self, monkeypatch):
         import json
         from unittest.mock import AsyncMock, MagicMock

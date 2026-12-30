@@ -3513,34 +3513,19 @@ class TestResponsesWSFirstFrameModelAuth:
         assert turn_endings == ("response.completed", "response.completed")
         assert [json.loads(call.request.content)["model"] for call in backup.calls] == ["claude-haiku-5-5"] * 3
 
-    @pytest.mark.parametrize(
-        ("on_disallowed_action", "turn_ending"), [("block", "error"), ("rewrite", "response.completed")]
-    )
-    def test_managed_websocket_turn_naming_a_code_execution_deny_guardrail_never_runs_code_interpreter_on_claude(
-        self, monkeypatch: pytest.MonkeyPatch, on_disallowed_action: Literal["block", "rewrite"], turn_ending: str
-    ) -> None:
-        from litellm.proxy.guardrails.guardrail_hooks.tool_permission import ToolPermissionGuardrail
-
+    def _code_interpreter_turn_on_claude(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        guardrail: CustomGuardrail,
+        selection: Mapping[str, object],
+    ) -> tuple[Mapping[str, object], tuple[str, ...], int]:
         _serve_managed_fallback(
             monkeypatch,
             UserAPIKeyAuth(api_key="hashed-fixture-key"),
             ("managed-group", "anthropic/claude-sonnet-5-6"),
             ("managed-backup", "anthropic/claude-sonnet-5-6"),
         )
-        monkeypatch.setattr(
-            litellm,
-            "callbacks",
-            [
-                ToolPermissionGuardrail(
-                    guardrail_name="deny-code",
-                    rules=[{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}],
-                    default_action="allow",
-                    on_disallowed_action=on_disallowed_action,
-                    event_hook=GuardrailEventHooks.pre_call,
-                    default_on=False,
-                )
-            ],
-        )
+        monkeypatch.setattr(litellm, "callbacks", [guardrail])
         ProxyLogging._callback_capabilities_cache.clear()
         try:
             with respx.mock(assert_all_called=False) as transport:
@@ -3551,22 +3536,96 @@ class TestResponsesWSFirstFrameModelAuth:
                             "type": "response.create",
                             "model": "managed-group",
                             "input": "Add 2 and 2 with python.",
-                            "guardrails": ["deny-code"],
                             "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+                            **selection,
                         }
                     )
                     ending: Final = next(
-                        kind for kind in iter(lambda: websocket.receive_json()["type"], None) if kind in _TURN_ENDINGS
+                        event
+                        for event in iter(websocket.receive_json, None)
+                        if isinstance(event, dict) and event.get("type") in _TURN_ENDINGS
                     )
         finally:
             ProxyLogging._callback_capabilities_cache.clear()
-        sent_tool_types: Final = [
+        sent_tool_types: Final = tuple(
             tool["type"] for call in claude.calls for tool in json.loads(call.request.content).get("tools", [])
-        ]
+        )
+        return ending, sent_tool_types, claude.call_count
 
-        assert ending == turn_ending
+    @staticmethod
+    def _deny_code_guardrail(on_disallowed_action: Literal["block", "rewrite"]) -> CustomGuardrail:
+        from litellm.proxy.guardrails.guardrail_hooks.tool_permission import ToolPermissionGuardrail
+
+        return ToolPermissionGuardrail(
+            guardrail_name="deny-code",
+            rules=[{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}],
+            default_action="allow",
+            on_disallowed_action=on_disallowed_action,
+            event_hook=GuardrailEventHooks.pre_call,
+            default_on=False,
+        )
+
+    @pytest.mark.parametrize(
+        ("on_disallowed_action", "turn_ending"), [("block", "error"), ("rewrite", "response.completed")]
+    )
+    @pytest.mark.parametrize(
+        "selection",
+        [
+            {"guardrails": ["deny-code"]},
+            {"metadata": {"guardrails": ["deny-code"]}},
+            {"guardrails": ["deny-code"], "metadata": {"tag": "kept"}},
+        ],
+        ids=["guardrails", "metadata-guardrails", "guardrails-beside-metadata"],
+    )
+    def test_managed_websocket_turn_naming_a_code_execution_deny_guardrail_never_runs_code_interpreter_on_claude(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        on_disallowed_action: Literal["block", "rewrite"],
+        turn_ending: str,
+        selection: Mapping[str, object],
+    ) -> None:
+        ending, sent_tool_types, claude_calls = self._code_interpreter_turn_on_claude(
+            monkeypatch, self._deny_code_guardrail(on_disallowed_action), selection
+        )
+
+        assert ending["type"] == turn_ending
         assert not any(tool_type.startswith("code_execution") for tool_type in sent_tool_types)
-        assert claude.call_count == (0 if on_disallowed_action == "block" else 1)
+        assert claude_calls == (0 if on_disallowed_action == "block" else 1)
+
+    def test_managed_websocket_turn_whose_policy_replaces_the_reply_answers_the_policy_message_as_a_400(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy.policy_engine.policy_registry import get_policy_registry
+        from litellm.types.proxy.policy_engine import GuardrailPipeline, PipelineStep, Policy, PolicyGuardrails
+
+        policy_registry: Final = get_policy_registry()
+        monkeypatch.setattr(policy_registry, "_policies", {})
+        monkeypatch.setattr(policy_registry, "_policies_by_id", {})
+        monkeypatch.setattr(policy_registry, "_initialized", False)
+        policy_registry.add_policy(
+            "code-review",
+            Policy(
+                guardrails=PolicyGuardrails(add=["deny-code"]),
+                pipeline=GuardrailPipeline(
+                    mode="pre_call",
+                    steps=[
+                        PipelineStep(
+                            guardrail="deny-code",
+                            on_fail="modify_response",
+                            modify_response_message="Code runs need a review first",
+                        )
+                    ],
+                ),
+            ),
+        )
+
+        ending, sent_tool_types, claude_calls = self._code_interpreter_turn_on_claude(
+            monkeypatch, self._deny_code_guardrail("block"), {"policies": ["code-review"]}
+        )
+
+        assert (ending["type"], ending.get("status")) == ("error", 400)
+        assert "Code runs need a review first" in json.dumps(ending)
+        assert (sent_tool_types, claude_calls) == ((), 0)
 
     @pytest.mark.parametrize(
         ("caller", "other_model"),
