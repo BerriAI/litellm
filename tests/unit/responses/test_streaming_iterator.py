@@ -2647,6 +2647,39 @@ async def test_stream_past_its_max_duration_stops_reading_what_the_upstream_send
     assert response.is_closed
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", (False, True))
+async def test_stream_ends_at_a_done_marker_after_the_terminal_event_while_the_upstream_holds_the_body_open(
+    is_async: bool,
+) -> None:
+    def frames() -> Iterator[bytes]:
+        yield _terminal_frame("in_progress", 16)
+        yield _terminal_frame("completed", 16)
+        yield _DONE_MARKER
+        pytest.fail("The stream kept reading the upstream after its [DONE] marker")
+
+    async def async_frames() -> AsyncIterator[bytes]:
+        for chunk in frames():
+            yield chunk
+
+    response: Final = httpx.Response(200, content=async_frames() if is_async else frames())
+    iterator_type: Final = ResponsesAPIStreamingIterator if is_async else SyncResponsesAPIStreamingIterator
+    stream: Final = iterator_type(
+        response=response,
+        model="test-model",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=_openai_logging_obj(),
+        custom_llm_provider="openai",
+    )
+
+    async def read() -> ResponsesAPIStreamingResponse | None:
+        return await anext(stream, None) if isinstance(stream, ResponsesAPIStreamingIterator) else next(stream, None)
+
+    assert isinstance(await read(), ResponseCreatedEvent)
+    assert isinstance(await read(), ResponseCompletedEvent)
+    assert await read() is None
+
+
 class _KeepAliveSseUpstream:
     def __init__(self, body: bytes) -> None:
         self._body: Final = body

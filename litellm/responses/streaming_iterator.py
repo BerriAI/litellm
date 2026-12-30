@@ -504,10 +504,6 @@ class UsageEstimator(Protocol):
 _RESPONSES_CALL_TYPES: Final = frozenset((CallTypes.responses.value, CallTypes.aresponses.value))
 
 
-def _carries_an_event(sse: ServerSentEvent) -> bool:
-    return sse.data not in ("", STREAM_SSE_DONE_STRING)
-
-
 class BaseResponsesAPIStreamingIterator:
     """
     Base class for streaming iterators that process responses from the Responses API.
@@ -1735,13 +1731,16 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             raise e
 
     async def _drop_events_after_the_terminal_event(self) -> None:
-        dropped: Final = sum([1 async for sse in self._upstream_events_left() if _carries_an_event(sse)])
+        dropped: Final = sum([1 async for sse in self._upstream_events_left() if sse.data])
         self.finished = True
         self._warn_about_events_after_the_terminal_event(dropped)
-        await self._close_upstream()
+        if self._past_max_streaming_duration():
+            await self._close_upstream()
 
     async def _upstream_events_left(self) -> AsyncIterator[ServerSentEvent]:
         while not self._past_max_streaming_duration() and (sse := await self._read_upstream_event()) is not None:
+            if sse.data == STREAM_SSE_DONE_STRING:
+                return
             yield sse
 
     def _handle_logging_completed_response(self):
@@ -1852,13 +1851,16 @@ class SyncResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             raise e
 
     def _drop_events_after_the_terminal_event(self) -> None:
-        dropped: Final = sum(1 for sse in self._upstream_events_left() if _carries_an_event(sse))
+        dropped: Final = sum(1 for sse in self._upstream_events_left() if sse.data)
         self.finished = True
         self._warn_about_events_after_the_terminal_event(dropped)
-        self.close()
+        if self._past_max_streaming_duration():
+            self.close()
 
     def _upstream_events_left(self) -> Iterator[ServerSentEvent]:
         while not self._past_max_streaming_duration() and (sse := next(self.stream_iterator, None)) is not None:
+            if sse.data == STREAM_SSE_DONE_STRING:
+                return
             yield sse
 
     def _handle_logging_completed_response(self):
