@@ -705,14 +705,21 @@ def hosted_tool_call_texts(item: object) -> tuple[str, ...]:
     return tuple(str(hosted_tool_call_value_at(item, path)) for path in hosted_tool_call_text_paths(item))
 
 
+_PAST_THE_LAST_ENTRY: Final = object()
+
+
 def hosted_tool_call_value_at(item: object, path: HostedToolTextPath) -> object:
-    if not path:
-        return item
-    key: Final = path[0]
+    found: Final = reduce(_value_under, path, item)
+    return None if found is _PAST_THE_LAST_ENTRY else found
+
+
+def _value_under(value: object, key: str | int) -> object:
+    if value is _PAST_THE_LAST_ENTRY:
+        return value
     if isinstance(key, str):
-        return hosted_tool_call_value_at(message_field(item, key), path[1:])
-    entries: Final = parts_of(item)
-    return hosted_tool_call_value_at(entries[key], path[1:]) if key < len(entries) else None
+        return message_field(value, key)
+    entries: Final = parts_of(value)
+    return entries[key] if key < len(entries) else _PAST_THE_LAST_ENTRY
 
 
 def with_hosted_tool_call_texts(item: Mapping[str, object], texts: Sequence[str]) -> Mapping[str, object] | None:
@@ -739,11 +746,20 @@ def _listed_text_paths(item: object, list_field: str, text_field: str) -> tuple[
 
 
 def _with_value_at(value: object, path: HostedToolTextPath, new_value: str) -> object:
-    if not path:
-        return new_value
-    key: Final = path[0]
+    containers: Final = tuple(reduce(_child_to_rewrite, path[:depth], value) for depth in range(len(path)))
+    return reduce(
+        lambda rewritten, step: _with_child(step[0], step[1], rewritten),
+        reversed(tuple(zip(containers, path))),
+        new_value,
+    )
+
+
+def _child_to_rewrite(value: object, key: str | int) -> object:
+    return (_fields(value) or {}).get(key) if isinstance(key, str) else parts_of(value)[key]
+
+
+def _with_child(container: object, key: str | int, child: object) -> object:
     if isinstance(key, str):
-        fields: Final = _fields(value) or {}
-        return {**fields, key: _with_value_at(fields.get(key), path[1:], new_value)}
-    entries: Final = parts_of(value)
-    return [*entries[:key], _with_value_at(entries[key], path[1:], new_value), *entries[key + 1 :]]
+        return {**(_fields(container) or {}), key: child}
+    entries: Final = parts_of(container)
+    return [*entries[:key], child, *entries[key + 1 :]]
