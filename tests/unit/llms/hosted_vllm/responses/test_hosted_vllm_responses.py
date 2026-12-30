@@ -572,7 +572,25 @@ class TestConvertAgentMessages:
 @respx.mock
 @pytest.mark.parametrize("provider", ["hosted_vllm", "custom_openai"])
 def test_convert_agent_messages_is_not_sent_to_the_backend_on_chat_completions(provider: str) -> None:
-    route: Final = respx.post("https://test-vllm.example.com/v1/chat/completions").mock(
+    route: Final = _chat_completions_route()
+    litellm.completion(
+        model=f"{provider}/m",
+        messages=[{"role": "user", "content": "hi"}],
+        api_base="https://test-vllm.example.com/v1",
+        api_key="<API_KEY>",
+        convert_agent_messages=True,
+    )
+    assert "convert_agent_messages" not in _sent_body(route)
+
+
+_CHAT_BRIDGED_DEPLOYMENTS: Final = (
+    pytest.param("custom_openai/m", {}, id="custom_openai"),
+    pytest.param("hosted_vllm/m", {"use_chat_completions_api": True}, id="hosted_vllm-forced-onto-chat"),
+)
+
+
+def _chat_completions_route() -> respx.Route:
+    return respx.post("https://test-vllm.example.com/v1/chat/completions").mock(
         return_value=httpx.Response(
             200,
             json={
@@ -585,11 +603,49 @@ def test_convert_agent_messages_is_not_sent_to_the_backend_on_chat_completions(p
             },
         )
     )
-    litellm.completion(
-        model=f"{provider}/m",
-        messages=[{"role": "user", "content": "hi"}],
+
+
+@respx.mock
+@pytest.mark.parametrize(("model", "deployment"), _CHAT_BRIDGED_DEPLOYMENTS)
+@pytest.mark.parametrize(("convert", "role"), [(True, "assistant"), (None, "user")])
+def test_responses_bridged_to_chat_sends_an_agent_message_as_the_assistants_only_when_opted_in(
+    model: str, deployment: Mapping[str, bool], convert: bool | None, role: str
+) -> None:
+    route: Final = _chat_completions_route()
+    litellm.responses(
+        model=model,
+        input=[
+            {"type": "agent_message", "content": [{"type": "input_text", "text": "found it"}]},
+            {"type": "message", "role": "user", "content": "go on"},
+        ],
         api_base="https://test-vllm.example.com/v1",
         api_key="<API_KEY>",
-        convert_agent_messages=True,
+        convert_agent_messages=convert,
+        **deployment,
     )
-    assert "convert_agent_messages" not in _sent_body(route)
+    sent: Final = _sent_body(route)["messages"]
+    assert [message["role"] for message in sent] == [role, "user"]
+    assert "found it" in json.dumps(sent[0])
+
+
+@respx.mock
+@pytest.mark.parametrize(("model", "deployment"), _CHAT_BRIDGED_DEPLOYMENTS)
+def test_responses_bridged_to_chat_refuses_an_encrypted_agent_message_before_calling_the_backend(
+    model: str, deployment: Mapping[str, bool]
+) -> None:
+    route: Final = _chat_completions_route()
+    with pytest.raises(litellm.BadRequestError, match="encrypted_content"):
+        litellm.responses(
+            model=model,
+            input=[
+                {
+                    "type": "agent_message",
+                    "content": [{"type": "encrypted_content", "encrypted_content": "ciphertext"}],
+                }
+            ],
+            api_base="https://test-vllm.example.com/v1",
+            api_key="<API_KEY>",
+            convert_agent_messages=True,
+            **deployment,
+        )
+    assert not route.called
