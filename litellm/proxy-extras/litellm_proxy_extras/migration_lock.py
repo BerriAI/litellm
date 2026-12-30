@@ -13,18 +13,14 @@ from litellm_proxy_extras._redaction import _redact_credentials
 from litellm_proxy_extras.prisma_toolchain import (
     MIGRATION_LOCK_TIMEOUT_ENV_VAR,
     migration_lock_timeout,
+    prisma_migrate_deploy_timeout,
 )
 
 MIGRATION_LOCK_KEY: Final = int.from_bytes(b"llm_mig2", "big")
 PRISMA_ADVISORY_LOCK_KEY: Final = 72707369
 PRISMA_DISABLE_ADVISORY_LOCK_ENV_VAR: Final = "PRISMA_SCHEMA_DISABLE_ADVISORY_LOCK"
 MIGRATION_SESSION_PREFIX: Final = "litellm-migrate-"
-_OUTLIVE_THE_MIGRATION_SQL: Final = (
-    "SELECT set_config(s.name, v.value, true) FROM (VALUES "
-    "('idle_in_transaction_session_timeout', '0'), ('transaction_timeout', '0'), "
-    "('tcp_keepalives_idle', '30'), ('tcp_keepalives_interval', '10'), ('tcp_keepalives_count', '3')"
-    ") AS v(name, value) JOIN pg_settings s ON s.name = v.name"
-)
+_LOCK_ENDING_TIMEOUTS: Final = ("idle_in_transaction_session_timeout", "transaction_timeout")
 PSYCOPG_UNAVAILABLE_HINT: Final = (
     "The litellm[extra_proxy] extra provides psycopg, and PSYCOPG_IMPL=python also needs a system libpq."
 )
@@ -112,11 +108,24 @@ def _try_lock(connection: "psycopg.Connection[tuple[object, ...]]", key: int = M
 
 
 def _outlive_the_migration(connection: "psycopg.Connection[tuple[object, ...]]") -> None:
-    """The lock transaction sits idle while Prisma deploys, so a session timeout from the URL's `options` or the
-    role would end it and drop the lock mid-migration. With those off, TCP keepalives are what free the lock of a
-    holder whose host died, so they probe after 30 s instead of the OS's two hours. The settings are local to the
-    transaction, and transaction_timeout exists from Postgres 17 only."""
-    connection.execute(_OUTLIVE_THE_MIGRATION_SQL)
+    """The lock transaction sits idle while Prisma deploys, so an idle-in-transaction or transaction timeout shorter
+    than a deploy may run, from the URL's `options`, the role or the server, would end it mid-migration. Such a
+    timeout is raised to the deploy timeout for this transaction only, never turned off, so the lock of a holder whose
+    host died is still freed by then. transaction_timeout exists from Postgres 17 only, and its timer, already running,
+    takes a new value only after it is set to 0."""
+    from psycopg import sql
+
+    floor_ms: Final = int(prisma_migrate_deploy_timeout() * 1000)
+    shorter: Final = connection.execute(
+        sql.SQL("SELECT name FROM pg_settings WHERE name = ANY({}) AND setting::bigint BETWEEN 1 AND {}").format(
+            sql.Literal(list(_LOCK_ENDING_TIMEOUTS)), sql.Literal(floor_ms - 1)
+        )
+    ).fetchall()
+    for row in shorter:
+        for value in ("0", str(floor_ms)):
+            connection.execute(
+                sql.SQL("SELECT set_config({}, {}, true)").format(sql.Literal(str(row[0])), sql.Literal(value))
+            )
 
 
 def _coordination_failure(database_url: str, exc: "psycopg.Error", *, connecting: bool) -> str:

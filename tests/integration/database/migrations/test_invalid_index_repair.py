@@ -1,3 +1,4 @@
+import itertools
 import os
 import threading
 import time
@@ -176,6 +177,64 @@ def test_repair_leaves_no_session_timeouts_on_a_pooled_server_connection(
     finally:
         psycopg.Connection.close(pooled[0])
     assert left == defaults
+
+
+class _TransactionPool:
+    """Two server sessions behind one client connection that take turns on every statement, as a busy transaction
+    pooler hands them out."""
+
+    def __init__(self, first: _PooledServerConnection, second: _PooledServerConnection) -> None:
+        self._sessions: Final = (first, second)
+        self._turns: Final = itertools.count()
+
+    def _next(self) -> _PooledServerConnection:
+        return self._sessions[next(self._turns) % 2]
+
+    def execute(self, *args: object, **kwargs: object) -> object:
+        return self._next().execute(*args, **kwargs)  # pyright: ignore[reportArgumentType, reportCallIssue]  # forwards whatever the repair passes
+
+    def cursor(self, *args: object, **kwargs: object) -> object:
+        return self._next().cursor(*args, **kwargs)  # pyright: ignore[reportArgumentType, reportCallIssue]  # forwards whatever the repair passes
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._sessions[0], name)
+
+    def __enter__(self) -> "_TransactionPool":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+def _session_limits(conn: psycopg.Connection[tuple[str, str, str]]) -> list[tuple[str, str, str]]:
+    return conn.execute(
+        "SELECT name, setting FROM pg_settings WHERE name IN ('idle_session_timeout', 'transaction_timeout') ORDER BY name"
+    ).fetchall()
+
+
+@requires_db
+def test_repair_through_a_declared_transaction_pooler_leaves_other_timeouts_alone(
+    scratch_schema: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _leave_invalid_index(scratch_schema, HEALTH_TABLE, HEALTH_INDEX, HEALTH_INDEX_COLUMNS)
+    first: Final = _PooledServerConnection.connect(_base_url(), autocommit=True)
+    second: Final = _PooledServerConnection.connect(_base_url(), autocommit=True)
+    for session in (first, second):
+        session.execute("SET idle_session_timeout = '10min'")
+        if session.info.server_version >= 170000:
+            session.execute("SET transaction_timeout = '5min'")
+    monkeypatch.setenv("DATABASE_URL", f"{_base_url()}?schema={scratch_schema}&pgbouncer=true")
+    try:
+        before: Final = (_session_limits(first), _session_limits(second))
+        with monkeypatch.context() as patched:
+            patched.setattr(psycopg, "connect", lambda *args, **kwargs: _TransactionPool(first, second))
+            ProxyExtrasDBManager.repair_invalid_indexes()
+        after: Final = (_session_limits(first), _session_limits(second))
+    finally:
+        psycopg.Connection.close(first)
+        psycopg.Connection.close(second)
+
+    assert after == before
 
 
 @requires_db

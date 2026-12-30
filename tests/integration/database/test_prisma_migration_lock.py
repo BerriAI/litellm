@@ -1,4 +1,5 @@
 import os
+import queue
 import secrets
 import time
 from typing import Final
@@ -101,3 +102,36 @@ def test_prisma_migration_lock_outlives_a_session_timeout_the_database_url_sets(
             held_through_a_long_deploy: Final = PRISMA_ADVISORY_LOCK_KEY in _granted_advisory_keys(peer)
 
     assert held_through_a_long_deploy
+
+
+def _hold_idle_then_look(
+    database_url: str,
+    peer: psycopg.Connection[tuple[object, ...]],
+    held: "queue.SimpleQueue[bool]",
+    waits: tuple[float, ...],
+) -> None:
+    with prisma_migration_lock(database_url):
+        for seconds in waits:
+            time.sleep(seconds)
+            held.put(PRISMA_ADVISORY_LOCK_KEY in _granted_advisory_keys(peer))
+
+
+@pytest.mark.parametrize(
+    ("setting", "first_server_version"),
+    (("transaction_timeout", 170000), ("idle_in_transaction_session_timeout", 0)),
+)
+def test_a_holder_idle_past_the_deploy_timeout_still_loses_the_lock_to_the_url_timeout(
+    monkeypatch: pytest.MonkeyPatch, setting: str, first_server_version: int
+) -> None:
+    monkeypatch.setenv("LITELLM_PRISMA_MIGRATE_DEPLOY_TIMEOUT", "3")
+    with_timeout: Final = make_conninfo(os.environ["DATABASE_URL"], options=f"-c {setting}=500")
+    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as peer:
+        if peer.info.server_version < first_server_version:
+            pytest.skip(f"{setting} needs server version {first_server_version} or later")
+
+        held: Final = queue.SimpleQueue[bool]()
+        with pytest.raises(RuntimeError, match="Lost or could not establish"):
+            _hold_idle_then_look(with_timeout, peer, held, (1.5, 3.5))
+
+    assert held.get_nowait() is True, "the lock must outlive the URL's 500 ms timeout"
+    assert held.get_nowait() is False, "the lock must be gone once the 3 s deploy timeout passes"

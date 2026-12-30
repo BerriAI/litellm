@@ -48,6 +48,10 @@ class LensCheckConnect(Protocol):
     ) -> "psycopg.Connection[tuple[object, ...]]": ...
 
 
+class RequestLogIndexBuild(Protocol):
+    def __call__(self, database_url: str, schema: str, *, through_transaction_pooler: bool) -> bool: ...
+
+
 def str_to_bool(value: str | None) -> bool:
     if value is None:
         return False
@@ -943,7 +947,11 @@ class ProxyExtrasDBManager:
                     found: Final = ProxyExtrasDBManager._invalid_litellm_indexes(conn, schema)
                 if not found:
                     return True
-                stack.enter_context(lifted_time_limits(conn, lock_timeout))
+                stack.enter_context(
+                    lifted_time_limits(conn, lock_timeout, ("statement_timeout", "lock_timeout"))
+                    if ProxyExtrasDBManager._through_transaction_pooler(prisma_url)
+                    else lifted_time_limits(conn, lock_timeout)
+                )
                 logger.warning(
                     "Found %d invalid index(es) left by an interrupted CREATE INDEX CONCURRENTLY, rebuilding: %s",
                     len(found),
@@ -1588,7 +1596,17 @@ class ProxyExtrasDBManager:
         return (result.ok, dry_run_report(result))
 
     @staticmethod
-    def build_request_log_indexes(build: Callable[[str, str], bool] = ensure_request_log_indexes) -> bool:
+    def _through_transaction_pooler(database_url: str) -> bool:
+        """Whether index work reaches the database through a transaction pooler: Prisma's `pgbouncer=true` on
+        DATABASE_URL with no DIRECT_URL to connect around it."""
+        from urllib.parse import parse_qsl, urlparse
+
+        if os.getenv("DIRECT_URL"):
+            return False
+        return any(k == "pgbouncer" and v.lower() == "true" for k, v in parse_qsl(urlparse(database_url).query))
+
+    @staticmethod
+    def build_request_log_indexes(build: RequestLogIndexBuild = ensure_request_log_indexes) -> bool:
         """Build the indexes in `REQUEST_LOG_INDEXES` on the writer, in the schema the
         migrations target. Idempotent and never raises; False when an index is still
         missing or invalid, so the migration job reports it and gets rerun instead of
@@ -1600,7 +1618,11 @@ class ProxyExtrasDBManager:
             os.environ.get("DIRECT_URL") or database_url
         )
         schema: Final = ProxyExtrasDBManager._prisma_schema_param(database_url) or "public"
-        return build(direct_url, schema)
+        return build(
+            direct_url,
+            schema,
+            through_transaction_pooler=ProxyExtrasDBManager._through_transaction_pooler(database_url),
+        )
 
     @staticmethod
     def run_migration_job(

@@ -1,4 +1,6 @@
+import functools
 import hashlib
+import itertools
 import os
 import queue
 import secrets
@@ -1060,6 +1062,72 @@ def test_a_build_on_a_pooled_session_with_nothing_to_lift_leaves_its_settings_un
         after: Final = _session_settings(session)
     finally:
         psycopg.Connection.close(session)
+
+    assert after == before
+
+
+class _TransactionPool:
+    """Two server sessions behind one client connection that take turns on every statement, as a busy transaction
+    pooler hands them out."""
+
+    def __init__(self, first: _PooledServerSession, second: _PooledServerSession) -> None:
+        self._sessions: Final = (first, second)
+        self._turns: Final = itertools.count()
+
+    def _next(self) -> _PooledServerSession:
+        return self._sessions[next(self._turns) % 2]
+
+    def execute(self, *args: object, **kwargs: object) -> object:
+        return self._next().execute(*args, **kwargs)  # pyright: ignore[reportArgumentType, reportCallIssue]  # forwards whatever the build passes
+
+    def cursor(self, *args: object, **kwargs: object) -> object:
+        return self._next().cursor(*args, **kwargs)  # pyright: ignore[reportArgumentType, reportCallIssue]  # forwards whatever the build passes
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._sessions[0], name)
+
+    def __enter__(self) -> "_TransactionPool":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+def _session_limits(session: "psycopg.Connection[tuple[object, ...]]") -> list[tuple[object, ...]]:
+    return session.execute(
+        "SELECT name, setting FROM pg_settings "
+        "WHERE name IN ('lock_timeout', 'idle_session_timeout', 'transaction_timeout') ORDER BY name"
+    ).fetchall()
+
+
+def _set_database_limits(database_url: str) -> None:
+    with psycopg.connect(database_url, autocommit=True) as admin:
+        name: Final = sql.Identifier(str(admin.info.dbname))
+        admin.execute(sql.SQL("ALTER DATABASE {} SET lock_timeout = '3s'").format(name))
+        admin.execute(sql.SQL("ALTER DATABASE {} SET idle_session_timeout = '10min'").format(name))
+        if admin.info.server_version >= 170000:
+            admin.execute(sql.SQL("ALTER DATABASE {} SET transaction_timeout = '5min'").format(name))
+
+
+@requires_db
+def test_a_build_through_a_declared_transaction_pooler_leaves_every_session_its_own_timeouts(
+    scratch_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_database_limits(scratch_database)
+    first: Final = _PooledServerSession.connect(scratch_database, autocommit=True)
+    second: Final = _PooledServerSession.connect(scratch_database, autocommit=True)
+    pool: Final = _TransactionPool(first, second)
+    monkeypatch.setenv("DATABASE_URL", f"{scratch_database}?pgbouncer=true")
+    monkeypatch.delenv("DIRECT_URL", raising=False)
+    try:
+        before: Final = (_session_limits(first), _session_limits(second))
+        ProxyExtrasDBManager.build_request_log_indexes(
+            build=functools.partial(ensure_request_log_indexes, connect=lambda _: pool)  # pyright: ignore[reportArgumentType]  # the pool stands in for one client connection
+        )
+        after: Final = (_session_limits(first), _session_limits(second))
+    finally:
+        psycopg.Connection.close(first)
+        psycopg.Connection.close(second)
 
     assert after == before
 

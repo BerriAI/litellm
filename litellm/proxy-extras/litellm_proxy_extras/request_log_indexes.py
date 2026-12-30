@@ -221,7 +221,11 @@ def _put_back(connection: "psycopg.Connection[tuple[object, ...]]", statements: 
 
 
 @contextmanager
-def lifted_time_limits(connection: "psycopg.Connection[tuple[object, ...]]", lock_timeout: str = "0") -> Iterator[None]:
+def lifted_time_limits(
+    connection: "psycopg.Connection[tuple[object, ...]]",
+    lock_timeout: str = "0",
+    limits: tuple[str, ...] = _TIME_LIMITS,
+) -> Iterator[None]:
     """Lift the timeouts that are set and would cancel an online build or end its session, whether the URL's
     `options`, the role or the server set them, and RESET only those on exit: a pooler can hand this server session
     to the next client, and RESET ALL would also drop the search_path Prisma set on it. A session with none set is
@@ -231,7 +235,7 @@ def lifted_time_limits(connection: "psycopg.Connection[tuple[object, ...]]", loc
     lifted: Final = tuple(
         str(row[0])
         for row in connection.execute(
-            _LIFT_TIME_LIMITS_SQL, {"lock_timeout": lock_timeout, "names": list(_TIME_LIMITS)}
+            _LIFT_TIME_LIMITS_SQL, {"lock_timeout": lock_timeout, "names": list(limits)}
         ).fetchall()
     )
     try:
@@ -258,11 +262,31 @@ def _searching(connection: "psycopg.Connection[tuple[object, ...]]", schema: str
         _put_back(connection, (sql.SQL("SELECT set_config('search_path', {}, false)").format(sql.Literal(previous)),))
 
 
+@contextmanager
+def _build_session(
+    connection: "psycopg.Connection[tuple[object, ...]]", schema: str, *, through_transaction_pooler: bool
+) -> Iterator[None]:
+    """Through a transaction pooler each statement can reach a different server session, so a setting changed for
+    the build and put back afterwards can land on two other clients' sessions. There the build keeps the two
+    settings it has always made and leaves them, which every client of that pool shares."""
+    from psycopg import sql
+
+    if through_transaction_pooler:
+        connection.execute("SET statement_timeout = 0")
+        connection.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+        yield
+        return
+    with lifted_time_limits(connection), _searching(connection, schema):
+        yield
+
+
 def ensure_request_log_indexes(
     database_url: str,
     schema: str,
     indexes: tuple[RequestLogIndex, ...] = REQUEST_LOG_INDEXES,
     connect: "Callable[[str], psycopg.Connection[tuple[object, ...]]]" = _connect,
+    *,
+    through_transaction_pooler: bool = False,
 ) -> bool:
     """Build every listed index that is missing or invalid. Each build step runs under
     the migration coordinator lock, held per statement so a resolver booting on another
@@ -281,7 +305,10 @@ def ensure_request_log_indexes(
         return True
 
     try:
-        with connect(database_url) as connection, lifted_time_limits(connection), _searching(connection, schema):
+        with (
+            connect(database_url) as connection,
+            _build_session(connection, schema, through_transaction_pooler=through_transaction_pooler),
+        ):
             results: Final = tuple(_ensure_index(connection, schema, index) for index in indexes)
     except psycopg.Error as exc:
         logger.warning("Could not build the request-log indexes, leaving them for the next index build: %s", exc)
