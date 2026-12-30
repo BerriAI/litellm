@@ -46,7 +46,9 @@ def _anthropic_stream(message_id: str) -> tuple[bytes, ...]:
     answered: Final = (
         _anthropic_event({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "late"}})
         + _anthropic_event({"type": "content_block_stop", "index": 0})
-        + _anthropic_event({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}})
+        + _anthropic_event(
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}}
+        )
         + _anthropic_event({"type": "message_stop"})
     )
     return (started, answered)
@@ -83,7 +85,7 @@ class _Provider:
     stalled_stream: Callable[[str], tuple[bytes, ...]]
     answer: Callable[[str], Reply]
     bills_abandoned_attempt: bool
-    retry_holds_its_headers: bool
+    first_attempt_holds_its_first_event: bool
 
 
 OPENAI_BRIDGED: Final = _Provider(
@@ -93,7 +95,7 @@ OPENAI_BRIDGED: Final = _Provider(
     stalled_stream=_openai_stalled_stream,
     answer=_openai_answer,
     bills_abandoned_attempt=False,
-    retry_holds_its_headers=False,
+    first_attempt_holds_its_first_event=False,
 )
 ANTHROPIC: Final = _Provider(
     deployment=MappingProxyType({"model": f"anthropic/{ANTHROPIC_MODEL}", "api_key": "synthetic-anthropic-key"}),
@@ -102,7 +104,7 @@ ANTHROPIC: Final = _Provider(
     stalled_stream=_anthropic_stream,
     answer=lambda identity: Reply(body=_anthropic_message(identity)),
     bills_abandoned_attempt=True,
-    retry_holds_its_headers=True,
+    first_attempt_holds_its_first_event=True,
 )
 
 
@@ -159,12 +161,12 @@ def test_a_chat_stream_left_after_a_stream_ttft_timeout_retry_bills_the_abandone
         is_retry: Final = streamed_attempts.qsize() == 2
         if is_retry:
             retry_sent.set()
-        holds_headers: Final = is_retry and provider.retry_holds_its_headers
+        holds_first_event: Final = is_retry or provider.first_attempt_holds_its_first_event
         return Reply(
             content_type="text/event-stream",
             chunks=provider.stalled_stream(identity),
-            gate_before_first=upstream_may_answer if holds_headers else None,
-            gate_after_first=None if holds_headers else upstream_may_answer,
+            gate_before_first=upstream_may_answer if holds_first_event else None,
+            gate_after_first=None if holds_first_event else upstream_may_answer,
         )
 
     with wire_server(respond) as wire, gateway.scenario() as scenario:
@@ -179,24 +181,22 @@ def test_a_chat_stream_left_after_a_stream_ttft_timeout_retry_bills_the_abandone
         call_id: Final = str(uuid.uuid4())
         try:
             asyncio.run(_leave_once_the_retry_is_sent(gateway, model, key, call_id, retry_sent))
+            follow_up: Final = gateway.request(
+                "POST",
+                "/v1/chat/completions",
+                {"model": model, "messages": [{"role": "user", "content": "sent after the caller left"}]},
+                key=key,
+            )
+            assert follow_up.status_code == 200, follow_up.text
+            rows: Final = eventually(
+                lambda: _rows_for_key(key),
+                lambda values: {"failure", "success"} <= {row["status"] for row in values},
+                seconds=70,
+                return_last_on_timeout=True,
+            )
         finally:
             upstream_may_answer.set()
 
-        _ = eventually(wire.open_connections, lambda still_open: still_open == 0, seconds=30)
-        follow_up: Final = gateway.request(
-            "POST",
-            "/v1/chat/completions",
-            {"model": model, "messages": [{"role": "user", "content": "sent after the caller left"}]},
-            key=key,
-        )
-        assert follow_up.status_code == 200, follow_up.text
-
-        rows: Final = eventually(
-            lambda: _rows_for_key(key),
-            lambda values: {"failure", "success"} <= {row["status"] for row in values},
-            seconds=70,
-            return_last_on_timeout=True,
-        )
         failures: Final = [row for row in rows if row["status"] == "failure"]
         expected: Final = (call_id, f"{call_id}-attempt-0") if provider.bills_abandoned_attempt else (call_id,)
         assert sorted(str(row["request_id"]) for row in failures) == sorted(expected), (
