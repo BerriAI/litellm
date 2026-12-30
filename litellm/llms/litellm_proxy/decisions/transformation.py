@@ -61,10 +61,10 @@ _UNANSWERED_FRESH_SECONDS: Final = 60
 _REMEMBERED_SECONDS: Final = 86400
 _NO_SUCH_ROUTE_STATUSES: Final = frozenset({404, 405, 410})
 _SHARE_OF_CALL_TIMEOUT: Final = 0.25
-_PER_REQUEST_HEADERS: Final = frozenset({"traceparent", "tracestate", "baggage", "x-request-id"})
 _DROP_PARAMS: Final = "drop_params"
-_REFUSAL_STATUSES: Final = frozenset({400, 422})
+_ERROR_STATUS_FLOOR: Final = 400
 _LITELLM_DROP_PARAMS_HINT: Final = "litellm.drop_params"
+_RELAYED_BY_LITELLM: Final = "litellm."
 _Slotted = TypeVar("_Slotted")
 
 
@@ -235,24 +235,21 @@ def _api_root(api_base: str) -> str:
     return api_base.rstrip("/").removesuffix("/v1")
 
 
-def _refusal_key(api_base: str, model: str, api_key: str | None, headers: Mapping[str, str]) -> str:
-    lasting: Final = sorted(
-        (name.lower(), value) for name, value in headers.items() if name.lower() not in _PER_REQUEST_HEADERS
-    )
-    caller: Final = json.dumps((_api_root(api_base), model, api_key, lasting))
+def _server_refusal_key(api_base: str, model: str) -> str:
+    return json.dumps(("server", _api_root(api_base), model))
+
+
+def _global_refusal_key(api_base: str, model: str, api_key: str | None) -> str:
+    caller: Final = json.dumps(("global", _api_root(api_base), model, api_key))
     return hashlib.sha256(caller.encode()).hexdigest()
 
 
-def _is_refused(
-    api_base: str, model: str, api_key: str | None, headers: Mapping[str, str], refusals: _RefusalCache = _REFUSALS
-) -> bool:
-    return refusals.get_cache(_refusal_key(api_base, model, api_key, headers)) is True
+def _is_refused(key: str, refusals: _RefusalCache = _REFUSALS) -> bool:
+    return refusals.get_cache(key) is True
 
 
-def _remember_refusal(
-    api_base: str, model: str, api_key: str | None, headers: Mapping[str, str], refusals: _RefusalCache = _REFUSALS
-) -> None:
-    refusals.set_cache(_refusal_key(api_base, model, api_key, headers), True, ttl=_ANSWERED_FRESH_SECONDS)
+def _remember_refusal(key: str, refusals: _RefusalCache = _REFUSALS) -> None:
+    refusals.set_cache(key, True, ttl=_ANSWERED_FRESH_SECONDS)
 
 
 def _remembered(cache: _AnswerCache, api_root: str) -> _Remembered | None:
@@ -386,18 +383,23 @@ class _LiteLLMProxyHop(BaseDecisionsConfig):
     async def aforwards_global_drop_params(self, api_base: str, timeout: float | httpx.Timeout | None) -> bool:
         return await _ais_litellm_proxy(api_base, timeout)
 
-    def refuses_drop_params(self, api_base: str, model: str, api_key: str | None, headers: Mapping[str, str]) -> bool:
-        return _is_refused(api_base, model, api_key, headers)
+    def server_refuses_drop_params(self, api_base: str, model: str) -> bool:
+        return _is_refused(_server_refusal_key(api_base, model))
 
-    def remember_drop_params_refusal(
-        self, api_base: str, model: str, api_key: str | None, headers: Mapping[str, str]
-    ) -> None:
-        _remember_refusal(api_base, model, api_key, headers)
+    def refuses_global_drop_params(self, api_base: str, model: str, api_key: str | None) -> bool:
+        return _is_refused(_global_refusal_key(api_base, model, api_key))
+
+    def remember_server_drop_params_refusal(self, api_base: str, model: str, error: Exception) -> None:
+        if isinstance(error, BaseLLMException) and _RELAYED_BY_LITELLM not in error.message:
+            _remember_refusal(_server_refusal_key(api_base, model))
+
+    def remember_global_drop_params_refusal(self, api_base: str, model: str, api_key: str | None) -> None:
+        _remember_refusal(_global_refusal_key(api_base, model, api_key))
 
     def refused_drop_params(self, error: Exception) -> bool:
         return (
             isinstance(error, BaseLLMException)
-            and error.status_code in _REFUSAL_STATUSES
+            and error.status_code >= _ERROR_STATUS_FLOOR
             and _DROP_PARAMS in error.message
             and _LITELLM_DROP_PARAMS_HINT not in error.message
         )

@@ -1,7 +1,7 @@
 import json
 import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cache, partial
 from itertools import chain
@@ -1459,6 +1459,7 @@ def _asks_next_hop_about_drop_params(call: DecisionsCall) -> bool:
         call.provider_config.asks_next_hop_about_drop_params
         and litellm.drop_params is True
         and not call.ir_request.drop_params
+        and normalize_drop_params(call.litellm_params.get("drop_params")) is not False
     )
 
 
@@ -1477,7 +1478,9 @@ def _after_next_hop_check(call: DecisionsCall, forwards: bool, started: float) -
 
 
 def _refused_global_drop_params_before(call: DecisionsCall) -> bool:
-    return call.provider_config.refuses_drop_params(call.api_base, call.model, call.api_key, call.headers)
+    return call.provider_config.refuses_global_drop_params(
+        call.api_base, call.model, call.api_key
+    ) or call.provider_config.server_refuses_drop_params(call.api_base, call.model)
 
 
 def _with_global_drop_params(call: DecisionsCall) -> DecisionsCall:
@@ -1504,9 +1507,16 @@ def _without_drop_params(call: DecisionsCall) -> DecisionsCall:
     return replace(call, ir_request=replace(call.ir_request, drop_params=False))
 
 
-def _remember_a_refused_global_drop_params(call: DecisionsCall, sent: DecisionsCall) -> None:
+def _without_a_drop_params_the_server_refuses(call: DecisionsCall) -> DecisionsCall:
+    if call.ir_request.drop_params and call.provider_config.server_refuses_drop_params(call.api_base, call.model):
+        return _without_drop_params(call)
+    return call
+
+
+def _remember_the_refusal(call: DecisionsCall, sent: DecisionsCall, error: Exception) -> None:
+    sent.provider_config.remember_server_drop_params_refusal(sent.api_base, sent.model, error)
     if not call.ir_request.drop_params:
-        sent.provider_config.remember_drop_params_refusal(sent.api_base, sent.model, sent.api_key, sent.headers)
+        sent.provider_config.remember_global_drop_params_refusal(sent.api_base, sent.model, sent.api_key)
 
 
 def _resent(call: DecisionsCall, started: float) -> DecisionsCall:
@@ -1559,51 +1569,55 @@ def _posted(inlined: DecisionsCall, supported: DecisionsCall) -> DecisionsIRResp
 
 
 async def _aresent_without_drop_params(
-    inlined: DecisionsCall, supported: DecisionsCall, started: float
+    inlined: DecisionsCall, supported: DecisionsCall, started: float, remember_the_refusal: Callable[[], None]
 ) -> DecisionsResponse | OpenAIDecisionResponse:
     retried: Final = _resent(inlined, started)
     try:
         response: Final = await _aposted(retried, retried if inlined is supported else _without_drop_params(supported))
     except Exception as error:
         raise _map_upstream_exception(error, retried) from error
+    remember_the_refusal()
     return _format_response(response, retried)
 
 
 def _resent_without_drop_params(
-    inlined: DecisionsCall, supported: DecisionsCall, started: float
+    inlined: DecisionsCall, supported: DecisionsCall, started: float, remember_the_refusal: Callable[[], None]
 ) -> DecisionsResponse | OpenAIDecisionResponse:
     retried: Final = _resent(inlined, started)
     try:
         response: Final = _posted(retried, retried if inlined is supported else _without_drop_params(supported))
     except Exception as error:
         raise _map_upstream_exception(error, retried) from error
+    remember_the_refusal()
     return _format_response(response, retried)
 
 
 async def asend(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
-    supported: Final = _checked_images(await _awith_global_drop_params(call))
+    supported: Final = _checked_images(_without_a_drop_params_the_server_refuses(await _awith_global_drop_params(call)))
     inlined: Final = _checked_inlined_images(await _async_with_remote_images_inlined(supported))
     started: Final = time.monotonic()
     try:
         response: Final = await _aposted(inlined, supported)
     except Exception as error:
         if _resends_without_drop_params(inlined, error):
-            _remember_a_refused_global_drop_params(call, inlined)
-            return await _aresent_without_drop_params(inlined, supported, started)
+            return await _aresent_without_drop_params(
+                inlined, supported, started, partial(_remember_the_refusal, call, inlined, error)
+            )
         raise _map_upstream_exception(error, inlined) from error
     return _format_response(response, inlined)
 
 
 def send(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
-    supported: Final = _checked_images(_with_global_drop_params(call))
+    supported: Final = _checked_images(_without_a_drop_params_the_server_refuses(_with_global_drop_params(call)))
     inlined: Final = _checked_inlined_images(_with_remote_images_inlined(supported))
     started: Final = time.monotonic()
     try:
         response: Final = _posted(inlined, supported)
     except Exception as error:
         if _resends_without_drop_params(inlined, error):
-            _remember_a_refused_global_drop_params(call, inlined)
-            return _resent_without_drop_params(inlined, supported, started)
+            return _resent_without_drop_params(
+                inlined, supported, started, partial(_remember_the_refusal, call, inlined, error)
+            )
         raise _map_upstream_exception(error, inlined) from error
     return _format_response(response, inlined)
 

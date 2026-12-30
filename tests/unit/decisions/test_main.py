@@ -1290,6 +1290,7 @@ _NEXT_PROXY_UNSUPPORTED_PARAM: Final = {
 _STRICT_SERVER_REFUSAL: Final = {
     "detail": [{"type": "extra_forbidden", "loc": ["body", "drop_params"], "msg": "Extra inputs are not permitted"}]
 }
+_UNEXPECTED_KEYWORD_REFUSAL: Final = {"detail": "create() got an unexpected keyword argument 'drop_params'"}
 
 
 def _refusing_drop_params_with(
@@ -1314,7 +1315,14 @@ def _needing_drop_params(request: httpx.Request) -> httpx.Response:
     ("scope", "refusal", "status", "sent"),
     [
         pytest.param(
-            "call", _REFUSED_DROP_PARAMS_BODY, 400, [True, None, True, None], id="per_call_is_sent_every_time"
+            "call", _REFUSED_DROP_PARAMS_BODY, 400, [True, None, None], id="per_call_refused_by_the_server_is_left_off"
+        ),
+        pytest.param(
+            "call",
+            _NEXT_PROXY_PASSING_ON_THE_REFUSAL,
+            400,
+            [True, None, True, None],
+            id="per_call_refused_behind_a_next_proxy_is_sent_every_time",
         ),
         pytest.param(
             "global", _NEXT_PROXY_PASSING_ON_THE_REFUSAL, 400, [True, None, None], id="global_is_then_left_off"
@@ -1322,6 +1330,9 @@ def _needing_drop_params(request: httpx.Request) -> httpx.Response:
         pytest.param("global", _STRICT_SERVER_REFUSAL, 400, [True, None, None], id="global_to_a_strict_server"),
         pytest.param(
             "global", _STRICT_SERVER_REFUSAL, 422, [True, None, None], id="global_to_a_strict_server_answering_422"
+        ),
+        pytest.param(
+            "global", _UNEXPECTED_KEYWORD_REFUSAL, 500, [True, None, None], id="global_to_a_server_answering_500"
         ),
     ],
 )
@@ -1350,6 +1361,75 @@ async def test_a_hop_whose_next_server_refuses_drop_params_is_resent_without_it(
         assert response.answers
 
     assert [json.loads(call.request.content).get("drop_params") for call in route.calls] == sent
+
+
+_ECHOING_OTHER_FIELD_ERROR: Final = {
+    "detail": [
+        {
+            "type": "string_too_long",
+            "loc": ["body", "input"],
+            "msg": "String should have at most 4 characters",
+            "input": {"input": "review", "drop_params": True},
+        }
+    ]
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", (400, 422))
+async def test_an_error_about_another_field_that_echoes_drop_params_keeps_the_global_setting_on(
+    status: int, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    root: Final = _unique_proxy_root()
+    _mock_liveness(respx_mock, root, _LITELLM_LIVENESS)
+    route: Final = respx_mock.post(f"{root}/v1/decisions").mock(
+        side_effect=[
+            httpx.Response(status, json=_ECHOING_OTHER_FIELD_ERROR),
+            httpx.Response(status, json=_ECHOING_OTHER_FIELD_ERROR),
+            httpx.Response(200, json=_OPENAI_PREDICATE_RESPONSE),
+        ]
+    )
+
+    with pytest.raises(litellm.BadRequestError):
+        await litellm.adecisions(
+            model="litellm_proxy/gpt-6-luna",
+            input="review",
+            questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+            api_base=root,
+            api_key="proxy-key",
+        )
+    await litellm.adecisions(
+        model="litellm_proxy/gpt-6-luna",
+        input="ok",
+        questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+        api_base=root,
+        api_key="proxy-key",
+    )
+
+    assert json.loads(route.calls.last.request.content).get("drop_params") is True
+
+
+@pytest.mark.asyncio
+async def test_a_caller_that_sets_drop_params_false_keeps_the_global_setting_from_the_next_proxy(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    root: Final = _unique_proxy_root()
+    probe: Final = _mock_liveness(respx_mock, root, _LITELLM_LIVENESS)
+    route: Final = respx_mock.post(f"{root}/v1/decisions").respond(json=_OPENAI_PREDICATE_RESPONSE)
+
+    await litellm.adecisions(
+        model="litellm_proxy/gpt-6-luna",
+        input="review",
+        questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+        api_base=root,
+        api_key="proxy-key",
+        drop_params=False,
+    )
+
+    assert "drop_params" not in json.loads(route.calls.last.request.content)
+    assert probe.call_count == 0
 
 
 @pytest.mark.asyncio
@@ -1444,69 +1524,37 @@ async def test_a_hop_refused_for_another_reason_is_not_sent_again(respx_mock: re
 def _refusing_drop_params_for(header: str, refused: str) -> Callable[[httpx.Request], httpx.Response]:
     def reply(request: httpx.Request) -> httpx.Response:
         if request.headers.get(header) == refused and "drop_params" in json.loads(request.content):
-            return httpx.Response(400, json=_REFUSED_DROP_PARAMS_BODY, request=request)
+            return httpx.Response(400, json=_NEXT_PROXY_PASSING_ON_THE_REFUSAL, request=request)
         return httpx.Response(200, json=_OPENAI_PREDICATE_RESPONSE, request=request)
 
     return reply
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("header", "refused", "callers"),
-    [
-        pytest.param(
-            "authorization",
-            "Bearer key-a",
-            ({"api_key": "key-a"}, {"api_key": "key-b"}),
-            id="api_keys",
-        ),
-        pytest.param(
-            "x-litellm-api-key",
-            "tenant-a",
-            (
-                {"api_key": "proxy-key", "extra_headers": {"x-litellm-api-key": "tenant-a"}},
-                {"api_key": "proxy-key", "extra_headers": {"x-litellm-api-key": "tenant-b"}},
-            ),
-            id="header_credentials",
-        ),
-        pytest.param(
-            "x-tenant-id",
-            "tenant-a",
-            (
-                {"api_key": "proxy-key", "extra_headers": {"x-tenant-id": "tenant-a"}},
-                {"api_key": "proxy-key", "extra_headers": {"x-tenant-id": "tenant-b"}},
-            ),
-            id="routing_headers",
-        ),
-    ],
-)
-async def test_a_refused_global_drop_params_is_remembered_only_for_the_caller_that_was_refused(
-    header: str,
-    refused: str,
-    callers: tuple[dict[str, object], dict[str, object]],
-    respx_mock: respx.MockRouter,
-    monkeypatch: pytest.MonkeyPatch,
+async def test_a_refused_global_drop_params_is_remembered_only_for_the_api_key_that_was_refused(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", True)
     root: Final = _unique_proxy_root()
     _mock_liveness(respx_mock, root, _LITELLM_LIVENESS)
-    route: Final = respx_mock.post(f"{root}/v1/decisions").mock(side_effect=_refusing_drop_params_for(header, refused))
-    refused_caller, other_caller = callers
+    route: Final = respx_mock.post(f"{root}/v1/decisions").mock(
+        side_effect=_refusing_drop_params_for("authorization", "Bearer key-a")
+    )
 
-    for caller in (refused_caller, other_caller, refused_caller):
+    for api_key in ("key-a", "key-b", "key-a"):
         await litellm.adecisions(
             model="litellm_proxy/gpt-6-luna",
             input="review",
             questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
             api_base=root,
-            **caller,
+            api_key=api_key,
         )
 
     assert [json.loads(call.request.content).get("drop_params") for call in route.calls] == [True, None, True, None]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("per_request_header", ("x-request-id", "traceparent"))
+@pytest.mark.parametrize("per_request_header", ("x-request-id", "x-correlation-id"))
 async def test_a_header_that_changes_on_every_call_keeps_a_refused_global_drop_params_remembered(
     per_request_header: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
