@@ -122,6 +122,9 @@ model_list:
       model: vertex_ai/claude-fable-5-2
       vertex_project: os.environ/VERTEXAI_PROJECT
       vertex_location: global
+      use_in_pass_through: true
+      extra_headers:
+        anthropic-beta: "context-1m-2025-08-07"
 
   # ---- Microsoft Foundry (Anthropic deployments on Azure) ----
   - model_name: claude-haiku-5-5-azure

@@ -12910,6 +12910,9 @@
         },
         "realmlabs": {
           "description": "RealmGuard checks every prompt and reply against your Realm Labs policies, and blocks or redacts what they don't allow."
+        },
+        "trendai": {
+          "description": "TrendAI Vision One AI Guard. Scans the message text of every prompt and response for prompt attacks, harmful content, and sensitive data, then masks or blocks it according to your Vision One policy."
         }
       },
       "subcategories": {
