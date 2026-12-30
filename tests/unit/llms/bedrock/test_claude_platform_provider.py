@@ -1410,6 +1410,48 @@ async def test_claude_platform_chat_format_count_sends_the_messages_and_tools_ch
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("claude_platform_count_env")
+async def test_claude_platform_chat_format_count_drops_what_chat_drops_under_the_deployments_drop_params():
+    import litellm
+
+    cached_turns: Final = [
+        {"role": role, "content": [{"type": "text", "text": f"Turn {index}", "cache_control": {"type": "ephemeral"}}]}
+        for index, role in enumerate(("user", "assistant", "user", "assistant", "user"))
+    ]
+    deployment: Final = {"workspace_id": "wrkspc_test", "drop_params": True, **SIGV4_KWARGS}
+    chat_requests: list[dict] = []
+    litellm.completion(
+        model="bedrock/claude_platform/claude-sonnet-4-6",
+        messages=cached_turns,
+        max_tokens=10,
+        client=_sync_gateway_client(chat_requests, lambda url, headers, data: _anthropic_response(url)),
+        **deployment,
+    )
+
+    result, count_requests = await _count_on_claude_platform(
+        deployment,
+        lambda url, headers, data: httpx.Response(200, json={"input_tokens": 12}, request=httpx.Request("POST", url)),
+        messages=cached_turns,
+        messages_format="openai",
+    )
+
+    assert result.error is False
+    assert count_requests[0]["body"]["messages"] == chat_requests[0]["body"]["messages"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("claude_platform_count_env")
+async def test_claude_platform_chat_format_count_of_a_developer_message_without_content_is_a_400():
+    result, count_requests = await _count_on_claude_platform(
+        {"workspace_id": "wrkspc_test", **SIGV4_KWARGS},
+        messages=[{"role": "developer"}, {"role": "user", "content": "What is the weather in Lyon?"}],
+        messages_format="openai",
+    )
+
+    assert (result.error, result.status_code, count_requests) == (True, 400, [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("claude_platform_count_env")
 async def test_claude_platform_count_keeps_a_region_written_in_the_model_id_as_inference_does():
     result, requests = await _count_on_claude_platform(
         {"workspace_id": "wrkspc_test", **SIGV4_KWARGS},

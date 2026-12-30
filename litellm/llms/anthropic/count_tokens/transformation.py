@@ -355,6 +355,7 @@ def _translated_chat_request(
     tools: Sequence[Mapping[str, object]],
     chat_params: Mapping[str, object],
     translator: _ChatRequestTranslator,
+    litellm_params: Mapping[str, object],
 ) -> _ChatParams:
     chat_tools: Final = [dict(chat_tool) for chat_tool in chain.from_iterable(map(_chat_tools_for, tools))]
     openai_params: Final = {name: value for name, value in chat_params.items() if name != "drop_params"}
@@ -370,7 +371,7 @@ def _translated_chat_request(
         )
         if mapped_params
         else {},
-        litellm_params={},
+        litellm_params=dict(litellm_params),
         headers={},
     )
 
@@ -431,6 +432,7 @@ def anthropic_fields_for_chat_tool_use(
     *,
     translate_contentless_turns: bool = True,
     translate_every_chat_request: bool = False,
+    chat_litellm_params: Mapping[str, object] = MappingProxyType({}),
 ) -> AnthropicCountFields | ChatCountTranslationError | None:
     counted_tools: Final = tools or ()
     lifts_system: Final = messages_are_converse_turns and any(map(_is_system_role, messages))
@@ -452,9 +454,16 @@ def anthropic_fields_for_chat_tool_use(
     from litellm.exceptions import BadRequestError
     from litellm.llms.anthropic.common_utils import AnthropicError
 
-    chat_messages: Final = _with_developer_as_system(messages) if translate_every_chat_request else messages
     try:
-        request: Final = _translated_chat_request(model, chat_messages, system, counted_tools, chat_params, translator)
+        request: Final = _translated_chat_request(
+            model,
+            _with_developer_as_system(messages) if translate_every_chat_request else messages,
+            system,
+            counted_tools,
+            chat_params,
+            translator,
+            chat_litellm_params,
+        )
     except (AnthropicError, BadRequestError) as e:
         return chat_message_error(messages) or ChatCountTranslationError(message=str(e.message))
     except (ValueError, KeyError) as e:
@@ -564,6 +573,7 @@ async def anthropic_count_fields(
     *,
     translate_contentless_turns: bool = True,
     translate_every_chat_request: bool = False,
+    chat_litellm_params: Mapping[str, object] = MappingProxyType({}),
 ) -> AnthropicCountFields | ChatCountTranslationError | None:
     if messages_format != "openai":
         return None
@@ -577,6 +587,7 @@ async def anthropic_count_fields(
         messages_are_converse_turns,
         translate_contentless_turns=translate_contentless_turns,
         translate_every_chat_request=translate_every_chat_request,
+        chat_litellm_params=chat_litellm_params,
     )
 
 

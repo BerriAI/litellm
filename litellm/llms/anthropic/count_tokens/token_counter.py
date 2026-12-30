@@ -147,6 +147,7 @@ class AnthropicTokenCounter(BaseTokenCounter):
         from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
 
         litellm_params: Final = deployment_litellm_params(deployment)
+        counts_on_own_chat_path: Final = self._chat_translator is not None
         match translated := await anthropic_count_fields(
             model_to_use,
             messages,
@@ -155,7 +156,8 @@ class AnthropicTokenCounter(BaseTokenCounter):
             messages_format,
             self._chat_translator or AnthropicConfig(),
             chat_params,
-            translate_every_chat_request=self._chat_translator is not None,
+            translate_every_chat_request=counts_on_own_chat_path,
+            chat_litellm_params=litellm_params if counts_on_own_chat_path else MappingProxyType({}),
         ):
             case ChatCountTranslationError():
                 return translated.response(request_model, model_to_use, "anthropic_api")
