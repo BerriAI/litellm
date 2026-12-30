@@ -800,8 +800,9 @@ class ChunkProcessor:
         """Pair each tool call delta with the call it belongs to.
 
         An upstream that leaves `index` out, as Gemini's OpenAI-compatible endpoint does, sends every parallel call
-        on index 0. A function delta with a name, arguments, and a new id starts another call on that index only once
-        the arguments so far are complete JSON, since anything else is the same call being announced again.
+        on index 0. A function delta with a name, a new id, and arguments that open a JSON object starts another call
+        on that index only once the arguments so far are a complete JSON object, since anything else is the same
+        call being announced again.
         """
         pending_arguments: Final[dict[tuple[int, int], list[str]]] = {}  # mutable-ok: filled while walking the deltas
         last_ids: Final[dict[tuple[int, int], object]] = {}  # mutable-ok: filled while walking the deltas
@@ -824,13 +825,15 @@ class ChunkProcessor:
                     delta_id = _field_of(tool_call, "id")
                     delta_arguments = _field_of(_field_of(tool_call, "function"), "arguments")
                     if delta_id:
-                        announces_a_call = bool(delta_arguments) and any(
-                            name_kind == "name" for name_kind, _ in _iter_name_pieces(tool_call)
+                        announces_a_call = (
+                            isinstance(delta_arguments, str)
+                            and delta_arguments.lstrip().startswith("{")
+                            and any(name_kind == "name" for name_kind, _ in _iter_name_pieces(tool_call))
                         )
                         if (
                             announces_a_call
                             and last_ids.get(slot) not in (None, delta_id)
-                            and _is_complete_json("".join(pending_arguments.get(slot, ())))
+                            and _is_json_object("".join(pending_arguments.get(slot, ())))
                         ):
                             call_counts[slot] = call_counts.get(slot, 0) + 1
                             pending_arguments.pop(slot, None)
@@ -1827,12 +1830,11 @@ def stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_ob
         stamp_litellm_bill_on_usage(response, usage, float(computed_cost))
 
 
-def _is_complete_json(text: str) -> bool:
+def _is_json_object(text: str) -> bool:
     try:
-        json.loads(text)
+        return isinstance(json.loads(text), dict)
     except (ValueError, RecursionError):
         return False
-    return True
 
 
 def _field_of(value: object, name: str) -> object:

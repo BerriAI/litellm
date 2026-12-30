@@ -3854,13 +3854,13 @@ def test_get_combined_tool_content_keeps_one_call_when_an_upstream_repeats_the_n
     processor: Final = ChunkProcessor.__new__(ChunkProcessor)
     chunks: Final = [
         _tool_call_delta_chunk({"index": 0, "id": call_id, "function": {"name": "get_weather", "arguments": piece}})
-        for call_id, piece in (("call_a", '{"ci'), ("call_b", 'ty":"Par'), ("call_c", 'is"}'), ("call_d", ""))
+        for call_id, piece in (("call_a", '{"ci'), ("call_b", 'ty":"Par'), ("call_c", 'is"}'), ("call_d", "\n"))
     ]
 
     combined: Final = processor.get_combined_tool_content(chunks)
 
     assert [(tool_call.id, tool_call.function.name, tool_call.function.arguments) for tool_call in combined] == [
-        ("call_d", "get_weather", '{"city":"Paris"}')
+        ("call_d", "get_weather", '{"city":"Paris"}\n')
     ]
 
 
