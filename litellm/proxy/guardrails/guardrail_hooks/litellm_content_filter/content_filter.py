@@ -93,7 +93,7 @@ GAP_WORD_TOKENIZER: Final = re.compile(r"\b\w+\b")
 SENTENCE_TERMINATORS: Final = re.compile(r"[.!?]+")
 ESCAPED_LINE_BREAK: Final = re.compile(r"\\[nr]")
 WINDOWS_PATH_OR_ESCAPED_LINE_BREAK: Final = re.compile(
-    r"""(?P<path>(?:(?<=\\[nrt])|\b)[A-Za-z]:(?P<separator>\\+)[^\s\\"'`<>|]+(?:(?P=separator)[^\s\\"'`<>|]+)*)|\\[nr]"""
+    r"""(?P<path>(?:(?<=\\[nrt])|\b)[A-Za-z]:(?P<separator>\\+)(?:[^\s\\"'`<>|.]+(?P=separator))*[^\s\\"'`<>|]+)|\\[nr]"""
 )
 
 
@@ -389,19 +389,22 @@ def _unescape_line_breaks_outside_windows_paths(match: re.Match[str]) -> str:
 
 
 def _scan_views(text: str) -> tuple[str, ...]:
-    """
-    The text as written, then a same-length copy whose escaped line breaks are whitespace, when they differ.
+    """The text as written, then a same-length copy whose escaped line breaks are whitespace, when they differ."""
+    unescaped: Final = ESCAPED_LINE_BREAK.sub(" \n", text)
+    return (text,) if unescaped == text else (text, unescaped)
 
-    A Windows drive path with a folder name that does not start with n or r keeps its backslashes as written, so
-    C:\\oracle\\rman never reads as a line break before "man".
+
+def _keyword_scan_views(text: str) -> tuple[str, ...]:
     """
-    if "\\n" not in text and "\\r" not in text:
-        return (text,)
-    unescaped: Final = (
-        WINDOWS_PATH_OR_ESCAPED_LINE_BREAK.sub(_unescape_line_breaks_outside_windows_paths, text)
-        if ":\\" in text
-        else ESCAPED_LINE_BREAK.sub(" \n", text)
-    )
+    The views keyword, phrase and conditional category checks scan, which keep a Windows path's backslashes as written.
+
+    A keyword match rejects the whole request, so a folder like rman in C:\\oracle\\rman must not read as a line
+    break before "man". A path whose folder names all start with n or r stays ambiguous and is unescaped, and a path
+    ends at a file name with a dot. Masking patterns keep every view, since masking a folder name costs nothing.
+    """
+    if ":\\" not in text:
+        return _scan_views(text)
+    unescaped: Final = WINDOWS_PATH_OR_ESCAPED_LINE_BREAK.sub(_unescape_line_breaks_outside_windows_paths, text)
     return (text,) if unescaped == text else (text, unescaped)
 
 
@@ -1758,7 +1761,7 @@ class ContentFilterGuardrail(CustomGuardrail):
             all_exceptions.extend(category.exceptions)
 
         # Check conditional categories first
-        views: Final = _scan_views(text)
+        views: Final = _keyword_scan_views(text)
         conditional_match: Final = next(
             filter(None, (self._check_conditional_categories(view, all_exceptions) for view in views)), None
         )

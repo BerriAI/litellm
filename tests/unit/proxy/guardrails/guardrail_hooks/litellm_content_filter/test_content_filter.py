@@ -2212,6 +2212,7 @@ async def test_windows_path_folder_starting_with_n_or_r_is_not_read_as_a_line_br
         '{"dir":"C:\\\\Users\\\\me","note":"\\nman"}',
         '["C:\\Users\\me","\\nman"]',
         'Tool result: "C:\\\\logs\\\\app\\nman"',
+        "Saved to C:\\tmp\\report.txt\\nman approved the change",
     ],
 )
 @pytest.mark.asyncio
@@ -2222,3 +2223,17 @@ async def test_keyword_right_after_an_escaped_line_break_is_still_blocked_next_t
         )
 
     assert exc_info.value.detail["category"] == "bias_gender"
+
+
+@pytest.mark.parametrize("input_type", ["request", "response"])
+@pytest.mark.asyncio
+async def test_value_right_after_an_escaped_line_break_that_follows_a_windows_folder_is_masked(
+    input_type: Literal["request", "response"],
+) -> None:
+    result: Final = await _pii_masking_filter().apply_guardrail(
+        inputs={"texts": ["Records:\\nC:\\exports\\data\\n123-45-6789\\nend"]},
+        request_data={"metadata": {}},
+        input_type=input_type,
+    )
+
+    assert result["texts"] == ["Records:\\nC:\\exports\\data\\n[US_SSN_REDACTED]\\nend"]
