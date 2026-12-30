@@ -37,6 +37,7 @@ from litellm.rust_bridge._rust import RustTableSwapped
 from litellm.types.utils import (
     Choices,
     CompletionTokensDetailsWrapper,
+    CustomPricingLiteLLMParams,
     Message,
     ModelResponse,
     PromptTokensDetailsWrapper,
@@ -3388,12 +3389,11 @@ _UPSTREAM_PROXY: Final = "http://upstream-litellm-proxy.test"
 _UPSTREAM_STATED_COST: Final = 0.000264
 _NOT_A_RATE: Final = (
     pytest.param({"output_vector_size": 3}, id="output_vector_size"),
-    pytest.param({"regional_processing_uplift_multiplier_eu": 1.1}, id="regional_processing_uplift_eu"),
-    pytest.param({"regional_processing_uplift_multiplier_us": 1.1}, id="regional_processing_uplift_us"),
-    pytest.param({"fedramp_uplift_multiplier": 1.1}, id="fedramp_uplift"),
-    pytest.param({"regional_endpoint_uplift_multiplier": 1.1}, id="regional_endpoint_uplift"),
-    pytest.param({"background_completion_window_discount_multiplier_2h": 0.75}, id="background_discount_2h"),
-    pytest.param({"background_completion_window_discount_multiplier_8h": 0.5}, id="background_discount_8h"),
+    *(
+        pytest.param({field: 0.75 if "discount" in field else 1.1}, id=field)
+        for field in CustomPricingLiteLLMParams.model_fields
+        if "multiplier" in field
+    ),
 )
 _UPSTREAM_BODIES: Final[Mapping[str, tuple[str, Mapping[str, object]]]] = {
     "completion": (
@@ -3585,3 +3585,45 @@ def test_mapped_model_sending_only_an_uplift_bills_the_cost_map_rates_with_that_
 
     assert isinstance(unadjusted, float) and unadjusted > 0
     assert adjusted == pytest.approx(unadjusted * 1.5)
+
+
+@pytest.mark.parametrize(
+    ("deployment_pricing", "request_pricing", "expected_cost"),
+    [
+        pytest.param({}, {"regional_processing_uplift_multiplier_eu": 1.1}, 0.04, id="unpriced_request_uplift"),
+        pytest.param({"regional_processing_uplift_multiplier_eu": 1.1}, {}, 0.04, id="deployment_uplift_only"),
+        pytest.param(
+            {"input_cost_per_image": 0.07}, {"regional_processing_uplift_multiplier_eu": 1.1}, 0.07, id="priced_image"
+        ),
+    ],
+)
+def test_router_image_call_bills_the_stated_cost_unless_its_deployment_names_an_image_price(
+    respx_mock: respx.MockRouter,
+    deployment_pricing: Mapping[str, float],
+    request_pricing: Mapping[str, float],
+    expected_cost: float,
+) -> None:
+    respx_mock.post(f"{_UPSTREAM_PROXY}/images/generations").mock(
+        return_value=httpx.Response(
+            200,
+            json={"created": 1, "data": [{"url": "https://example.com/image.png"}]},
+            headers={"x-litellm-response-cost": "0.04"},
+        )
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "upstream-image",
+                "litellm_params": {
+                    "model": "litellm_proxy/upstream-image",
+                    "api_base": _UPSTREAM_PROXY,
+                    "api_key": "<API_KEY>",
+                    **deployment_pricing,
+                },
+            }
+        ]
+    )
+
+    response: Final = router.image_generation(model="upstream-image", prompt="a red square", **request_pricing)
+
+    assert _billed(response) == pytest.approx(expected_cost)

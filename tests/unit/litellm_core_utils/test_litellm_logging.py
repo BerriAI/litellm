@@ -10083,7 +10083,7 @@ def test_provider_reported_cost_reaches_metadata_and_spend(reported_cost: float,
     assert logging_obj.model_call_details["standard_logging_object"]["response_cost"] == expected
 
 
-@pytest.mark.parametrize("pricing_policy", ["reported", "custom", "base"])
+@pytest.mark.parametrize("pricing_policy", ["reported", "custom", "uplift", "base"])
 @pytest.mark.parametrize("reported_cost", [None, 0.0, 0.37])
 @pytest.mark.parametrize("additional_cost", [0.0, 0.12])
 @pytest.mark.parametrize("cache_hit", [False, True])
@@ -10091,7 +10091,7 @@ def test_provider_reported_cost_reaches_metadata_and_spend(reported_cost: float,
 def test_reported_cost_respects_configured_pricing_and_additional_charges(
     monkeypatch: pytest.MonkeyPatch,
     custom_pricing_overrides_provider_returned_cost: bool,
-    pricing_policy: Literal["reported", "custom", "base"],
+    pricing_policy: Literal["reported", "custom", "uplift", "base"],
     reported_cost: float | None,
     additional_cost: float,
     cache_hit: bool,
@@ -10132,6 +10132,7 @@ def test_reported_cost_respects_configured_pricing_and_additional_charges(
                         if pricing_policy == "custom"
                         else {}
                     ),
+                    **({"regional_processing_uplift_multiplier_eu": 1.1} if pricing_policy == "uplift" else {}),
                 }
             },
         },
@@ -10143,7 +10144,7 @@ def test_reported_cost_respects_configured_pricing_and_additional_charges(
         choices=[{"message": {"role": "assistant", "content": "ok"}}],
         usage=Usage(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens),
     )
-    reported_cost_wins: Final = pricing_policy == "reported" or (
+    reported_cost_wins: Final = pricing_policy in ("reported", "uplift") or (
         pricing_policy == "custom" and not custom_pricing_overrides_provider_returned_cost
     )
     base_cost: Final = (
