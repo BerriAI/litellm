@@ -8,7 +8,11 @@ from typing import Final
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
-from litellm.types.integrations.custom_logger import AgenticLoopLimitError, AgenticLoopToolChoiceError
+from litellm.types.integrations.custom_logger import (
+    AgenticLoopLimitError,
+    AgenticLoopSafetyError,
+    AgenticLoopToolChoiceError,
+)
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.utils import (
     ChatCompletionMessageCustomToolCall,
@@ -99,11 +103,13 @@ def finalize_refused_responses_turn(response: ResponsesAPIResponse, tool_calls: 
 def _plain_reason(rail: Exception) -> str:
     match rail:
         case AgenticLoopLimitError():
-            return "the turn reached the deployment's max_agentic_loops"
+            return "the turn reached its max_agentic_loops limit"
         case AgenticLoopToolChoiceError():
             return "the request's allowed_tools tool_choice excludes a tool the model called"
-        case _:
+        case _ if type(rail) is AgenticLoopSafetyError:
             return "the model repeated the same tool calls"
+        case _:
+            return "an agentic loop safety check stopped it"
 
 
 def with_agentic_loop_refusal(turn: object, rail: Exception, tool_calls: object) -> object:

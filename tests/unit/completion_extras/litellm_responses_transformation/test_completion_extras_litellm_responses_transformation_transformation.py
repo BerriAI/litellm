@@ -10231,3 +10231,49 @@ def test_a_refused_turn_of_reasoning_alone_raises_except_where_the_bridge_answer
         return
     answered: Final = transformed()
     assert (answered.choices[0].message.content, answered.choices[0].finish_reason) == ("", "stop")
+
+
+@pytest.mark.parametrize(
+    "rail, reason",
+    [
+        ("limit", "the turn reached its max_agentic_loops limit"),
+        ("repeat", "the model repeated the same tool calls"),
+        ("tool_choice", "the request's allowed_tools tool_choice excludes a tool the model called"),
+    ],
+)
+def test_each_refusing_rail_names_its_own_reason_on_the_typed_error(rail: str, reason: str) -> None:
+    from types import SimpleNamespace
+
+    from litellm.litellm_core_utils.agentic_loop_refusal import with_agentic_loop_refusal
+    from litellm.types.integrations.custom_logger import (
+        AgenticLoopLimitError,
+        AgenticLoopSafetyError,
+        AgenticLoopToolChoiceError,
+    )
+
+    error: Final = {
+        "limit": AgenticLoopLimitError("Exceeded max_agentic_loops=1"),
+        "repeat": AgenticLoopSafetyError("Agentic loop detected repeated tool-call fingerprint; aborting rerun"),
+        "tool_choice": AgenticLoopToolChoiceError("gpt-6.3-astra"),
+    }[rail]
+    reasoning_only: Final = ResponsesAPIResponse(
+        **{**_lookup_round("call_1", 100, 20), "output": [{"type": "reasoning", "id": "rs_call_1", "summary": []}]}
+    )
+    turn: Final = with_agentic_loop_refusal(reasoning_only, error, {"tool_calls": [{"id": "call_1", "name": "lookup_rows"}]})
+
+    with pytest.raises(litellm.AgenticLoopRefusedError) as refused:
+        LiteLLMResponsesTransformationHandler().transform_response(
+            model="gpt-6.3-astra",
+            raw_response=turn,
+            model_response=ModelResponse(),
+            logging_obj=SimpleNamespace(model_call_details={}, bridged_chat_request=None),
+            request_data={},
+            messages=[],
+            optional_params={},
+            litellm_params={"custom_llm_provider": "openai"},
+            encoding=None,
+        )
+
+    assert reason in str(refused.value)
+    assert refused.value.rail == type(error).__name__
+    assert "gpt-6.3-astra" not in str(refused.value)
