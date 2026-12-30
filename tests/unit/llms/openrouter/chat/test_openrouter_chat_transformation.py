@@ -1315,7 +1315,7 @@ async def test_openrouter_sdk_retry_bills_the_failed_attempt() -> None:
         response: Final = litellm.completion(
             model="openrouter/openai/gpt-4o",
             messages=[{"role": "user", "content": "hi"}],
-            api_key="sk-test",
+            api_key="<API_KEY>",
             num_retries=1,
             callbacks=[recorder],
             client=HTTPHandler(client=sync_client),
@@ -1339,7 +1339,7 @@ async def test_openrouter_async_sdk_retry_bills_the_failed_attempt() -> None:
         response: Final = await litellm.acompletion(
             model="openrouter/openai/gpt-4o",
             messages=[{"role": "user", "content": "hi"}],
-            api_key="sk-test",
+            api_key="<API_KEY>",
             num_retries=1,
             callbacks=[recorder],
             client=AsyncHTTPHandler(client=async_client),

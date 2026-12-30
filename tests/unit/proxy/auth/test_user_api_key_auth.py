@@ -2430,20 +2430,25 @@ async def test_key_model_allowlist_applies_to_the_model_selected_by_the_url(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("served_by_router", [True, False], ids=["router", "litellm-model-proxy"])
 async def test_key_model_allowlist_applies_to_context_window_fallback_dict_targets(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, served_by_router: bool
 ) -> None:
     from litellm.proxy._types import ProxyErrorTypes
     from litellm.proxy.auth.user_api_key_auth import enforce_key_and_fallback_model_access
 
     monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", None)
     monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", {})
-    monkeypatch.setattr(litellm.proxy.proxy_server, "user_model", None)
-    router: Final = litellm.Router(
-        model_list=[
-            {"model_name": name, "litellm_params": {"model": f"openai/{name}", "api_key": "sk-fake"}}
-            for name in ("cheap-model", "premium-model")
-        ]
+    monkeypatch.setattr(litellm.proxy.proxy_server, "user_model", None if served_by_router else "cheap-model")
+    router: Final = (
+        litellm.Router(
+            model_list=[
+                {"model_name": name, "litellm_params": {"model": f"openai/{name}", "api_key": "<API_KEY>"}}
+                for name in ("cheap-model", "premium-model")
+            ]
+        )
+        if served_by_router
+        else None
     )
 
     async def authorize(fallback_model: str) -> None:
@@ -2455,7 +2460,7 @@ async def test_key_model_allowlist_applies_to_context_window_fallback_dict_targe
             request=StarletteRequest(
                 {"type": "http", "method": "POST", "path": route, "headers": [], "query_string": b""}
             ),
-            llm_model_list=list(router.model_list),
+            llm_model_list=None if router is None else list(router.model_list),
             llm_router=router,
         )
 
