@@ -3,7 +3,8 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { apiClient } from "@/components/networking";
-import { parseRefreshHours, SkillRefreshSchedule } from "./SkillRefreshSchedule";
+import { SkillRefreshSchedule } from "./SkillRefreshSchedule";
+import { parseRefreshHours } from "./skill-refresh-schedule/schema";
 
 vi.mock("@/components/networking", () => ({
   apiClient: { get: vi.fn(), post: vi.fn(), delete: vi.fn() },
@@ -62,6 +63,20 @@ describe("SkillRefreshSchedule", () => {
       accessToken: "token",
       body: { interval_hours: 12 },
     });
+  });
+
+  it("saves once when Schedule is clicked again right after the first click", async () => {
+    vi.mocked(apiClient.get).mockResolvedValue(unscheduled);
+    vi.mocked(apiClient.post).mockResolvedValue(scheduled);
+    renderSchedule();
+    await screen.findByText("Automatic refresh is off");
+
+    const schedule = screen.getByRole("button", { name: "Schedule" });
+    fireEvent.click(schedule);
+    fireEvent.click(schedule);
+
+    expect(await screen.findByText(/Refreshing every 12h/)).toBeInTheDocument();
+    expect(apiClient.post).toHaveBeenCalledTimes(1);
   });
 
   it("does not send an interval the proxy would reject", async () => {

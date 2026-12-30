@@ -154,6 +154,8 @@ def signed_gateway(
             ],
             "user_id_jwt_field": "sub",
             "team_id_jwt_field": "team",
+            "user_id_upsert": True,
+            "fallback_to_db_teams": True,
             "agent_id_jwt_field": "agent",
             "team_allowed_routes": ["mcp_routes", "/v1/memory", "/v1/memory/*"],
         }
@@ -237,6 +239,8 @@ def test_agent_memory_is_shared_across_authorized_users_and_teams(
         assert read(sibling) == {"Friday release", "Release FAQ"}
         assert read(other_team) == {"Release checklist"}
         assert read(teamless) == {"Release checklist"}
+        peer_without_claim: Final = token(peer, release)
+        assert read(peer_without_claim) == {"Release checklist", "Friday release"}
         assert gateway.request("GET", path, key=token(outsider, release)).status_code in (401, 403, 404)
         assert read(human) == {"Personal release notes", "Friday release"}
         assert (
@@ -253,7 +257,7 @@ def test_agent_memory_is_shared_across_authorized_users_and_teams(
         assert editor.call("update_knowledge", {**_TARGET, "id": saved["memory_id"], "content": "Release steps"}).ok
         assert read(writer) == {"Release steps", "Friday release"}
         gateway.post("/team/member_delete", {"team_id": engineering, "user_id": peer})
-        revoked: Final = gateway.request("GET", path, key=reader)
+        revoked: Final = gateway.request("GET", path, key=peer_without_claim)
         assert revoked.status_code in (401, 403, 404)
         assert gateway.request("DELETE", path, key=writer).status_code == 200
 
@@ -301,8 +305,10 @@ def test_user_can_manage_granted_agent_memory_without_an_agent_claim(
         edit: Final = {**_TARGET, "id": saved["memory_id"], "content": "Release steps"}
         assert tools.call("update_knowledge", edit).ok
         assert gateway.request("GET", path, key=writer).json()["value"] == "Release steps"
+        member_without_claim: Final = login(member)
+        assert gateway.request("GET", path, key=member_without_claim).json()["value"] == "Release steps"
         gateway.post("/team/member_delete", {"team_id": team, "user_id": member})
-        for denied in (writer, login(scenario.user(user_role="internal_user"))):
+        for denied in (member_without_claim, login(scenario.user(user_role="internal_user"))):
             assert gateway.request("GET", path, key=denied).status_code in (401, 403, 404)
             assert gateway.request("POST", endpoint, payload, key=denied).status_code in (401, 403)
             assert gateway.request("DELETE", path, key=denied).status_code in (401, 403, 404)
