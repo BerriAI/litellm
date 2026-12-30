@@ -2552,7 +2552,6 @@ export const userConnectionsListCall = (accessToken: string): Promise<UserProvid
   apiClient.get<UserProviderConnectionsResponse>("/credentials/user_connections", { accessToken });
 
 export interface ClaudeCodeGrant {
-  connection_token: string;
   base_path: string;
 }
 

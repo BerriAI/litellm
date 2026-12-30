@@ -1754,6 +1754,35 @@ async def test_proxy_caller_region_reaches_only_a_deployment_that_opts_in(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_aws_without_env_bearers_or_endpoints")
+async def test_a_vector_stores_own_embedding_region_reaches_a_pinned_deployment_on_a_proxy_callers_search(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.llms.base_llm.vector_store.transformation import RouterVectorStoreEmbeddingExecutor
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    bedrock: Final = respx_mock.post(host__regex=r"bedrock-runtime\..*\.amazonaws\.com").mock(
+        return_value=httpx.Response(200, json={"embedding": [0.25, 0.5], "inputTextTokenCount": 1})
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "store-embedding",
+                "litellm_params": {"model": "bedrock/amazon.titan-embed-text-v2:0", **_AWS_DEPLOYMENT_CREDENTIALS},
+            }
+        ],
+        num_retries=0,
+    )
+
+    response: Final = await RouterVectorStoreEmbeddingExecutor(router=router, metadata=_proxy_caller_metadata()).aembed(
+        "store-embedding", "launch code", {"aws_region_name": "us-west-2"}
+    )
+
+    assert bedrock.calls[0].request.url.host == "bedrock-runtime.us-west-2.amazonaws.com"
+    assert response.data[0]["embedding"] == [0.25, 0.5]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_aws_without_env_bearers_or_endpoints")
 async def test_proxy_caller_region_reaches_only_the_batch_members_that_opt_in(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
