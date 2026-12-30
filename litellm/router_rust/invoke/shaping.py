@@ -565,7 +565,7 @@ def _configured_databricks_auth_a_caller_overrides(
     if deployment_provider(deployment_params) not in _DATABRICKS_PROVIDERS:
         return _NO_OVERRIDES
     caller_base: Final = any(kwargs.get(key) not in (None, "") for key in ("api_base", "base_url"))
-    caller_pair: Final = any(_sent_by_caller(key, defaults, kwargs) for key in DATABRICKS_OAUTH_KWARGS_KEYS)
+    caller_pair: Final = any(kwargs.get(key) for key in DATABRICKS_OAUTH_KWARGS_KEYS)
     if not (caller_base or caller_pair):
         return _NO_OVERRIDES
     pair: Final = tuple(
@@ -610,16 +610,10 @@ def _named_credential_values(
     return CredentialAccessor.get_credential_values(name) if name is not None else _NO_OVERRIDES
 
 
-def _sent_by_caller(key: str, defaults: Mapping[str, object], kwargs: Mapping[str, object]) -> bool:
-    return bool(kwargs.get(key)) and kwargs.get(key) != defaults.get(key)
-
-
 def _configured_not_sent(
     key: str, deployment_params: Mapping[str, object], defaults: Mapping[str, object], kwargs: Mapping[str, object]
 ) -> bool:
-    if key not in kwargs:
-        return configures_credential(key, kwargs, deployment_params, defaults)
-    return bool(defaults.get(key)) and kwargs.get(key) == defaults.get(key)
+    return key not in kwargs and configures_credential(key, kwargs, deployment_params, defaults)
 
 
 # --- the deployment --------------------------------------------------------------------------

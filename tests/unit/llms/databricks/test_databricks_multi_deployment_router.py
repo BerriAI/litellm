@@ -850,6 +850,29 @@ async def test_blank_caller_pair_keeps_the_configured_pair(blank: str | None, re
 
 @responses.activate
 @pytest.mark.asyncio
+async def test_caller_pair_sharing_the_router_default_client_id_is_used_whole(respx_mock: respx.MockRouter) -> None:
+    _token_endpoint_accepting(("configured-id", "caller-secret"))
+    chat: Final = respx_mock.post(_CHAT_URL_A).respond(json=_CHAT_RESPONSE_A)
+    router: Final = Router(
+        model_list=[
+            {"model_name": "oauth-model", "litellm_params": {"model": "databricks/dbrx-instruct", "api_base": _BASE_A}}
+        ],
+        default_litellm_params=dict(_CONFIGURED_PAIR),
+    )
+
+    response: Final = await router.acompletion(
+        model="oauth-model",
+        messages=[{"role": "user", "content": "hi"}],
+        databricks_client_id="configured-id",
+        databricks_client_secret="caller-secret",
+    )
+
+    assert response.choices[0].message.content == "from workspace a"
+    assert chat.calls.last.request.headers["Authorization"] == "Bearer token-a"
+
+
+@responses.activate
+@pytest.mark.asyncio
 async def test_configured_oauth_pair_rejection_cools_down_the_deployment(respx_mock: respx.MockRouter) -> None:
     _token_endpoint_accepting(("configured-id", "rotated-secret"))
     respx_mock.post(_CHAT_URL_A).respond(json=_CHAT_RESPONSE_A)
