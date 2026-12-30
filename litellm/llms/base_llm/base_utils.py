@@ -93,6 +93,9 @@ class BaseTokenCounter(ABC):
         """
         return False
 
+    def with_reasoning_effort(self, reasoning_effort: str) -> "BaseTokenCounter":
+        return self
+
 
 class BaseLLMModelInfo(ABC):
     def get_provider_info(

@@ -1,9 +1,13 @@
-import { History, Inbox, Plus } from "lucide-react";
+import { ArrowLeft, Inbox, Plus } from "lucide-react";
 import { parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Field, FieldLabel } from "@/components/ui/field";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ChangeList } from "./ChangeList";
 import { ChangeProposal } from "./ChangeProposal";
 import { ChangeReview } from "./ChangeReview";
@@ -35,6 +39,7 @@ export default function AgentChanges({ admin, userId, agents, teams, onDeployed 
   const [earlier, setEarlier] = useState<ChangeDetail>();
   const proposing = changes === "propose";
   const history = admin && changes === "history";
+  const listing = !proposing && !changeId;
   const status = changeStatus ?? (admin ? "proposed" : "all");
   const open = (id: string) => void update({ changeId: id });
   const show = (view: "queue" | "history") => {
@@ -53,6 +58,35 @@ export default function AgentChanges({ admin, userId, agents, teams, onDeployed 
   const listTitle = admin ? t("queue") : t("mine");
   const listHint = admin ? t("queueHint") : t("mineHint");
   const list = { admin, userId, focusId: returnTo, onSelect: open };
+  const statusId = useId();
+  const statusItems = statuses.map((item) => ({ value: item, label: item === "all" ? t("all") : t(`state.${item}`) }));
+  const requests = (
+    <>
+      <div className="flex items-center gap-2">
+        <Label htmlFor={statusId}>{t("show")}</Label>
+        <Select
+          items={statusItems}
+          value={status}
+          onValueChange={(next) => {
+            setReturnTo(undefined);
+            void update({ changeStatus: next });
+          }}
+        >
+          <SelectTrigger id={statusId} size="sm" className="w-48">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {statusItems.map((item) => (
+              <SelectItem key={item.value} value={item.value}>
+                {item.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+      <ChangeList {...list} status={status === "all" ? undefined : status} />
+    </>
+  );
   return (
     <>
       <Button variant="outline" onClick={() => show("queue")}>
@@ -68,7 +102,7 @@ export default function AgentChanges({ admin, userId, agents, teams, onDeployed 
         onOpenChange={(next) => !next && void update(null)}
         disablePointerDismissal={proposing}
       >
-        <DialogContent className="max-h-[90dvh] grid-cols-1 overflow-auto p-4 sm:max-w-2xl sm:p-6">
+        <DialogContent className="max-h-[90dvh] grid-cols-1 overflow-auto p-4 sm:max-w-3xl sm:p-6">
           <DialogHeader className="min-w-0 pr-8">
             <DialogTitle>{proposing ? t("propose") : listTitle}</DialogTitle>
             <DialogDescription>{proposing ? t("proposeHint") : listHint}</DialogDescription>
@@ -76,7 +110,8 @@ export default function AgentChanges({ admin, userId, agents, teams, onDeployed 
           {proposing && <ChangeProposal userId={userId} earlier={earlier} onSent={sent} />}
           {!proposing && changeId && (
             <>
-              <Button autoFocus variant="link" className="w-fit px-0" onClick={() => back(changeId)}>
+              <Button autoFocus variant="ghost" size="sm" className="-ml-2.5 w-fit" onClick={() => back(changeId)}>
+                <ArrowLeft />
                 {t("back")}
               </Button>
               <ChangeReview
@@ -92,60 +127,29 @@ export default function AgentChanges({ admin, userId, agents, teams, onDeployed 
               />
             </>
           )}
-          {!proposing && !changeId && (
-            <div className="grid min-w-0 gap-3">
-              {admin && (
-                <div className="flex gap-2">
-                  <Button
-                    variant={history ? "ghost" : "secondary"}
-                    aria-pressed={!history}
-                    onClick={() => show("queue")}
-                  >
-                    <Inbox />
-                    {t("requests")}
-                  </Button>
-                  <Button
-                    variant={history ? "secondary" : "ghost"}
-                    aria-pressed={history}
-                    onClick={() => show("history")}
-                  >
-                    <History />
-                    {t("versions")}
-                  </Button>
-                </div>
-              )}
-              {history ? (
-                <>
-                  <AgentPicker
-                    selected={historyAgent}
-                    agents={agents}
-                    onPick={(agent) => void update({ historyAgent: agent })}
-                  />
-                  {historyAgent && <ChangeList {...list} status="deployed" resourceId={historyAgent} />}
-                </>
-              ) : (
-                <>
-                  <label className="flex items-center gap-2">
-                    {t("show")}
-                    <select
-                      className="h-9 rounded-md border bg-background px-2 text-sm"
-                      value={status}
-                      onChange={(e) => {
-                        setReturnTo(undefined);
-                        void update({ changeStatus: statuses.find((item) => item === e.target.value) ?? null });
-                      }}
-                    >
-                      {statuses.map((item) => (
-                        <option key={item} value={item}>
-                          {item === "all" ? t("all") : t(`state.${item}`)}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <ChangeList {...list} status={status === "all" ? undefined : status} />
-                </>
-              )}
-            </div>
+          {listing && !admin && <div className="grid min-w-0 gap-3">{requests}</div>}
+          {listing && admin && (
+            <Tabs value={history ? "history" : "queue"} onValueChange={show} className="min-w-0 gap-3">
+              <TabsList variant="line" className="h-auto w-full justify-start rounded-none border-b p-0">
+                <TabsTrigger value="queue" className="flex-none rounded-none px-4 py-2">
+                  {t("requests")}
+                </TabsTrigger>
+                <TabsTrigger value="history" className="flex-none rounded-none px-4 py-2">
+                  {t("versions")}
+                </TabsTrigger>
+              </TabsList>
+              <TabsContent value="queue" className="grid min-w-0 gap-3">
+                {requests}
+              </TabsContent>
+              <TabsContent value="history" className="grid min-w-0 gap-3">
+                <AgentPicker
+                  selected={historyAgent}
+                  agents={agents}
+                  onPick={(agent) => void update({ historyAgent: agent })}
+                />
+                {historyAgent && <ChangeList {...list} status="deployed" resourceId={historyAgent} />}
+              </TabsContent>
+            </Tabs>
           )}
         </DialogContent>
       </Dialog>
@@ -157,24 +161,29 @@ type AgentPickerProps = { selected: string | null; agents: readonly AgentName[];
 
 function AgentPicker({ selected, agents, onPick }: AgentPickerProps) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
+  const id = useId();
   // A deleted agent reached by its link is still shown, as its ID.
   const unlisted = selected && !agents.some((agent) => agent.agent_id === selected) ? selected : null;
+  const items = [
+    { value: "", label: t("pickAgent") },
+    ...(unlisted ? [{ value: unlisted, label: unlisted }] : []),
+    ...agents.map((agent) => ({ value: agent.agent_id, label: agent.agent_name })),
+  ];
   return (
-    <label className="grid min-w-0 gap-1">
-      {t("historyAgent")}
-      <select
-        className="h-9 w-full min-w-0 rounded-md border bg-background px-2 text-sm"
-        value={selected ?? ""}
-        onChange={(e) => onPick(e.target.value || null)}
-      >
-        <option value="">{t("pickAgent")}</option>
-        {unlisted && <option value={unlisted}>{unlisted}</option>}
-        {agents.map((agent) => (
-          <option key={agent.agent_id} value={agent.agent_id}>
-            {agent.agent_name}
-          </option>
-        ))}
-      </select>
-    </label>
+    <Field className="min-w-0 gap-1">
+      <FieldLabel htmlFor={id}>{t("historyAgent")}</FieldLabel>
+      <Select items={items} value={selected ?? ""} onValueChange={(next) => onPick(next || null)}>
+        <SelectTrigger id={id} size="sm" className="w-full min-w-0">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {items.map((item) => (
+            <SelectItem key={item.value} value={item.value}>
+              {item.label}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </Field>
   );
 }

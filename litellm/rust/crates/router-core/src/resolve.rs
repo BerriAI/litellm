@@ -164,7 +164,8 @@ fn across_teams(registry: &Registry, model: &str) -> Result<Vec<Arc<Deployment>>
 /// The access groups of the rows `_core_get_model_list(model_name, team_id)` lists: the
 /// group's deployments, an alias's target deployments, a routing group's rows (which carry no
 /// access groups), and only when there are none of those, the wildcard's deployments the team
-/// may use.
+/// may use. An alias whose target only another team's deployments serve has none, as the
+/// target does.
 pub fn model_access_groups(
     registry: &Registry,
     model: &str,
@@ -181,7 +182,12 @@ pub fn model_access_groups(
     if let Some(group) = registry.routing_group_named(model) {
         stripped_rows += routing_group_rows(registry, group, None).len();
     }
-    if rows.is_empty() && stripped_rows == 0 {
+    let alias_serves_another_team = || {
+        registry.alias_of(model).is_some_and(|target| {
+            all_deployments(registry, target, None).is_ok_and(|served| !served.is_empty())
+        })
+    };
+    if rows.is_empty() && stripped_rows == 0 && !alias_serves_another_team() {
         rows = registry
             .wildcard_for(model)
             .map(|(_, deployments)| deployments)
@@ -924,6 +930,35 @@ mod tests {
                 .collect::<Vec<_>>(),
             expected
         );
+    }
+
+    #[rstest]
+    #[case::a_team_the_target_does_not_serve(Some("team-t"), &[])]
+    #[case::the_team_that_owns_the_target(Some("team-u"), &["u-group"])]
+    #[case::no_team(None, &["u-group"])]
+    fn an_alias_to_another_teams_model_does_not_take_a_wildcards_access_groups(
+        #[case] team_id: Option<&str>,
+        #[case] expected: &[&str],
+    ) {
+        let specs: Vec<DeploymentSpec> = serde_json::from_value(json!([
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*"}, "model_info": {"id": "wild", "access_groups": ["wild-group"]}},
+            {"model_name": "tgt", "litellm_params": {"model": "openai/x"}, "model_info": {"id": "x", "access_groups": ["u-group"], "team_id": "team-u"}},
+        ]))
+        .unwrap();
+        let aliases = BTreeMap::from([
+            ("openai/my-alias".to_owned(), "tgt".to_owned()),
+            ("openai/dangling".to_owned(), "missing".to_owned()),
+        ]);
+        let registry = Registry::build(specs, aliases, Vec::new()).unwrap();
+
+        let groups = |model: &str| -> Vec<String> {
+            model_access_groups(&registry, model, team_id)
+                .into_iter()
+                .collect()
+        };
+
+        assert_eq!(groups("openai/my-alias"), expected);
+        assert_eq!(groups("openai/dangling"), ["wild-group"]);
     }
 
     #[test]

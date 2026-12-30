@@ -31,6 +31,7 @@ const BEDROCK_PROVIDER_CONFIG: &str = "bedrock_provider_config";
 const CONFIG_NATIVE_OUTPUT_BY_DEFAULT: &str = "supports_native_structured_output_by_default";
 const OUTPUT_CONFIG: &str = "supports_output_config";
 const PER_TURN_CONTROL: &str = "supports_per_turn_control";
+const THINKING_TOKEN_COUNT: &str = "supports_thinking_token_count";
 const PER_TURN_EFFORT: &str = "supports_per_turn_effort";
 const SERVER_SIDE_FALLBACK: &str = "supports_server_side_fallback";
 const PROMPT_CACHE_TTL_PRICE: &str = "cache_creation_input_token_cost_above_1hr";
@@ -221,7 +222,15 @@ pub fn bedrock_model_capabilities(
     };
     let base_probe = Probe::new(catalog, base, bedrock_model(base), BEDROCK, &|_| None);
     let mapped = base_probe.factory(NATIVE_OUTPUT);
-    let opted_out = declared(NATIVE_OUTPUT) == Some(false)
+    let copied_row = mapped
+        && declared(NATIVE_OUTPUT) == Some(false)
+        && declared(BEDROCK_NATIVE_OUTPUT) == Some(true);
+    let declared_native = if copied_row {
+        None
+    } else {
+        declared(NATIVE_OUTPUT)
+    };
+    let opted_out = declared_native == Some(false)
         || declared(BEDROCK_NATIVE_OUTPUT).map_or_else(
             || mapped_native_output_flag(catalog, base) == Some(false),
             |opted_in| !opted_in,
@@ -242,14 +251,16 @@ pub fn bedrock_model_capabilities(
         supports_tool_search: probe.supports("supports_tool_search"),
         supports_per_turn_control: declared(PER_TURN_CONTROL)
             .unwrap_or_else(|| probe.supports(PER_TURN_CONTROL)),
+        supports_thinking_token_count: declared(THINKING_TOKEN_COUNT)
+            .unwrap_or_else(|| probe.supports(THINKING_TOKEN_COUNT)),
         supports_per_turn_effort: declared(PER_TURN_EFFORT)
             .unwrap_or_else(|| probe.supports(PER_TURN_EFFORT)),
         supports_server_side_fallback: declared(SERVER_SIDE_FALLBACK)
             .unwrap_or_else(|| base_probe.supports(SERVER_SIDE_FALLBACK)),
         native_output: NativeOutputSupport {
-            enabled: declared(NATIVE_OUTPUT)
+            enabled: declared_native
                 .unwrap_or_else(|| declared(BEDROCK_NATIVE_OUTPUT) != Some(false) && mapped),
-            opt_in: declared(NATIVE_OUTPUT) != Some(false)
+            opt_in: declared_native != Some(false)
                 && declared(BEDROCK_NATIVE_OUTPUT)
                     .unwrap_or_else(|| base_probe.factory(BEDROCK_NATIVE_OUTPUT)),
             mapped,
@@ -931,10 +942,15 @@ mod tests {
     #[case::native_off("bedrock/us.anthropic.claude-opus-4-8", &[("supports_native_structured_output", false)], (XHIGH, [true, true, true, true, false, false, true, false]))]
     #[case::bedrock_native_off("bedrock/us.anthropic.claude-opus-4-8", &[("supports_bedrock_native_structured_output", false)], (XHIGH, [true, true, true, true, false, false, true, false]))]
     #[case::per_turn_off("bedrock/us.anthropic.claude-opus-4-8", &[("supports_per_turn_control", false)], (XHIGH, [true, true, true, false, true, true, true, false]))]
-    #[case::native_off_opt_in(
+    #[case::copied_catalog_row_on_a_native_model(
         "bedrock/us.anthropic.claude-opus-4-8",
         &[("supports_native_structured_output", false), ("supports_bedrock_native_structured_output", true)],
-        (XHIGH, [true, true, true, true, false, false, true, false])
+        (XHIGH, [true, true, true, true, true, true, true, false])
+    )]
+    #[case::copied_catalog_row_on_a_model_without_native_output(
+        "bedrock/us.anthropic.claude-opus-4-1-20250805-v1:0",
+        &[("supports_native_structured_output", false), ("supports_bedrock_native_structured_output", true)],
+        (None, [false; 8])
     )]
     #[case::unforceable_native_on("bedrock/anthropic.claude-fable-5-1", &[("supports_native_structured_output", true)], (XHIGH, [true, true, true, true, true, false, true, true]))]
     #[case::unforceable_opt_in("bedrock/anthropic.claude-fable-5-1", &[("supports_bedrock_native_structured_output", true)], (XHIGH, [true, true, true, true, true, true, true, true]))]
@@ -993,6 +1009,43 @@ mod tests {
         assert_eq!(
             bedrock_model_capabilities(&bundled, model, None, &lookup)
                 .supports_server_side_fallback,
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::haiku_4_5("bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0", &[], true)]
+    #[case::sonnet_4_6("bedrock/us.anthropic.claude-sonnet-4-6", &[], true)]
+    #[case::opus_5_6_invoke("bedrock/invoke/global.anthropic.claude-opus-5-6", &[], true)]
+    #[case::unmapped_claude_version("bedrock/anthropic.claude-opus-9-9-v1:0", &[], true)]
+    #[case::opus_4_1("bedrock/us.anthropic.claude-opus-4-1-20250805-v1:0", &[], false)]
+    #[case::other_family("bedrock/amazon.nova-pro-v1:0", &[], false)]
+    #[case::declared_off(
+        "bedrock/us.anthropic.claude-sonnet-4-6",
+        &[("supports_thinking_token_count", false)],
+        false
+    )]
+    #[case::declared_on(
+        "bedrock/us.anthropic.claude-opus-4-1-20250805-v1:0",
+        &[("supports_thinking_token_count", true)],
+        true
+    )]
+    fn thinking_token_count_reads_the_deployment_flag_then_the_catalog(
+        bundled: Catalog,
+        #[case] model: &str,
+        #[case] declared: &[(&str, bool)],
+        #[case] expected: bool,
+    ) {
+        let lookup = |capability: &str| {
+            declared
+                .iter()
+                .find(|(name, _)| *name == capability)
+                .map(|(_, supported)| *supported)
+        };
+
+        assert_eq!(
+            bedrock_model_capabilities(&bundled, model, None, &lookup)
+                .supports_thinking_token_count,
             expected
         );
     }

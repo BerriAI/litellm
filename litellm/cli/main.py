@@ -268,6 +268,7 @@ def proxy_worker_app() -> "ASGIApp":
         from litellm.proxy.proxy_cli import ProxyInitializationHelpers
 
         ProxyInitializationHelpers.apply_worker_log_config(os.environ)
+        ProxyInitializationHelpers.apply_worker_logging_settings(os.environ)
         from litellm.proxy.proxy_server import app
         from litellm.proxy.rust_forward.mode import rust_forward_mode
         from litellm.proxy.rust_forward.peer import wrap

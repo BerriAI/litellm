@@ -755,22 +755,6 @@ class GuardrailRegistry:
         except Exception as e:
             raise Exception(f"Error getting guardrail from DB: {e}")
 
-    async def get_guardrail_by_name_from_db(self, guardrail_name: str, prisma_client: PrismaClient) -> Guardrail | None:
-        """
-        Get a guardrail by its name from the database
-        """
-        try:
-            guardrail: Final = await _guardrail_table(prisma_client).find_unique(
-                where={"guardrail_name": guardrail_name}
-            )
-
-            if not guardrail:
-                return None
-
-            return guardrail_from_db_row(guardrail)
-        except Exception as e:
-            raise Exception(f"Error getting guardrail from DB: {e}")
-
     @staticmethod
     async def rotate_guardrail_params_master_key(prisma_client: PrismaClient, new_master_key: str) -> int:
         """Re-encrypt every guardrail row's sensitive litellm_params under the key the proxy decrypts with after the
@@ -1321,32 +1305,6 @@ class InMemoryGuardrailHandler:
         )
 
         return _guardrail_callback
-
-    def update_in_memory_guardrail(
-        self,
-        guardrail_id: str,
-        guardrail: Guardrail,
-        source: Literal["db", "config"] = "db",
-        *,
-        reject_invalid_logging_only_scope: bool = False,
-    ) -> None:
-        """
-        Update a guardrail in memory: a changed name or litellm_params rebuilds the
-        live callback from the new row (fail-closed: an invalid row keeps the
-        previous instance and raises), anything else only refreshes the stored row
-        """
-        updated_guardrail: Final = cast(Guardrail, {**guardrail, "guardrail_id": guardrail_id})
-        if self._has_guardrail_params_changed(guardrail_id, updated_guardrail):
-            self.reinitialize_guardrail(
-                guardrail=updated_guardrail,
-                source=source,
-                reject_invalid_logging_only_scope=reject_invalid_logging_only_scope,
-            )
-            return
-        if reject_invalid_logging_only_scope:
-            self._reject_invalid_logging_only_scope(guardrail_id, updated_guardrail)
-        self.IN_MEMORY_GUARDRAILS[guardrail_id] = updated_guardrail
-        self._sources[guardrail_id] = source
 
     def delete_in_memory_guardrail(self, guardrail_id: str) -> None:
         """
