@@ -174,33 +174,6 @@ const hasRunningCheck = (statuses: HealthStatusMap): boolean =>
 const finishedOnly = (statuses: HealthStatusMap): HealthStatusMap =>
   Object.fromEntries(Object.entries(statuses).filter(([, status]) => !status.loading));
 
-interface FullRun {
-  pageModelIds: string[];
-  listModelIds: () => Promise<string[]>;
-  checkModel: (modelId: string) => Promise<void>;
-  isReplaced: () => boolean;
-}
-
-const runLimitedChecks = async ({ pageModelIds, listModelIds, checkModel, isReplaced }: FullRun): Promise<string[]> => {
-  const running = new Set<Promise<void>>();
-  const startChecks = async (modelIds: string[]) => {
-    for (const modelId of modelIds) {
-      if (running.size >= MAX_CONCURRENT_HEALTH_CHECKS) await Promise.race(running);
-      if (isReplaced()) return;
-      const check: Promise<void> = checkModel(modelId).finally(() => running.delete(check));
-      running.add(check);
-    }
-  };
-
-  const listing = listModelIds();
-  const firstIds = [...new Set(pageModelIds)];
-  await startChecks(firstIds);
-  const modelIds = [...new Set([...firstIds, ...(await listing)])];
-  await startChecks(modelIds.slice(firstIds.length));
-  await Promise.all(running);
-  return modelIds;
-};
-
 interface HealthCheckComponentProps {
   accessToken: string | null;
   modelData: any;
@@ -244,6 +217,8 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
     modelName: string;
     response: unknown;
   } | null>(null);
+
+  useEffect(() => () => void setModelHealthStatuses(finishedOnly), [setModelHealthStatuses]);
 
   // Initialize health statuses on component mount (keyed by model id)
   useEffect(() => {
@@ -388,7 +363,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
   const runAllHealthChecks = async () => {
     if (hasRunningCheck(getModelHealthStatuses())) return;
 
-    const visibleModelsToCheck = hasSelection ? selectedModelIds : pageModelIds;
+    const visibleModelsToCheck = hasSelection ? selectedModelIds : [...new Set(pageModelIds)];
 
     const loadingStatuses = visibleModelsToCheck.reduce(
       (acc, modelId) => {
@@ -457,7 +432,47 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
       }
     };
 
-    const runEveryModel = async () => {
+    const showStoredResults = async (modelIds: string[]) => {
+      try {
+        if (!accessToken) return;
+        const latestHealthChecks = await latestHealthChecksCall(accessToken);
+
+        if (latestHealthChecks.latest_health_checks) {
+          Object.entries(latestHealthChecks.latest_health_checks).forEach(([modelId, rawCheck]) => {
+            if (!modelIds.includes(modelId) || !rawCheck) return;
+            const checkData = rawCheck as LatestHealthCheck;
+            const fullError = checkData.error_message || undefined;
+
+            setModelHealthStatuses((prev) => {
+              const currentStatus = prev[modelId];
+              if (currentStatus?.loading) return prev;
+              return {
+                ...prev,
+                [modelId]: {
+                  status: checkData.status || currentStatus?.status || "unknown",
+                  lastCheck: checkedAtOr(checkData.checked_at, currentStatus?.lastCheck || "None"),
+                  lastSuccess: lastSuccessAtOr(checkData, currentStatus?.lastSuccess || "None"),
+                  loading: false,
+                  error: fullError ? extractMeaningfulError(fullError, t) : currentStatus?.error,
+                  fullError: fullError || currentStatus?.fullError,
+                  successResponse: checkData.status === "healthy" ? checkData : currentStatus?.successResponse,
+                },
+              };
+            });
+          });
+        }
+      } catch (dbError) {
+        console.warn("Failed to fetch updated health statuses from database (non-critical):", dbError);
+      }
+    };
+
+    const running = new Set<Promise<void>>();
+    const startCheck = (modelId: string) => {
+      const check: Promise<void> = checkModel(modelId).finally(() => running.delete(check));
+      running.add(check);
+    };
+
+    const checkOtherPages = async () => {
       const run = ++fullRunCount;
       setActiveFullRun({ run, modelData });
       const isReplaced = () => latestListedFullRun > run;
@@ -471,46 +486,22 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
           return [];
         }
       };
-      const fullRun = { pageModelIds, listModelIds, checkModel, isReplaced };
-      const modelIds = await runLimitedChecks(fullRun);
+
+      const otherModelIds = [...new Set(await listModelIds())].filter((modelId) => !pageModelIds.includes(modelId));
+      for (const modelId of otherModelIds) {
+        while (running.size >= MAX_CONCURRENT_HEALTH_CHECKS) await Promise.race(running);
+        if (isReplaced()) break;
+        startCheck(modelId);
+      }
+      await Promise.all(running);
       setActiveFullRun((active) => (active?.run === run ? null : active));
-      return isReplaced() ? [] : modelIds;
+      if (otherModelIds.length > 0) await showStoredResults(otherModelIds);
     };
 
-    const isFullRun = !hasSelection && !isEveryModelLoaded;
-    const modelsToCheck = isFullRun ? await runEveryModel() : visibleModelsToCheck;
-    if (!isFullRun) await Promise.all(modelsToCheck.map(checkModel));
-
-    try {
-      if (!accessToken) return;
-      const latestHealthChecks = await latestHealthChecksCall(accessToken);
-
-      if (latestHealthChecks.latest_health_checks) {
-        Object.entries(latestHealthChecks.latest_health_checks).forEach(([modelId, rawCheck]) => {
-          if (!modelsToCheck.includes(modelId) || !rawCheck) return;
-          const checkData = rawCheck as LatestHealthCheck;
-          const fullError = checkData.error_message || undefined;
-
-          setModelHealthStatuses((prev) => {
-            const currentStatus = prev[modelId];
-            return {
-              ...prev,
-              [modelId]: {
-                status: checkData.status || currentStatus?.status || "unknown",
-                lastCheck: checkedAtOr(checkData.checked_at, currentStatus?.lastCheck || "None"),
-                lastSuccess: lastSuccessAtOr(checkData, currentStatus?.lastSuccess || "None"),
-                loading: false,
-                error: fullError ? extractMeaningfulError(fullError, t) : currentStatus?.error,
-                fullError: fullError || currentStatus?.fullError,
-                successResponse: checkData.status === "healthy" ? checkData : currentStatus?.successResponse,
-              },
-            };
-          });
-        });
-      }
-    } catch (dbError) {
-      console.warn("Failed to fetch updated health statuses from database (non-critical):", dbError);
-    }
+    if (!hasSelection && !isEveryModelLoaded) void checkOtherPages();
+    visibleModelsToCheck.forEach(startCheck);
+    await Promise.all(running);
+    await showStoredResults(visibleModelsToCheck);
   };
 
   // Changing the page swaps the underlying rows, so a carried-over selection would

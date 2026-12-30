@@ -234,7 +234,7 @@ describe("HealthCheckComponent", () => {
         await renderHealthCheck(props, queryClient);
       };
 
-      it("checks every model once, at most 10 at a time, starting with the page on screen", async () => {
+      it("checks every model once, starting with the page on screen, with at most 10 checks open", async () => {
         const answers = holdHealthChecks();
         await renderHealthCheck(props);
 
@@ -246,6 +246,22 @@ describe("HealthCheckComponent", () => {
           expect(checkedIds()).toEqual(everyId.slice(0, index + 11));
         }
         await waitFor(() => expect(runButton()).toBeEnabled());
+      });
+
+      it("starts every check on the page at once, and others only while fewer than 10 are open", async () => {
+        const answers = holdHealthChecks();
+        const pageIds = Array.from({ length: 12 }, (_, index) => `page-${index}`);
+        const data = pageIds.map((id) => makeModel(id, id));
+        await renderHealthCheck({ ...props, modelData: { data }, allModelsOnProxy: [...pageIds, ...otherIds] });
+
+        await userEvent.setup().click(runButton());
+        await waitFor(() => expect(checkedIds()).toEqual(pageIds));
+
+        await act(async () => pageIds.slice(0, 2).forEach((modelId) => answers[modelId]()));
+        expect(checkedIds()).toEqual(pageIds);
+
+        await act(async () => answers["page-2"]());
+        expect(checkedIds()).toEqual([...pageIds, "id-0"]);
       });
 
       it("checks each model once when the page and the list repeat one and the list misses one on the page", async () => {
@@ -460,23 +476,76 @@ describe("HealthCheckComponent", () => {
         expect(checkedIds()).toEqual(everyId);
       });
 
-      it("keeps a check of the new full run running when the old one ends", async () => {
+      it("keeps a row check running when the full run finishes the rest of its page", async () => {
         const answers = holdHealthChecks();
         await renderHealthCheck(props);
         await userEvent.setup().click(runButton());
-        await waitFor(() => expect(checkedIds()).toHaveLength(10));
+        await act(async () => answers["id-beta"]());
         await goToNextPage();
-        const oldAnswers = { ...answers };
-        const older = { status: "unhealthy", checked_at: "2024-01-15T10:00:00Z", error_message: null };
-        await userEvent.setup().click(runButton());
-        mockLatestHealthChecksCall.mockResolvedValue({ latest_health_checks: { "id-alpha": older } });
+        await userEvent.setup().click(rowButtons()[1]);
+        expect(rowButtons()[1]).toBeDisabled();
+        const stored = { status: "healthy", checked_at: "2024-01-15T10:00:00Z", error_message: null };
+        mockLatestHealthChecksCall.mockResolvedValue({ latest_health_checks: { "id-beta": stored } });
+        mockLatestHealthChecksCall.mockClear();
 
-        await act(async () => Object.values(oldAnswers).forEach((answer) => answer()));
+        await act(async () => answers["id-alpha"]());
+
+        await waitFor(() => expect(mockLatestHealthChecksCall).toHaveBeenCalled());
         await act(async () => {
           await new Promise((r) => setTimeout(r, 20));
         });
+        expect(rowButtons()[1]).toBeDisabled();
+      });
 
-        expect(screen.queryByText("unhealthy")).not.toBeInTheDocument();
+      it("shows the stored results of the page once its checks end, while other pages are still checked", async () => {
+        const answers = holdHealthChecks();
+        await renderHealthCheck(props);
+        await userEvent.setup().click(runButton());
+        const stored = { status: "unhealthy", checked_at: "2024-01-15T10:00:00Z", error_message: null };
+        mockLatestHealthChecksCall.mockResolvedValue({ latest_health_checks: { "id-alpha": stored } });
+
+        await act(async () => bothIds.forEach((modelId) => answers[modelId]()));
+
+        expect(await screen.findByText("unhealthy")).toBeInTheDocument();
+        expect(runButton()).toBeDisabled();
+      });
+
+      it("shows the stored result of a model from another page once the whole run ends", async () => {
+        const answers = holdHealthChecks();
+        const page = { data: [makeModel("id-alpha")] };
+        const list = ["id-alpha", "id-beta"];
+        const view = await renderHealthCheck({
+          modelData: page,
+          allModelsOnProxy: ["id-alpha"],
+          rowCount: 2,
+          fetchAllModelIds: async () => list,
+        });
+        await userEvent.setup().click(runButton());
+        await act(async () => answers["id-alpha"]());
+        await act(async () =>
+          view.rerender(
+            <Harness modelData={{ data: [makeModel("id-beta")] }} allModelsOnProxy={["id-beta"]} rowCount={2} />,
+          ),
+        );
+        const stored = { status: "unhealthy", checked_at: "2024-01-15T10:00:00Z", error_message: null };
+        mockLatestHealthChecksCall.mockResolvedValue({ latest_health_checks: { "id-beta": stored } });
+
+        await act(async () => answers["id-beta"]());
+
+        expect(await screen.findByText("unhealthy")).toBeInTheDocument();
+      });
+
+      it("frees every button after leaving the tab during a run, also when the stored results never load", async () => {
+        holdHealthChecks();
+        const queryClient = new QueryClient();
+        const view = await renderHealthCheck(props, queryClient);
+        await userEvent.setup().click(runButton());
+        mockLatestHealthChecksCall.mockReturnValue(new Promise(() => {}));
+
+        await leaveAndReturn(view, queryClient);
+
+        expect(runButton()).toBeEnabled();
+        rowButtons().forEach((button) => expect(button).toBeEnabled());
       });
 
       it("shows results that arrive after leaving the tab, also when they are not stored", async () => {
