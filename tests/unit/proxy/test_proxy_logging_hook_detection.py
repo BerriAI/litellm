@@ -1394,7 +1394,9 @@ async def test_post_call_stream_records_masked_text_for_deferred_logging(monkeyp
             delivered_text += choice.delta.content or ""
 
     assert "zebra" not in delivered_text
-    assert await asyncio.wait_for(served_texts_seen_by_logging, timeout=5) == (ServedChoiceText(delivered_text),)
+    assert await asyncio.wait_for(served_texts_seen_by_logging, timeout=5) == (
+        ServedChoiceText(delivered_text, tool_calls=(), finish_reason="stop"),
+    )
 
 
 @pytest.mark.asyncio
@@ -1421,7 +1423,7 @@ async def test_post_call_stream_records_the_served_text_when_the_client_disconne
 
     delivered_text = "".join(choice.delta.content or "" for choice in first.choices)
     assert "zebra" not in delivered_text
-    assert logging_obj.model_call_details[SERVED_OUTPUT_TEXTS_KEY] == (ServedChoiceText(delivered_text),)
+    assert logging_obj.model_call_details[SERVED_OUTPUT_TEXTS_KEY] == (ServedChoiceText(delivered_text, tool_calls=()),)
 
 
 @pytest.mark.asyncio
