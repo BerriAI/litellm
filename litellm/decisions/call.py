@@ -768,6 +768,7 @@ def deployment_refuses_media(
         or (documents and not takes_documents)
         or (file_input and not takes_pdf)
         or (json_input and not provider_config.supports_json_input)
+        or bool(as_sent_clips and not provider_config.takes_google_requests)
         or bool(_refused_clips(as_sent_clips, model_info, canonical_model, custom_llm_provider))
     )
 

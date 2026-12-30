@@ -3831,6 +3831,46 @@ def test_an_untyped_google_clip_routes_to_the_deployment_in_its_group_that_takes
     ] * 12
 
 
+@pytest.mark.parametrize(
+    "clip",
+    ({"type": "audio", "data": "AA=="}, {"type": "video", "uri": "https://cdn.example/clip.mp4"}),
+    ids=("untyped_audio", "video_by_uri"),
+)
+def test_a_google_clip_gemini_gets_as_sent_skips_a_non_gemini_deployment_in_its_group(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    clip: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "decider",
+                    "litellm_params": {"model": "gemini/gemini-decision-2", "api_key": "test-key"},
+                    "model_info": {"id": "gemini"},
+                },
+                {
+                    "model_name": "decider",
+                    "litellm_params": {"model": "perplexity/pplx-decider-v1-27b", "api_key": "test-key"},
+                    "model_info": {"id": "perplexity"},
+                },
+            ]
+        ),
+    )
+    respx_mock.post(_GEMINI_DECISIONS_URL).respond(json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE})
+    request: Final = {"model": "decider", "input": [_GOOGLE_INPUT[0], clip], "questions": _GOOGLE_QUESTIONS}
+
+    responses: Final = [client.post("/v1beta/decisions", json=request) for _ in range(12)]
+
+    assert [(response.status_code, response.headers.get("x-litellm-model-id")) for response in responses] == [
+        (200, "gemini")
+    ] * 12
+
+
 def test_a_drop_that_leaves_gemini_no_input_is_a_400_naming_what_was_dropped(
     client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -267,8 +267,17 @@ def _wrapped(text: str, width: int) -> tuple[str, ...]:
         (base64.b64encode(b"MM\x00*" + bytes(60)).decode(), "image/tiff"),
         ("\n".join(_wrapped(base64.b64encode(b"\xff\xd8\xff\xe0" + bytes(60)).decode(), 60)), "image/jpeg"),
         (" " + base64.b64encode(b"\xff\xd8\xff\xe0" + bytes(60)).decode(), "image/jpeg"),
+        (" " * 300 + base64.b64encode(b"\xff\xd8\xff\xe0" + bytes(60)).decode(), "image/jpeg"),
     ),
-    ids=("url_safe_jpeg", "bmp", "little_endian_tiff", "big_endian_tiff", "wrapped_at_60_chars", "leading_space"),
+    ids=(
+        "url_safe_jpeg",
+        "bmp",
+        "little_endian_tiff",
+        "big_endian_tiff",
+        "wrapped_at_60_chars",
+        "leading_space",
+        "long_leading_whitespace",
+    ),
 )
 def test_an_untyped_google_image_has_its_type_read_so_a_guardrail_sees_it(data: str, content_type: str) -> None:
     carried: Final = google_carry({"input": [{"type": "image", "data": data}], "questions": {"red": _NOUL}})
