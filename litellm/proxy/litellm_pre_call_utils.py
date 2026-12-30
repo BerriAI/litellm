@@ -3787,7 +3787,21 @@ _URL_PARAM_SEPARATORS: Final = re.compile(r"([&;])")
 
 
 def with_masked_user_config(body: Mapping[str, object]) -> Mapping[str, object]:
-    return {key: _logged_user_config(value) if key == "user_config" else value for key, value in body.items()}
+    return {key: _logged_body_value(key, value) for key, value in body.items()}
+
+
+def _logged_body_value(key: str, value: object) -> object:
+    if key == "user_config":
+        return _logged_user_config(value)
+    if key.startswith("user_config["):
+        return _logged_user_config_form_field(key, value)
+    return value
+
+
+def _logged_user_config_form_field(key: str, value: object) -> object:
+    field_name: Final = key.rstrip("]").rpartition("[")[2]
+    masked: Final = as_str_mapping(_masked_user_config_value({field_name: value}))
+    return value if masked is None else masked.get(field_name, value)
 
 
 def _logged_user_config(user_config: object) -> object:
