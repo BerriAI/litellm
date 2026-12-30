@@ -1148,6 +1148,7 @@ def is_caller_credential_failure(
     routed_headers: Final = (
         _caller_credential_headers(
             call_params,
+            _call_provider_specific_header(call_params, router_defaults, deployment),
             provider or "",
             deployment.litellm_params.model,
             call_type,
@@ -1177,6 +1178,7 @@ def is_caller_credential_failure(
 
 def _caller_credential_headers(
     call_params: Mapping[str, object],
+    provider_specific_header: object,
     provider: str,
     model: str,
     call_type: object,
@@ -1199,9 +1201,7 @@ def _caller_credential_headers(
     )
     scoped: Final = tuple(
         _spelled_credential_headers(entry.get("extra_headers"))
-        for entry in _applied_provider_specific_entries(
-            call_params.get("provider_specific_header"), provider, model, call_type
-        )
+        for entry in _applied_provider_specific_entries(provider_specific_header, provider, model, call_type)
     )
     on_the_wire: Final = functools.reduce(
         lambda merged, later: {**merged, **later},
@@ -1209,6 +1209,25 @@ def _caller_credential_headers(
         dict(headers_field),
     )
     return tuple((name.lower(), value) for name, value in on_the_wire.items() if name.lower() in read_by_provider)
+
+
+def _call_provider_specific_header(
+    call_params: Mapping[str, object], router_defaults: Mapping[str, object], deployment: Deployment
+) -> object:
+    """The ``provider_specific_header`` the call sends, whoever set it: the request's own, else the router default's,
+    else the deployment's, which the router merges in only where the request has none."""
+    return next(
+        (
+            value
+            for value in (
+                call_params.get("provider_specific_header"),
+                router_defaults.get("provider_specific_header"),
+                deployment.litellm_params.model_dump(exclude_none=True).get("provider_specific_header"),
+            )
+            if value is not None
+        ),
+        None,
+    )
 
 
 def _applied_provider_specific_entries(
