@@ -240,6 +240,28 @@ class PolicyMatcher:
         return hooks
 
     @staticmethod
+    def pipeline_steps_any_of(
+        guardrail_names: frozenset[str],
+        policies: Mapping[str, Policy] | None = None,
+    ) -> Callable[[str], bool]:
+        """
+        Predicate telling whether a policy's pipeline has one of these guardrails as a step. A default policy
+        that would put a guardrail the caller enabled directly under its pipeline's verdict steps aside for
+        any override, so the guardrail keeps running on its own.
+        """
+        resolved: Final = policies if policies is not None else PolicyMatcher._registry_policies()
+
+        def steps_any(policy_name: str) -> bool:
+            policy: Final = resolved.get(policy_name)
+            return (
+                policy is not None
+                and policy.pipeline is not None
+                and any(step.guardrail in guardrail_names for step in policy.pipeline.steps)
+            )
+
+        return steps_any
+
+    @staticmethod
     def _applying_chain_members(
         policy_name: str,
         context: PolicyMatchContext,

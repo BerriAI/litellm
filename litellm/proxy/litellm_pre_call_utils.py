@@ -5614,6 +5614,32 @@ def _extract_policy_id(s: str) -> str | None:
     return s[len(POLICY_VERSION_ID_PREFIX) :].strip() or None
 
 
+def _guardrail_entry_names(entry: object) -> tuple[str, ...]:
+    if isinstance(entry, str):
+        return (entry,)
+    if isinstance(entry, dict):
+        keys: Final = cast("dict[object, object]", entry)  # cast-ok: keys are narrowed to str below
+        return tuple(key for key in keys if isinstance(key, str))
+    return ()
+
+
+def _guardrail_names(bucket: object) -> frozenset[str]:
+    if not isinstance(bucket, Mapping):
+        return frozenset()
+    guardrails: Final = cast("Mapping[str, object]", bucket).get("guardrails")  # cast-ok: request buckets are str-keyed
+    if not isinstance(guardrails, list):
+        return frozenset()
+    entries: Final = cast("list[object]", guardrails)  # cast-ok: entries are narrowed one by one
+    return frozenset(itertools.chain.from_iterable(_guardrail_entry_names(entry) for entry in entries))
+
+
+def _directly_enabled_guardrail_names(data: Mapping[str, object]) -> frozenset[str]:
+    """Guardrails the key, team, project, or request body enabled by name, read before policies add theirs."""
+    return (
+        _guardrail_names(data) | _guardrail_names(data.get("metadata")) | _guardrail_names(data.get("litellm_metadata"))
+    )
+
+
 def _match_and_track_policies(
     data: dict[str, object],
     context: "PolicyMatchContext",
@@ -5640,7 +5666,10 @@ def _match_and_track_policies(
         attachment_registry_override if attachment_registry_override is not None else get_attachment_registry()
     )
     matches_with_reasons: Final = attachment_registry.get_attached_policies_with_reasons(
-        context, PolicyMatcher.policy_applies(context, policies_override), PolicyMatcher.policy_hooks(policies_override)
+        context,
+        PolicyMatcher.policy_applies(context, policies_override),
+        PolicyMatcher.policy_hooks(policies_override),
+        PolicyMatcher.pipeline_steps_any_of(_directly_enabled_guardrail_names(data), policies_override),
     )
     matching_policy_names: Final = [m["policy_name"] for m in matches_with_reasons]
     policy_reasons: Final = {m["policy_name"]: m["matched_via"] for m in matches_with_reasons}
