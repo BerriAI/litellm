@@ -8090,7 +8090,7 @@ async def test_latest_role_message_only_skips_a_responses_reasoning_item_after_t
     ],
 )
 @pytest.mark.asyncio
-async def test_latest_role_message_only_masks_the_latest_prompt_before_a_reasoning_item_without_text(
+async def test_latest_role_message_only_scans_every_text_before_a_reasoning_item_without_text(
     reasoning: dict[str, object],
 ) -> None:
     data: Final = {
@@ -8105,7 +8105,8 @@ async def test_latest_role_message_only_masks_the_latest_prompt_before_a_reasoni
     async with _latest_only_guardrail(PiiAction.MASK) as (guardrail, analyzed):
         await OpenAIResponsesHandler().process_input_messages(data, guardrail, _logging_obj_for("aresponses"))
 
-    assert analyzed == [f"card {_CARD_NUMBER}"]
+    assert f"card {_CARD_NUMBER}" in analyzed
+    assert "tool output" in analyzed
     assert data["input"][0]["content"] == "card <CREDIT_CARD>"
 
 

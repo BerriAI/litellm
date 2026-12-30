@@ -2523,10 +2523,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
 
         Returns None, meaning scan every text, when ``experimental_use_latest_role_message_only``
         is off, the request has no user message, the latest user message has no text, or the texts
-        cannot be matched to ``inputs["structured_messages"]`` message by message. A user message with
-        no content at all, which is what a Responses ``reasoning`` item without text becomes, is never
-        the latest one. The request's ``input`` list decides which texts are Responses reasoning only
-        when ``call_type`` is a Responses call.
+        cannot be matched to ``inputs["structured_messages"]`` message by message. The request's
+        ``input`` list decides which texts are Responses reasoning only when ``call_type`` is a
+        Responses call.
         """
         if self.experimental_use_latest_role_message_only is not True:
             return None
@@ -2542,7 +2541,6 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 skip_tool=effective_skip_tool_message_for_guardrail(self),
             ),
             roles=("user",),
-            skip_contentless=True,
         )
         if not indices:
             verbose_proxy_logger.debug(
