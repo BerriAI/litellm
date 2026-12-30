@@ -93,6 +93,9 @@ from litellm.integrations.litellm_agent.litellm_agent_model_resolver import (
     LITELLM_AGENT_PREFIX as _LITELLM_AGENT_PREFIX,
 )
 from litellm.integrations.litellm_agent.litellm_agent_model_resolver import (
+    provider_the_call_names as _provider_the_call_names,
+)
+from litellm.integrations.litellm_agent.litellm_agent_model_resolver import (
     routes_behind_the_agent_prefix as _routes_behind_the_agent_prefix,
 )
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
@@ -937,7 +940,12 @@ async def acompletion(
             non_default_params=(
                 {**kwargs, "model": model}
                 if model_list is None
-                and _routes_behind_the_agent_prefix(model, caller_kwargs.get("custom_llm_provider"))
+                and _routes_behind_the_agent_prefix(
+                    model,
+                    _provider_the_call_names(
+                        caller_kwargs.get("custom_llm_provider"), caller_kwargs.get("use_litellm_proxy")
+                    ),
+                )
                 else kwargs
             ),
             tools=tools,
@@ -1062,7 +1070,13 @@ async def acompletion(
     if model_list is not None and fallbacks is None:
         batch_request: Final = cast("Mapping[str, object]", completion_kwargs)  # cast-ok: messages is an untyped list
         return await acompletion_from_deployments(
-            deployments=deployments_for(model_list, model, caller_kwargs.get("custom_llm_provider")),
+            deployments=deployments_for(
+                model_list,
+                model,
+                _provider_the_call_names(
+                    caller_kwargs.get("custom_llm_provider"), caller_kwargs.get("use_litellm_proxy")
+                ),
+            ),
             request={**without(batch_request, "model_list", "acompletion"), **prompt_overrides},
             nested_kwargs={**without(request_kwargs, *prompt_overrides, "acompletion"), **prompt_management_marker},
         )
@@ -5172,7 +5186,9 @@ def completion(
     )
     from litellm.types.llms.openai import AllMessageValues
 
-    agent_routed: Final = model_list is None and _routes_behind_the_agent_prefix(model, custom_llm_provider)
+    agent_routed: Final = model_list is None and _routes_behind_the_agent_prefix(
+        model, _provider_the_call_names(custom_llm_provider, kwargs.get("use_litellm_proxy"))
+    )
     AnthropicCacheControlHook.maybe_seed_default_injection_points(
         non_default_params=non_default_params,
         messages=messages,
@@ -5251,7 +5267,14 @@ def completion(
             )
         if model_list is not None:
             return litellm.batch_completion_models(  # pyright: ignore[reportReturnType, reportUnknownVariableType]  # batch path returns a list of responses, outside completion()'s single-response return type
-                deployments=deployments_for(model_list, model, routing_kwargs.get("custom_llm_provider")), **args
+                deployments=deployments_for(
+                    model_list,
+                    model,
+                    _provider_the_call_names(
+                        routing_kwargs.get("custom_llm_provider"), routing_kwargs.get("use_litellm_proxy")
+                    ),
+                ),
+                **args,
             )
         if litellm.model_alias_map and model in litellm.model_alias_map:
             model = litellm.model_alias_map[

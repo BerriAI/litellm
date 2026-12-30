@@ -10337,6 +10337,28 @@ async def test_a_litellm_agent_model_name_sent_to_a_named_provider_keeps_its_pre
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+@pytest.mark.parametrize("gateway_switch", ["env", "global"])
+async def test_a_litellm_agent_model_sent_to_a_litellm_gateway_by_default_keeps_its_prefix(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool, gateway_switch: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("LITELLM_PROXY_API_BASE", "https://gateway.test/v1")
+    monkeypatch.setenv("LITELLM_PROXY_API_KEY", "gateway-key")
+    if gateway_switch == "env":
+        monkeypatch.setenv("USE_LITELLM_PROXY", "True")
+    if gateway_switch == "global":
+        monkeypatch.setattr(litellm, "use_litellm_proxy", True)
+    gateway_route: Final = respx_mock.post("https://gateway.test/v1/chat/completions").respond(
+        200, json=dict(_OPENAI_BLUE_REPLY)
+    )
+
+    await _call_completion(is_async, model="litellm_agent/support-bot", messages=[SKY_QUESTION])
+
+    assert [json.loads(call.request.content)["model"] for call in gateway_route.calls] == ["litellm_agent/support-bot"]
+
+
+@pytest.mark.asyncio
 async def test_a_router_reaches_the_provider_behind_an_agent_group_of_several_deployments_and_through_a_fallback(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
