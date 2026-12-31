@@ -6803,6 +6803,28 @@ async def test_a_profile_deployment_without_a_region_counts_in_the_region_its_ar
     assert all(path.startswith("bedrock-runtime.us-east-1.amazonaws.com/") for path in bedrock.count_paths)
 
 
+@pytest.mark.asyncio
+async def test_a_profile_deployment_with_base_model_and_no_region_counts_where_it_did_before_profiles_were_looked_up(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    eu_arn: Final = _profile_arn("base model in another geography").replace(":us-east-1:", ":eu-west-1:")
+    bedrock: Final = _BedrockWithProfiles({})
+    _serve_profile_deployments(
+        monkeypatch,
+        {"profile": (f"bedrock/{eu_arn}", {"base_model": "anthropic.claude-haiku-4-5-20251001-v1:0"})},
+        {"profile": {"aws_region_name": None}},
+    )
+
+    with _serving_bedrock(bedrock):
+        counted: Final = await _count_on("profile")
+
+    assert counted.total_tokens == 42
+    assert bedrock.count_paths
+    assert all(path.startswith("bedrock-runtime.us-east-1.amazonaws.com/") for path in bedrock.count_paths)
+    assert bedrock.lookups == 0
+
+
 @pytest.mark.parametrize(
     "model",
     [

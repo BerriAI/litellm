@@ -17320,17 +17320,12 @@ def _deployment_aws_region(deployment: _TokenCountDeployment) -> str:
     )
 
 
-def _count_deployment_in_served_region(
+def _count_deployment_in_profile_region(
     deployment: dict[str, object] | None,  # mutable-ok: BaseTokenCounter.count_tokens takes a dict deployment
     view: _TokenCountDeployment,
+    counts_looked_up_model: bool,
 ) -> dict[str, object] | None:  # mutable-ok: BaseTokenCounter.count_tokens takes a dict deployment
-    from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
-
-    params: Final = view.get("litellm_params", {})
-    model: Final = _non_empty_str(params.get("model"))
-    if deployment is None or params.get("aws_region_name"):
-        return deployment
-    if model is None or not contains_bedrock_arn(model):
+    if deployment is None or not counts_looked_up_model or view.get("litellm_params", {}).get("aws_region_name"):
         return deployment
     return {
         **deployment,
@@ -18381,8 +18376,10 @@ async def _count_request_tokens(
         **_responses_drop_settings(responses_request),
         **request_litellm_params,
     }
-    count_deployment: Final = _count_deployment_in_served_region(
-        _deployment_with_request_drop_settings(deployment, sent_params), deployment_view
+    count_deployment: Final = _count_deployment_in_profile_region(
+        _deployment_with_request_drop_settings(deployment, sent_params),
+        deployment_view,
+        counts_looked_up_model=model_behind_arn is not None and _deployment_base_model(deployment_view) is None,
     )
     count_litellm_params: Final = _DEPLOYMENT_LITELLM_PARAMS.validate_python(
         (count_deployment or {}).get("litellm_params") or {}
