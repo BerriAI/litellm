@@ -11950,6 +11950,31 @@ def get_proxy_base_url() -> str | None:
     return os.getenv("PROXY_BASE_URL")
 
 
+def get_gateway_base_url() -> str | None:
+    """The gateway's public URL, which a backend component is given as LITELLM_GATEWAY_URL."""
+    gateway_url: Final = os.getenv("LITELLM_GATEWAY_URL", "").strip().rstrip("/")
+    return gateway_url or None
+
+
+def get_gateway_custom_url(request_base_url: str, route: str | None = None) -> str:
+    """
+    Public URL of a route only the gateway serves, such as /a2a/{agent_id}.
+
+    A backend component that knows its gateway's address links there, since the
+    backend itself answers 404 for the route. Any other proxy links to itself.
+    """
+    gateway_url: Final = get_gateway_base_url()
+    if gateway_url is None:
+        return get_custom_url(request_base_url, route=route)
+
+    from litellm.proxy.middleware.per_request_root_path_middleware import (  # noqa: PLC0415  # lazy: middleware imports utils
+        get_request_root_path,
+    )
+
+    base_url: Final = join_paths(gateway_url, get_request_root_path())
+    return base_url if route is None else join_paths(base_url, route)
+
+
 def get_server_root_path() -> str:
     """
     Get the server root path from the environment variables.
