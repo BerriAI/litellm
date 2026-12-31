@@ -69,6 +69,7 @@ _OPTIONAL_GUARDED: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter
 _ERROR_DETAIL: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _OPTIONAL_TEXT: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
 _CATALOG_SCAN_BATCH_SIZE: Final = 8
+_NO_ARGUMENTS: Final[Mapping[str, object]] = MappingProxyType({})
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,8 +80,11 @@ class CatalogAlert:
 
 @dataclass(frozen=True, slots=True)
 class BlockedTool:
+    """``definitions`` holds what a tools/call found refused, maybe only for the arguments the scan never sends."""
+
     name: str
     reason: str
+    definitions: tuple[MCPTool, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,7 +212,9 @@ async def scan_tool_descriptions(
     *,
     guardrail_context: Mapping[str, object] | None = None,
     litellm_logging_obj: LiteLLMLoggingObj | None = None,
+    arguments: Mapping[str, object] = _NO_ARGUMENTS,
 ) -> ToolDescriptionScan:
+    """Guardrails see ``arguments`` beside each definition: none on discovery, the call's own on a tools/call."""
     unresolved_reason: Final = unresolved_guardrails_reason(server)
     if unresolved_reason is not None:
         return ToolDescriptionScan(
@@ -216,7 +222,14 @@ async def scan_tool_descriptions(
         )
     probe: Final = next((tool for tool in tools if _has_scannable_text(tool)), None)
     if probe is None or not _needs_catalog_scan(
-        probe, server, proxy_logging_obj, user_api_key_auth, raw_headers, guardrail_context, litellm_logging_obj
+        probe,
+        server,
+        proxy_logging_obj,
+        user_api_key_auth,
+        raw_headers,
+        guardrail_context,
+        litellm_logging_obj,
+        arguments,
     ):
         return ToolDescriptionScan(served=tuple(tools), blocked=())
     batches: Final = tuple(
@@ -231,6 +244,7 @@ async def scan_tool_descriptions(
                         raw_headers,
                         guardrail_context,
                         litellm_logging_obj,
+                        arguments,
                     )
                     for tool in tools[offset : offset + _CATALOG_SCAN_BATCH_SIZE]
                 )
@@ -265,6 +279,7 @@ def _needs_catalog_scan(
     raw_headers: Mapping[str, str] | None,
     guardrail_context: Mapping[str, object] | None,
     litellm_logging_obj: LiteLLMLoggingObj | None,
+    arguments: Mapping[str, object],
 ) -> bool:
     from litellm.proxy.proxy_server import current_general_settings
 
@@ -286,7 +301,14 @@ def _needs_catalog_scan(
         ):
             return True
         data: Final = _catalog_guardrail_payload(
-            tool, server, proxy_logging_obj, user_api_key_auth, raw_headers, guardrail_context, litellm_logging_obj
+            tool,
+            server,
+            proxy_logging_obj,
+            user_api_key_auth,
+            raw_headers,
+            guardrail_context,
+            litellm_logging_obj,
+            arguments,
         )
         if proxy_logging_obj.request_has_pre_call_guardrails(data, GuardrailEventHooks.pre_mcp_call):
             return True
@@ -306,12 +328,20 @@ async def _scan_tool(
     raw_headers: Mapping[str, str] | None,
     guardrail_context: Mapping[str, object] | None,
     litellm_logging_obj: LiteLLMLoggingObj | None,
+    arguments: Mapping[str, object],
 ) -> MCPTool | BlockedTool:
     if not _has_scannable_text(tool):
         return tool
     try:
         guarded: Final = await _guarded_catalog_entry(
-            tool, server, proxy_logging_obj, user_api_key_auth, raw_headers, guardrail_context, litellm_logging_obj
+            tool,
+            server,
+            proxy_logging_obj,
+            user_api_key_auth,
+            raw_headers,
+            guardrail_context,
+            litellm_logging_obj,
+            arguments,
         )
     except Exception as e:  # noqa: BLE001  # any guardrail failure hides the tool: fail closed
         return BlockedTool(name=tool.name, reason=_block_reason(e))
@@ -326,12 +356,13 @@ def _catalog_guardrail_payload(
     raw_headers: Mapping[str, str] | None,
     guardrail_context: Mapping[str, object] | None,
     litellm_logging_obj: LiteLLMLoggingObj | None,
+    arguments: Mapping[str, object],
 ) -> dict[str, object]:  # mutable-ok: matches the guardrail hook payload
-    request: Final[_ScanRequest] = {"tool_name": tool.name, "arguments": {}, "server_name": server.name}
+    request: Final[_ScanRequest] = {"tool_name": tool.name, "arguments": arguments, "server_name": server.name}
     request_obj: Final = MCPPreCallRequestObject.model_validate(request)
     kwargs: Final[_ScanKwargs] = {
         "name": tool.name,
-        "arguments": {},
+        "arguments": arguments,
         "server_name": server.name,
         "guardrail_context": guardrail_context,
         "mcp_rate_limit_server_name": server.alias or server.server_name or server.name,
@@ -359,9 +390,17 @@ async def _guarded_catalog_entry(
     raw_headers: Mapping[str, str] | None,
     guardrail_context: Mapping[str, object] | None,
     litellm_logging_obj: LiteLLMLoggingObj | None,
+    arguments: Mapping[str, object],
 ) -> Mapping[str, object] | None:
     data: Final = _catalog_guardrail_payload(
-        tool, server, proxy_logging_obj, user_api_key_auth, raw_headers, guardrail_context, litellm_logging_obj
+        tool,
+        server,
+        proxy_logging_obj,
+        user_api_key_auth,
+        raw_headers,
+        guardrail_context,
+        litellm_logging_obj,
+        arguments,
     )
     try:
         return _OPTIONAL_GUARDED.validate_python(

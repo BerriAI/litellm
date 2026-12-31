@@ -29,7 +29,7 @@ from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import redact_aws_sigv4_echoes, verbose_proxy_logger
 from litellm.caching import DualCache
 from litellm.constants import BEDROCK_APPLY_GUARDRAIL_CHUNK_BUDGET_CHARS
 from litellm.cost.shared.guardrail_cost import (
@@ -139,6 +139,8 @@ _BEDROCK_TOO_LARGE_ERROR_SUBSTRINGS: Final = (
     "too large",
     "exceeds the maximum",
 )
+_BEDROCK_RATE_LIMIT_ERROR_SUBSTRINGS: Final = ("per second", "too many requests")
+_BEDROCK_TEXT_UNITS_PER_SECOND_ERROR_SUBSTRING: Final = "text units per second"
 _BEDROCK_APPLY_GUARDRAIL_MAX_THROTTLE_RETRIES: Final = 3
 _BEDROCK_APPLY_GUARDRAIL_BASE_BACKOFF_SECONDS: Final = 0.5
 _BEDROCK_WHITESPACE: Final = re.compile(r"\s")
@@ -379,6 +381,26 @@ class _JsonResponse(Protocol):
 
 def _json_body(response: _JsonResponse) -> object:
     return response.json()
+
+
+def _bedrock_guardrail_error_message(response: httpx.Response) -> str:
+    message: Final = "Bedrock guardrail request failed"
+    try:
+        body: Final = _json_body(response)
+    except Exception:
+        text: Final = getattr(response, "text", None) or ""
+        if isinstance(text, str) and text.strip():
+            return text.strip()
+        return message
+    if isinstance(body, dict):
+        if isinstance(body.get("message"), str):
+            return body["message"]
+        err: Final = body.get("error")
+        if isinstance(err, dict) and isinstance(err.get("message"), str):
+            return err["message"]
+        if isinstance(err, str):
+            return err
+    return message
 
 
 class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
@@ -1314,6 +1336,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
                 event_type=event_type,
                 start_time=start_time,
                 completed_chunk_usages=completed_chunk_usages,
+                allow_chunking=allow_chunking,
             )
             return (
                 BedrockContentChunkResult(
@@ -1323,7 +1346,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
                 ),
             )
         except HTTPException as exc:
-            if allow_chunking and self._is_input_too_large_error(exc.detail):
+            if allow_chunking and self._needs_smaller_pieces(exc.detail, content, can_split=True):
                 batches: Final = self._bin_pack_bedrock_content(content, budget=self.chunk_budget_chars)
                 if len(batches) > 1:
                     verbose_proxy_logger.warning(
@@ -1404,6 +1427,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         event_type: GuardrailEventHooks,
         start_time: "datetime",
         completed_chunk_usages: list[BedrockGuardrailUsage],  # mutable-ok: passed through to the single-call layer
+        allow_chunking: bool,
     ) -> BedrockGuardrailResponse:
         """Post one ApplyGuardrail call for `content`, retrying with exponential
         backoff on AWS ThrottlingException (HTTP 429).
@@ -1419,6 +1443,10 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         oversized content can never succeed. Retrying it would burn every backoff
         sleep and every (billed) attempt before the caller's bisection gets a
         chance to split the content, at every level of the recursion.
+
+        A text-units-per-second throttle on content over the chunk budget skips
+        the retry the same way, but only when the caller may split it
+        (`allow_chunking`). Content that cannot be split keeps every retry.
         """
         for attempt in range(_BEDROCK_APPLY_GUARDRAIL_MAX_THROTTLE_RETRIES + 1):
             try:
@@ -1436,7 +1464,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             except HTTPException as exc:
                 if (
                     exc.status_code != 429
-                    or self._is_input_too_large_error(exc.detail)
+                    or self._needs_smaller_pieces(exc.detail, content, can_split=allow_chunking)
                     or attempt >= _BEDROCK_APPLY_GUARDRAIL_MAX_THROTTLE_RETRIES
                 ):
                     raise
@@ -1792,6 +1820,30 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         )
         return next((split for split in candidates if 0 < split < len(text)), midpoint)
 
+    def _needs_smaller_pieces(self, detail: object, content: Sequence[BedrockContentItem], can_split: bool) -> bool:
+        """True when re-posting `content` whole cannot succeed, so it must be split.
+
+        That is a too-large rejection, or a text-units-per-second throttle on
+        content longer than ``chunk_budget_chars``. AWS words that throttle the
+        same whether the account is busy or this one call alone is over the
+        per-second quota (25 text units by default, which the budget matches). A
+        call over the budget is taken as the second case: waiting never brings it
+        under the quota, while budget-sized pieces posted one after another pass.
+        Content within the budget keeps the backoff retry, so a busy account is
+        not sent extra calls, and so does content the caller cannot split
+        (`can_split` false), since the retry is then its only way through.
+        """
+        if self._is_input_too_large_error(detail):
+            return True
+        if not can_split:
+            return False
+        if not isinstance(detail, str) or _BEDROCK_TEXT_UNITS_PER_SECOND_ERROR_SUBSTRING not in detail.lower():
+            return False
+        return (
+            sum(len((item.get("text") or BedrockTextContent()).get("text") or "") for item in content)
+            > self.chunk_budget_chars
+        )
+
     @staticmethod
     def _is_input_too_large_error(detail: object) -> bool:
         """True if `detail` is an AWS error message for input exceeding the
@@ -1812,10 +1864,17 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         ``_parse_bedrock_guardrail_error_response``. Checking ``isinstance(detail,
         str)`` is therefore sufficient to never mistake a real block for a
         too-large error.
+
+        The per-second text-unit quota also mentions text units (``Too many
+        requests sent to ApplyGuardrail: ... text units per second limit
+        exceeded``) but is a transient throttle that smaller pieces cannot fix,
+        so it is never treated as too large.
         """
         if not isinstance(detail, str):
             return False
         lowered: Final = detail.lower()
+        if any(substring in lowered for substring in _BEDROCK_RATE_LIMIT_ERROR_SUBSTRINGS):
+            return False
         return any(substring in lowered for substring in _BEDROCK_TOO_LARGE_ERROR_SUBSTRINGS)
 
     @staticmethod
@@ -2408,24 +2467,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         AWS may return shapes like {"message": "..."} or {"error": {"message": "..."}}.
         Returns (status_code, message) for use in HTTPException.
         """
-        status_code: Final = response.status_code
-        message: Final = "Bedrock guardrail request failed"
-        try:
-            body: Final = _json_body(response)
-        except Exception:
-            text: Final = getattr(response, "text", None) or ""
-            if isinstance(text, str) and text.strip():
-                return (status_code, text.strip())
-            return (status_code, message)
-        if isinstance(body, dict):
-            if isinstance(body.get("message"), str):
-                return (status_code, body["message"])
-            err: Final = body.get("error")
-            if isinstance(err, dict) and isinstance(err.get("message"), str):
-                return (status_code, err["message"])
-            if isinstance(err, str):
-                return (status_code, err)
-        return (status_code, message)
+        return (response.status_code, redact_aws_sigv4_echoes(_bedrock_guardrail_error_message(response)))
 
     def _build_tracing_detail(
         self, response: BedrockGuardrailResponse, aws_region_name: str | None

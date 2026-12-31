@@ -49,7 +49,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: E4
     InMemorySpanExporter,
 )
 from opentelemetry.sdk.util.instrumentation import InstrumentationScope  # noqa: E402
-from opentelemetry.trace import SpanKind, TraceFlags, get_current_span  # noqa: E402
+from opentelemetry.trace import Span, SpanKind, TraceFlags, get_current_span  # noqa: E402
 from opentelemetry.trace.propagation.tracecontext import (  # noqa: E402
     TraceContextTextMapPropagator,
 )
@@ -619,10 +619,12 @@ def test_genai_mapper_cache_hit_attrs():
 
     attrs: Final = GenAIMapper().map(replace(_full_llm_call(), cache_hit=True, saved_cache_cost=0.002))
     assert attrs[LiteLLM.CACHE_HIT] is True
+    assert attrs["gen_ai.response.cached"] is True
     assert attrs[LiteLLM.SAVED_CACHE_COST] == 0.002
 
     uncached: Final = GenAIMapper().map(_full_llm_call())
     assert LiteLLM.CACHE_HIT not in uncached
+    assert "gen_ai.response.cached" not in uncached
     assert LiteLLM.SAVED_CACHE_COST not in uncached
 
 
@@ -829,6 +831,32 @@ def test_inject_trace_context_keeps_caller_traceparent_from_another_trace():
     assert sum(key.lower() == "traceparent" for key in result) == 1
     assert sum(key.lower() == "tracestate" for key in result) == 1
     assert propagated.get_span_context().trace_id != parent.get_span_context().trace_id
+
+
+def test_inject_trace_context_replaces_caller_traceparent_from_another_trace_when_ignoring_propagation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "true")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
+    is_otel_v2_enabled.cache_clear()
+
+    def run() -> tuple[dict[str, str], Span, Span]:
+        tracer: Final = _test_tracer()
+        parent: Final = tracer.start_span("litellm_request")
+        headers: Final = {"Traceparent": _CALLER_TRACEPARENT, "Tracestate": "vendor=caller", "x-keep": "1"}
+        injected: Final = ctx_mod.inject_trace_context(headers, parent_span=parent)
+        return injected, parent, get_current_span(TraceContextTextMapPropagator().extract(injected))
+
+    try:
+        result, parent, propagated = ContextVarContext().run(run)
+    finally:
+        is_otel_v2_enabled.cache_clear()
+    assert propagated.get_span_context().trace_id == parent.get_span_context().trace_id
+    assert propagated.get_span_context().span_id == parent.get_span_context().span_id
+    assert "tracestate" not in result
+    assert result["x-keep"] == "1"
 
 
 def test_inject_trace_context_replaces_malformed_caller_traceparent():
