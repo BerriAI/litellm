@@ -23,10 +23,11 @@ from litellm.integrations.custom_guardrail import (
     is_server_classified_stream,
     log_guardrail_information,
 )
+from litellm.integrations.custom_logger import registered_server_fulfilled_tool_names
 from litellm.litellm_core_utils.agentic_loop_settings import is_last_agentic_follow_up
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     allowed_tools_tool_choice_with_function,
-    allowed_tools_tool_choice_without_function,
+    retrieve_follow_up_tool_choice,
 )
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.prompt_templates.factory import (
@@ -1151,11 +1152,18 @@ class HeadroomGuardrail(CustomGuardrail):
         else:
             merged_tools = list(existing_tools) if isinstance(existing_tools, list) else [retrieve_tool]
 
+        if not has_headroom_retrieve_tool(existing_tools):
+            self._allow_added_retrieve_tool(request_data)
+        return {**inputs, "structured_messages": compressed, "tools": merged_tools}  # pyright: ignore[reportReturnType]
+
+    def _allow_added_retrieve_tool(
+        self,
+        request_data: dict[str, object],  # mutable-ok: the outgoing request the choice is written on
+    ) -> None:
         if "tool_choice" in request_data and not is_server_classified_stream(request_data):
             request_data["tool_choice"] = allowed_tools_tool_choice_with_function(  # rebind-ok: outgoing request
                 request_data["tool_choice"], HEADROOM_RETRIEVE_TOOL_NAME
             )
-        return {**inputs, "structured_messages": compressed, "tools": merged_tools}  # pyright: ignore[reportReturnType]
 
     async def async_pre_call_deployment_hook(
         self,
@@ -1272,13 +1280,16 @@ class HeadroomGuardrail(CustomGuardrail):
         max_tokens: Final[int | None] = anthropic_messages_optional_request_params.get("max_tokens") or kwargs.get(
             "max_tokens"
         )
-        keeps_retrieve_tool: Final = any(
-            _issued_in(_retrieve_hash(tc), live_contexts) for tc in tool_calls
-        ) and not is_last_agentic_follow_up(request)
+        registered: Final[Sequence[object]] = litellm.callbacks
+        follow_up_tool_choice: Final = retrieve_follow_up_tool_choice(
+            _REQUEST_DATA_ADAPTER.validate_python(anthropic_messages_optional_request_params).get("tool_choice"),
+            own_tool_names=self.server_fulfilled_tool_names,
+            server_fulfilled_tool_names=registered_server_fulfilled_tool_names(registered),
+            resolved_any=any(_issued_in(_retrieve_hash(tc), live_contexts) for tc in tool_calls),
+            last_follow_up=is_last_agentic_follow_up(request),
+        )
         optional_params_without_max_tokens: Final = {
-            k: allowed_tools_tool_choice_without_function(_DECODED_JSON.validate_python(v), HEADROOM_RETRIEVE_TOOL_NAME)
-            if k == "tool_choice" and not keeps_retrieve_tool
-            else v
+            k: follow_up_tool_choice if k == "tool_choice" else v
             for k, v in anthropic_messages_optional_request_params.items()
             if k != "max_tokens"
         }

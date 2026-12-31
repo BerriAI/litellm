@@ -25,7 +25,7 @@ import asyncio
 import datetime
 import json
 from collections.abc import Callable, Mapping
-from typing import Final, Optional
+from typing import ClassVar, Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -35,6 +35,7 @@ from fastapi import HTTPException
 from pydantic import SecretStr
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_guardrail import guardrail_request_data_with_streaming
 from litellm.litellm_core_utils.chat_completion_agentic_loop import billed_responses_follow_up
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -4516,7 +4517,10 @@ def _row_compressing_headroom(ccr_hashes: list[str], **config: object) -> Headro
 
 
 async def _apply_with_tool_choice(
-    guardrail: HeadroomGuardrail, tool_choice: object, request_fields: Mapping[str, object] | None = None
+    guardrail: HeadroomGuardrail,
+    tool_choice: object,
+    request_fields: Mapping[str, object] | None = None,
+    tools: list[object] | None = None,
 ) -> tuple[GenericGuardrailAPIInputs, dict[str, object]]:
     request_data: Final[dict[str, object]] = {
         "model": "gpt-5.6",
@@ -4525,12 +4529,28 @@ async def _apply_with_tool_choice(
     }
     result: Final = await guardrail.apply_guardrail(
         inputs=GenericGuardrailAPIInputs(
-            texts=["A" * 5000], structured_messages=json.loads(json.dumps(ORIGINAL_MESSAGES))
+            texts=["A" * 5000],
+            structured_messages=json.loads(json.dumps(ORIGINAL_MESSAGES)),
+            **({} if tools is None else {"tools": tools}),
         ),
         request_data=request_data,
         input_type="request",
     )
     return result, request_data
+
+
+@pytest.mark.asyncio
+async def test_a_callers_own_retrieve_tool_keeps_the_callers_allowed_tools_choice() -> None:
+    callers_tool: Final = {
+        "type": "function",
+        "function": {"name": HEADROOM_RETRIEVE_TOOL_NAME, "parameters": {"type": "object", "properties": {}}},
+    }
+
+    _, request_data = await _apply_with_tool_choice(
+        _row_compressing_headroom([CCR_HASH]), _CHAT_ALLOWED_TOOLS_CHOICE, tools=[callers_tool]
+    )
+
+    assert request_data["tool_choice"] == _CHAT_ALLOWED_TOOLS_CHOICE
 
 
 @pytest.mark.asyncio
@@ -4725,6 +4745,35 @@ async def test_last_follow_up_the_loop_allows_sends_the_callers_choice_without_t
 
     assert plan.request_patch is not None
     assert plan.request_patch.optional_params["tool_choice"] == follow_up_choice
+
+
+class _OtherRetrieveToolCallback(CustomLogger):
+    server_fulfilled_tool_names: ClassVar[frozenset[str]] = frozenset({"other_retrieve"})
+
+
+@pytest.mark.asyncio
+async def test_last_follow_up_the_loop_allows_drops_every_registered_retrieve_tool(
+    guardrail: HeadroomGuardrail, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [guardrail, _OtherRetrieveToolCallback()])
+    tool_choice: Final = {
+        "type": "allowed_tools",
+        "mode": "required",
+        "tools": [
+            {"type": "function", "name": "issue_refund"},
+            {"type": "function", "name": HEADROOM_RETRIEVE_TOOL_NAME},
+            {"type": "function", "name": "other_retrieve"},
+        ],
+    }
+
+    plan: Final = await _plan_after_a_resolved_retrieve(guardrail, tool_choice, {"_agentic_loop_depth": 2})
+
+    assert plan.request_patch is not None
+    assert plan.request_patch.optional_params["tool_choice"] == {
+        "type": "allowed_tools",
+        "mode": "required",
+        "tools": [{"type": "function", "name": "issue_refund"}],
+    }
 
 
 @pytest.mark.asyncio

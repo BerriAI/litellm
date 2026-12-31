@@ -40,11 +40,12 @@ from litellm.integrations.custom_guardrail import (
     is_server_classified_stream,
     log_guardrail_information,
 )
+from litellm.integrations.custom_logger import registered_server_fulfilled_tool_names
 from litellm.litellm_core_utils.agentic_loop_settings import is_last_agentic_follow_up
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     allowed_tools_tool_choice_with_function,
-    allowed_tools_tool_choice_without_function,
     is_allowed_tools_tool_choice,
+    retrieve_follow_up_tool_choice,
 )
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.prompt_templates.factory import (
@@ -1184,11 +1185,16 @@ class CompresrGuardrail(CustomGuardrail):
 
         anthropic_max: Final = anthropic_messages_optional_request_params.get("max_tokens")
         max_tokens: Final[int | None] = anthropic_max if anthropic_max is not None else kwargs.get("max_tokens")
-        keeps_retrieve_tool: Final = resolved_any and not is_last_agentic_follow_up(request)
+        registered: Final[Sequence[object]] = litellm.callbacks
+        follow_up_tool_choice: Final = retrieve_follow_up_tool_choice(
+            request_params.get("tool_choice"),
+            own_tool_names=self.server_fulfilled_tool_names,
+            server_fulfilled_tool_names=registered_server_fulfilled_tool_names(registered),
+            resolved_any=resolved_any,
+            last_follow_up=is_last_agentic_follow_up(request),
+        )
         optional_params_without_max_tokens: Final = {
-            k: allowed_tools_tool_choice_without_function(v, COMPRESR_RETRIEVE_TOOL_NAME)
-            if k == "tool_choice" and not keeps_retrieve_tool
-            else v
+            k: follow_up_tool_choice if k == "tool_choice" else v
             for k, v in request_params.items()
             if k != "max_tokens"
         }

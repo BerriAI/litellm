@@ -20,7 +20,7 @@ import hashlib
 import json
 from collections.abc import Mapping
 from types import SimpleNamespace
-from typing import Final
+from typing import ClassVar, Final
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import httpx
@@ -28,6 +28,7 @@ import pytest
 from fastapi import HTTPException
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.constants import PRE_CALL_EXECUTED_GUARDRAILS_KEY
 from litellm.integrations.custom_guardrail import guardrail_request_data_with_streaming
 from litellm.litellm_core_utils.chat_completion_agentic_loop import billed_responses_follow_up
@@ -1413,6 +1414,35 @@ async def test_last_follow_up_the_loop_allows_sends_the_callers_choice_without_t
 
     assert plan.request_patch is not None
     assert plan.request_patch.optional_params["tool_choice"] == follow_up_choice
+
+
+class _OtherRetrieveToolCallback(CustomLogger):
+    server_fulfilled_tool_names: ClassVar[frozenset[str]] = frozenset({"other_retrieve"})
+
+
+@pytest.mark.asyncio
+async def test_last_follow_up_the_loop_allows_drops_every_registered_retrieve_tool(
+    guardrail: CompresrGuardrail, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [guardrail, _OtherRetrieveToolCallback()])
+    tool_choice: Final = {
+        "type": "allowed_tools",
+        "mode": "required",
+        "tools": [
+            {"type": "function", "name": "issue_refund"},
+            {"type": "function", "name": COMPRESR_RETRIEVE_TOOL_NAME},
+            {"type": "function", "name": "other_retrieve"},
+        ],
+    }
+
+    plan: Final = await _plan_after_a_resolved_retrieve(guardrail, tool_choice, {"_agentic_loop_depth": 2})
+
+    assert plan.request_patch is not None
+    assert plan.request_patch.optional_params["tool_choice"] == {
+        "type": "allowed_tools",
+        "mode": "required",
+        "tools": [{"type": "function", "name": "issue_refund"}],
+    }
 
 
 @pytest.mark.asyncio

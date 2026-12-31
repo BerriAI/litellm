@@ -477,13 +477,32 @@ def allowed_tools_tool_choice_without(
     return _with_entries(layout, kept) if kept else "none"
 
 
-def _names_function(tool: Mapping[str, object], function_name: str) -> bool:
+def _names_one_of(tool: Mapping[str, object], function_names: frozenset[str]) -> bool:
     flattened: Final = _responses_allowed_tool(tool)
-    return flattened is not None and flattened.get("type") == "function" and flattened.get("name") == function_name
+    return flattened is not None and flattened.get("type") == "function" and flattened.get("name") in function_names
+
+
+def allowed_tools_tool_choice_without_functions(tool_choice: object, function_names: frozenset[str]) -> object:
+    return allowed_tools_tool_choice_without(tool_choice, lambda tool: _names_one_of(tool, function_names))
 
 
 def allowed_tools_tool_choice_without_function(tool_choice: object, function_name: str) -> object:
-    return allowed_tools_tool_choice_without(tool_choice, lambda tool: _names_function(tool, function_name))
+    return allowed_tools_tool_choice_without_functions(tool_choice, frozenset({function_name}))
+
+
+def retrieve_follow_up_tool_choice(
+    tool_choice: object,
+    *,
+    own_tool_names: frozenset[str],
+    server_fulfilled_tool_names: frozenset[str],
+    resolved_any: bool,
+    last_follow_up: bool,
+) -> object:
+    if last_follow_up:
+        return allowed_tools_tool_choice_without_functions(tool_choice, server_fulfilled_tool_names | own_tool_names)
+    if resolved_any:
+        return tool_choice
+    return allowed_tools_tool_choice_without_functions(tool_choice, own_tool_names)
 
 
 def allowed_tools_tool_choice_kept_on_follow_up(tool_choice: object) -> Mapping[str, object]:
