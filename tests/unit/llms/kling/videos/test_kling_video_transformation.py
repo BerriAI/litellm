@@ -199,6 +199,26 @@ def test_download_requires_a_completed_video(log: Logging, state: str) -> None:
     assert raised.value.status_code == (502 if state == "succeeded" else 400)
 
 
+def test_sdk_user_and_headers_stay_out_of_the_video_payload() -> None:
+    def create(request: httpx.Request) -> httpx.Response:
+        assert request.headers["x-video-reference"] == "clip"
+        assert json.loads(request.content) == {"prompt": _PROMPT, "settings": {"duration": 3, "resolution": "480p"}}
+        return httpx.Response(200, json={"code": 0, "data": {"id": _TASK, "status": "submitted"}})
+
+    with httpx.Client(transport=httpx.MockTransport(create)) as client:
+        video: Final = litellm.video_generation(
+            model=f"kling/{_MODEL}",
+            prompt=_PROMPT,
+            api_key=uuid4().hex,
+            client=HTTPHandler(client=client),
+            seconds="3",
+            resolution="480p",
+            user=uuid4().hex,
+            extra_headers={"x-video-reference": "clip"},
+        )
+    assert extract_original_video_id(video.id) == _TASK
+
+
 @pytest.mark.parametrize(
     "field",
     ["input_references", "image", "image_url", "reference_images", "characters", "parameters", "contents", "settings"],

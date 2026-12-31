@@ -229,7 +229,7 @@ def _download_url(response: httpx.Response) -> str:
     return output.url
 
 
-_LITELLM_CONTROLS: Final = frozenset({"drop_params", "additional_drop_params", "organization"})
+_LITELLM_CONTROLS: Final = frozenset({"drop_params", "additional_drop_params", "organization", "user"})
 
 
 class KlingVideoConfig(BaseVideoConfig):
