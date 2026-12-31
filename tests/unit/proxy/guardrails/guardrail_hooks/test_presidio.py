@@ -9,7 +9,7 @@ import json
 import os
 import re
 import tracemalloc
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -46,7 +46,7 @@ from litellm.proxy.guardrails.guardrail_hooks.presidio import (
 )
 from litellm.proxy.guardrails.guardrail_initializers import initialize_presidio
 from litellm.proxy.policy_engine.pipeline_executor import UndeliverableStreamRewrite
-from litellm.types.guardrails import GuardrailEventHooks, LitellmParams, Mode, PiiAction, PiiEntityType
+from litellm.types.guardrails import Guardrail, GuardrailEventHooks, LitellmParams, Mode, PiiAction, PiiEntityType
 from litellm.types.llms.openai import (
     BaseLiteLLMOpenAIResponseObject,
     FunctionCallArgumentsDeltaEvent,
@@ -2768,6 +2768,105 @@ async def test_post_call_presidio_masks_thinking_in_a_non_streamed_reply_on_the_
         )
 
     assert set(thinking_of(result)) == {"Restating it: <PHONE_NUMBER>."}
+
+
+def _recording_regex_presidio_app(analyzed: list[str]) -> web.Application:  # mutable-ok: callee-filled text log
+    app: Final = _regex_presidio_app(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN)
+
+    @web.middleware
+    async def record(
+        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+    ) -> web.StreamResponse:
+        if request.path == "/analyze":
+            analyzed.append(_ANALYZE_REQUEST.validate_json(await request.read()).get("text") or "")
+        return await handler(request)
+
+    app.middlewares.append(record)
+    return app
+
+
+@asynccontextmanager
+async def _initialized_presidio_guardrails(
+    mode: str | list[str], analyzed: list[str]  # mutable-ok: callee-filled text log
+) -> AsyncIterator[tuple[OPTIONAL_PresidioPIIMasking, ...]]:
+    async with TestServer(_recording_regex_presidio_app(analyzed)) as server:
+        params: Final = LitellmParams(
+            guardrail="presidio",
+            mode=mode,
+            default_on=True,
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config=_PHONE_NUMBERS_MASKED,
+        )
+        callbacks: Final = initialize_presidio(params, Guardrail(guardrail_name="presidio-mask", litellm_params=params))
+        presidio_callbacks: Final = tuple(
+            callback for callback in callbacks if isinstance(callback, OPTIONAL_PresidioPIIMasking)
+        )
+        assert len(presidio_callbacks) == len(callbacks)
+        try:
+            yield presidio_callbacks
+        finally:
+            for callback in presidio_callbacks:
+                await callback._close_http_session()
+
+
+async def _post_call_through_each(
+    callbacks: Sequence[OPTIONAL_PresidioPIIMasking], route: str, response: object
+) -> object:
+    from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import UnifiedLLMGuardrails
+
+    if not callbacks:
+        return response
+    checked: Final = await UnifiedLLMGuardrails().async_post_call_success_hook(
+        {"guardrail_to_apply": callbacks[0]}, UserAPIKeyAuth(api_key="test-key", request_route=route), response
+    )
+    return await _post_call_through_each(callbacks[1:], route, checked)
+
+
+async def _logged_through_each(callbacks: Sequence[OPTIONAL_PresidioPIIMasking], result: object) -> object:
+    if not callbacks:
+        return result
+    _, logged = await callbacks[0].async_logging_hook(
+        kwargs={"litellm_call_id": "call-1", "metadata": {}}, result=result, call_type="anthropic_messages"
+    )
+    return await _logged_through_each(callbacks[1:], logged)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["post_call", ["pre_call", "post_call"]], ids=["post_call", "pre_and_post_call"])
+@pytest.mark.parametrize(
+    ("route", "reply", "thinking_of"),
+    [
+        ("/v1/messages", _messages_reply_with_thinking, _messages_reply_thinking),
+        ("/v1/chat/completions", _chat_reply_with_thinking, _chat_reply_thinking),
+    ],
+    ids=["messages", "chat_completions"],
+)
+async def test_one_post_call_presidio_guardrail_sends_a_replys_thinking_to_the_analyzer_once(
+    mode: str | list[str], route: str, reply: Callable[[str], object], thinking_of: Callable[[object], tuple[str, ...]]
+) -> None:
+    analyzed: Final[list[str]] = []  # mutable-ok: callee-filled text log
+    async with _initialized_presidio_guardrails(mode, analyzed) as callbacks:
+        result: Final = await _post_call_through_each(callbacks, route, reply(_PHONE))
+
+    assert set(thinking_of(result)) == {"Restating it: <PHONE_NUMBER>."}
+    assert len([text for text in analyzed if text.startswith("Restating it")]) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_logging_only_presidio_guardrail_masks_the_thinking_it_logs_for_v1_messages() -> None:
+    analyzed: Final[list[str]] = []  # mutable-ok: callee-filled text log
+    async with _initialized_presidio_guardrails("logging_only", analyzed) as callbacks:
+        loggers: Final = tuple(
+            callback
+            for callback in callbacks
+            if callback.should_run_guardrail(data={}, event_type=GuardrailEventHooks.logging_only) is True
+        )
+        assert loggers
+        logged: Final = await _logged_through_each(loggers, _messages_reply_with_thinking(_PHONE))
+
+    assert isinstance(logged, dict)
+    assert set(_messages_reply_thinking(logged)) == {"Restating it: <PHONE_NUMBER>."}
 
 
 @pytest.mark.asyncio

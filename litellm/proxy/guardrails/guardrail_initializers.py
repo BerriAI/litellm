@@ -162,7 +162,7 @@ def initialize_presidio(litellm_params: LitellmParams, guardrail: Guardrail) -> 
     )
     mask_tool_calls: Final = asks_to_scan_output and bool(litellm_params.pii_entities_config)
 
-    def _make_presidio_callback(**overrides) -> CustomGuardrail:
+    def _make_presidio_callback(*, scans_reasoning: bool = True, **overrides) -> CustomGuardrail:
         params: Final = dict(
             guardrail_name=guardrail.get("guardrail_name", ""),
             event_hook=litellm_params.mode,
@@ -186,12 +186,18 @@ def initialize_presidio(litellm_params: LitellmParams, guardrail: Guardrail) -> 
         callback: Final = OPTIONAL_PresidioPIIMasking(
             presidio_analyze_chunk_size_bytes=litellm_params.presidio_analyze_chunk_size_bytes,
             mask_tool_calls=mask_tool_calls,
+            scans_reasoning=scans_reasoning,
             **params,
         )
         litellm.logging_callback_manager.add_litellm_callback(callback)
         return callback
 
-    input_callback: Final = _make_presidio_callback() if run_input else None
+    output_callback_scans_reasoning: Final = run_output and (
+        GuardrailEventHooks.logging_only.value not in configured_event_hooks(litellm_params.mode)
+    )
+    input_callback: Final = (
+        _make_presidio_callback(scans_reasoning=not output_callback_scans_reasoning) if run_input else None
+    )
     unmask_output_callback: Final = (
         _make_presidio_callback(
             output_parse_pii=True,

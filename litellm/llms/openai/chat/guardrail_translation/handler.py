@@ -115,31 +115,41 @@ def _reasoning_item_parts(item: object) -> tuple[object, ...]:
     return (*stream_item_items(item, "summary"), *stream_item_items(item, "content"))
 
 
+def _reasoning_content_copies(holder: object) -> tuple[_ReasoningCopy, ...]:
+    reasoning_content: Final = stream_item_field(holder, "reasoning_content")
+    if isinstance(reasoning_content, str) and reasoning_content:
+        return (_ReasoningCopy(holder, "reasoning_content", reasoning_content),)
+    return ()
+
+
+def _thinking_block_copies(blocks: Iterable[object]) -> tuple[_ReasoningCopy, ...]:
+    return tuple(
+        _ReasoningCopy(block, "thinking", thinking)
+        for block in blocks
+        if isinstance(thinking := stream_item_field(block, "thinking"), str) and thinking
+    )
+
+
+def _reasoning_item_copies(holder: object) -> tuple[_ReasoningCopy, ...]:
+    parts: Final = chain.from_iterable(
+        _reasoning_item_parts(item) for item in stream_item_items(holder, "reasoning_items")
+    )
+    return tuple(
+        _ReasoningCopy(part, "text", text)
+        for part in parts
+        if isinstance(text := stream_item_field(part, "text"), str) and text
+    )
+
+
+def _provider_thinking_blocks(holder: object) -> tuple[object, ...]:
+    return stream_item_items(stream_item_field(holder, "provider_specific_fields"), "thinking_blocks")
+
+
 def _message_reasoning_copies(message: object) -> tuple[_ReasoningCopy, ...]:
-    reasoning_content: Final = stream_item_field(message, "reasoning_content")
-    thinking_blocks: Final = (
-        *stream_item_items(message, "thinking_blocks"),
-        *stream_item_items(stream_item_field(message, "provider_specific_fields"), "thinking_blocks"),
-    )
-    reasoning_item_parts: Final = chain.from_iterable(
-        _reasoning_item_parts(item) for item in stream_item_items(message, "reasoning_items")
-    )
     return (
-        *(
-            (_ReasoningCopy(message, "reasoning_content", reasoning_content),)
-            if isinstance(reasoning_content, str) and reasoning_content
-            else ()
-        ),
-        *(
-            _ReasoningCopy(block, "thinking", thinking)
-            for block in thinking_blocks
-            if isinstance(thinking := stream_item_field(block, "thinking"), str) and thinking
-        ),
-        *(
-            _ReasoningCopy(part, "text", text)
-            for part in reasoning_item_parts
-            if isinstance(text := stream_item_field(part, "text"), str) and text
-        ),
+        *_reasoning_content_copies(message),
+        *_thinking_block_copies((*stream_item_items(message, "thinking_blocks"), *_provider_thinking_blocks(message))),
+        *_reasoning_item_copies(message),
     )
 
 
@@ -162,6 +172,71 @@ def _write_reasoning_rewrites(
     for reasoning_copy in reasoning_copies:
         if rewrites.get(reasoning_copy.text, reasoning_copy.text) != reasoning_copy.text:
             _write_reasoning_copy(reasoning_copy, rewrites[reasoning_copy.text])
+
+
+def _reasoning_rewrites(reasoning_copies: Sequence[_ReasoningCopy]) -> Mapping[str, str]:
+    return MappingProxyType(
+        {
+            reasoning_copy.text: rewritten
+            for reasoning_copy in reasoning_copies
+            if isinstance(rewritten := stream_item_field(reasoning_copy.holder, reasoning_copy.field), str)
+            and rewritten != reasoning_copy.text
+        }
+    )
+
+
+def _closes_a_thinking_block(fragment: object) -> bool:
+    if stream_item_field(fragment, "type") == "redacted_thinking":
+        return bool(stream_item_field(fragment, "data"))
+    return bool(stream_item_field(fragment, "signature"))
+
+
+def _thinking_block_segments(fragments: Sequence[object]) -> tuple[tuple[_ReasoningCopy, ...], ...]:
+    ends: Final = tuple(
+        position + 1 for position, fragment in enumerate(fragments) if _closes_a_thinking_block(fragment)
+    )
+    return tuple(
+        _thinking_block_copies(fragments[start:end]) for start, end in zip((0, *ends), (*ends, len(fragments)))
+    )
+
+
+def _streamed_reasoning_segments(deltas: Sequence[object]) -> tuple[tuple[_ReasoningCopy, ...], ...]:
+    return (
+        tuple(chain.from_iterable(_reasoning_content_copies(delta) for delta in deltas)),
+        *_thinking_block_segments(
+            tuple(chain.from_iterable(stream_item_items(delta, "thinking_blocks") for delta in deltas))
+        ),
+        *_thinking_block_segments(tuple(chain.from_iterable(_provider_thinking_blocks(delta) for delta in deltas))),
+        *((reasoning_copy,) for reasoning_copy in chain.from_iterable(map(_reasoning_item_copies, deltas))),
+    )
+
+
+def _segment_rewrites(
+    segment: Sequence[_ReasoningCopy], rewrites: Mapping[str, str]
+) -> tuple[tuple[_ReasoningCopy, str], ...]:
+    joined: Final = "".join(reasoning_copy.text for reasoning_copy in segment)
+    rewritten: Final = rewrites.get(joined, joined)
+    if rewritten == joined:
+        return ()
+    return tuple((reasoning_copy, "" if position else rewritten) for position, reasoning_copy in enumerate(segment))
+
+
+def _streamed_deltas_by_choice(responses_so_far: Sequence[object]) -> tuple[tuple[object, ...], ...]:
+    choices: Final = tuple(_released_choices(responses_so_far))
+    indices: Final = tuple(dict.fromkeys(stream_item_field(choice, "index") for choice in choices))
+    return tuple(
+        tuple(stream_item_field(choice, "delta") for choice in choices if stream_item_field(choice, "index") == index)
+        for index in indices
+    )
+
+
+def _write_ended_stream_reasoning_rewrites(responses_so_far: Sequence[object], rewrites: Mapping[str, str]) -> None:
+    segments: Final = chain.from_iterable(
+        map(_streamed_reasoning_segments, _streamed_deltas_by_choice(responses_so_far))
+    )
+    writes: Final = tuple(chain.from_iterable(_segment_rewrites(segment, rewrites) for segment in segments))
+    for reasoning_copy, text in writes:
+        _write_reasoning_copy(reasoning_copy, text)
 
 
 class OpenAIChatCompletionsHandler(BaseTranslation):
@@ -863,21 +938,27 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         deliver_ended_stream_rewrites: bool,
     ) -> None:
         """Ended-stream path: rebuild the full response, run the non-streaming
-        output guardrail against it, and (when opted in) write any text or
-        tool-call rewrite back across the buffered chunks."""
+        output guardrail against it, and (when opted in) write any text,
+        reasoning, or tool-call rewrite back across the buffered chunks."""
         model_response: Final = self._rebuild_ended_stream_per_choice(responses_so_far, litellm_logging_obj)
         pre_guardrail_texts: Final = self._rewritable_choice_texts(model_response)
         pre_guardrail_tool_calls: Final = self._function_tool_call_shapes(model_response)
+        reasoning_copies: Final = (
+            _response_reasoning_copies(model_response)
+            if guardrail_to_apply.scans_output_reasoning(request_data or {})
+            else ()
+        )
         await self._process_output(
             response=model_response,
             guardrail_to_apply=guardrail_to_apply,
             litellm_logging_obj=litellm_logging_obj,
             user_api_key_dict=user_api_key_dict,
             request_data=request_data,
-            reasoning_copies=(),
+            reasoning_copies=reasoning_copies,
         )
         if not deliver_ended_stream_rewrites:
             return
+        _write_ended_stream_reasoning_rewrites(responses_so_far, _reasoning_rewrites(reasoning_copies))
         await self._write_ended_stream_text_rewrites(
             responses_so_far=responses_so_far,
             guardrailed_response=model_response,

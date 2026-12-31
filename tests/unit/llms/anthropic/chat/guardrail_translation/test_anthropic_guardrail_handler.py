@@ -5950,6 +5950,161 @@ class TestOutputThinkingBlocks:
         assert content[4]["content"] == [{"type": "text", "text": "owner is [BLOCKED]"}]
 
 
+def _thinking_block_events(index: int, parts: Sequence[str], signature: str) -> list[dict[str, object]]:
+    return [
+        {
+            "type": "content_block_start",
+            "index": index,
+            "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+        },
+        *(
+            {"type": "content_block_delta", "index": index, "delta": {"type": "thinking_delta", "thinking": part}}
+            for part in parts
+        ),
+        {"type": "content_block_delta", "index": index, "delta": {"type": "signature_delta", "signature": signature}},
+        {"type": "content_block_stop", "index": index},
+    ]
+
+
+def _thinking_and_reply_stream(reply: str) -> list[bytes]:
+    events: Final = [
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [],
+                "stop_reason": None,
+                "usage": {"input_tokens": 1, "output_tokens": 0},
+            },
+        },
+        *_thinking_block_events(0, ["Restating PO", "ISON."], "sig-a"),
+        {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": reply}},
+        {"type": "content_block_stop", "index": 1},
+        *_thinking_block_events(2, ["Double-checking POISON."], "sig-b"),
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"output_tokens": 9},
+        },
+        {"type": "message_stop"},
+    ]
+    return [f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in events]
+
+
+def _streamed_content_block_deltas(chunks: Sequence[bytes]) -> list[tuple[object, object]]:
+    events: Final = (
+        json.loads(line[len("data:") :]) for line in b"".join(chunks).decode().split("\n") if line.startswith("data:")
+    )
+    return [(event["index"], event["delta"]) for event in events if event.get("type") == "content_block_delta"]
+
+
+class TestStreamedThinkingBlocks:
+    @pytest.mark.asyncio
+    async def test_an_ended_stream_masks_each_thinking_block_in_its_first_thinking_delta_and_keeps_its_signature(
+        self,
+    ) -> None:
+        chunks: Final = _thinking_and_reply_stream("Saved.")
+        guardrail: Final = TextCallRecordingGuardrail()
+
+        await AnthropicMessagesHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=guardrail,
+            litellm_logging_obj=MagicMock(),
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert _streamed_content_block_deltas(chunks) == [
+            (0, {"type": "thinking_delta", "thinking": "Restating [BLOCKED]."}),
+            (0, {"type": "thinking_delta", "thinking": ""}),
+            (0, {"type": "signature_delta", "signature": "sig-a"}),
+            (1, {"type": "text_delta", "text": "Saved."}),
+            (2, {"type": "thinking_delta", "thinking": "Double-checking [BLOCKED]."}),
+            (2, {"type": "signature_delta", "signature": "sig-b"}),
+        ]
+        assert [chunk for chunk in chunks if b"thinking_delta" not in chunk] == [
+            chunk for chunk in _thinking_and_reply_stream("Saved.") if b"thinking_delta" not in chunk
+        ]
+        assert guardrail.text_calls == [("Saved.", "Restating POISON.", "Double-checking POISON.")]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "guardrail_factory",
+        [
+            lambda: TextCallRecordingGuardrail(scans_reasoning=False),
+            lambda: FirstTextOnlyMaskingGuardrail(guardrail_name="first-only"),
+        ],
+        ids=["guardrail_without_reasoning", "guardrail_returning_a_different_number_of_texts"],
+    )
+    async def test_an_ended_stream_masks_only_the_reply_when_thinking_is_not_scanned_or_not_returned(
+        self, guardrail_factory: Callable[[], CustomGuardrail]
+    ) -> None:
+        chunks: Final = _thinking_and_reply_stream("Saved POISON.")
+
+        await AnthropicMessagesHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=guardrail_factory(),
+            litellm_logging_obj=MagicMock(),
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert _streamed_content_block_deltas(chunks) == [
+            (0, {"type": "thinking_delta", "thinking": "Restating PO"}),
+            (0, {"type": "thinking_delta", "thinking": "ISON."}),
+            (0, {"type": "signature_delta", "signature": "sig-a"}),
+            (1, {"type": "text_delta", "text": "Saved [BLOCKED]."}),
+            (2, {"type": "thinking_delta", "thinking": "Double-checking POISON."}),
+            (2, {"type": "signature_delta", "signature": "sig-b"}),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_that_does_not_scan_reasoning_sees_only_the_streamed_reply(self) -> None:
+        guardrail: Final = TextCallRecordingGuardrail(scans_reasoning=False)
+
+        await AnthropicMessagesHandler().process_output_streaming_response(
+            responses_so_far=_thinking_and_reply_stream("Saved POISON."),
+            guardrail_to_apply=guardrail,
+            litellm_logging_obj=MagicMock(),
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert guardrail.text_calls == [("Saved POISON.",)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reads_one_text", [False, True], ids=["mcp_result_batched", "mcp_result_scanned_alone"])
+    async def test_streamed_thinking_and_a_gateway_mcp_result_are_each_masked_where_they_streamed(
+        self, reads_one_text: bool
+    ) -> None:
+        hand_back: Final = _mixed_hand_back_response_with_mcp_result("Calling tools, code POISON", "owner is POISON")
+        chunks: Final = list(
+            FakeAnthropicMessagesStreamIterator(
+                cast(
+                    Any,
+                    {**hand_back, "content": [deepcopy(THINKING_BLOCK), *cast(list[object], hand_back["content"])]},
+                )
+            )
+        )
+
+        await AnthropicMessagesHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=ReasoningMaskingGuardrail(reads_one_text),
+            litellm_logging_obj=MagicMock(),
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert _streamed_content_block_deltas(chunks)[:2] == [
+            (0, {"type": "thinking_delta", "thinking": "Restating [BLOCKED]."}),
+            (0, {"type": "signature_delta", "signature": "sig-a"}),
+        ]
+        assert _streamed_reply_text(chunks) == "Calling tools, code [BLOCKED]"
+        assert _streamed_content_block(chunks, "mcp_tool_result")["content"] == [
+            {"type": "text", "text": "owner is [BLOCKED]"}
+        ]
+
+
 FAILED_TOOL_RESULT_REQUEST: Final = {
     "model": "claude-sonnet",
     "max_tokens": 16,

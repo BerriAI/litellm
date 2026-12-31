@@ -445,22 +445,29 @@ def _split_web_search_texts(
     return guardrailed[:split_at], guardrailed[split_at:]
 
 
+def _split_off_thinking(
+    guardrailed: Sequence[str], reply_end: int, thinking_count: int
+) -> tuple[Sequence[str], Sequence[str]]:
+    if len(guardrailed) != reply_end + thinking_count:
+        return guardrailed, ()
+    return guardrailed[:reply_end], guardrailed[reply_end:]
+
+
 def _split_output_texts(
     guardrailed: Sequence[str], web_search_count: int, reply_count: int, thinking_count: int
 ) -> tuple[Sequence[str], Sequence[str], Sequence[str]]:
-    reply_end: Final = web_search_count + reply_count
-    if len(guardrailed) != reply_end + thinking_count:
-        return (*_split_web_search_texts(guardrailed, web_search_count, reply_count), ())
-    return guardrailed[:web_search_count], guardrailed[web_search_count:reply_end], guardrailed[reply_end:]
+    scanned, thinking = _split_off_thinking(guardrailed, web_search_count + reply_count, thinking_count)
+    return (*_split_web_search_texts(scanned, web_search_count, reply_count), thinking)
 
 
 def _split_streamed_texts(
-    guardrailed: Sequence[str], web_search_count: int, mcp_count: int, reply_count: int
-) -> tuple[Sequence[str], Sequence[str], Sequence[str]]:
-    if len(guardrailed) != web_search_count + mcp_count + reply_count:
-        return (*_split_web_search_texts(guardrailed, web_search_count, reply_count), ())
+    guardrailed: Sequence[str], web_search_count: int, mcp_count: int, reply_count: int, thinking_count: int
+) -> tuple[Sequence[str], Sequence[str], Sequence[str], Sequence[str]]:
+    scanned, thinking = _split_off_thinking(guardrailed, web_search_count + mcp_count + reply_count, thinking_count)
+    if len(scanned) != web_search_count + mcp_count + reply_count:
+        return (*_split_web_search_texts(scanned, web_search_count, reply_count), (), thinking)
     mcp_end: Final = web_search_count + mcp_count
-    return guardrailed[:web_search_count], guardrailed[mcp_end:], guardrailed[web_search_count:mcp_end]
+    return scanned[:web_search_count], scanned[mcp_end:], scanned[web_search_count:mcp_end], thinking
 
 
 def _web_search_rewrites_by_block(
@@ -1026,21 +1033,21 @@ def _rewritten_event(event: Mapping[str, object], rewrite_event: _SSEEventRewrit
     return {**event, rewrite.section: {**section, rewrite.field: rewrite.value}}
 
 
-def _input_json_delta_rewriter(arguments_by_block: Mapping[int, str]) -> _SSEEventRewriter:
+def _block_delta_rewriter(delta_type: str, field: str, values_by_block: Mapping[int, str]) -> _SSEEventRewriter:
     replacements: Final = MappingProxyType(
-        {index: chain((arguments,), repeat("")) for index, arguments in arguments_by_block.items()}
+        {index: chain((value,), repeat("")) for index, value in values_by_block.items()}
     )
 
-    def rewrite_input_delta(event: Mapping[str, object]) -> _SSEFieldRewrite | None:
+    def rewrite_block_delta(event: Mapping[str, object]) -> _SSEFieldRewrite | None:
         index: Final = event.get("index")
         delta: Final = as_str_mapping(event.get("delta"))
-        if event.get("type") != "content_block_delta" or delta is None or delta.get("type") != "input_json_delta":
+        if event.get("type") != "content_block_delta" or delta is None or delta.get("type") != delta_type:
             return None
         if not isinstance(index, int) or index not in replacements:
             return None
-        return _SSEFieldRewrite("delta", "partial_json", next(replacements[index]))
+        return _SSEFieldRewrite("delta", field, next(replacements[index]))
 
-    return rewrite_input_delta
+    return rewrite_block_delta
 
 
 def _in_stream_block_order(
@@ -2257,7 +2264,9 @@ class AnthropicMessagesHandler(BaseTranslation):
         Get the string so far, check the apply guardrail to the string so far, and return the list of responses so far.
         With ``deliver_ended_stream_rewrites``, a stream whose guardrail rewrote the text gets the rewrite
         written back across the buffered chunks (full rewritten text in the first ``text_delta``, the rest blanked),
-        whether or not the stream ever reported a ``stop_reason``.
+        whether or not the stream ever reported a ``stop_reason``. An ended stream also sends a guardrail that scans
+        output reasoning each thinking block's text, and a rewrite of it lands the same way in that block's
+        ``thinking_delta`` events, its signature untouched.
         """
         from litellm.integrations.custom_guardrail import ModifyResponseException
 
@@ -2299,7 +2308,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                 streamed_web_search_strings: Final = (*streamed_result_strings, *streamed_query_strings)
                 mcp_scan: Final = _StreamedMcpScan.of(
                     self._streamed_content_blocks(responses_so_far, _MCP_BLOCK_TYPES),
-                    self._streamed_tool_inputs(responses_so_far),
+                    self._streamed_delta_strings(responses_so_far, "input_json_delta", "partial_json"),
                 )
                 mcp_texts: Final = tuple(text for _, _, text in mcp_scan.text_targets)
                 reads_one_text: Final = not guardrail_to_apply.scans_each_text_separately()
@@ -2309,10 +2318,17 @@ class AnthropicMessagesHandler(BaseTranslation):
                 )
                 alone_texts: Final = tuple(text for text, scan in zip(mcp_texts, text_scans) if scan == "alone")
                 batched_mcp_texts: Final = tuple(text for text, scan in zip(mcp_texts, text_scans) if scan == "batched")
+                streamed_thinking: Final[Mapping[int, str]] = (
+                    self._streamed_thinking(responses_so_far)
+                    if guardrail_to_apply.scans_output_reasoning(request_data or {})
+                    else MappingProxyType({})
+                )
+                thinking_texts: Final = tuple(dict.fromkeys(streamed_thinking.values()))
                 texts_to_check: Final = [
                     *(target.value for target in streamed_web_search_strings),
                     *batched_mcp_texts,
                     *leading_texts,
+                    *thinking_texts,
                 ]
                 if texts_to_check or alone_texts:
                     guardrail_inputs["texts"] = texts_to_check
@@ -2346,11 +2362,12 @@ class AnthropicMessagesHandler(BaseTranslation):
                             responses_so_far, request_data
                         )
                     raise
-                web_search_rewrites, reply_rewrites, batched_mcp_rewrites = _split_streamed_texts(
+                web_search_rewrites, reply_rewrites, batched_mcp_rewrites, thinking_rewrites = _split_streamed_texts(
                     _guardrailed_inputs.get("texts") or [],
                     len(streamed_web_search_strings),
                     len(batched_mcp_texts),
                     len(leading_texts),
+                    len(thinking_texts),
                 )
                 mcp_text_rewrites: Final = _merged_mcp_rewrites(
                     mcp_texts, text_scans, alone_rewrites, batched_mcp_rewrites
@@ -2373,6 +2390,11 @@ class AnthropicMessagesHandler(BaseTranslation):
                         guardrail_name=guardrail_to_apply.guardrail_name or "unknown",
                     )
                 if deliver_ended_stream_rewrites:
+                    self._write_ended_stream_thinking_rewrites(
+                        responses_so_far,
+                        streamed_thinking,
+                        MappingProxyType(dict(zip(thinking_texts, thinking_rewrites))),
+                    )
                     self._write_ended_stream_web_search_rewrites(
                         responses_so_far,
                         _web_search_rewrites_by_block(streamed_result_strings, web_search_rewrites),
@@ -2647,8 +2669,10 @@ class AnthropicMessagesHandler(BaseTranslation):
                 if after != before
             }
         )
-        rewrite_input_delta: Final = _input_json_delta_rewriter(
-            MappingProxyType({index: rewrite.arguments for index, rewrite in rewrites_by_block.items()})
+        rewrite_input_delta: Final = _block_delta_rewriter(
+            "input_json_delta",
+            "partial_json",
+            MappingProxyType({index: rewrite.arguments for index, rewrite in rewrites_by_block.items()}),
         )
 
         def rewrite_tool_use(event: Mapping[str, object]) -> _SSEFieldRewrite | None:
@@ -2674,6 +2698,30 @@ class AnthropicMessagesHandler(BaseTranslation):
                 tool_use_id for index, tool_use_id in streamed_tool_use_ids.items() if index not in rewrites_by_block
             ),
         )
+
+    @classmethod
+    def _streamed_thinking(cls, responses_so_far: Sequence[object]) -> Mapping[int, str]:
+        thinking_by_block: Final = cls._streamed_delta_strings(responses_so_far, "thinking_delta", "thinking")
+        return MappingProxyType({index: thinking for index, thinking in thinking_by_block.items() if thinking})
+
+    @classmethod
+    def _write_ended_stream_thinking_rewrites(
+        cls,
+        responses_so_far: MutableSequence[object],  # mutable-ok: rewrites the caller's buffered chunks in place
+        streamed_thinking: Mapping[int, str],
+        rewrites: Mapping[str, str],
+    ) -> None:
+        rewritten_blocks: Final = MappingProxyType(
+            {
+                index: rewrites[thinking]
+                for index, thinking in streamed_thinking.items()
+                if rewrites.get(thinking, thinking) != thinking
+            }
+        )
+        if rewritten_blocks:
+            cls._rewrite_ended_stream_events(
+                responses_so_far, _block_delta_rewriter("thinking_delta", "thinking", rewritten_blocks)
+            )
 
     @classmethod
     def _streamed_web_search_result_strings(cls, responses_so_far: Sequence[object]) -> tuple[_WebSearchString, ...]:
@@ -2730,16 +2778,18 @@ class AnthropicMessagesHandler(BaseTranslation):
         )
 
     @classmethod
-    def _streamed_tool_inputs(cls, responses_so_far: Sequence[object]) -> Mapping[int, str]:
+    def _streamed_delta_strings(
+        cls, responses_so_far: Sequence[object], delta_type: str, field: str
+    ) -> Mapping[int, str]:
         events: Final = chain.from_iterable(cls._iter_sse_events(item) for item in responses_so_far)
         partials: Final = tuple(
-            (index, partial_json)
+            (index, part)
             for event in events
             if event.get("type") == "content_block_delta"
             and isinstance(index := event.get("index"), int)
             and (delta := as_str_mapping(event.get("delta"))) is not None
-            and delta.get("type") == "input_json_delta"
-            and isinstance(partial_json := delta.get("partial_json"), str)
+            and delta.get("type") == delta_type
+            and isinstance(part := delta.get(field), str)
         )
         return MappingProxyType(
             {index: "".join(part for part_index, part in partials if part_index == index) for index, _ in partials}
@@ -2783,7 +2833,9 @@ class AnthropicMessagesHandler(BaseTranslation):
             }
         )
         if streamed_input_rewrites:
-            cls._rewrite_ended_stream_events(responses_so_far, _input_json_delta_rewriter(streamed_input_rewrites))
+            cls._rewrite_ended_stream_events(
+                responses_so_far, _block_delta_rewriter("input_json_delta", "partial_json", streamed_input_rewrites)
+            )
 
     @classmethod
     def _write_ended_stream_mcp_block_rewrites(

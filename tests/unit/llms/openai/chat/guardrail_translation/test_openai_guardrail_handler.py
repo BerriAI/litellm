@@ -8,7 +8,7 @@ with guardrail transformations, including tool calls.
 import json
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
-from typing import Any, Final, Literal, Optional, cast
+from typing import Any, Final, Literal, Optional, TypeAlias, cast
 
 import pytest
 from fastapi import HTTPException
@@ -26,7 +26,11 @@ from litellm.proxy.guardrails.guardrail_hooks.custom_code import (
     RESPONSE_REJECTION_GUARDRAIL_CODE,
     CustomCodeGuardrail,
 )
-from litellm.types.llms.openai import ChatCompletionToolCallChunk
+from litellm.types.llms.openai import (
+    ChatCompletionRedactedThinkingBlock,
+    ChatCompletionThinkingBlock,
+    ChatCompletionToolCallChunk,
+)
 from litellm.types.responses.main import build_web_search_call
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
@@ -3493,6 +3497,61 @@ def _reasoning_stream_chunk(
     )
 
 
+_ThinkingFragments: TypeAlias = list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]
+
+
+def _thinking_fragment(thinking: str, signature: str | None = None) -> ChatCompletionThinkingBlock:
+    if signature:
+        return ChatCompletionThinkingBlock(type="thinking", thinking=thinking, signature=signature)
+    return ChatCompletionThinkingBlock(type="thinking", thinking=thinking)
+
+
+def _thinking_fragment_copies(
+    thinking: str, signature: str | None = None
+) -> tuple[_ThinkingFragments, dict[str, _ThinkingFragments]]:
+    return [_thinking_fragment(thinking, signature)], {"thinking_blocks": [_thinking_fragment(thinking, signature)]}
+
+
+def _thinking_stream_chunk(thinking: str, signature: str | None = None) -> ModelResponseStream:
+    thinking_blocks, provider_specific_fields = _thinking_fragment_copies(thinking, signature)
+    return ModelResponseStream(
+        id="chatcmpl-reasoning-stream",
+        created=1,
+        model="claude-sonnet-5-5",
+        object="chat.completion.chunk",
+        choices=[
+            StreamingChoices(
+                index=0,
+                delta=Delta(
+                    role="assistant",
+                    reasoning_content=thinking,
+                    thinking_blocks=thinking_blocks,
+                    provider_specific_fields=provider_specific_fields,
+                ),
+            )
+        ],
+    )
+
+
+def _two_thinking_block_stream(reply: str) -> list[ModelResponseStream]:
+    return [
+        _thinking_stream_chunk("Note alice@"),
+        _thinking_stream_chunk("example.com"),
+        _thinking_stream_chunk("", signature="sig-a"),
+        _thinking_stream_chunk("Reply to alice@example.com", signature="sig-b"),
+        _reasoning_stream_chunk(content=reply, finish_reason="stop"),
+    ]
+
+
+def _streamed_reasoning(chunk: ModelResponseStream) -> tuple[object, object, object]:
+    delta: Final = chunk.choices[0].delta
+    return (
+        getattr(delta, "reasoning_content", None),
+        getattr(delta, "thinking_blocks", None),
+        delta.provider_specific_fields,
+    )
+
+
 class TestReasoningText:
     @pytest.mark.asyncio
     async def test_reasoning_joins_the_reply_call_once_and_every_copy_gets_the_masked_text(self):
@@ -3696,7 +3755,7 @@ class TestReasoningText:
         assert response.choices[0].message.content == "Saved."
 
     @pytest.mark.asyncio
-    async def test_an_ended_stream_hands_a_guardrail_that_scans_reasoning_only_the_reply(self):
+    async def test_an_ended_stream_hands_a_guardrail_that_scans_reasoning_its_reasoning_after_the_reply(self):
         guardrail: Final = _TextCallRecordingEmailMaskingGuardrail()
 
         await OpenAIChatCompletionsHandler().process_output_streaming_response(
@@ -3708,4 +3767,50 @@ class TestReasoningText:
             litellm_logging_obj=None,
         )
 
-        assert guardrail.text_calls == [("Saved.",)]
+        assert guardrail.text_calls == [("Saved.", "The user wants alice@example.com")]
+
+    @pytest.mark.asyncio
+    async def test_an_ended_stream_writes_masked_reasoning_into_the_first_fragment_of_each_thinking_block(self):
+        chunks: Final = _two_thinking_block_stream("Saved.")
+        guardrail: Final = _TextCallRecordingEmailMaskingGuardrail()
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=guardrail,
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert [_streamed_reasoning(chunk) for chunk in chunks] == [
+            ("Note <EMAIL>Reply to <EMAIL>", *_thinking_fragment_copies("Note <EMAIL>")),
+            ("", *_thinking_fragment_copies("")),
+            ("", *_thinking_fragment_copies("", "sig-a")),
+            ("", *_thinking_fragment_copies("Reply to <EMAIL>", "sig-b")),
+            (None, None, None),
+        ]
+        assert chunks[-1].choices[0].delta.content == "Saved."
+        assert guardrail.text_calls == [
+            (
+                "Saved.",
+                "Note alice@example.comReply to alice@example.com",
+                "Note alice@example.com",
+                "Reply to alice@example.com",
+            )
+        ]
+
+    @pytest.mark.asyncio
+    async def test_an_ended_stream_leaves_reasoning_as_streamed_for_a_guardrail_that_does_not_scan_reasoning(self):
+        chunks: Final = _two_thinking_block_stream("Write to alice@example.com")
+        sent_reasoning: Final = [_streamed_reasoning(chunk) for chunk in deepcopy(chunks)]
+        guardrail: Final = _TextCallRecordingEmailMaskingGuardrail(scans_reasoning=False)
+
+        await OpenAIChatCompletionsHandler().process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=guardrail,
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert [_streamed_reasoning(chunk) for chunk in chunks] == sent_reasoning
+        assert chunks[-1].choices[0].delta.content == "Write to <EMAIL>"
+        assert guardrail.text_calls == [("Write to alice@example.com",)]
