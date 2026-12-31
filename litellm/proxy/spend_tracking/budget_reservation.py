@@ -413,10 +413,22 @@ async def _with_outputs_a_reachable_route_returns(
     router_settings: Final = await proxy_config.get_hierarchical_router_settings(
         user_api_key_dict=valid_token, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
     )
+    key_disables_fallbacks: Final = (as_str_mapping(attribute_or_none(valid_token, "metadata")) or {}).get(
+        "disable_fallbacks"
+    )
+    fallbacks_disabled: Final = (
+        key_disables_fallbacks
+        if isinstance(key_disables_fallbacks, bool)
+        else request_body.get("disable_fallbacks") is True
+    )
     judged_models: Final = (
         *models,
-        *_rate_limit_fallback_names(
-            _served_models(models, valid_token, llm_router, router_settings), llm_router, router_settings
+        *(
+            ()
+            if fallbacks_disabled
+            else _rate_limit_fallback_names(
+                _served_models(models, valid_token, llm_router, router_settings), llm_router, router_settings
+            )
         ),
     )
     if _proxy_sets_the_endpoint(
@@ -424,9 +436,6 @@ async def _with_outputs_a_reachable_route_returns(
     ):
         return tuple(reachable_bodies)
     served_models: Final = _served_models(judged_models, valid_token, llm_router, router_settings)
-    key_disables_fallbacks: Final = (as_str_mapping(attribute_or_none(valid_token, "metadata")) or {}).get(
-        "disable_fallbacks"
-    )
     routed: Final = {
         **request_body,
         "metadata": {**(as_str_mapping(request_body.get("metadata")) or {}), "user_api_key_auth": valid_token},
