@@ -2133,3 +2133,56 @@ async def test_prepend_blocks_to_anthropic_stream_closes_wrapped_stream_on_early
     assert b"message_start" in first_frame
     await wrapped.aclose()
     assert closed_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config", "expected_stream", "expected_converted"),
+    [
+        ({"enabled_providers": ["anthropic"]}, True, False),
+        ({"enabled_providers": ["anthropic"], "live_streaming": True}, True, False),
+        ({"enabled_providers": ["anthropic"], "live_streaming": False}, False, True),
+    ],
+)
+async def test_live_streaming_false_answers_a_native_messages_stream_in_full_so_fallbacks_still_apply(
+    config: WebSearchInterceptionConfig,
+    expected_stream: bool,
+    expected_converted: bool,
+) -> None:
+    from litellm.integrations.websearch_interception.handler import WEBSEARCH_CONVERTED_STREAM_KEY
+
+    logger: Final = WebSearchInterceptionLogger.from_config_yaml(config)
+    model: Final = "claude-sonnet-4-5-20250929"
+    messages: Final = [{"role": "user", "content": _WEB_SEARCH_QUESTION}]
+
+    deployment: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            "model": model,
+            "messages": messages,
+            "stream": True,
+            "custom_llm_provider": "anthropic",
+            "tools": [_anthropic_web_search_tool()],
+        },
+        call_type=CallTypes.anthropic_messages,
+    )
+    request: Final = await logger.async_pre_request_hook(
+        model=model,
+        messages=messages,
+        kwargs={
+            "model": model,
+            "messages": messages,
+            "stream": True,
+            "litellm_params": {"custom_llm_provider": "anthropic"},
+            "tools": [_anthropic_web_search_tool()],
+        },
+    )
+
+    assert deployment is not None and request is not None
+    assert (deployment.get("stream"), bool(deployment.get(WEBSEARCH_CONVERTED_STREAM_KEY))) == (
+        expected_stream,
+        expected_converted,
+    )
+    assert (request.get("stream"), bool(request.get(WEBSEARCH_CONVERTED_STREAM_KEY))) == (
+        expected_stream,
+        expected_converted,
+    )
