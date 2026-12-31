@@ -728,9 +728,17 @@ class CompresrGuardrail(CustomGuardrail):
         )
 
     def _answers_unknown_hashes(
-        self, store_key: str | None, tool_calls: Sequence[Mapping[str, object]], tool_choice: object
+        self,
+        request: Mapping[str, object],
+        store_key: str | None,
+        tool_calls: Sequence[Mapping[str, object]],
+        tool_choice: object,
     ) -> bool:
-        return is_allowed_tools_tool_choice(tool_choice) and not self._another_compresr_holds(store_key, tool_calls)
+        return (
+            is_allowed_tools_tool_choice(tool_choice)
+            and self.retrieve_tool_added(request)
+            and not self._another_compresr_holds(store_key, tool_calls)
+        )
 
     def _retrieve_original(self, store_key: str | None, hash_value: str) -> str | None:
         """Stored original for a marker hash, or None if not issued for this
@@ -1106,6 +1114,7 @@ class CompresrGuardrail(CustomGuardrail):
         merged_tools: Final = _merge_retrieve_tool(inputs.get("tools"))
         if merged_tools is not None:
             compressed_inputs["tools"] = merged_tools
+            self.mark_retrieve_tool_added(request_data)
             if "tool_choice" in request_data and _retrieve_calls_are_answered(request_data):
                 request_data["tool_choice"] = allowed_tools_tool_choice_with_function(  # rebind-ok: outgoing request
                     request_data["tool_choice"], COMPRESR_RETRIEVE_TOOL_NAME
@@ -1148,7 +1157,7 @@ class CompresrGuardrail(CustomGuardrail):
         retrieved, resolved_any = self._resolve_retrievals(store_key, tool_calls)
         request_params: Final = _REQUEST_PARAMS.validate_python(anthropic_messages_optional_request_params)
         if not resolved_any and not self._answers_unknown_hashes(
-            store_key, tool_calls, request_params.get("tool_choice")
+            _REQUEST_PARAMS.validate_python(kwargs), store_key, tool_calls, request_params.get("tool_choice")
         ):
             return AgenticLoopPlan(run_agentic_loop=False)
 

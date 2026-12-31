@@ -101,6 +101,7 @@ _WEB_SEARCH_DENIED_MARKER: Final = f"web_search_denied:{_PRE_CALL_EXECUTED_TOKEN
 _PRE_CALL_RAISED_TOKEN: Final = secrets.token_hex(16)
 _DEPLOYMENT_HOOK_RAN_TOKEN: Final = secrets.token_hex(16)
 _POST_CALL_CHECKED_TOKEN: Final = secrets.token_hex(16)
+_RETRIEVE_TOOL_ADDED_TOKEN: Final = secrets.token_hex(16)
 
 _GUARDRAIL_BLOCK_STATUS_CODES: Final = frozenset({400, 403, 422})
 
@@ -1307,6 +1308,15 @@ class CustomGuardrail(CustomLogger):
     def deployment_hook_ran(self, data: Mapping[str, object]) -> bool:
         """Whether a deployment-level hook ran this guardrail as a policy pipeline step of this request."""
         return _request_carries_marker(data, self._marker(_DEPLOYMENT_HOOK_RAN_TOKEN))
+
+    def mark_retrieve_tool_added(
+        self,
+        data: dict[str, object],  # mutable-ok: the request payload the marker is recorded on
+    ) -> None:
+        _record_guardrail_marker(data, self._marker(_RETRIEVE_TOOL_ADDED_TOKEN))
+
+    def retrieve_tool_added(self, data: Mapping[str, object]) -> bool:
+        return _request_carries_marker(data, self._marker(_RETRIEVE_TOOL_ADDED_TOKEN))
 
     def _record_deployment_hook_run(
         self,
