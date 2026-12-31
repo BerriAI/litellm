@@ -1764,7 +1764,9 @@ async def test_a_fallback_refusal_after_a_provider_failure_counts_on_the_fallbac
 
 
 @pytest.mark.asyncio
-async def test_every_throttled_attempt_the_router_retries_counts_as_a_deployment_failure(monkeypatch) -> None:
+async def test_every_throttled_attempt_the_router_retries_counts_as_a_deployment_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import asyncio
     from datetime import datetime
 
@@ -1780,7 +1782,9 @@ async def test_every_throttled_attempt_the_router_retries_counts_as_a_deployment
             super().__init__()
             self.success_logged: Final = asyncio.Event()
 
-        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+        ) -> None:
             await super().async_log_success_event(kwargs, response_obj, start_time, end_time)
             self.success_logged.set()
 
