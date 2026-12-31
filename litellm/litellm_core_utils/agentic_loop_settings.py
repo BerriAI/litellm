@@ -60,9 +60,21 @@ def validated_max_agentic_loops(max_agentic_loops: object, field: str) -> int | 
     return ceiling
 
 
-def is_last_agentic_follow_up(kwargs: Mapping[str, object]) -> bool:
-    depth: Final = _as_whole_number(kwargs.get("_agentic_loop_depth")) or 0
+def _agentic_loop_depth(kwargs: Mapping[str, object]) -> int:
+    return _as_whole_number(kwargs.get("_agentic_loop_depth")) or 0
+
+
+def _max_agentic_loops(kwargs: Mapping[str, object]) -> int:
     configured: Final = validated_max_agentic_loops(
         kwargs.get("max_agentic_loops"), field="litellm_params.max_agentic_loops"
     )
-    return depth + 1 >= (DEFAULT_MAX_AGENTIC_LOOPS if configured is None else configured)
+    return DEFAULT_MAX_AGENTIC_LOOPS if configured is None else configured
+
+
+def is_last_agentic_follow_up(kwargs: Mapping[str, object]) -> bool:
+    return _agentic_loop_depth(kwargs) + 1 >= _max_agentic_loops(kwargs)
+
+
+def reached_agentic_loop_cap(kwargs: Mapping[str, object]) -> bool:
+    depth: Final = _agentic_loop_depth(kwargs)
+    return depth > 0 and depth >= _max_agentic_loops(kwargs)

@@ -1322,6 +1322,12 @@ class CustomGuardrail(CustomLogger):
     def retrieve_tool_added(self, data: Mapping[str, object]) -> bool:
         return _request_carries_marker(data, self._retrieve_tool_added_marker())
 
+    def tool_answering_pre_call_markers(self, callbacks: Iterable[object]) -> frozenset[str]:
+        answering: Final = (
+            c for c in (self, *callbacks) if isinstance(c, CustomGuardrail) and c.server_fulfilled_tool_names
+        )
+        return frozenset(marker for marker in (guardrail._pre_call_marker() for guardrail in answering) if marker)
+
     def _retrieve_tool_added_marker(self) -> str | None:
         return self._marker(_RETRIEVE_TOOL_ADDED_TOKEN)
 

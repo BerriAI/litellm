@@ -4655,6 +4655,7 @@ async def test_allowed_tools_request_goes_upstream_allowing_the_retrieve_tool_it
     [
         pytest.param({"background": True}, id="background_response"),
         pytest.param(guardrail_request_data_with_streaming({}, is_streaming=True), id="responses_websocket_frame"),
+        pytest.param({"_agentic_loop_depth": 3}, id="last_follow_up_the_loop_allows"),
     ],
 )
 async def test_request_with_no_retrieve_loop_keeps_the_allowed_tools_choice(
@@ -4777,13 +4778,23 @@ async def test_last_follow_up_the_loop_allows_drops_every_registered_retrieve_to
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "tool_choice", [_REQUIRED_CHOICE_WITH_RETRIEVE, _AUTO_CHOICE_WITH_RETRIEVE], ids=["required", "auto"]
-)
 async def test_retrieve_follow_up_keeps_the_retrieve_tool_so_the_model_can_look_up_another_result(
-    guardrail: HeadroomGuardrail, tool_choice: object
+    guardrail: HeadroomGuardrail,
 ):
-    plan: Final = await _plan_after_a_resolved_retrieve(guardrail, tool_choice, {})
+    plan: Final = await _plan_after_a_resolved_retrieve(guardrail, _AUTO_CHOICE_WITH_RETRIEVE, {})
 
     assert plan.request_patch is not None
-    assert plan.request_patch.optional_params["tool_choice"] == tool_choice
+    assert plan.request_patch.optional_params["tool_choice"] == _AUTO_CHOICE_WITH_RETRIEVE
+
+
+@pytest.mark.asyncio
+async def test_required_follow_up_drops_the_retrieve_tool_so_the_model_calls_a_caller_tool(
+    guardrail: HeadroomGuardrail,
+):
+    plan: Final = await _plan_after_a_resolved_retrieve(guardrail, _REQUIRED_CHOICE_WITH_RETRIEVE, {})
+
+    assert plan.request_patch is not None
+    assert plan.request_patch.optional_params["tool_choice"] == {
+        "type": "allowed_tools",
+        "allowed_tools": {"mode": "required", "tools": [{"type": "function", "function": {"name": "issue_refund"}}]},
+    }

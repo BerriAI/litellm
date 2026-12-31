@@ -24,7 +24,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.integrations.custom_logger import registered_server_fulfilled_tool_names
-from litellm.litellm_core_utils.agentic_loop_settings import is_last_agentic_follow_up
+from litellm.litellm_core_utils.agentic_loop_settings import is_last_agentic_follow_up, reached_agentic_loop_cap
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     allowed_tools_tool_choice_with_function,
     retrieve_follow_up_tool_choice,
@@ -1160,7 +1160,11 @@ class HeadroomGuardrail(CustomGuardrail):
         self,
         request_data: dict[str, object],  # mutable-ok: the outgoing request the choice is written on
     ) -> None:
-        if "tool_choice" in request_data and not is_server_classified_stream(request_data):
+        if (
+            "tool_choice" in request_data
+            and not is_server_classified_stream(request_data)
+            and not reached_agentic_loop_cap(request_data)
+        ):
             request_data["tool_choice"] = allowed_tools_tool_choice_with_function(  # rebind-ok: outgoing request
                 request_data["tool_choice"], HEADROOM_RETRIEVE_TOOL_NAME
             )

@@ -41,7 +41,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.integrations.custom_logger import registered_server_fulfilled_tool_names
-from litellm.litellm_core_utils.agentic_loop_settings import is_last_agentic_follow_up
+from litellm.litellm_core_utils.agentic_loop_settings import is_last_agentic_follow_up, reached_agentic_loop_cap
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     allowed_tools_tool_choice_with_function,
     is_allowed_tools_tool_choice,
@@ -345,7 +345,10 @@ def _merge_retrieve_tool(existing_tools: object) -> list[object] | None:
 
 def _retrieve_calls_are_answered(request_data: Mapping[str, object]) -> bool:
     return not (
-        request_data.get("stream") or request_data.get("background") or is_server_classified_stream(request_data)
+        request_data.get("stream")
+        or request_data.get("background")
+        or is_server_classified_stream(request_data)
+        or reached_agentic_loop_cap(request_data)
     )
 
 
@@ -1225,16 +1228,18 @@ class CompresrGuardrail(CustomGuardrail):
         )
 
     def _sanitized_follow_up_kwargs(self, kwargs: Mapping[str, object]) -> dict[str, object]:
-        """Copy of the request kwargs for the retrieval follow-up with other
-        guardrails' pre-call-executed markers stripped, so input guardrails
-        re-inspect the restored originals. This guardrail's own pre-call marker is
-        kept, to avoid recompressing what it just retrieved, and every retrieve-tool
-        marker is kept, so whichever Compresr added the tool keeps answering
-        retrieve calls on later rounds."""
+        """Copy of the request kwargs for the retrieval follow-up with the
+        pre-call-executed markers of content guardrails stripped, so they
+        re-inspect the restored originals. The markers of guardrails that answer
+        their own tool calls (this one and any other compression guardrail) are
+        kept, so none of them recompresses what was just retrieved, and every
+        retrieve-tool marker is kept, so whichever Compresr added the tool keeps
+        answering retrieve calls on later rounds."""
         out: Final[dict[str, object]] = {
             k: v for k, v in kwargs.items() if not k.startswith("_compresr") and k != "litellm_logging_obj"
         }
-        own_marker: Final = self._pre_call_marker()
+        registered: Final[Sequence[object]] = litellm.callbacks
+        kept_pre_call_markers: Final = self.tool_answering_pre_call_markers(registered)
         for meta_key in ("metadata", "litellm_metadata"):
             meta = out.get(meta_key)
             if not _is_str_object_dict(meta):
@@ -1242,7 +1247,7 @@ class CompresrGuardrail(CustomGuardrail):
             executed = meta.get(PRE_CALL_EXECUTED_GUARDRAILS_KEY)
             if not _is_object_list(executed):
                 continue
-            kept = [m for m in executed if m == own_marker or is_retrieve_tool_added_marker(m)]
+            kept = [m for m in executed if m in kept_pre_call_markers or is_retrieve_tool_added_marker(m)]
             out[meta_key] = (
                 {**meta, PRE_CALL_EXECUTED_GUARDRAILS_KEY: kept}
                 if kept

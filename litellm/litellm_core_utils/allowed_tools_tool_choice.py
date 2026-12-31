@@ -500,9 +500,14 @@ def retrieve_follow_up_tool_choice(
 ) -> object:
     if last_follow_up:
         return allowed_tools_tool_choice_without_functions(tool_choice, server_fulfilled_tool_names | own_tool_names)
-    if resolved_any:
+    if resolved_any and _lets_the_model_answer(tool_choice):
         return tool_choice
     return allowed_tools_tool_choice_without_functions(tool_choice, own_tool_names)
+
+
+def _lets_the_model_answer(tool_choice: object) -> bool:
+    parsed: Final = parse_allowed_tools_tool_choice(tool_choice)
+    return parsed is not None and parsed.allowed_tools.mode == "auto"
 
 
 def allowed_tools_tool_choice_kept_on_follow_up(tool_choice: object) -> Mapping[str, object]:

@@ -1235,6 +1235,7 @@ async def test_allowed_tools_choice_is_untouched_when_no_retrieve_tool_goes_out(
         pytest.param({"stream": True}, id="stream"),
         pytest.param({"background": True}, id="background_response"),
         pytest.param(guardrail_request_data_with_streaming({}, is_streaming=True), id="responses_websocket_frame"),
+        pytest.param({"_agentic_loop_depth": 3}, id="last_follow_up_the_loop_allows"),
     ],
 )
 async def test_request_with_no_retrieve_loop_keeps_the_allowed_tools_choice(
@@ -1446,12 +1447,30 @@ async def test_last_follow_up_the_loop_allows_drops_every_registered_retrieve_to
 
 
 @pytest.mark.asyncio
+async def test_required_follow_up_drops_the_retrieve_tool_so_the_model_calls_a_caller_tool(guardrail: CompresrGuardrail):
+    tool_choice: Final = {
+        "type": "allowed_tools",
+        "mode": "required",
+        "tools": [{"type": "function", "name": "issue_refund"}, {"type": "function", "name": COMPRESR_RETRIEVE_TOOL_NAME}],
+    }
+
+    plan: Final = await _plan_after_a_resolved_retrieve(guardrail, tool_choice, {})
+
+    assert plan.request_patch is not None
+    assert plan.request_patch.optional_params["tool_choice"] == {
+        "type": "allowed_tools",
+        "mode": "required",
+        "tools": [{"type": "function", "name": "issue_refund"}],
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "tool_choice",
     [
         {
             "type": "allowed_tools",
-            "mode": "required",
+            "mode": "auto",
             "tools": [{"type": "function", "name": "issue_refund"}, {"type": "function", "name": COMPRESR_RETRIEVE_TOOL_NAME}],
         },
         {
@@ -1465,7 +1484,7 @@ async def test_last_follow_up_the_loop_allows_drops_every_registered_retrieve_to
             },
         },
     ],
-    ids=["required", "auto"],
+    ids=["responses_layout", "chat_layout"],
 )
 async def test_retrieve_follow_up_keeps_the_retrieve_tool_so_the_model_can_look_up_another_result(
     guardrail: CompresrGuardrail, tool_choice: dict[str, object]
@@ -1854,6 +1873,24 @@ async def test_agentic_plan_strips_other_guardrails_executed_markers(guardrail: 
     assert PRE_CALL_EXECUTED_GUARDRAILS_KEY not in out["litellm_metadata"]
     assert kwargs["metadata"][PRE_CALL_EXECUTED_GUARDRAILS_KEY] == [own_marker, "token:pii_guardrail"]
     assert kwargs["litellm_metadata"][PRE_CALL_EXECUTED_GUARDRAILS_KEY] == ["token:other_guardrail"]
+
+
+@pytest.mark.asyncio
+async def test_retrieval_follow_up_keeps_another_compression_guardrails_marker_so_it_does_not_recompress(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    retriever: Final = _make_guardrail(guardrail_name="compresr-retriever")
+    other: Final = _make_guardrail(guardrail_name="compresr-other")
+    monkeypatch.setattr(litellm, "callbacks", [retriever, other])
+    request: Final = await _compressed_request(retriever)
+    other.mark_pre_call_hook_ran(request)
+
+    plan: Final = await _plan_for_hash(
+        retriever, hashlib.sha256(TOOL_OUTPUT.encode()).hexdigest()[:24], request=request
+    )
+
+    assert plan.request_patch is not None
+    assert other.pre_call_hook_ran_or_raised(plan.request_patch.kwargs)
 
 
 @pytest.mark.asyncio
