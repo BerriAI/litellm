@@ -429,8 +429,8 @@ def _fireworks_service_tier_rates_at_the_own_price(
         return {}
     base_rates: Final = {
         field: model_info.get(_SERVICE_TIER_SUFFIX.sub("", field))
-        for field in (*backend_entry, *model_info)
-        if field.endswith(SERVICE_TIER_COST_KEY_SUFFIXES) and priced.get(field) is None
+        for field, catalog_rate in backend_entry.items()
+        if field.endswith(SERVICE_TIER_COST_KEY_SUFFIXES) and catalog_rate is not None and priced.get(field) is None
     }
     return {field: rate for field, rate in base_rates.items() if rate is not None}
 
