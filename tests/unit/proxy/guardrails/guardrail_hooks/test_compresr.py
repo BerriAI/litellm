@@ -1596,6 +1596,31 @@ async def test_stale_hash_in_the_follow_up_after_a_found_one_is_answered_instead
 
 
 @pytest.mark.asyncio
+async def test_stale_hash_after_another_compresr_guardrails_follow_up_is_answered_by_the_one_that_added_the_tool(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    adder: Final = _make_guardrail(guardrail_name="compresr-adder")
+    other: Final = _make_guardrail(guardrail_name="compresr-other")
+    monkeypatch.setattr(litellm, "callbacks", [adder, other])
+    request: Final = await _compressed_request(adder)
+    others_hash: Final = "f" * 24
+    other._store_originals(_scoped_store_key(_logging_obj("call-id-1")), {others_hash: TOOL_OUTPUT})
+    others_round: Final = await _plan_for_hash(other, others_hash, request=request)
+    assert others_round.request_patch is not None
+
+    stale_round: Final = await _plan_for_hash(
+        adder,
+        "e" * 24,
+        others_round.request_patch.optional_params["tool_choice"],
+        request=others_round.request_patch.kwargs,
+    )
+
+    assert stale_round.run_agentic_loop is True
+    assert stale_round.request_patch is not None
+    assert "not found" in stale_round.request_patch.messages[-1]["content"]
+
+
+@pytest.mark.asyncio
 async def test_allowed_tools_retrieve_call_is_answered_after_its_originals_were_evicted(
     guardrail: CompresrGuardrail, monkeypatch: pytest.MonkeyPatch
 ):

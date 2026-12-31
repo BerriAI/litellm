@@ -36,6 +36,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import PRE_CALL_EXECUTED_GUARDRAILS_KEY
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
+    is_retrieve_tool_added_marker,
     is_server_classified_stream,
     log_guardrail_information,
 )
@@ -1220,15 +1221,14 @@ class CompresrGuardrail(CustomGuardrail):
     def _sanitized_follow_up_kwargs(self, kwargs: Mapping[str, object]) -> dict[str, object]:
         """Copy of the request kwargs for the retrieval follow-up with other
         guardrails' pre-call-executed markers stripped, so input guardrails
-        re-inspect the restored originals; only this guardrail's own markers are
-        kept, to avoid recompressing what it just retrieved and to keep answering
-        retrieve calls on the request it added its tool to."""
+        re-inspect the restored originals. This guardrail's own pre-call marker is
+        kept, to avoid recompressing what it just retrieved, and every retrieve-tool
+        marker is kept, so whichever Compresr added the tool keeps answering
+        retrieve calls on later rounds."""
         out: Final[dict[str, object]] = {
             k: v for k, v in kwargs.items() if not k.startswith("_compresr") and k != "litellm_logging_obj"
         }
-        own_markers: Final = frozenset(
-            marker for marker in (self._pre_call_marker(), self._retrieve_tool_added_marker()) if marker is not None
-        )
+        own_marker: Final = self._pre_call_marker()
         for meta_key in ("metadata", "litellm_metadata"):
             meta = out.get(meta_key)
             if not _is_str_object_dict(meta):
@@ -1236,7 +1236,7 @@ class CompresrGuardrail(CustomGuardrail):
             executed = meta.get(PRE_CALL_EXECUTED_GUARDRAILS_KEY)
             if not _is_object_list(executed):
                 continue
-            kept = [m for m in executed if m in own_markers]
+            kept = [m for m in executed if m == own_marker or is_retrieve_tool_added_marker(m)]
             out[meta_key] = (
                 {**meta, PRE_CALL_EXECUTED_GUARDRAILS_KEY: kept}
                 if kept

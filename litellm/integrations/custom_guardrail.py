@@ -550,6 +550,10 @@ def _record_guardrail_marker(
     data["metadata"] = {PRE_CALL_EXECUTED_GUARDRAILS_KEY: [marker]}
 
 
+def is_retrieve_tool_added_marker(marker: object) -> bool:
+    return isinstance(marker, str) and marker.startswith(f"{_RETRIEVE_TOOL_ADDED_TOKEN}:")
+
+
 def record_web_search_denied(
     data: dict[str, object],  # mutable-ok: the request payload the marker is recorded on
 ) -> None:
