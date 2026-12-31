@@ -4929,6 +4929,18 @@ def test_map_optional_params_tool_choice_chat_nested_to_responses_api():
     [
         ("auto", "auto"),
         ("none", "none"),
+        ({"auto": {}}, "auto"),
+        ({"any": {}}, "required"),
+        (
+            {"tool": {"name": "get_time"}},
+            {"type": "function", "name": "get_time"},
+        ),
+        ({"future_choice": {}}, {"future_choice": {}}),
+        ({"auto": {}, "any": {}}, {"auto": {}, "any": {}}),
+        (
+            {"tool": {"name": "get_time", "extra": True}},
+            {"tool": {"name": "get_time", "extra": True}},
+        ),
         (
             {"type": "function", "name": "Echo"},
             {"type": "function", "name": "Echo"},

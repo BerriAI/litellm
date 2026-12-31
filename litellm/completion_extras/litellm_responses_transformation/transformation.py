@@ -1528,6 +1528,16 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         """Chat tool_choice nests the name under function/custom; Responses API expects top-level name."""
         if not isinstance(tool_choice, dict):
             return tool_choice
+        if len(tool_choice) == 1:
+            if tool_choice == {"auto": {}}:
+                return "auto"
+            if tool_choice == {"any": {}}:
+                return "required"
+            converse_tool: Final = tool_choice.get("tool")
+            if isinstance(converse_tool, dict) and set(converse_tool) == {"name"}:
+                converse_tool_name: Final = converse_tool["name"]
+                if isinstance(converse_tool_name, str) and converse_tool_name:
+                    return _flat_responses_tool_choice("function", converse_tool_name)
         choice_type: Final = tool_choice.get("type")
         if isinstance(choice_type, str) and choice_type in ("auto", "none", "required"):
             return choice_type
