@@ -1306,11 +1306,6 @@ def is_bedrock_application_inference_profile_arn(model: str) -> bool:
 CONVERSE_PLACEHOLDER_TOOL_NAME: Final = "unused_placeholder"
 
 
-def is_bedrock_arn(model: str) -> bool:
-    model_lower: Final = model.lower()
-    return "arn:" in model_lower and ":bedrock:" in model_lower
-
-
 _ARN_RESOURCES_THAT_NAME_THEIR_MODEL: Final = (":foundation-model/", ":inference-profile/", ":default-prompt-router/")
 
 

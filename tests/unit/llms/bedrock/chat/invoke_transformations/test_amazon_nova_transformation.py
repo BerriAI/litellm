@@ -98,6 +98,14 @@ def test_cache_point_behind_a_non_text_block_moves_back_to_the_last_text_block(l
     assert [set(block) for block in request["messages"][2]["content"]] == [{"toolResult"}]
 
 
+def test_claude_built_in_tool_sent_to_nova_brings_no_placeholder_tool(local_model_cost_map):
+    request = _transform_request(
+        messages=[{"role": "user", "content": "List the files in the current folder."}],
+        optional_params={"tools": [{"type": "bash_20250124", "name": "bash"}]},
+    )
+    assert "toolConfig" not in request
+
+
 def test_cache_point_with_nothing_before_it_is_dropped():
     request = AmazonInvokeNovaConfig._inline_cache_points(
         {

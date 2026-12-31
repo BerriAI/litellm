@@ -8010,13 +8010,15 @@ def _adapter_request(model: str, **extra: object) -> dict[str, object]:
     }
 
 
+@pytest.mark.parametrize("container", [list, tuple], ids=["list", "tuple"])
 def test_adapter_completion_input_answers_400_naming_a_claude_toolset_a_non_claude_route_cannot_run(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, container: type[list[object]] | type[tuple[object, ...]]
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
+    tools: Final = container((_ADAPTER_COMPUTER_TOOLSET, _ADAPTER_WEATHER_TOOL))
 
     with pytest.raises(litellm.UnsupportedParamsError, match="the Claude toolset `computer_toolset_20260801`"):
-        AnthropicAdapter().translate_completion_input_params(_adapter_request("openai/gpt-4o"))
+        AnthropicAdapter().translate_completion_input_params(_adapter_request("gemini/gemini-3.8-flash", tools=tools))
 
 
 def test_adapter_completion_input_drops_a_claude_toolset_a_non_claude_route_cannot_run_under_drop_params(

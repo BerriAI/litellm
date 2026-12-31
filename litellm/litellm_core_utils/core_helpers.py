@@ -190,6 +190,10 @@ def as_object_list(value: object) -> Sequence[object] | None:
     return value if isinstance(value, list) else None
 
 
+def as_object_sequence(value: object) -> Sequence[object] | None:
+    return value if isinstance(value, list | tuple) else None
+
+
 _OBJECT_ENTRIES: Final = TypeAdapter(list[object])
 _OBJECT_KEYS: Final = TypeAdapter(dict[object, object])
 _PARAM_NAME: Final = re.compile(r"\w+")

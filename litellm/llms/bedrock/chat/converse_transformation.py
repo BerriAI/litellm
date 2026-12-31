@@ -42,6 +42,7 @@ from litellm.litellm_core_utils.core_helpers import (
     filter_internal_params,
     map_finish_reason,
     safe_deep_copy,
+    single_log_line,
 )
 from litellm.litellm_core_utils.get_litellm_params import stored_control_options
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -78,7 +79,11 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
     warn_dropped_reasoning,
 )
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp, tools_without_claude_toolsets
+from litellm.litellm_core_utils.tool_fields import (
+    claude_toolset_type,
+    tool_params_without_hosted_mcp,
+    tools_without_claude_toolsets,
+)
 from litellm.llms.anthropic.chat.transformation import (
     DROP_UNSUPPORTED_ADAPTIVE_THINKING_WARNING,
     DROP_UNSUPPORTED_EFFORT_WARNING,
@@ -345,6 +350,41 @@ def _anthropic_tool_choice(tool_choice: object) -> Mapping[str, str] | None:
             return {"type": "auto"}
         case _:
             return None
+
+
+TOOLSET_MEMBER_TOOL_CHOICE_DROP_WARNING: Final = (
+    "Dropping tool_choice naming %s for model=%s on bedrock (drop_params=True) because Bedrock cannot force a "
+    "member of a Claude toolset."
+)
+
+
+def _tool_name(tool: object) -> str | None:
+    match tool:
+        case {"name": str() as name}:
+            return name
+        case _:
+            return None
+
+
+def _tool_choice_bedrock_can_address(
+    tool_choice: ToolChoiceValuesBlock | None,
+    declared_tool_names: frozenset[str],
+    riding_tools: Sequence[object],
+    model: str,
+    drop_params: bool,
+) -> ToolChoiceValuesBlock | None:
+    match tool_choice:
+        case {"tool": {"name": str() as name}} if (
+            name not in declared_tool_names
+            and drops_unsupported_params(drop_params)
+            and any(claude_toolset_type(tool) is not None for tool in riding_tools)
+        ):
+            verbose_logger.warning(
+                TOOLSET_MEMBER_TOOL_CHOICE_DROP_WARNING, single_log_line(name), single_log_line(model)
+            )
+            return None
+        case _:
+            return tool_choice
 
 
 def _tools_without_claude_toolsets_off_claude(
@@ -3020,7 +3060,7 @@ class AmazonConverseConfig(BaseConfig):
                 computer_use_header: Final = tool_version_header or model_name_header
 
                 if computer_use_header not in anthropic_beta_list and not all(
-                    tool.get("type", "").startswith(ANTHROPIC_CLIENT_TOOLSET_PREFIXES) for tool in computer_use_tools
+                    claude_toolset_type(tool) is not None for tool in computer_use_tools
                 ):
                     anthropic_beta_list.append(computer_use_header)
                 # Transform computer use tools to proper Bedrock format
@@ -3193,11 +3233,18 @@ class AmazonConverseConfig(BaseConfig):
                     break
 
         tools_ride_beside_tool_config: Final = not bedrock_tools and "tools" in additional_request_params
-        tool_choice_values: Final[ToolChoiceValuesBlock] = inference_params.pop("tool_choice", None)
-        anthropic_tool_choice: Final = _anthropic_tool_choice(tool_choice_values)  # pyright: ignore[reportUnknownArgumentType]  # inference_params is a bare dict
         tool_spec_names: Final = frozenset(
             tool_spec["name"] for tool in bedrock_tools if (tool_spec := tool.get("toolSpec")) is not None
         )
+        riding_tools: Final = as_object_list(additional_request_params.get("tools")) or ()  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # additional_request_params is a bare dict
+        tool_choice_values: Final = _tool_choice_bedrock_can_address(
+            inference_params.pop("tool_choice", None),  # pyright: ignore[reportUnknownArgumentType]  # inference_params is a bare dict
+            tool_spec_names | frozenset(name for name in map(_tool_name, riding_tools) if name is not None),
+            riding_tools,
+            model,
+            drop_params,
+        )
+        anthropic_tool_choice: Final = _anthropic_tool_choice(tool_choice_values)
         sends_tool_choice_beside_the_tools: Final = (
             "tools" in additional_request_params
             and anthropic_tool_choice is not None
@@ -3212,7 +3259,12 @@ class AmazonConverseConfig(BaseConfig):
             additional_request_params["tool_choice"] = {**sent_tool_choice, **anthropic_tool_choice}
         forces_a_tool: Final = anthropic_tool_choice is not None and anthropic_tool_choice["type"] != "auto"
         history_has_tool_calls: Final = messages is not None and has_tool_call_blocks(messages)
-        if tools_ride_beside_tool_config and (history_has_tool_calls or not forces_a_tool):
+        needs_tool_config_placeholder: Final = tools_ride_beside_tool_config and (
+            history_has_tool_calls or not forces_a_tool
+        )
+        if needs_tool_config_placeholder and bedrock_deployment_may_serve_claude(
+            deployment_model or model, self._deployment_base_model(litellm_params or {})
+        ):
             bedrock_tools.extend(_bedrock_tools_pt([_TOOL_CONFIG_PLACEHOLDER]))
 
         bedrock_tool_config: ToolConfigBlock | None = None

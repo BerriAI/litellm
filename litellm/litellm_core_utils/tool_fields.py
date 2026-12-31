@@ -509,7 +509,7 @@ CLAUDE_TOOLSETS_DROP_WARNING: Final = (
 )
 
 
-def _claude_toolset_type(tool: object) -> str | None:
+def claude_toolset_type(tool: object) -> str | None:
     match tool:
         case {"type": str() as tool_type} if tool_type.startswith(ANTHROPIC_CLIENT_TOOLSET_PREFIXES):
             return tool_type
@@ -520,7 +520,7 @@ def _claude_toolset_type(tool: object) -> str | None:
 def tools_without_claude_toolsets(
     tools: Sequence[_ToolT], model: str, route: str, drop_params: bool
 ) -> Sequence[_ToolT]:
-    toolset_types: Final = tuple(tool_type for tool_type in map(_claude_toolset_type, tools) if tool_type is not None)
+    toolset_types: Final = tuple(tool_type for tool_type in map(claude_toolset_type, tools) if tool_type is not None)
     if not toolset_types:
         return tools
     named_toolsets: Final = ", ".join(f"`{tool_type}`" for tool_type in toolset_types)
@@ -535,12 +535,12 @@ def tools_without_claude_toolsets(
     verbose_logger.warning(
         CLAUDE_TOOLSETS_DROP_WARNING, _one_log_line(named_toolsets), _one_log_line(model), _one_log_line(route)
     )
-    return [tool for tool in tools if _claude_toolset_type(tool) is None]
+    return [tool for tool in tools if claude_toolset_type(tool) is None]
 
 
 def tools_with_one_claude_toolset(tools: Sequence[_ToolT], model: str, route: str) -> Sequence[_ToolT]:
     toolset_types: Final = tuple(
-        dict.fromkeys(tool_type for tool_type in map(_claude_toolset_type, tools) if tool_type is not None)
+        dict.fromkeys(tool_type for tool_type in map(claude_toolset_type, tools) if tool_type is not None)
     )
     if len(toolset_types) < 2:
         return tools

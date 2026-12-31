@@ -78,7 +78,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
     tool_call_dict_from_output_item,
 )
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes
-from litellm.litellm_core_utils.tool_fields import qualified_member_name
+from litellm.litellm_core_utils.tool_fields import claude_toolset_type, qualified_member_name
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
     StreamingScanKey,
@@ -86,7 +86,6 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     blocked_responses_stream_usage,
-    claude_toolset_type,
     effective_scan_only_tool_results_for_guardrail,
     effective_scan_tool_calls_as_text_for_guardrail,
     effective_skip_system_message_for_guardrail,

@@ -42,10 +42,10 @@ _NATIVE_OUTPUT_FLAGS: Final = frozenset(
 def complete_with_profile_thinking_retry(
     ctx: CompletionDispatchContext, attempt: BedrockAttempt
 ) -> NativeOutputAttemptResult:
-    profile: Final = _converse_profile_without_base_model(ctx)
+    profile: Final = converse_profile_without_base_model(ctx)
     if profile is None:
         return attempt(ctx)
-    lookup_params: Final = _lookup_params(ctx)
+    lookup_params: Final = profile_lookup_params(ctx)
     unsent: Final = replace(ctx, litellm_params=dict(ctx.litellm_params))
     if rejects_budget_thinking(profile) and _sends_budget_thinking(ctx.optional_params):
         return _retry_for(unsent, attempt, profile, lookup_params)
@@ -61,7 +61,7 @@ def complete_with_profile_thinking_retry(
     return first
 
 
-def _converse_profile_without_base_model(ctx: CompletionDispatchContext) -> str | None:
+def converse_profile_without_base_model(ctx: CompletionDispatchContext) -> str | None:
     profile: Final = strip_bedrock_routing_prefix(ctx.model)
     if (
         ctx.litellm_params.get("base_model")
@@ -72,7 +72,7 @@ def _converse_profile_without_base_model(ctx: CompletionDispatchContext) -> str 
     return profile
 
 
-def _lookup_params(ctx: CompletionDispatchContext) -> Mapping[str, object]:
+def profile_lookup_params(ctx: CompletionDispatchContext) -> Mapping[str, object]:
     return MappingProxyType(
         {
             **_aws_params(ctx.litellm_params),

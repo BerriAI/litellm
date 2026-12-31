@@ -12,6 +12,7 @@ import litellm
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
+    as_object_sequence,
     as_str_mapping,
     attribute_items,
     normalize_drop_params,
@@ -19,7 +20,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params, get_hidden_params
-from litellm.litellm_core_utils.tool_fields import drop_policy, truncate_tool_name
+from litellm.litellm_core_utils.tool_fields import claude_toolset_type, drop_policy, truncate_tool_name
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig, openai_service_tier
 from litellm.llms.anthropic.common_utils import (
     claude_code_billing_header_text,
@@ -53,7 +54,6 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_capability_model,
     get_bedrock_base_model,
     is_bedrock_application_inference_profile_arn,
-    is_bedrock_arn,
     strip_bedrock_routing_prefix,
 )
 from litellm.responses.bridge_check import chat_target_accepts_reasoning_summary, resolved_openai_api_host
@@ -197,7 +197,6 @@ from litellm.llms.anthropic.messages.native.utils import (
     refusal_stop_details,
 )
 from litellm.types.llms.anthropic import (
-    ANTHROPIC_CLIENT_TOOLSET_PREFIXES,
     ANTHROPIC_HOSTED_TOOLS,
     AllAnthropicPassThroughMessageValues,
     AllAnthropicToolsValues,
@@ -525,10 +524,8 @@ def toolset_name_field(toolset_attribution: ToolsetAttribution | None, tool_name
 
 
 def _claude_toolset_name(tool: Mapping[str, object]) -> str | None:
-    tool_type: Final = tool.get("type")
-    if isinstance(tool_type, str) and tool_type.startswith(ANTHROPIC_CLIENT_TOOLSET_PREFIXES):
-        return tool_type.split("_toolset_", 1)[0]
-    return None
+    tool_type: Final = claude_toolset_type(tool)
+    return None if tool_type is None else tool_type.split("_toolset_", 1)[0]
 
 
 def _declared_tool_name(tool: Mapping[str, object]) -> str | None:
@@ -566,7 +563,7 @@ def _kwargs_with_claude_toolsets_checked(kwargs: Mapping[str, object], *, drop_p
 
     from .handler import carries_claude_toolsets, model_info_with_request_base_model, tools_with_claude_toolsets_checked
 
-    tools: Final = as_object_list(kwargs.get("tools"))
+    tools: Final = as_object_sequence(kwargs.get("tools"))
     model: Final = kwargs.get("model")
     caller_provider: Final = kwargs.get("custom_llm_provider")
     if not tools or not isinstance(model, str) or "tools" in drop_policy(kwargs).additional_drop_params:
@@ -1129,7 +1126,8 @@ class LiteLLMAnthropicMessagesAdapter:
         Match ":bedrock:" in the ARN service field so another service's ARN that merely names
         bedrock in a resource (arn:aws:sagemaker:.../my-bedrock-endpoint) is not matched.
         """
-        return is_bedrock_arn(model)
+        model_lower: Final = model.lower()
+        return "arn:" in model_lower and ":bedrock:" in model_lower
 
     @classmethod
     def _is_bedrock_claude_target(cls, model: str) -> bool:
@@ -1258,7 +1256,7 @@ class LiteLLMAnthropicMessagesAdapter:
         for idx, tool in enumerate(json_copy_or_original(tool) for tool in tools):
             # Check if this is an Anthropic-native tool that should be kept as-is
             tool_type = tool.get("type", "")
-            if tool_type.startswith(ANTHROPIC_CLIENT_TOOLSET_PREFIXES) or any(
+            if claude_toolset_type(tool) is not None or any(
                 tool_type.startswith(t.value) for t in ANTHROPIC_HOSTED_TOOLS
             ):
                 # Keep Anthropic-native tools in their original format

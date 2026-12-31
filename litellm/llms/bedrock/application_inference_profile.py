@@ -44,10 +44,11 @@ PROFILE_LOOKUP_RETRY_SECONDS: Final = 60
 PROFILE_LOOKUP_WORKERS: Final = 32
 PROFILE_CACHE_CAP: Final = 10_000
 PROFILE_LOOKUP_FAILED_WARNING: Final = (
-    "Could not look up the model behind Bedrock application inference profile %s (%s), so a request whose budget "
-    "thinking it rejects is retried with adaptive thinking until LiteLLM calls bedrock:GetInferenceProfile again "
-    "in %d seconds. Grant the deployment's AWS credentials bedrock:GetInferenceProfile on the profile, or set "
-    "model_info.base_model on the deployment, to send the thinking shape of the model it fronts."
+    "Could not look up the model behind Bedrock application inference profile %s (%s), so until LiteLLM calls "
+    "bedrock:GetInferenceProfile again in %d seconds a request whose budget thinking it rejects is retried with "
+    "adaptive thinking, and a Claude toolset is sent to it as if it fronts Claude. Grant the deployment's AWS "
+    "credentials bedrock:GetInferenceProfile on the profile, or set model_info.base_model on the deployment, to "
+    "send the request shape of the model it fronts."
 )
 _AWS_ERROR_TYPE_HEADER: Final = "x-amzn-errortype"
 _APPLICATION_INFERENCE_PROFILE_ARN: Final = re.compile(
@@ -276,7 +277,7 @@ def rejects_budget_thinking(
     return rejecting_profiles.get_cache(strip_bedrock_routing_prefix(model)) is True
 
 
-def claude_model_behind_profile(
+def model_behind_profile(
     model: str,
     aws_params: Mapping[str, object],
     *,
@@ -289,9 +290,52 @@ def claude_model_behind_profile(
 ) -> str | None:
     match _look_up(model, aws_params, client, lookups, found_models, lookup_pool, clock):
         case Future() as looked_up:
-            return _claude_only(_model_id(_wait_for_owner(looked_up, first_lookup_wait_seconds)))
+            return _model_id(_wait_for_owner(looked_up, first_lookup_wait_seconds))
         case model_id:
-            return _claude_only(model_id)
+            return model_id
+
+
+async def amodel_behind_profile(
+    model: str,
+    aws_params: Mapping[str, object],
+    *,
+    client: HTTPHandler | None = None,
+    lookups: ProfileLookupCache = PROFILE_LOOKUPS,
+    found_models: ProfileLookupCache = FOUND_PROFILE_MODELS,
+    lookup_pool: ProfileLookupPool = PROFILE_LOOKUP_POOL,
+    clock: Callable[[], float] = time.monotonic,
+    first_lookup_wait_seconds: float = FIRST_LOOKUP_WAIT_SECONDS,
+) -> str | None:
+    match _look_up(model, aws_params, client, lookups, found_models, lookup_pool, clock):
+        case Future() as looked_up:
+            return _model_id(await _owner_settles(looked_up, first_lookup_wait_seconds))
+        case model_id:
+            return model_id
+
+
+def claude_model_behind_profile(
+    model: str,
+    aws_params: Mapping[str, object],
+    *,
+    client: HTTPHandler | None = None,
+    lookups: ProfileLookupCache = PROFILE_LOOKUPS,
+    found_models: ProfileLookupCache = FOUND_PROFILE_MODELS,
+    lookup_pool: ProfileLookupPool = PROFILE_LOOKUP_POOL,
+    clock: Callable[[], float] = time.monotonic,
+    first_lookup_wait_seconds: float = FIRST_LOOKUP_WAIT_SECONDS,
+) -> str | None:
+    return _claude_only(
+        model_behind_profile(
+            model,
+            aws_params,
+            client=client,
+            lookups=lookups,
+            found_models=found_models,
+            lookup_pool=lookup_pool,
+            clock=clock,
+            first_lookup_wait_seconds=first_lookup_wait_seconds,
+        )
+    )
 
 
 async def aclaude_model_behind_profile(
@@ -305,11 +349,18 @@ async def aclaude_model_behind_profile(
     clock: Callable[[], float] = time.monotonic,
     first_lookup_wait_seconds: float = FIRST_LOOKUP_WAIT_SECONDS,
 ) -> str | None:
-    match _look_up(model, aws_params, client, lookups, found_models, lookup_pool, clock):
-        case Future() as looked_up:
-            return _claude_only(_model_id(await _owner_settles(looked_up, first_lookup_wait_seconds)))
-        case model_id:
-            return _claude_only(model_id)
+    return _claude_only(
+        await amodel_behind_profile(
+            model,
+            aws_params,
+            client=client,
+            lookups=lookups,
+            found_models=found_models,
+            lookup_pool=lookup_pool,
+            clock=clock,
+            first_lookup_wait_seconds=first_lookup_wait_seconds,
+        )
+    )
 
 
 def _look_up(

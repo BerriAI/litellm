@@ -5344,6 +5344,50 @@ def test_chat_completion_on_converse_sends_tool_choice_beside_tools_that_ride_ou
     assert ("toolConfig" in body) is sends_placeholder
 
 
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("tool_choice", "drop_params", "sent_tool_choice", "tool_config_choice"),
+    [
+        ({"type": "function", "function": {"name": "screenshot"}}, True, None, None),
+        (
+            {"type": "function", "function": {"name": "screenshot"}},
+            False,
+            {"type": "tool", "name": "screenshot"},
+            None,
+        ),
+        ({"type": "function", "function": {"name": "get_weather"}}, True, None, {"tool": {"name": "get_weather"}}),
+    ],
+    ids=["toolset-member-under-drop-params", "toolset-member-without-drop-params", "declared-function"],
+)
+def test_chat_completion_on_converse_drops_a_tool_choice_naming_a_toolset_member_only_under_drop_params(
+    respx_mock: respx.Router,
+    tool_choice: dict[str, object],
+    drop_params: bool,
+    sent_tool_choice: dict[str, str] | None,
+    tool_config_choice: dict[str, object] | None,
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"https://.*/converse$").mock(
+        return_value=httpx.Response(200, json=_SCREENSHOT_TURN)
+    )
+
+    litellm.completion(
+        model=_SONNET_4_5_ON_CONVERSE,
+        messages=list(_CHAT_FIRST_TURN),
+        tools=[_COMPUTER_TOOLSET, _FUNCTION_WEATHER_TOOL],
+        tool_choice=tool_choice,
+        drop_params=drop_params,
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        client=HTTPHandler(),
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["additionalModelRequestFields"]["tools"] == [_COMPUTER_TOOLSET]
+    assert body["additionalModelRequestFields"].get("tool_choice") == sent_tool_choice
+    assert body["toolConfig"].get("toolChoice") == tool_config_choice
+
 def test_transform_request_with_bash_tool_only():
     """Test transformation with only bash tool."""
     config = AmazonConverseConfig()

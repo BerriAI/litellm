@@ -33,6 +33,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
 from litellm.constants import JSON_MODE_PREAMBLE_TEXT_KEY
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chunk_builder
+from litellm.litellm_core_utils.tool_fields import claude_toolset_type
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
     changed_server_tool_call_arguments,
@@ -50,7 +51,6 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     blocked_chat_stream_usage,
     choice_payload,
     choice_refusal,
-    claude_toolset_type,
     effective_scan_only_tool_results_for_guardrail,
     effective_scan_tool_calls_as_text_for_guardrail,
     effective_skip_system_message_for_guardrail,

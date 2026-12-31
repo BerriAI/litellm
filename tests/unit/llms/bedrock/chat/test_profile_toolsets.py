@@ -1,0 +1,120 @@
+import asyncio
+import json
+from collections.abc import Iterator, Mapping
+from typing import Final
+from urllib.parse import quote
+
+import httpx
+import pytest
+import respx
+
+import litellm
+
+REGION: Final = "us-east-1"
+ACCOUNT: Final = "123456789012"
+RUNTIME_HOST: Final = f"bedrock-runtime.{REGION}.amazonaws.com"
+NOVA_PROFILE_ARN: Final = f"arn:aws:bedrock:{REGION}:{ACCOUNT}:application-inference-profile/n0vam1cr0001"
+CLAUDE_PROFILE_ARN: Final = f"arn:aws:bedrock:{REGION}:{ACCOUNT}:application-inference-profile/s0nn3t55p001"
+UNREADABLE_PROFILE_ARN: Final = f"arn:aws:bedrock:{REGION}:{ACCOUNT}:application-inference-profile/d3n13dp0001"
+PROFILE_MODELS: Final = {NOVA_PROFILE_ARN: "amazon.nova-micro-v1:0", CLAUDE_PROFILE_ARN: "anthropic.claude-sonnet-5-5"}
+STATIC_KEYS: Final = {"aws_access_key_id": "TESTACCESSKEYID", "aws_secret_access_key": "test-secret-access-key"}
+COMPUTER_TOOLSET: Final = {"type": "computer_toolset_20260801"}
+WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+    },
+}
+CONVERSE_ANSWER: Final = {
+    "output": {"message": {"role": "assistant", "content": [{"text": "hi"}]}},
+    "stopReason": "end_turn",
+    "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+    "metrics": {"latencyMs": 1},
+}
+
+
+def _control_plane(request: httpx.Request) -> httpx.Response:
+    path: Final = request.url.raw_path.decode().partition("?")[0]
+    model_id: Final = next(
+        (model for arn, model in PROFILE_MODELS.items() if path == f"/inference-profiles/{quote(arn, safe='')}"), None
+    )
+    if model_id is None:
+        return httpx.Response(403, json={"message": "not authorized to perform: bedrock:GetInferenceProfile"})
+    model_arn: Final = f"arn:aws:bedrock:{REGION}::foundation-model/{model_id}"
+    return httpx.Response(200, json={"models": [{"modelArn": model_arn}]})
+
+
+@pytest.fixture
+def router(monkeypatch: pytest.MonkeyPatch) -> Iterator[respx.MockRouter]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    with respx.mock(assert_all_called=False) as mocked:
+        mocked.get(host__regex=r"^bedrock\.").mock(side_effect=_control_plane)
+        yield mocked
+
+
+def _runtime(router: respx.MockRouter) -> respx.Route:
+    return router.post(host=RUNTIME_HOST).mock(return_value=httpx.Response(200, json=CONVERSE_ANSWER))
+
+
+def _send(profile_arn: str, *, asynchronous: bool, **params: object) -> object:
+    request: Final[Mapping[str, object]] = {
+        "model": f"bedrock/converse/{profile_arn}",
+        "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
+        "tools": [COMPUTER_TOOLSET, WEATHER_TOOL],
+        "aws_region_name": REGION,
+        **STATIC_KEYS,
+        **params,
+    }
+    if asynchronous:
+        return asyncio.run(litellm.acompletion(**request))
+    return litellm.completion(**request)
+
+
+def _sent_body(runtime: respx.Route) -> Mapping[str, object]:
+    (call,) = runtime.calls
+    return json.loads(call.request.content)
+
+
+ASYNCHRONOUS: Final = pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+
+
+@ASYNCHRONOUS
+def test_claude_toolset_to_a_profile_fronting_another_model_answers_400_naming_it(
+    router: respx.MockRouter, asynchronous: bool
+) -> None:
+    runtime: Final = _runtime(router)
+
+    with pytest.raises(litellm.BadRequestError, match="computer_toolset_20260801"):
+        _send(NOVA_PROFILE_ARN, asynchronous=asynchronous)
+
+    assert runtime.call_count == 0
+
+
+@ASYNCHRONOUS
+def test_claude_toolset_to_a_profile_fronting_another_model_is_dropped_under_drop_params(
+    router: respx.MockRouter, asynchronous: bool
+) -> None:
+    runtime: Final = _runtime(router)
+
+    _send(NOVA_PROFILE_ARN, asynchronous=asynchronous, drop_params=True)
+
+    body: Final = _sent_body(runtime)
+    assert "tools" not in body.get("additionalModelRequestFields", {})
+    assert [tool["toolSpec"]["name"] for tool in body["toolConfig"]["tools"]] == ["get_weather"]
+
+
+@ASYNCHRONOUS
+@pytest.mark.parametrize(
+    "profile_arn", [CLAUDE_PROFILE_ARN, UNREADABLE_PROFILE_ARN], ids=["fronts-claude", "lookup-denied"]
+)
+def test_claude_toolset_reaches_a_profile_fronting_claude_or_one_litellm_cannot_look_up(
+    router: respx.MockRouter, asynchronous: bool, profile_arn: str
+) -> None:
+    runtime: Final = _runtime(router)
+
+    _send(profile_arn, asynchronous=asynchronous, drop_params=True)
+
+    assert _sent_body(runtime)["additionalModelRequestFields"]["tools"] == [COMPUTER_TOOLSET]
