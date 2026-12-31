@@ -3079,7 +3079,7 @@ async def generate_key_fn(
 
 @router.post(
     "/key/service-account/generate",
-    openapi_extra=route_category(RouteCategory.AUTH),
+    openapi_extra={**route_category(RouteCategory.AUTH), "x-litellm-admin-mcp": True},
     tags=["key management"],
     dependencies=[Depends(user_api_key_auth)],
 )

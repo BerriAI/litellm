@@ -3374,12 +3374,9 @@ class DBSpendUpdateWriter:
                                 # robust to future changes in the key format.
                                 # If _update_daily_spend ever gets the ability to write to multiple tables at once, the sorting
                                 # should sort by the table first.
-                                key=lambda x: (
-                                    x[1].get("date") or "",
-                                    x[1].get(entity_id_field) or "",
-                                    x[1].get("api_key") or "",
-                                    x[1].get("model") or "",
-                                    x[1].get("custom_llm_provider") or "",
+                                key=lambda x: tuple(
+                                    str(x[1].get(field) or "")
+                                    for field in ("date", entity_id_field, "api_key", "model", "custom_llm_provider")
                                 ),
                             )[:BATCH_SIZE]
                         )

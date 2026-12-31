@@ -346,6 +346,12 @@ class AgenticAnthropicStreamingIterator:
         """Whether a held-back stream received provider output, sent live or still held behind keepalive pings."""
         return self._hold_back and bool(self._collected_bytes)
 
+    @property
+    def holds_back_server_fulfilled_tools(self) -> bool:
+        """Whether the caller is sent something other than the provider's stream: its held tool call replaced by
+        the follow-up answer."""
+        return self._hold_back
+
     def __aiter__(self):
         return self
 
