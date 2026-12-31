@@ -358,6 +358,7 @@ def test_an_accepted_call_whose_billing_cannot_join_is_hung_up_once(
     response: Final = client_for(_INBOUND_OPERATOR).post("/v1/live/sessions/live_inbound/accept", json=_ACCEPT_BODY)
 
     assert response.status_code == 503, response.text
+    assert response.headers["x-should-retry"] == "false", "the call was already answered and hung up"
     assert hangup.call_count == 1
 
 
@@ -1131,7 +1132,28 @@ def test_a_fork_whose_session_the_proxy_cannot_read_is_ended(
         response: Final = client_for(_OWNER).post(f"/v1/live/sessions/{token}/fork", json=_FORK_BODY)
 
     assert response.status_code == 503, response.text
+    assert response.headers["x-should-retry"] == "false", "an SDK retry would create another fork"
     assert hangup.called
+    assert started_sidebands == [_LiveSession(session_id="live_forked", model="live-group", deployment_id="deployment-1")]
+
+
+def test_a_fork_that_does_not_start_with_session_started_is_closed_and_refused_without_a_retry(
+    client_for: _ClientFor, monkeypatch: pytest.MonkeyPatch, started_sidebands: list[_LiveSession]
+) -> None:
+    connector: Final = _relay_through(
+        monkeypatch, (json.dumps({"type": "error"}), _SESSION_CLOSED), speaks_first=True
+    )
+    token: Final = _session_token(_SESSION, _OWNER, stored=True)
+
+    with respx.mock(assert_all_called=False) as provider:
+        provider.post(f"{_UPSTREAM}/live_upstream/fork").mock(return_value=httpx.Response(201, json=_FORKED_ANSWER))
+        hangup: Final = provider.post(f"{_UPSTREAM}/live_forked/hangup").mock(return_value=httpx.Response(200))
+        response: Final = client_for(_OWNER).post(f"/v1/live/sessions/{token}/fork", json=_FORK_BODY)
+
+    assert response.status_code == 503, response.text
+    assert response.headers["x-should-retry"] == "false", "an SDK retry would create another fork"
+    assert connector.upstream.sent == ['{"type": "session.close"}']
+    assert not hangup.called, "the provider confirmed the close, so no hangup is needed"
     assert started_sidebands == [_LiveSession(session_id="live_forked", model="live-group", deployment_id="deployment-1")]
 
 

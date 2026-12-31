@@ -339,6 +339,7 @@ def test_a_sip_call_whose_billing_cannot_join_is_hung_up_once_and_answers_503(
     response: Final = live_client.post("/v1/live/sessions", json=_SIP_BODY)
 
     assert response.status_code == 503, response.text
+    assert response.headers["x-should-retry"] == "false", "an SDK retry would place the call again"
     assert create.call_count == 1
     assert hangup.call_count == 1
     assert "session" not in response.json(), "a call that was ended leaves the caller nothing to control"
@@ -361,6 +362,7 @@ def test_a_sip_call_that_cannot_be_hung_up_returns_its_token_in_the_503(
     response: Final = live_client.post("/v1/live/sessions", json=_SIP_BODY)
 
     assert response.status_code == 503, response.text
+    assert response.headers["x-should-retry"] == "false", "an SDK retry would drop the live call's only token"
     assert hangup.call_count == 1
     assert _attachable_session(response.json()["session"]["id"], _OWNER) == _LiveSession(
         session_id="live_upstream", model="live-group", deployment_id="deployment-1"
@@ -464,6 +466,7 @@ async def test_create_refuses_a_session_the_proxy_could_not_join_to_meter_and_ha
         await asyncio.wait_for(session_ended.wait(), 5)
 
     assert response.status_code == 503, response.text
+    assert response.headers["x-should-retry"] == "false", "an SDK retry would start and end another session"
     assert "v=0 answer" not in response.text, "without the SDP answer the browser cannot start an unmetered session"
     assert "could not join this session to meter it" in response.text
     assert hangup.call_count == 1, "a session the provider would not let the proxy join must still be ended"

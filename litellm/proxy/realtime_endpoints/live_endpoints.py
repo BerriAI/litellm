@@ -4,6 +4,7 @@ import json
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Annotated, Final
 from urllib.parse import quote
 
@@ -25,6 +26,7 @@ from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper, encrypt_value_helper
 from litellm.proxy.common_utils.http_parsing_utils import form_labelled_body_error
+from litellm.proxy.common_utils.openai_error_payload import SHOULD_RETRY_HEADER
 from litellm.proxy.realtime_endpoints.live_delegation import authorize_live_delegation, deployment_delegation
 from litellm.proxy.realtime_endpoints.sideband import (
     SIDEBAND_ATTACH_TIMEOUT_SECONDS,
@@ -47,6 +49,7 @@ _HTTP_SCHEMES: Final[Mapping[str, str]] = {"wss": "https", "ws": "http"}
 _REDACTED_SECRET: Final = b"[REDACTED]"
 _DECODED_JSON: Final = TypeAdapter(object)
 _CREATE_TRANSPORTS: Final = frozenset({"webrtc", "sip"})
+_DO_NOT_RETRY_HEADERS: Final = MappingProxyType({SHOULD_RETRY_HEADER: "false"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -457,11 +460,13 @@ async def _refusal_unless_metered(
         raise HTTPException(
             status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="The proxy could not join this session to meter it, so the session was not started",
+            headers=_DO_NOT_RETRY_HEADERS,
         )
     if await _hung_up(upstream, session.session_id):
         raise HTTPException(
             status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="The proxy could not join this call to meter it, so it asked the provider to end the call",
+            headers=_DO_NOT_RETRY_HEADERS,
         )
     verbose_proxy_logger.error(
         "Live call on deployment %s has no billing and could not be ended", session.deployment_id
@@ -473,6 +478,7 @@ async def _refusal_unless_metered(
             "/v1/live/sessions/{session.id}/hangup",
             "session": {"id": _session_token(session, user_api_key_dict, stored=stored)},
         },
+        headers=_DO_NOT_RETRY_HEADERS,
     )
 
 

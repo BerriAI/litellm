@@ -32,6 +32,7 @@ from litellm.proxy.realtime_endpoints.live_delegation import (
     refuse_model_over_budget,
 )
 from litellm.proxy.realtime_endpoints.live_endpoints import (
+    _DO_NOT_RETRY_HEADERS,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
     _admit_session,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
     _attachable_session,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
     _authorize_session_model,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
@@ -322,7 +323,7 @@ async def _refuse_a_fork_beyond_its_delegation(
     except Exception as unreadable:  # noqa: BLE001  # no sideband on the fork, so it is ended by hangup and refused
         await _hung_up(deployment.upstream, forked_id)
         raise HTTPException(
-            status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE, detail=_FORK_UNREADABLE
+            status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE, detail=_FORK_UNREADABLE, headers=_DO_NOT_RETRY_HEADERS
         ) from unreadable
 
 
@@ -336,7 +337,11 @@ async def _admitted_or_closed(
 ) -> None:
     try:
         if started is None:
-            raise HTTPException(status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE, detail=_FORK_UNREADABLE)
+            raise HTTPException(
+                status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=_FORK_UNREADABLE,
+                headers=_DO_NOT_RETRY_HEADERS,
+            )
         await authorize_reported_delegation(started, provider, caller)
     except (ProxyException, HTTPException):
         if not await _closed(sideband):
