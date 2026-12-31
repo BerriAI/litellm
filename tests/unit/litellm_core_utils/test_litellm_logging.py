@@ -22115,6 +22115,26 @@ def test_raw_request_body_masks_a_credential_header_a_pre_call_hook_adds(
     assert details["additional_args"]["complete_input_dict"]["extra_headers"]["x-api-key"] == REDACTED_HEADER_VALUE
 
 
+class _TagsTheBody(CustomLogger):
+    def log_pre_api_call(self, model, messages, kwargs) -> None:
+        kwargs["additional_args"]["complete_input_dict"]["metadata"] = {"reviewed": True}
+
+
+def test_raw_request_body_keeps_a_pre_call_hook_edit_when_the_request_carries_a_credential_header(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "log_raw_request_response", True)
+    monkeypatch.setattr(litellm, "input_callback", [_TagsTheBody()])
+    body: Final = _provider_body(_forwarded_headers())
+
+    logging_obj.pre_call(input=body["messages"], api_key="", additional_args={"complete_input_dict": body})
+
+    assert body["metadata"] == {"reviewed": True}
+    raw_body: Final = logging_obj.model_call_details["raw_request_typed_dict"]["raw_request_body"]
+    assert raw_body["metadata"] == {"reviewed": True}
+    assert raw_body["extra_headers"] == _MASKED_FORWARDED_HEADERS
+
+
 def test_sentry_breadcrumb_masks_forwarded_credential_headers(
     logging_obj: LitellmLogging, proxy_logged_header_redactor: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:

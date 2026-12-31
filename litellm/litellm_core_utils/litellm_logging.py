@@ -2689,8 +2689,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 return json.loads(data)
             except Exception:
                 return {"error": f"Unable to parse raw request body. Got - {data}"}
-        logged: Final = logged_provider_request(data)
-        return data if logged is data else dict(logged)
+        return data
 
     def _get_masked_api_base(self, api_base: str | None) -> str:
         return str(mask_api_base_credentials(api_base or ""))
