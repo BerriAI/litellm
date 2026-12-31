@@ -126,8 +126,8 @@ from litellm.proxy.auth.auth_utils import (
     GOOGLE_NATIVE_MODEL_PATH_PARAM,
     StoredCredentialNameRejected,
     abbreviate_api_key,
-    batch_members,
     bearer_credential,
+    capped_batch_members,
     carries_pinned_field,
     checks_team_s3_buckets_in_handler,
     enforce_request_key_ip_allowlist,
@@ -223,6 +223,7 @@ from litellm.proxy.db.db_lookup_gate import bounded_db_lookup
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
+    caller_alias_target,
     configured_proxy_auth_header,
     pre_call_served_model,
     request_served_model,
@@ -509,6 +510,25 @@ def _handler_served_models(
 _COMPLETION_MODEL_KINDS: Final[frozenset[InferenceModelKind]] = frozenset(("completion", "image_edit"))
 
 
+def _served_batch_model(
+    body_model: object,
+    valid_token: UserAPIKeyAuth,
+    llm_router: litellm.Router | None,
+    dispatch: HandlerDispatch | None,
+    group_alias: object,
+) -> str | None:
+    from litellm.proxy import proxy_server as proxy
+
+    picked: Final = resolve_inference_model(
+        caller_alias_target(body_model, valid_token, llm_router) if isinstance(body_model, str) else body_model,
+        proxy.general_settings_view(),
+        proxy.user_model_view(),
+        dispatch.url_model if dispatch is not None else None,
+        kind=dispatch.kind if dispatch is not None else "completion",
+    )
+    return pre_call_served_model(picked, valid_token, group_alias) if isinstance(picked, str) and picked else None
+
+
 async def body_check_served_models(
     request_data: Mapping[str, object],
     valid_token: UserAPIKeyAuth,
@@ -541,8 +561,15 @@ async def body_check_served_models(
     served_by_handler: Final = _handler_served_models(dispatch, general_settings, cli_model, valid_token, group_alias)
     models: Final = tuple(dict.fromkeys((*served, *served_by_handler)))
     alias_of: Final = router_alias_of(llm_router)
-    members: Final = tuple(
-        dict.fromkeys(member for member in batch_members(models, runs_as_batch) if member and member not in models)
+    batch_model: Final = _served_batch_model(request_data.get("model"), valid_token, llm_router, dispatch, group_alias)
+    members: Final = (
+        tuple(
+            dict.fromkeys(
+                member for member in capped_batch_members(batch_model, runs_as_batch) if member and member not in models
+            )
+        )
+        if runs_as_batch and batch_model is not None
+        else ()
     )
     key_fallbacks: Final = itertools.chain.from_iterable(
         router_settings_fallback_model_names(router_settings, names, request_data, alias_of)

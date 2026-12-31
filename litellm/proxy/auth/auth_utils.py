@@ -1029,6 +1029,20 @@ def batch_members(models: tuple[str, ...], runs_as_batch: bool) -> tuple[str, ..
     )
 
 
+def _too_many_opt_in_models() -> ValueError:
+    return ValueError(
+        f"Rejected Request: the request names more than {_MAX_OPT_IN_FALLBACK_MODELS} fallback models, "
+        "too many to check against configurable_clientside_auth_params."
+    )
+
+
+def capped_batch_members(model: str, runs_as_batch: bool) -> tuple[str, ...]:
+    members: Final = batch_members((model,), runs_as_batch)
+    if len(frozenset(members[1:])) > _MAX_OPT_IN_FALLBACK_MODELS:
+        raise _too_many_opt_in_models()
+    return members
+
+
 @dataclass(frozen=True, slots=True)
 class _OptInGroups:
     every: tuple[str, ...]
@@ -1092,17 +1106,20 @@ def _resolve_opt_in_groups(
 ) -> _OptInGroups:
     requested: Final = (*batch_members(models, runs_as_batch), *fallback_models)
     if len(frozenset(requested[1:])) > _MAX_OPT_IN_FALLBACK_MODELS:
-        raise ValueError(
-            f"Rejected Request: the request names more than {_MAX_OPT_IN_FALLBACK_MODELS} fallback models, "
-            "too many to check against configurable_clientside_auth_params."
-        )
+        raise _too_many_opt_in_models()
     every: Final = _distinct_opt_in_groups(_opt_in_model_groups(requested, llm_router, team_id), llm_router, team_id)
     served: Final = (
         every
         if served_models is None
         else _distinct_opt_in_groups(
             _opt_in_model_groups(
-                (*batch_members(served_models, runs_as_batch), *served_fallback_models) or ("",), llm_router, team_id
+                (
+                    *chain.from_iterable(capped_batch_members(model, runs_as_batch) for model in served_models),
+                    *served_fallback_models,
+                )
+                or ("",),
+                llm_router,
+                team_id,
             ),
             llm_router,
             team_id,
