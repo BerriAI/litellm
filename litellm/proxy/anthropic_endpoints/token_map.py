@@ -22,6 +22,7 @@ from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicM
 from litellm.llms.anthropic.messages.stream_assembly import anthropic_sse_frames
 from litellm.llms.anthropic.messages.utils import requested_output_format
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines
+from litellm.proxy.guardrails._content_utils import map_tool_json_text
 
 _STRING: Final = TypeAdapter(str)
 
@@ -37,13 +38,11 @@ def _fields(block: object) -> Mapping[str, object]:
 
 
 def _input_value(value: object, token_map: TokenMap) -> object:
-    if isinstance(value, str):
-        return _STRING.validate_json(restored_json(json.dumps(value, ensure_ascii=False), token_map))
-    mapping: Final = as_str_mapping(value)
-    if mapping is not None:
-        return {key: _input_value(child, token_map) for key, child in mapping.items()}
-    items: Final = as_object_list(value)
-    return [_input_value(child, token_map) for child in items] if items is not None else value
+    def restore(field: str) -> str:
+        encoded: Final = json.dumps(field, ensure_ascii=False)
+        return _STRING.validate_json(restored_json(encoded, token_map))
+
+    return map_tool_json_text(value, restore)
 
 
 def _restored_block(block: object, token_map: TokenMap, *, json_text: bool) -> object:
