@@ -1683,12 +1683,16 @@ async def test_pass_through_batch_create_refuses_an_input_file_another_team_uplo
     assert upstream.call_count == 0, "the batch must not reach the provider"
 
 
-@pytest.mark.asyncio
-async def test_managed_pass_through_never_serves_the_target_of_a_provider_redirect(
+async def _get_a_path_the_provider_redirects_to_its_files_list(
+    provider: litellm.LlmProviders,
+    base_target_url: str,
+    endpoint: str,
+    files_list_path: str,
+    general_settings: Mapping[str, object],
     respx_mock: "respx.MockRouter",
-    httpx_transport: None,
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
+) -> tuple[object, int]:
+    """The caller's answer and how often the provider's org-wide files list was fetched"""
     from fastapi import HTTPException, Request, Response
 
     from litellm.proxy import proxy_server
@@ -1696,20 +1700,21 @@ async def test_managed_pass_through_never_serves_the_target_of_a_provider_redire
 
     hook: Final = _managed_files_where_another_user_owns()
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "get_proxy_hook", lambda name: hook)
-    monkeypatch.setattr(proxy_server, "general_settings", {"passthrough_managed_object_ids": True})
-    respx_mock.get("https://api.openai.com/v1/models/normalized-by-the-provider").mock(
-        return_value=httpx.Response(307, headers={"location": "/v1/files"})
+    monkeypatch.setattr(proxy_server, "general_settings", dict(general_settings))
+    respx_mock.get(f"{base_target_url}/{endpoint}").mock(
+        return_value=httpx.Response(307, headers={"location": files_list_path})
     )
-    org_list: Final = respx_mock.get("https://api.openai.com/v1/files").mock(
+    org_list: Final = respx_mock.get(f"{base_target_url}{files_list_path}").mock(
         return_value=httpx.Response(200, json={"object": "list", "data": [{"id": "file-org", "object": "file"}]})
     )
+    route: Final = f"/{provider.value}/{endpoint}"
     scope: Final = {
         "type": "http",
         "http_version": "1.1",
         "method": "GET",
         "scheme": "http",
-        "path": "/openai_passthrough/v1/models/normalized-by-the-provider",
-        "raw_path": b"/openai_passthrough/v1/models/normalized-by-the-provider",
+        "path": route,
+        "raw_path": route.encode(),
         "root_path": "",
         "query_string": b"",
         "headers": [],
@@ -1723,19 +1728,66 @@ async def test_managed_pass_through_never_serves_the_target_of_a_provider_redire
 
     try:
         answer: object = await BaseOpenAIPassThroughHandler.base_openai_pass_through_handler(
-            endpoint="v1/models/normalized-by-the-provider",
+            endpoint=endpoint,
             request=Request(scope, receive),
             fastapi_response=Response(),
             user_api_key_dict=UserAPIKeyAuth(user_id="caller"),
-            base_target_url="https://api.openai.com",
+            base_target_url=base_target_url,
             api_key="upstream-key",
-            custom_llm_provider=litellm.LlmProviders.OPENAI,
+            custom_llm_provider=provider,
         )
     except HTTPException as refused:
         answer = refused
+    return answer, org_list.call_count
 
-    assert org_list.call_count == 0, "the provider's org-wide list must never be fetched"
+
+_REDIRECTED_TO_THE_FILES_LIST: Final = (
+    (litellm.LlmProviders.OPENAI, "https://api.openai.com", "v1/models/normalized-by-the-provider", "/v1/files"),
+    (litellm.LlmProviders.AZURE, "https://team.openai.azure.com", "openai/models/normalized", "/openai/files"),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider", "base_target_url", "endpoint", "files_list_path"), _REDIRECTED_TO_THE_FILES_LIST)
+async def test_managed_pass_through_never_serves_the_target_of_a_provider_redirect(
+    provider: litellm.LlmProviders,
+    base_target_url: str,
+    endpoint: str,
+    files_list_path: str,
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answer, org_list_fetches = await _get_a_path_the_provider_redirects_to_its_files_list(
+        provider,
+        base_target_url,
+        endpoint,
+        files_list_path,
+        {"passthrough_managed_object_ids": True},
+        respx_mock,
+        monkeypatch,
+    )
+
+    assert org_list_fetches == 0, "the provider's org-wide list must never be fetched"
     assert "file-org" not in str(getattr(answer, "body", "")) + str(getattr(answer, "detail", ""))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider", "base_target_url", "endpoint", "files_list_path"), _REDIRECTED_TO_THE_FILES_LIST)
+async def test_pass_through_without_managed_ids_still_follows_a_provider_redirect(
+    provider: litellm.LlmProviders,
+    base_target_url: str,
+    endpoint: str,
+    files_list_path: str,
+    respx_mock: "respx.MockRouter",
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, org_list_fetches = await _get_a_path_the_provider_redirects_to_its_files_list(
+        provider, base_target_url, endpoint, files_list_path, {}, respx_mock, monkeypatch
+    )
+
+    assert org_list_fetches == 1
 
 
 @pytest.mark.asyncio
