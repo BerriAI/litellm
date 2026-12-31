@@ -1291,30 +1291,6 @@ def _replace_boolean_subschemas(schema: JsonValue, depth: int = 0) -> None:
         _replace_boolean_subschemas(subschema, depth + 1)
 
 
-def _subschemas_with_oneof_as_anyof(keyword: str, value: JsonValue, depth: int) -> JsonValue:
-    match value:
-        case dict() if keyword in _MAP_SCHEMA_KEYWORDS:
-            return {name: _with_oneof_as_anyof(subschema, depth + 1) for name, subschema in value.items()}
-        case dict() if keyword in _SINGLE_SCHEMA_KEYWORDS:
-            return _with_oneof_as_anyof(value, depth + 1)
-        case list() if keyword in _LIST_SCHEMA_KEYWORDS:
-            return [_with_oneof_as_anyof(subschema, depth + 1) for subschema in value]
-        case _:
-            return value
-
-
-def _with_oneof_as_anyof(schema: JsonValue, depth: int = 0) -> JsonValue:
-    if depth > DEFAULT_MAX_RECURSE_DEPTH or not isinstance(schema, dict):
-        return schema
-    renames_oneof: Final = depth > 0 and "anyOf" not in schema and bool(_list_field(schema, "oneOf"))
-    return {
-        ("anyOf" if renames_oneof and keyword == "oneOf" else keyword): _subschemas_with_oneof_as_anyof(
-            keyword, value, depth
-        )
-        for keyword, value in schema.items()
-    }
-
-
 def build_vertex_schema(
     parameters: dict,
     add_property_ordering: bool = False,
@@ -1362,17 +1338,16 @@ def build_vertex_schema_within(
     # with circular references (see issue #19098). unpack_defs handles nested
     # refs recursively and correctly detects/skips circular references.
     unpack_defs(parameters, defs if isinstance(defs, dict) else {})
-    schema: Final = _with_oneof_as_anyof(
+    _replace_boolean_subschemas(
         cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data
     )
-    _replace_boolean_subschemas(schema)
     if pin_consts:
-        _pin_scalar_consts(schema, pins_empty_string=False)
+        _pin_scalar_consts(
+            cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data
+            pins_empty_string=False,
+        )
 
-    converted, budget_left = _convert_schema_types(
-        cast("dict[str, object]", schema),  # cast-ok: renaming oneOf keys keeps the JSON object an object
-        merge_budget,
-    )
+    converted, budget_left = _convert_schema_types(parameters, merge_budget)
     converted_parameters: Final = dict(converted)
 
     # 5. Nullable fields:
@@ -1851,13 +1826,15 @@ def _fields_for_anyof_branches(node: Mapping[str, object]) -> Mapping[str, objec
     return {
         key: value
         for key, value in node.items()
-        if key not in _OBJECT_AND_ARRAY_FIELDS and key not in ("type", "anyOf")
+        if key not in _OBJECT_AND_ARRAY_FIELDS and key not in ("type", "anyOf", "oneOf")
     }
 
 
 _ANNOTATION_FIELDS: Final = frozenset(
     {"description", "title", "examples", "default", "$comment", "deprecated", "readOnly", "writeOnly"}
 )
+
+_VERTEX_SCHEMA_FIELDS: Final = frozenset(get_type_hints(Schema))
 
 
 def _is_vacuous(branch: object) -> bool:
@@ -2089,16 +2066,16 @@ def _converted_children(
     return tuple(converted for converted, _ in steps[1:]), steps[-1][1]
 
 
-def _converted_node(
-    node: Mapping[str, object], depth: int, budget: AnyOfMergeBudget
-) -> tuple[Mapping[str, object], AnyOfMergeBudget]:
+def _reshaped_union(
+    node: Mapping[str, object], budget: AnyOfMergeBudget
+) -> tuple[Mapping[str, object], AnyOfMergeBudget, bool]:
     type_val: Final = node.get("type")
     listed_types: Final = (type_val,) if isinstance(type_val, str) else _list_field(node, "type")
     existing_branches: Final = _list_field(node, "anyOf")
     infers_object: Final = bool(_dict_field(node, "properties")) and all(map(_takes_only_objects, existing_branches))
     type_names: Final = listed_types or (("object",) if infers_object else ())
     if len(type_names) <= 1 and not any((existing_branches, "items" in node, _dict_field(node, "properties"))):
-        return ({**node, "type": type_names[0]} if type_names else {**node}), budget
+        return ({**node, "type": type_names[0]} if type_names else {**node}), budget, False
     tries_merge: Final = bool(type_names and existing_branches)
     type_branches: Final = (
         tuple(_type_branch(node, t) for t in type_names if isinstance(t, str))
@@ -2141,6 +2118,26 @@ def _converted_node(
             else budget
         )
     )
+    return reshaped, budget_after, merges
+
+
+def _reshaped_node(
+    node: Mapping[str, object], depth: int, budget: AnyOfMergeBudget
+) -> tuple[Mapping[str, object], AnyOfMergeBudget]:
+    oneof_branches: Final = () if depth == 0 or "anyOf" in node else _list_field(node, "oneOf")
+    if not oneof_branches:
+        return _reshaped_union(node, budget)[:2]
+    as_anyof: Final = {("anyOf" if key == "oneOf" else key): value for key, value in node.items()}
+    reshaped, budget_after, merges = _reshaped_union(as_anyof, budget)
+    if merges or _ANNOTATION_FIELDS.issuperset(_VERTEX_SCHEMA_FIELDS.intersection(node)):
+        return reshaped, budget_after
+    return _reshaped_union(node, budget)[:2]
+
+
+def _converted_node(
+    node: Mapping[str, object], depth: int, budget: AnyOfMergeBudget
+) -> tuple[Mapping[str, object], AnyOfMergeBudget]:
+    reshaped, budget_after = _reshaped_node(node, depth, budget)
     properties: Final = _dict_field(reshaped, "properties")
     converted_properties, after_properties = _converted_children(properties.values(), depth, budget_after)
     converted_items, after_items = _converted_children(

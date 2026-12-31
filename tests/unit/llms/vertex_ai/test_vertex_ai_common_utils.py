@@ -3856,22 +3856,48 @@ def test_build_vertex_schema_sends_untyped_properties_next_to_union_branches_as_
     ]
 
 
-@pytest.mark.parametrize("keyword", ["oneOf", "anyOf"])
 @pytest.mark.parametrize(
     "other_branch, key, value",
     [({"type": "null"}, "nullable", True), ({"type": "string"}, "type", "string")],
     ids=["null", "string"],
 )
-def test_build_vertex_schema_keeps_a_non_object_branch_next_to_untyped_properties(
-    keyword: str, other_branch: JsonValue, key: str, value: JsonValue
+def test_build_vertex_schema_keeps_a_non_object_anyof_branch_next_to_untyped_properties(
+    other_branch: JsonValue, key: str, value: JsonValue
 ):
     email: Final = {"properties": {"email": {"type": "string"}}}
 
     built: Final = build_vertex_schema(
-        {"type": "object", "properties": {"contact": {**email, keyword: [email, other_branch]}}}
+        {"type": "object", "properties": {"contact": {**email, "anyOf": [email, other_branch]}}}
     )
 
     assert any(branch.get(key) == value for branch in built["properties"]["contact"]["anyOf"])
+
+
+_BIG_OBJECT: Final[dict[str, JsonValue]] = {
+    "type": "object",
+    "properties": {f"p{index}": {"type": "string", "description": "d" * 300} for index in range(30)},
+    "required": ["p0"],
+}
+
+
+@pytest.mark.parametrize(
+    "field, branches",
+    [
+        ({"properties": {"email": {"type": "string"}}}, [{"properties": {"a": {}}}, {"type": "null"}]),
+        ({"properties": {"email": {"type": "string"}}}, [{"properties": {"a": {}}}, {"type": "string"}]),
+        (_BIG_OBJECT, [{"required": ["p1"]}, {"required": ["p2"]}, {"required": ["p3"]}]),
+    ],
+    ids=["null_branch", "string_branch", "over_merge_budget"],
+)
+def test_build_vertex_schema_keeps_todays_output_where_oneof_cannot_carry_the_node_fields(
+    field: dict[str, JsonValue], branches: list[JsonValue]
+):
+    built: Final = build_vertex_schema(
+        {"type": "object", "properties": {"field": {**field, "oneOf": branches}}}
+    )
+
+    assert built == build_vertex_schema({"type": "object", "properties": {"field": field}})
+    assert built["properties"]["field"]["properties"]
 
 
 def test_map_function_sends_oneof_tool_branches_and_leaves_caller_tools_alone():
