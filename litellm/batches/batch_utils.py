@@ -26,7 +26,7 @@ from litellm.llms.vertex_ai.batches.transformation import (
     native_vertex_batch_row_stats,
 )
 from litellm.types.llms.openai import Batch, BatchInputFormat
-from litellm.types.utils import ModelInfo, Usage
+from litellm.types.utils import ModelInfo, Usage, provider_oauth_litellm_params
 from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WIF_KWARGS_KEYS
 from litellm.utils import token_counter
 
@@ -735,6 +735,7 @@ def extract_file_access_credentials(
             # finished batch's output has nothing to authenticate with and its cost is never billed.
             *sorted(ANTHROPIC_WIF_KWARGS_KEYS),
             *sorted(OPENAI_WIF_KWARGS_KEYS),
+            *provider_oauth_litellm_params,
         )
         for key in credential_keys:
             if key in litellm_params:

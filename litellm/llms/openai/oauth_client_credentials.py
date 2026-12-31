@@ -11,7 +11,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_headers, provider_oauth_token
 
-_OAUTH_PROVIDERS: Final = frozenset({"openai", "custom_openai"})
+_OAUTH_PROVIDERS: Final = frozenset({"openai", "custom_openai", "text-completion-openai"})
 _HEADER_PARAMS: Final = ("extra_headers", "headers")
 _EMPTY: Final[Mapping[str, object]] = MappingProxyType({})
 

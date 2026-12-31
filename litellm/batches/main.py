@@ -57,7 +57,7 @@ from litellm.utils import (
     client,
     get_litellm_params,
     get_llm_provider,
-    load_credentials_from_list,
+    load_named_call_credentials,
     supports_httpx_timeout,
 )
 
@@ -922,15 +922,11 @@ def cancel_batch(
     LiteLLM Equivalent of POST https://api.openai.com/v1/batches/{batch_id}/cancel
     """
     try:
-        named_call_params: Final = {
-            "model": model,
-            "custom_llm_provider": custom_llm_provider,
-            "extra_headers": extra_headers,
-        }
-        credentials: Final = {**kwargs, **named_call_params}
-        load_credentials_from_list(credentials, CallTypes.cancel_batch.value)
-        call_kwargs: Final = {name: value for name, value in credentials.items() if name not in named_call_params}
-        request_headers: Final = _CANCEL_EXTRA_HEADERS.validate_python(credentials["extra_headers"])
+        call_params: Final = load_named_call_credentials(
+            kwargs,  # pyright: ignore[reportUnknownArgumentType]  # **kwargs is untyped
+            {"model": model, "custom_llm_provider": custom_llm_provider, "extra_headers": extra_headers},
+            CallTypes.cancel_batch.value,
+        )
         try:
             if model is not None:
                 _, custom_llm_provider, _, _ = get_llm_provider(
@@ -941,13 +937,13 @@ def cancel_batch(
             verbose_logger.exception(
                 "litellm.batches.main.py::cancel_batch() - Error inferring custom_llm_provider - %s", e
             )
-        optional_params: Final = GenericLiteLLMParams.model_validate(call_kwargs)
+        optional_params: Final = GenericLiteLLMParams.model_validate(kwargs)
         litellm_params: Final = get_litellm_params(
             custom_llm_provider=custom_llm_provider,
-            **call_kwargs,
+            **kwargs,
         )
         ### TIMEOUT LOGIC ###
-        timeout = optional_params.timeout or call_kwargs.get("request_timeout", 600) or 600
+        timeout = optional_params.timeout or kwargs.get("request_timeout", 600) or 600
         # set timeout for 10 minutes by default
 
         if (
@@ -962,13 +958,14 @@ def cancel_batch(
         elif timeout is None:
             timeout = 600.0
 
+        request_headers: Final = _CANCEL_EXTRA_HEADERS.validate_python(call_params["extra_headers"])
         _cancel_batch_request: Final = CancelBatchRequest(
             batch_id=batch_id,
             extra_headers=None if request_headers is None else dict(request_headers),
             extra_body=extra_body,
         )
 
-        _is_async: Final = call_kwargs.get("acancel_batch") is True
+        _is_async: Final = kwargs.pop("acancel_batch", False) is True
         if custom_llm_provider == LlmProviders.XAI.value:
             return xai_batches_instance.cancel_batch(
                 _is_async=_is_async,
@@ -1041,9 +1038,7 @@ def cancel_batch(
             )
         elif custom_llm_provider == "bedrock":
             response = require_attributes(
-                callable_of(BedrockBatchesHandler.cancel_batch)(
-                    batch_id=batch_id, **{name: value for name, value in call_kwargs.items() if name != "acancel_batch"}
-                ),
+                callable_of(BedrockBatchesHandler.cancel_batch)(batch_id=batch_id, **kwargs),
                 LiteLLMBatch,
                 "id",
             )

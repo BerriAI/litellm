@@ -30,6 +30,7 @@ from litellm.constants import MAX_FILE_LIST_LIMIT, UNPOLLED_BATCH_STATUSES
 from litellm.cost.shared.guardrail_cost import guardrail_share_of_spend
 from litellm.litellm_core_utils import file_id_codec
 from litellm.litellm_core_utils.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX, batch_cost_is_final
+from litellm.litellm_core_utils.clientside_credential_handler import refuse_overrides_on_provider_oauth
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
@@ -52,7 +53,7 @@ from litellm.repositories.table_repositories import (
 )
 from litellm.router_api import RoutingContext
 from litellm.types.llms.openai import OpenAIFilesPurpose
-from litellm.types.utils import CallTypes, SpecialEnums, provider_oauth_litellm_params
+from litellm.types.utils import CallTypes, SpecialEnums
 
 if TYPE_CHECKING:
     from fastapi import Request
@@ -1096,13 +1097,8 @@ def explicit_request_credentials(data: Mapping[str, object]) -> Mapping[str, str
 
 
 def with_request_credentials(credentials: Mapping[str, object], data: Mapping[str, object]) -> Mapping[str, object]:
-    request_credentials: Final = explicit_request_credentials(data)
-    deployment_credentials: Final = (
-        {name: value for name, value in credentials.items() if name not in provider_oauth_litellm_params}
-        if request_credentials
-        else credentials
-    )
-    return MappingProxyType({**deployment_credentials, **request_credentials})
+    refuse_overrides_on_provider_oauth(credentials, data)
+    return MappingProxyType({**credentials, **explicit_request_credentials(data)})
 
 
 async def apply_team_provider_credentials(

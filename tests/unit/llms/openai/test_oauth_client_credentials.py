@@ -1,5 +1,6 @@
 import base64
 import copy
+import datetime
 import json
 import pickle
 from collections.abc import Awaitable, Callable, Iterator
@@ -13,6 +14,7 @@ import respx
 import litellm
 from litellm.caching.caching import Cache
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.base_llm.auth import provider_oauth
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.utils import load_credentials_from_list
@@ -88,6 +90,32 @@ _BATCH_BODY: Final = {
     "created_at": 1761600000,
 }
 _DEPLOYMENT_ID: Final = "oauth-deployment"
+_VIDEO_MODEL: Final = "openai/sora-2"
+_VIDEO_BODY: Final = {
+    "id": "video_oauth",
+    "object": "video",
+    "model": "sora-2",
+    "status": "queued",
+    "created_at": 1761600000,
+}
+_LIST_BODY: Final = {"object": "list", "data": [], "has_more": False}
+_FINE_TUNING_BODY: Final = {
+    "id": "ftjob-oauth",
+    "object": "fine_tuning.job",
+    "created_at": 1761600000,
+    "error": None,
+    "fine_tuned_model": None,
+    "finished_at": None,
+    "hyperparameters": {"n_epochs": "auto"},
+    "model": "gpt-4.1-mini",
+    "organization_id": "org-oauth",
+    "result_files": [],
+    "seed": 7,
+    "status": "queued",
+    "trained_tokens": None,
+    "training_file": "file-oauth",
+    "validation_file": None,
+}
 
 
 @pytest.fixture
@@ -606,10 +634,20 @@ _MOCKED_CALLS: Final[tuple[Callable[[], Awaitable[object]], ...]] = (
         model="openai/text-embedding-3-large", input=["Hello"], mock_response=[0.1, 0.2], **_OAUTH
     ),
     lambda: litellm.aresponses(input="Hello", model=_RESPONSES_MODEL, mock_response="OK", **_OAUTH),
+    lambda: litellm.anthropic_messages(
+        model=_RESPONSES_MODEL,
+        messages=[{"role": "user", "content": "Hello"}],
+        max_tokens=16,
+        mock_response="OK",
+        **_OAUTH,
+    ),
+    lambda: litellm.avideo_generation(
+        prompt="A red square", model=_VIDEO_MODEL, mock_response=json.dumps(_VIDEO_BODY), **_OAUTH
+    ),
 )
 
 
-@pytest.mark.parametrize("call", _MOCKED_CALLS, ids=("chat", "embedding", "responses"))
+@pytest.mark.parametrize("call", _MOCKED_CALLS, ids=("chat", "embedding", "responses", "messages", "video"))
 @pytest.mark.asyncio
 async def test_a_mocked_call_asks_no_token_while_the_token_endpoint_is_down(
     call: Callable[[], Awaitable[object]], upstream: respx.MockRouter
@@ -655,3 +693,358 @@ async def test_a_nested_call_mints_a_fresh_token_once_the_first_has_expired(
 
     assert _sent_authorization(route) == ("Bearer second-token",)
     assert _token_requests(upstream) == 2
+
+
+class _FailedAttempts(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.errors: Final[list[type[Exception]]] = []  # mutable-ok: records what the failure hook receives
+
+    async def async_post_call_failure_deployment_hook(
+        self,
+        request_data: object,
+        exception: Exception,
+        call_type: object,
+        fallback_depth: int | None = None,
+    ) -> None:
+        self.errors.append(type(exception))
+
+
+@pytest.mark.asyncio
+async def test_a_failed_token_exchange_reaches_the_deployment_failure_hook(
+    upstream: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    failed_attempts: Final = _FailedAttempts()
+    monkeypatch.setattr(litellm, "callbacks", [failed_attempts])
+    upstream.routes["token"].mock(return_value=httpx.Response(401, json={"error": "invalid_client"}))
+
+    with pytest.raises(litellm.AuthenticationError):
+        await litellm.acompletion(model=_RESPONSES_MODEL, messages=[{"role": "user", "content": "Hello"}], **_OAUTH)
+
+    assert failed_attempts.errors == [litellm.AuthenticationError]
+
+
+def test_a_failed_token_exchange_on_a_sync_attempt_is_reported_before_its_fallback_answers(
+    upstream: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    failed_attempts: Final = _FailedAttempts()
+    monkeypatch.setattr(litellm, "callbacks", [failed_attempts])
+    upstream.routes["token"].mock(return_value=httpx.Response(401, json={"error": "invalid_client"}))
+
+    response: Final = litellm.completion(
+        model=_RESPONSES_MODEL,
+        messages=[{"role": "user", "content": "Hello"}],
+        fallbacks=[{"model": _RESPONSES_MODEL, "mock_response": "From the fallback"}],
+        **_OAUTH,
+    )
+
+    assert response.choices[0].message.content == "From the fallback"
+    assert failed_attempts.errors == [litellm.AuthenticationError]
+
+
+_PROVIDERLESS_CALLS: Final[tuple[tuple[str, str, Callable[[], Awaitable[object]], dict[str, object]], ...]] = (
+    (
+        "POST",
+        "/batches",
+        lambda: litellm.acreate_batch(
+            completion_window="24h", endpoint="/v1/chat/completions", input_file_id="file-oauth", **_OAUTH
+        ),
+        _BATCH_BODY,
+    ),
+    ("GET", "/batches/batch_oauth", lambda: litellm.aretrieve_batch(batch_id="batch_oauth", **_OAUTH), _BATCH_BODY),
+    ("GET", "/batches", lambda: litellm.alist_batches(**_OAUTH), _LIST_BODY),
+    ("GET", "/files/file-oauth", lambda: litellm.afile_retrieve(file_id="file-oauth", **_OAUTH), _FILE_BODY),
+    (
+        "POST",
+        "/containers",
+        lambda: litellm.acreate_container(name="oauth-container", **_OAUTH),
+        {
+            "id": "cntr_oauth",
+            "object": "container",
+            "name": "oauth-container",
+            "status": "running",
+            "created_at": 1761600000,
+        },
+    ),
+    ("GET", "/containers", lambda: litellm.alist_containers(**_OAUTH), _LIST_BODY),
+    (
+        "GET",
+        "/fine_tuning/jobs/ftjob-oauth",
+        lambda: litellm.aretrieve_fine_tuning_job(fine_tuning_job_id="ftjob-oauth", **_OAUTH),
+        _FINE_TUNING_BODY,
+    ),
+    (
+        "POST",
+        "/fine_tuning/jobs/ftjob-oauth/cancel",
+        lambda: litellm.acancel_fine_tuning_job(fine_tuning_job_id="ftjob-oauth", **_OAUTH),
+        {**_FINE_TUNING_BODY, "status": "cancelled"},
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "call", "body"),
+    _PROVIDERLESS_CALLS,
+    ids=(
+        "batch-create",
+        "batch-retrieve",
+        "batch-list",
+        "file-retrieve",
+        "container-create",
+        "container-list",
+        "fine-tuning-retrieve",
+        "fine-tuning-cancel",
+    ),
+)
+@pytest.mark.asyncio
+async def test_a_call_whose_provider_defaults_to_openai_sends_the_minted_token(
+    method: str,
+    path: str,
+    call: Callable[[], Awaitable[object]],
+    body: dict[str, object],
+    upstream: respx.MockRouter,
+) -> None:
+    route: Final = upstream.route(method=method, url__startswith=f"{_API_BASE}{path}").mock(
+        return_value=httpx.Response(200, json=body)
+    )
+
+    await call()
+
+    assert _sent_authorization(route) == (_MINTED_BEARER,)
+
+
+_NAMED_PROVIDER_CALLS: Final[tuple[tuple[str, str, Callable[[], Awaitable[object]], dict[str, object]], ...]] = (
+    (
+        "GET",
+        "/fine_tuning/jobs",
+        lambda: litellm.alist_fine_tuning_jobs(custom_llm_provider="openai", **_OAUTH),
+        _LIST_BODY,
+    ),
+    (
+        "POST",
+        "/fine_tuning/jobs",
+        lambda: litellm.acreate_fine_tuning_job(model="gpt-4.1-mini", training_file="file-oauth", **_OAUTH),
+        _FINE_TUNING_BODY,
+    ),
+    (
+        "POST",
+        "/realtime/client_secrets",
+        lambda: litellm.acreate_realtime_client_secret(model="openai/gpt-realtime", **_OAUTH),
+        {"value": "realtime-client-secret", "expires_at": 1761603600},
+    ),
+    (
+        "POST",
+        "/videos",
+        lambda: litellm.avideo_generation(prompt="A red square", model=_VIDEO_MODEL, **_OAUTH),
+        _VIDEO_BODY,
+    ),
+    (
+        "GET",
+        "/videos/video_oauth",
+        lambda: litellm.avideo_status(video_id="video_oauth", custom_llm_provider="openai", **_OAUTH),
+        _VIDEO_BODY,
+    ),
+    (
+        "POST",
+        "/vector_stores",
+        lambda: litellm.vector_stores.acreate(name="oauth-store", custom_llm_provider="openai", **_OAUTH),
+        {"id": "vs_oauth", "object": "vector_store", "created_at": 1761600000, "name": "oauth-store"},
+    ),
+    (
+        "POST",
+        "/vector_stores/vs_oauth/search",
+        lambda: litellm.vector_stores.asearch(
+            vector_store_id="vs_oauth", query="Hello", custom_llm_provider="openai", **_OAUTH
+        ),
+        {"object": "vector_store.search_results.page", "search_query": ["Hello"], "data": []},
+    ),
+    (
+        "POST",
+        "/completions",
+        lambda: litellm.atext_completion(
+            model="text-completion-openai/gpt-3.5-turbo-instruct", prompt="Hello", **_OAUTH
+        ),
+        {
+            "id": "cmpl-oauth",
+            "object": "text_completion",
+            "created": 1761600000,
+            "model": "gpt-3.5-turbo-instruct",
+            "choices": [{"text": "OK", "index": 0, "logprobs": None, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "call", "body"),
+    _NAMED_PROVIDER_CALLS,
+    ids=(
+        "fine-tuning-list",
+        "fine-tuning-create",
+        "realtime-client-secret",
+        "video-generation",
+        "video-status",
+        "vector-store-create",
+        "vector-store-search",
+        "text-completion-openai",
+    ),
+)
+@pytest.mark.asyncio
+async def test_more_openai_routes_send_the_minted_token(
+    method: str,
+    path: str,
+    call: Callable[[], Awaitable[object]],
+    body: dict[str, object],
+    upstream: respx.MockRouter,
+) -> None:
+    route: Final = upstream.route(method=method, url__startswith=f"{_API_BASE}{path}").mock(
+        return_value=httpx.Response(200, json=body)
+    )
+
+    await call()
+
+    assert _sent_authorization(route) == (_MINTED_BEARER,)
+
+
+@pytest.fixture
+def registered_oauth_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.types.utils import CredentialItem
+    from litellm.types.vector_stores import LiteLLM_ManagedVectorStore
+    from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
+
+    registered_at: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="oauth-store-credential",
+                credential_values={key: value for key, value in _OAUTH.items()},
+                credential_info={"custom_llm_provider": "openai"},
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        litellm,
+        "vector_store_registry",
+        VectorStoreRegistry(
+            [
+                LiteLLM_ManagedVectorStore(
+                    vector_store_id="vs_oauth",
+                    custom_llm_provider="openai",
+                    litellm_credential_name="oauth-store-credential",
+                    created_at=registered_at,
+                    updated_at=registered_at,
+                )
+            ]
+        ),
+    )
+
+
+_VECTOR_STORE_FILE_BODY: Final = {
+    "id": "file-oauth",
+    "object": "vector_store.file",
+    "created_at": 1761600000,
+    "vector_store_id": "vs_oauth",
+    "status": "completed",
+    "usage_bytes": 0,
+    "last_error": None,
+}
+_REGISTERED_STORE_CALLS: Final[tuple[tuple[str, str, Callable[[], Awaitable[object]], dict[str, object]], ...]] = (
+    (
+        "POST",
+        "/vector_stores/vs_oauth/files",
+        lambda: litellm.avector_store_file_create(
+            vector_store_id="vs_oauth", file_id="file-oauth", custom_llm_provider="openai"
+        ),
+        _VECTOR_STORE_FILE_BODY,
+    ),
+    (
+        "GET",
+        "/vector_stores/vs_oauth/files",
+        lambda: litellm.avector_store_file_list(vector_store_id="vs_oauth", custom_llm_provider="openai"),
+        _LIST_BODY,
+    ),
+    (
+        "GET",
+        "/vector_stores/vs_oauth/files/file-oauth",
+        lambda: litellm.avector_store_file_retrieve(
+            vector_store_id="vs_oauth", file_id="file-oauth", custom_llm_provider="openai"
+        ),
+        _VECTOR_STORE_FILE_BODY,
+    ),
+    (
+        "GET",
+        "/vector_stores/vs_oauth/files/file-oauth/content",
+        lambda: litellm.avector_store_file_content(
+            vector_store_id="vs_oauth", file_id="file-oauth", custom_llm_provider="openai"
+        ),
+        {"file_id": "file-oauth", "filename": "notes.txt", "attributes": None, "content": []},
+    ),
+    (
+        "POST",
+        "/vector_stores/vs_oauth/files/file-oauth",
+        lambda: litellm.avector_store_file_update(
+            vector_store_id="vs_oauth", file_id="file-oauth", attributes={"team": "a"}, custom_llm_provider="openai"
+        ),
+        _VECTOR_STORE_FILE_BODY,
+    ),
+    (
+        "DELETE",
+        "/vector_stores/vs_oauth/files/file-oauth",
+        lambda: litellm.avector_store_file_delete(
+            vector_store_id="vs_oauth", file_id="file-oauth", custom_llm_provider="openai"
+        ),
+        {"id": "file-oauth", "object": "vector_store.file.deleted", "deleted": True},
+    ),
+    (
+        "POST",
+        "/vector_stores/vs_oauth/search",
+        lambda: litellm.vector_stores.asearch(vector_store_id="vs_oauth", query="Hello", custom_llm_provider="openai"),
+        {"object": "vector_store.search_results.page", "search_query": ["Hello"], "data": []},
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "call", "body"),
+    _REGISTERED_STORE_CALLS,
+    ids=("file-create", "file-list", "file-retrieve", "file-content", "file-update", "file-delete", "search"),
+)
+@pytest.mark.usefixtures("registered_oauth_store")
+@pytest.mark.asyncio
+async def test_a_registered_vector_store_with_oauth_credentials_sends_the_minted_token(
+    method: str,
+    path: str,
+    call: Callable[[], Awaitable[object]],
+    body: dict[str, object],
+    upstream: respx.MockRouter,
+) -> None:
+    route: Final = upstream.route(method=method, url__regex=rf"^{_API_BASE}{path}(\?.*)?$").mock(
+        return_value=httpx.Response(200, json=body)
+    )
+
+    await call()
+
+    assert _sent_authorization(route) == (_MINTED_BEARER,)
+
+
+@pytest.mark.asyncio
+async def test_vector_store_file_create_replaces_a_caller_authorization_header_with_the_minted_token(
+    upstream: respx.MockRouter,
+) -> None:
+    route: Final = upstream.post(f"{_API_BASE}/vector_stores/vs_oauth/files").mock(
+        return_value=httpx.Response(200, json=_VECTOR_STORE_FILE_BODY)
+    )
+
+    await litellm.avector_store_file_create(
+        vector_store_id="vs_oauth",
+        file_id="file-oauth",
+        custom_llm_provider="openai",
+        extra_headers={"Authorization": "Bearer caller-value", "X-Trace": "kept"},
+        **_OAUTH,
+    )
+
+    assert _sent_authorization(route) == (_MINTED_BEARER,)
+    assert route.calls.last.request.headers["x-trace"] == "kept"
