@@ -1677,6 +1677,27 @@ def test_defs_unpacked_cuts_a_ref_only_cycle_inside_a_definition_where_each_def_
     }
 
 
+def test_defs_unpacked_cuts_a_ref_only_cycle_in_a_nested_recursive_definition_where_its_copy_comes_back() -> None:
+    node: Final = {
+        "type": "object",
+        "properties": {"label": {"$ref": "#/$defs/Loop"}, "child": {"$ref": "#/$defs/Node"}},
+    }
+    schema: Final = {
+        "type": "object",
+        "properties": {
+            "tree": {"$defs": {"Node": node, "Loop": {"$ref": "#/$defs/Back"}, "Back": {"$ref": "#/$defs/Loop"}}}
+        },
+        "$defs": {"Unused": {"type": "string"}},
+    }
+    assert defs_unpacked(schema)["properties"]["tree"]["$defs"]["Node"]["properties"] == {
+        "label": {"$ref": "#/$defs/Loop"},
+        "child": {
+            "type": "object",
+            "properties": {"label": {"$ref": "#/$defs/Back"}, "child": {"$ref": "#/$defs/Node"}},
+        },
+    }
+
+
 def test_defs_unpacked_stops_a_ref_only_chain_at_a_definition_already_being_inlined() -> None:
     schema: Final = {
         "type": "object",
