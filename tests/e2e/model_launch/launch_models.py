@@ -10,7 +10,7 @@ from e2e_metadata import Provider
 from models import LiteLLMParamsBody
 from pydantic import BaseModel, ConfigDict, Field
 
-type LaunchRoute = Literal["anthropic", "vertex_ai", "azure_ai", "bedrock", "openai", "gemini"]
+type LaunchRoute = Literal["anthropic", "vertex_ai", "azure_ai", "bedrock", "bedrock_converse", "openai", "gemini"]
 type Family = Literal["anthropic", "gemini", "openai"]
 
 LAUNCH_MODELS_PATH: Final = Path(__file__).resolve().parent / "launch_models.json"
@@ -45,7 +45,7 @@ LAUNCH_MODELS: Final = LaunchModels.model_validate_json(LAUNCH_MODELS_PATH.read_
 
 
 def provider_for(route: LaunchRoute) -> Provider:
-    return Provider(route)
+    return Provider.BEDROCK if route == "bedrock_converse" else Provider(route)
 
 
 def deployment_params(model: str, route: LaunchRoute) -> LiteLLMParamsBody:
@@ -68,3 +68,5 @@ def deployment_params(model: str, route: LaunchRoute) -> LiteLLMParamsBody:
             )
         case "bedrock":
             return LiteLLMParamsBody(model=f"bedrock/us.anthropic.{model}", aws_region_name="us-east-1")
+        case "bedrock_converse":
+            return LiteLLMParamsBody(model=f"bedrock/converse/us.anthropic.{model}", aws_region_name="us-east-1")

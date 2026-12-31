@@ -8,17 +8,17 @@ from __future__ import annotations
 
 import json
 import secrets
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Literal, cast
 
 import anthropic
 import openai
-from anthropic.types import MessageParam, OutputConfigParam, ThinkingConfigParam, ToolParam
+from anthropic.types import Message, MessageParam, OutputConfigParam, ThinkingConfigParam, ToolUnionParam
 from e2e_metadata import step
 from llm_translation.sdk_clients import NO_PROXY_CACHE
-from model_launch.replies import Call, Reply, chat_reply, messages_reply, responses_reply
+from model_launch.replies import Call, Reply, SafeguardVerdict, chat_reply, messages_reply, responses_reply
 from openai.types.chat import ChatCompletion, ChatCompletionMessage, ChatCompletionMessageParam, ChatCompletionToolParam
 from openai.types.responses import (
     FunctionToolParam,
@@ -30,6 +30,7 @@ from openai.types.responses import (
     ResponseTextConfigParam,
 )
 from openai.types.shared_params import Reasoning, ResponseFormatJSONSchema
+from pydantic import BaseModel, ConfigDict, Field
 
 MAX_REQUESTS_PER_TURN: Final = 6
 MAX_OUTPUT_TOKENS: Final = 16000
@@ -223,7 +224,7 @@ def _responses_reply(
     *,
     stream: bool,
     summary: bool,
-) -> Response:
+) -> tuple[Response, str | None]:
     tools: Final[list[FunctionToolParam]] = [
         {
             "type": "function",
@@ -236,7 +237,7 @@ def _responses_reply(
     ]
     reasoning: Final[Reasoning] = {"effort": "high", "summary": "auto"} if summary else {"effort": "high"}
     if not stream:
-        return client.responses.create(
+        answered: Final = client.responses.with_raw_response.create(
             model=model,
             input=list(items),
             previous_response_id=previous_response_id,
@@ -247,25 +248,25 @@ def _responses_reply(
             text=_responses_text(turn),
             extra_body=NO_PROXY_CACHE,
         )
-    events: Final = tuple(
-        client.responses.create(
-            model=model,
-            input=list(items),
-            previous_response_id=previous_response_id,
-            tools=tools if tools else openai.omit,
-            reasoning=reasoning,
-            include=["reasoning.encrypted_content"],
-            max_output_tokens=turn.max_output_tokens,
-            text=_responses_text(turn),
-            stream=True,
-            extra_body=NO_PROXY_CACHE,
-        )
+        return answered.parse(), _deployment_id(answered.headers)
+    streamed: Final = client.responses.with_raw_response.create(
+        model=model,
+        input=list(items),
+        previous_response_id=previous_response_id,
+        tools=tools if tools else openai.omit,
+        reasoning=reasoning,
+        include=["reasoning.encrypted_content"],
+        max_output_tokens=turn.max_output_tokens,
+        text=_responses_text(turn),
+        stream=True,
+        extra_body=NO_PROXY_CACHE,
     )
+    events: Final = tuple(streamed.parse())
     last: Final = events[-1] if events else None
     assert isinstance(last, (ResponseCompletedEvent, ResponseIncompleteEvent)), (
         f"responses stream did not complete: {events[-3:]!r}"
     )
-    return last.response
+    return last.response, _deployment_id(streamed.headers)
 
 
 @step(
@@ -280,15 +281,18 @@ def hold_responses(
     stream: bool,
     resend_history: bool,
     summary: bool = True,
+    before_turn: Callable[[int], None] | None = None,
 ) -> Transcript:
     history: tuple[ResponseInputItemParam, ...] = ()  # rebind-ok: the conversation grows by one turn per request
     previous: str | None = None  # rebind-ok: each request points at the response before it
     recorded: tuple[tuple[Reply, ...], ...] = ()  # rebind-ok: one entry per finished user turn
-    for turn in turns:
+    for index, turn in enumerate(turns):
+        if before_turn is not None:
+            before_turn(index)
         pending: tuple[ResponseInputItemParam, ...] = ({"role": "user", "content": turn.prompt},)
         replies: tuple[Reply, ...] = ()  # rebind-ok: one entry per request in this turn
         for _ in range(MAX_REQUESTS_PER_TURN):
-            response = _responses_reply(
+            response, deployment_id = _responses_reply(
                 client,
                 model,
                 turn,
@@ -299,7 +303,7 @@ def hold_responses(
             )
             if _refused(response):
                 raise ModelRefused(repr(response.output))
-            reply = responses_reply(response)
+            reply = responses_reply(response, deployment_id=deployment_id)
             assert response.status == "completed" or (turn.capped and reply.capped), (
                 f"response did not complete: {response!r}"
             )
@@ -418,10 +422,13 @@ def hold_chat(
     *,
     stream: bool,
     chat_client: ChatClient = PLAIN_CHAT_CLIENT,
+    before_turn: Callable[[int], None] | None = None,
 ) -> Transcript:
     history: tuple[ChatCompletionMessageParam, ...] = ()  # rebind-ok: the conversation grows by one turn per request
     recorded: tuple[tuple[Reply, ...], ...] = ()  # rebind-ok: one entry per finished user turn
-    for turn in turns:
+    for index, turn in enumerate(turns):
+        if before_turn is not None:
+            before_turn(index)
         history = (*history, {"role": "user", "content": turn.prompt})
         replies: tuple[Reply, ...] = ()  # rebind-ok: one entry per request in this turn
         for _ in range(MAX_REQUESTS_PER_TURN):
@@ -456,11 +463,14 @@ ENABLED_THINKING_BUDGET: Final = 4096
 
 @dataclass(frozen=True, slots=True)
 class MessagesClient:
-    """How a /v1/messages client shapes what it sends: its thinking mode, cache breakpoints, and stop sequences."""
+    """How a /v1/messages client shapes what it sends: its thinking mode, cache breakpoints, stop sequences, the
+    provider's own server tools next to the turn's function tools, and request fields the gateway reads."""
 
     thinking: ThinkingMode = "adaptive"
     cache_control: bool = False
     stop_sequences: tuple[str, ...] = ()
+    server_tools: tuple[ToolUnionParam, ...] = ()
+    extra_body: Mapping[str, object] = MappingProxyType({})
 
 
 PLAIN_MESSAGES_CLIENT: Final = MessagesClient()
@@ -476,8 +486,11 @@ def _thinking(mode: ThinkingMode) -> ThinkingConfigParam | anthropic.Omit:
             return anthropic.omit
 
 
-def _messages_extra_body(mode: ThinkingMode) -> dict[str, object]:
-    return {**NO_PROXY_CACHE, **({"thinking": {"type": "between_tools"}} if mode == "between_tools" else {})}
+def _messages_extra_body(messages_client: MessagesClient) -> dict[str, object]:
+    between_tools: Final = (
+        {"thinking": {"type": "between_tools"}} if messages_client.thinking == "between_tools" else {}
+    )
+    return {**NO_PROXY_CACHE, **between_tools, **messages_client.extra_body}
 
 
 def _output_config(turn: Turn) -> OutputConfigParam:
@@ -487,8 +500,77 @@ def _output_config(turn: Turn) -> OutputConfigParam:
     return {"effort": "high", "format": {"type": "json_schema", "schema": schema}}
 
 
-def _messages_tools(turn: Turn) -> list[ToolParam]:
-    return [{"name": tool.name, "description": tool.description, "input_schema": tool.schema()} for tool in turn.tools]
+def _messages_tools(turn: Turn, messages_client: MessagesClient) -> list[ToolUnionParam]:
+    return [
+        *({"name": tool.name, "description": tool.description, "input_schema": tool.schema()} for tool in turn.tools),
+        *messages_client.server_tools,
+    ]
+
+
+APPLIED_GUARDRAILS_HEADER: Final = "x-litellm-applied-guardrails"
+DEPLOYMENT_ID_HEADER: Final = "x-litellm-model-id"
+
+
+@dataclass(frozen=True, slots=True)
+class _Answer:
+    message: Message
+    applied_guardrails: frozenset[str]
+    safeguard_verdicts: tuple[SafeguardVerdict, ...]
+    deployment_id: str | None
+
+
+class _ToolUseVerdict(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: str
+    reason: str | None = None
+
+    def label(self) -> str:
+        return self.type if self.reason is None else f"{self.type} ({self.reason})"
+
+
+class _SafeguardStatus(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: str
+    tool_uses: Mapping[str, _ToolUseVerdict] = Field(default_factory=dict)
+
+
+class _SafeguardResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    status: _SafeguardStatus
+
+
+class _SafeguardFields(BaseModel):
+    """The `safeguard_results` the proxy stamps on a reply, or on a stream's final message_delta. A classifier that
+    failed or that the proxy cannot serve still stamps them, as `unavailable` or `unsupported` instead of `evaluated`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    safeguard_results: tuple[_SafeguardResult, ...] = ()
+
+
+def _verdicts(results: Sequence[_SafeguardResult]) -> Iterator[SafeguardVerdict]:
+    for result in results:
+        if not result.status.tool_uses:
+            yield SafeguardVerdict(result.status.type)
+        yield from (SafeguardVerdict(verdict.label(), call_id) for call_id, verdict in result.status.tool_uses.items())
+
+
+def safeguard_verdicts(fields: Mapping[str, object] | None) -> tuple[SafeguardVerdict, ...]:
+    """One verdict per tool call the proxy's classifier looked at, keyed by that call's id, or the status itself when it
+    covered no tool call."""
+    return tuple(_verdicts(_SafeguardFields.model_validate(fields or {}).safeguard_results))
+
+
+def _deployment_id(headers: Mapping[str, str]) -> str | None:
+    return headers[DEPLOYMENT_ID_HEADER] if DEPLOYMENT_ID_HEADER in headers else None
+
+
+def _guardrail_names(headers: Mapping[str, str]) -> frozenset[str]:
+    header: Final = headers[APPLIED_GUARDRAILS_HEADER] if APPLIED_GUARDRAILS_HEADER in headers else ""
+    return frozenset(name.strip() for name in header.split(",") if name.strip())
 
 
 def _message(
@@ -499,11 +581,11 @@ def _message(
     messages_client: MessagesClient,
     *,
     stream: bool,
-) -> anthropic.types.Message:
-    tools: Final = _messages_tools(turn)
+) -> _Answer:
+    tools: Final = _messages_tools(turn, messages_client)
     stop_sequences: Final = list(messages_client.stop_sequences)
     if not stream:
-        return client.messages.create(
+        raw: Final = client.messages.with_raw_response.create(
             model=model,
             messages=list(messages),
             tools=tools if tools else anthropic.omit,
@@ -511,7 +593,11 @@ def _message(
             thinking=_thinking(messages_client.thinking),
             output_config=_output_config(turn),
             stop_sequences=stop_sequences if stop_sequences else anthropic.omit,
-            extra_body=_messages_extra_body(messages_client.thinking),
+            extra_body=_messages_extra_body(messages_client),
+        )
+        message: Final = raw.parse()
+        return _Answer(
+            message, _guardrail_names(raw.headers), safeguard_verdicts(message.model_extra), _deployment_id(raw.headers)
         )
     with client.messages.stream(
         model=model,
@@ -521,9 +607,16 @@ def _message(
         thinking=_thinking(messages_client.thinking),
         output_config=_output_config(turn),
         stop_sequences=stop_sequences if stop_sequences else anthropic.omit,
-        extra_body=_messages_extra_body(messages_client.thinking),
+        extra_body=_messages_extra_body(messages_client),
     ) as events:
-        return events.get_final_message()
+        deltas: Final = tuple(event.delta for event in events if event.type == "message_delta")
+        streamed: Final = events.get_final_message()
+        applied: Final = _guardrail_names(events.response.headers)
+        served_by: Final = _deployment_id(events.response.headers)
+    stamped: Final = next(
+        (delta.model_extra for delta in reversed(deltas) if "safeguard_results" in (delta.model_extra or {})), None
+    )
+    return _Answer(streamed, applied, safeguard_verdicts(stamped), served_by)
 
 
 def _messages_sent(history: Sequence[MessageParam], messages_client: MessagesClient) -> Sequence[MessageParam]:
@@ -542,19 +635,28 @@ def hold_messages(
     *,
     stream: bool,
     messages_client: MessagesClient = PLAIN_MESSAGES_CLIENT,
+    before_turn: Callable[[int], None] | None = None,
 ) -> Transcript:
     history: tuple[MessageParam, ...] = ()  # rebind-ok: the conversation grows by one turn per request
     recorded: tuple[tuple[Reply, ...], ...] = ()  # rebind-ok: one entry per finished user turn
-    for turn in turns:
+    for index, turn in enumerate(turns):
+        if before_turn is not None:
+            before_turn(index)
         history = (*history, {"role": "user", "content": turn.prompt})
         replies: tuple[Reply, ...] = ()  # rebind-ok: one entry per request in this turn
         for _ in range(MAX_REQUESTS_PER_TURN):
-            message = _message(
+            answer = _message(
                 client, model, turn, _messages_sent(history, messages_client), messages_client, stream=stream
             )
+            message = answer.message
             if message.stop_reason == "refusal":
                 raise ModelRefused(repr(message))
-            reply = messages_reply(message)
+            reply = messages_reply(
+                message,
+                applied_guardrails=answer.applied_guardrails,
+                safeguard_verdicts=answer.safeguard_verdicts,
+                deployment_id=answer.deployment_id,
+            )
             history = (
                 *history,
                 cast(

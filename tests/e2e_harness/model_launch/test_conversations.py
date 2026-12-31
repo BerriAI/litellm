@@ -18,12 +18,15 @@ from model_launch.conversations import (
     assert_agent_finishes,
     cache_breakpoints,
     hold_shaped,
+    safeguard_verdicts,
 )
-from model_launch.replies import Call, Reply, Text, Thinking
+from model_launch.replies import Call, Reply, SafeguardVerdict, Text, Thinking
 
 UNITS: Final = 417
 STOCK: Final = Stock(MappingProxyType(dict.fromkeys(WAREHOUSES, UNITS)), "R-1A2B3C")
 CALL: Final = Call("call_1", GET_INVENTORY.name, '{"warehouse": "Linz"}')
+LINZ_CALL: Final = Call("toolu_1", GET_INVENTORY.name, '{"warehouse": "Linz"}')
+GRAZ_CALL: Final = Call("toolu_2", GET_INVENTORY.name, '{"warehouse": "Graz"}')
 
 
 def _reply(*blocks: Thinking | Text | Call) -> Reply:
@@ -165,3 +168,45 @@ def test_a_reply_outline_names_each_block_in_written_order() -> None:
         (Thinking(False, True), Text("plan"), Thinking(True, False), Text(""), CALL), capped=True, cached_input_tokens=0
     )
     assert reply.outline() == "thinking text redacted text(empty) call(get_inventory) (cut)"
+
+
+def _safeguard_fields(*verdicts: dict[str, str]) -> dict[str, object]:
+    tool_uses: Final = {f"toolu_{index}": verdict for index, verdict in enumerate(verdicts)}
+    return {
+        "safeguard_results": [{"type": "dangerous_tool_use", "status": {"type": "available", "tool_uses": tool_uses}}]
+    }
+
+
+def test_each_tool_call_the_classifier_looked_at_reads_as_its_verdict() -> None:
+    evaluated: Final = {"type": "evaluated", "outcome": "not_flagged"}
+    assert safeguard_verdicts(_safeguard_fields(evaluated, evaluated)) == (
+        SafeguardVerdict("evaluated", "toolu_0"),
+        SafeguardVerdict("evaluated", "toolu_1"),
+    )
+    assert safeguard_verdicts(_safeguard_fields(evaluated, {"type": "unavailable", "reason": "error"})) == (
+        SafeguardVerdict("evaluated", "toolu_0"),
+        SafeguardVerdict("unavailable (error)", "toolu_1"),
+    )
+    assert safeguard_verdicts(
+        {"safeguard_results": [{"type": "dangerous_tool_use", "status": {"type": "unsupported"}}]}
+    ) == (SafeguardVerdict("unsupported"),)
+    assert safeguard_verdicts({}) == ()
+    assert safeguard_verdicts(None) == ()
+
+
+def _reply_with_two_calls(*verdicts: SafeguardVerdict) -> Reply:
+    return Reply((LINZ_CALL, GRAZ_CALL), capped=False, cached_input_tokens=0, safeguard_verdicts=verdicts)
+
+
+def test_a_tool_call_counts_as_reviewed_only_with_an_evaluated_verdict_of_its_own() -> None:
+    both: Final = _reply_with_two_calls(
+        SafeguardVerdict("evaluated", "toolu_1"), SafeguardVerdict("evaluated", "toolu_2")
+    )
+    assert both.unevaluated_calls == ()
+    assert _reply_with_two_calls(SafeguardVerdict("evaluated", "toolu_1")).unevaluated_calls == (GRAZ_CALL,)
+    assert _reply_with_two_calls(SafeguardVerdict("evaluated", "toolu_9")).unevaluated_calls == (LINZ_CALL, GRAZ_CALL)
+    failed: Final = _reply_with_two_calls(
+        SafeguardVerdict("evaluated", "toolu_1"), SafeguardVerdict("unavailable (error)", "toolu_2")
+    )
+    assert failed.unevaluated_calls == (GRAZ_CALL,)
+    assert _reply_with_two_calls(SafeguardVerdict("unsupported")).unevaluated_calls == (LINZ_CALL, GRAZ_CALL)

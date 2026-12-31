@@ -8,6 +8,7 @@ from anthropic.types import Message
 from model_launch.replies import (
     Call,
     Reply,
+    ServerCall,
     Text,
     Thinking,
     chat_reply,
@@ -212,3 +213,26 @@ def test_a_messages_reply_keeps_its_block_order_and_cache_reads() -> None:
     )
     assert reply.capped
     assert reply.cached_input_tokens == 9
+
+
+def test_a_messages_reply_reads_a_server_tool_call_as_one_the_client_does_not_answer() -> None:
+    message: Final = Message.model_validate(
+        {
+            "id": "msg_2",
+            "type": "message",
+            "role": "assistant",
+            "model": "m",
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "content": [
+                {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "Linz"}},
+                {"type": "text", "text": "Checking Linz."},
+                {"type": "tool_use", "id": "toolu_2", "name": "get_inventory", "input": {"warehouse": "Linz"}},
+            ],
+            "usage": {"input_tokens": 10, "output_tokens": 3},
+        }
+    )
+    reply: Final = messages_reply(message)
+    assert reply.outline() == "server(web_search) text call(get_inventory)"
+    assert reply.server_calls == (ServerCall("web_search"),)
+    assert reply.calls == (Call("toolu_2", "get_inventory", '{"warehouse": "Linz"}'),)

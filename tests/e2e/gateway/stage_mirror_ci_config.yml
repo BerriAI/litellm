@@ -15,6 +15,7 @@ general_settings:
   maximum_spend_logs_cleanup_cron: "0 1 * * *"
   proxy_budget_rescheduler_min_time: 15
   proxy_budget_rescheduler_max_time: 20
+  safeguards_classifier_model: gemini-3.8-flash
 
 litellm_settings:
   drop_params: true
@@ -45,6 +46,9 @@ router_settings:
   cooldown_time: 30
   model_group_alias:
     e2e-alias-rl-alias: e2e-alias-rl-target
+  model_group_affinity_config:
+    e2e-model-launch-affinity:
+      - encrypted_content_affinity
 
 model_list:
   - model_name: gpt-5.5

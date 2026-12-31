@@ -5,6 +5,7 @@ from typing import Final
 
 import pytest
 from e2e_config import PROXY_BASE_URL, REQUEST_TIMEOUT
+from guardrails.guardrails_client import GuardrailsClient
 from llm_translation.sdk_clients import SdkClients
 from proxy_client import ProxyClient
 
@@ -26,3 +27,8 @@ def client(proxy: ProxyClient) -> _Client:
 @pytest.fixture(scope="session")
 def sdk() -> SdkClients:
     return SdkClients(base_url=PROXY_BASE_URL, request_timeout=max(REQUEST_TIMEOUT, HIGH_EFFORT_TURN_TIMEOUT))
+
+
+@pytest.fixture(scope="session")
+def guardrails(proxy: ProxyClient) -> GuardrailsClient:
+    return GuardrailsClient(proxy)
