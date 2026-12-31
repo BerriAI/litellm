@@ -45,7 +45,7 @@ from litellm import (
 from litellm import main as litellm_main
 from litellm.caching.base_cache import BaseCache
 from litellm.caching.caching import Cache
-from litellm.constants import CONTROL_OPTIONS_KEY
+from litellm.constants import AIOHTTP_KEEPALIVE_TIMEOUT, CONTROL_OPTIONS_KEY
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_prompt_management import CustomPromptManagement
 from litellm.integrations.dotprompt.dotprompt_manager import DotpromptManager
@@ -57,6 +57,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.prompt_templates.common_utils import TOOL_RESULT_PDF_DROPPED_NOTE
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.llms.custom_httpx import http_handler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_llm import CustomLLM
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
@@ -18330,7 +18331,7 @@ def test_fal_ai_refuses_streaming_before_any_request_is_sent(monkeypatch: pytest
 
 class _ConnectorThatRefusesEveryRequest(aiohttp.BaseConnector):
     def __init__(self) -> None:
-        super().__init__()
+        super().__init__(keepalive_timeout=AIOHTTP_KEEPALIVE_TIMEOUT)
         self.requests_refused = 0
 
     async def connect(self, req: object, traces: object, timeout: object) -> NoReturn:
@@ -18338,10 +18339,42 @@ class _ConnectorThatRefusesEveryRequest(aiohttp.BaseConnector):
         raise aiohttp.ClientConnectionError("no network in unit tests")
 
 
-async def _requests_sent_on_the_callers_shared_session(monkeypatch: pytest.MonkeyPatch, model: str) -> int:
+async def _requests_sent_on_the_callers_shared_session(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    *,
+    stream: bool = False,
+    embedding: bool = False,
+    client: AsyncHTTPHandler | None = None,
+) -> int:
     connector: Final = _ConnectorThatRefusesEveryRequest()
     monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", litellm.LLMClientCache())
+    api_base: Final = "https://example.invalid"
     async with aiohttp.ClientSession(connector=connector) as shared_session:
+        request_coro: Final = (
+            litellm.aembedding(
+                model=model,
+                input=["hi"],
+                api_key="<API_KEY>",
+                api_base=api_base,
+                shared_session=shared_session,
+                client=client,
+                num_retries=0,
+                **_provider_params(model),
+            )
+            if embedding
+            else litellm.acompletion(
+                model=model,
+                messages=[{"role": "user", "content": "hi"}],
+                api_key="<API_KEY>",
+                api_base=api_base,
+                shared_session=shared_session,
+                client=client,
+                stream=stream,
+                num_retries=0,
+                **_provider_params(model),
+            )
+        )
         with pytest.raises(
             (
                 litellm.APIConnectionError,
@@ -18350,15 +18383,7 @@ async def _requests_sent_on_the_callers_shared_session(monkeypatch: pytest.Monke
                 litellm.ServiceUnavailableError,
             )
         ):
-            await litellm.acompletion(
-                model=model,
-                messages=[{"role": "user", "content": "hi"}],
-                api_key="-".join(["caller", "key"]),
-                api_base="http://192.0.2.1",
-                shared_session=shared_session,
-                num_retries=0,
-                **_provider_params(model),
-            )
+            await request_coro
     return connector.requests_refused
 
 
@@ -18396,6 +18421,44 @@ async def test_async_calls_ignore_the_callers_shared_session_for_providers_that_
     monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:
     assert await _requests_sent_on_the_callers_shared_session(monkeypatch, model) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "embedding", "expected_requests"),
+    [
+        ("hosted_vllm/test-model", False, 1),
+        ("hosted_vllm/test-model", True, 1),
+        ("oci/test-model", False, 0),
+        ("oci/test-model", True, 0),
+    ],
+)
+async def test_streaming_and_embedding_use_the_callers_shared_session_only_for_supported_providers(
+    monkeypatch: pytest.MonkeyPatch, model: str, embedding: bool, expected_requests: int
+) -> None:
+    async with _ConnectorThatRefusesEveryRequest() as fallback:
+        monkeypatch.setattr(http_handler, "TCPConnector", MagicMock(return_value=fallback))
+        requests: Final = await _requests_sent_on_the_callers_shared_session(
+            monkeypatch, model, stream=not embedding, embedding=embedding
+        )
+        assert (requests, fallback.requests_refused) == (expected_requests, 1 - expected_requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("embedding", [False, True], ids=["streaming", "embedding"])
+async def test_streaming_and_embedding_prefer_an_explicit_client_to_a_shared_session(
+    monkeypatch: pytest.MonkeyPatch, embedding: bool
+) -> None:
+    upstream: Final = MagicMock(return_value=httpx.Response(503, json={"error": "request reached the explicit client"}))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        requests: Final = await _requests_sent_on_the_callers_shared_session(
+            monkeypatch,
+            "hosted_vllm/test-model",
+            stream=not embedding,
+            embedding=embedding,
+            client=AsyncHTTPHandler(client=client),
+        )
+    assert (requests, upstream.call_count) == (0, 1)
 
 
 _CHAT_COMPLETION_BODY: Final = {
