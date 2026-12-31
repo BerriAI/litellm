@@ -246,6 +246,30 @@ def test_a_login_for_another_proxy_stored_during_the_browser_wait_is_kept_and_no
     assert f"A login for {other_proxy} was stored while this sign-in waited" in result.stderr
 
 
+def test_a_newer_login_for_the_same_proxy_stored_during_the_browser_wait_is_kept_and_not_revoked(
+    requests_mock: Mocker, secret_vault_factory: type[FakeSecretVault]
+) -> None:
+    revoke: Final = requests_mock.post(f"{BASE_URL}/v1/cli/revoke", status_code=200)
+    vault: Final = secret_vault_factory()
+    route: Final = requests_mock.post(
+        f"{BASE_URL}/key/generate", [{"status_code": 401, "json": REJECTED}, {"status_code": 200, "json": GENERATED}]
+    )
+
+    def explicit_login_for_the_same_proxy() -> None:
+        save_token(pkce_token_record(BASE_URL, _credential("sk-explicit")), vault=vault)
+
+    sign_in: Final = FakeBrowserSignIn(_credential(), meanwhile=explicit_login_for_the_same_proxy)
+
+    result: Final = _lite(["keys", "generate"], vault, sign_in)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == GENERATED
+    assert _bearers(route) == [None, f"Bearer {SIGNED_IN_KEY}"]
+    assert get_stored_api_key(BASE_URL, vault=vault) == "sk-explicit"
+    assert revoke.call_count == 0
+    assert f"A newer login for {BASE_URL} was stored while this sign-in waited" in result.stderr
+
+
 def test_the_browser_sign_in_fails_at_once_on_a_machine_without_a_browser(requests_mock: Mocker) -> None:
     def no_browser(_name: str | None) -> webbrowser.BaseBrowser:
         raise webbrowser.Error("could not locate runnable browser")
@@ -300,6 +324,23 @@ def test_an_ssh_session_without_a_display_never_opens_a_browser_on_the_remote_sc
 
     outcome: Final = PkceBrowserSignIn(
         find_browser=browser_lookup, environ={ssh_variable: "203.0.113.7 52144 10.0.0.5 22"}
+    ).unavailable_because()
+
+    assert outcome == PkceFailure(
+        "this is an SSH session without a display, so a browser would open where you cannot see it"
+    )
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize("browser", ["", os.pathsep])
+def test_an_empty_browser_list_still_gets_the_ssh_check_in_a_session_without_a_display(
+    requests_mock: Mocker, browser: str
+) -> None:
+    def browser_lookup(_name: str | None) -> webbrowser.BaseBrowser:
+        raise AssertionError("looked for a browser in an SSH session without a display")
+
+    outcome: Final = PkceBrowserSignIn(
+        find_browser=browser_lookup, environ={"SSH_CONNECTION": "203.0.113.7 52144 10.0.0.5 22", "BROWSER": browser}
     ).unavailable_because()
 
     assert outcome == PkceFailure(
@@ -587,6 +628,69 @@ def test_a_401_partway_through_models_import_stops_without_signing_in_or_adding_
     assert "rejected the API key after 1 of 2 models were sent" in result.stderr
     assert sign_in.calls == []
     assert [request.json()["model_name"] for request in route.request_history] == ["gpt-5.4-mini", "gpt-5.4"]
+
+
+def test_models_import_still_signs_in_when_its_401_follows_a_model_the_proxy_refused(
+    requests_mock: Mocker, secret_vault_factory: type[FakeSecretVault], tmp_path: Path
+) -> None:
+    models_file: Final = tmp_path / "models.yaml"
+    models_file.write_text(
+        "model_list:\n"
+        "  - model_name: gpt-5.4-mini\n    litellm_params:\n      model: openai/gpt-5.4-mini\n"
+        "  - model_name: gpt-5.4\n    litellm_params:\n      model: openai/gpt-5.4\n"
+    )
+    route: Final = requests_mock.post(
+        f"{BASE_URL}/model/new",
+        [
+            {"status_code": 400, "json": {"error": {"message": "invalid model params"}}},
+            {"status_code": 401, "json": REJECTED},
+            {"status_code": 200, "json": {}},
+            {"status_code": 200, "json": {}},
+        ],
+    )
+    sign_in: Final = FakeBrowserSignIn(_credential())
+
+    result: Final = _lite(["models", "import", str(models_file)], secret_vault_factory(), sign_in)
+
+    assert result.exit_code == 0, result.output
+    assert sign_in.calls == [BASE_URL]
+    assert [request.json()["model_name"] for request in route.request_history] == [
+        "gpt-5.4-mini",
+        "gpt-5.4",
+        "gpt-5.4-mini",
+        "gpt-5.4",
+    ]
+    assert _bearers(route) == [None, None, f"Bearer {SIGNED_IN_KEY}", f"Bearer {SIGNED_IN_KEY}"]
+
+
+def test_credentials_connect_claude_code_signs_in_on_a_401_and_finishes_the_connection(
+    requests_mock: Mocker, secret_vault_factory: type[FakeSecretVault], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.client.cli.commands import claude_connection
+
+    status: Final = json.dumps(
+        {
+            "loggedIn": True,
+            "authMethod": "claude.ai",
+            "apiProvider": "firstParty",
+            "email": "owner@example.com",
+            "orgId": "personal",
+            "subscriptionType": "max",
+        }
+    ).encode()
+    monkeypatch.setattr(claude_connection, "_invoke", lambda _args, _prompt="": status)
+    route: Final = requests_mock.post(
+        f"{BASE_URL}/credentials/team%2Fcopilot/user_connection/claude_code",
+        [{"status_code": 401, "json": REJECTED}, {"status_code": 200, "json": {"connected": True}}],
+    )
+    sign_in: Final = FakeBrowserSignIn(_credential())
+
+    result: Final = _lite(["credentials", "connect", "--claude-code", "team/copilot"], secret_vault_factory(), sign_in)
+
+    assert result.exit_code == 0, result.output
+    assert sign_in.calls == [BASE_URL]
+    assert _bearers(route) == [None, f"Bearer {SIGNED_IN_KEY}"]
+    assert "Connected owner@example.com to team/copilot" in result.stdout
 
 
 def test_a_401_from_the_keys_import_source_never_signs_in_to_the_destination(

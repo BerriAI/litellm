@@ -78,12 +78,21 @@ def _account() -> _Account:
 
 
 def _verify(
-    client: CredentialsManagementClient, name: str, action: Literal["connect", "check"], account: _Account
+    client: CredentialsManagementClient,
+    name: str,
+    action: Literal["connect", "check"],
+    account: _Account,
+    *,
+    unauthorized_signs_in: bool = False,
 ) -> None:
     try:
         body: Final = ClaudeCodeConnectionRequest(action=action, account_hash=account.fingerprint())
         connected: Final = client.claude_code_connection(name, body)
-    except (UnauthorizedError, requests.RequestException, ValidationError):
+    except UnauthorizedError:
+        if unauthorized_signs_in:
+            raise
+        raise click.ClickException("Could not verify your Claude Code connection with LiteLLM.") from None
+    except (requests.RequestException, ValidationError):
         raise click.ClickException("Could not verify your Claude Code connection with LiteLLM.") from None
     if not connected:
         raise click.ClickException("No matching connection for this user, Claude account, and organization.")
@@ -91,7 +100,7 @@ def _verify(
 
 def connect_claude_code(client: CredentialsManagementClient, name: str) -> None:
     account: Final = _account()
-    _verify(client, name, "connect", account)
+    _verify(client, name, "connect", account, unauthorized_signs_in=True)
     click.echo(f"Connected {account.email} to {name}. Claude Code keeps the login on this device.")
 
 

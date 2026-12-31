@@ -563,6 +563,7 @@ def import_models(
     """Import models from a YAML file and add them to the proxy."""
     provider_counts: Final[dict[str, int]] = defaultdict(int)
     added_models: Final[list[ModelYamlInfo]] = []
+    sent_models: Final[list[ModelYamlInfo]] = []
     filtered_model_list: Final = _get_filtered_model_list(
         model_list, only_models_matching_regex, only_access_groups_matching_regex
     )
@@ -580,14 +581,16 @@ def import_models(
                     model_info=model_info_obj.model_info,
                 )
             except UnauthorizedError as error:
-                if added_models:
+                if sent_models:
                     raise click.ClickException(
-                        f"The proxy rejected the API key after {len(added_models)} of {len(filtered_model_list)} "
+                        f"The proxy rejected the API key after {len(sent_models)} of {len(filtered_model_list)} "
                         "models were sent, so the import stopped there."
                     ) from error
                 raise
             except Exception:
                 pass  # For summary, ignore errors
+            else:
+                sent_models.append(model_info_obj)
         added_models.append(model_info_obj)
         provider_counts[model_info_obj.provider] += 1
 

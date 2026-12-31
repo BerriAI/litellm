@@ -114,7 +114,7 @@ class PkceBrowserSignIn:
     def unavailable_because(self) -> PkceFailure | None:
         if _runs_in_ci(self.environ):
             return PkceFailure("the CI environment variable is set, so lite does not open a browser")
-        if "BROWSER" not in self.environ and _ssh_session_without_a_display(self.environ):
+        if not _listed_browsers(self.environ) and _ssh_session_without_a_display(self.environ):
             return PkceFailure(
                 "this is an SSH session without a display, so a browser would open where you cannot see it"
             )
@@ -204,15 +204,6 @@ def _newer_stored_key(ctx: click.Context, base_url: str, rejected_key: str | Non
     return None if expired else login.key
 
 
-def _attempt_with_newer_stored_key(
-    run: Callable[[click.Context], object], ctx: click.Context, base_url: str, rejected_key: str | None
-) -> _Completed | _Unauthorized | None:
-    stored_key: Final = _newer_stored_key(ctx, base_url, rejected_key)
-    if stored_key is None:
-        return None
-    return _attempt_with_key(run, ctx, stored_key)
-
-
 def _displayable(text: str) -> str:
     normalized: Final = text.replace("\r\n", "\n").strip()
     return "" if _UNPRINTABLE_CHARACTERS.search(normalized) else redact_string(normalized)
@@ -239,7 +230,7 @@ def _sign_in_failure(base_url: str, failure: PkceFailure) -> str:
     )
 
 
-def _sign_in(ctx: click.Context, base_url: str, sign_in: BrowserSignIn) -> str:
+def _sign_in(ctx: click.Context, base_url: str, sign_in: BrowserSignIn, rejected_key: str | None) -> str:
     _echo_to_stderr(f"The proxy at {base_url} needs a sign-in.")
     credential: Final = sign_in(base_url, _echo_to_stderr)
     if isinstance(credential, PkceFailure):
@@ -248,6 +239,12 @@ def _sign_in(ctx: click.Context, base_url: str, sign_in: BrowserSignIn) -> str:
     if other_proxy is not None:
         _echo_to_stderr(
             f"A login for {other_proxy} was stored while this sign-in waited, so lite kept it "
+            f"and used this sign-in for `{ctx.command_path}` only."
+        )
+        return credential.access_token
+    if _newer_stored_key(ctx, base_url, rejected_key) is not None:
+        _echo_to_stderr(
+            f"A newer login for {base_url} was stored while this sign-in waited, so lite kept it "
             f"and used this sign-in for `{ctx.command_path}` only."
         )
         return credential.access_token
@@ -356,7 +353,8 @@ def _rerun_once_signed_in(
     rejected_key: str | None,
     waited_for_another_sign_in: bool,
 ) -> object:
-    retried: Final = _attempt_with_newer_stored_key(run, ctx, base_url, rejected_key)
+    stored_key: Final = _newer_stored_key(ctx, base_url, rejected_key)
+    retried: Final = None if stored_key is None else _attempt_with_key(run, ctx, stored_key)
     if isinstance(retried, _Completed):
         return retried.value
     other_proxy: Final = _login_for_another_proxy(ctx, base_url)
@@ -372,7 +370,7 @@ def _rerun_once_signed_in(
             f"and the proxy at {base_url} still refuses `{ctx.command_path}`, so lite did not open a second one. "
             "Run the command again to sign in."
         )
-    match _attempt_with_key(run, ctx, _sign_in(ctx, base_url, sign_in)):
+    match _attempt_with_key(run, ctx, _sign_in(ctx, base_url, sign_in, stored_key or rejected_key)):
         case _Completed(value=value):
             return value
         case _Unauthorized(error=error):
