@@ -168,14 +168,22 @@ def _pinned_meter(
     inherited: Final = tuple(
         cell for cell in cells if _quoted_rate(billed[cell], cache_read) == _quoted_rate(own_marked[cell], cache_read)
     )
-    if not any(_above(_quoted_rate(billed[cell], cache_read), billed[cell].input) for cell in inherited):
+    fresh: Final = {
+        cell: _quoted_fresh_rate(rates, f"{cache_read}{cell[0]}{cell[1]}", billed[cell]) for cell in inherited
+    }
+    if not any(_above(_quoted_rate(billed[cell], cache_read), fresh[cell]) for cell in inherited):
         return {}
     return {
-        f"{cache_read}{band}{tier}": _capped_rate(
-            _quoted_rate(billed[(band, tier)], cache_read), billed[(band, tier)].input
-        )
+        f"{cache_read}{band}{tier}": _capped_rate(_quoted_rate(billed[(band, tier)], cache_read), fresh[(band, tier)])
         for band, tier in inherited
     }
+
+
+def _quoted_fresh_rate(rates: Mapping[str, object], cache_read_field: str, quote: RustQuote) -> float:
+    """The fresh rate ``quote`` bills beside ``cache_read_field``, or the negative rate ``rates`` sets there, which the
+    biller quotes as unpriced, so a negative price leaves the cached rate as it is on every surface"""
+    row_rate: Final = _fresh_rate(rates, _rate_value(rates.get(_INPUT_RATE)) or 0.0, cache_read_field)
+    return row_rate if row_rate is not None and row_rate < 0 else quote.input
 
 
 def _lowers(field: str, value: object, rates: Mapping[str, object], flat_input: float) -> bool:

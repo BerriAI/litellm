@@ -45,6 +45,7 @@ from litellm.constants import (
     LITELLM_PROXY_ADMIN_NAME,
     TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS,
 )
+from litellm.cost.shared.inherited_cache_reads import is_cache_read_rate
 from litellm.cost.shared.model_resolution import provider_base_model_key
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
@@ -1353,6 +1354,7 @@ async def _raise_if_team_update_leaves_projects_short(
 
 
 _PTU_PRICED_PAIR: Final = frozenset({"ptu_count", "cost_per_ptu_per_hour"})
+_OFF_PEAK_PRICING: Final = "off_peak_pricing"
 
 
 def _explicitly_cleared_ptu_fields(model_info: ModelInfo | None) -> frozenset[str]:
@@ -1630,12 +1632,35 @@ def _prices_typed_on_model_info(
 
 def _billed_derived_prices(db_model: Deployment) -> Mapping[str, object]:
     """The prices the deployment bills now that the server derives, which ``/model/info`` shows, such as a cache read
-    price lowered to the deployment's own input price or a batch price halved from it, so a value equal to one is a
-    display value sent back, not a price anyone typed"""
+    price lowered to the deployment's own input price, real-time or batch, so a value equal to one is a display value
+    sent back, not a price anyone typed"""
     billed: Final = as_str_mapping(published_model_cost().get(str(db_model.model_info.id)))
     if billed is None:
         return MappingProxyType({})
     return MappingProxyType({field: value for field, value in billed.items() if is_server_derived_pricing_key(field)})
+
+
+def _without_derived_window_prices(
+    incoming_model_info: Mapping[str, object], stored_model_info: Mapping[str, object], db_model: Deployment
+) -> Mapping[str, object]:
+    """``incoming_model_info`` without the cache read prices the server adds to the deployment's off-peak window, which
+    ``/model/info`` shows inside it, so a window sent back as shown keeps only the prices the deployment set"""
+    window: Final = as_str_mapping(incoming_model_info.get(_OFF_PEAK_PRICING))
+    billed_row: Final = as_str_mapping(published_model_cost().get(str(db_model.model_info.id)))
+    billed_window: Final = None if billed_row is None else as_str_mapping(billed_row.get(_OFF_PEAK_PRICING))
+    if window is None or billed_window is None:
+        return incoming_model_info
+    stored_window: Final = as_str_mapping(stored_model_info.get(_OFF_PEAK_PRICING)) or MappingProxyType({})
+    return MappingProxyType(
+        {
+            **incoming_model_info,
+            _OFF_PEAK_PRICING: {
+                field: value
+                for field, value in window.items()
+                if field in stored_window or not is_cache_read_rate(field) or billed_window.get(field) != value
+            },
+        }
+    )
 
 
 def _loaded_catalog_entry(
@@ -1697,7 +1722,15 @@ def update_db_model(
         echoed_fields: Final = echoed_cost_map_fields(incoming_model_info, *cost_map_entries)
         stored_model_info_fields: Final[Mapping[str, object]] = without_server_derived_pricing(incoming_model_info)
         merged_model_info.update(
-            MappingProxyType(dict((k, v) for k, v in stored_model_info_fields.items() if k not in echoed_fields))
+            MappingProxyType(
+                {
+                    k: v
+                    for k, v in _without_derived_window_prices(
+                        stored_model_info_fields, stored_model_info, db_model
+                    ).items()
+                    if k not in echoed_fields
+                }
+            )
         )
         for k in echoed_fields:
             if k in merged_model_info and merged_model_info[k] != incoming_model_info[k]:
