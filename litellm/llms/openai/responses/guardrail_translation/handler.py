@@ -85,11 +85,13 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
     StreamTransformSink,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
+    IncompleteTextPosition,
     blocked_responses_stream_usage,
     effective_scan_only_tool_results_for_guardrail,
     effective_scan_tool_calls_as_text_for_guardrail,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
+    incomplete_texts,
     list_field,
     merge_guardrailed_scoped_messages,
     role_out_of_guardrail_scope,
@@ -101,6 +103,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     tool_calls_in_guardrail_scope,
     unappliable_request_rewrite,
     with_web_search_call_arguments,
+    write_incomplete_text,
 )
 from litellm.llms.openai.responses.guardrail_translation.tool_merge import (
     append_returned_tools,
@@ -205,7 +208,8 @@ _AnswerPosition: TypeAlias = _MessageContentPosition | _CompactionSummaryPositio
 _ReasoningPosition: TypeAlias = _ReasoningSummaryPosition | _ReasoningContentPosition | _ThinkingBlockPosition
 _OutputItemPosition: TypeAlias = _AnswerPosition | _ReasoningPosition
 _ReasoningTextPosition: TypeAlias = _ReasoningPosition | _ProviderThinkingBlockPosition
-_OutputPosition: TypeAlias = _OutputItemPosition | _ProviderThinkingBlockPosition
+_ProviderFieldPosition: TypeAlias = _ProviderThinkingBlockPosition | IncompleteTextPosition
+_OutputPosition: TypeAlias = _OutputItemPosition | _ProviderFieldPosition
 _REASONING_POSITION_TYPES: Final = (_ReasoningSummaryPosition, _ReasoningContentPosition, _ThinkingBlockPosition)
 
 
@@ -2111,6 +2115,10 @@ class OpenAIResponsesHandler(BaseTranslation):
                 tool_calls_to_check=tool_calls_to_check,
             )
 
+        cut_off_texts: Final = incomplete_texts(stream_item_field(response, "provider_specific_fields"))
+        texts_to_check.extend(text for _, text in cut_off_texts)
+        task_mappings.extend(position for position, _ in cut_off_texts)
+
         reasoning_texts: Final = _response_reasoning_texts(response)
         reasoning_in_answer_call: Final = guardrail_to_apply.scans_all_response_texts_in_one_call()
         if reasoning_in_answer_call:
@@ -2491,7 +2499,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             {
                 position: rewritten
                 for position, rewritten in rewrites_by_position.items()
-                if not isinstance(position, _ProviderThinkingBlockPosition)
+                if not isinstance(position, _ProviderFieldPosition)
             }
         )
         if item_rewrites:
@@ -3140,6 +3148,12 @@ class OpenAIResponsesHandler(BaseTranslation):
             if isinstance(position, _ProviderThinkingBlockPosition):
                 self._write_event_field(
                     _provider_thinking_blocks(response)[position.block_index], "thinking", guardrail_response
+                )
+                continue
+
+            if isinstance(position, IncompleteTextPosition):
+                write_incomplete_text(
+                    stream_item_field(response, "provider_specific_fields"), position, guardrail_response
                 )
                 continue
 

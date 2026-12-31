@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType
 from typing import (
@@ -278,6 +279,28 @@ def stream_item_fingerprint(item: object) -> str:
 def stream_item_items(item: object, field: str) -> tuple[object, ...]:
     value: Final = stream_item_field(item, field)
     return tuple(value) if isinstance(value, (list, tuple)) else ()
+
+
+@dataclass(frozen=True, slots=True)
+class IncompleteTextPosition:
+    block_index: int
+
+
+def incomplete_texts(holder: object) -> tuple[tuple[IncompleteTextPosition, str], ...]:
+    return tuple(
+        (IncompleteTextPosition(block_index), text)
+        for block_index, block in enumerate(stream_item_items(holder, "incomplete_content"))
+        if (fields := _dict_or_none(block)) is not None
+        and fields.get("type") == "incomplete_text"
+        and isinstance(text := fields.get("text"), str)
+        and text
+    )
+
+
+def write_incomplete_text(holder: object, position: IncompleteTextPosition, text: str) -> None:
+    block: Final = stream_item_items(holder, "incomplete_content")[position.block_index]
+    if isinstance(block, dict):
+        block["text"] = text
 
 
 def blocked_chat_stream_usage(original_response: object) -> tuple[int, int]:

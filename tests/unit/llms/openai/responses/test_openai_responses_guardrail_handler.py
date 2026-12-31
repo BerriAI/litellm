@@ -6958,6 +6958,54 @@ async def _deliver(events: list, guardrail: CustomGuardrail | None = None) -> li
     )
 
 
+def _paused_claude_response(*output: object) -> ResponsesAPIResponse:
+    response: Final = _response(*output)
+    response.provider_specific_fields = {
+        "stop_reason": "max_tokens",
+        "incomplete_content": [{"type": "incomplete_text", "text": "then a persimmon and", "citations": None}],
+    }
+    return response
+
+
+class TestIncompleteContentReachesOutputGuardrails:
+    @pytest.mark.asyncio
+    async def test_cut_off_text_is_scanned_and_masked_when_no_block_finished(self) -> None:
+        response: Final = _paused_claude_response()
+        guardrail: Final = PersimmonTextMaskingGuardrail()
+
+        await OpenAIResponsesHandler().process_output_response(response, guardrail)
+
+        assert guardrail.scanned_texts == ["then a persimmon and"]
+        assert response.provider_specific_fields["incomplete_content"] == [
+            {"type": "incomplete_text", "text": "then a [MASKED] and", "citations": None}
+        ]
+
+    @pytest.mark.asyncio
+    async def test_finished_and_cut_off_text_are_each_masked_in_their_own_place(self) -> None:
+        response: Final = _paused_claude_response(_message_item("first a persimmon"))
+
+        await OpenAIResponsesHandler().process_output_response(response, PersimmonTextMaskingGuardrail())
+
+        assert response.output[0].content[0].text == "first a [MASKED]"
+        assert response.provider_specific_fields["incomplete_content"] == [
+            {"type": "incomplete_text", "text": "then a [MASKED] and", "citations": None}
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_blocking_guardrail_blocks_on_cut_off_text_when_no_block_finished(self) -> None:
+        content_filter: Final = ContentFilterGuardrail(
+            guardrail_name="block-persimmon",
+            blocked_words=[BlockedWord(keyword="persimmon", action=ContentFilterAction.BLOCK)],
+        )
+
+        with pytest.raises(HTTPException) as blocked:
+            await OpenAIResponsesHandler().process_output_response(
+                _paused_claude_response(), content_filter, request_data={}
+            )
+
+        assert blocked.value.status_code == 400
+
+
 class TestReasoningOutputReachesOutputGuardrails:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

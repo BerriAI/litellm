@@ -3211,6 +3211,87 @@ class TestJsonModePreambleText:
         assert chunk.choices[0].delta.provider_specific_fields == {"json_mode_preamble_text": "write to <EMAIL>"}
 
 
+class _RecordingEmailMaskingGuardrail(_EmailMaskingGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="mask")
+        self.seen_texts: Final[list[str]] = []
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Optional[Any] = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.seen_texts.extend(inputs.get("texts", []))
+        return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+
+
+class TestIncompleteContentText:
+    @staticmethod
+    def _paused_response(content: str | None) -> ModelResponse:
+        return ModelResponse(
+            id="chatcmpl-paused",
+            created=1,
+            model="claude-opus-5-6",
+            object="chat.completion",
+            choices=[
+                Choices(
+                    index=0,
+                    finish_reason="length",
+                    message=Message(
+                        role="assistant",
+                        content=content,
+                        provider_specific_fields={
+                            "stop_reason": "max_tokens",
+                            "incomplete_content": [
+                                {"type": "incomplete_text", "text": "Mail alice@example.com and", "citations": None}
+                            ],
+                        },
+                    ),
+                )
+            ],
+        )
+
+    @staticmethod
+    def _cut_off_blocks(response: ModelResponse) -> object:
+        return (response.choices[0].message.provider_specific_fields or {}).get("incomplete_content")
+
+    @pytest.mark.asyncio
+    async def test_a_masking_guardrail_scans_and_masks_cut_off_text_when_no_block_finished(self) -> None:
+        response: Final = self._paused_response(content=None)
+        guardrail: Final = _RecordingEmailMaskingGuardrail()
+
+        await OpenAIChatCompletionsHandler().process_output_response(response=response, guardrail_to_apply=guardrail)
+
+        assert guardrail.seen_texts == ["Mail alice@example.com and"]
+        assert response.choices[0].message.content is None
+        assert self._cut_off_blocks(response) == [
+            {"type": "incomplete_text", "text": "Mail <EMAIL> and", "citations": None}
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_masking_guardrail_masks_finished_and_cut_off_text_each_in_its_own_place(self) -> None:
+        response: Final = self._paused_response(content="Write to alice@example.com first.")
+
+        await OpenAIChatCompletionsHandler().process_output_response(
+            response=response, guardrail_to_apply=_EmailMaskingGuardrail(guardrail_name="mask")
+        )
+
+        assert response.choices[0].message.content == "Write to <EMAIL> first."
+        assert self._cut_off_blocks(response) == [
+            {"type": "incomplete_text", "text": "Mail <EMAIL> and", "citations": None}
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_blocking_guardrail_blocks_on_cut_off_text_when_no_block_finished(self) -> None:
+        with pytest.raises(HTTPException):
+            await OpenAIChatCompletionsHandler().process_output_response(
+                response=self._paused_response(content=None),
+                guardrail_to_apply=_EmailBlockingGuardrail(guardrail_name="block"),
+            )
+
+
 class _FirstTextOnlyGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,
