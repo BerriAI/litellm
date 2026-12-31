@@ -16,7 +16,6 @@ from litellm.litellm_core_utils.routing_common_utils import ROUTER_ONLY_CALL_KWA
 from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.router_attempt import ROUTING_KEYS
 from litellm.types.decisions import (
-    MAX_DECISION_QUESTIONS,
     OpenAIDecisionQuestion,
     OpenAIDecisionRequest,
     OpenAIDecisionRequestBody,
@@ -74,7 +73,7 @@ _EXTRA_BODY_ADAPTER: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapt
     Mapping[str, object] | None, config=ConfigDict(title="extra_body")
 )
 _TRANSLATABLE_QUESTIONS_ADAPTER: Final[TypeAdapter[tuple[OpenAIDecisionQuestion, ...]]] = TypeAdapter(
-    Annotated[tuple[OpenAIDecisionQuestion, ...], Field(min_length=1, max_length=MAX_DECISION_QUESTIONS)]
+    Annotated[tuple[OpenAIDecisionQuestion, ...], Field(min_length=1)]
 )
 
 

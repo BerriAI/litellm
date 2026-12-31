@@ -24,7 +24,6 @@ from litellm.types.llms.base import LiteLLMPydanticObjectBase, StrAsGiven
 
 DecisionsJSON: TypeAlias = str | Mapping[str, object] | Sequence[object]
 NoulCriteria: TypeAlias = Mapping[Literal["true", "false"], DecisionsJSON | None]
-MAX_DECISION_QUESTIONS: Final = 128
 QUESTION_OPTION_LIST_FIELDS: Final = ("choices", "levels")
 MAX_ASSET_REFERENCE_BYTES: Final = 1024
 
@@ -720,7 +719,6 @@ class OpenAIDecisionRequestBody(DecisionsMediaBody):
         Sequence[OpenAIDecisionQuestion],
         Field(
             min_length=1,
-            max_length=MAX_DECISION_QUESTIONS,
             description="Predicate, choice and score questions. Answers come back in the same order",
         ),
     ]
@@ -745,7 +743,7 @@ class OpenAIDecisionRequest(OpenAIDecisionRequestBody):
             min_length=1,
             description=(
                 "Questions, answered in the same order. OpenAI and Azure models also take question types and fields "
-                f"that are not listed here. Other providers take up to {MAX_DECISION_QUESTIONS} of the listed questions"
+                "that are not listed here"
             ),
         ),
     ]

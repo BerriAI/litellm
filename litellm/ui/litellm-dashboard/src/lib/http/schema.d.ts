@@ -69633,7 +69633,7 @@ export interface operations {
                     }) | null;
                     /**
                      * Questions
-                     * @description Questions, answered in the same order. OpenAI and Azure models also take question types and fields that are not listed here. Other providers take up to 128 of the listed questions
+                     * @description Questions, answered in the same order. OpenAI and Azure models also take question types and fields that are not listed here
                      */
                     questions: (({
                         /**
@@ -95716,7 +95716,7 @@ export interface operations {
                     }) | null;
                     /**
                      * Questions
-                     * @description Questions, answered in the same order. OpenAI and Azure models also take question types and fields that are not listed here. Other providers take up to 128 of the listed questions
+                     * @description Questions, answered in the same order. OpenAI and Azure models also take question types and fields that are not listed here
                      */
                     questions: (({
                         /**

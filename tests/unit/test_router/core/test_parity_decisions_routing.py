@@ -377,9 +377,8 @@ _FUTURE_INSTRUCTION: Final = {"type": "input_future", "value": 1}
         [{**_IS_IT, "rubric": "strict"}],
         [{**_IS_IT, "instructions": [_TEXT_INSTRUCTION, _RECEIPT]}],
         [{**_IS_IT, "instructions": [_TEXT_INSTRUCTION, _FUTURE_INSTRUCTION]}],
-        [{**_IS_IT, "name": f"question_{number}"} for number in range(129)],
     ],
-    ids=["unknown_type", "unknown_field", "instruction_image", "instruction_unknown_type", "129_questions"],
+    ids=["unknown_type", "unknown_field", "instruction_image", "instruction_unknown_type"],
 )
 @pytest.mark.parametrize("op", ["adecisions", "decisions"])
 def test_questions_only_openai_takes_skip_the_deployment_that_translates_them(
