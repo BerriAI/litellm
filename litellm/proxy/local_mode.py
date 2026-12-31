@@ -26,7 +26,6 @@ LOCAL_MODE_ENV_VAR: Final = "LITELLM_LOCAL_MODE"
 LOCAL_STATE_DIR_ENV_VAR: Final = "LITELLM_LOCAL_STATE_DIR"
 DEFAULT_LOCAL_HOST: Final = "127.0.0.1"
 DEFAULT_OLLAMA_API_BASE: Final = "http://127.0.0.1:11434"
-LOCAL_PLACEHOLDER_API_KEY: Final = "litellm-local"
 LOCAL_MODE_IGNORED_DB_ENV_VARS: Final[tuple[str, ...]] = (
     "DATABASE_URL",
     "DIRECT_URL",
@@ -100,12 +99,6 @@ class LocalDiscoveryResult:
     @property
     def is_empty(self) -> bool:
         return not self.providers and not self.ollama_models
-
-    @property
-    def route_labels(self) -> tuple[str, ...]:
-        provider_routes: Final = tuple(f"{item.spec.wildcard_prefix}/*" for item in self.providers)
-        ollama_routes: Final = tuple(f"ollama/{model}" for model in self.ollama_models)
-        return (*provider_routes, *ollama_routes)
 
 
 LOCAL_PROVIDERS: Final[tuple[LocalProviderSpec, ...]] = (

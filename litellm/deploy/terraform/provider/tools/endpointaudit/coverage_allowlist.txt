@@ -152,6 +152,7 @@ POST /cache/settings                              # known gap: cache settings re
 GET /coordination_redis/settings                  # known gap: coordination redis settings resource
 POST /coordination_redis/settings                 # known gap: coordination redis settings resource
 GET /router/settings                              # known gap: router settings data source
+PATCH /router/settings                            # known gap: router settings resource
 GET /router/fields                                # known gap: router settings data source
 GET /config/block_requests_for_models_without_pricing   # known gap: proxy config resource
 PATCH /config/block_requests_for_models_without_pricing # known gap: proxy config resource

@@ -13,6 +13,7 @@ from pydantic import TypeAdapter, ValidationError
 import litellm
 from litellm._logging import (
     _ENABLE_SECRET_REDACTION,
+    redact_aws_sigv4_echoes,
     redact_internal_details_from_client_fields,
     redact_internal_details_from_client_message,
     redact_internal_details_from_client_value,
@@ -366,11 +367,9 @@ def _image_moderation_blocked(
     return error is not None and error.get("code") == "moderation_blocked"
 
 
-def _litellm_proxy_response(
-    original_exception: _ProviderHTTPException, custom_llm_provider: str
-) -> httpx.Response | None:
+def _response_with_carried_headers(original_exception: _ProviderHTTPException) -> httpx.Response | None:
     response: Final = getattr(original_exception, "response", None)
-    if custom_llm_provider != "litellm_proxy" or not isinstance(response, httpx.Response) or response.headers:
+    if not isinstance(response, httpx.Response) or response.headers:
         return response
     headers: Final = getattr(original_exception, "headers", None)
     if not isinstance(headers, Mapping) or not headers:
@@ -381,6 +380,14 @@ def _litellm_proxy_response(
     )
     with_body.headers = httpx.Headers([(str(k), str(v)) for k, v in pairs])
     return with_body
+
+
+def _litellm_proxy_response(
+    original_exception: _ProviderHTTPException, custom_llm_provider: str
+) -> httpx.Response | None:
+    if custom_llm_provider != "litellm_proxy":
+        return getattr(original_exception, "response", None)
+    return _response_with_carried_headers(original_exception)
 
 
 def _without_credentials(response: httpx.Response | None) -> httpx.Response | None:
@@ -911,6 +918,7 @@ def _map_anthropic_exception(
                 message=f"AnthropicException - {error_str}",
                 llm_provider="anthropic",
                 model=model,
+                response=_response_with_carried_headers(original_exception),
             )
         elif original_exception.status_code == 500 or original_exception.status_code == 529:
             raise litellm.InternalServerError(
@@ -3327,7 +3335,7 @@ def exception_type(
             else:
                 raise APIConnectionError(
                     message=(
-                        f"{original_exception}\n{redact_string(traceback.format_exc())}"
+                        f"{redact_aws_sigv4_echoes(f'{original_exception}')}\n{redact_string(traceback.format_exc())}"
                         + (
                             "\n"
                             + bug_report_notice(
@@ -3375,7 +3383,7 @@ def exception_type(
                     _attach_provider_origin_status(e, mappable_exception)
                     raise e  # it's already mapped
             raised_exc: Final = APIConnectionError(
-                message=f"{original_exception}\n{redact_string(traceback.format_exc())}",
+                message=f"{redact_aws_sigv4_echoes(f'{original_exception}')}\n{redact_string(traceback.format_exc())}",
                 llm_provider="",
                 model="",
             )

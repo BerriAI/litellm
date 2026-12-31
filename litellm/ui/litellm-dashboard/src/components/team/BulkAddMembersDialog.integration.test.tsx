@@ -139,4 +139,23 @@ describe("BulkAddMembersDialog", () => {
       screen.getByText("At most 500 members can be added at once. Split the list and add it in parts."),
     ).toBeInTheDocument();
   });
+
+  it("resets form inputs and submission results when dismissed through the dialog close button", async () => {
+    POST.mockResolvedValue({
+      data: { team_id: "team-1", updated_users: [{ user_id: "u1", user_email: "ada@uni.edu" }] },
+    });
+    const user = userEvent.setup();
+    renderDialog();
+
+    pasteEmails("ada@uni.edu");
+    fireEvent.change(screen.getByLabelText("Member budget (USD)"), { target: { value: "12" } });
+    await user.click(screen.getByRole("button", { name: "Add 1 member" }));
+    expect(await screen.findByText("1 added, 0 already a member")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Close", hidden: false }));
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(screen.getByLabelText("Email addresses")).toHaveValue("");
+    expect(screen.getByLabelText("Member budget (USD)")).toHaveValue("");
+  });
 });
