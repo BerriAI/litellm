@@ -8438,7 +8438,7 @@ def test_transform_request_keeps_unmarked_system_messages_in_input_order(
     [{}, {"extra_body": {"prompt_cache_options": {"mode": "explicit"}}}],
     ids=("default-mode", "explicit-mode"),
 )
-def test_transform_request_leaves_cache_control_off_the_wire_for_bedrock_mantle(
+def test_transform_request_turns_cache_control_into_a_breakpoint_for_bedrock_mantle(
     monkeypatch: pytest.MonkeyPatch, optional_params: dict[str, object]
 ) -> None:
     monkeypatch.setitem(litellm.model_cost, "bedrock_mantle/openai.gpt-5.6-sol", _MANTLE_GPT_ROW)
@@ -8452,6 +8452,37 @@ def test_transform_request_leaves_cache_control_off_the_wire_for_bedrock_mantle(
     )
 
     assert "instructions" not in request
+    assert request["input"] == [
+        {
+            "type": "message",
+            "role": "system",
+            "content": [
+                {"type": "input_text", "text": "Stable prefix", "prompt_cache_breakpoint": _EXPLICIT_BREAKPOINT}
+            ],
+        },
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "hi", "prompt_cache_breakpoint": _EXPLICIT_BREAKPOINT}],
+        },
+    ]
+
+
+def test_transform_request_leaves_cache_control_off_the_wire_for_a_bedrock_mantle_row_without_the_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "bedrock_mantle/gpt-6-luna",
+        {**_MANTLE_GPT_ROW, "supports_prompt_cache_breakpoint": False},
+    )
+    messages: Final = [
+        {"role": "system", "content": "Stable prefix", "cache_control": _CACHE_CONTROL},
+        {"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": _CACHE_CONTROL}]},
+    ]
+
+    request: Final = _bridged_transform_request("gpt-6-luna", messages, {"custom_llm_provider": "bedrock_mantle"}, {})
+
     assert request["input"] == [
         _system_input_item("Stable prefix"),
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
