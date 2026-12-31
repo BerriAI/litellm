@@ -2822,11 +2822,12 @@ async def _team_model_adds_public_name(
     public_name: str,
     prisma_client: PrismaClient,
     model_id: str | None,
-) -> bool:
+) -> bool | None:
     """Whether a team model with this public name is what grants the team that name.
 
-    False only when the name is already on the team's list and no other team model that added it backs it there,
-    so the grant came from a proxy admin and outlives the team model.
+    True when the name is not on the team's list yet or a team model that added it backs it there. None when a team
+    model saved before this record existed backs it, since that model may have added it. Otherwise False: the grant
+    came from a proxy admin and outlives the team model.
     """
     if team_models is None or public_name not in team_models:
         return True
@@ -2834,12 +2835,13 @@ async def _team_model_adds_public_name(
         team_id, prisma_client, table=_writer_proxy_model_table(prisma_client)
     )
     sibling_infos: Final = tuple(model_info_as_mapping(row.model_info) for row in siblings if row.model_id != model_id)
-    return any(
-        info is not None
-        and info.get("team_public_model_name") == public_name
-        and info.get("team_model_added_public_name") is True
-        for info in sibling_infos
+    named_infos: Final = tuple(
+        info for info in sibling_infos if info is not None and info.get("team_public_model_name") == public_name
     )
+    recorded: Final = tuple(info.get("team_model_added_public_name") for info in named_infos)
+    if any(flag is True for flag in recorded):
+        return True
+    return None if any(not isinstance(flag, bool) for flag in recorded) else False
 
 
 async def _setup_new_team_model_assignment(

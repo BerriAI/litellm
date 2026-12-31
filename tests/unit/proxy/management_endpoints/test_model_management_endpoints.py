@@ -4352,9 +4352,19 @@ class TestTeamModelNamedLikeAProxyModel:
         assert store.teams["team-t"].models == ["global-untagged", "granted-later"]
 
     @pytest.mark.asyncio
-    async def test_a_team_model_saved_before_the_record_existed_keeps_the_old_delete_behavior(self) -> None:
-        store: Final = _TeamModelStore({"team-t": ("global-untagged", "admin-tagged")})
-        older: Final = await _create_team_model(store, "team-t", "admin-tagged")
+    @pytest.mark.parametrize(
+        ("team_models", "name", "kept"),
+        [
+            (("global-untagged", "admin-tagged"), "admin-tagged", ["global-untagged", "admin-tagged"]),
+            (("global-untagged",), "team-only", ["global-untagged"]),
+        ],
+        ids=["granted-name-a-proxy-model-serves", "name-the-older-model-added"],
+    )
+    async def test_a_team_model_saved_before_the_record_existed_keeps_the_old_delete_behavior(
+        self, team_models: tuple[str, ...], name: str, kept: list[str]
+    ) -> None:
+        store: Final = _TeamModelStore({"team-t": team_models})
+        older: Final = await _create_team_model(store, "team-t", name)
         store.rows = tuple(
             row.model_copy(
                 update={
@@ -4363,12 +4373,12 @@ class TestTeamModelNamedLikeAProxyModel:
             )
             for row in store.rows
         )
-        newer: Final = await _create_team_model(store, "team-t", "admin-tagged")
+        newer: Final = await _create_team_model(store, "team-t", name)
 
         await _clean_up_after(store, store.delete(older))
         await _clean_up_after(store, store.delete(newer))
 
-        assert store.teams["team-t"].models == ["global-untagged", "admin-tagged"]
+        assert store.teams["team-t"].models == kept
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
