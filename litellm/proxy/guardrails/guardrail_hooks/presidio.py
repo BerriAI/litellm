@@ -2522,17 +2522,27 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         """Positions in ``inputs["texts"]`` that come from the latest user message.
 
         Returns None, meaning scan every text, when ``experimental_use_latest_role_message_only``
-        is off, the request has no user message, the latest user message has no text, or the texts
-        cannot be matched to ``inputs["structured_messages"]`` message by message. The request's
-        ``input`` list decides which texts are Responses reasoning only when ``call_type`` is a
-        Responses call.
+        is off or the texts cannot be matched to ``inputs["structured_messages"]`` message by
+        message. Returns an empty set, meaning scan nothing as the Bedrock guardrail does, when the
+        request has no user message or the latest one has no text. A user message with an empty
+        content list, which is how a Responses reasoning item without text arrives, is never the
+        latest one. The request's ``input`` list decides which texts are Responses reasoning only
+        when ``call_type`` is a Responses call.
         """
         if self.experimental_use_latest_role_message_only is not True:
             return None
         texts: Final = inputs.get("texts", [])
+        messages: Final = [
+            message
+            for message in inputs.get("structured_messages") or []
+            if not (stream_item_field(message, "role") == "user" and stream_item_field(message, "content") == [])
+        ]
+        if messages and not any(stream_item_field(message, "role") == "user" for message in messages):
+            verbose_proxy_logger.debug("Presidio: no user message in the request, skipping the input scan")
+            return frozenset()
         indices: Final = latest_role_text_indices(
             texts,
-            inputs.get("structured_messages") or [],
+            messages,
             call_reasoning_text_indices(
                 texts,
                 request_data or {},
@@ -2542,11 +2552,14 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             ),
             roles=("user",),
         )
-        if indices is None or not any(texts[index].strip() for index in indices):
+        if indices is None:
             verbose_proxy_logger.debug(
-                "Presidio: no text found to scan in the latest user message, scanning every text instead"
+                "Presidio: cannot tell which texts are the latest user message, scanning every text instead"
             )
             return None
+        if not any(texts[index].strip() for index in indices):
+            verbose_proxy_logger.debug("Presidio: the latest user message has no text, skipping the input scan")
+            return frozenset()
         return indices
 
     def supports_scan_tool_descriptions_as_text(self) -> bool:

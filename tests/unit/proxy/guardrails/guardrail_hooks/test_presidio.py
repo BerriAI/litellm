@@ -8090,7 +8090,7 @@ async def test_latest_role_message_only_skips_a_responses_reasoning_item_after_t
     ],
 )
 @pytest.mark.asyncio
-async def test_latest_role_message_only_scans_every_text_before_a_reasoning_item_without_text(
+async def test_latest_role_message_only_scans_the_latest_prompt_before_a_reasoning_item_without_text(
     reasoning: dict[str, object],
 ) -> None:
     data: Final = {
@@ -8105,8 +8105,7 @@ async def test_latest_role_message_only_scans_every_text_before_a_reasoning_item
     async with _latest_only_guardrail(PiiAction.MASK) as (guardrail, analyzed):
         await OpenAIResponsesHandler().process_input_messages(data, guardrail, _logging_obj_for("aresponses"))
 
-    assert f"card {_CARD_NUMBER}" in analyzed
-    assert "tool output" in analyzed
+    assert analyzed == [f"card {_CARD_NUMBER}"]
     assert data["input"][0]["content"] == "card <CREDIT_CARD>"
 
 
@@ -8115,7 +8114,7 @@ async def test_latest_role_message_only_scans_every_text_before_a_reasoning_item
     [[{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}], "", "  "],
 )
 @pytest.mark.asyncio
-async def test_latest_role_message_only_scans_every_text_when_the_latest_user_message_has_no_text(
+async def test_latest_role_message_only_scans_nothing_when_the_latest_user_message_has_no_text(
     latest_content: object,
 ) -> None:
     data: Final = {
@@ -8128,8 +8127,8 @@ async def test_latest_role_message_only_scans_every_text_when_the_latest_user_me
     async with _latest_only_guardrail(PiiAction.MASK) as (guardrail, analyzed):
         await OpenAIChatCompletionsHandler().process_input_messages(data, guardrail, _logging_obj_for("acompletion"))
 
-    assert f"my card {_CARD_NUMBER}" in analyzed
-    assert data["messages"][0]["content"] == "my card <CREDIT_CARD>"
+    assert analyzed == []
+    assert data["messages"][0]["content"] == f"my card {_CARD_NUMBER}"
 
 
 def _chat_history_with_an_input_list_that_marks_the_latest_prompt_as_reasoning() -> dict[str, object]:
@@ -8192,7 +8191,7 @@ async def test_latest_role_message_only_leaves_a_history_tool_call_unmasked() ->
 
 
 @pytest.mark.asyncio
-async def test_latest_role_message_only_scans_every_text_when_there_is_no_user_message() -> None:
+async def test_latest_role_message_only_scans_nothing_when_there_is_no_user_message() -> None:
     data: Final = {
         "model": "gpt-4o",
         "messages": [
@@ -8203,10 +8202,10 @@ async def test_latest_role_message_only_scans_every_text_when_there_is_no_user_m
     async with _latest_only_guardrail(PiiAction.MASK) as (guardrail, analyzed):
         await OpenAIChatCompletionsHandler().process_input_messages(data, guardrail)
 
-    assert sorted(analyzed) == sorted([f"system card {_CARD_NUMBER}", f"assistant card {_CARD_NUMBER}"])
+    assert analyzed == []
     assert [message["content"] for message in data["messages"]] == [
-        "system card <CREDIT_CARD>",
-        "assistant card <CREDIT_CARD>",
+        f"system card {_CARD_NUMBER}",
+        f"assistant card {_CARD_NUMBER}",
     ]
 
 
