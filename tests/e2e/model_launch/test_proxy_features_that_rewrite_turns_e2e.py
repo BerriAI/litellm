@@ -73,7 +73,7 @@ SEARCH_TURNS: Final = (
 )
 WEB_SEARCHING: Final = MessagesClient(server_tools=(WEB_SEARCH_TOOL,))
 SAFEGUARDED: Final = MessagesClient(extra_body=MappingProxyType({"safeguards": [{"type": "dangerous_tool_use"}]}))
-TURNS_ON_THE_ORIGIN: Final = 2
+TURNS_ON_THE_ORIGIN: Final = 3
 AFFINITY_GROUP: Final = "e2e-model-launch-affinity"
 SUCCESSOR_MODEL: Final = "gpt-6.2-sol"
 SUCCESSOR_ON_ANOTHER_PROVIDER: Final = LiteLLMParamsBody(
@@ -113,6 +113,16 @@ def _replies(transcript: Transcript) -> Iterator[Reply]:
 def _searched_the_web(transcript: Transcript) -> str | None:
     searched: Final = any(reply.server_calls for reply in _replies(transcript))
     return None if searched else "the model never called web_search, so no turn went through the interception"
+
+
+def _origin_replies(transcript: Transcript) -> Iterator[Reply]:
+    for replies in transcript.turns[:TURNS_ON_THE_ORIGIN]:
+        yield from replies
+
+
+def _reasoned_on_the_origin(transcript: Transcript) -> str | None:
+    reasoned: Final = any(reply.thinking for reply in _origin_replies(transcript))
+    return None if reasoned else "the origin deployment wrote no reasoning, so there was nothing to pin or strip"
 
 
 def _register_params(proxy: ProxyClient, resources: ResourceManager, name: str, params: LiteLLMParamsBody) -> str:
@@ -161,7 +171,7 @@ def _stream_guardrail(guardrails: GuardrailsClient, resources: ResourceManager) 
 def _after_the_origin_goes(
     proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute, leg: Leg
 ) -> Transcript:
-    """Turns 1 and 2 run on the launch deployment. Before turn 3 a deployment on another provider joins the group and
+    """Turns 1 to 3 run on the launch deployment. Before turn 4 a deployment on another provider joins the group and
     the origin leaves, so the turns its encrypted reasoning came from can no longer be served by anyone who decrypts it.
 
     The stack turns affinity on for this one group (`router_settings.model_group_affinity_config`), so no other test's
@@ -310,8 +320,8 @@ class TestWithSafeguardReview:
             reply.outline() for reply in _replies(transcript) if reply.calls and not reply.safeguard_reviewed
         )
         assert not unreviewed, (
-            f"no safeguard_results came back on these tool calls, so the proxy never reviewed them: {unreviewed}. "
-            "Is general_settings.safeguards_classifier_model set on this proxy?"
+            f"no evaluated safeguard verdict came back on these tool calls, so the proxy's classifier never reviewed "
+            f"them: {unreviewed}. Does general_settings.safeguards_classifier_model name a model this proxy serves?"
         )
 
 
@@ -330,7 +340,8 @@ class TestWithEncryptedContentAffinity:
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
         assert_agent_finishes(
-            lambda: _after_the_origin_goes(proxy, resources, sdk, model, provider_route, RESPONSES_STREAM)
+            lambda: _after_the_origin_goes(proxy, resources, sdk, model, provider_route, RESPONSES_STREAM),
+            _reasoned_on_the_origin,
         )
 
     @launches(
@@ -343,7 +354,10 @@ class TestWithEncryptedContentAffinity:
     def test_responses_conversation(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
-        assert_agent_finishes(lambda: _after_the_origin_goes(proxy, resources, sdk, model, provider_route, RESPONSES))
+        assert_agent_finishes(
+            lambda: _after_the_origin_goes(proxy, resources, sdk, model, provider_route, RESPONSES),
+            _reasoned_on_the_origin,
+        )
 
     @launches(
         MESSAGES_STREAM,
@@ -356,5 +370,6 @@ class TestWithEncryptedContentAffinity:
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
         assert_agent_finishes(
-            lambda: _after_the_origin_goes(proxy, resources, sdk, model, provider_route, MESSAGES_STREAM)
+            lambda: _after_the_origin_goes(proxy, resources, sdk, model, provider_route, MESSAGES_STREAM),
+            _reasoned_on_the_origin,
         )

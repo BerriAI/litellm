@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import secrets
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Literal, cast
@@ -30,6 +30,7 @@ from openai.types.responses import (
     ResponseTextConfigParam,
 )
 from openai.types.shared_params import Reasoning, ResponseFormatJSONSchema
+from pydantic import BaseModel, ConfigDict, Field
 
 MAX_REQUESTS_PER_TURN: Final = 6
 MAX_OUTPUT_TOKENS: Final = 16000
@@ -513,6 +514,47 @@ class _Answer:
     safeguard_reviewed: bool
 
 
+class _ToolUseVerdict(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: str
+
+
+class _SafeguardStatus(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: str
+    tool_uses: Mapping[str, _ToolUseVerdict] = Field(default_factory=dict)
+
+
+class _SafeguardResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    status: _SafeguardStatus
+
+
+class _SafeguardFields(BaseModel):
+    """The `safeguard_results` the proxy stamps on a reply, or on a stream's final message_delta. A classifier that
+    failed or that the proxy cannot serve still stamps them, as `unavailable` or `unsupported` instead of `evaluated`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    safeguard_results: tuple[_SafeguardResult, ...] = ()
+
+    def evaluated_every_tool_use(self) -> bool:
+        verdicts: Final = tuple(_verdicts(self.safeguard_results))
+        return bool(verdicts) and all(verdict.type == "evaluated" for verdict in verdicts)
+
+
+def _verdicts(results: Sequence[_SafeguardResult]) -> Iterator[_ToolUseVerdict]:
+    for result in results:
+        yield from result.status.tool_uses.values()
+
+
+def classifier_evaluated_every_tool_use(fields: Mapping[str, object] | None) -> bool:
+    return _SafeguardFields.model_validate(fields or {}).evaluated_every_tool_use()
+
+
 def _guardrail_names(headers: Mapping[str, str]) -> frozenset[str]:
     header: Final = headers[APPLIED_GUARDRAILS_HEADER] if APPLIED_GUARDRAILS_HEADER in headers else ""
     return frozenset(name.strip() for name in header.split(",") if name.strip())
@@ -541,7 +583,7 @@ def _message(
             extra_body=_messages_extra_body(messages_client),
         )
         message: Final = raw.parse()
-        return _Answer(message, _guardrail_names(raw.headers), "safeguard_results" in (message.model_extra or {}))
+        return _Answer(message, _guardrail_names(raw.headers), classifier_evaluated_every_tool_use(message.model_extra))
     with client.messages.stream(
         model=model,
         messages=list(messages),
@@ -555,7 +597,10 @@ def _message(
         deltas: Final = tuple(event.delta for event in events if event.type == "message_delta")
         streamed: Final = events.get_final_message()
         applied: Final = _guardrail_names(events.response.headers)
-    return _Answer(streamed, applied, any("safeguard_results" in (delta.model_extra or {}) for delta in deltas))
+    stamped: Final = next(
+        (delta.model_extra for delta in reversed(deltas) if "safeguard_results" in (delta.model_extra or {})), None
+    )
+    return _Answer(streamed, applied, classifier_evaluated_every_tool_use(stamped))
 
 
 def _messages_sent(history: Sequence[MessageParam], messages_client: MessagesClient) -> Sequence[MessageParam]:

@@ -17,6 +17,7 @@ from model_launch.conversations import (
     Transcript,
     assert_agent_finishes,
     cache_breakpoints,
+    classifier_evaluated_every_tool_use,
     hold_shaped,
 )
 from model_launch.replies import Call, Reply, Text, Thinking
@@ -165,3 +166,23 @@ def test_a_reply_outline_names_each_block_in_written_order() -> None:
         (Thinking(False, True), Text("plan"), Thinking(True, False), Text(""), CALL), capped=True, cached_input_tokens=0
     )
     assert reply.outline() == "thinking text redacted text(empty) call(get_inventory) (cut)"
+
+
+def _safeguard_fields(*verdicts: dict[str, str]) -> dict[str, object]:
+    tool_uses: Final = {f"toolu_{index}": verdict for index, verdict in enumerate(verdicts)}
+    return {
+        "safeguard_results": [{"type": "dangerous_tool_use", "status": {"type": "available", "tool_uses": tool_uses}}]
+    }
+
+
+def test_only_an_evaluated_verdict_on_every_tool_call_counts_as_a_safeguard_review() -> None:
+    evaluated: Final = {"type": "evaluated", "outcome": "not_flagged"}
+    assert classifier_evaluated_every_tool_use(_safeguard_fields(evaluated, evaluated))
+    assert not classifier_evaluated_every_tool_use(
+        _safeguard_fields(evaluated, {"type": "unavailable", "reason": "error"})
+    )
+    assert not classifier_evaluated_every_tool_use(
+        {"safeguard_results": [{"type": "dangerous_tool_use", "status": {"type": "unsupported"}}]}
+    )
+    assert not classifier_evaluated_every_tool_use({})
+    assert not classifier_evaluated_every_tool_use(None)
