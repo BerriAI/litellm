@@ -2436,6 +2436,24 @@ async def _alias_target_within_key_and_user_model_budgets(
     return served
 
 
+async def _socket_alias_target(
+    requested_model: object,
+    router_settings: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+    llm_router: Router,
+) -> str | None:
+    """HTTP auth rewrites a custom auth caller's alias with no model check and leaves its model access to the
+    checks its custom auth settings turn on, which the socket runs on the target at open."""
+    if not user_api_key_dict.authenticated_by_custom_auth:
+        return await resolve_per_request_model_group_alias(
+            requested_model, router_settings, user_api_key_dict, llm_router
+        )
+    if not isinstance(requested_model, str):
+        return None
+    target: Final = resolve_model_group_alias(router_settings.get("model_group_alias"), requested_model)
+    return None if target is None or target == requested_model else target
+
+
 async def _alias_target_within_model_budget(
     websocket: WebSocket, target: str, user_api_key_dict: UserAPIKeyAuth, llm_router: Router
 ) -> str:
@@ -2446,11 +2464,11 @@ async def _alias_target_within_model_budget(
     from litellm.proxy.proxy_server import current_general_settings
     from litellm.proxy.spend_tracking.own_hold import own_hold_excluded
 
-    if is_model_cost_zero(model=target, llm_router=llm_router):
-        return target
     try:
-        served: Final = await _alias_target_within_key_and_user_model_budgets(
-            websocket, target, user_api_key_dict, llm_router
+        served: Final = (
+            target
+            if is_model_cost_zero(model=target, llm_router=llm_router)
+            else await _alias_target_within_key_and_user_model_budgets(websocket, target, user_api_key_dict, llm_router)
         )
         with own_hold_excluded(user_api_key_dict.budget_reservation):
             admitted: Final = await _enforce_responses_ws_first_frame_model_auth(
@@ -3192,7 +3210,7 @@ async def _responses_websocket_session(
         )
         caller_group_alias: Final = _caller_model_group_alias(router_settings)
         alias_target: Final = (
-            await resolve_per_request_model_group_alias(resolved_model, router_settings, user_api_key_dict, llm_router)
+            await _socket_alias_target(resolved_model, router_settings, user_api_key_dict, llm_router)
             if router_settings is not None and llm_router is not None
             else None
         )

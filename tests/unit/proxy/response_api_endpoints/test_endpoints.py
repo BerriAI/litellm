@@ -6701,6 +6701,7 @@ class TestResponsesWSFirstFrameModelAuth:
         custom_auth: bool = False,
         general_settings: Mapping[str, object] = MappingProxyType({}),
         real_pre_call: bool = False,
+        zero_cost_models: frozenset[str] = frozenset(),
     ) -> tuple[MagicMock, AsyncMock]:
         from litellm.proxy import proxy_server
         from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
@@ -6735,9 +6736,17 @@ class TestResponsesWSFirstFrameModelAuth:
             return no_turns()
 
         routed: Final = AsyncMock(side_effect=route_stub)
+        free: Final = {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}
         router: Final = litellm.Router(
             model_list=[
-                {"model_name": name, "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "<API_KEY>"}}
+                {
+                    "model_name": name,
+                    "litellm_params": {
+                        "model": "anthropic/claude-haiku-5-5",
+                        "api_key": "<API_KEY>",
+                        **(free if name in zero_cost_models else {}),
+                    },
+                }
                 for name in ("ws-named", "ws-target", "ws-fb")
             ],
             fallbacks=[dict(fallback) for fallback in router_fallbacks],
@@ -7064,17 +7073,49 @@ class TestResponsesWSFirstFrameModelAuth:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    async def test_custom_auth_socket_on_a_chained_alias_is_refused_the_last_target_its_team_leaves_out_like_http(
+        self, opening: Literal["query", "first_frame"]
+    ):
+        ws, routed = await self._open_socket_on_router_settings_alias(
+            opening=opening,
+            model="ws-named",
+            key_models=[],
+            model_group_alias=MappingProxyType({"ws-named": "ws-target", "ws-target": "ws-fb"}),
+            key_fields={"team_id": "team-ws", "team_models": ["ws-named", "ws-target"]},
+            custom_auth=True,
+            general_settings={"custom_auth_run_common_checks": True, "custom_auth_enforce_key_models": False},
+            real_pre_call=True,
+        )
+
+        routed.assert_not_awaited()
+        ws.close.assert_awaited_once_with(code=1008, reason="Pre-call error")
+        error_frame: Final = json.loads(ws.send_text.await_args.args[0])
+        assert error_frame["status"] == 403
+        assert "ws-fb" in error_frame["error"]["message"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
     @pytest.mark.parametrize(
-        "general_settings,refused",
+        "general_settings,zero_cost_models,refused",
         [
-            ({}, False),
-            ({"custom_auth_run_common_checks": True, "custom_auth_enforce_key_models": False}, False),
-            ({"custom_auth_run_common_checks": True}, True),
+            ({}, frozenset(), False),
+            ({"custom_auth_run_common_checks": True, "custom_auth_enforce_key_models": False}, frozenset(), False),
+            ({"custom_auth_run_common_checks": True}, frozenset(), True),
+            ({"custom_auth_run_common_checks": True}, frozenset({"ws-target"}), True),
         ],
-        ids=["default-custom-auth", "common-checks-without-key-models", "common-checks-with-key-models"],
+        ids=[
+            "default-custom-auth",
+            "common-checks-without-key-models",
+            "common-checks-with-key-models",
+            "common-checks-with-key-models-free-target",
+        ],
     )
     async def test_custom_auth_socket_on_an_alias_its_models_leave_out_follows_http_key_model_enforcement(
-        self, opening: Literal["query", "first_frame"], general_settings: dict[str, object], refused: bool
+        self,
+        opening: Literal["query", "first_frame"],
+        general_settings: dict[str, object],
+        zero_cost_models: frozenset[str],
+        refused: bool,
     ):
         ws, routed = await self._open_socket_on_router_settings_alias(
             opening=opening,
@@ -7082,6 +7123,7 @@ class TestResponsesWSFirstFrameModelAuth:
             key_models=["ws-named"],
             custom_auth=True,
             general_settings=general_settings,
+            zero_cost_models=zero_cost_models,
         )
 
         if refused:
