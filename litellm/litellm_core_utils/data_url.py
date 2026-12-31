@@ -22,5 +22,4 @@ def parse_base64_data_url(url: str) -> Base64DataUrl | None:
     parts: Final = tuple(part.strip().lower() for part in header.split(";"))
     if not comma or _BASE64_FLAG not in parts[1:]:
         return None
-    kept: Final = (parts[0], *(parameter for parameter in parts[1:] if parameter != _BASE64_FLAG))
-    return Base64DataUrl(media_type=";".join(kept), data=data)
+    return Base64DataUrl(media_type=parts[0], data=data)

@@ -592,9 +592,11 @@ def test_original_detail_sizes_a_files_api_tool_result_only_when_typed_as_an_ima
     [
         pytest.param("DATA:IMAGE/PNG;BASE64,aW1hZ2U=", id="whole-header-in-capitals"),
         pytest.param(" data:image/png;base64,aW1hZ2U=", id="leading-space"),
+        pytest.param("data:image/png;charset=utf-8;base64,aW1hZ2U=", id="parameter-before-the-base64-flag"),
+        pytest.param("data:image/png;base64;x=y,aW1hZ2U=", id="base64-flag-before-another-parameter"),
     ],
 )
-def test_a_data_url_in_any_case_or_after_leading_spaces_is_sent_inline(url: str) -> None:
+def test_every_base64_data_url_spelling_is_sent_inline_with_its_bare_media_type(url: str) -> None:
     messages: Final[list[AllMessageValues]] = [
         {"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}
     ]
@@ -628,6 +630,19 @@ def test_a_file_gemini_cannot_read_asks_for_its_format() -> None:
 
     with pytest.raises(litellm.BadRequestError, match=re.escape(hint)):
         gemini_convert_messages_with_history(messages, model="gemini-3.8-flash", custom_llm_provider="gemini")
+
+
+@respx.mock
+def test_a_file_link_that_fails_to_download_keeps_its_fetch_error() -> None:
+    link: Final = "https://8.8.8.8/missing-report"
+    respx.get(link).mock(return_value=httpx.Response(404))
+    content: Final[list[object]] = [{"type": "text", "text": "hi"}, {"type": "file", "file": {"file_data": link}}]
+    messages: Final = cast(list[AllMessageValues], [{"role": "user", "content": content}])
+
+    with pytest.raises(litellm.ImageFetchError) as raised:
+        gemini_convert_messages_with_history(messages, model="gemini-3.8-flash", custom_llm_provider="gemini")
+
+    assert "Unable to determine mime type" not in str(raised.value)
 
 
 def test_original_detail_respects_a_model_without_per_part_resolution(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -593,6 +593,30 @@ def test_a_data_url_the_chat_parser_reads_is_sent_to_bedrock(url: str) -> None:
     assert (found.images, found.unscannable) == ((_png_item(),), ())
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param(f"data:image/png;base64=1,{PNG_B64}", id="base64-flag-with-a-value"),
+        pytest.param(f"data:image/png,{PNG_B64}", id="no-base64-flag"),
+    ],
+)
+def test_png_bytes_behind_a_header_the_chat_parser_rejects_are_sent_to_bedrock(url: str) -> None:
+    found = find_request_attachments(
+        _chat({"type": "image_url", "image_url": {"url": url}}), CallTypes.acompletion.value, False, False
+    )
+
+    assert (found.images, found.unscannable) == ((_png_item(),), ())
+
+
+def test_a_text_data_url_without_the_base64_flag_stays_unscannable() -> None:
+    url = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>"
+    found = find_request_attachments(
+        _chat({"type": "image_url", "image_url": {"url": url}}), CallTypes.acompletion.value, False, False
+    )
+
+    assert (found.images, found.unscannable) == ((), ("image_url (not base64)",))
+
+
 def test_text_before_the_data_scheme_is_not_read_as_an_image() -> None:
     url = f"see data:image/png;base64,{PNG_B64}"
     found = find_request_attachments(

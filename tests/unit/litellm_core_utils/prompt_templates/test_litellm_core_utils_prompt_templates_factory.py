@@ -8505,6 +8505,8 @@ def test_bedrock_tool_calling_pt():
         ("DATA:IMAGE/PNG;BASE64,1234", "image/png"),
         (" data:image/png;base64,1234", "image/png"),
         ("\tdata:image/png;base64,1234", "image/png"),
+        ("data:image/png;charset=utf-8;base64,1234", "image/png"),
+        ("data:image/png;base64;x=y,1234", "image/png"),
     ],
 )
 def test_base64_image_input(url, expected_media_type):

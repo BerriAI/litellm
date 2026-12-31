@@ -771,7 +771,7 @@ def process_gemini_media(
             file_data = FileDataType(mime_type=image_type, file_uri=image_url)
             part = {"file_data": file_data}
             return _apply_gemini_metadata(part, model, media_resolution_enum, video_metadata, custom_llm_provider)
-        elif "http://" in image_url or "https://" in image_url or parse_base64_data_url(image_url) is not None:
+        elif _is_web_link(image_url) or parse_base64_data_url(image_url) is not None:
             image: Final = convert_to_anthropic_image_obj(image_url, format=format, max_bytes=max_download_bytes)
             _blob: Final[BlobType] = {"data": image["data"], "mime_type": image["media_type"]}
             part = {"inline_data": cast(BlobType, _blob)}
@@ -1195,6 +1195,10 @@ def _assistant_text_and_image_parts(
     return parts
 
 
+def _is_web_link(url: str) -> bool:
+    return "http://" in url or "https://" in url
+
+
 def _undetermined_file_mime_type(
     content: Mapping[str, object], exc: Exception, model: str | None, message_index: int, content_index: int | None
 ) -> BadRequestError:
@@ -1280,7 +1284,7 @@ def _gemini_history_media_part(
                 content, location="a message", model=model, custom_llm_provider=provider, drop_params=drop_params
             )
             return None
-        if message_index is None or content.get("type") != "file":
+        if message_index is None or content.get("type") != "file" or _is_web_link(sent_source.url):
             raise
         raise _undetermined_file_mime_type(content, exc, model, message_index, content_index) from exc
     except litellm.BadRequestError:

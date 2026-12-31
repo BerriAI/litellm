@@ -404,8 +404,8 @@ def _classify_data_uri(url: object, label: str) -> _Image | _Unscannable:
         return _Unscannable(f"{label} (remote URL or file id)")
     data_url: Final = parse_base64_data_url(url)
     if data_url is None:
-        return _Unscannable(f"{label} (not base64)")
-    return _classify_base64(data_url.media_type.split(";")[0], data_url.data, label)
+        return _classify_base64(None, url.partition(",")[2], f"{label} (not base64)")
+    return _classify_base64(data_url.media_type, data_url.data, label)
 
 
 def _classify_base64(mime: object, encoded: object, label: str) -> _Image | _Unscannable:

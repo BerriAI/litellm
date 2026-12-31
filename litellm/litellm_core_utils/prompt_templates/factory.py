@@ -5163,8 +5163,7 @@ class BedrockImageProcessor:
         data_url: Final = parse_base64_data_url(image_url)
         if data_url is None or "," in data_url.data:
             raise litellm.BadRequestError(message=_UNREADABLE_DATA_URL_MESSAGE, model="", llm_provider="bedrock")
-        mime_type: Final = data_url.media_type.split(";")[0]
-        return data_url.data, mime_type, mime_type.split("/")[1]
+        return data_url.data, data_url.media_type, data_url.media_type.split("/")[1]
 
     @staticmethod
     def validate_format(mime_type: str, image_format: str) -> str:
