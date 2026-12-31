@@ -1751,8 +1751,8 @@ def _timed_out_earlier_records(
     model_call_details: Mapping[str, object],
 ) -> tuple[Mapping[str, object], ...]:
     """The provider-billed ``Timeout`` breadcrumbs for calls other than the final attempt, one per provider
-    call. A connect or pool timeout never reached the provider and is skipped; a record written before the cause
-    was stored keeps the historical billed treatment."""
+    call. A connect, pool, or write timeout never reached the provider and is skipped; a record written before
+    the cause was stored keeps the historical billed treatment."""
     by_identity: Final = {
         _attempt_identity(record): record
         for record in _retry_attempt_records(litellm_params)
@@ -1761,9 +1761,9 @@ def _timed_out_earlier_records(
     return tuple(record for identity, record in by_identity.items() if identity != final_identity)
 
 
-_PROVIDERS_UNBILLED_FOR_A_STREAM_CLOSED_BEFORE_OUTPUT: Final = frozenset({"openai", "bedrock"})
+_UNBILLED_BEDROCK_RUNTIME_ROUTES: Final = frozenset({"converse", "invoke", "chat_completions"})
 _TIMEOUT_CAUSES_THAT_NEVER_REACHED_THE_PROVIDER: Final = frozenset(
-    {httpx.ConnectTimeout.__name__, httpx.PoolTimeout.__name__}
+    {httpx.ConnectTimeout.__name__, httpx.PoolTimeout.__name__, httpx.WriteTimeout.__name__}
 )
 
 
@@ -1779,23 +1779,28 @@ def _record_provider(model_call_details: Mapping[str, object], record: Mapping[s
     return inferred_provider(model) if isinstance(model, str) else None
 
 
-def _bills_nothing_for_a_stream_closed_before_output(provider: str | None, model: object) -> bool:
-    """OpenAI and Bedrock's own runtime bill nothing for a stream closed before its first output, while
-    Anthropic's API bills the prompt and the tokens generated so far, Claude Platform on AWS included."""
-    if provider not in _PROVIDERS_UNBILLED_FOR_A_STREAM_CLOSED_BEFORE_OUTPUT:
-        return False
+def _bills_nothing_for_a_stream_closed_before_output(provider: str | None, record: Mapping[str, object]) -> bool:
+    """OpenAI's own API and Bedrock's runtime bill nothing for a stream closed before its first output, while
+    Anthropic's API bills the prompt and the tokens generated so far, Claude Platform on AWS included. Every
+    other host keeps the charge, since none was measured."""
+    if provider == "openai":
+        from litellm.responses.bridge_check import is_openai_compatible_backend
+
+        api_base: Final = record.get("api_base")
+        return not is_openai_compatible_backend("openai", api_base if isinstance(api_base, str) else None)
+    model: Final = record.get("model")
     if provider != "bedrock" or not isinstance(model, str):
-        return True
+        return False
     from litellm.llms.bedrock.common_utils import BedrockModelInfo
 
-    return BedrockModelInfo.get_bedrock_route(model) != "claude_platform"
+    return BedrockModelInfo.get_bedrock_route(model) in _UNBILLED_BEDROCK_RUNTIME_ROUTES
 
 
 def _record_is_billed_timeout(record: Mapping[str, object], provider: str | None) -> bool:
     if record.get("exception_type") != litellm.Timeout.__name__:
         return False
     if record.get("stream_ttft_expired") is True:
-        return not _bills_nothing_for_a_stream_closed_before_output(provider, record.get("model"))
+        return not _bills_nothing_for_a_stream_closed_before_output(provider, record)
     return record.get("exception_cause_type") not in _TIMEOUT_CAUSES_THAT_NEVER_REACHED_THE_PROVIDER
 
 
@@ -1889,7 +1894,7 @@ def _billed_earlier_attempts(
     cannot tell the groups apart). Another attempt that ended in a ``Timeout`` had the same prompt
     accepted by its deployment, so it is billed like the failure row's attempt, at that deployment's
     input rate (else the cost map's rate for the record's own ``base_model`` or model, which a
-    fallback hop can make a different model). A connect or pool timeout never reached the provider and
+    fallback hop can make a different model). A connect, pool, or write timeout never reached the provider and
     is not billed, like any other failure class, and a ``stream_ttft_timeout`` expiry is not billed on a
     provider that bills nothing for a stream closed before its first output."""
     final_identity: Final = _final_attempt_identity(litellm_params, deployment_id)

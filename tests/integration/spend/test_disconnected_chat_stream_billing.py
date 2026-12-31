@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import contextlib
 import json
 import threading
@@ -15,20 +16,35 @@ import pytest
 from integration._support.client import Gateway, eventually, object_value
 from integration._support.database import read_rows
 from integration._support.openai_wire import responses_reply, responses_stream
+from integration._support.upstream import _aws_event_frame
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue
 
 INPUT_RATE: Final = 0.001
 OUTPUT_RATE: Final = 0.002
 ANTHROPIC_MODEL: Final = "claude-haiku-4-5"
+BEDROCK_MODEL: Final = "anthropic.claude-haiku-4-5-20251001-v1:0"
 
 
 def _anthropic_event(payload: dict[str, JsonValue]) -> bytes:
     return f"event: {payload['type']}\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n".encode()
 
 
+def _bedrock_invoke_event(payload: dict[str, JsonValue]) -> bytes:
+    encoded: Final = base64.b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode()
+    return _aws_event_frame("chunk", {"bytes": encoded}, "", "")
+
+
 def _anthropic_stream(message_id: str) -> tuple[bytes, ...]:
-    started: Final = _anthropic_event(
+    return _anthropic_frames(message_id, _anthropic_event)
+
+
+def _bedrock_invoke_stream(message_id: str) -> tuple[bytes, ...]:
+    return _anthropic_frames(message_id, _bedrock_invoke_event)
+
+
+def _anthropic_frames(message_id: str, frame: Callable[[dict[str, JsonValue]], bytes]) -> tuple[bytes, ...]:
+    started: Final = frame(
         {
             "type": "message_start",
             "message": {
@@ -42,14 +58,12 @@ def _anthropic_stream(message_id: str) -> tuple[bytes, ...]:
                 "usage": {"input_tokens": 40, "output_tokens": 1},
             },
         }
-    ) + _anthropic_event({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
+    ) + frame({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
     answered: Final = (
-        _anthropic_event({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "late"}})
-        + _anthropic_event({"type": "content_block_stop", "index": 0})
-        + _anthropic_event(
-            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}}
-        )
-        + _anthropic_event({"type": "message_stop"})
+        frame({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "late"}})
+        + frame({"type": "content_block_stop", "index": 0})
+        + frame({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}})
+        + frame({"type": "message_stop"})
     )
     return (started, answered)
 
@@ -77,30 +91,62 @@ def _openai_answer(identity: str) -> Reply:
     return responses_reply(identity, "gpt-4o-mini", "done", stream=False)
 
 
+def _asks_for_a_stream(request: Request) -> bool:
+    return json.loads(request.body).get("stream") is True
+
+
+def _asks_bedrock_for_a_stream(request: Request) -> bool:
+    return request.target.endswith("/invoke-with-response-stream")
+
+
 @dataclass(frozen=True, slots=True)
 class _Provider:
     deployment: Mapping[str, JsonValue]
     api_base_path: str
-    target_suffix: str
+    target_prefix: str
+    is_stream: Callable[[Request], bool]
+    stream_content_type: str
     stalled_stream: Callable[[str], tuple[bytes, ...]]
     answer: Callable[[str], Reply]
     bills_abandoned_attempt: bool
     first_attempt_holds_its_first_event: bool
 
 
-OPENAI_BRIDGED: Final = _Provider(
+BEDROCK_INVOKE: Final = _Provider(
+    deployment=MappingProxyType(
+        {
+            "model": f"bedrock/invoke/{BEDROCK_MODEL}",
+            "aws_access_key_id": "AKIASCRIPTEDPROVIDER",
+            "aws_secret_access_key": "scripted-secret",
+            "aws_region_name": "us-east-1",
+        }
+    ),
+    api_base_path="",
+    target_prefix=f"/model/{BEDROCK_MODEL}/invoke",
+    is_stream=_asks_bedrock_for_a_stream,
+    stream_content_type="application/vnd.amazon.eventstream",
+    stalled_stream=_bedrock_invoke_stream,
+    answer=lambda identity: Reply(body=_anthropic_message(identity)),
+    bills_abandoned_attempt=False,
+    first_attempt_holds_its_first_event=True,
+)
+OPENAI_COMPATIBLE_HOST: Final = _Provider(
     deployment=MappingProxyType({"model_info": {"mode": "responses"}}),
     api_base_path="/v1",
-    target_suffix="/responses",
+    target_prefix="/v1/responses",
+    is_stream=_asks_for_a_stream,
+    stream_content_type="text/event-stream",
     stalled_stream=_openai_stalled_stream,
     answer=_openai_answer,
-    bills_abandoned_attempt=False,
+    bills_abandoned_attempt=True,
     first_attempt_holds_its_first_event=False,
 )
 ANTHROPIC: Final = _Provider(
     deployment=MappingProxyType({"model": f"anthropic/{ANTHROPIC_MODEL}", "api_key": "synthetic-anthropic-key"}),
     api_base_path="",
-    target_suffix="/v1/messages",
+    target_prefix="/v1/messages",
+    is_stream=_asks_for_a_stream,
+    stream_content_type="text/event-stream",
     stalled_stream=_anthropic_stream,
     answer=lambda identity: Reply(body=_anthropic_message(identity)),
     bills_abandoned_attempt=True,
@@ -140,7 +186,11 @@ async def _leave_once_the_retry_is_sent(
 
 @pytest.mark.parametrize(
     "provider",
-    [pytest.param(OPENAI_BRIDGED, id="openai-bridged-responses"), pytest.param(ANTHROPIC, id="anthropic")],
+    [
+        pytest.param(BEDROCK_INVOKE, id="bedrock-invoke"),
+        pytest.param(OPENAI_COMPATIBLE_HOST, id="openai-compatible-host"),
+        pytest.param(ANTHROPIC, id="anthropic"),
+    ],
 )
 @pytest.mark.timeout(180)
 def test_a_chat_stream_left_after_a_stream_ttft_timeout_retry_bills_the_abandoned_attempt_only_where_the_provider_does(
@@ -153,9 +203,9 @@ def test_a_chat_stream_left_after_a_stream_ttft_timeout_retry_bills_the_abandone
     def respond(request: Request) -> Reply:
         if request.target == "/v1/models":
             return Reply(body=json.dumps({"object": "list", "data": []}).encode())
-        assert request.target.endswith(provider.target_suffix), request.target
+        assert request.target.startswith(provider.target_prefix), request.target
         identity: Final = f"call_{uuid.uuid4().hex}"
-        if not json.loads(request.body).get("stream"):
+        if not provider.is_stream(request):
             return provider.answer(identity)
         streamed_attempts.put(identity)
         is_retry: Final = streamed_attempts.qsize() == 2
@@ -163,7 +213,7 @@ def test_a_chat_stream_left_after_a_stream_ttft_timeout_retry_bills_the_abandone
             retry_sent.set()
         holds_first_event: Final = is_retry or provider.first_attempt_holds_its_first_event
         return Reply(
-            content_type="text/event-stream",
+            content_type=provider.stream_content_type,
             chunks=provider.stalled_stream(identity),
             gate_before_first=upstream_may_answer if holds_first_event else None,
             gate_after_first=None if holds_first_event else upstream_may_answer,

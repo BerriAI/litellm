@@ -4571,6 +4571,7 @@ def test_every_earlier_timed_out_attempt_is_billed_at_its_own_deployment_rate(mo
     (
         pytest.param(httpx.ConnectTimeout("connection timed out"), 0, id="connect-timeout"),
         pytest.param(httpx.PoolTimeout("no connection free"), 0, id="pool-timeout"),
+        pytest.param(httpx.WriteTimeout("prompt not fully sent"), 0, id="write-timeout"),
         pytest.param(httpx.ReadTimeout("read timed out"), 1, id="read-timeout"),
         pytest.param(httpx.TimeoutException("timed out"), 1, id="transport-timeout-with-no-phase"),
         pytest.param(RuntimeError("provider answered 504"), 1, id="provider-status-timeout"),
@@ -4625,27 +4626,53 @@ def test_an_earlier_timeout_is_billed_unless_it_never_reached_the_provider(
 
 
 @pytest.mark.parametrize(
-    ("provider", "deployment_model", "expected_attempts"),
+    ("provider", "deployment_model", "api_base", "expected_attempts"),
     (
-        pytest.param("openai", "openai/gpt-6.2-sol", 0, id="openai-does-not-bill-a-stream-closed-before-output"),
+        pytest.param(
+            "openai", "openai/gpt-6.2-sol", None, 0, id="openai-does-not-bill-a-stream-closed-before-output"
+        ),
+        pytest.param(
+            "openai",
+            "openai/claude-opus-5-6",
+            "https://api.anthropic.com/v1/",
+            1,
+            id="an-openai-compatible-host-keeps-the-charge",
+        ),
         pytest.param(
             "bedrock",
             "bedrock/global.anthropic.claude-opus-5-6",
+            None,
             0,
             id="bedrock-does-not-bill-a-stream-closed-before-output",
         ),
         pytest.param(
+            "bedrock", "bedrock/invoke/anthropic.claude-opus-5-6", None, 0, id="bedrock-invoke-does-not-bill-it"
+        ),
+        pytest.param(
             "bedrock",
             "bedrock/claude_platform/claude-opus-5-6",
+            None,
             1,
             id="claude-platform-on-aws-bills-it-like-anthropic",
         ),
-        pytest.param("anthropic", "anthropic/claude-opus-5-6", 1, id="anthropic-bills-a-stream-closed-before-output"),
-        pytest.param("vertex_ai", "vertex_ai/claude-opus-5-6", 1, id="an-unmeasured-provider-keeps-the-charge"),
+        pytest.param(
+            "bedrock", "bedrock/mantle/anthropic.claude-opus-5-6", None, 1, id="bedrock-mantle-keeps-the-charge"
+        ),
+        pytest.param(
+            "bedrock",
+            "bedrock/converse_like/my-model",
+            "https://converse-like.example.invalid",
+            1,
+            id="a-converse-like-host-keeps-the-charge",
+        ),
+        pytest.param(
+            "anthropic", "anthropic/claude-opus-5-6", None, 1, id="anthropic-bills-a-stream-closed-before-output"
+        ),
+        pytest.param("vertex_ai", "vertex_ai/claude-opus-5-6", None, 1, id="an-unmeasured-provider-keeps-the-charge"),
     ),
 )
 def test_an_earlier_stream_ttft_timeout_expiry_is_billed_only_where_the_provider_bills_it(
-    monkeypatch, provider: str, deployment_model: str, expected_attempts: int
+    monkeypatch, provider: str, deployment_model: str, api_base: str | None, expected_attempts: int
 ) -> None:
     from litellm.exceptions import MidStreamFallbackError
     from litellm.proxy.utils import _billed_earlier_attempts
@@ -4663,7 +4690,12 @@ def test_an_earlier_stream_ttft_timeout_expiry_is_billed_only_where_the_provider
     expiry.stream_ttft_expired = True  # pyright: ignore[reportAttributeAccessIssue]  # the router's own expiry marker
     retry_kwargs: dict[str, object] = {
         "model": "primary",
-        "metadata": {"model_info": {"id": deployment_id}, "attempted_retries": 0, "deployment": deployment_model},
+        "metadata": {
+            "model_info": {"id": deployment_id},
+            "attempted_retries": 0,
+            "deployment": deployment_model,
+            "api_base": api_base,
+        },
     }
     log_retry_into(
         retry_kwargs,
