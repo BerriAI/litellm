@@ -11,16 +11,17 @@ from litellm.llms.bedrock.chat.profile_thinking_retry import (
     converse_profile_without_base_model,
     profile_lookup_params,
 )
-from litellm.llms.bedrock.common_utils import BedrockModelInfo
+from litellm.llms.bedrock.common_utils import BedrockModelInfo, split_bedrock_region_path
 from litellm.types.completion import CompletionDispatchContext
 
 
 def complete_with_profile_toolsets_checked(
     ctx: CompletionDispatchContext, attempt: BedrockAttempt
 ) -> NativeOutputAttemptResult:
-    profile: Final = converse_profile_without_base_model(ctx)
-    if profile is None or not _sends_a_claude_toolset(ctx.optional_params):
+    routed_profile: Final = converse_profile_without_base_model(ctx)
+    if routed_profile is None or not _sends_a_claude_toolset(ctx.optional_params):
         return attempt(ctx)
+    _, profile = split_bedrock_region_path(routed_profile)
     lookup_params: Final = profile_lookup_params(ctx)
     if ctx.acompletion:
         return _alook_up_then_attempt(ctx, attempt, profile, lookup_params)
@@ -39,25 +40,46 @@ def _sends_a_claude_toolset(params: Mapping[str, object]) -> bool:
     return any(claude_toolset_type(tool) is not None for tool in as_object_sequence(params.get("tools")) or ())
 
 
+def _tool_name(tool: object) -> str | None:
+    match tool:
+        case {"function": {"name": str() as name}}:
+            return name
+        case {"name": str() as name}:
+            return name
+        case _:
+            return None
+
+
+def _names_a_kept_tool(tool_choice: object, kept_names: frozenset[str]) -> bool:
+    match tool_choice:
+        case {"tool": {"name": str() as name}} | {"function": {"name": str() as name}}:
+            return name in kept_names
+        case _:
+            return True
+
+
 def _without_claude_toolsets_off_claude(
     ctx: CompletionDispatchContext, fronted_model: str | None
 ) -> CompletionDispatchContext:
     if fronted_model is None or BedrockModelInfo.get_base_model(fronted_model).startswith("anthropic"):
         return ctx
-    drop_params: Final = drops_unsupported_params(ctx.litellm_params.get("drop_params"))
+    kept_tools: Final = tuple(
+        tools_without_claude_toolsets(
+            as_object_sequence(ctx.optional_params.get("tools")) or (),
+            model=fronted_model,
+            route="bedrock",
+            drop_params=drops_unsupported_params(ctx.litellm_params.get("drop_params")),
+        )
+    )
+    kept_names: Final = frozenset(name for name in map(_tool_name, kept_tools) if name is not None)
 
-    def checked(
-        params: Mapping[str, object],
-    ) -> dict[str, object]:  # mutable-ok: the dispatch context holds optional params as a dict
-        tools: Final = as_object_sequence(params.get("tools"))
-        if tools is None:
+    def checked(params: Mapping[str, object]) -> dict[str, object]:  # mutable-ok: the dispatch context holds a dict
+        if "tools" not in params:
             return dict(params)
-        return {
-            **params,
-            "tools": list(
-                tools_without_claude_toolsets(tools, model=fronted_model, route="bedrock", drop_params=drop_params)
-            ),
+        kept_params: Final = {
+            key: value for key, value in params.items() if key != "tool_choice" or _names_a_kept_tool(value, kept_names)
         }
+        return {**kept_params, "tools": list(kept_tools)}
 
     def remap(model_info: Mapping[str, object] | None, /, *, profile_model: str | None = None) -> Mapping[str, object]:
         return checked(ctx.optional_params_for_model_info(model_info, profile_model=profile_model))

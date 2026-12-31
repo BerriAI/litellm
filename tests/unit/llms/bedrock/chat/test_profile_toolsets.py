@@ -59,9 +59,9 @@ def _runtime(router: respx.MockRouter) -> respx.Route:
     return router.post(host=RUNTIME_HOST).mock(return_value=httpx.Response(200, json=CONVERSE_ANSWER))
 
 
-def _send(profile_arn: str, *, asynchronous: bool, **params: object) -> object:
+def _send(profile_arn: str, *, asynchronous: bool, route: str = "bedrock/converse/", **params: object) -> object:
     request: Final[Mapping[str, object]] = {
-        "model": f"bedrock/converse/{profile_arn}",
+        "model": f"{route}{profile_arn}",
         "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
         "tools": [COMPUTER_TOOLSET, WEATHER_TOOL],
         "aws_region_name": REGION,
@@ -94,15 +94,36 @@ def test_claude_toolset_to_a_profile_fronting_another_model_answers_400_naming_i
 
 
 @ASYNCHRONOUS
+@pytest.mark.parametrize(
+    "route", ["bedrock/converse/", f"bedrock/converse/{REGION}/", "bedrock/"], ids=["converse", "region-path", "plain"]
+)
 def test_claude_toolset_to_a_profile_fronting_another_model_is_dropped_under_drop_params(
+    router: respx.MockRouter, asynchronous: bool, route: str
+) -> None:
+    runtime: Final = _runtime(router)
+
+    _send(NOVA_PROFILE_ARN, asynchronous=asynchronous, route=route, drop_params=True)
+
+    body: Final = _sent_body(runtime)
+    assert "tools" not in body.get("additionalModelRequestFields", {})
+    assert [tool["toolSpec"]["name"] for tool in body["toolConfig"]["tools"]] == ["get_weather"]
+
+
+@ASYNCHRONOUS
+def test_tool_choice_naming_a_dropped_toolset_member_is_dropped_with_the_toolset(
     router: respx.MockRouter, asynchronous: bool
 ) -> None:
     runtime: Final = _runtime(router)
 
-    _send(NOVA_PROFILE_ARN, asynchronous=asynchronous, drop_params=True)
+    _send(
+        NOVA_PROFILE_ARN,
+        asynchronous=asynchronous,
+        drop_params=True,
+        tool_choice={"type": "function", "function": {"name": "screenshot"}},
+    )
 
     body: Final = _sent_body(runtime)
-    assert "tools" not in body.get("additionalModelRequestFields", {})
+    assert "toolChoice" not in body["toolConfig"]
     assert [tool["toolSpec"]["name"] for tool in body["toolConfig"]["tools"]] == ["get_weather"]
 
 

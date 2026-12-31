@@ -1310,8 +1310,7 @@ _ARN_RESOURCES_THAT_NAME_THEIR_MODEL: Final = (":foundation-model/", ":inference
 
 
 def _names_claude(model: str) -> bool:
-    named_model: Final = get_bedrock_base_model(model)
-    return named_model.startswith("anthropic") or named_model in litellm.anthropic_models
+    return _is_claude(model) or get_bedrock_base_model(model) in litellm.anthropic_models
 
 
 def _names_a_known_model(model: str) -> bool:
