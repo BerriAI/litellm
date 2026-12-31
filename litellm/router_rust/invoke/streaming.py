@@ -306,7 +306,14 @@ class StreamAttempt:
         """A same-group retry: the retried response with the retry count and budget, or the newest failure."""
         await self.release_stream_resources()
         retried: Final = await self.core.retry_stream(
-            self.op, self.request, self.origin(), trigger, caller_key_origin=self.caller_key_origin
+            self.op,
+            self.request,
+            self.origin(),
+            trigger,
+            pod_scope=self.core.pod_scope(
+                self.core.called_pod(self.deployment_id, self.kwargs, sync=False), sync=False
+            ),
+            caller_key_origin=self.caller_key_origin,
         )
         if len(retried) == 3:
             return retried
@@ -425,7 +432,7 @@ class StreamAttempt:
         routing note when no real suspension came first. The attempt checked the logging object."""
         if self.first_read_error_counts_nothing and not is_stream_ttft_expiry(error):
             return
-        _record_in_background(
+        self.failure_recording = _record_in_background(
             self.core.report_stream_failure(self.failure_logged(error), self._callbacks(sync=False), sent=self.request)
         )
 
@@ -814,13 +821,19 @@ def _restarting_the_deadline_after(step: Callable[[], _StepT], due: FirstOutputD
         due.restart()
 
 
+# A signal that arrives just before a blocking wait does not wake it, so its handler only runs once the wait times out
+_LONGEST_WAIT_DEAF_TO_CTRL_C: Final = 1.0
+
+
 def _next_wake_before(
     wakes: "queue.SimpleQueue[Callable[[], None] | None]", due: FirstOutputDue
 ) -> Callable[[], None] | None:
-    try:
-        return wakes.get(timeout=min(threading.TIMEOUT_MAX, max(0.0, due.at - time.monotonic())))
-    except queue.Empty:
-        return None
+    while True:
+        try:
+            return wakes.get(timeout=min(_LONGEST_WAIT_DEAF_TO_CTRL_C, max(0.0, due.at - time.monotonic())))
+        except queue.Empty:
+            if time.monotonic() >= due.at:
+                return None
 
 
 def _call_before(
@@ -867,18 +880,16 @@ def _call_before(
         finally:
             wakes.put(None)
 
-    threading.Thread(target=contextvars.copy_context().run, args=(read,), daemon=True).start()
     try:
+        threading.Thread(target=contextvars.copy_context().run, args=(read,), daemon=True).start()
         for wake in iter(functools.partial(_next_wake_before, wakes, due), None):
             wake()
+        if answer.cancel() or (answer.exception() is not None and time.monotonic() >= due.at):
+            raise _FirstOutputReadAbandoned
     except BaseException:
         abandoned.set_result(None)
         due.cut()
         raise
-    if answer.cancel() or (answer.exception() is not None and time.monotonic() >= due.at):
-        abandoned.set_result(None)
-        due.cut()
-        raise _FirstOutputReadAbandoned
     return answer.result()
 
 

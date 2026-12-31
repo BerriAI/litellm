@@ -1,4 +1,5 @@
 import itertools
+import re
 import reprlib
 import time
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
@@ -32,11 +33,14 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     DefsRefTargetNotASchemaError,
     defs_unpacked,
 )
+from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
+    LITELLM_RESPONSE_ONLY_MESSAGE_FIELDS,
+)
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.secret_managers.main import get_secret_str
-from litellm.types.llms.cohere import CohereV2ChatResponse
+from litellm.types.llms.cohere import CohereV2ChatResponse, CohereV2Usage
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAnnotation,
@@ -45,7 +49,7 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.utils import ModelResponse, Usage
 
-from ..common_utils import CohereError, CohereV2ModelResponseIterator
+from ..common_utils import CohereError, CohereV2ModelResponseIterator, cohere_v2_usage
 from ..common_utils import validate_environment as cohere_validate_environment
 
 if TYPE_CHECKING:
@@ -98,12 +102,127 @@ _DEFINITION_KEYWORDS: Final = frozenset({"$defs", "definitions"})
 _INLINED_REF_KEYS: Final = JSON_SCHEMA_KEPT_REF_SIBLINGS | {"$ref"}
 _PATTERN_SYNTAX_COHERE_REJECTS: Final = ("(?=", "(?!", "(?<=", "(?<!")
 _COHERE_PROVIDERS: Final = ("cohere_chat", "cohere")
+_VERSIONED_NAME: Final = re.compile(r"(.+)-(?:\d{2}-\d{4}|\d+\.\d+)")
+_COHERE_ASSISTANT_FIELDS: Final = frozenset({"role", "content", "tool_calls", "tool_plan", "citations"})
+_COHERE_TOOL_CALL_FIELDS: Final = frozenset({"id", "type", "function"})
+_COHERE_FUNCTION_FIELDS: Final = frozenset({"name", "arguments"})
+_HISTORY: Final = TypeAdapter(list[object])
 _SCHEMA_DEPTH_CHECKED: Final = 64
 _RESPONSE_FORMAT_SCHEMA_TOO_DEEP: Final = (
     f"LiteLLM does not check a Cohere response_format schema nested more than {_SCHEMA_DEPTH_CHECKED} levels deep."
 )
 _REQUEST_BODY: Final = TypeAdapter(dict[str, object])
 _NOT_SET: Final = object()
+
+
+def _is_signed(block: object) -> bool:
+    match block:
+        case {"signature": str(signature)}:
+            return bool(signature)
+        case _:
+            return False
+
+
+def _thinking_block_text(block: object) -> str:
+    match block:
+        case {"type": "thinking", "thinking": str(thinking)}:
+            return thinking
+        case _:
+            return ""
+
+
+def _replayed_reasoning(message: Mapping[str, object]) -> str:
+    blocks: Final = as_object_list(message.get("thinking_blocks")) or ()
+    if any(map(_is_signed, blocks)):
+        return ""
+    reasoning_content: Final = message.get("reasoning_content")
+    if isinstance(reasoning_content, str) and reasoning_content:
+        return reasoning_content
+    return "\n".join(text for block in blocks if (text := _thinking_block_text(block)))
+
+
+def _assistant_content_parts(content: object) -> tuple[object, ...]:
+    if isinstance(content, str):
+        return ({"type": "text", "text": content},) if content else ()
+    return tuple(as_object_list(content) or ())
+
+
+def _has_thinking_part(content_parts: tuple[object, ...]) -> bool:
+    return any((as_str_mapping(part) or _NOTHING).get("type") == "thinking" for part in content_parts)
+
+
+def _holds_more_than_thinking(content: object) -> bool:
+    return any(
+        (as_str_mapping(part) or _NOTHING).get("type") != "thinking" for part in _assistant_content_parts(content)
+    )
+
+
+def _cohere_tool_call(tool_call: object) -> object:
+    fields: Final = as_str_mapping(tool_call)
+    if fields is None:
+        return tool_call
+    kept: Final = {key: value for key, value in fields.items() if key in _COHERE_TOOL_CALL_FIELDS}
+    function: Final = as_str_mapping(kept.get("function"))
+    if function is None:
+        return kept
+    return {**kept, "function": {key: value for key, value in function.items() if key in _COHERE_FUNCTION_FIELDS}}
+
+
+def _cohere_assistant_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
+    tool_calls: Final = as_object_list(fields.get("tool_calls"))
+    kept: Final = {key: value for key, value in fields.items() if key in _COHERE_ASSISTANT_FIELDS}
+    if not tool_calls:
+        return kept
+    return {**kept, "tool_calls": [_cohere_tool_call(tool_call) for tool_call in tool_calls]}
+
+
+def _without_reply_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in fields.items() if key not in LITELLM_RESPONSE_ONLY_MESSAGE_FIELDS}
+
+
+def _without_calls_repeated_from(message: object, previous: object) -> object | None:
+    fields: Final = as_str_mapping(message)
+    prior: Final = as_str_mapping(previous)
+    if fields is None or prior is None:
+        return message
+    if fields.get("role") != "assistant" or prior.get("role") != "assistant":
+        return message
+    prior_calls: Final = as_object_list(prior.get("tool_calls")) or ()
+    tool_calls: Final = as_object_list(fields.get("tool_calls")) or ()
+    new_calls: Final = [call for call in tool_calls if call not in prior_calls]
+    if len(new_calls) == len(tool_calls):
+        return message
+    if new_calls:
+        return {**fields, "tool_calls": new_calls}
+    rest: Final = {key: value for key, value in fields.items() if key != "tool_calls"}
+    return rest if _holds_more_than_thinking(rest.get("content")) else None
+
+
+def _with_each_tool_call_once(messages: Sequence[object]) -> Sequence[object]:
+    kept: Final = (
+        _without_calls_repeated_from(message, previous) for message, previous in zip(messages, (None, *messages))
+    )
+    return [message for message in kept if message is not None]
+
+
+def _cohere_history_message(message: object, resends_thinking: bool) -> object:
+    fields: Final = as_str_mapping(message)
+    if fields is None:
+        return message
+    if fields.get("role") != "assistant":
+        return _without_reply_fields(fields)
+    turn: Final = _cohere_assistant_fields(fields)
+    reasoning: Final = _replayed_reasoning(fields) if resends_thinking else ""
+    content_parts: Final = _assistant_content_parts(turn.get("content"))
+    if not reasoning or not (content_parts or turn.get("tool_calls")) or _has_thinking_part(content_parts):
+        return turn
+    return {**turn, "content": [{"type": "thinking", "thinking": reasoning}, *content_parts]}
+
+
+def _response_part_text(content: object, part_type: str) -> str:
+    fields: Final = as_str_mapping(content) or _NOTHING
+    text: Final = fields.get(part_type)
+    return text if fields.get("type") == part_type and isinstance(text, str) else ""
 
 
 def _cohere_model_id(model: str) -> str:
@@ -121,6 +240,45 @@ def _any_model_supports(capability: Callable[..., bool], model_ids: tuple[str, .
         capability(model=model_id, custom_llm_provider=provider)
         for model_id, provider in itertools.product(model_ids, _COHERE_PROVIDERS)
     )
+
+
+def _declared_reasoning(model_id: str, provider: str) -> object:
+    try:
+        return litellm.get_model_info(model=model_id, custom_llm_provider=provider).get("supports_reasoning")
+    except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for a model the cost map does not list
+        return None
+
+
+def _alias_of(versioned_name: str) -> str | None:
+    versioned: Final = _VERSIONED_NAME.fullmatch(versioned_name)
+    return None if versioned is None else versioned.group(1)
+
+
+def _versioned_names(aliases: frozenset[str]) -> tuple[str, ...]:
+    return tuple(name for name in litellm.model_cost if _alias_of(name) in aliases)
+
+
+def _declares_no_reasoning(model_ids: tuple[str, ...]) -> bool:
+    return any(
+        _declared_reasoning(model_id, provider) is False
+        for model_id, provider in itertools.product(model_ids, _COHERE_PROVIDERS)
+    )
+
+
+@VersionCached
+def _known_to_reason(model: str, base_model: str | None) -> bool:
+    if _declares_no_reasoning(_cohere_model_ids(model, None)):
+        return False
+    model_ids: Final = _cohere_model_ids(model, base_model)
+    if _any_model_supports(litellm.supports_reasoning, model_ids):
+        return True
+    versions: Final = _versioned_names(frozenset(model_id.rpartition("/")[2] for model_id in model_ids))
+    return bool(versions) and all(_any_model_supports(litellm.supports_reasoning, (version,)) for version in versions)
+
+
+def _carries_reasoning(message: object) -> bool:
+    fields: Final = as_str_mapping(message)
+    return fields is not None and fields.get("role") == "assistant" and bool(_replayed_reasoning(fields))
 
 
 def _function_fields(tool: object) -> Mapping[str, object] | None:
@@ -271,21 +429,6 @@ def _cohere_tool_params(tools: object, derives_strict_tools: bool) -> Mapping[st
     sends_strict_tools: Final = derives_strict_tools and _any_tool_strict(listed)
     strict_tools: Final = {"strict_tools": True} if sends_strict_tools else _NOTHING
     return {"tools": [_without_strict(tool) for tool in listed], **strict_tools}
-
-
-def _tool_call_without_index(tool_call: object) -> object:
-    fields: Final = as_str_mapping(tool_call)
-    if fields is None or "index" not in fields:
-        return tool_call
-    return {key: value for key, value in fields.items() if key != "index"}
-
-
-def _message_without_tool_call_index(message: object) -> object:
-    fields: Final = as_str_mapping(message)
-    tool_calls: Final = as_object_list((fields or _NOTHING).get("tool_calls"))
-    if fields is None or tool_calls is None:
-        return message
-    return {**fields, "tool_calls": [_tool_call_without_index(tool_call) for tool_call in tool_calls]}
 
 
 def _sole_tool_name(tools: object) -> object:
@@ -726,6 +869,10 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
             "extra_body": {key: value for key, value in extra_body.items() if key != "strict_tools"},
         }
 
+    def _forwards_litellm_reply_fields(self, custom_llm_provider: str | None, api_base: str | None) -> bool:
+        """Cohere's history transform keeps only the fields Cohere takes, and reads thinking_blocks to resend reasoning."""
+        return True
+
     def transform_request(
         self,
         model: str,
@@ -746,8 +893,13 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
                 headers,
             )
         )
-        sent_messages: Final = as_object_list(data.get("messages")) or ()
-        return {**data, "messages": [_message_without_tool_call_index(message) for message in sent_messages]}
+        history: Final = _HISTORY.validate_python(data["messages"])
+        base_model: Final = litellm_params.get("base_model")
+        resends_thinking: Final = any(map(_carries_reasoning, history)) and _known_to_reason(
+            model, base_model if isinstance(base_model, str) else None
+        )
+        cohere_history: Final = [_cohere_history_message(message, resends_thinking) for message in history]
+        return {**data, "messages": _with_each_tool_call_once(cohere_history)}
 
     def transform_response(
         self,
@@ -778,6 +930,7 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
             model_response.choices[0].message.content = "".join(
                 [content.get("text", "") for content in cohere_content if content is not None]
             )
+        reasoning_content: Final = "".join(_response_part_text(content, "thinking") for content in cohere_content or ())
 
         ## ADD CITATIONS AS ANNOTATIONS
         annotations: list[ChatCompletionAnnotation] | None = None
@@ -804,27 +957,23 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
                 tool_calls=tool_calls,
                 content=None,
                 annotations=annotations,
+                reasoning_content=reasoning_content or None,
             )
             model_response.choices[0].message = _message
         else:
+            current_message: Final = model_response.choices[0].message
             if annotations:
-                current_message: Final = model_response.choices[0].message
                 current_message.annotations = annotations
-
-        ## CALCULATING USAGE - use cohere `billed_units` for returning usage
-        token_usage: Final = cohere_v2_chat_response["usage"].get("tokens", {})
-        prompt_tokens: Final = token_usage.get("input_tokens", 0)
-        completion_tokens: Final = token_usage.get("output_tokens", 0)
+            if reasoning_content:
+                current_message.reasoning_content = reasoning_content
 
         model_response.choices[0].finish_reason = map_finish_reason(  # rebind-ok: ModelResponse is filled in place
             cohere_v2_chat_response.get("finish_reason", "COMPLETE")
         )
         model_response.created = int(time.time())
         model_response.model = model
-        usage: Final = Usage(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=prompt_tokens + completion_tokens,
+        usage: Final = cohere_v2_usage(CohereV2Usage.model_validate(cohere_v2_chat_response["usage"])) or Usage(
+            prompt_tokens=0, completion_tokens=0, total_tokens=0
         )
         setattr(model_response, "usage", usage)
         return model_response
