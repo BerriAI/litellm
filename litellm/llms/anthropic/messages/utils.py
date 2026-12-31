@@ -153,6 +153,7 @@ def _json_array(value: object) -> Sequence[object] | None:
 
 
 _MAX_REPLACED_REFS: Final = 100
+_MAX_REF_HOPS: Final = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,7 +169,8 @@ def openai_strict_json_schema(schema: object) -> object:
     annotation next to a ``$ref`` below the root, such as the description the Anthropic SDK writes for a nested model.
     That ``$ref`` is replaced by the definition it points at, which is what the OpenAI SDK does with one. Definitions
     that refer to each other through such a ``$ref`` double the copy at every level, so only the first
-    ``_MAX_REPLACED_REFS`` are replaced and the rest are left as sent.
+    ``_MAX_REPLACED_REFS`` are replaced and the rest are left as sent. A definition that is itself such a ``$ref`` is
+    followed for ``_MAX_REF_HOPS`` definitions.
     """
     return _strict_schema(
         schema, _SchemaRoot(object_mapping(schema) or {}, iter(range(_MAX_REPLACED_REFS))), frozenset()
@@ -193,13 +195,19 @@ def _strict_nested_schema(schema: object, root: _SchemaRoot, inlined: frozenset[
     ref: Final = None if source is None else source.get("$ref")
     if source is None or not isinstance(ref, str) or ref in inlined:
         return _strict_schema(schema, root, inlined)
-    annotations: Final = {key: value for key, value in source.items() if key != "$ref"}
-    target: Final = (
-        _definition(root.schema, ref) if annotations and _ANNOTATION_KEYWORDS.issuperset(annotations) else None
-    )
-    if target is None or next(root.replacements_left, None) is None:
+    replaced: Final = reduce(lambda node, _: _described_ref_replaced(root.schema, node), range(_MAX_REF_HOPS), source)
+    if replaced is source or next(root.replacements_left, None) is None:
         return _strict_schema(schema, root, inlined)
-    return _strict_nested_schema({**target, **annotations}, root, inlined | {ref})
+    return _strict_schema(replaced, root, inlined | {ref})
+
+
+def _described_ref_replaced(root: Mapping[str, object], node: Mapping[str, object]) -> Mapping[str, object]:
+    ref: Final = node.get("$ref")
+    annotations: Final = {key: value for key, value in node.items() if key != "$ref"}
+    if not isinstance(ref, str) or not annotations or not _ANNOTATION_KEYWORDS.issuperset(annotations):
+        return node
+    target: Final = _definition(root, ref)
+    return node if target is None else {**target, **annotations}
 
 
 def _definition(root: Mapping[str, object], ref: str) -> Mapping[str, object] | None:
