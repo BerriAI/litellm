@@ -294,6 +294,8 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
             return Reply(content_type="text/event-stream", chunks=(opening, b""), abort_after=1)
         sent: Final = json.dumps(body.get("messages") or body.get("input"), ensure_ascii=False)
         placeholders: Final = list(dict.fromkeys(_PLACEHOLDERS.findall(sent)))
+        if request.target == "/v1/responses" and "return prose despite the format" in sent:
+            return responses_backend("prose", stream=body.get("stream") is True, text="[DOMAIN_1] is missing")(request)
         if request.target == "/v1/responses" and NUMERIC_ALIAS in sent:
             numeric_json: Final = '{"name":"42","count":42,"source":"Report"}'
             start: Final = numeric_json.index("Report")
@@ -1208,6 +1210,31 @@ def test_concurrent_responses_with_the_same_call_id_restore_each_requests_value(
     with ThreadPoolExecutor(max_workers=2) as pool:
         results: Final = tuple(pool.map(lookup, (EMAIL, OTHER_EMAIL)))
     assert results == ({"who": [EMAIL]}, {"who": [OTHER_EMAIL]})
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_responses_restore_prose_when_a_requested_json_document_is_invalid(rig: Rig, stream: bool) -> None:
+    response: Final = rig.gateway.request(
+        "POST",
+        "/v1/responses",
+        {
+            "model": MODEL,
+            "input": f"{EMAIL}, return prose despite the format",
+            "stream": stream,
+            "text": {"format": {"type": "json_object"}},
+            "guardrails": [TOKEN_MAP_DOMAINS],
+        },
+    )
+    assert response.status_code == 200, response.text
+    events: Final = _payloads(response.text, stream)
+    terminal: Final = object_value(events[-1]["response"]) if stream else events[0]
+    (message,) = list_value(terminal["output"])
+    (part,) = list_value(object_value(message)["content"])
+    text: Final = ResponseOutputText.model_validate(part).text
+    assert text == f"{EMAIL.partition('@')[2]} is missing"
+    if stream:
+        pieces: Final = (str(event["delta"]) for event in events if event.get("type") == "response.output_text.delta")
+        assert "".join(pieces) == text
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])

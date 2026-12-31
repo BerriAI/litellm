@@ -11,6 +11,7 @@ from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mappi
 from litellm.litellm_core_utils.guardrail_token_map import (
     UNRESTORABLE_TOKEN_MAP,
     RefusedTokenMap,
+    StreamingJsonReply,
     StreamingTokenText,
     TokenMap,
     asks_for_a_json_reply,
@@ -135,44 +136,13 @@ class _Event:
         self.ready = final or mapped is not None
 
 
-class _JsonPrefix:
-    """Delimiters and scalar values pass through. An escape switches the caller to whole-document restoration."""
-
-    def __init__(self, tokens: TokenMap) -> None:
-        self._value: Final = StreamingTokenText(tokens, as_json=True)
-        self._document: bool | None = None
-        self._quoted = False
-
-    @property
-    def has_pending(self) -> bool:
-        return self._value.has_pending
-
-    def append(self, text: str) -> str:
-        if self._document is None and (start := text.lstrip()):
-            self._document = start.startswith(("{", "["))
-        if self._document is not True:
-            return self._value.append(text)
-        visible: Final = StringIO()
-        for index, piece in enumerate(text.split('"')):
-            if index:
-                if self._quoted:
-                    _ = visible.write(self._value.finish())
-                _ = visible.write('"')
-                self._quoted = not self._quoted
-            _ = visible.write(self._value.append(piece) if self._quoted else piece)
-        return visible.getvalue()
-
-    def finish(self) -> str:
-        return self._value.finish()
-
-
 class _DeltaStream:
     """Retain the last unsettled event so finishing its field preserves the provider's event order and IDs."""
 
     def __init__(
         self, token_map: TokenMap, document: Callable[[str], str] | None, *, structured_text: bool, output_text: bool
     ) -> None:
-        self.cursor: Final = _JsonPrefix(token_map) if structured_text else StreamingTokenText(token_map)
+        self.cursor: Final = StreamingJsonReply(token_map) if structured_text else StreamingTokenText(token_map)
         self.offsets: Final = StreamPositions(token_map, structured=structured_text) if output_text else None
         self.buffer_document = document is not None and not structured_text
         self.released = 0
@@ -183,9 +153,8 @@ class _DeltaStream:
     def append(self, value: object, text: str) -> _Event:
         if self.last is not None:
             self.last.ready = True
-        if self.document is not None:
+        if self.buffer_document:
             _ = self.parts.write(text)
-            self.buffer_document = self.buffer_document or "\\" in text
         settled: Final = "" if self.buffer_document else self.cursor.append(text)
         if self.offsets is not None and not self.buffer_document:
             self.offsets.append(text, settled, pending=self.cursor.has_pending)
