@@ -167,6 +167,32 @@ describe("Artifacts page", () => {
     );
   });
 
+  it("saves settings once when Save changes is clicked again right after the first click", async () => {
+    const user = userEvent.setup();
+    const listing = {
+      artifacts: [],
+      has_more: false,
+      managed_viewer_fields: [],
+      viewer_policy: { allowed_link_domains: [], allowed_image_domains: [], allowed_data_origins: [] },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (request: Request) => (request.method === "GET" ? json(listing) : respond(request))),
+    );
+    useAuthorizedMock.mockReturnValue({ userId: "admin", userRole: "Admin", accessToken: "test" });
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Artifact settings" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    await user.click(dialog.getByRole("combobox", { name: "External links" }));
+    await user.click(await screen.findByRole("option", { name: "Any HTTPS destination" }));
+    const save = dialog.getByRole("button", { name: "Save changes" });
+    fireEvent.click(save);
+    fireEvent.click(save);
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(requests("PATCH")).toHaveLength(1);
+  });
+
   it("only lets admins edit the fields not managed by config and saves just the changed list", async () => {
     const user = userEvent.setup();
     const listing = {
@@ -366,6 +392,19 @@ describe("Artifacts page", () => {
         },
       ]),
     );
+  });
+
+  it("saves sharing once when Save is clicked again right after the first click", async () => {
+    const user = userEvent.setup();
+    renderPage();
+
+    await openShareDialog(user);
+    const save = screen.getByRole("button", { name: "Save" });
+    fireEvent.click(save);
+    fireEvent.click(save);
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(requests("PATCH")).toHaveLength(1);
   });
 
   it("shows who is already invited and withdraws every invite when they are all removed", async () => {

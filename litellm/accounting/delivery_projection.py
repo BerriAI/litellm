@@ -85,6 +85,10 @@ def entity_transactions(
     }
 
 
+def tag_spend(delivery: DeliveryProjection) -> tuple[tuple[str, float], ...]:
+    return _entity_totals(tuple(project(delivery.row)), "LiteLLM_TagTable")
+
+
 def _entity_totals(contributions: tuple[Contribution, ...], table: str) -> tuple[tuple[str, float], ...]:
     return tuple(
         (_entity_key(item), float(dict(item.increments)["spend"])) for item in contributions if item.table == table

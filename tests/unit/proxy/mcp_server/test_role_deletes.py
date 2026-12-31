@@ -49,17 +49,21 @@ def test_only_a_proxy_admin_deletes_a_server_that_acts_as_the_gateway_or_cannot_
 @pytest.mark.parametrize(
     "submitted_by, permissions, refused",
     [
-        ("author", (), "Your roles do not include this. Missing: mcp.submission.decide, mcp.submission.read"),
-        ("author", (Permission.MCP_SUBMISSION_DECIDE,), "Your roles do not include this. Missing: mcp.submission.read"),
-        ("author", (Permission.MCP_SUBMISSION_DECIDE, Permission.MCP_SUBMISSION_READ), None),
+        ("author", (), "Your roles do not include this. Missing: mcp.submission.approve, mcp.submission.read"),
+        (
+            "author",
+            (Permission.MCP_SUBMISSION_APPROVE,),
+            "Your roles do not include this. Missing: mcp.submission.read",
+        ),
+        ("author", (Permission.MCP_SUBMISSION_APPROVE, Permission.MCP_SUBMISSION_READ), None),
         (
             "u",
-            (Permission.MCP_SUBMISSION_DECIDE, Permission.MCP_SUBMISSION_READ),
+            (Permission.MCP_SUBMISSION_APPROVE, Permission.MCP_SUBMISSION_READ),
             "Only a proxy admin can do this. No role includes it.",
         ),
         (
             None,
-            (Permission.MCP_SUBMISSION_DECIDE, Permission.MCP_SUBMISSION_READ),
+            (Permission.MCP_SUBMISSION_APPROVE, Permission.MCP_SUBMISSION_READ),
             "Only a proxy admin can do this. No role includes it.",
         ),
     ],

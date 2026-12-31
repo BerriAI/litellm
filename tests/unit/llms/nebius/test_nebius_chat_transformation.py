@@ -281,6 +281,78 @@ def test_nebius_forwards_reasoning_effort_unchanged_for_a_model_the_catalog_does
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    ("effort", "expected"),
+    [
+        ("none", None),
+        ("minimal", "low"),
+        ("low", "low"),
+        ("medium", "medium"),
+        ("high", "high"),
+        ("xhigh", "high"),
+        ("max", "high"),
+    ],
+)
+@pytest.mark.parametrize("per_call", [True, False])
+def test_nebius_sends_an_undescribed_model_only_levels_every_chat_model_accepts_when_drop_params_is_on(
+    monkeypatch: pytest.MonkeyPatch, effort: str, expected: str | None, per_call: bool
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", not per_call)
+    params: Final = {"drop_params": True} if per_call else {}
+
+    assert _sent_body("acme/unlisted-reasoner", reasoning_effort=effort, **params).get("reasoning_effort") == expected
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("effort", ["none", *REASONING_EFFORT_STRENGTH_ORDER])
+def test_drop_params_leaves_reasoning_effort_alone_for_a_catalog_model_that_declares_no_levels(effort: str) -> None:
+    model: Final = next(
+        name
+        for name, row in _catalog_rows().items()
+        if row.get("supports_reasoning") and "reasoning_effort_levels" not in row
+    )
+
+    assert _sent_body(model, reasoning_effort=effort, drop_params=True)["reasoning_effort"] == effort
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("effort", ["none", "max"])
+def test_an_undescribed_nebius_model_keeps_the_levels_its_deployment_declares_when_drop_params_is_on(
+    effort: str,
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "unlisted",
+                "litellm_params": {
+                    "model": "nebius/acme/unlisted-reasoner",
+                    "api_key": "nebius-test-key",
+                    "drop_params": True,
+                },
+                "model_info": {"reasoning_effort_levels": ["none", "high", "max"]},
+            }
+        ]
+    )
+    with respx.mock() as upstream:
+        route: Final = upstream.post(TOKEN_FACTORY_CHAT_URL).respond(200, json=_chat_response("acme/unlisted-reasoner"))
+        router.completion(model="unlisted", messages=[{"role": "user", "content": "Hi"}], reasoning_effort=effort)
+
+    assert json.loads(route.calls.last.request.content)["reasoning_effort"] == effort
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_allowed_openai_params_sends_an_undescribed_nebius_model_the_level_as_asked_when_drop_params_is_on() -> None:
+    sent: Final = _sent_body(
+        "acme/unlisted-reasoner",
+        reasoning_effort="max",
+        drop_params=True,
+        allowed_openai_params=["reasoning_effort"],
+    )
+
+    assert sent["reasoning_effort"] == "max"
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
 @pytest.mark.parametrize("model", _models_declaring_reasoning_levels())
 @pytest.mark.parametrize("effort", REASONING_EFFORT_STRENGTH_ORDER)
 def test_nebius_rounds_reasoning_effort_down_when_the_operator_asks(
