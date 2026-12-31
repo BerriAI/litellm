@@ -2713,7 +2713,7 @@ async def test_sdk_call_with_a_model_list_offers_its_deployment_the_search_tool_
     name: Final = "bedrock/us.anthropic.claude-haiku-5-5"
     deployment: Final = {
         "model": "openai/responses/gpt-5.6",
-        "api_key": "sk-test",
+        "api_key": "<API_KEY>",
         "api_base": OPENAI_COMPATIBLE_API_BASE,
     }
 
