@@ -110,12 +110,27 @@ def _with_search_texts(value: object, texts: Iterator[str], depth: int) -> objec
     return _UNAPPLIABLE if _is_unappliable(rewritten_items) else rewritten_items
 
 
-def web_search_call_rewrite(item: Mapping[str, object], arguments: str) -> Mapping[str, object] | None:
+def _decoded_answer(arguments: str) -> object:
     try:
-        returned: Final = _ARGUMENTS_ADAPTER.validate_json(arguments)["texts"]
+        return _JSON_VALUE_ADAPTER.validate_json(arguments)
+    except ValidationError:
+        return arguments
+
+
+def _answer_texts(arguments: str, count: int) -> tuple[str, ...] | None:
+    decoded: Final = _decoded_answer(arguments)
+    if isinstance(decoded, str):
+        return (decoded,) * count
+    try:
+        return _ARGUMENTS_ADAPTER.validate_python(decoded)["texts"]
     except ValidationError:
         return None
-    if len(returned) != len(_item_texts(item)):
+
+
+def web_search_call_rewrite(item: Mapping[str, object], arguments: str) -> Mapping[str, object] | None:
+    sent_count: Final = len(_item_texts(item))
+    returned: Final = _answer_texts(arguments, sent_count)
+    if returned is None or len(returned) != sent_count:
         return None
     texts: Final = iter(returned)
     rewritten: Final = {

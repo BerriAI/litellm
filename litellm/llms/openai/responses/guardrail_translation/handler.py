@@ -630,9 +630,10 @@ def _write_back_history_tool_calls(
     """Write a guardrail's tool-call answer back to the input items.
 
     An answer that cannot be applied fails the request when ``strict``; otherwise it is
-    ignored and the call is sent as it was, as the chat path does. A resent web search's
-    answer always fails the request instead, since a search has no one field that could take
-    an answer in another shape, so ignoring it would send the text the guardrail changed.
+    ignored and the call is sent as it was, as the chat path does. A resent web search takes a
+    plain-text answer as the new value of every text it carries, as a function call takes it as
+    its arguments, and any other answer it cannot apply fails the request, since ignoring it
+    would send the text the guardrail changed.
     """
     if returned_tool_calls is None:
         return

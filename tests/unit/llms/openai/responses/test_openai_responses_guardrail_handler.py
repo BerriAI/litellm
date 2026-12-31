@@ -673,7 +673,7 @@ class SearchArgumentsAnsweringGuardrail(CustomGuardrail):
         input_type: Literal["request", "response"],
         logging_obj: LiteLLMLoggingObj | None = None,
     ) -> GenericGuardrailAPIInputs:
-        tool_calls = [
+        tool_calls: Final = [
             {**tool_call, "function": {**tool_call["function"], "arguments": self.answer}}
             for tool_call in inputs.get("tool_calls", [])
         ]
@@ -685,14 +685,14 @@ class SearchArgumentsAnsweringGuardrail(CustomGuardrail):
 @pytest.mark.parametrize(
     "answer",
     [
-        "[REDACTED]",
         '{"query": "fruit", "queries": ["fruit"]}',
         '["fruit", "fruit"]',
         '{"texts": ["fruit"]}',
         '{"texts": ["fruit", "fruit", "fruit"]}',
         '{"texts": ["fruit", 1]}',
+        "7",
     ],
-    ids=["not-json", "item-shaped-object", "bare-list", "text-dropped", "text-added", "text-became-number"],
+    ids=["item-shaped-object", "bare-list", "text-dropped", "text-added", "text-became-number", "number"],
 )
 async def test_a_web_search_call_answer_in_another_shape_refuses_the_request(answer: str, strict: bool) -> None:
     guardrail: Final = SearchArgumentsAnsweringGuardrail(answer, guardrail_name="reshape")
@@ -712,6 +712,38 @@ async def test_a_web_search_call_answer_in_another_shape_refuses_the_request(ans
 
     assert data["input"] == original["input"]
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict", [False, True], ids=["default", "with-tool-call-text-flag"])
+@pytest.mark.parametrize("answer", ["[REDACTED]", '"[REDACTED]"'], ids=["plain-text", "json-string"])
+async def test_a_plain_text_answer_replaces_every_text_in_a_resent_web_search_call(answer: str, strict: bool) -> None:
+    guardrail: Final = SearchArgumentsAnsweringGuardrail(answer, guardrail_name="whole-value")
+    guardrail.scan_tool_calls_as_text = strict
+    search_item: Final = {
+        "type": "web_search_call",
+        "id": "ws_1",
+        "status": "completed",
+        "action": {
+            "type": "search",
+            "query": "persimmon",
+            "queries": ["persimmon", "persimmon tree"],
+            "sources": [{"type": "url", "url": "https://persimmon.example"}],
+        },
+    }
+    data: Final = _search_request(copy.deepcopy(search_item))
+
+    await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+    assert data["input"][1] == {
+        **search_item,
+        "action": {
+            "type": "search",
+            "query": "[REDACTED]",
+            "queries": ["[REDACTED]", "[REDACTED]"],
+            "sources": [{"type": "url", "url": "[REDACTED]"}],
+        },
+    }
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("strict", [False, True], ids=["default", "with-tool-call-text-flag"])
