@@ -1327,6 +1327,55 @@ async def test_router_decisions_bill_a_request_price_equal_to_the_deployments_th
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "api_base", "deployment_prices"),
+    [
+        (
+            "litellm_proxy/openai/gpt-6-luna",
+            "https://proxy.example/v1",
+            {"input_cost_per_token": 0, "output_cost_per_token": 0},
+        ),
+        ("litellm_proxy/openai/gpt-6-luna", "https://proxy.example/v1", {"output_cost_per_token": 0.002}),
+        ("litellm_proxy/openai/gpt-6-luna", "https://proxy.example/v1", {"input_cost_per_token": -0.0001}),
+        (
+            "openai/gpt-6-luna",
+            "https://openai.example/v1",
+            {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
+        ),
+    ],
+    ids=["zero-priced-proxy", "output-priced-proxy", "negative-proxy", "priced-direct"],
+)
+async def test_router_decisions_bill_the_same_when_the_caller_sends_its_own_key(
+    respx_mock: respx.MockRouter, model: str, api_base: str, deployment_prices: Mapping[str, float]
+) -> None:
+    respx_mock.post("https://proxy.example/v1/decisions").respond(
+        json=_UNCACHED_PREDICATE_RESPONSE, headers={"x-litellm-response-cost": "0.00042"}
+    )
+    respx_mock.post("https://openai.example/v1/decisions").respond(json=_UNCACHED_PREDICATE_RESPONSE)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "priced-decisions",
+                "litellm_params": {
+                    "model": model,
+                    "api_base": api_base,
+                    "api_key": "configured-key",
+                    **deployment_prices,
+                },
+            }
+        ]
+    )
+
+    configured_key: Final = await router.adecisions(model="priced-decisions", **_PROXY_COST_REQUEST)
+    callers_key: Final = await router.adecisions(
+        model="priced-decisions", **_PROXY_COST_REQUEST, api_key="callers-own-key"
+    )
+
+    assert configured_key._hidden_params["response_cost"] > 0
+    assert callers_key._hidden_params["response_cost"] == pytest.approx(configured_key._hidden_params["response_cost"])
+
+
+@pytest.mark.asyncio
 async def test_litellm_proxy_systemone_goes_to_the_proxy_systemone_endpoint_unchanged(
     respx_mock: respx.MockRouter,
 ) -> None:

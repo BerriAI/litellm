@@ -16580,7 +16580,6 @@ def test_a_flat_per_call_price_bills_a_long_prompt_at_that_price(
     assert response._hidden_params["response_cost"] == pytest.approx(_LONG_PROMPT_TOKENS * 0.001 + 10 * 0.002)
 
 
-
 def test_a_router_litellm_proxy_chat_whose_malformed_price_drop_params_dropped_bills_the_proxy_cost(
     respx_mock: respx.MockRouter,
 ) -> None:
@@ -16607,6 +16606,55 @@ def test_a_router_litellm_proxy_chat_whose_malformed_price_drop_params_dropped_b
     )
 
     assert response._hidden_params["response_cost"] == pytest.approx(0.00058)
+
+
+@pytest.mark.parametrize(
+    ("model", "api_base", "deployment_prices"),
+    [
+        (
+            "litellm_proxy/openai/gpt-6-luna",
+            "https://proxy.example/v1",
+            {"input_cost_per_token": 0, "output_cost_per_token": 0},
+        ),
+        ("litellm_proxy/openai/gpt-6-luna", "https://proxy.example/v1", {"output_cost_per_token": 0.002}),
+        (
+            "openai/gpt-6-luna",
+            "https://openai.example/v1",
+            {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
+        ),
+    ],
+    ids=["zero-priced-proxy", "output-priced-proxy", "priced-direct"],
+)
+def test_a_router_chat_call_bills_the_same_when_the_caller_sends_its_own_key(
+    respx_mock: respx.MockRouter, model: str, api_base: str, deployment_prices: Mapping[str, float]
+) -> None:
+    respx_mock.post("https://proxy.example/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200, json=_cached_luna_chat_answer().json(), headers={"x-litellm-response-cost": "0.00058"}
+        )
+    )
+    respx_mock.post("https://openai.example/v1/chat/completions").mock(return_value=_cached_luna_chat_answer())
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "priced",
+                "litellm_params": {
+                    "model": model,
+                    "api_base": api_base,
+                    "api_key": "configured-key",
+                    **deployment_prices,
+                },
+            }
+        ]
+    )
+
+    configured_key: Final = router.completion(model="priced", messages=[{"role": "user", "content": "hi"}])
+    callers_key: Final = router.completion(
+        model="priced", messages=[{"role": "user", "content": "hi"}], api_key="callers-own-key"
+    )
+
+    assert configured_key._hidden_params["response_cost"] > 0
+    assert callers_key._hidden_params["response_cost"] == pytest.approx(configured_key._hidden_params["response_cost"])
 
 
 def test_a_priced_chat_call_whose_metadata_has_a_key_that_is_not_text_is_answered(respx_mock: respx.MockRouter) -> None:
@@ -16660,6 +16708,7 @@ def test_a_deployment_input_price_bills_a_long_chat_prompt_when_the_request_pric
     )
 
     assert response._hidden_params["response_cost"] == pytest.approx(_LONG_PROMPT_TOKENS * 0.0005 + 10 * 0.002)
+
 
 class _PreCallParamsRecorder(CustomLogger):
     def __init__(self) -> None:

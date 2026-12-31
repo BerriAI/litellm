@@ -62,7 +62,17 @@ def request_price_fields(kwargs: Mapping[str, object]) -> Mapping[str, object]:
 
 def _registered_entry(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
     deployment: Final = _router_deployment_model_info(kwargs)
-    return _cost_map_entry(str(deployment["id"])) if deployment is not None else None
+    return _cost_map_entry(registered_deployment_id(deployment)) if deployment is not None else None
+
+
+def registered_deployment_id(model_info: Mapping[str, object]) -> str:
+    """The id a Router deployment's prices are registered under. A copy the Router makes for a caller's own
+    credentials gets a fresh id it never registers, and keeps the configured deployment's id as ``original_model_id``."""
+    model_id: Final = str(model_info["id"])
+    original: Final = model_info.get("original_model_id")
+    if model_id in litellm.model_cost or not isinstance(original, str) or original not in litellm.model_cost:
+        return model_id
+    return original
 
 
 def _custom_fields(kwargs: Mapping[str, object], registered: Mapping[str, object] | None) -> Mapping[str, object]:
