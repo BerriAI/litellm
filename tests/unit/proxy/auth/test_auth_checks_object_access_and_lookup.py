@@ -1431,6 +1431,115 @@ def test_cancelling_a_request_mid_registry_scan_cancels_the_scan_and_frees_the_l
     _run_on_autojump_clock(scenario)
 
 
+def test_hung_uninterruptible_registry_fetch_does_not_park_waiters_on_load_lock(
+    _clear_db_lookup_stall, monkeypatch: pytest.MonkeyPatch
+):
+    """If a holder stalls in an await that swallows CancelledError inside the lock, a waiter times out,
+    negative-caches the unusable state without releasing a lock it never acquired, and returns None."""
+
+    async def scenario(loop: AutojumpClockLoop) -> None:
+        cache: Final = _cache_on_loop_clock(loop)
+        lock: Final = asyncio.Lock()
+        fetch_started: Final = asyncio.Event()
+        release_holder: Final = asyncio.Event()
+
+        async def hung_fetch() -> tuple[str, ...]:
+            fetch_started.set()
+            while not release_holder.is_set():
+                try:
+                    await release_holder.wait()
+                except asyncio.CancelledError:
+                    pass
+            return ("tag-a",)
+
+        holder: Final = asyncio.ensure_future(
+            auth_checks._load_bounded_registry(
+                cache_key=AuthObject.tag_registry(),
+                overflow_sentinel=TAG_REGISTRY_OVERFLOW_SENTINEL,
+                max_size=10,
+                load_lock=lock,
+                fetch_ids=hung_fetch,
+                user_api_key_cache=cache,
+            )
+        )
+        await fetch_started.wait()
+
+        with patch(  # test-quality-ok: lowers the module-level lookup deadline so the hung-lock test runs fast
+            "litellm.proxy.db.db_lookup_gate.PROXY_DB_LOOKUP_DEADLINE_SECONDS", 0.05
+        ):
+            waiter_result: Final = await auth_checks._load_bounded_registry(
+                cache_key=AuthObject.tag_registry(),
+                overflow_sentinel=TAG_REGISTRY_OVERFLOW_SENTINEL,
+                max_size=10,
+                load_lock=lock,
+                fetch_ids=hung_fetch,
+                user_api_key_cache=cache,
+            )
+
+        assert waiter_result is None
+        assert lock.locked() is True
+        assert await cache.async_get_cache(key=AuthObject.tag_registry()) == TAG_REGISTRY_OVERFLOW_SENTINEL
+
+        # Subsequent caller hits the negative cache immediately without waiting on the locked holder.
+        third_result: Final = await auth_checks._load_bounded_registry(
+            cache_key=AuthObject.tag_registry(),
+            overflow_sentinel=TAG_REGISTRY_OVERFLOW_SENTINEL,
+            max_size=10,
+            load_lock=lock,
+            fetch_ids=hung_fetch,
+            user_api_key_cache=cache,
+        )
+        assert third_result is None
+        assert lock.locked() is True
+
+        release_holder.set()
+        assert await holder == frozenset({"tag-a"})
+        assert lock.locked() is False
+
+    _run_on_autojump_clock(scenario)
+
+
+def test_cancelling_a_waiter_while_waiting_on_registry_load_lock_does_not_leak_lock():
+    """Cancelling a waiter queued behind a held registry load lock leaves the holder intact and does not leak."""
+
+    async def scenario(loop: AutojumpClockLoop) -> None:
+        cache: Final = _cache_on_loop_clock(loop)
+        lock: Final = asyncio.Lock()
+        await lock.acquire()
+
+        waiter: Final = asyncio.ensure_future(
+            auth_checks._load_bounded_registry(
+                cache_key=AuthObject.tag_registry(),
+                overflow_sentinel=TAG_REGISTRY_OVERFLOW_SENTINEL,
+                max_size=10,
+                load_lock=lock,
+                fetch_ids=AsyncMock(return_value=("tag-a",)),
+                user_api_key_cache=cache,
+            )
+        )
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+        assert lock.locked() is True
+        lock.release()
+        assert lock.locked() is False
+
+        loaded: Final = await auth_checks._load_bounded_registry(
+            cache_key=AuthObject.tag_registry(),
+            overflow_sentinel=TAG_REGISTRY_OVERFLOW_SENTINEL,
+            max_size=10,
+            load_lock=lock,
+            fetch_ids=AsyncMock(return_value=("tag-a",)),
+            user_api_key_cache=cache,
+        )
+        assert loaded == frozenset({"tag-a"})
+        assert lock.locked() is False
+
+    _run_on_autojump_clock(scenario)
+
+
 _ACCESS_GROUP_MODEL_LIST: Final = (
     {
         "model_name": "gpt-4o",
