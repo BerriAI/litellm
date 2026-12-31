@@ -447,7 +447,12 @@ from litellm.proxy.litellm_pre_call_utils import (
     sanitize_for_log,
 )
 from litellm.proxy.policy_engine.response_retrieval import attach_post_call_pipelines_to_retrieval
-from litellm.types.litellm_params import STREAM_USAGE_EXTRA_BODY_FIELD, STREAM_USAGE_FIELDS, STREAM_USAGE_INJECTED_FIELD
+from litellm.types.litellm_params import (
+    STREAM_USAGE_EXTRA_BODY_FIELD,
+    STREAM_USAGE_FIELDS,
+    STREAM_USAGE_INJECTED_FIELD,
+    STREAM_USAGE_STRIPPED_FIELD,
+)
 from litellm.types.utils import (
     CallTypes,
     Choices,
@@ -1236,8 +1241,12 @@ def stream_usage_tracking_updates(
         return for_top_level
     sent: Final = extra_body["stream_options"]
     asked: Final = _stream_options_the_caller_asked_for(data.get("stream_options"), sent)
-    if _leaves_usage_to_each_deployment(data, general_settings, asked, supports_stream_options):
-        return {**for_top_level, STREAM_USAGE_EXTRA_BODY_FIELD: True}
+    if _leaves_usage_to_each_deployment(data, general_settings, supports_stream_options):
+        return {
+            **for_top_level,
+            **({} if _asks_for_usage(asked) else {STREAM_USAGE_STRIPPED_FIELD: True}),
+            STREAM_USAGE_EXTRA_BODY_FIELD: True,
+        }
     for_extra_body: Final = sent_body_stream_usage_updates(
         {**data, "stream_options": sent}, general_settings, route_type, supports_stream_options
     )
@@ -1264,7 +1273,6 @@ def stream_usage_tracking_updates(
 def _leaves_usage_to_each_deployment(
     data: Mapping[str, object],
     general_settings: Mapping[str, object],
-    asked: object,
     supports_stream_options: Callable[[], bool],
 ) -> bool:
     always_include: Final = general_settings.get("always_include_stream_usage")
@@ -1272,7 +1280,6 @@ def _leaves_usage_to_each_deployment(
         data.get("stream") is True
         and always_include is not True
         and always_include is not False
-        and not _asks_for_usage(asked)
         and not supports_stream_options()
     )
 

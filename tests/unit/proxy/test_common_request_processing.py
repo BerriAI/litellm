@@ -15194,25 +15194,50 @@ class TestApplyStreamUsageTracking:
         assert sent_in_extra_body["_litellm_strip_stream_usage"] is sent_top_level["_litellm_strip_stream_usage"] is True
 
     @pytest.mark.parametrize(
-        ("extra_body_stream_options", "general_settings", "top_level_stream_options", "left_to_each_deployment"),
+        (
+            "extra_body_stream_options",
+            "general_settings",
+            "top_level_stream_options",
+            "left_to_each_deployment",
+            "hides_usage_chunk",
+        ),
         [
-            pytest.param({"include_usage": False}, {}, None, True, id="usage-off"),
+            pytest.param({"include_usage": False}, {}, None, True, True, id="usage-off"),
             pytest.param(
-                {"include_usage": False, "continuous_usage_stats": True}, {}, None, True, id="usage-off-beside-other-keys"
+                {"include_usage": False, "continuous_usage_stats": True},
+                {},
+                None,
+                True,
+                True,
+                id="usage-off-beside-other-keys",
             ),
-            pytest.param({"include_usage": 0}, {}, None, True, id="non-boolean"),
-            pytest.param(None, {}, None, True, id="null"),
-            pytest.param({}, {}, {"include_usage": True}, False, id="top-level-usage-request"),
-            pytest.param({"include_usage": True}, {}, None, False, id="usage-request"),
-            pytest.param({"include_usage": False}, {"always_include_stream_usage": False}, None, False, id="tracking-off"),
+            pytest.param({"include_usage": 0}, {}, None, True, True, id="non-boolean"),
+            pytest.param(None, {}, None, True, True, id="null"),
+            pytest.param(
+                {"include_usage": False}, {}, {"include_usage": True}, True, True, id="opt-out-beside-top-level-request"
+            ),
+            pytest.param({}, {}, {"include_usage": True}, True, False, id="top-level-usage-request"),
+            pytest.param(
+                {"continuous_usage_stats": True},
+                {},
+                {"include_usage": True},
+                True,
+                False,
+                id="top-level-usage-request-beside-other-keys",
+            ),
+            pytest.param({"include_usage": True}, {}, None, True, False, id="usage-request"),
+            pytest.param(
+                {"include_usage": False}, {"always_include_stream_usage": False}, None, False, False, id="tracking-off"
+            ),
         ],
     )
-    def test_a_group_without_full_stream_options_support_leaves_the_extra_body_opt_out_to_each_deployment(
+    def test_a_group_without_full_stream_options_support_leaves_the_extra_body_stream_options_to_each_deployment(
         self,
         extra_body_stream_options: object,
         general_settings: dict[str, bool],
         top_level_stream_options: dict[str, bool] | None,
         left_to_each_deployment: bool,
+        hides_usage_chunk: bool,
     ):
         sent: Final = {"stream_options": extra_body_stream_options, "top_k": 5}
         top_level: Final = {"stream_options": top_level_stream_options} if top_level_stream_options else {}
@@ -15224,6 +15249,7 @@ class TestApplyStreamUsageTracking:
 
         assert data["extra_body"] == sent
         assert (data.get(STREAM_USAGE_EXTRA_BODY_FIELD) is True) is left_to_each_deployment
+        assert (data.get("_litellm_strip_stream_usage") is True) is hides_usage_chunk
 
     def test_a_client_sent_per_deployment_flag_is_cleared(self):
         data: Final = {"stream": True, STREAM_USAGE_EXTRA_BODY_FIELD: True}

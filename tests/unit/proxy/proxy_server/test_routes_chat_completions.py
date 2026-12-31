@@ -511,6 +511,40 @@ async def test_a_proxy_that_always_includes_stream_usage_keeps_the_usage_chunk_s
     assert _usage_frame_choice_counts(with_extra_body) == _usage_frame_choice_counts(without_extra_body)
 
 
+async def test_an_extra_body_opt_out_hides_the_usage_chunk_on_a_deployment_without_stream_options_support(
+    app, auth_as, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    frames, sent, _ = await _stream_through_the_proxy(
+        app,
+        auth_as,
+        monkeypatch,
+        respx_mock,
+        {},
+        {"stream_options": {"include_usage": True}, "extra_body": {"stream_options": {"include_usage": False}}},
+        _BilledTokensLogger(),
+        deployment_model="deepinfra/openai/gpt-oss-120b",
+    )
+
+    assert (sent.get("stream_options") or {}).get("include_usage") is not False
+    assert [frame["usage"] for frame in frames if frame.get("usage")] == []
+
+
+async def test_a_proxy_that_never_includes_stream_usage_sends_the_extra_body_opt_out_as_sent(
+    app, auth_as, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    _, sent, _ = await _stream_through_the_proxy(
+        app,
+        auth_as,
+        monkeypatch,
+        respx_mock,
+        {"always_include_stream_usage": False},
+        {"extra_body": {"stream_options": {"include_usage": False}}},
+        _BilledTokensLogger(),
+    )
+
+    assert sent["stream_options"] == {"include_usage": False}
+
+
 async def test_a_deployment_without_stream_options_support_gets_the_callers_other_stream_options_without_the_opt_out(
     app, auth_as, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:

@@ -12,11 +12,10 @@ def extra_body_for_deployment_stream_usage(
     if not bills_stream_usage or extra_body is None or "stream_options" not in extra_body:
         return params
     sent: Final = as_str_mapping(extra_body["stream_options"]) or {}
-    kept: Final = {key: value for key, value in sent.items() if key != "include_usage"}
     stream_options: Final = (
-        {**kept, "include_usage": True}
+        {**sent, "include_usage": True}
         if supports_openai_param(model, "stream_options", custom_llm_provider=custom_llm_provider)
-        else kept
+        else {key: value for key, value in sent.items() if key != "include_usage" or value is True}
     )
     without_stream_options: Final = {key: value for key, value in extra_body.items() if key != "stream_options"}
     return {

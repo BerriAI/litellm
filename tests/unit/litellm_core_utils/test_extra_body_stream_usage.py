@@ -18,6 +18,9 @@ _LACKS: Final = {"model": "openai/gpt-oss-120b", "custom_llm_provider": "deepinf
             id="usage-off-beside-other-keys",
         ),
         pytest.param(None, {"include_usage": True}, id="null"),
+        pytest.param(
+            {"continuous_usage_stats": True}, {"continuous_usage_stats": True, "include_usage": True}, id="other-keys"
+        ),
         pytest.param("off", {"include_usage": True}, id="non-object"),
     ],
 )
@@ -40,6 +43,11 @@ def test_a_deployment_that_supports_stream_options_is_asked_for_usage(sent: obje
         ),
         pytest.param({"include_usage": 0}, {"top_k": 5}, id="non-boolean"),
         pytest.param(None, {"top_k": 5}, id="null"),
+        pytest.param(
+            {"include_usage": True, "continuous_usage_stats": True},
+            {"stream_options": {"include_usage": True, "continuous_usage_stats": True}, "top_k": 5},
+            id="usage-request-kept",
+        ),
     ],
 )
 def test_a_deployment_without_stream_options_support_drops_only_the_usage_opt_out(sent: object, extra_body: object):
