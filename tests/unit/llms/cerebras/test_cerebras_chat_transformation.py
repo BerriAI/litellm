@@ -1,3 +1,5 @@
+from typing import Final
+
 import pytest
 
 import litellm
@@ -40,7 +42,7 @@ def test_core_openai_params_still_supported() -> None:
 
 
 def test_parallel_tool_calls_false_reaches_cerebras_without_drop_params() -> None:
-    result = CerebrasConfig().map_openai_params(
+    result: Final = CerebrasConfig().map_openai_params(
         non_default_params={"parallel_tool_calls": False},
         optional_params={},
         model="gpt-oss-120b",
