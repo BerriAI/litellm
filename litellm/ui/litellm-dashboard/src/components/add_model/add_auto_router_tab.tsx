@@ -7,6 +7,7 @@ import { getForecastConfigError, isForecastClassifier } from "../add_model/forec
 import React, { useEffect, useState } from "react";
 import BlockedReasonTooltip from "./BlockedReasonTooltip";
 import { useSwitchyardOption } from "./SwitchyardRouterForm";
+import { useEmissaryOption } from "./EmissaryRouterForm";
 import { useTranslation } from "react-i18next";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
@@ -168,6 +169,8 @@ const AddAutoRouterTab: React.FC<AddAutoRouterTabProps> = ({
   const form = useZodForm(autoRouterSchema(requiresTeamScope), { defaultValues: EMPTY_FORM_VALUES });
   const watchedName = useWatch({ control: form.control, name: "auto_router_name" });
   const switchyard = useSwitchyardOption(accessToken, watchedName, isProxyAdminRole(userRole));
+  const emissary = useEmissaryOption(accessToken, watchedName, isProxyAdminRole(userRole));
+  const vendor = [switchyard, emissary].find((option) => option.selected);
   const watchedTeamId = useWatch({ control: form.control, name: "team_id" });
   const actor = { userRole, userID: userId ?? null, isViewOnly: false };
   const isMemberManaged =
@@ -417,6 +420,7 @@ const AddAutoRouterTab: React.FC<AddAutoRouterTabProps> = ({
       : simpleBlockedReason ?? submitBlockedReason ?? routerAvailability.saveBlockedReason;
   const handleClassifierChange = (config: ComplexityRouterConfigValue) => {
     switchyard.deselect();
+    emissary.deselect();
     setSelectedPreset(undefined);
     if (!advanced && detailedSetup && !isForecastClassifier(config.classifier_type)) {
       setPrefillAttempted(true);
@@ -516,13 +520,13 @@ const AddAutoRouterTab: React.FC<AddAutoRouterTabProps> = ({
     await handleAddAutoRouterSubmit(submitValues, accessToken, () => form.reset(EMPTY_FORM_VALUES), handleOk);
   };
 
-  const submitSwitchyard = async (name: string) => {
+  const submitVendor = async (name: string, selected: Pick<typeof switchyard | typeof emissary, "submit">) => {
     if (requiresTeamScope && !(await form.trigger(["auto_router_name", "team_id"]))) {
       toast.fromError(t("addModel.addAutoRouterTab.requiredFieldsMissing"));
       return;
     }
     const accessGroups = isMemberManaged ? undefined : form.getValues("model_access_group");
-    await switchyard.submit(
+    await selected.submit(
       name,
       {
         ...teamScopePayload(requiresTeamScope, form.getValues("team_id")),
@@ -545,7 +549,7 @@ const AddAutoRouterTab: React.FC<AddAutoRouterTabProps> = ({
 
     setIsSubmitting(true);
     try {
-      await (switchyard.selected ? submitSwitchyard(name) : submitRecommendedRouter(name));
+      await (vendor ? submitVendor(name, vendor) : submitRecommendedRouter(name));
     } finally {
       setIsSubmitting(false);
     }
@@ -683,7 +687,10 @@ const AddAutoRouterTab: React.FC<AddAutoRouterTabProps> = ({
               )}
 
               <AutoRouterClassifierTabs
-                switchyard={switchyard.option({ capable: hard?.name, efficient: everyday?.name })}
+                vendors={[
+                  switchyard.option({ capable: hard?.name, efficient: everyday?.name }, emissary.deselect),
+                  emissary.option(switchyard.deselect),
+                ].flatMap((card) => (card ? [card] : []))}
                 value={complexityRouterConfig}
                 onChange={handleClassifierChange}
                 decisionModel={
@@ -772,7 +779,7 @@ const AddAutoRouterTab: React.FC<AddAutoRouterTabProps> = ({
                       type="button"
                       variant="outline"
                       data-testid="auto-router-test-routing-btn"
-                      hidden={switchyard.selected}
+                      hidden={Boolean(vendor)}
                       disabled={unavailableReason !== null || submitBlockedReason !== null || isSubmitting}
                       onClick={() => setIsRoutingTestVisible(true)}
                     >
@@ -784,7 +791,7 @@ const AddAutoRouterTab: React.FC<AddAutoRouterTabProps> = ({
                       type="button"
                       variant="outline"
                       data-testid="auto-router-test-connect-btn"
-                      hidden={switchyard.selected}
+                      hidden={Boolean(vendor)}
                       onClick={handleTestConnection}
                       disabled={isTestingConnection || unavailableReason !== null}
                     >
@@ -792,10 +799,10 @@ const AddAutoRouterTab: React.FC<AddAutoRouterTabProps> = ({
                       {t("addModel.addAutoRouterTab.testConnection")}
                     </Button>
                   </ControlPlaneActionTooltip>
-                  <BlockedReasonTooltip reason={switchyard.selected ? null : saveBlockedReason}>
+                  <BlockedReasonTooltip reason={vendor ? null : saveBlockedReason}>
                     <Button
                       type="button"
-                      disabled={(!switchyard.selected && saveBlockedReason !== null) || isSubmitting}
+                      disabled={(!vendor && saveBlockedReason !== null) || isSubmitting}
                       onClick={() => {
                         void handleAutoRouterSubmit();
                       }}

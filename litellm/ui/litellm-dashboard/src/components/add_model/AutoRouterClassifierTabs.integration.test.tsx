@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, renderWithProviders, screen, waitFor, within } from "../../../tests/test-utils";
 import { selectAutoRouterOption } from "../../../tests/autoRouterSetup";
-import AutoRouterClassifierTabs from "./AutoRouterClassifierTabs";
+import AutoRouterClassifierTabs, { type VendorCard } from "./AutoRouterClassifierTabs";
 import ClassificationMethodConfig from "./ClassificationMethodConfig";
 import { AutoRouterAllowanceNote, AutoRouterAvailabilityContext } from "./AutoRouterAvailability";
 import type { ComplexityRouterConfigValue } from "./ComplexityRouterConfig";
@@ -223,6 +223,54 @@ describe("Auto-router classifier selection", () => {
       );
     }
     expect(screen.getByRole("status", { name: "Classifier type" })).toHaveTextContent("llm");
+  });
+});
+
+function VendorForm() {
+  const [value, setValue] = useState(initial);
+  const [vendor, setVendor] = useState<string | null>(null);
+  const card = (name: string, label: string): VendorCard => ({
+    value: name,
+    label,
+    description: `Route with ${label}`,
+    selected: vendor === name,
+    onSelect: () => setVendor(name),
+    fields: <p>{`${label} settings`}</p>,
+  });
+  return (
+    <AutoRouterClassifierTabs
+      value={value}
+      onChange={(next) => {
+        setVendor(null);
+        setValue(next);
+      }}
+      vendors={[card("switchyard", "Switchyard"), card("emissary", "Emissary")]}
+    >
+      <p>Tier settings</p>
+    </AutoRouterClassifierTabs>
+  );
+}
+
+describe("Auto-router vendor cards", () => {
+  it("renders one card per vendor and shows only the selected vendor's fields", () => {
+    renderWithProviders(<VendorForm />);
+    expect(screen.getByRole("radio", { name: "LLM", exact: true })).toBeChecked();
+    expect(screen.getByText("Tier settings")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("radio", { name: "Emissary", exact: true }));
+    expect(screen.getByRole("radio", { name: "Emissary", exact: true })).toBeChecked();
+    expect(screen.getByText("Emissary settings")).toBeVisible();
+    expect(screen.queryByText("Switchyard settings")).not.toBeInTheDocument();
+    expect(screen.queryByText("Tier settings")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("radio", { name: "Switchyard", exact: true }));
+    expect(screen.getByRole("radio", { name: "Switchyard", exact: true })).toBeChecked();
+    expect(screen.getByText("Switchyard settings")).toBeVisible();
+    expect(screen.queryByText("Emissary settings")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("radio", { name: "LLM", exact: true }));
+    expect(screen.getByText("Tier settings")).toBeVisible();
+    expect(screen.queryByText("Switchyard settings")).not.toBeInTheDocument();
   });
 });
 

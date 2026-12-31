@@ -17,6 +17,7 @@ caller's identity metadata, minus two things that must never be forwarded as-is:
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final
@@ -28,7 +29,7 @@ from litellm.constants import (
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_INHERITED_METADATA_KEY,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_metadata_variable_name_from_kwargs
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import initialize_standard_callback_dynamic_params
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     SETTLES_BACKGROUND_RESPONSE_KWARG,
@@ -252,6 +253,16 @@ def minted_session_marker(parent_metadata: Mapping[str, object]) -> Mapping[str,
 def inherits_parent_session(params: Mapping[str, object]) -> bool:
     buckets: Final = (as_str_mapping(params.get("metadata")), as_str_mapping(params.get("litellm_metadata")))
     return any(bucket.get(SESSION_ID_INHERITED_METADATA_KEY) is True for bucket in buckets if bucket is not None)
+
+
+def caller_scoped_session_id(request_kwargs: Mapping[str, object]) -> str | None:
+    session: Final = parent_session_kwargs(request_kwargs).get("litellm_session_id")
+    if not session or inherits_parent_session(request_kwargs):
+        return None
+    internal: Final = as_str_mapping(request_kwargs.get(get_metadata_variable_name_from_kwargs(request_kwargs))) or {}
+    key: Final = internal.get("user_api_key_hash")
+    caller: Final = str(key) if key is not None else ""
+    return hashlib.sha256(f"{caller}\0{session}".encode()).hexdigest()
 
 
 def effective_turn_off_message_logging(request_kwargs: Mapping[str, object] | None) -> bool | None:
