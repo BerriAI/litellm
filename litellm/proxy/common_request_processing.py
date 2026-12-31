@@ -123,6 +123,7 @@ from litellm.litellm_core_utils.cloud_storage_security import (
 from litellm.litellm_core_utils.core_helpers import (
     FinishEvidence,
     as_object_list,
+    as_str_mapping,
     attribute_or_none,
     finish_evidence_of,
     finite_cost,
@@ -204,7 +205,6 @@ from litellm.proxy.auth.auth_utils import (
     client_side_s3_bucket_check,
     get_request_route,
     is_request_body_safe,
-    iter_request_fallback_targets,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.bug_report_config import build_proxy_bug_report
@@ -323,6 +323,7 @@ KNOWN_PROXY_ROUTES: Final = frozenset(
     route for member in LiteLLMRoutes for route in member.value if route.startswith("/")
 )
 _OPENAI_OVERLOAD_ROUTE_TYPES: Final = frozenset({"acompletion", "atext_completion", "aresponses"})
+_FALLBACK_FIELDS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
 
 ProxyRouteType: TypeAlias = Literal[
     "acompletion",
@@ -1502,10 +1503,33 @@ def _vector_store_ids_named_by(request: Mapping[str, object]) -> Iterator[str]:
     )
 
 
+def _nested_fallbacks(fields: Mapping[str, object]) -> Iterable[object]:
+    if isinstance(fields.get("model"), str):
+        return (fields.get(field) for field in _FALLBACK_FIELDS)
+    return fields.values()
+
+
+def _fallback_mappings(value: object, depth: int) -> Iterator[Mapping[str, object]]:
+    """Every dict in a fallback list, group maps included, since a target with no `model` whose values are all lists
+    (`vector_store_ids`, `tools`) looks like a group map yet is an attempt whose params the router merges in."""
+    if depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
+        return
+    for fields in filter(None, map(as_str_mapping, as_object_list(value) or ())):
+        yield fields
+        yield from chain.from_iterable(_fallback_mappings(item, depth + 1) for item in _nested_fallbacks(fields))
+
+
+def _fallback_requests(data: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    override: Final = as_str_mapping(data.get("router_settings_override")) or {}
+    values: Final = chain(
+        (data.get(field) for field in _FALLBACK_FIELDS), (override.get(field) for field in _FALLBACK_FIELDS)
+    )
+    return chain.from_iterable(_fallback_mappings(value, 0) for value in values)
+
+
 def _requested_vector_store_ids(data: Mapping[str, object]) -> frozenset[str]:
-    fallback_requests: Final = (target for target in iter_request_fallback_targets(data) if isinstance(target, Mapping))
     vector_store_ids: Final = frozenset(
-        chain.from_iterable(map(_vector_store_ids_named_by, (data, *fallback_requests)))
+        chain.from_iterable(map(_vector_store_ids_named_by, (data, *_fallback_requests(data))))
     )
     if any("\x00" in vector_store_id for vector_store_id in vector_store_ids):
         raise HTTPException(status_code=400, detail={"error": "a vector store id must not contain a NUL character"})

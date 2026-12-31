@@ -504,6 +504,12 @@ async def _send_through_the_proxy(route_type: str, path: str, body: dict[str, ob
         pytest.param(
             "acompletion",
             "/v1/chat/completions",
+            {"messages": _HELLO, "context_window_fallbacks": [{"gpt-test": [{"vector_store_ids": [_OTHER_TEAMS_STORE]}]}]},
+            id="chat-fallback-target-with-no-model-under-a-group",
+        ),
+        pytest.param(
+            "acompletion",
+            "/v1/chat/completions",
             {
                 "messages": _HELLO,
                 "router_settings_override": {
