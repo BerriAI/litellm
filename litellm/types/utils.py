@@ -926,27 +926,28 @@ API_ROUTE_TO_CALL_TYPES: Final[Mapping[str, Sequence[CallTypes]]] = {
     # Chat Completions
     "/chat/completions": [CallTypes.acompletion, CallTypes.completion],
     "/v1/chat/completions": [CallTypes.acompletion, CallTypes.completion],
-    "/engines/{model}/chat/completions": [CallTypes.acompletion, CallTypes.completion],
-    "/openai/deployments/{model}/chat/completions": [
+    "/queue/chat/completions": [CallTypes.acompletion, CallTypes.completion],
+    "/engines/{model:path}/chat/completions": [CallTypes.acompletion, CallTypes.completion],
+    "/openai/deployments/{model:path}/chat/completions": [
         CallTypes.acompletion,
         CallTypes.completion,
     ],
     # Text Completions
     "/completions": [CallTypes.atext_completion, CallTypes.text_completion],
     "/v1/completions": [CallTypes.atext_completion, CallTypes.text_completion],
-    "/engines/{model}/completions": [
+    "/engines/{model:path}/completions": [
         CallTypes.atext_completion,
         CallTypes.text_completion,
     ],
-    "/openai/deployments/{model}/completions": [
+    "/openai/deployments/{model:path}/completions": [
         CallTypes.atext_completion,
         CallTypes.text_completion,
     ],
     # Embeddings
     "/embeddings": [CallTypes.aembedding, CallTypes.embedding],
     "/v1/embeddings": [CallTypes.aembedding, CallTypes.embedding],
-    "/engines/{model}/embeddings": [CallTypes.aembedding, CallTypes.embedding],
-    "/openai/deployments/{model}/embeddings": [
+    "/engines/{model:path}/embeddings": [CallTypes.aembedding, CallTypes.embedding],
+    "/openai/deployments/{model:path}/embeddings": [
         CallTypes.aembedding,
         CallTypes.embedding,
     ],
@@ -957,7 +958,7 @@ API_ROUTE_TO_CALL_TYPES: Final[Mapping[str, Sequence[CallTypes]]] = {
         CallTypes.aimage_generation,
         CallTypes.image_generation,
     ],
-    "/openai/deployments/{model}/images/generations": [
+    "/openai/deployments/{model:path}/images/generations": [
         CallTypes.aimage_generation,
         CallTypes.image_generation,
     ],
@@ -990,8 +991,10 @@ API_ROUTE_TO_CALL_TYPES: Final[Mapping[str, Sequence[CallTypes]]] = {
     # Batches
     "/batches": [CallTypes.acreate_batch, CallTypes.create_batch],
     "/v1/batches": [CallTypes.acreate_batch, CallTypes.create_batch],
-    "/batches/{batch_id}": [CallTypes.aretrieve_batch, CallTypes.retrieve_batch],
-    "/v1/batches/{batch_id}": [CallTypes.aretrieve_batch, CallTypes.retrieve_batch],
+    "/batches/{batch_id:path}/cancel": [CallTypes.acancel_batch, CallTypes.cancel_batch],
+    "/v1/batches/{batch_id:path}/cancel": [CallTypes.acancel_batch, CallTypes.cancel_batch],
+    "/batches/{batch_id:path}": [CallTypes.aretrieve_batch, CallTypes.retrieve_batch],
+    "/v1/batches/{batch_id:path}": [CallTypes.aretrieve_batch, CallTypes.retrieve_batch],
     # Files
     "/files": [
         CallTypes.acreate_file,
@@ -1005,20 +1008,20 @@ API_ROUTE_TO_CALL_TYPES: Final[Mapping[str, Sequence[CallTypes]]] = {
         CallTypes.afile_list,
         CallTypes.file_list,
     ],
-    "/files/{file_id}": [
+    "/files/{file_id:path}/content": [CallTypes.afile_content, CallTypes.file_content],
+    "/v1/files/{file_id:path}/content": [CallTypes.afile_content, CallTypes.file_content],
+    "/files/{file_id:path}": [
         CallTypes.afile_retrieve,
         CallTypes.file_retrieve,
         CallTypes.afile_delete,
         CallTypes.file_delete,
     ],
-    "/v1/files/{file_id}": [
+    "/v1/files/{file_id:path}": [
         CallTypes.afile_retrieve,
         CallTypes.file_retrieve,
         CallTypes.afile_delete,
         CallTypes.file_delete,
     ],
-    "/files/{file_id}/content": [CallTypes.afile_content, CallTypes.file_content],
-    "/v1/files/{file_id}/content": [CallTypes.afile_content, CallTypes.file_content],
     # Fine-tuning Jobs
     "/fine_tuning/jobs": [
         CallTypes.acreate_fine_tuning_job,
@@ -1032,21 +1035,21 @@ API_ROUTE_TO_CALL_TYPES: Final[Mapping[str, Sequence[CallTypes]]] = {
         CallTypes.alist_fine_tuning_jobs,
         CallTypes.list_fine_tuning_jobs,
     ],
-    "/fine_tuning/jobs/{fine_tuning_job_id}": [
-        CallTypes.aretrieve_fine_tuning_job,
-        CallTypes.retrieve_fine_tuning_job,
-    ],
-    "/v1/fine_tuning/jobs/{fine_tuning_job_id}": [
-        CallTypes.aretrieve_fine_tuning_job,
-        CallTypes.retrieve_fine_tuning_job,
-    ],
-    "/fine_tuning/jobs/{fine_tuning_job_id}/cancel": [
+    "/fine_tuning/jobs/{fine_tuning_job_id:path}/cancel": [
         CallTypes.acancel_fine_tuning_job,
         CallTypes.cancel_fine_tuning_job,
     ],
-    "/v1/fine_tuning/jobs/{fine_tuning_job_id}/cancel": [
+    "/v1/fine_tuning/jobs/{fine_tuning_job_id:path}/cancel": [
         CallTypes.acancel_fine_tuning_job,
         CallTypes.cancel_fine_tuning_job,
+    ],
+    "/fine_tuning/jobs/{fine_tuning_job_id:path}": [
+        CallTypes.aretrieve_fine_tuning_job,
+        CallTypes.retrieve_fine_tuning_job,
+    ],
+    "/v1/fine_tuning/jobs/{fine_tuning_job_id:path}": [
+        CallTypes.aretrieve_fine_tuning_job,
+        CallTypes.retrieve_fine_tuning_job,
     ],
     # Video Generation
     "/videos": [
@@ -1106,11 +1109,11 @@ API_ROUTE_TO_CALL_TYPES: Final[Mapping[str, Sequence[CallTypes]]] = {
         CallTypes.avector_store_create,
         CallTypes.vector_store_create,
     ],
-    "/vector_stores/{vector_store_id}/search": [
+    "/vector_stores/{vector_store_id:path}/search": [
         CallTypes.avector_store_search,
         CallTypes.vector_store_search,
     ],
-    "/v1/vector_stores/{vector_store_id}/search": [
+    "/v1/vector_stores/{vector_store_id:path}/search": [
         CallTypes.avector_store_search,
         CallTypes.vector_store_search,
     ],

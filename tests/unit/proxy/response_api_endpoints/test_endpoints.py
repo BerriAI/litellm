@@ -7484,6 +7484,109 @@ class TestNormalizeToolDialectCoversBothFields:
         assert "tools" not in result and "tool_choice" not in result
 
 
+def _cursor_tool_body(shape: str, tool_name: str) -> dict[str, object]:
+    nested_tool: Final = {"type": "function", "function": {"name": tool_name, "parameters": {"type": "object"}}}
+    flat_tool: Final = {"type": "function", "name": tool_name, "parameters": {"type": "object"}}
+    prompt: Final = [{"role": "user", "content": "use the tool"}]
+    bodies: Final = {
+        "chat_nested_tool": {
+            "messages": prompt,
+            "tools": [nested_tool],
+            "tool_choice": {"type": "function", "function": {"name": tool_name}},
+        },
+        "chat_flat_tool": {
+            "messages": prompt,
+            "tools": [flat_tool],
+            "tool_choice": {"type": "function", "name": tool_name},
+        },
+        "responses_flat_tool": {
+            "input": prompt,
+            "tools": [flat_tool],
+            "tool_choice": {"type": "function", "name": tool_name},
+        },
+    }
+    return {"model": "gpt-4o", **bodies[shape]}
+
+
+def _router_answering_both_pipelines() -> MagicMock:
+    from openai.types.responses import ResponseOutputMessage, ResponseOutputText
+
+    router: Final = MagicMock()
+    router.acompletion = AsyncMock(
+        return_value=litellm.ModelResponse(
+            id="chatcmpl-cursor-allowlist",
+            choices=[{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
+            model="gpt-4o",
+        )
+    )
+    router.aresponses = AsyncMock(
+        return_value=ResponsesAPIResponse(
+            id="resp_cursor_allowlist",
+            created_at=1234567890,
+            model="gpt-4o",
+            object="response",
+            output=[
+                ResponseOutputMessage(
+                    id="msg_cursor_allowlist",
+                    type="message",
+                    role="assistant",
+                    status="completed",
+                    content=[ResponseOutputText(type="output_text", text="done", annotations=[])],
+                )
+            ],
+        )
+    )
+    router.get_available_deployment = MagicMock(return_value=None)
+    return router
+
+
+def _post_cursor_as_key_allowing_only_get_weather(body: dict[str, object], router: MagicMock) -> Response:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    import litellm.proxy.proxy_server as ps
+
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        api_key="sk-test-cursor", user_id="cursor-user", metadata={"allowed_tools": ["get_weather"]}
+    )
+    try:
+        with patch.object(ps, "llm_router", router):
+            return TestClient(app).post(
+                "/cursor/chat/completions", json=body, headers={"Authorization": "Bearer sk-test-cursor"}
+            )
+    finally:
+        app.dependency_overrides.pop(user_api_key_auth, None)
+
+
+class TestCursorToolAllowlist:
+    @pytest.mark.parametrize("shape", ["chat_nested_tool", "chat_flat_tool", "responses_flat_tool"])
+    def test_tool_outside_the_key_allowlist_is_refused_before_dispatch(self, shape: str) -> None:
+        router: Final = _router_answering_both_pipelines()
+
+        response: Final = _post_cursor_as_key_allowing_only_get_weather(_cursor_tool_body(shape, "run_sql"), router)
+
+        assert response.status_code == 403, response.text
+        error: Final = response.json()["error"]
+        assert error["type"] == "tool_access_denied"
+        assert "run_sql" in error["message"]
+        router.acompletion.assert_not_called()
+        router.aresponses.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("shape", "dispatch"),
+        [("chat_nested_tool", "acompletion"), ("responses_flat_tool", "aresponses")],
+    )
+    def test_tool_inside_the_key_allowlist_is_dispatched(self, shape: str, dispatch: str) -> None:
+        router: Final = _router_answering_both_pipelines()
+
+        response: Final = _post_cursor_as_key_allowing_only_get_weather(
+            _cursor_tool_body(shape, "get_weather"), router
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["choices"][0]["message"]["content"] == "done"
+        getattr(router, dispatch).assert_called_once()
+
+
 class TestCursorInputArmFlattening:
     @pytest.mark.asyncio
     async def test_nested_chat_shapes_in_input_body_reach_aresponses_flattened(self):

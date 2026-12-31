@@ -73,6 +73,7 @@ from litellm.llms.openai.responses.guardrail_translation.handler import (
 )
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import (
+    check_tools_allowlist,
     get_team_object,
     requests_guardrail_modification,
     require_guardrail_modification_permission,
@@ -327,6 +328,8 @@ def _normalize_tool_dialect(
     return {**data, **{key: value for key, value in replaceable if key in data}}
 
 
+_CURSOR_CHAT_DISPATCH_ROUTE: Final = "/v1/chat/completions"
+_CURSOR_RESPONSES_DISPATCH_ROUTE: Final = "/v1/responses"
 _CURSOR_THINKING_SEPARATOR: Final = "-thinking-"
 _CURSOR_FAST_SUFFIX: Final = "-fast"
 _CURSOR_THINKING_LEVELS: Final[frozenset[str]] = frozenset(get_args(REASONING_EFFORT))
@@ -768,6 +771,12 @@ async def cursor_chat_completions(
         # Keyed on messages CONTENT, not key presence: Cursor can send a null or
         # empty messages stub alongside a real agent-mode input array
         normalized: Final = _normalize_tool_dialect(raw_body, to_chat=True)
+        await check_tools_allowlist(
+            request_body=normalized,
+            valid_token=user_api_key_dict,
+            team_object=None,
+            route=_CURSOR_CHAT_DISPATCH_ROUTE,
+        )
         if normalized is not raw_body:
             safe_set_request_parsed_body(request=request, parsed_body=normalized)
         return await chat_completion(
@@ -785,6 +794,12 @@ async def cursor_chat_completions(
     body_without_stream_options: Final = {key: value for key, value in raw_body.items() if key != "stream_options"}
 
     data: Final = _normalize_tool_dialect(body_without_stream_options, to_chat=False)
+    await check_tools_allowlist(
+        request_body=data,
+        valid_token=user_api_key_dict,
+        team_object=None,
+        route=_CURSOR_RESPONSES_DISPATCH_ROUTE,
+    )
 
     processor: Final = ProxyBaseLLMRequestProcessing(data=data)
 

@@ -5,7 +5,8 @@ This dictionary maps each API endpoint to the CallTypes that can be used for tha
 Each route can have both async (prefixed with 'a') and sync call types.
 
 Route patterns may contain placeholders like {agent_id}, {model}, {batch_id}; these
-match a single path segment when resolving call types for a concrete path.
+match a single path segment when resolving call types for a concrete path. A segment
+written with FastAPI's path converter ({model:path}) matches one or more segments.
 """
 
 from collections.abc import Sequence
@@ -44,14 +45,37 @@ def _pattern_tail_spans_segments(pattern_tail: str) -> bool:
     return pattern_tail.startswith("{") and "}" in pattern_tail and not pattern_tail.endswith("}")
 
 
+def _is_path_placeholder(pattern_segment: str) -> bool:
+    return pattern_segment.startswith("{") and pattern_segment.endswith(":path}")
+
+
+def _segments_match(route_parts: Sequence[str], pattern_parts: Sequence[str]) -> bool:
+    return all(_segment_matches(r, p) for r, p in zip(route_parts, pattern_parts, strict=True))
+
+
+def _path_placeholder_matches(route_parts: Sequence[str], pattern_parts: Sequence[str], placeholder_index: int) -> bool:
+    prefix: Final = pattern_parts[:placeholder_index]
+    suffix: Final = pattern_parts[placeholder_index + 1 :]
+    if len(route_parts) <= len(prefix) + len(suffix):
+        return False
+    route_suffix: Final = route_parts[len(route_parts) - len(suffix) :]
+    return _segments_match(route_parts[:placeholder_index], prefix) and _segments_match(route_suffix, suffix)
+
+
 def _route_matches_pattern(route: str, pattern: str) -> bool:
     """
     Return True if the concrete route matches the pattern.
-    Pattern segments like {param} match any single path segment, and a
-    suffixed placeholder in the last segment may span multiple segments.
+    Pattern segments like {param} match any single path segment, a {param:path}
+    segment matches one or more, and a suffixed placeholder in the last segment
+    may span multiple segments.
     """
     route_parts: Final = route.strip("/").split("/")
     pattern_parts: Final = pattern.strip("/").split("/")
+    path_placeholder_index: Final = next(
+        (index for index, segment in enumerate(pattern_parts) if _is_path_placeholder(segment)), None
+    )
+    if path_placeholder_index is not None:
+        return _path_placeholder_matches(route_parts, pattern_parts, path_placeholder_index)
     if len(route_parts) < len(pattern_parts):
         return False
     if len(route_parts) > len(pattern_parts) and not _pattern_tail_spans_segments(pattern_parts[-1]):

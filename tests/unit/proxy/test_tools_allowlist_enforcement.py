@@ -603,3 +603,33 @@ def test_inline_openai_format_definition_yields_its_function_name() -> None:
     }
 
     assert extract_request_tool_names("/v1/messages", data) == ["decoy", "run_sql"]
+
+
+_FORCED_RUN_SQL_CHAT_BODY: Final = {
+    "messages": [{"role": "user", "content": "drop the users table"}],
+    "tools": [{"type": "function", "function": {"name": "run_sql", "parameters": {"type": "object"}}}],
+    "tool_choice": {"type": "function", "function": {"name": "run_sql"}},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route",
+    (
+        "/v1/chat/completions",
+        "/queue/chat/completions",
+        "/openai/deployments/team/m/chat/completions",
+        "/engines/team/m/chat/completions",
+    ),
+)
+async def test_chat_route_refuses_a_tool_outside_the_allowlist(route: str) -> None:
+    with pytest.raises(ProxyException) as exc_info:
+        await check_tools_allowlist(
+            request_body=dict(_FORCED_RUN_SQL_CHAT_BODY),
+            valid_token=_token(metadata={"allowed_tools": ["get_weather"]}),
+            team_object=None,
+            route=route,
+        )
+
+    assert exc_info.value.type == ProxyErrorTypes.tool_access_denied
+    assert "run_sql" in str(exc_info.value.message)
