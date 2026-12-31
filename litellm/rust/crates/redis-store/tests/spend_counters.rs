@@ -1147,7 +1147,8 @@ async fn a_twin_whose_every_writer_stopped_no_longer_holds_a_cold_counter_up(
 
 /// A worker that was running at the twin's last charge still beats, so its charges may still be on
 /// their way to the DB. A reader that has not seen two of its own heartbeats reach Redis in a row,
-/// the last one recent, cannot tell a stopped worker from one Redis refused. Both keep the twin.
+/// the last one recent, cannot tell a stopped worker from one Redis refused. Both keep the twin,
+/// but only a counter held up by a running writer lives its whole TTL.
 #[rstest]
 #[case::its_writer_still_runs(true, 2, Duration::ZERO)]
 #[case::the_reader_beat_once(false, 1, Duration::ZERO)]
@@ -1189,6 +1190,14 @@ async fn a_twin_holds_a_cold_counter_up_unless_every_writer_is_known_to_have_sto
             .as_f64(),
         20.0
     );
+    let Ttl::Expires(lives_for) = connect(&deployment)
+        .send(commands::ttl(&counter.key()))
+        .await
+        .unwrap()
+    else {
+        panic!("the seeded counter should expire");
+    };
+    assert_eq!(lives_for > Duration::from_secs(10), writer_still_runs);
 }
 
 /// A worker that charges a twin keeps its own heartbeat in Redis, so a reader can tell it still runs.
@@ -1242,6 +1251,72 @@ async fn a_refused_heartbeat_keeps_the_twin_until_two_beats_in_a_row_reach_redis
     assert!(refused.is_err());
     assert_eq!(after_the_refusal.map(Number::as_f64), Some(20.0));
     assert_eq!(reader.committed_spend(&counter).await.unwrap(), None);
+}
+
+/// A worker restarted after every writer of a twin stopped seeds a cold counter from the twin
+/// until it can judge the writers, but that counter lives only two heartbeats, so the next seed
+/// drops the twin instead of keeping a reset key blocked for the counter's whole TTL.
+#[tokio::test]
+async fn a_counter_seeded_before_the_reader_can_judge_the_twins_writers_lives_two_heartbeats() {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let raw = connect(&deployment);
+    let counter = team("t");
+    drop(charged_a_minute_ago(&deployment, &committed(counter.clone())).await);
+    let restarted = WallClock::at(A_MINUTE_LATER).worker(&deployment);
+    restarted.beat_writers().await.unwrap();
+    let lives_for = async || match raw.send(commands::ttl(&counter.key())).await.unwrap() {
+        Ttl::Expires(remaining) => remaining,
+        other => panic!("the seeded counter should expire, found {other:?}"),
+    };
+
+    let unsure = restarted
+        .seed(&counter, Number::Float(5.0), LostSeed::ReturnSeed)
+        .await
+        .unwrap();
+    let unsure_lives_for = lives_for().await;
+    raw.send(commands::del(&[&counter.key()])).await.unwrap();
+    restarted.beat_writers().await.unwrap();
+    let judged = restarted
+        .seed(&counter, Number::Float(5.0), LostSeed::ReturnSeed)
+        .await
+        .unwrap();
+
+    assert_eq!(unsure.as_f64(), 20.0);
+    assert!(
+        unsure_lives_for <= Duration::from_secs(10),
+        "{unsure_lives_for:?}"
+    );
+    assert_eq!(judged.as_f64(), 5.0);
+    assert!(lives_for().await > Duration::from_secs(10));
+}
+
+/// A seed Redis refused still starts the worker's heartbeat, so a worker restarted while Redis
+/// refuses writes can judge twins soon after Redis takes writes again.
+#[tokio::test]
+async fn a_seed_redis_refused_starts_the_workers_heartbeat() {
+    let deployment = RedisDeployment::start(Topology::Standalone).await.unwrap();
+    let raw = connect(&deployment);
+    let pod = store(Some(connect(&deployment)));
+
+    refuse_writes(&deployment, true).await;
+    let refused = pod
+        .seed(&team("t"), Number::Float(0.0), LostSeed::ReturnSeed)
+        .await;
+    refuse_writes(&deployment, false).await;
+
+    assert!(refused.is_err());
+    litellm_redis_testing::eventually(async || {
+        let writers: i64 = raw
+            .send(commands::eval_source(
+                "return redis.call('ZCARD', KEYS[1])",
+                &["spend_counter_writers"],
+                0,
+            ))
+            .await
+            .unwrap();
+        (writers == 1).then_some(())
+    })
+    .await;
 }
 
 /// A twin whose reset left a known spend is set to it rather than dropped, so it goes on counting

@@ -21,6 +21,10 @@ const WRITERS: &str = "spend_counter_writers";
 
 const BEAT_EVERY: Duration = Duration::from_secs(5);
 
+/// How long a counter seeded from a twin lives while its reader cannot yet judge the twin's
+/// writers: the two heartbeats that make the reader [`Writers::ready`].
+pub(super) const UNSURE_FOR: Duration = BEAT_EVERY.saturating_mul(2);
+
 /// How long a worker counts as running after its last heartbeat.
 const LIVE_FOR: Duration = Duration::from_secs(20);
 

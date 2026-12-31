@@ -515,17 +515,23 @@ impl SpendCounters {
                 })
             })?);
         };
+        let twin_key = counter
+            .clone()
+            .committed_twin()
+            .map(|twin| twin.stored_key());
+        let has_twin = twin_key.is_some();
         let pipeline = RedisBatch::pipelined(client.clone());
         let ttl = self.ttl(counter, *default_ttl);
         let written = pipeline.add(commands::set_nx(&key, spend.to_json(), ttl));
         let fence = client
             .sibling_key(&key, RESET_FENCE)
             .map(|fence| pipeline.add(commands::get::<Vec<u8>>(&fence)));
-        let twin = counter
-            .clone()
-            .committed_twin()
-            .map(|twin| pipeline.add(commands::get::<Vec<u8>>(&twin.stored_key())));
-        let won = written.resolve().await?;
+        let twin = twin_key.map(|twin| pipeline.add(commands::get::<Vec<u8>>(&twin)));
+        let won = written.resolve().await.inspect_err(|_| {
+            if has_twin {
+                self.writers.keep_beating(client);
+            }
+        })?;
         let cap = match fence {
             Some(fence) => match fence.resolve().await? {
                 Some(raw) if raw == FENCE_HOLDS_ALL.as_bytes() => None,
@@ -537,17 +543,21 @@ impl SpendCounters {
             Some(twin) => types::decode(twin.resolve().await?)?,
             None => None,
         };
-        let committed = self
+        let owed = self
             .owed(client, counter, committed, spend, *default_ttl)
             .await;
-        let target = seed_target(spend, committed, cap);
+        let expiry = match owed {
+            Owed::Unsure(_) => Expiry::Refresh(ttl.min(writers::UNSURE_FOR)),
+            Owed::Nothing | Owed::Twin(_) => Expiry::KeepExisting(ttl),
+        };
+        let target = seed_target(spend, owed.committed(), cap);
         let current = if won {
             match target {
                 Some(target) => {
                     let moved = commands::incr_by_float(
                         &key,
                         Number::Float(target.as_f64() - spend.as_f64()).into(),
-                        Some(Expiry::KeepExisting(ttl)),
+                        Some(expiry),
                     );
                     Number::Float(client.send(moved).await?)
                 }
@@ -562,7 +572,7 @@ impl SpendCounters {
                         let increment = commands::incr_by_float(
                             &key,
                             target.unwrap_or(spend).into(),
-                            Some(Expiry::KeepExisting(ttl)),
+                            Some(expiry),
                         );
                         Number::Float(client.send(increment).await?)
                     }
@@ -593,7 +603,8 @@ impl SpendCounters {
         )?;
         Ok(self
             .owed(client, counter, committed, Number::Int(0), *default_ttl)
-            .await)
+            .await
+            .committed())
     }
 
     /// One writer heartbeat now, standing in for the ones this store sends on its own every few
@@ -618,8 +629,8 @@ impl SpendCounters {
 
     /// `committed`, what `counter`'s twin holds, unless it is above `spend` and every worker that
     /// was running at the twin's last charge has stopped: those charges then never reach the DB,
-    /// and a spend reset Redis refused for the twin is never sent again. Kept when that cannot be
-    /// told.
+    /// and a spend reset Redis refused for the twin is never sent again. Kept, as unsure, when that
+    /// cannot be told yet.
     async fn owed(
         &self,
         client: &RedisClient,
@@ -627,23 +638,32 @@ impl SpendCounters {
         committed: Option<Number>,
         spend: Number,
         default_ttl: Duration,
-    ) -> Option<Number> {
-        let committed = committed?;
+    ) -> Owed {
+        let Some(committed) = committed else {
+            return Owed::Nothing;
+        };
         self.writers.keep_beating(client);
-        let twin = counter.clone().committed_twin()?;
-        if committed.as_f64() <= spend.as_f64() || !self.writers.ready() {
-            return Some(committed);
+        let Some(twin) = counter.clone().committed_twin() else {
+            return Owed::Twin(committed);
+        };
+        if committed.as_f64() <= spend.as_f64() {
+            return Owed::Twin(committed);
         }
-        let Ok(Ttl::Expires(left)) = client.send(commands::ttl(&twin.stored_key())).await else {
-            return Some(committed);
+        if !self.writers.ready() {
+            return Owed::Unsure(committed);
+        }
+        let left = match client.send(commands::ttl(&twin.stored_key())).await {
+            Ok(Ttl::Expires(left)) => left,
+            Ok(_) => return Owed::Twin(committed),
+            Err(_) => return Owed::Unsure(committed),
         };
         let since_charge = self.ttl(&twin, default_ttl).saturating_sub(left);
         match self.writers.all_stopped_since(client, since_charge).await {
-            Ok(true) => None,
-            Ok(false) => Some(committed),
+            Ok(true) => Owed::Nothing,
+            Ok(false) => Owed::Twin(committed),
             Err(error) => {
                 tracing::debug!(%error, "reading the spend counter writers' heartbeats failed");
-                Some(committed)
+                Owed::Unsure(committed)
             }
         }
     }
@@ -937,6 +957,23 @@ impl SpendCounters {
     pub async fn invalidate(&self, counters: &[SpendCounter]) {
         if let Err(error) = self.delete(counters).await {
             tracing::debug!(%error, "dropping spend counters from Redis failed");
+        }
+    }
+}
+
+/// What a cold counter owes its committed twin.
+enum Owed {
+    Nothing,
+    Twin(Number),
+    /// The twin, kept only because this worker cannot yet tell whether its writers still run.
+    Unsure(Number),
+}
+
+impl Owed {
+    fn committed(&self) -> Option<Number> {
+        match self {
+            Self::Nothing => None,
+            Self::Twin(committed) | Self::Unsure(committed) => Some(*committed),
         }
     }
 }
