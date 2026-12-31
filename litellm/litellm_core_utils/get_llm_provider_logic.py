@@ -200,14 +200,22 @@ def resolve_model_and_provider_without_login(
     api_base: str | None = None,
     use_litellm_proxy: bool = False,
 ) -> tuple[str, str]:
+    """Resolve the pair as get_llm_provider does, without running a provider login.
+
+    A call's own `use_litellm_proxy` changes the answer only for a provider whose lookup would run its login,
+    so every other provider resolves exactly as get_llm_provider resolves it.
+    """
     declared: Final = declared_login_provider(model, custom_llm_provider, use_litellm_proxy)
     if declared is not None:
         return model.removeprefix(f"{declared}/"), declared
+    login_sent_to_the_proxy: Final = (
+        use_litellm_proxy and declared_authenticating_provider(model, custom_llm_provider) is not None
+    )
     resolved_model, resolved_provider, _, _ = get_llm_provider(
         model=model,
         custom_llm_provider=custom_llm_provider,
         api_base=api_base,
-        litellm_params=GenericLiteLLMParams(use_litellm_proxy=True) if use_litellm_proxy else None,
+        litellm_params=GenericLiteLLMParams(use_litellm_proxy=True) if login_sent_to_the_proxy else None,
     )
     return resolved_model, resolved_provider
 

@@ -5538,14 +5538,25 @@ def test_provider_after_pre_request_hooks_names_an_oauth_provider_without_starti
     assert chatgpt_login.call_count == 0
 
 
-@pytest.mark.parametrize("model", ["github_copilot/gpt-4.1", "chatgpt/gpt-5.5", "openai/gpt-4.1"])
-@pytest.mark.parametrize("sent_to_the_proxy_by", ["USE_LITELLM_PROXY", "the call's own use_litellm_proxy"])
-async def test_pre_request_hooks_name_the_litellm_proxy_for_a_model_sent_to_the_proxy(
+@pytest.mark.parametrize(
+    ("model", "sent_to_the_proxy_by", "provider_name"),
+    [
+        ("github_copilot/gpt-4.1", "USE_LITELLM_PROXY", "litellm_proxy"),
+        ("github_copilot/gpt-4.1", "the call's own use_litellm_proxy", "litellm_proxy"),
+        ("chatgpt/gpt-5.5", "USE_LITELLM_PROXY", "litellm_proxy"),
+        ("chatgpt/gpt-5.5", "the call's own use_litellm_proxy", "litellm_proxy"),
+        ("openai/gpt-4.1", "USE_LITELLM_PROXY", "litellm_proxy"),
+        ("openai/gpt-4.1", "the call's own use_litellm_proxy", "openai"),
+        ("anthropic/claude-haiku-5-5", "the call's own use_litellm_proxy", "anthropic"),
+    ],
+)
+async def test_pre_request_hooks_name_the_proxy_only_where_get_llm_provider_would_for_a_call_sent_to_the_proxy(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     respx_mock: respx.MockRouter,
     model: str,
     sent_to_the_proxy_by: str,
+    provider_name: str,
 ) -> None:
     from litellm.llms.chatgpt.common_utils import CHATGPT_DEVICE_CODE_URL
 
@@ -5566,8 +5577,8 @@ async def test_pre_request_hooks_name_the_litellm_proxy_for_a_model_sent_to_the_
         **call_kwargs,
     )
 
-    assert hooked["litellm_params"] == {"custom_llm_provider": "litellm_proxy"}
-    assert python_messages.provider_after_pre_request_hooks(model, None, call_kwargs) == "litellm_proxy"
+    assert hooked["litellm_params"] == {"custom_llm_provider": provider_name}
+    assert python_messages.provider_after_pre_request_hooks(model, None, call_kwargs) == provider_name
     assert copilot_login.call_count == 0
     assert chatgpt_login.call_count == 0
 
