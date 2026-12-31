@@ -32,7 +32,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.utils import InternalUsageCache, hash_token
+from litellm.proxy.utils import InternalUsageCache, _billed_earlier_attempts, hash_token
 from litellm.router_api import ChangeSet
 from litellm.router_rust.core import RustCore
 from litellm.router_rust.invoke.streaming import (
@@ -957,7 +957,12 @@ class _TTFTByteStream(httpx.AsyncByteStream):
 
 
 def _ttft_router(
-    provider: str = "openai", *, enabled: bool = True, fallback: bool = True, messages: bool = False
+    provider: str = "openai",
+    *,
+    enabled: bool = True,
+    fallback: bool = True,
+    messages: bool = False,
+    api_base: str = "https://ttft.invalid/v1",
 ) -> Router:
     return Router(
         model_list=[
@@ -966,7 +971,7 @@ def _ttft_router(
                 "litellm_params": {
                     "model": f"{provider}/ttft-{name}",
                     "api_key": "fake",
-                    "api_base": "https://ttft.invalid/v1",
+                    "api_base": api_base,
                     "stream_timeout": 5,
                     **({"stream_ttft_timeout": 0.1} if enabled else {}),
                 },
@@ -1231,6 +1236,60 @@ async def test_stream_ttft_miss_after_message_start_bills_the_cut_attempts_promp
     assert await _ttft_answer_text(router, endpoint, litellm_logging_obj=request_logging("primary")) == "fallback"
     await stream_clock.elapse(1.0)
     assert failure_log.failures == (("ttft-primary", 500),)
+
+
+class _TTFTSuccessParamsLog(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.litellm_params: Mapping[str, object] = {}
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.litellm_params = as_str_mapping(kwargs.get("litellm_params")) or {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api_base", "billed_abandoned_attempts"),
+    (
+        pytest.param("https://api.openai.com/v1", 0, id="openai-itself"),
+        pytest.param("https://ttft.invalid/v1", 1, id="openai-compatible-host"),
+    ),
+)
+async def test_stream_ttft_miss_on_an_openai_deployment_keeps_its_charge_only_off_openais_own_api(
+    api_base: str,
+    billed_abandoned_attempts: int,
+    stream_clock: _ManualClock,
+    respx_mock: respx.MockRouter,
+    ttft_httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    success_log: Final = _TTFTSuccessParamsLog()
+    monkeypatch.setattr(litellm, "_async_success_callback", [success_log])
+
+    async def silent(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, stream=_TTFTByteStream(stream_clock, ((0.3, _ttft_answer("chat/completions", "primary")),))
+        )
+
+    _ = respx_mock.post(f"{api_base}/chat/completions").mock(
+        side_effect=[silent, httpx.Response(200, content=_ttft_answer("chat/completions", "fallback"))]
+    )
+    router: Final = _ttft_router(api_base=api_base)
+    answer: Final = await _ttft_answer_text(router, "chat/completions", litellm_logging_obj=request_logging("primary"))
+    assert answer == "fallback"
+    await stream_clock.elapse(1.0)
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    attempts: Final = _billed_earlier_attempts(
+        model_call_details={"model": "ttft-fallback", "custom_llm_provider": "openai"},
+        litellm_params=success_log.litellm_params,
+        estimated_usage=litellm.Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24),
+        base_model=None,
+        deployment_id="ttft-fallback",
+    )
+    assert len(attempts) == billed_abandoned_attempts
 
 
 def _ttft_web_search_answer(text: str) -> tuple[bytes, bytes]:

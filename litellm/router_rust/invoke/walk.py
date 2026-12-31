@@ -44,7 +44,7 @@ _WALK_KEYS: Final = (
     "request_retry_count",
 )
 # What a breadcrumb reads from the last attempt a scope made.
-_SERVED_KEYS: Final = ("model_info", "deployment")
+_SERVED_KEYS: Final = ("model_info", "deployment", "api_base")
 # The walk state `run_async_fallback` hands every hop as kwargs.
 _HOP_KWARGS: Final = ("fallback_depth", "max_fallbacks", "attempted_targets", "include_fallback_errors")
 _RETRY_RECORD_KEYS: Final = (
