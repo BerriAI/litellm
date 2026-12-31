@@ -384,6 +384,29 @@ async def test_a_raised_permission_denied_before_content_is_retried_on_another_d
     assert sorted(map(str, host.deployments_called())) == ["a1", "a2"]
 
 
+async def test_a_raised_permission_denied_on_two_retried_streams_is_answered_by_the_deployment_that_never_refused(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a1", anthropic_stream(MESSAGE_START, error=permission_denied()))
+    host.answer("openai/a2", anthropic_stream(MESSAGE_START, error=permission_denied()))
+    host.answer("openai/a3", answered_ok())
+    core = make_core(
+        model_list=[
+            deployment("a", "a1", weight=1000),
+            deployment("a", "a2", weight=1000),
+            deployment("a", "a3", weight=1),
+        ],
+        num_retries=2,
+    )
+    frames = await collect_bytes(await open_stream(core))
+    called = host.deployments_called()
+    assert (frames, called[-1], len(set(called)) == len(called)) == (
+        [MESSAGE_START, text_delta("A"), MESSAGE_STOP],
+        "a3",
+        True,
+    )
+
+
 async def test_a_raised_permission_denied_before_content_with_nothing_to_take_over_is_raised_once(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:

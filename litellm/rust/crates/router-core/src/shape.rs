@@ -60,6 +60,7 @@ mod tests {
             max_retries: 0,
             model_group_size: 1,
             refused_ids: Vec::new(),
+            declined_ids: Vec::new(),
             provider_refused_window: false,
             failover_excluded: Arc::from([]),
             attempted_targets: Vec::new(),

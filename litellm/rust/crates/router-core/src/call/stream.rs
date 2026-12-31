@@ -43,6 +43,9 @@ pub struct StreamOrigin {
     /// The budget the first stream retry committed to (`committed_retry_budget_for_request`).
     committed_budget: Option<u32>,
     refused_ids: Vec<String>,
+    /// The deployments the level's attempts failed on with a status no retry clears, which the
+    /// take-over's retries skip as the call without streaming does.
+    declined_ids: Vec<String>,
     provider_refused_window: bool,
     /// The targets the fallback chain tried on the way to the stream, its own included.
     attempted_targets: Vec<FallbackTarget>,
@@ -69,6 +72,7 @@ struct Document {
     /// The group a pre-routing hook selected for `group`, which the fallback lookup keys on first.
     routed: Option<String>,
     refused_ids: Vec<String>,
+    declined_ids: Vec<String>,
     provider_refused_window: bool,
     failover_excluded: Vec<String>,
     attempted_targets: Vec<FallbackTarget>,
@@ -92,6 +96,7 @@ impl From<Document> for StreamOrigin {
             attempted_retries: document.attempted_retries,
             committed_budget: document.committed_budget,
             refused_ids: document.refused_ids,
+            declined_ids: document.declined_ids,
             provider_refused_window: document.provider_refused_window,
             attempted_targets: document.attempted_targets,
             resumes_output: document.resumes_output,
@@ -166,6 +171,7 @@ impl StreamOrigin {
             attempted_retries: attempt.retry,
             committed_budget: None,
             refused_ids: attempt.refused_ids.clone(),
+            declined_ids: attempt.declined_ids.clone(),
             provider_refused_window: attempt.provider_refused_window,
             attempted_targets: attempt.attempted_targets.clone(),
             resumes_output: false,
@@ -489,6 +495,7 @@ impl<H: RouterHost> Call<'_, H> {
             fallback_hop: level.at.level > 0,
             failed_ids: origin.deployment_id.iter().cloned().collect(),
             refused_ids: origin.refused_ids.clone(),
+            declined_ids: origin.declined_ids.clone(),
             refuse_uncertain: level.refuses_uncertain(),
             ..SelectInputs::default()
         };
@@ -507,10 +514,12 @@ impl<H: RouterHost> Call<'_, H> {
             }
             _ => 0,
         };
-        let mut declined_ids: Vec<String> = match (&refusal, failure.status, refused_by) {
-            (None, Some(status), Some(id)) if !should_retry_status(status) => vec![id.to_owned()],
-            _ => Vec::new(),
-        };
+        if let (None, Some(status), Some(id)) = (&refusal, failure.status, refused_by)
+            && !should_retry_status(status)
+            && !inputs.declined_ids.iter().any(|declined| declined == id)
+        {
+            inputs.declined_ids.push(id.to_owned());
+        }
         let mut benched_ids: Vec<String> = Vec::new();
         if let Some(id) = refused_by
             && self.pod_cooling(&failure).await
@@ -518,7 +527,7 @@ impl<H: RouterHost> Call<'_, H> {
             benched_ids.push(id.to_owned());
         }
         inputs.skipped_ids = retry_skips(
-            &declined_ids,
+            &inputs.declined_ids,
             &benched_ids,
             &healthy_deployments,
             &inputs.failed_ids,
@@ -598,12 +607,12 @@ impl<H: RouterHost> Call<'_, H> {
             let declined = !refused && failure.status.is_some_and(|s| !should_retry_status(s));
             if declined
                 && let Some(id) = failed_on
-                && !declined_ids.contains(id)
+                && !inputs.declined_ids.contains(id)
             {
-                declined_ids.push(id.clone());
+                inputs.declined_ids.push(id.clone());
             }
             inputs.skipped_ids = retry_skips(
-                &declined_ids,
+                &inputs.declined_ids,
                 &benched_ids,
                 &healthy_deployments,
                 &inputs.failed_ids,

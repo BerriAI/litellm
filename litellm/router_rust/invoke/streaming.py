@@ -182,6 +182,7 @@ class StreamAttempt:
     # The group a pre-routing hook selected for ``group``, which a fallback lookup keys on first.
     routed: str | None = None
     refused_ids: tuple[str, ...] = ()
+    declined_ids: tuple[str, ...] = ()
     provider_refused_window: bool = False
     failover_excluded: tuple[str, ...] = ()
     # The fallback targets tried on the way to this stream. A dict target can carry an api key.
@@ -254,6 +255,7 @@ class StreamAttempt:
             "committed_budget": self.committed_budget,
             "routed": self.routed,
             "refused_ids": list(self.refused_ids),
+            "declined_ids": list(self.declined_ids),
             "provider_refused_window": self.provider_refused_window,
             "failover_excluded": list(self.failover_excluded),
             "attempted_targets": list(self.attempted_targets),

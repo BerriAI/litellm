@@ -326,6 +326,9 @@ pub struct Attempt {
     /// How many deployments `get_model_list` lists for the level's group (`model_group_size`).
     pub model_group_size: usize,
     pub refused_ids: Vec<String>,
+    /// The deployments this level's attempts failed on with a status no retry clears, which a
+    /// retry of this attempt's stream skips too.
+    pub declined_ids: Vec<String>,
     pub provider_refused_window: bool,
     /// The deployments a weighted failover after this attempt never picks.
     pub failover_excluded: Arc<[String]>,

@@ -3131,6 +3131,7 @@ class _AttemptStep(_Step):
     model_group_size: int
     shape: AttemptShape
     refused_ids: list[str]
+    declined_ids: list[str]
     provider_refused_window: bool
     # The targets the fallback chain tried on the way here, this attempt's own included.
     attempted_targets: list[str | dict[str, JsonValue]]

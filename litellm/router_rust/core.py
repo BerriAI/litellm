@@ -5710,6 +5710,7 @@ class _Driver:
             attempted_retries=number("retry"),
             routed=routed if isinstance(routed, str) else None,
             refused_ids=_strings(step.get("refused_ids")),
+            declined_ids=_strings(step.get("declined_ids")),
             provider_refused_window=step.get("provider_refused_window") is True,
             failover_excluded=_strings(step.get("failover_excluded")),
             attempted_targets=tuple(as_object_list(step.get("attempted_targets")) or ()),
