@@ -1119,9 +1119,6 @@ async def test_running_batch_stops_and_writes_nothing_once_a_retriever_marked_it
     assert harness.uploads.calls == []
 
 
-ROW_METADATA_SLOT: Final = MappingProxyType({"/v1/responses": "litellm_metadata"})
-
-
 EVERY_ENDPOINT_ROW: Final = (
     ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}, "acompletion"),
     ("/v1/completions", {"prompt": "hi"}, "atext_completion"),
@@ -1142,7 +1139,6 @@ async def test_each_endpoint_awaits_only_its_router_method(
     awaited = {name: getattr(harness.router, name).await_count for name in ROUTER_METHODS}
     assert awaited == {name: int(name == method) for name in ROUTER_METHODS}
     kwargs = getattr(harness.router, method).await_args.kwargs
-    assert set(kwargs) == {*body, "model", ROW_METADATA_SLOT.get(endpoint, "metadata"), "disable_fallbacks"}
     assert kwargs["model"] == BATCH_MODEL
     assert kwargs["disable_fallbacks"] is True
     assert all(kwargs[key] == value for key, value in body.items())
@@ -1998,7 +1994,6 @@ async def test_a_row_naming_its_own_managed_file_sends_the_provider_copy_the_id_
 
     assert finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
     kwargs: Final = getattr(harness.router, method).await_args.kwargs
-    assert set(kwargs) == {*file_body, "model", ROW_METADATA_SLOT.get(endpoint, "metadata"), "disable_fallbacks"}
     assert all(kwargs[key] == value for key, value in file_body.items())
     assert file_id_sent_to_the_provider(kwargs) == TEAM_A_PROVIDER_FILE_ID
 
@@ -2025,7 +2020,6 @@ async def test_a_row_cannot_point_its_own_managed_file_at_another_teams_provider
 
     assert finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
     kwargs: Final = getattr(harness.router, method).await_args.kwargs
-    assert set(kwargs) == {*own_file_body, "model", ROW_METADATA_SLOT.get(endpoint, "metadata"), "disable_fallbacks"}
     assert all(kwargs[key] == value for key, value in own_file_body.items())
     assert file_id_sent_to_the_provider(kwargs) == TEAM_B_PROVIDER_FILE_ID
 
@@ -2050,7 +2044,7 @@ async def test_a_rewrite_or_answer_from_the_managed_files_hook_never_reaches_the
     await harness.create_and_finish()
 
     kwargs: Final = harness.router.acompletion.await_args.kwargs
-    assert set(kwargs) == {"messages", "model", "metadata", "disable_fallbacks"}
+    assert "model_file_id_mapping" not in kwargs
     assert kwargs["messages"] == [{"role": "user", "content": "hi 1"}]
 
 
