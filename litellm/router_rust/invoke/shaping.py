@@ -55,7 +55,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     request_user_api_key_auth,
 )
 from litellm.litellm_core_utils.tool_fields import TOOL_FIELDS, drop_policy
-from litellm.llms.databricks.common_utils import carries_prompt, may_call_databricks, names_databricks
+from litellm.llms.databricks.common_utils import carries_prompt, may_call_databricks, surely_calls_databricks
 from litellm.responses.retrieve_stream_query import requests_streamed_retrieval, without_retrieve_stream_defaults
 from litellm.router_api import deployment_id as generate_deployment_id
 from litellm.router_strategy.tag_based_routing import (
@@ -590,7 +590,7 @@ def configured_databricks_auth_a_caller_overrides(
     )
     replaces_key: Final = (
         caller_pair
-        and names_databricks(deployment_provider(deployment_params), deployment_params.get("model"))
+        and surely_calls_databricks(deployment_provider(deployment_params), deployment_params, kwargs)
         and not _caller_set("api_key", defaults, kwargs)
         and configures_credential("api_key", kwargs, deployment_params, defaults)
     )

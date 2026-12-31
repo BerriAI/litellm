@@ -670,10 +670,16 @@ async def test_test_model_connection_never_sends_a_stored_pair_from_a_prompt_id_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("named_model", "template_model"),
+    [("dotprompt/openai/gpt-4o-mini", None), ("dotprompt/databricks/dbrx-instruct", "openai/gpt-4o-mini")],
+    ids=["openai_prompt", "databricks_named_prompt_rendering_openai"],
+)
 async def test_test_model_connection_keeps_the_key_of_a_prompt_that_renders_to_another_provider(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    named_model: str, template_model: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _ = (tmp_path / "brief.prompt").write_text("---\n---\nUser: ping\n")
+    model_line: Final = f"model: {template_model}\n" if template_model else ""
+    _ = (tmp_path / "brief.prompt").write_text(f"---\n{model_line}---\nUser: ping\n")
     monkeypatch.setattr(litellm, "global_prompt_directory", str(tmp_path))
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setenv("OPENAI_API_KEY", "proxy-env-openai-key")
@@ -681,11 +687,7 @@ async def test_test_model_connection_keeps_the_key_of_a_prompt_that_renders_to_a
         model_list=[
             {
                 "model_name": "prompt-model",
-                "litellm_params": {
-                    "model": "dotprompt/openai/gpt-4o-mini",
-                    "prompt_id": "brief",
-                    "api_key": "deployment-openai-key",
-                },
+                "litellm_params": {"model": named_model, "prompt_id": "brief", "api_key": "deployment-openai-key"},
             }
         ]
     )
@@ -703,13 +705,30 @@ async def test_test_model_connection_keeps_the_key_of_a_prompt_that_renders_to_a
         await health_test_model_connection(
             request=MagicMock(),
             mode="chat",
-            litellm_params={"model": "dotprompt/openai/gpt-4o-mini", "databricks_client_id": "probe-id"},
+            litellm_params={"model": named_model, "databricks_client_id": "probe-id"},
             model_info={},
             user_api_key_dict=admin,
         )
         sent: Final = [call.request.headers["Authorization"] for call in openai.calls]
 
     assert sent == ["Bearer deployment-openai-key"]
+
+
+@pytest.mark.asyncio
+async def test_test_model_connection_probe_pair_replaces_a_named_stored_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    traffic: Final = await _databricks_probe_traffic(
+        {},
+        {"api_key": "configured-pat", "api_base": _DBX_BASE},
+        {"litellm_credential_name": "dbx-stored", "databricks_client_id": "probe-id", "databricks_client_secret": "probe-secret"},
+        monkeypatch,
+    )
+
+    assert traffic == (
+        ("workspace.example", "probe-id:probe-secret"),
+        ("workspace.example", "Bearer token-for-probe-id:probe-secret"),
+    )
 
 
 @pytest.mark.asyncio

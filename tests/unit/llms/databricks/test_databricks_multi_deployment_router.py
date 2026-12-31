@@ -1188,36 +1188,24 @@ async def test_prompt_deployment_outside_the_prompt_hop_never_sends_its_pair_whe
     ]
 
 
-@responses.activate
-@pytest.mark.asyncio
-async def test_caller_pair_replaces_the_api_key_where_a_prompt_renders_to_databricks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
-) -> None:
-    _token_endpoint_accepting(("caller-id", "caller-secret"))
-    chat: Final = respx_mock.post(_CHAT_URL_A).respond(json=_CHAT_RESPONSE_A)
-    router: Final = _prompt_router(
-        tmp_path,
-        monkeypatch,
-        {"model": "dotprompt/openai/gpt-4o-mini", "api_base": _BASE_A, "api_key": "deployment-pat"},
-        template_model="databricks/dbrx-instruct",
-    )
-
-    await router.acompletion(
-        model="prompt-model",
-        messages=[{"role": "user", "content": "hi"}],
-        prompt_variables={"question": "hi"},
-        databricks_client_id="caller-id",
-        databricks_client_secret="caller-secret",
-        litellm_logging_obj=_proxy_logging_obj(),
-    )
-
-    assert chat.calls.last.request.headers["Authorization"] == "Bearer token-a"
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["chat", "text_completion", "sync_completion"])
+@pytest.mark.parametrize(
+    ("named_model", "template_model"),
+    [
+        ("dotprompt/openai/gpt-4o-mini", None),
+        ("dotprompt/databricks/dbrx-instruct", "openai/gpt-4o-mini"),
+        ("openai/databricks/dbrx-instruct", None),
+    ],
+    ids=["openai_prompt", "databricks_named_prompt_rendering_openai", "openai_model_id_naming_databricks"],
+)
 async def test_caller_pair_never_strips_the_key_of_a_prompt_that_renders_to_another_provider(
-    entry: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    entry: str,
+    named_model: str,
+    template_model: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
 ) -> None:
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     openai_reply: Final = {**_CHAT_RESPONSE_A, "model": "gpt-4o-mini"}
@@ -1230,8 +1218,9 @@ async def test_caller_pair_never_strips_the_key_of_a_prompt_that_renders_to_anot
         }
     )
     router: Final = _prompt_router(
-        tmp_path, monkeypatch, {"model": "dotprompt/openai/gpt-4o-mini", "api_key": "deployment-openai-key"}
+        tmp_path, monkeypatch, {"model": named_model, "api_key": "deployment-openai-key"}, template_model=template_model
     )
+    monkeypatch.setattr(litellm, "callbacks", [DotpromptManager(prompt_directory=str(tmp_path))])
     request: Final = {
         "model": "prompt-model",
         "prompt_variables": {"question": "hi"},

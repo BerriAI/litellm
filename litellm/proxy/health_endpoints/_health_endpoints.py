@@ -40,7 +40,7 @@ from litellm.litellm_core_utils.get_litellm_params import DATABRICKS_OAUTH_KWARG
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.llms.databricks.common_utils import may_call_databricks, names_databricks
+from litellm.llms.databricks.common_utils import may_call_databricks, surely_calls_databricks
 from litellm.proxy._types import (
     AlertType,
     CallInfo,
@@ -284,10 +284,11 @@ def _without_configured_databricks_auth(
 
 
 def _configured_auth_a_probe_replaces(*params: Mapping[str, object]) -> frozenset[str]:
-    """The configured pair and stored credential, plus the configured key when the probe names Databricks, since a
-    prompt that may render to another provider keeps its own key."""
-    names: Final = any(names_databricks(_declared_provider(each), each.get("model")) for each in params)
-    return _DATABRICKS_CONFIGURED_AUTH_FIELDS if names else _DATABRICKS_CONFIGURED_AUTH_FIELDS - {"api_key"}
+    """The configured pair and stored credential, plus the configured key when the probe surely calls Databricks, since
+    a probe that may render to another provider keeps that provider's key."""
+    provider: Final = next((each for each in map(_declared_provider, params) if each is not None), None)
+    surely: Final = surely_calls_databricks(provider, *params)
+    return _DATABRICKS_CONFIGURED_AUTH_FIELDS if surely else _DATABRICKS_CONFIGURED_AUTH_FIELDS - {"api_key"}
 
 
 def _without_a_stored_databricks_pair_at_a_probe_endpoint(
@@ -304,9 +305,10 @@ def _without_a_stored_databricks_pair_at_a_probe_endpoint(
     if not _may_probe_databricks(config_base, probe_params):
         return dict(probe_params)
     stored: Final = CredentialAccessor.get_credential_values(name) if name else {}
-    if not any(stored.get(key) for key in DATABRICKS_OAUTH_KWARGS_KEYS):
-        return dict(probe_params)
     dropped: Final = _configured_auth_a_probe_replaces(config_base, probe_params)
+    held: Final = (dropped - {"litellm_credential_name"}) if sends_pair else DATABRICKS_OAUTH_KWARGS_KEYS
+    if not any(stored.get(key) for key in held):
+        return dict(probe_params)
     kept: Final = {} if chose_endpoint else {key: value for key, value in stored.items() if key not in dropped}
     return {**kept, **{key: value for key, value in probe_params.items() if key != "litellm_credential_name"}}
 
