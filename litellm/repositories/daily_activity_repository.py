@@ -401,7 +401,13 @@ class DailyActivityRepository:
         return tuple(result)
 
     async def report_snapshot(
-        self, scope: DailyActivityScope, *, api_key_limit: int, include_entity_breakdown: bool, include_guardrails: bool
+        self,
+        scope: DailyActivityScope,
+        *,
+        api_key_limit: int,
+        entity_limit: int | None = None,
+        include_entity_breakdown: bool,
+        include_guardrails: bool,
     ) -> DailyReportSnapshot:
         from prisma.errors import PrismaError
 
@@ -421,7 +427,7 @@ class DailyActivityRepository:
             entities: Final = (
                 await _pack_rollups(
                     transaction,
-                    build_entity_rollup_sql(scope, api_key_limit=api_key_limit),
+                    build_entity_rollup_sql(scope, api_key_limit=api_key_limit, entity_limit=entity_limit),
                     _ENTITY_ADAPTER,
                     with_entity_ids=True,
                 )
@@ -453,11 +459,14 @@ class DailyActivityRepository:
         *,
         include_entity_breakdown: bool,
         api_key_limit: int,
+        entity_limit: int | None = None,
         page_dates: tuple[str, str] | None = None,
     ) -> AggregatedRows:
         grouping_query: Final = build_aggregated_sql(scope, api_key_limit=api_key_limit, page_dates=page_dates)
         entity_query: Final = (
-            build_entity_rollup_sql(scope, api_key_limit=api_key_limit, page_dates=page_dates)
+            build_entity_rollup_sql(
+                scope, api_key_limit=api_key_limit, entity_limit=entity_limit, page_dates=page_dates
+            )
             if include_entity_breakdown
             else None
         )

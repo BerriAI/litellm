@@ -16,6 +16,7 @@ import urllib.parse as urlparse
 from collections.abc import Iterator, Sequence
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Final
@@ -235,18 +236,14 @@ def _rejecting_proxy(request_lines: "queue.SimpleQueue[tuple[str, str]]") -> Thr
 
 @pytest.mark.xdist_group("proxy_cli")
 class TestProxyInitializationHelpers:
-    @patch("importlib.metadata.version")
-    @patch("click.echo")
-    def test_echo_litellm_version(self, mock_echo, mock_version):
-        # Setup
-        mock_version.return_value = "1.0.0"
+    @pytest.mark.parametrize("record", ["0.0.1", None], ids=["stale install record", "no install record"])
+    def test_version_flag_reports_the_imported_sdk_release(self, record: str | None) -> None:
+        lookup: Final = {"side_effect": PackageNotFoundError("litellm")} if record is None else {"return_value": record}
+        with patch("importlib.metadata.version", **lookup):
+            result: Final = CliRunner().invoke(run_server, ["--version"])
 
-        # Execute
-        ProxyInitializationHelpers._echo_litellm_version()
-
-        # Assert
-        mock_version.assert_called_once_with("litellm")
-        mock_echo.assert_called_once_with("\nLiteLLM: Current Version = 1.0.0\n")
+        assert result.exit_code == 0, result.output
+        assert result.stdout.strip() == f"LiteLLM: Current Version = {litellm._version.version}"
 
     @pytest.mark.parametrize(
         ("host", "sends_master_key"),

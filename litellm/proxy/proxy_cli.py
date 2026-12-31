@@ -1,6 +1,5 @@
 # ruff: noqa: T201
 import functools
-import importlib.metadata
 import itertools
 import json
 import logging.config
@@ -27,6 +26,7 @@ import litellm
 from litellm._logging import StartupOutputSettings, print_startup_message, print_startup_warning, terminal_text
 from litellm._logging_facilities import LoggingSettings, configure_logging_facilities, server_logs_debug
 from litellm._process_defaults import DEV_ENV_EXPORTED_NAMES, DEV_ENV_HOT_RELOAD, names_exported_over_dotenv
+from litellm._version import version as litellm_version
 from litellm.constants import (
     DEFAULT_MAX_REQUEST_HEADER_SIZE,
     DEFAULT_NUM_WORKERS_LITELLM_PROXY,
@@ -420,8 +420,7 @@ def _gunicorn_settings() -> _GunicornSettings:
 class ProxyInitializationHelpers:
     @staticmethod
     def echo_litellm_version():
-        pkg_version: Final = importlib.metadata.version("litellm")
-        click.echo(f"\nLiteLLM: Current Version = {pkg_version}\n")
+        click.echo(f"\nLiteLLM: Current Version = {litellm_version}\n")
 
     _echo_litellm_version = echo_litellm_version
 
