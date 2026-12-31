@@ -912,6 +912,7 @@ CHAT_RESPONSE_FORMATS: Final[tuple[dict[str, JsonValue], ...]] = (
         },
     },
     {"type": "json_schema", "json_schema": {"schema": WEATHER_SCHEMA, "strict": True}},
+    {"type": "json_schema"},
 )
 
 

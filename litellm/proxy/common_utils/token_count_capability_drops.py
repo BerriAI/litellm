@@ -26,6 +26,7 @@ from litellm.utils import supported_chat_params, tools_go_into_prompt
 
 TOOL_PARAMS: Final = frozenset({"tools", "tool_choice", "parallel_tool_calls"})
 CHAT_ROUTE_PARAMS: Final = TOOL_PARAMS | frozenset(COUNTED_CHAT_PARAMS)
+CAPABILITY_PARAMS: Final = TOOL_PARAMS | frozenset({"response_format"})
 _Message = TypeVar("_Message", bound=Mapping[str, object])
 _THINKING: Final = TypeAdapter(AnthropicThinkingParam)
 
@@ -154,23 +155,26 @@ def _responses_bridge_tool_params(target: DroppingCompletionTarget) -> tuple[str
     return agent_api_tool_params if bridged_model_info.get("mode") == "responses" else ()
 
 
-def dropped_tool_params(
+def dropped_capability_params(
     target: DroppingCompletionTarget | None, sent_params: Mapping[str, object], configured_drops: frozenset[str]
 ) -> frozenset[str]:
-    configured: Final = TOOL_PARAMS & configured_drops
-    if target is None or not any(sent_params.get(name) is not None for name in TOOL_PARAMS):
+    configured: Final = CAPABILITY_PARAMS & configured_drops
+    if target is None:
+        return configured
+    inference_params: Final = {**target.litellm_params, **sent_params}
+    if not any(inference_params.get(name) is not None for name in CAPABILITY_PARAMS):
         return configured
     prompt_tools: Final[frozenset[str]] = (
         frozenset({"tools"}) if tools_go_into_prompt(target.custom_llm_provider) else frozenset()
     )
     return configured | (
-        TOOL_PARAMS
+        CAPABILITY_PARAMS
         - prompt_tools
         - supported_chat_params(
             target.model,
             target.custom_llm_provider,
             target.base_model,
-            {**target.litellm_params, **sent_params},
+            inference_params,
             (
                 *allowed_openai_param_names(target.litellm_params.get("allowed_openai_params")),
                 *_responses_bridge_tool_params(target),
