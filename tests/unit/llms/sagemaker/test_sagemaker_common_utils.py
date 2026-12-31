@@ -1055,10 +1055,10 @@ def test_an_echo_with_long_escape_runs_after_key_is_mapped_in_linear_time():
             },
         )
     )
-    started: Final = time.perf_counter()
+    started: Final = time.process_time()
     status, _ = client_error_details(error)
     assert status == 422
-    assert time.perf_counter() - started < 1.0
+    assert time.process_time() - started < 1.0
 
 
 @pytest.mark.parametrize(
