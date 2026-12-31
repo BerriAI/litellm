@@ -207,7 +207,9 @@ def schema_without_the_spend_logs_request_log_indexes(directory: Path) -> Path:
     """This build's schema.prisma minus the SpendLogs indexes the request-log index build owns,
     as a db push deployment of an earlier release declared it."""
     declarations: Final = frozenset(
-        f"@@index([{', '.join(index.columns)}])" for index in REQUEST_LOG_INDEXES if index.table == "LiteLLM_SpendLogs"
+        f"@@index([{', '.join(index.columns)}])"
+        for index in REQUEST_LOG_INDEXES
+        if index.table == "LiteLLM_SpendLogs" and index.predicate is None and not index.keyed_on_expression
     )
     current: Final = (PRISMA_DIR / "schema.prisma").read_text()
     model: Final = re.search(r"^model LiteLLM_SpendLogs \{$.*?^\}$", current, re.DOTALL | re.MULTILINE)
