@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 from functools import reduce
-from itertools import chain, islice, starmap
+from itertools import accumulate, chain, islice, pairwise, repeat, starmap
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, get_args
 
@@ -153,7 +153,6 @@ def _json_array(value: object) -> Sequence[object] | None:
 
 
 _MAX_COPIED_DEFINITION_CHARS: Final = 1_000_000
-_MAX_REF_HOPS: Final = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,7 +169,7 @@ def openai_strict_json_schema(schema: object) -> object:
     That ``$ref`` is replaced by the definition it points at, which is what the OpenAI SDK does with one. Definitions
     that refer to each other through such a ``$ref`` double the copy at every level, so once the copies add up to
     ``_MAX_COPIED_DEFINITION_CHARS`` the rest are left as sent. A definition that is itself such a ``$ref`` is
-    followed for ``_MAX_REF_HOPS`` definitions.
+    followed to the definition behind it.
     """
     return _strict_schema(
         schema, _SchemaRoot(object_mapping(schema) or {}, iter(range(_MAX_COPIED_DEFINITION_CHARS))), frozenset()
@@ -195,10 +194,19 @@ def _strict_nested_schema(schema: object, root: _SchemaRoot, inlined: frozenset[
     ref: Final = None if source is None else source.get("$ref")
     if source is None or not isinstance(ref, str) or ref in inlined:
         return _strict_schema(schema, root, inlined)
-    replaced: Final = reduce(lambda node, _: _described_ref_replaced(root.schema, node), range(_MAX_REF_HOPS), source)
+    replaced: Final = _definition_behind(root.schema, source)
     if replaced is source or not _fits(replaced, root.copied_chars_left):
         return _strict_schema(schema, root, inlined)
     return _strict_schema(replaced, root, inlined | {ref})
+
+
+def _definition_behind(root: Mapping[str, object], node: Mapping[str, object]) -> Mapping[str, object]:
+    definitions: Final = chain(object_mapping(root.get("$defs")) or {}, object_mapping(root.get("definitions")) or {})
+    longest_chain: Final = sum(1 for _ in definitions) + 1
+    followed: Final = accumulate(
+        repeat(None, longest_chain), lambda found, _: _described_ref_replaced(root, found), initial=node
+    )
+    return next((found for previous, found in pairwise(followed) if found is previous), node)
 
 
 def _fits(copy_of_definition: Mapping[str, object], chars_left: Iterator[int]) -> bool:

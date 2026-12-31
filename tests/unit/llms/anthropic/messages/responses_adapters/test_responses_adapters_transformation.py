@@ -428,10 +428,11 @@ class TestOutputConfigStructuredOutput:
         }
 
     def test_chat_strict_schema_replaces_a_described_ref_to_a_definition_that_is_itself_a_ref(self):
+        aliases: Final = {f"Alias{hop}": {"$ref": f"#/$defs/Alias{hop + 1}"} for hop in range(20)}
         schema: Final = {
             "type": "object",
-            "properties": {"address": {"$ref": "#/$defs/Alias", "description": "Head office"}},
-            "$defs": {"Alias": {"$ref": "#/$defs/Address"}, "Address": {"type": "string"}},
+            "properties": {"address": {"$ref": "#/$defs/Alias0", "description": "Head office"}},
+            "$defs": {**aliases, "Alias20": {"type": "string"}},
         }
         request: Final = _make_request(output_format={"type": "json_schema", "schema": schema})
         chat, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
@@ -439,6 +440,18 @@ class TestOutputConfigStructuredOutput:
         assert chat["response_format"]["json_schema"]["schema"]["properties"] == {
             "address": {"type": "string", "description": "Head office"}
         }
+
+    def test_chat_strict_schema_leaves_a_described_ref_to_definitions_that_only_refer_to_each_other_as_sent(self):
+        described: Final = {"$ref": "#/$defs/A", "description": "Head office"}
+        schema: Final = {
+            "type": "object",
+            "properties": {"address": described},
+            "$defs": {"A": {"$ref": "#/$defs/B"}, "B": {"$ref": "#/$defs/A"}},
+        }
+        request: Final = _make_request(output_format={"type": "json_schema", "schema": schema})
+        chat, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
+
+        assert chat["response_format"]["json_schema"]["schema"]["properties"] == {"address": described}
 
     def test_chat_strict_schema_replaces_every_described_ref_of_a_wide_schema(self):
         fields: Final = {
