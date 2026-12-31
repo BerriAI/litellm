@@ -646,6 +646,12 @@ def _cursor_body(shape: str, tool_name: str) -> dict[str, object]:
         "responses_flat_tool": {"input": prompt, "tools": [flat_tool]},
         "responses_custom_tool": {"input": prompt, "tools": [{"type": "custom", "name": tool_name}]},
         "responses_with_empty_messages_stub": {"messages": [], "input": prompt, "tools": [flat_tool]},
+        "responses_custom_tool_beside_a_query_messages_value": {
+            "messages": "x",
+            "tools": [{"type": "custom", "name": tool_name}],
+        },
+        "chat_flat_custom_tool": {"messages": prompt, "tools": [{"type": "custom", "name": tool_name}]},
+        "chat_nested_custom_tool": {"messages": prompt, "tools": [{"type": "custom", "custom": {"name": tool_name}}]},
     }
     return {"model": "gpt-4o", **bodies[shape]}
 
@@ -657,6 +663,9 @@ _CURSOR_SHAPES: Final = (
     "responses_flat_tool",
     "responses_custom_tool",
     "responses_with_empty_messages_stub",
+    "responses_custom_tool_beside_a_query_messages_value",
+    "chat_flat_custom_tool",
+    "chat_nested_custom_tool",
 )
 
 

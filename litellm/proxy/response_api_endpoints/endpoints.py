@@ -331,12 +331,14 @@ _CURSOR_CHAT_DISPATCH_ROUTE: Final = "/v1/chat/completions"
 _CURSOR_RESPONSES_DISPATCH_ROUTE: Final = "/v1/responses"
 
 
-def cursor_tool_check_target(body: Mapping[str, object]) -> tuple[str, Mapping[str, object]]:
-    """The route and tool dialect a /cursor/chat/completions body is dispatched as, for checks that run before it is."""
+def cursor_tool_check_targets(body: Mapping[str, object]) -> tuple[tuple[str, Mapping[str, object]], ...]:
+    """Both routes and tool dialects a /cursor/chat/completions body can be dispatched as, so a check that runs before
+    the endpoint picks one covers whichever it picks, even when the checked body differs from the one it reads."""
     request_body: Final = dict(body)
-    if is_chat_completions_body(request_body):
-        return _CURSOR_CHAT_DISPATCH_ROUTE, _normalize_tool_dialect(request_body, to_chat=True)
-    return _CURSOR_RESPONSES_DISPATCH_ROUTE, _normalize_tool_dialect(request_body, to_chat=False)
+    return (
+        (_CURSOR_CHAT_DISPATCH_ROUTE, _normalize_tool_dialect(request_body, to_chat=True)),
+        (_CURSOR_RESPONSES_DISPATCH_ROUTE, _normalize_tool_dialect(request_body, to_chat=False)),
+    )
 
 
 _CURSOR_THINKING_SEPARATOR: Final = "-thinking-"

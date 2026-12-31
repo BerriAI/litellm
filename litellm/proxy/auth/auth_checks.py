@@ -1034,15 +1034,22 @@ def require_guardrail_modification_permission(team_object: LiteLLM_TeamTable | N
         )
 
 
-def _tool_check_target(route: str, request_body: Mapping[str, object]) -> tuple[str, Mapping[str, object]]:
+def _tool_check_targets(route: str, request_body: Mapping[str, object]) -> tuple[tuple[str, Mapping[str, object]], ...]:
     from litellm.proxy.litellm_pre_call_utils import CURSOR_CHAT_COMPLETIONS_ROUTE
 
     unprefixed: Final = route.removeprefix(CLAUDE_CODE_GATEWAY_PREFIX)
     if unprefixed != CURSOR_CHAT_COMPLETIONS_ROUTE:
-        return unprefixed, request_body
-    from litellm.proxy.response_api_endpoints.endpoints import cursor_tool_check_target
+        return ((unprefixed, request_body),)
+    from litellm.proxy.response_api_endpoints.endpoints import cursor_tool_check_targets
 
-    return cursor_tool_check_target(request_body)
+    return cursor_tool_check_targets(request_body)
+
+
+def _is_tool_capable_route(route: str) -> bool:
+    from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
+
+    call_types: Final = get_call_types_for_route(route)
+    return bool(call_types) and any(ct.value in TOOL_CAPABLE_CALL_TYPES for ct in call_types or ())
 
 
 async def check_tools_allowlist(
@@ -1056,10 +1063,6 @@ async def check_tools_allowlist(
     effective allowlist is read from valid_token.metadata and valid_token.team_metadata.
     Raises ProxyException with tool_access_denied if a tool is not allowed.
     """
-    from litellm.litellm_core_utils.api_route_to_call_types import (
-        get_call_types_for_route,
-    )
-
     if valid_token is None:
         return
     key_meta: Final = (valid_token.metadata or {}) if isinstance(valid_token.metadata, dict) else {}
@@ -1069,11 +1072,14 @@ async def check_tools_allowlist(
     effective: Final = key_allowed if (isinstance(key_allowed, list) and len(key_allowed) > 0) else team_allowed
     if not isinstance(effective, list) or len(effective) == 0:
         return
-    checked_route, checked_body = _tool_check_target(route, request_body)
-    call_types: Final = get_call_types_for_route(checked_route)
-    if not call_types or not any(ct.value in TOOL_CAPABLE_CALL_TYPES for ct in call_types):
+    targets: Final = tuple(
+        target for target in _tool_check_targets(route, request_body) if _is_tool_capable_route(target[0])
+    )
+    if not targets:
         return
-    tool_names: Final = extract_request_tool_names(checked_route, dict(checked_body))
+    tool_names: Final = tuple(
+        dict.fromkeys(chain.from_iterable(extract_request_tool_names(target, dict(body)) for target, body in targets))
+    )
     if not tool_names:
         return
     allowed_set: Final = {str(t) for t in effective}
