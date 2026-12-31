@@ -911,10 +911,15 @@ def _runs_inside(
     return runs[bisect_right(run_starts, _detection_start(item)) : bisect_left(run_starts, _detection_end_offset(item))]
 
 
+def _end_before(run_start: int, after_a_backslash: frozenset[int]) -> int:
+    return run_start - 1 if run_start in after_a_backslash else run_start
+
+
 def _split_at_escapes(
-    item: PresidioAnalyzeResponseItem, inside: Sequence[tuple[int, int]]
+    item: PresidioAnalyzeResponseItem, inside: Sequence[tuple[int, int]], after_a_backslash: frozenset[int]
 ) -> Iterator[PresidioAnalyzeResponseItem]:
-    bounds: Final = (_detection_start(item), *chain.from_iterable(inside), _detection_end_offset(item))
+    pieces_end_and_restart: Final = ((_end_before(start, after_a_backslash), end) for start, end in inside)
+    bounds: Final = (_detection_start(item), *chain.from_iterable(pieces_end_and_restart), _detection_end_offset(item))
     return (item | {"start": start, "end": end} for start, end in zip(bounds[::2], bounds[1::2]) if start < end)
 
 
@@ -923,6 +928,7 @@ def _added_pieces(
     runs: Sequence[tuple[int, int]],
     run_starts: Sequence[int],
     first_spans: Mapping[str, _SpanIndex],
+    after_a_backslash: frozenset[int],
 ) -> tuple[PresidioAnalyzeResponseItem, ...]:
     same_type_first: Final = first_spans.get(_detection_type(item))
     stands_alone: Final = (
@@ -930,7 +936,7 @@ def _added_pieces(
     )
     if not stands_alone and not (same_type_first and same_type_first.overlaps(item)):
         return ()
-    return tuple(_split_at_escapes(item, _runs_inside(item, runs, run_starts)))
+    return tuple(_split_at_escapes(item, _runs_inside(item, runs, run_starts), after_a_backslash))
 
 
 def _cut_before_covered_escapes(
@@ -938,12 +944,15 @@ def _cut_before_covered_escapes(
     runs: Sequence[tuple[int, int]],
     run_starts: Sequence[int],
     reach_after_run: Mapping[int, int],
+    after_a_backslash: frozenset[int],
 ) -> PresidioAnalyzeResponseItem:
     inside: Final = _runs_inside(item, runs, run_starts)
     next_starts: Final = (*(start for start, _ in inside[1:]), _detection_end_offset(item))
     covered: Final = (reach_after_run.get(run_end, 0) >= after for (_, run_end), after in zip(inside, next_starts))
     trailing: Final = sum(1 for _ in takewhile(bool, reversed(tuple(covered))))
-    return item | {"end": inside[len(inside) - trailing][0]} if trailing else item
+    if not trailing:
+        return item
+    return item | {"end": _end_before(inside[len(inside) - trailing][0], after_a_backslash)}
 
 
 def _merged_readings(
@@ -960,11 +969,15 @@ def _merged_readings(
     moved: Final = tuple(_moved_past_its_escapes(item, runs_to_move_past, starts_to_move_past) for item in found)
     first_spans: Final = _span_indexes(moved)
     touching: Final = (item for item in found_with_line_breaks if _touches_escapes(item, run_ends, run_start_set))
-    added: Final = tuple(chain.from_iterable(_added_pieces(item, runs, run_starts, first_spans) for item in touching))
+    added: Final = tuple(
+        chain.from_iterable(_added_pieces(item, runs, run_starts, first_spans, after_a_backslash) for item in touching)
+    )
     reach_after_run: Final = MappingProxyType(
         {_detection_start(item): _detection_end_offset(item) for item in sorted(added, key=_detection_end_offset)}
     )
-    first: Final = tuple(_cut_before_covered_escapes(item, runs, run_starts, reach_after_run) for item in moved)
+    first: Final = tuple(
+        _cut_before_covered_escapes(item, runs, run_starts, reach_after_run, after_a_backslash) for item in moved
+    )
     candidates: Final = (*first, *added)
     kept_spans: Final = _not_outscored_by_a_wider_one(
         candidates, _detection_order, _detection_end

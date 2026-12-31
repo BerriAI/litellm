@@ -4380,6 +4380,58 @@ async def test_a_name_split_at_an_escape_stays_masked_where_the_next_chunk_sees_
 
 
 @pytest.mark.asyncio
+async def test_a_name_cut_before_an_escaped_backslash_pair_keeps_both_backslashes():
+    glued_in_the_first_reading: Final = re.compile(r"Mary Jones\\\\nJohn Smith")
+    one_per_line_in_the_second_reading: Final = re.compile(r"Mary Jones(?=\\\n)|(?<=\n)John Smith")
+    async with TestServer(
+        _regex_presidio_app(PiiEntityType.PERSON, glued_in_the_first_reading, one_per_line_in_the_second_reading)
+    ) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.PERSON: PiiAction.MASK},
+        )
+        try:
+            masked: Final = await guardrail.check_pii(
+                text='printf \'{"to": "Mary Jones\\\\nJohn Smith"}\' > contact.json',
+                output_parse_pii=False,
+                presidio_config=None,
+                request_data={},
+            )
+        finally:
+            await guardrail._close_http_session()
+
+    assert masked == 'printf \'{"to": "<PERSON>\\\\n<PERSON>"}\' > contact.json'
+
+
+@pytest.mark.asyncio
+async def test_a_name_the_second_reading_finds_across_an_escaped_backslash_pair_keeps_both_backslashes():
+    first_name_in_the_first_reading: Final = re.compile(r"Mary Jones")
+    across_the_line_break_in_the_second_reading: Final = re.compile(r"Mary Jones\\\nJohn Smith")
+    async with TestServer(
+        _regex_presidio_app(
+            PiiEntityType.PERSON, first_name_in_the_first_reading, across_the_line_break_in_the_second_reading
+        )
+    ) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.PERSON: PiiAction.MASK},
+        )
+        try:
+            masked: Final = await guardrail.check_pii(
+                text='printf \'{"to": "Mary Jones\\\\nJohn Smith"}\' > contact.json',
+                output_parse_pii=False,
+                presidio_config=None,
+                request_data={},
+            )
+        finally:
+            await guardrail._close_http_session()
+
+    assert masked == 'printf \'{"to": "<PERSON>\\\\n<PERSON>"}\' > contact.json'
+
+
+@pytest.mark.asyncio
 async def test_a_phone_the_second_reading_finds_as_two_overlapping_matches_is_masked_whole():
     after_a_line_break: Final = re.compile(r"(?<=\n)\d{3}-\d{3}")
     before_a_line_break: Final = re.compile(r"\d{3}-\d{4}(?=\n)")
