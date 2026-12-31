@@ -525,3 +525,124 @@ def test_a_served_responses_item_the_guardrail_left_alone_keeps_its_logprobs():
 
     assert _text_logprobs(with_served_output_texts(logged, served)) == list(RAW_TEXT_LOGPROBS)
     assert _text_logprobs(overlay_served_output_texts(logged.model_dump(), served)) == list(RAW_TEXT_LOGPROBS)
+
+
+def _bridged_chat_log(text: str, city: str, call_id: str = "call-1") -> ModelResponse:
+    return ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="tool_calls",
+                message=Message(
+                    content=text,
+                    role="assistant",
+                    tool_calls=[
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": json.dumps({"city": city})},
+                        }
+                    ],
+                ),
+            )
+        ]
+    )
+
+
+def _logged_call_arguments(response: object) -> tuple[object, ...]:
+    reply: Final = TypeAdapter(dict[str, object]).validate_python(
+        response.model_dump() if isinstance(response, ModelResponse) else response
+    )
+    choices: Final = TypeAdapter(list[dict[str, object]]).validate_python(reply["choices"])
+    message: Final = TypeAdapter(dict[str, object]).validate_python(choices[0]["message"])
+    calls: Final = TypeAdapter(list[dict[str, object]]).validate_python(message["tool_calls"])
+    functions: Final = TypeAdapter(list[dict[str, object]]).validate_python([call["function"] for call in calls])
+    return tuple(function["arguments"] for function in functions)
+
+
+def test_a_served_responses_function_call_overwrites_the_arguments_of_the_chat_tool_call_with_its_call_id():
+    served: Final = served_stream_output_texts(_served_reply_stream(_responses_reply(MASKED, "<CITY>")))
+    logged: Final = _bridged_chat_log(RAW, "Paris")
+
+    overlaid: Final = with_served_output_texts(logged, served)
+    overlaid_dict: Final = overlay_served_output_texts(logged.model_dump(), served)
+
+    masked_arguments: Final = (json.dumps({"city": "<CITY>"}),)
+    assert _logged_call_arguments(overlaid) == masked_arguments
+    assert _logged_call_arguments(overlaid_dict) == masked_arguments
+    assert overlaid.choices[0].message.content == MASKED
+    assert overlaid.choices[0].message.tool_calls[0].function.name == "get_weather"
+    assert _logged_call_arguments(logged) == (json.dumps({"city": "Paris"}),)
+
+
+def test_a_served_responses_function_call_with_another_call_id_leaves_the_chat_tool_call_alone():
+    served: Final = served_stream_output_texts(_served_reply_stream(_responses_reply(RAW, "<CITY>")))
+    logged: Final = _bridged_chat_log(RAW, "Paris", call_id="call-other")
+
+    assert _logged_call_arguments(with_served_output_texts(logged, served)) == (json.dumps({"city": "Paris"}),)
+    assert _logged_call_arguments(overlay_served_output_texts(logged.model_dump(), served)) == (
+        json.dumps({"city": "Paris"}),
+    )
+
+
+def test_a_served_responses_tool_call_without_text_still_overwrites_the_chat_tool_call_arguments():
+    served_reply: Final = _responses_reply(MASKED, "<CITY>")
+    tool_only: Final = served_reply.model_copy(update={"output": [served_reply.model_dump()["output"][1]]})
+    served: Final = served_stream_output_texts(_served_reply_stream(tool_only))
+    logged: Final = _bridged_chat_log("", "Paris")
+
+    assert _logged_call_arguments(with_served_output_texts(logged, served)) == (json.dumps({"city": "<CITY>"}),)
+
+
+def _served_custom_tool_reply(served_input: str) -> ResponsesAPIResponse:
+    return ResponsesAPIResponse(
+        id="resp-1",
+        created_at=1,
+        object="response",
+        status="completed",
+        output=[
+            {
+                "type": "custom_tool_call",
+                "id": "ctc-1",
+                "call_id": "call-1",
+                "name": "apply_patch",
+                "input": served_input,
+                "status": "completed",
+            }
+        ],
+    )
+
+
+def _bridged_custom_tool_log(arguments: str) -> ModelResponse:
+    return ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="tool_calls",
+                message=Message(
+                    content=None,
+                    role="assistant",
+                    tool_calls=[
+                        {"id": "call-1", "type": "function", "function": {"name": "apply_patch", "arguments": arguments}}
+                    ],
+                ),
+            )
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "logged_arguments, expected",
+    [
+        (json.dumps({"content": "move to Paris"}), json.dumps({"content": "move to <CITY>"})),
+        ("move to Paris", "move to <CITY>"),
+    ],
+)
+def test_a_served_custom_tool_input_overwrites_the_bridged_chat_tool_call_in_its_wrapper(
+    logged_arguments: str, expected: str
+) -> None:
+    served: Final = served_stream_output_texts(_served_reply_stream(_served_custom_tool_reply("move to <CITY>")))
+    logged: Final = _bridged_custom_tool_log(logged_arguments)
+
+    assert _logged_call_arguments(with_served_output_texts(logged, served)) == (expected,)
+    assert _logged_call_arguments(overlay_served_output_texts(logged.model_dump(), served)) == (expected,)

@@ -3,13 +3,14 @@ the response a post-call guardrail rewrote rather than the provider response the
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType
-from typing import Final, Literal, NamedTuple, TypeAlias, TypeVar
+from typing import Annotated, Final, Literal, NamedTuple, TypeAlias, TypeVar
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -78,6 +79,37 @@ class _ResponsesResponse(LiteLLMBaseModel):
 
     object: Literal["response"]
     output: tuple[object, ...]
+
+
+class _ResponsesFunctionCall(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["function_call"]
+    call_id: str
+    arguments: str
+
+
+class _ResponsesCustomToolCall(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["custom_tool_call"]
+    call_id: str
+    input: str
+
+
+_ServedCallItem: TypeAlias = _ResponsesFunctionCall | _ResponsesCustomToolCall
+_SERVED_CALL_ITEM: Final = TypeAdapter[_ServedCallItem](Annotated[_ServedCallItem, Field(discriminator="type")])
+
+
+class _ServedCall(NamedTuple):
+    arguments: str
+    is_custom_input: bool
+
+
+class _CustomToolArguments(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="allow")
+
+    content: str
 
 
 class _ChatChoices(LiteLLMBaseModel):
@@ -325,9 +357,87 @@ def _overlaid_output(logged: Mapping[str, object], served: ServedResponsesOutput
     try:
         output: Final = _JSON_LIST.validate_python(logged.get("output"))
     except ValidationError:
-        chat_texts: Final = _responses_chat_texts(served)
-        return None if chat_texts is None else _overlaid_choices(logged, chat_texts)
+        return _overlaid_chat_log(logged, served)
     return {"output": [_as_json_object(item) or item for item in _served_output_items(output, served)]}
+
+
+def _overlaid_chat_log(logged: Mapping[str, object], served: ServedResponsesOutput) -> Mapping[str, object] | None:
+    chat_texts: Final = _responses_chat_texts(served)
+    with_texts: Final = _overlaid_choices(logged, chat_texts) if chat_texts is not None else None
+    choices: Final = (with_texts or logged).get("choices")
+    with_arguments: Final = _choices_with_served_arguments(choices, _served_call_arguments(served))
+    return {"choices": with_arguments} if with_arguments is not None else with_texts
+
+
+def _served_call_arguments(served: ServedResponsesOutput) -> Mapping[str, _ServedCall]:
+    calls: Final = tuple(_served_call_or_none(item) for item in served.items)
+    return MappingProxyType(dict(call for call in calls if call is not None))
+
+
+def _served_call_or_none(item: object) -> tuple[str, _ServedCall] | None:
+    try:
+        call: Final = _SERVED_CALL_ITEM.validate_python(_as_json_object(item))
+    except ValidationError:
+        return None
+    match call:
+        case _ResponsesFunctionCall():
+            return call.call_id, _ServedCall(call.arguments, is_custom_input=False)
+        case _ResponsesCustomToolCall():
+            return call.call_id, _ServedCall(call.input, is_custom_input=True)
+
+
+def _choices_with_served_arguments(choices: object, arguments: Mapping[str, _ServedCall]) -> list[object] | None:
+    if not arguments:
+        return None
+    try:
+        logged_choices: Final = _JSON_LIST.validate_python(choices)
+    except ValidationError:
+        return None
+    served_choices: Final = [_choice_with_served_arguments(choice, arguments) for choice in logged_choices]
+    return None if served_choices == logged_choices else served_choices
+
+
+def _choice_with_served_arguments(choice: object, arguments: Mapping[str, _ServedCall]) -> object:
+    choice_obj: Final = _as_json_object(choice)
+    message: Final = _as_json_object(choice_obj.get("message")) if choice_obj is not None else None
+    if choice_obj is None or message is None:
+        return choice
+    try:
+        tool_calls: Final = _JSON_LIST.validate_python(message.get("tool_calls"))
+    except ValidationError:
+        return choice
+    served_calls: Final = [_tool_call_with_served_arguments(call, arguments) for call in tool_calls]
+    if served_calls == tool_calls:
+        return choice
+    return {**choice_obj, "message": {**message, "tool_calls": served_calls}}
+
+
+def _tool_call_with_served_arguments(tool_call: object, arguments: Mapping[str, _ServedCall]) -> object:
+    call: Final = _as_json_object(tool_call)
+    function: Final = _as_json_object(call.get("function")) if call is not None else None
+    call_id: Final = call.get("id") if call is not None else None
+    served: Final = arguments.get(call_id) if isinstance(call_id, str) else None
+    if call is None or function is None or served is None:
+        return tool_call
+    logged_arguments: Final = function.get("arguments")
+    served_arguments: Final = (
+        _custom_tool_arguments(logged_arguments, served.arguments) if served.is_custom_input else served.arguments
+    )
+    if logged_arguments == served_arguments:
+        return tool_call
+    return {**call, "function": {**function, "arguments": served_arguments}}
+
+
+def _custom_tool_arguments(logged_arguments: object, served_input: str) -> str:
+    """The chat bridge sends a custom tool as a function whose arguments wrap its input in ``content``, and serves the
+    unwrapped input, so the served input goes back inside the same wrapper."""
+    try:
+        wrapped: Final = _CustomToolArguments.model_validate_json(
+            logged_arguments if isinstance(logged_arguments, str) else ""
+        )
+    except ValidationError:
+        return served_input
+    return json.dumps({**wrapped.model_dump(), "content": served_input})
 
 
 def _overlaid_choices(logged: Mapping[str, object], served_texts: object) -> Mapping[str, object] | None:
