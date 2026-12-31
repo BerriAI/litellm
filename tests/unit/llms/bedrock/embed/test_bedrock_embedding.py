@@ -4,6 +4,7 @@ import json
 import asyncio
 import os
 import struct
+import urllib.parse
 import wave
 from datetime import datetime, timezone
 from typing import Final
@@ -2801,6 +2802,71 @@ def test_bedrock_cohere_image_embedding_keeps_its_input_type_over_extra_body(res
     assert sent_body(extra_body={"input_type": "search_query"}) == default_body
 
 
+def test_bedrock_cohere_mixed_image_and_text_embedding_sends_inputs_with_the_extra_body_input_type(
+    respx_mock: respx.MockRouter,
+) -> None:
+    model_id: Final = "cohere.embed-v4:0"
+    route: Final = respx_mock.post(f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{model_id}/invoke").mock(
+        return_value=httpx.Response(200, json=cohere_embedding_response)
+    )
+
+    litellm.embedding(
+        model=f"bedrock/{model_id}",
+        input=["a caption", img_base_64],
+        api_key="test-bearer-token",
+        aws_region_name="us-east-1",
+        extra_body={"input_type": "search_query"},
+    )
+
+    assert json.loads(route.calls.last.request.read()) == {
+        "inputs": [
+            {"content": [{"type": "text", "text": "a caption"}]},
+            {"content": [{"type": "image_url", "image_url": {"url": img_base_64}}]},
+        ],
+        "input_type": "search_query",
+    }
+
+
+@pytest.mark.parametrize("token_input", [[1, 2, 3], [[1, 2, 3]]])
+def test_bedrock_cohere_token_id_input_gets_bedrocks_own_400(
+    respx_mock: respx.MockRouter, token_input: list[int] | list[list[int]]
+) -> None:
+    model_id: Final = "cohere.embed-v4:0"
+    route: Final = respx_mock.post(f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{model_id}/invoke").mock(
+        return_value=httpx.Response(400, json={"message": "Malformed input request"})
+    )
+
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        litellm.embedding(
+            model=f"bedrock/{model_id}",
+            input=token_input,
+            api_key="test-bearer-token",
+            aws_region_name="us-east-1",
+        )
+
+    assert exc_info.value.status_code == 400
+    assert json.loads(route.calls.last.request.read())["texts"] == token_input
+
+
+@pytest.mark.parametrize("image", [img_base_64, "data:image/png,%89PNG%0D%0A"])
+def test_bedrock_cohere_v3_sends_a_mixed_image_and_text_list_as_texts_like_before(
+    respx_mock: respx.MockRouter, image: str
+) -> None:
+    model_id: Final = "cohere.embed-english-v3"
+    route: Final = respx_mock.post(f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{model_id}/invoke").mock(
+        return_value=httpx.Response(200, json={"embeddings": [[0.1, 0.2], [0.3, 0.4]], "inputTextTokenCount": 10})
+    )
+
+    litellm.embedding(
+        model=f"bedrock/{model_id}",
+        input=[image, "a caption"],
+        api_key="test-bearer-token",
+        aws_region_name="us-east-1",
+    )
+
+    assert json.loads(route.calls.last.request.read())["texts"] == [image, "a caption"]
+
+
 def test_bedrock_titan_multimodal_extra_body_settings_join_the_generated_embedding_config(
     respx_mock: respx.MockRouter,
 ) -> None:
@@ -2982,3 +3048,101 @@ def test_bedrock_embedding_signs_the_body_it_sends(
     assert sent.headers["x-amz-date"] == "20260102T030405Z"
     assert json.loads(sent.content)["dimensions"] == 256
     assert replay.headers["Authorization"] == sent.headers["authorization"]
+
+
+def test_bedrock_cohere_transform_request_keeps_its_three_argument_call() -> None:
+    config: Final = litellm.BedrockCohereEmbeddingConfig()
+
+    request: Final = config.transform_request("cohere.embed-english-v3", ["hello"], {})
+
+    assert request == config.transform_request("cohere.embed-english-v3", ["hello"], {}, "bedrock")
+    assert request["texts"] == ["hello"]
+
+
+@pytest.mark.parametrize("embed_input", [["a caption"], [img_base_64, "a caption"]], ids=["text", "mixed"])
+def test_bedrock_cohere_drops_a_callers_own_inputs_field_like_before(
+    respx_mock: respx.MockRouter, embed_input: list[str]
+) -> None:
+    route: Final = respx_mock.post("https://bedrock-runtime.us-east-1.amazonaws.com/model/cohere.embed-v4:0/invoke").mock(
+        return_value=httpx.Response(200, json={"embeddings": [[0.1, 0.2], [0.3, 0.4]], "inputTextTokenCount": 10})
+    )
+
+    litellm.embedding(
+        model="bedrock/cohere.embed-v4:0",
+        input=embed_input,
+        inputs=[{"content": [{"type": "text", "text": "from the caller"}]}],
+        api_key="test-bearer-token",
+        aws_region_name="us-east-1",
+    )
+
+    assert json.loads(route.calls.last.request.read()) == {
+        "texts": embed_input,
+        "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+    }
+
+
+
+_V3_INFERENCE_PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/my-v3-profile"
+
+@pytest.mark.parametrize(
+    ("model_id", "mixed_input_flag", "expected_keys"),
+    [
+        ("cohere.embed-english-v3", None, {"texts", "input_type"}),
+        ("cohere.embed-v4:0", None, {"inputs", "input_type"}),
+        ("cohere.embed-v4:0", False, {"texts", "input_type"}),
+        (_V3_INFERENCE_PROFILE_ARN, None, {"texts", "input_type"}),
+    ],
+    ids=["v3-model-id", "v4-model-id", "alias-flag-off", "inference-profile-arn"],
+)
+def test_bedrock_cohere_decides_mixed_input_by_model_id_unless_the_alias_sets_the_flag(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    model_id: str,
+    mixed_input_flag: bool | None,
+    expected_keys: set[str],
+) -> None:
+    if mixed_input_flag is not None:
+        monkeypatch.setitem(
+            litellm.model_cost,
+            "bedrock/my-cohere-alias",
+            {"litellm_provider": "bedrock", "mode": "embedding", "supports_embedding_mixed_input": mixed_input_flag},
+        )
+    route: Final = respx_mock.post(
+        f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{urllib.parse.quote(model_id, safe='')}/invoke"
+    ).mock(return_value=httpx.Response(200, json={"embeddings": [[0.1, 0.2], [0.3, 0.4]], "inputTextTokenCount": 10}))
+
+    litellm.embedding(
+        model="bedrock/my-cohere-alias",
+        model_id=model_id,
+        input=[img_base_64, "a caption"],
+        api_key="test-bearer-token",
+        aws_region_name="us-east-1",
+    )
+
+    assert set(json.loads(route.calls.last.request.read())) == expected_keys
+
+@pytest.mark.parametrize(
+    "extra_body",
+    [{"texts": ["from the caller"]}, {"inputs": [{"content": [{"type": "text", "text": "from the caller"}]}]}],
+    ids=["texts", "inputs"],
+)
+def test_bedrock_cohere_sends_a_mixed_list_with_a_callers_extra_body_input_field_like_before(
+    respx_mock: respx.MockRouter, extra_body: dict[str, object]
+) -> None:
+    route: Final = respx_mock.post("https://bedrock-runtime.us-east-1.amazonaws.com/model/cohere.embed-v4:0/invoke").mock(
+        return_value=httpx.Response(200, json={"embeddings": [[0.1, 0.2], [0.3, 0.4]], "inputTextTokenCount": 10})
+    )
+
+    litellm.embedding(
+        model="bedrock/cohere.embed-v4:0",
+        input=[img_base_64, "a caption"],
+        extra_body=extra_body,
+        api_key="test-bearer-token",
+        aws_region_name="us-east-1",
+    )
+
+    assert json.loads(route.calls.last.request.read()) == {
+        **extra_body,
+        "texts": [img_base_64, "a caption"],
+        "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+    }
