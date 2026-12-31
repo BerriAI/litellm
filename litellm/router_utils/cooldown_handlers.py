@@ -7,13 +7,15 @@ Router cooldown handlers
 """
 
 import asyncio
+import functools
+import itertools
 import math
 import os
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias
 
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
@@ -33,16 +35,21 @@ from litellm.exceptions import (
     UnresolvablePreviousResponseError,
     is_stream_ttft_expiry,
 )
+from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
-from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider, inferred_provider
+from litellm.litellm_core_utils.get_llm_provider_logic import (
+    get_llm_provider,
+    inferred_provider,
+    text_completion_provider,
+)
 from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.router_deprecated import renamed_router_param
 from litellm.router_utils.cooldown_cache import CooldownCacheValue
 from litellm.router_utils.cooldown_callbacks import router_cooldown_event_callback
-from litellm.types.llms.anthropic import MESSAGE_THREAD_NOT_FOUND_ERROR_CODE
+from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_TOKEN_PREFIX, MESSAGE_THREAD_NOT_FOUND_ERROR_CODE
 from litellm.types.router import Deployment
 from litellm.types.utils import (
     BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN,
@@ -51,6 +58,7 @@ from litellm.types.utils import (
     InternalCallOrigin,
 )
 from litellm.types.videos.utils import VIDEO_ID_CALL_TYPES
+from litellm.types.workload_identity import WIF_SECRET_BEARING_KEYS
 
 from .router_callbacks.track_deployment_metrics import (
     get_deployment_failures_for_current_minute,
@@ -86,6 +94,7 @@ class _CallerField:
     name: str
     blamed_for: _AnyFailure | _OnlyStatuses
     configured_as: tuple[str, ...] = ()
+    selects_account: bool = False
 
 
 _ANY_FAILURE: Final = _AnyFailure()
@@ -105,7 +114,7 @@ _VERTEX_FIELDS: Final = (
     _CallerField("vertex_ai_location", _NOT_FOUND, ("vertex_location",)),
 )
 _AZURE_FIELDS: Final = (_CallerField("azure_ad_token", _AUTH_REJECTED), _CallerField("api_version", _NOT_FOUND))
-_OPENAI_FIELDS: Final = (_CallerField("organization", _AUTH_REJECTED),)
+_OPENAI_FIELDS: Final = (_CallerField("organization", _AUTH_REJECTED, selects_account=True),)
 _CALLER_FIELDS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerField, ...]]] = MappingProxyType(
     {
         "bedrock": _AWS_FIELDS,
@@ -122,6 +131,68 @@ _CALLER_FIELDS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerField, ...]]] = Mapp
         "text-completion-openai": _OPENAI_FIELDS,
     }
 )
+_ACCOUNT_HEADERS: Final = frozenset({"openai-organization", "openai-project"})
+_OPENAI_CREDENTIAL_HEADERS: Final = frozenset({"authorization"}) | _ACCOUNT_HEADERS
+_ACCOUNT_REJECTION_CODES_BY_HEADER: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
+    {
+        "openai-organization": frozenset({"mismatched_organization"}),
+        "openai-project": frozenset({"invalid_project", "mismatched_project"}),
+    }
+)
+_OWN_AUTHORIZATION_HANDLER_FLAG: Final = "EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER"
+_KEY_HEADERS: Final = frozenset({"authorization", "x-api-key", "x-goog-api-key"})
+_ENV_REFERENCE_PREFIX: Final = "os.environ/"
+_OIDC_REFERENCE_PREFIX: Final = "oidc/"
+_OPENAI_PROVIDERS: Final = frozenset({"openai", "text-completion-openai"})
+_KEY_REJECTION_CODE: Final = "invalid_api_key"
+_KEY_REJECTION_MESSAGE: Final = "Incorrect API key provided"
+_NATIVE_MESSAGES_PROVIDERS: Final = frozenset({"anthropic"})
+_NATIVE_MESSAGES_CALL_TYPES: Final = frozenset({"anthropic_messages", "aanthropic_messages"})
+_CHAT_CALL_TYPES: Final = frozenset({"completion", "acompletion"})
+_RESPONSES_CALL_TYPES: Final = frozenset({"responses", "aresponses"})
+_TEXT_COMPLETION_CALL_TYPES: Final = frozenset({"text_completion", "atext_completion"})
+_EMBEDDING_CALL_TYPES: Final = frozenset({"embedding", "aembedding"})
+_IMAGE_GENERATION_CALL_TYPES: Final = frozenset({"image_generation", "aimage_generation"})
+_PROVIDER_SPECIFIC_HEADER_CALL_TYPES: Final = (
+    _CHAT_CALL_TYPES | _RESPONSES_CALL_TYPES | _TEXT_COMPLETION_CALL_TYPES | _NATIVE_MESSAGES_CALL_TYPES
+)
+_OPENAI_HEADER_CALL_TYPES: Final = (
+    _PROVIDER_SPECIFIC_HEADER_CALL_TYPES | _EMBEDDING_CALL_TYPES | _IMAGE_GENERATION_CALL_TYPES
+)
+_CHAT_BRIDGED_CALL_TYPES: Final = (
+    _CHAT_CALL_TYPES | _TEXT_COMPLETION_CALL_TYPES | _RESPONSES_CALL_TYPES | _NATIVE_MESSAGES_CALL_TYPES
+)
+_OWN_AUTHORIZATION_HANDLER_CALL_TYPES: Final = _CHAT_BRIDGED_CALL_TYPES
+_PROXY_AUTH_CALL_TYPES: Final = _CHAT_BRIDGED_CALL_TYPES | _EMBEDDING_CALL_TYPES
+
+
+@dataclass(frozen=True, slots=True)
+class _CallerHeaders:
+    names: frozenset[str]
+    call_types: frozenset[str]
+
+
+_OPENAI_CALLER_HEADERS: Final = _CallerHeaders(_OPENAI_CREDENTIAL_HEADERS, _OPENAI_HEADER_CALL_TYPES)
+_CALLER_HEADERS_BY_PROVIDER: Final[Mapping[str, _CallerHeaders]] = MappingProxyType(
+    {
+        "openai": _OPENAI_CALLER_HEADERS,
+        "text-completion-openai": _OPENAI_CALLER_HEADERS,
+        "gemini": _CallerHeaders(
+            frozenset({"x-goog-api-key"}), _CHAT_CALL_TYPES | _RESPONSES_CALL_TYPES | _EMBEDDING_CALL_TYPES
+        ),
+        "anthropic": _CallerHeaders(frozenset({"x-api-key", "authorization"}), _NATIVE_MESSAGES_CALL_TYPES),
+    }
+)
+_NO_HEADERS: Final[frozenset[str]] = frozenset()
+_PROVIDER_CREDENTIAL_HEADERS: Final = frozenset(
+    itertools.chain.from_iterable(headers.names for headers in _CALLER_HEADERS_BY_PROVIDER.values())
+)
+_API_KEY_HEADERS: Final = ("x-api-key", "x-goog-api-key")
+_HEADER_FIELDS: Final = ("extra_headers", "headers")
+_HEADERS_ADAPTER: Final = TypeAdapter(Mapping[object, object])
+_SCOPED_HEADER_ENTRIES_ADAPTER: Final = TypeAdapter(tuple[object, ...])
+_CallRoute: TypeAlias = Literal["responses", "chat", "image", "other"]
+_OBJECTS_ADAPTER: Final = TypeAdapter(tuple[object, ...])
 
 
 def mark_advisor_orchestration_failure(exception: BaseException) -> None:
@@ -1013,31 +1084,55 @@ def is_missing_caller_api_key_failure(
 
 
 def _has_shared_provider_key(deployment: Deployment) -> bool:
-    """Whether a keyless call to the deployment still authenticates with a key the process holds for everyone:
-    a global litellm key, or a key one of the provider's own lookups resolves from the environment."""
+    return bool(_shared_provider_keys(deployment))
+
+
+def _shared_provider_keys(deployment: Deployment) -> tuple[str, ...]:
+    """The keys a keyless call to the deployment still authenticates with, which the process holds for everyone: a
+    global litellm key, or a key one of the provider's own lookups resolves from the environment."""
     model: Final = deployment.litellm_params.model
     provider: Final = deployment.litellm_params.custom_llm_provider or inferred_provider(model)
-    if litellm.api_key:
-        return True
     if provider is None:
-        return False
+        return _local_shared_provider_keys(deployment)
+    return _non_blank_keys(
+        (
+            *_local_shared_provider_keys(deployment),
+            *(_resolved_key(lookup, model, provider) for lookup in (_routing_key, _model_info_key)),
+        )
+    )
+
+
+def _local_shared_provider_keys(deployment: Deployment) -> tuple[str, ...]:
+    """The shared keys read without a provider lookup, which can reach a secret manager over the network: the global
+    litellm key, the provider's own key setting, and its key variables in the environment."""
+    provider: Final = deployment.litellm_params.custom_llm_provider or inferred_provider(
+        deployment.litellm_params.model
+    )
+    if provider is None:
+        return _non_blank_keys((litellm.api_key,))
     from litellm.utils import (
         _ALTERNATE_KEY_ENV_VARS,  # pyright: ignore[reportPrivateUsage]  # the names validate_environment accepts
     )
 
     variable: Final = f"{provider.upper()}_API_KEY"
-    if getattr(litellm, f"{provider}_key", None) or any(
-        os.environ.get(name) for name in (variable, *_ALTERNATE_KEY_ENV_VARS.get(variable, ()))
-    ):
-        return True
-    return any(_resolves_a_key(lookup, model, provider) for lookup in (_routing_key, _model_info_key))
+    return _non_blank_keys(
+        (
+            litellm.api_key,
+            getattr(litellm, f"{provider}_key", None),
+            *(os.environ.get(name) for name in (variable, *_ALTERNATE_KEY_ENV_VARS.get(variable, ()))),
+        )
+    )
 
 
-def _resolves_a_key(lookup: Callable[[str, str], object], model: str, provider: str) -> bool:
+def _non_blank_keys(candidates: Sequence[object]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(key for key in candidates if isinstance(key, str) and key.strip()))
+
+
+def _resolved_key(lookup: Callable[[str, str], object], model: str, provider: str) -> object:
     try:
-        return bool(lookup(model, provider))
+        return lookup(model, provider)
     except Exception:  # noqa: BLE001  # a provider the lookup does not know resolves no key
-        return False
+        return None
 
 
 def _routing_key(model: str, provider: str) -> object:
@@ -1058,6 +1153,7 @@ def is_caller_credential_failure(
     router_defaults: Mapping[str, object],
     model_call_details: Mapping[str, object],
     exception_status: object,
+    exception: object = None,
 ) -> bool:
     if deployment is None:
         return False
@@ -1066,15 +1162,459 @@ def is_caller_credential_failure(
     )
     status: Final = cast_exception_status_to_int(exception_status)
     call_params: Final = _call_credential_values(model_call_details)
+    key_rejected: Final = _rejected_the_key(exception)
     sent: Final = tuple(
         field
         for field in _CALLER_FIELDS_BY_PROVIDER.get(provider or "", ())
-        if _blamed(field.blamed_for, status) and call_params.get(field.name)
+        if _blamed(field.blamed_for, status)
+        and call_params.get(field.name)
+        and not (field.selects_account and key_rejected)
     )
-    if not sent:
+    rejected_accounts: Final = _rejected_account_headers(exception)
+    call_type: Final = model_call_details.get("call_type")
+    route: Final[_CallRoute] = (
+        _call_route(call_type, provider or "", deployment, call_params) if _blamed(_AUTH_REJECTED, status) else "other"
+    )
+    routed_headers: Final = (
+        _caller_credential_headers(
+            call_params,
+            _call_value("provider_specific_header", call_params, router_defaults, deployment),
+            provider or "",
+            deployment.litellm_params.model,
+            call_type,
+            _call_extra_header_names(call_params, router_defaults, deployment),
+            route == "responses",
+        )
+        if _blamed(_AUTH_REJECTED, status)
+        else ()
+    )
+    key_headers_dropped: Final = any(header[0] in _KEY_HEADERS for header in routed_headers) and (
+        _sends_its_own_credential(deployment, router_defaults, provider or "", call_type)
+    )
+    sent_headers: Final = tuple(
+        header
+        for header in routed_headers
+        if (header[0] not in _ACCOUNT_HEADERS or header[0] in rejected_accounts)
+        and not (key_headers_dropped and header[0] in _KEY_HEADERS)
+    )
+    if not sent and not sent_headers:
         return False
     configured_by_precedence: Final = _configured_by_precedence(deployment, router_defaults)
-    return any(call_params.get(field.name) != _configured_value(configured_by_precedence, field) for field in sent)
+    return any(
+        call_params.get(field.name) != _configured_value(configured_by_precedence, field) for field in sent
+    ) or not _configured_credential_headers(
+        _with_process_credentials(
+            configured_by_precedence, deployment, provider or "", sends_process_org=route == "chat"
+        ),
+        provider or "",
+        deployment.litellm_params.model,
+        call_type,
+        route in ("chat", "image"),
+    ).issuperset(sent_headers)
+
+
+def _with_process_credentials(
+    sources: tuple[Mapping[str, object], ...], deployment: Deployment, provider: str, *, sends_process_org: bool
+) -> tuple[Mapping[str, object], ...]:
+    """The configured sources, plus what the process holds for every call when none of them sets it: its shared
+    provider keys for a keyless deployment, and for OpenAI its global organization. A caller header holding the same
+    value as the deployment's own then counts as the deployment's."""
+    keys: Final = () if _first_configured(sources, "api_key") is not None else _local_shared_provider_keys(deployment)
+    orgs: Final = (
+        _local_process_organizations()
+        if sends_process_org and provider in _OPENAI_PROVIDERS and _first_configured(sources, "organization") is None
+        else ()
+    )
+    return (
+        *sources,
+        *(MappingProxyType({"api_key": key}) for key in keys),
+        *(MappingProxyType({"organization": org}) for org in orgs),
+    )
+
+
+def _local_process_organizations() -> tuple[str, ...]:
+    """The organization an OpenAI call sends when nothing configures one, read without a secret manager lookup."""
+    return _non_blank_keys((litellm.organization, os.environ.get("OPENAI_ORGANIZATION")))
+
+
+def _caller_credential_headers(
+    call_params: Mapping[str, object],
+    provider_specific_header: object,
+    provider: str,
+    model: str,
+    call_type: object,
+    deployment_header_names: frozenset[str],
+    any_case: bool,
+) -> tuple[tuple[str, str], ...]:
+    """The credential headers the call sends that the provider authenticates it with on this route: only the
+    provider and route pairs whose handler sends a caller's value in place of the deployment's own. They merge as
+    the provider call merges them, ``headers`` then ``extra_headers`` then each ``provider_specific_header`` entry,
+    a later header of the same spelling replacing an earlier one, while two spellings of one header both go out."""
+    caller_headers: Final = _CALLER_HEADERS_BY_PROVIDER.get(provider)
+    read_by_provider: Final = (
+        caller_headers.names if caller_headers is not None and call_type in caller_headers.call_types else _NO_HEADERS
+    )
+    replaced: Final = _replaced_header_names(deployment_header_names, any_case)
+    headers_field: Final = MappingProxyType(
+        {
+            name: value
+            for name, value in _spelled_credential_headers(call_params.get("headers")).items()
+            if _header_key(name, any_case) not in replaced
+        }
+    )
+    scoped: Final = tuple(
+        _spelled_credential_headers(entry.get("extra_headers"))
+        for entry in _applied_provider_specific_entries(provider_specific_header, provider, model, call_type)
+    )
+    on_the_wire: Final = functools.reduce(
+        lambda merged, later: {**merged, **later},
+        (_spelled_credential_headers(call_params.get("extra_headers")), *scoped),
+        dict(headers_field),
+    )
+    return tuple((name.lower(), value) for name, value in on_the_wire.items() if name.lower() in read_by_provider)
+
+
+def _call_value(
+    name: str, call_params: Mapping[str, object], router_defaults: Mapping[str, object], deployment: Deployment
+) -> object:
+    """A field as the provider call gets it: the request's own whenever the request carries the key, even as null,
+    else a router default that is set, else the deployment's, as the router merges them, and the call's named
+    credential fills it when that leaves it blank."""
+    default: Final = router_defaults.get(name)
+    merged: Final = (
+        call_params[name]
+        if name in call_params
+        else default
+        if default is not None
+        else deployment.litellm_params.model_dump(exclude_none=True).get(name)
+    )
+    if not is_blank_credential(merged):
+        return merged
+    return _named_credential_values(_call_credential_name(deployment, router_defaults)).get(name, merged)
+
+
+def _applied_provider_specific_entries(
+    value: object, provider: str, model: str, call_type: object
+) -> tuple[Mapping[str, object], ...]:
+    """The ``provider_specific_header`` entries the provider call sends on this route, matched against the provider
+    it runs under, which on text completions can be ``text-completion-openai`` for an ``openai`` deployment."""
+    if call_type not in _PROVIDER_SPECIFIC_HEADER_CALL_TYPES:
+        return ()
+    runs_under: Final = (
+        text_completion_provider(model.removeprefix(f"{provider}/"), provider)
+        if call_type in _TEXT_COMPLETION_CALL_TYPES
+        else provider
+    )
+    native_messages: Final = call_type in _NATIVE_MESSAGES_CALL_TYPES and provider in _NATIVE_MESSAGES_PROVIDERS
+    return tuple(
+        entry for entry in _provider_specific_entries(value) if runs_under in _entry_providers(entry, native_messages)
+    )
+
+
+def _configured_credential_headers(
+    sources: Sequence[Mapping[str, object]], provider: str, model: str, call_type: object, sends_organization: bool
+) -> frozenset[tuple[str, str]]:
+    explicit: Final = itertools.chain.from_iterable(headers.items() for headers in _credential_header_mappings(sources))
+    scoped_entries: Final = itertools.chain.from_iterable(
+        _applied_provider_specific_entries(source.get("provider_specific_header"), provider, model, call_type)
+        for source in sources
+    )
+    scoped: Final = itertools.chain.from_iterable(
+        _credential_headers(entry.get("extra_headers")).items() for entry in scoped_entries
+    )
+    from_params: Final = itertools.chain.from_iterable(
+        _credential_params_as_headers(source, sends_organization) for source in sources
+    )
+    return frozenset(itertools.chain(explicit, scoped, from_params))
+
+
+def _credential_params_as_headers(
+    source: Mapping[str, object], sends_organization: bool
+) -> tuple[tuple[str, str], ...]:
+    """The headers configured params put on the wire, an ``organization`` only on a route that sends it."""
+    api_key: Final = _resolved_text(source.get("api_key"))
+    organization: Final = _resolved_text(source.get("organization")) if sends_organization else None
+    bearer_tokens: Final = tuple(
+        token for token in (api_key, _resolved_text(source.get("azure_ad_token"))) if token is not None
+    )
+    return (
+        *(((name, api_key) for name in _API_KEY_HEADERS) if api_key is not None else ()),
+        *(("authorization", f"Bearer {token}") for token in bearer_tokens),
+        *((("openai-organization", organization),) if organization is not None else ()),
+    )
+
+
+def _non_blank_text(value: object) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _resolved_text(value: object) -> str | None:
+    """The value a configured ``oidc/`` or ``os.environ/`` reference puts on the wire, read as the reference checks
+    read it."""
+    text: Final = _non_blank_text(value)
+    return None if text is None else _non_blank_text(_read_key(text))
+
+
+def _provider_specific_entries(value: object) -> tuple[Mapping[str, object], ...]:
+    single: Final = as_str_mapping(value)
+    if single is not None:
+        return (single,)
+    if not isinstance(value, (list, tuple)):
+        return ()
+    entries: Final = tuple(map(as_str_mapping, _SCOPED_HEADER_ENTRIES_ADAPTER.validate_python(value)))
+    return tuple(entry for entry in entries if entry is not None)
+
+
+def _entry_providers(entry: Mapping[str, object], native_messages: bool) -> frozenset[str]:
+    providers: Final = entry.get("custom_llm_provider")
+    if (entry.get("native_anthropic_messages_only") and not native_messages) or not isinstance(providers, str):
+        return frozenset()
+    return frozenset(name.strip() for name in providers.split(","))
+
+
+def _credential_header_mappings(sources: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, str], ...]:
+    return tuple(_credential_headers(source.get(field)) for source, field in itertools.product(sources, _HEADER_FIELDS))
+
+
+def _credential_headers(headers: object) -> Mapping[str, str]:
+    return MappingProxyType({name.lower(): value for name, value in _spelled_credential_headers(headers).items()})
+
+
+def _spelled_credential_headers(headers: object) -> Mapping[str, str]:
+    """Values as they go on the wire, stripped, under the spelling they were sent with, and a blank one still
+    replaces any other value of that header, so it is kept on both sides."""
+    mapping: Final = as_str_mapping(headers)
+    if mapping is None:
+        return MappingProxyType({})
+    return MappingProxyType(
+        {
+            name: value.strip()
+            for name, value in _HEADERS_ADAPTER.validate_python(mapping).items()
+            if isinstance(name, str) and name.lower() in _PROVIDER_CREDENTIAL_HEADERS and isinstance(value, str)
+        }
+    )
+
+
+def _rejected_the_key(exception: object) -> bool:
+    """The provider said the API key itself is wrong, so an organization the caller picked did not cause it."""
+    return getattr(exception, "code", None) == _KEY_REJECTION_CODE or _KEY_REJECTION_MESSAGE in str(exception)
+
+
+def _rejected_account_headers(exception: object) -> frozenset[str]:
+    """The account headers the provider named as what it rejected: OpenAI's error ``code``, or the error body litellm
+    kept in the message on routes that drop the code."""
+    code: Final = getattr(exception, "code", None)
+    message: Final = str(exception)
+    return frozenset(
+        header
+        for header, rejected in _ACCOUNT_REJECTION_CODES_BY_HEADER.items()
+        if code in rejected or any(rejection in message for rejection in rejected)
+    )
+
+
+def _sends_its_own_credential(
+    deployment: Deployment, router_defaults: Mapping[str, object], provider: str, call_type: object
+) -> bool:
+    """The deployment's handler drops or overwrites a caller's key header with a credential of its own: an OAuth
+    client-credentials or workload identity deployment, an Anthropic deployment on a Claude OAuth token or
+    subscription, OpenAI's experimental HTTP handler, or the SDK's ``litellm.proxy_auth`` token. Those two replace
+    the caller's header on chat completions, and text completions, Responses, and Messages can be bridged to chat
+    completions depending on the model and request, so a caller's key header is not counted on any of them. The
+    deployment's settings come from its own params, the router defaults, or its named credential."""
+    from litellm.secret_managers.main import get_secret_bool
+
+    sources: Final = _configured_by_precedence(deployment, router_defaults)
+    own_keys: Final = _call_api_keys(deployment, router_defaults)
+    return (
+        any(source.get("oauth_client_credentials") is True for source in sources)
+        or any(not WIF_SECRET_BEARING_KEYS.isdisjoint(source) for source in sources)
+        or any(source.get("anthropic_auth_type") == "claude_subscription" for source in sources)
+        or any(map(_is_unreadable_key, own_keys))
+        or (provider == "anthropic" and any(map(_is_claude_oauth_token, own_keys)))
+        or (provider in _OPENAI_PROVIDERS and _uses_openai_workload_identity(sources))
+        or (litellm.proxy_auth is not None and call_type in _PROXY_AUTH_CALL_TYPES)
+        or (
+            provider in _OPENAI_PROVIDERS
+            and call_type in _OWN_AUTHORIZATION_HANDLER_CALL_TYPES
+            and get_secret_bool(_OWN_AUTHORIZATION_HANDLER_FLAG) is True
+        )
+    )
+
+
+def _call_api_keys(deployment: Deployment, router_defaults: Mapping[str, object]) -> tuple[object, ...]:
+    """The api_key values a call can send. The deployment's own api_key beats a credential the router defaults name."""
+    own_key: Final = deployment.litellm_params.api_key
+    credential_name: Final = _call_credential_name(deployment, router_defaults)
+    credential_applies: Final = own_key is None or credential_name == deployment.litellm_params.litellm_credential_name
+    return (
+        router_defaults.get("api_key"),
+        own_key,
+        _named_credential_values(credential_name if credential_applies else None).get("api_key"),
+    )
+
+
+def _is_unreadable_key(api_key: object) -> bool:
+    """A key reference that cannot be read fails the call before it reaches the provider, so the deployment's own
+    setup is at fault whatever headers the caller sent."""
+    return isinstance(api_key, str) and _read_key(api_key) is None
+
+
+def _is_claude_oauth_token(api_key: object) -> bool:
+    if not isinstance(api_key, str):
+        return False
+    own_key: Final = _read_key(api_key)
+    return own_key is not None and own_key.startswith(ANTHROPIC_OAUTH_TOKEN_PREFIX)
+
+
+def _read_key(api_key: str) -> str | None:
+    """The key a reference names, read without network I/O on this failure path (an ``oidc/`` reference only from a
+    local kind or the token cache), or None when it cannot be read that way or reads as empty."""
+    reference: Final = (
+        api_key.removeprefix(_ENV_REFERENCE_PREFIX)
+        if api_key.startswith(_ENV_REFERENCE_PREFIX + _OIDC_REFERENCE_PREFIX)
+        else api_key
+    )
+    if reference.startswith(_OIDC_REFERENCE_PREFIX):
+        return _local_oidc_secret(reference)
+    if reference.startswith(_ENV_REFERENCE_PREFIX):
+        return _env_secret(reference)
+    return reference
+
+
+def _local_oidc_secret(reference: str) -> str | None:
+    from litellm.secret_managers.main import cached_oidc_token, resolve_local_oidc_reference
+
+    local: Final = resolve_local_oidc_reference(reference)
+    if not isinstance(local, str):
+        return None
+    return cached_oidc_token(reference) if local == reference else local
+
+
+def _env_secret(reference: str) -> str | None:
+    from litellm.secret_managers.main import get_secret_str
+
+    try:
+        return get_secret_str(reference) or None
+    except Exception:  # noqa: BLE001  # a secret manager failure keeps the old cooldown
+        return None
+
+
+def _uses_openai_workload_identity(sources: tuple[Mapping[str, object], ...]) -> bool:
+    """The OpenAI handler's own check for a workload identity token, which reads the identity env vars too."""
+    from litellm.llms.openai.workload_identity import resolve_openai_workload_identity_config
+
+    api_key: Final = _first_configured(sources, "api_key")
+    api_base: Final = _first_configured(sources, "api_base")
+    try:
+        config: Final = resolve_openai_workload_identity_config(
+            api_key=api_key if isinstance(api_key, str) else None,
+            api_base=api_base if isinstance(api_base, str) else None,
+            litellm_params=MappingProxyType(
+                dict(itertools.chain.from_iterable(source.items() for source in reversed(sources)))
+            ),
+        )
+    except Exception:  # noqa: BLE001  # an incomplete identity raises in the handler too, so keep the old cooldown
+        return True
+    return config is not None
+
+
+def _call_extra_header_names(
+    call_params: Mapping[str, object], router_defaults: Mapping[str, object], deployment: Deployment
+) -> frozenset[str]:
+    """The header names, as spelled, that the call's ``extra_headers`` set over a caller's ``headers``."""
+    return frozenset(
+        _spelled_credential_headers(_call_value("extra_headers", call_params, router_defaults, deployment))
+    )
+
+
+def _call_route(
+    call_type: object, provider: str, deployment: Deployment, call_params: Mapping[str, object]
+) -> _CallRoute:
+    """The wire the call goes out on. The Responses API replaces a caller's ``headers`` entry with an ``extra_headers``
+    one in any letter case and sends no organization. Chat and text completions keep both spellings and send the
+    configured organization, else the process one. Image generation sends only the configured one, and other routes
+    none. A chat, text, or Messages call litellm bridges goes by where it lands."""
+    if call_type in _RESPONSES_CALL_TYPES:
+        return "responses"
+    if call_type in _IMAGE_GENERATION_CALL_TYPES:
+        return "image"
+    if call_type in _CHAT_CALL_TYPES or call_type in _TEXT_COMPLETION_CALL_TYPES:
+        return "responses" if _chat_runs_on_responses(call_type, provider, deployment, call_params) else "chat"
+    if call_type not in _NATIVE_MESSAGES_CALL_TYPES:
+        return "other"
+    from litellm.messages.dispatch import (
+        _route_target,  # pyright: ignore[reportPrivateUsage]  # the dispatcher's own route choice
+    )
+    from litellm.rust_bridge.catalog import Target
+
+    model: Final = deployment.litellm_params.model.removeprefix(f"{provider}/")
+    sent_stops: Final = call_params.get("stop_sequences")
+    stop_sequences: Final = (
+        tuple(stop for stop in _OBJECTS_ADAPTER.validate_python(sent_stops) if isinstance(stop, str))
+        if isinstance(sent_stops, (list, tuple))
+        else ()
+    )
+    target: Final = _route_target(
+        model,
+        model,
+        provider or None,
+        deployment.model_info.model_dump(exclude_none=True),
+        deployment.litellm_params.api_base,
+        call_params.get("compaction") is not None,
+        stop_sequences or None,
+    )
+    match target:
+        case Target.RESPONSES:
+            return "responses"
+        case Target.CHAT_COMPLETIONS:
+            return "chat"
+        case _:
+            return "other"
+
+
+def _chat_runs_on_responses(
+    call_type: object, provider: str, deployment: Deployment, call_params: Mapping[str, object]
+) -> bool:
+    """Whether completion sends this chat or text completion to the Responses API, read with the same bridge check from
+    the deployment and the request's own tools and reasoning effort."""
+    from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
+    from litellm.responses.bridge_check import bridge_reasoning_effort, responses_api_bridge_check
+
+    model: Final = deployment.litellm_params.model.removeprefix(f"{provider}/")
+    runs_under: Final = (
+        text_completion_provider(model, provider) if call_type in _TEXT_COMPLETION_CALL_TYPES else provider
+    )
+    sent_tools: Final = call_params.get("tools")
+    tools: Final = (
+        tuple(tool for tool in map(as_str_mapping, _OBJECTS_ADAPTER.validate_python(sent_tools)) if tool is not None)
+        if isinstance(sent_tools, (list, tuple))
+        else ()
+    )
+    effort: Final = call_params.get("reasoning_effort")
+    model_info, _ = responses_api_bridge_check(
+        model=model,
+        custom_llm_provider=runs_under,
+        tools=tools or None,
+        reasoning_effort=bridge_reasoning_effort(
+            effort if isinstance(effort, str) else None,
+            call_params.get("extra_body"),
+            custom_llm_provider=runs_under,
+            api_base=deployment.litellm_params.api_base,
+        ),
+        reasoning_summary=peek_reasoning_summary_aliases(call_params),
+        api_base=deployment.litellm_params.api_base,
+        deployment_model_info=deployment.model_info.model_dump(exclude_none=True),
+        model_is_provider_local=True,
+    )
+    return model_info.get("mode") == "responses"
+
+
+def _header_key(name: str, any_case: bool) -> str:
+    return name.lower() if any_case else name
+
+
+def _replaced_header_names(names: frozenset[str], any_case: bool) -> frozenset[str]:
+    return frozenset(_header_key(name, any_case) for name in names)
 
 
 def _blamed(blamed_for: _AnyFailure | _OnlyStatuses, status: int) -> bool:
@@ -1103,13 +1643,27 @@ def _call_credential_values(model_call_details: Mapping[str, object]) -> Mapping
 def _configured_by_precedence(
     deployment: Deployment, router_defaults: Mapping[str, object]
 ) -> tuple[Mapping[str, object], ...]:
-    credential_name: Final = deployment.litellm_params.litellm_credential_name
+    """The router defaults, the deployment's params, and the named credential the call uses: the one the router
+    defaults name, which replaces the deployment's own at call time, else the deployment's."""
     return (
         router_defaults,
         _CREDENTIAL_VALUES_ADAPTER.validate_python(deployment.litellm_params.model_dump(exclude_none=True)),
-        _CREDENTIAL_VALUES_ADAPTER.validate_python(
-            CredentialAccessor.get_credential_values(credential_name) if credential_name is not None else {}
-        ),
+        _named_credential_values(_call_credential_name(deployment, router_defaults)),
+    )
+
+
+def _call_credential_name(deployment: Deployment, router_defaults: Mapping[str, object]) -> str | None:
+    default_credential_name: Final = router_defaults.get("litellm_credential_name")
+    return (
+        default_credential_name
+        if isinstance(default_credential_name, str)
+        else deployment.litellm_params.litellm_credential_name
+    )
+
+
+def _named_credential_values(credential_name: str | None) -> Mapping[str, object]:
+    return _CREDENTIAL_VALUES_ADAPTER.validate_python(
+        CredentialAccessor.get_credential_values(credential_name) if credential_name is not None else {}
     )
 
 

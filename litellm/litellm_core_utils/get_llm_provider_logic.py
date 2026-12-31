@@ -152,6 +152,14 @@ def handle_anthropic_text_model_custom_llm_provider(
     return model, custom_llm_provider
 
 
+def text_completion_provider(model: str, custom_llm_provider: str) -> str:
+    """The provider a text completion call runs under: an OpenAI model with no chat endpoint, such as one an
+    OpenAI-compatible server hosts, goes to the native ``/v1/completions`` endpoint as ``text-completion-openai``."""
+    if custom_llm_provider == "openai" and model not in litellm.open_ai_chat_completion_models:
+        return "text-completion-openai"
+    return custom_llm_provider
+
+
 def declared_provider(model: str | None, custom_llm_provider: str | None = None) -> str | None:
     return custom_llm_provider or (model.split("/", 1)[0] if model and "/" in model else None)
 

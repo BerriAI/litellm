@@ -16724,6 +16724,10 @@ _AZURE_DEPLOYMENT: Final = MappingProxyType(
     {"api_base": "https://litellm-qa.openai.azure.com", "api_version": "2025-04-01-preview", "api_key": "configured"}
 )
 _OPENAI_DEPLOYMENT: Final = MappingProxyType({"api_key": "configured-key", "organization": "org-configured"})
+_CALLER_BEARER: Final = " ".join(("Bearer", "caller-token"))
+_CONFIGURED_BEARER: Final = " ".join(("Bearer", "configured-key"))
+_ACCOUNT_REJECTED: Final = "OpenAIException - caller account refused: mismatched_organization, invalid_project"
+_CALLER_ORGANIZATION_HEADER: Final = MappingProxyType({"OpenAI-Organization": "org-caller"})
 
 _CallerFailure: TypeAlias = type[litellm.AuthenticationError | litellm.NotFoundError | litellm.RateLimitError]
 
@@ -16752,7 +16756,7 @@ async def _shared_deployments_cooled_after(
         await router.acompletion(
             model="shared-model",
             messages=[{"role": "user", "content": "hi"}],
-            mock_response=failure(message="The provider refused the request.", llm_provider="openai", model="m"),
+            mock_response=failure(message=_ACCOUNT_REJECTED, llm_provider="openai", model="m"),
             **caller_fields,
         )
     return bool(await router.health().cooldowns.async_get_active_cooldowns(["shared-a", "shared-b"], None))
@@ -16838,6 +16842,64 @@ async def _shared_deployments_cooled_after(
             litellm.NotFoundError,
             id="vertex_credentials_picking_another_project",
         ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {"extra_headers": {**_CALLER_ORGANIZATION_HEADER}},
+            litellm.AuthenticationError,
+            id="openai_organization_in_extra_headers",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {"extra_headers": {"OpenAI-Organization": " "}},
+            litellm.AuthenticationError,
+            id="blank_organization_header_sent_in_place_of_the_deployment_one",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {"headers": {"openai-organization": "org-caller"}},
+            litellm.AuthenticationError,
+            id="lowercase_openai_organization_in_headers",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {
+                "provider_specific_header": {
+                    "custom_llm_provider": "openai",
+                    "extra_headers": {**_CALLER_ORGANIZATION_HEADER},
+                }
+            },
+            litellm.AuthenticationError,
+            id="openai_organization_in_an_openai_provider_specific_header",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {
+                "provider_specific_header": [
+                    {"custom_llm_provider": "anthropic", "extra_headers": {"anthropic-beta": "caller-beta"}},
+                    {"custom_llm_provider": "anthropic, openai", "extra_headers": {**_CALLER_ORGANIZATION_HEADER}},
+                ]
+            },
+            litellm.AuthenticationError,
+            id="openai_organization_in_a_provider_specific_header_listing_several_providers",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {"extra_headers": {"OpenAI-Project": "proj-caller"}},
+            litellm.AuthenticationError,
+            id="openai_project_in_extra_headers",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {"extra_headers": {"Authorization": _CALLER_BEARER}},
+            litellm.AuthenticationError,
+            id="openai_authorization_in_extra_headers",
+        ),
+        pytest.param(
+            {"model": "gemini/gemini-4-neon", "api_key": "configured-key"},
+            {"extra_headers": {"x-goog-api-key": "caller-key"}},
+            litellm.AuthenticationError,
+            id="gemini_x_goog_api_key_in_extra_headers",
+        ),
     ],
 )
 async def test_router_failure_a_caller_field_can_cause_leaves_the_shared_deployment_routable(
@@ -16903,6 +16965,174 @@ async def test_router_failure_a_caller_field_can_cause_leaves_the_shared_deploym
             None,
             id="vertex_credentials_on_a_rate_limit",
         ),
+        pytest.param(
+            {
+                "model": "openai/gpt-6.2-sol",
+                "api_key": "configured-key",
+                "extra_headers": {"OpenAI-Organization": "org-a"},
+            },
+            {"extra_headers": {"openai-organization": "org-a"}},
+            litellm.AuthenticationError,
+            None,
+            id="echoed_deployment_header_in_other_casing",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", "api_key": "configured-key", "headers": {"OpenAI-Organization": "org-a"}},
+            {},
+            litellm.AuthenticationError,
+            None,
+            id="deployment_header_without_a_caller_header",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", "api_key": "configured-key"},
+            {"headers": {"OpenAI-Organization": "org-default"}},
+            litellm.AuthenticationError,
+            {"extra_headers": {"OpenAI-Organization": "org-default"}},
+            id="echoed_router_default_header",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {"extra_headers": {"traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"}},
+            litellm.AuthenticationError,
+            None,
+            id="traceparent_header",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {"headers": {"X-Request-Id": "req-caller"}},
+            litellm.AuthenticationError,
+            None,
+            id="request_id_header",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {"extra_headers": {"x-litellm-api-key": "caller-litellm-key"}},
+            litellm.AuthenticationError,
+            None,
+            id="litellm_key_header",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {"extra_headers": {**_CALLER_ORGANIZATION_HEADER}},
+            litellm.RateLimitError,
+            None,
+            id="credential_header_on_a_rate_limit",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {
+                "provider_specific_header": {
+                    "custom_llm_provider": "anthropic",
+                    "extra_headers": {**_CALLER_ORGANIZATION_HEADER},
+                }
+            },
+            litellm.AuthenticationError,
+            None,
+            id="provider_specific_header_for_another_provider",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {"extra_headers": {1: "org-caller", "OpenAI-Organization": 1}},
+            litellm.AuthenticationError,
+            None,
+            id="credential_header_without_a_string_name_or_value",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {"extra_headers": {"x-api-key": "caller-key"}},
+            litellm.AuthenticationError,
+            None,
+            id="credential_header_the_provider_does_not_read",
+        ),
+        pytest.param(
+            {"model": "anthropic/claude-opus-5-5", "api_key": "configured-key"},
+            {"extra_headers": {**_CALLER_ORGANIZATION_HEADER}},
+            litellm.AuthenticationError,
+            None,
+            id="credential_header_only_another_provider_reads",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {
+                "provider_specific_header": {
+                    "custom_llm_provider": "openai",
+                    "native_anthropic_messages_only": True,
+                    "extra_headers": {**_CALLER_ORGANIZATION_HEADER},
+                }
+            },
+            litellm.AuthenticationError,
+            None,
+            id="provider_specific_header_sent_only_on_native_messages",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {
+                "provider_specific_header": {
+                    "custom_llm_provider": "openai",
+                    "native_anthropic_messages_only": 1,
+                    "extra_headers": {**_CALLER_ORGANIZATION_HEADER},
+                }
+            },
+            litellm.AuthenticationError,
+            None,
+            id="provider_specific_header_marked_native_messages_only_with_a_truthy_value",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {"extra_headers": {"OpenAI-Organization": "org-configured"}},
+            litellm.AuthenticationError,
+            None,
+            id="echoed_deployment_organization_param_as_a_header",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {"extra_headers": {"Authorization": _CONFIGURED_BEARER}},
+            litellm.AuthenticationError,
+            None,
+            id="echoed_deployment_api_key_as_a_bearer_header",
+        ),
+        pytest.param(
+            {"model": "anthropic/claude-opus-5-5", "api_key": "configured-key"},
+            {"headers": {"X-Api-Key": "configured-key"}},
+            litellm.AuthenticationError,
+            None,
+            id="echoed_deployment_api_key_as_a_key_header",
+        ),
+        pytest.param(
+            {"model": "openrouter/openai/gpt-6.2-sol", "api_key": "configured-key"},
+            {"extra_headers": {**_CALLER_ORGANIZATION_HEADER}},
+            litellm.AuthenticationError,
+            None,
+            id="provider_account_header_on_a_provider_without_its_own_header_list",
+        ),
+        pytest.param(
+            {"model": "deepseek/deepseek-chat", "api_key": "configured-key"},
+            {"extra_headers": {"x-api-key": "caller-key"}},
+            litellm.AuthenticationError,
+            None,
+            id="key_header_on_a_provider_without_a_header_list",
+        ),
+        pytest.param(
+            {"model": "openrouter/openai/gpt-6.2-sol", "api_key": "configured-key"},
+            {"extra_headers": {"Authorization": _CALLER_BEARER}},
+            litellm.AuthenticationError,
+            None,
+            id="authorization_on_a_provider_without_a_header_list",
+        ),
+        pytest.param(
+            {"model": "azure/gpt-6.2-sol", **_AZURE_DEPLOYMENT},
+            {"extra_headers": {"api-key": "caller-key"}},
+            litellm.AuthenticationError,
+            None,
+            id="azure_chat_sends_its_own_key_beside_a_caller_api_key",
+        ),
+        pytest.param(
+            {"model": "anthropic/claude-opus-5-5", "api_key": "configured-key"},
+            {"extra_headers": {"x-api-key": "caller-key"}},
+            litellm.AuthenticationError,
+            None,
+            id="anthropic_chat_sends_its_own_key_over_a_caller_x_api_key",
+        ),
     ],
 )
 async def test_router_failure_a_caller_field_cannot_cause_cools_down_the_shared_deployment(
@@ -16918,11 +17148,16 @@ async def test_router_failure_a_caller_field_cannot_cause_cools_down_the_shared_
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
 @pytest.mark.parametrize(
-    ("caller_organization", "cooled"),
-    [pytest.param("org-credential", True, id="echoed"), pytest.param("org-caller", False, id="caller_own")],
+    ("caller_fields", "cooled"),
+    [
+        pytest.param({"organization": "org-credential"}, True, id="echoed"),
+        pytest.param({"organization": "org-caller"}, False, id="caller_own"),
+        pytest.param({"extra_headers": {"openai-project": "proj-credential"}}, True, id="echoed_header"),
+        pytest.param({"extra_headers": {"openai-project": "proj-caller"}}, False, id="caller_own_header"),
+    ],
 )
 async def test_router_caller_organization_is_compared_with_the_deployment_credential(
-    caller_organization: str, cooled: bool, monkeypatch: pytest.MonkeyPatch
+    caller_fields: Mapping[str, object], cooled: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
         litellm,
@@ -16931,18 +17166,182 @@ async def test_router_caller_organization_is_compared_with_the_deployment_creden
             CredentialItem(
                 credential_name="shared-openai",
                 credential_info={"custom_llm_provider": "openai"},
-                credential_values={"api_key": "configured-key", "organization": "org-credential"},
+                credential_values={
+                    "api_key": "configured-key",
+                    "organization": "org-credential",
+                    "extra_headers": {"OpenAI-Project": "proj-credential"},
+                },
             )
         ],
     )
     router: Final = _shared_pair_router({"model": "openai/gpt-6.2-sol", "litellm_credential_name": "shared-openai"})
 
-    assert (
-        await _shared_deployments_cooled_after(
-            router, litellm.AuthenticationError, {"organization": caller_organization}
+    assert await _shared_deployments_cooled_after(router, litellm.AuthenticationError, caller_fields) is cooled
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize(
+    ("caller_fields", "cooled"),
+    [
+        pytest.param({"extra_headers": {"x-api-key": "caller-key"}}, False, id="caller_x_api_key"),
+        pytest.param(
+            {
+                "provider_specific_header": {
+                    "custom_llm_provider": "anthropic",
+                    "native_anthropic_messages_only": True,
+                    "extra_headers": {"x-api-key": "caller-key"},
+                }
+            },
+            False,
+            id="native_messages_provider_specific_header",
+        ),
+        pytest.param({"extra_headers": {"x-api-key": "configured-key"}}, True, id="echoed_deployment_key"),
+        pytest.param({"extra_headers": {"X-Request-Id": "req-caller"}}, True, id="no_credential_header"),
+    ],
+)
+async def test_router_messages_failure_under_a_caller_x_api_key_leaves_the_anthropic_deployment_routable(
+    caller_fields: Mapping[str, object], cooled: bool
+) -> None:
+    router: Final = _shared_pair_router({"model": "anthropic/claude-opus-5-5", "api_key": "configured-key"})
+
+    with pytest.raises(litellm.AuthenticationError):
+        await router.aanthropic_messages(
+            model="shared-model",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=16,
+            mock_response=litellm.AuthenticationError(
+                message="The provider refused the request.", llm_provider="anthropic", model="m"
+            ),
+            **caller_fields,
         )
-        is cooled
-    )
+
+    assert bool(await router.health().cooldowns.async_get_active_cooldowns(["shared-a", "shared-b"], None)) is cooled
+
+
+_OPENAI_KEY_REJECTED: Final = "OpenAIException - Incorrect API key provided: qa-dead*****key."
+_COMPATIBLE_UPSTREAM_KEY_REJECTED: Final = "OpenAIException - Invalid API Key"
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize(
+    ("caller_fields", "rejection", "cooled"),
+    [
+        pytest.param(
+            {"extra_headers": {**_CALLER_ORGANIZATION_HEADER}}, _OPENAI_KEY_REJECTED, True, id="org_header_openai"
+        ),
+        pytest.param(
+            {"extra_headers": {**_CALLER_ORGANIZATION_HEADER}},
+            _COMPATIBLE_UPSTREAM_KEY_REJECTED,
+            True,
+            id="org_header_compatible_upstream",
+        ),
+        pytest.param(
+            {"extra_headers": {"OpenAI-Project": "proj-caller"}}, _OPENAI_KEY_REJECTED, True, id="project_header_openai"
+        ),
+        pytest.param({"organization": "org-caller"}, _OPENAI_KEY_REJECTED, True, id="body_org_openai"),
+        pytest.param(
+            {"organization": "org-caller"}, _COMPATIBLE_UPSTREAM_KEY_REJECTED, False, id="body_org_compatible_upstream"
+        ),
+        pytest.param(
+            {"extra_headers": {"Authorization": _CALLER_BEARER}}, _OPENAI_KEY_REJECTED, False, id="caller_key_header"
+        ),
+        pytest.param(
+            {"organization": "org-caller", "extra_headers": {"authorization": _CALLER_BEARER}},
+            _OPENAI_KEY_REJECTED,
+            False,
+            id="body_org_beside_a_caller_key_header_in_another_spelling",
+        ),
+    ],
+)
+async def test_router_rejected_api_key_is_blamed_on_whoever_sent_the_key_not_on_the_caller_account(
+    caller_fields: Mapping[str, object], rejection: str, cooled: bool
+) -> None:
+    router: Final = _shared_pair_router({"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT})
+
+    with pytest.raises(litellm.AuthenticationError):
+        await router.acompletion(
+            model="shared-model",
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response=litellm.AuthenticationError(message=rejection, llm_provider="openai", model="m"),
+            **caller_fields,
+        )
+
+    assert bool(await router.health().cooldowns.async_get_active_cooldowns(["shared-a", "shared-b"], None)) is cooled
+
+
+_OPENAI_ORGANIZATION_REJECTION: Final = (
+    401,
+    {
+        "error": {
+            "message": "OpenAI-Organization header should match organization for API key",
+            "type": "invalid_request_error",
+            "code": "mismatched_organization",
+        }
+    },
+)
+_GEMINI_KEY_REJECTION: Final = (
+    400,
+    {
+        "error": {
+            "code": 400,
+            "message": "API key not valid. Please pass a valid API key.",
+            "status": "INVALID_ARGUMENT",
+            "details": [{"reason": "API_KEY_INVALID"}],
+        }
+    },
+)
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize(
+    ("model", "host", "header", "rejection"),
+    [
+        pytest.param(
+            "openai/gpt-6.2-sol", "api.openai.com", "OpenAI-Organization", _OPENAI_ORGANIZATION_REJECTION, id="openai"
+        ),
+        pytest.param(
+            "gemini/gemini-4-neon", "generativelanguage.googleapis.com", "x-goog-api-key", _GEMINI_KEY_REJECTION, id="gemini"
+        ),
+    ],
+)
+async def test_router_counts_a_caller_header_the_provider_receives_and_rejects(
+    model: str, host: str, header: str, rejection: tuple[int, Mapping[str, object]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = _shared_pair_router({"model": model, "api_key": "configured-key"})
+
+    with respx.mock(assert_all_mocked=True) as mocked:
+        upstream: Final = mocked.route(host=host).mock(
+            side_effect=lambda request: httpx.Response(rejection[0], json={**rejection[1]})
+        )
+        with pytest.raises(litellm.AuthenticationError):
+            await router.acompletion(
+                model="shared-model", messages=[{"role": "user", "content": "hi"}], extra_headers={header: "caller-value"}
+            )
+
+    assert upstream.called
+    assert all(call.request.headers.get(header) == "caller-value" for call in upstream.calls)
+    assert not await router.health().cooldowns.async_get_active_cooldowns(["shared-a", "shared-b"], None)
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
+async def test_router_image_deployment_rejecting_its_own_key_cools_down_when_the_caller_sends_other_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = _shared_pair_router({"model": "fal_ai/fal-ai/flux/schnell", "api_key": "configured-key"})
+    caller_headers: Final = {"x-trace-id": "trace-caller"}
+
+    with respx.mock:
+        upstream: Final = respx.post("https://fal.run/fal-ai/flux/schnell").mock(
+            return_value=httpx.Response(401, json={"detail": "Invalid key"})
+        )
+        with pytest.raises(litellm.AuthenticationError):
+            await router.aimage_generation(model="shared-model", prompt="a red square", extra_headers=caller_headers)
+
+    assert upstream.called
+    assert caller_headers == {"x-trace-id": "trace-caller"}
+    assert await router.health().cooldowns.async_get_active_cooldowns(["shared-a", "shared-b"], None)
 
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")

@@ -132,6 +132,7 @@ from litellm.litellm_core_utils.get_litellm_params import (
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     get_provider_affinity_header,
     invalid_provider_routing_hints_message,
+    text_completion_provider,
 )
 from litellm.litellm_core_utils.get_provider_specific_headers import (
     ProviderSpecificHeaderUtils,
@@ -7969,12 +7970,10 @@ def text_completion(
 
     kwargs.pop("prompt", None)
 
-    if (
-        _model is not None and (custom_llm_provider == "openai")
-    ):  # for openai compatible endpoints - e.g. vllm, call the native /v1/completions endpoint for text completion calls
-        if _model not in litellm.open_ai_chat_completion_models:
-            model = "text-completion-openai/" + _model
-            optional_params.pop("custom_llm_provider", None)
+    routed_provider: Final = text_completion_provider(_model, custom_llm_provider)
+    if routed_provider != custom_llm_provider:
+        model = f"{routed_provider}/{_model}"
+        optional_params.pop("custom_llm_provider", None)
 
     if model is None:
         raise ValueError("model is not set. Set either via 'model' or 'engine' param.")
