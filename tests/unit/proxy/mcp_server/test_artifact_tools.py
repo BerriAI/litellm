@@ -598,6 +598,7 @@ async def test_publish_returns_the_link_and_the_owner_comes_from_the_key(prisma)
     assert published == {
         "artifact_id": published["artifact_id"],
         "title": "Report",
+        "tags": [],
         "visibility": "private",
         "owner_user_id": "owner",
         "owner_user_email": "owner@example.com",
@@ -723,6 +724,7 @@ async def test_find_returns_a_page_shared_with_the_caller_with_its_owner_and_lin
             {
                 "artifact_id": shared["artifact_id"],
                 "title": "Q4 dashboard",
+                "tags": [],
                 "shared_via": {"kind": "direct"},
                 "in_explore": False,
                 "owner_user_id": "owner",

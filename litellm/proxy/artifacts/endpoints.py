@@ -111,13 +111,16 @@ async def list_artifacts(
     offset: Annotated[int, Query(ge=0)] = 0,
     search: str = "",
     scope: service.ArtifactBrowseScope = "accessible",
+    tags: Annotated[service.ArtifactTags, Query(description="Match every listed tag, ignoring case.")] = (),
 ) -> ArtifactListResponse:
     """A page of the artifacts the caller can open, newest first. ``has_more`` says another page follows, and
     ``next_offset`` is the ``offset`` to ask for it with."""
     prisma_client, settings = await _enabled(library=True)
     viewer: Final = await _viewer(prisma_client, user_api_key_dict)
     sharing: Final = await service.sharing_for(prisma_client, settings)
-    page: Final = await service.list_visible(prisma_client, viewer, sharing, offset=offset, search=search, scope=scope)
+    page: Final = await service.list_visible(
+        prisma_client, viewer, sharing, offset=offset, search=search, scope=scope, tags=tags
+    )
     if isinstance(page, Refused):
         _raise_public(page)
     can_configure: Final = viewer.is_admin and offset == 0 and scope in ("library", "shared")
@@ -138,6 +141,7 @@ async def list_artifacts(
     openapi_extra=route_category(RouteCategory.PUBLIC),
     tags=["artifacts"],
     dependencies=_UNCACHED,
+    response_model_exclude={"tags"},
 )
 async def open_public_artifact(artifact_id: str) -> OpenedArtifact:
     """An artifact its owner made public, for a visitor who is not signed in. Answers 404 for every other
@@ -239,7 +243,7 @@ async def share_artifact(
         Depends(user_api_key_auth),  # pyright: ignore[reportArgumentType]  # tracer obscures the dependency type
     ],
 ) -> Artifact:
-    """Change who can open an artifact. Only its owner or a proxy admin may."""
+    """Change an artifact's tags or who can open it. Only its owner or a proxy admin may."""
     prisma_client, settings = await _enabled()
     viewer: Final = await _viewer(prisma_client, user_api_key_dict)
     updated: Final = await service.update_sharing(prisma_client, settings, viewer, artifact_id, data)

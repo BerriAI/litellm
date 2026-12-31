@@ -62,6 +62,8 @@ def _field_matches(value: object, condition: object) -> bool:
         return value in condition["in"]
     if "not" in condition:
         return value != condition["not"]
+    if "has_every" in condition:
+        return all(tag in value for tag in condition["has_every"])
     if "is" in condition:
         return value is not None and matches(value, condition["is"])
     if "contains" in condition and condition.get("mode") == "insensitive":
@@ -240,6 +242,7 @@ class FakeArtifacts:
         fields = {key: value for key, value in data.items() if key not in ("shares", "pages")}
         defaults = {
             "team_id": None,
+            "tags": (),
             "visibility": "private",
             "format": "html",
             "storage_url": None,

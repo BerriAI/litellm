@@ -31,6 +31,7 @@ def artifact_gateway(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gatew
                 "general_settings": {
                     "master_key": "os.environ/LITELLM_MASTER_KEY",
                     "artifacts_enabled": True,
+                    "artifact_settings": {"allow_public_links": True},
                     "coordination_redis": {"host": "os.environ/REDIS_HOST", "port": "os.environ/REDIS_PORT"},
                 },
             }

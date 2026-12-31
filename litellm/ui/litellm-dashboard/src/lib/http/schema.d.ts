@@ -1397,7 +1397,7 @@ export interface paths {
         head?: never;
         /**
          * Share Artifact
-         * @description Change who can open an artifact. Only its owner or a proxy admin may.
+         * @description Change an artifact's tags or who can open it. Only its owner or a proxy admin may.
          */
         patch: operations["share_artifact_artifact__artifact_id__patch"];
         trace?: never;
@@ -30676,6 +30676,11 @@ export interface components {
             shared_via?: (components["schemas"]["DirectShare"] | components["schemas"]["TeamShare"]) | null;
             /** Shared With */
             shared_with: components["schemas"]["ArtifactRecipient"][];
+            /**
+             * Tags
+             * @description Tags visible to signed-in viewers.
+             */
+            tags?: string[];
             /** Team Id */
             team_id: string | null;
             /** Title */
@@ -30768,6 +30773,11 @@ export interface components {
             expected_updated_at?: string | null;
             /** Share With */
             share_with?: string[] | null;
+            /**
+             * Tags
+             * @description Replace the tags. Omit to keep them or pass [] to clear them.
+             */
+            tags?: string[] | null;
             visibility?: components["schemas"]["ArtifactVisibility"] | null;
         };
         /**
@@ -47348,6 +47358,11 @@ export interface components {
             /** Shared With */
             shared_with: components["schemas"]["ArtifactRecipient"][];
             source: components["schemas"]["ArtifactSource"];
+            /**
+             * Tags
+             * @description Tags visible to signed-in viewers.
+             */
+            tags?: string[];
             /** Team Id */
             team_id: string | null;
             /** Title */
@@ -62951,6 +62966,8 @@ export interface operations {
                 offset?: number;
                 search?: string;
                 scope?: "accessible" | "library" | "shared" | "explore" | "manage";
+                /** @description Match every listed tag, ignoring case. */
+                tags?: string[];
             };
             header?: never;
             path?: never;
