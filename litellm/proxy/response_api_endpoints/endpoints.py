@@ -73,13 +73,11 @@ from litellm.llms.openai.responses.guardrail_translation.handler import (
 )
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import (
-    check_tools_allowlist,
     get_team_object,
     requests_guardrail_modification,
     require_guardrail_modification_permission,
 )
-from litellm.proxy.auth.auth_exception_handler import UserAPIKeyAuthExceptionHandler
-from litellm.proxy.auth.auth_utils import carries_client_side_overrides, get_request_route
+from litellm.proxy.auth.auth_utils import carries_client_side_overrides
 from litellm.proxy.auth.user_api_key_auth import (
     UserAPIKeyAuth,
     user_api_key_auth,
@@ -331,6 +329,16 @@ def _normalize_tool_dialect(
 
 _CURSOR_CHAT_DISPATCH_ROUTE: Final = "/v1/chat/completions"
 _CURSOR_RESPONSES_DISPATCH_ROUTE: Final = "/v1/responses"
+
+
+def cursor_tool_check_target(body: Mapping[str, object]) -> tuple[str, Mapping[str, object]]:
+    """The route and tool dialect a /cursor/chat/completions body is dispatched as, for checks that run before it is."""
+    request_body: Final = dict(body)
+    if is_chat_completions_body(request_body):
+        return _CURSOR_CHAT_DISPATCH_ROUTE, _normalize_tool_dialect(request_body, to_chat=True)
+    return _CURSOR_RESPONSES_DISPATCH_ROUTE, _normalize_tool_dialect(request_body, to_chat=False)
+
+
 _CURSOR_THINKING_SEPARATOR: Final = "-thinking-"
 _CURSOR_FAST_SUFFIX: Final = "-fast"
 _CURSOR_THINKING_LEVELS: Final[frozenset[str]] = frozenset(get_args(REASONING_EFFORT))
@@ -692,34 +700,6 @@ async def cursor_model_list(
     return await model_list(user_api_key_dict=user_api_key_dict)
 
 
-async def _refuse_tools_outside_the_allowlist(
-    request: Request,
-    body: Mapping[str, object],
-    user_api_key_dict: UserAPIKeyAuth,
-    dispatch_route: str,
-    dispatch_call_type: CallTypes,
-) -> None:
-    try:
-        await check_tools_allowlist(
-            request_body=dict(body),
-            valid_token=user_api_key_dict,
-            team_object=None,
-            route=dispatch_route,
-        )
-    except ProxyException as refusal:
-        await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
-            e=refusal,
-            request=request,
-            request_data=body,
-            route=get_request_route(request),
-            parent_otel_span=user_api_key_dict.parent_otel_span,
-            api_key=user_api_key_dict.api_key or "",
-            resolved_identity=user_api_key_dict,
-            dispatched_call_type=dispatch_call_type.value,
-        )
-        raise
-
-
 def _dispatched_prompt_token_counter(logging_obj: LiteLLMLoggingObj) -> Callable[[], int]:
     return lambda: count_request_input_tokens(
         model=usage_tokenizer_model(
@@ -800,9 +780,6 @@ async def cursor_chat_completions(
         # Keyed on messages CONTENT, not key presence: Cursor can send a null or
         # empty messages stub alongside a real agent-mode input array
         normalized: Final = _normalize_tool_dialect(raw_body, to_chat=True)
-        await _refuse_tools_outside_the_allowlist(
-            request, normalized, user_api_key_dict, _CURSOR_CHAT_DISPATCH_ROUTE, CallTypes.acompletion
-        )
         if normalized is not raw_body:
             safe_set_request_parsed_body(request=request, parsed_body=normalized)
         return await chat_completion(
@@ -820,9 +797,6 @@ async def cursor_chat_completions(
     body_without_stream_options: Final = {key: value for key, value in raw_body.items() if key != "stream_options"}
 
     data: Final = _normalize_tool_dialect(body_without_stream_options, to_chat=False)
-    await _refuse_tools_outside_the_allowlist(
-        request, data, user_api_key_dict, _CURSOR_RESPONSES_DISPATCH_ROUTE, CallTypes.aresponses
-    )
 
     processor: Final = ProxyBaseLLMRequestProcessing(data=data)
 

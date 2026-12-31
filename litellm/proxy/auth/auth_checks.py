@@ -62,6 +62,7 @@ from litellm.llms.base_llm.managed_resources.utils import (
 from litellm.models.project import LiteLLM_ProjectTable
 from litellm.models.team import LiteLLM_TeamRebuiltFromToken
 from litellm.proxy._types import (
+    CLAUDE_CODE_GATEWAY_PREFIX,
     MODEL_LIST_ROUTES,
     REQUIRED_CUSTOMER_HEADERS_ADAPTER,
     REQUIRED_CUSTOMER_HEADERS_SETTING,
@@ -1033,6 +1034,17 @@ def require_guardrail_modification_permission(team_object: LiteLLM_TeamTable | N
         )
 
 
+def _tool_check_target(route: str, request_body: Mapping[str, object]) -> tuple[str, Mapping[str, object]]:
+    from litellm.proxy.litellm_pre_call_utils import CURSOR_CHAT_COMPLETIONS_ROUTE
+
+    unprefixed: Final = route.removeprefix(CLAUDE_CODE_GATEWAY_PREFIX)
+    if unprefixed != CURSOR_CHAT_COMPLETIONS_ROUTE:
+        return unprefixed, request_body
+    from litellm.proxy.response_api_endpoints.endpoints import cursor_tool_check_target
+
+    return cursor_tool_check_target(request_body)
+
+
 async def check_tools_allowlist(
     request_body: dict[str, object],
     valid_token: UserAPIKeyAuth | None,
@@ -1050,7 +1062,8 @@ async def check_tools_allowlist(
 
     if valid_token is None:
         return
-    call_types: Final = get_call_types_for_route(route)
+    checked_route, checked_body = _tool_check_target(route, request_body)
+    call_types: Final = get_call_types_for_route(checked_route)
     if not call_types or not any(ct.value in TOOL_CAPABLE_CALL_TYPES for ct in call_types):
         return
     key_meta: Final = (valid_token.metadata or {}) if isinstance(valid_token.metadata, dict) else {}
@@ -1060,7 +1073,7 @@ async def check_tools_allowlist(
     effective: Final = key_allowed if (isinstance(key_allowed, list) and len(key_allowed) > 0) else team_allowed
     if not isinstance(effective, list) or len(effective) == 0:
         return
-    tool_names: Final = extract_request_tool_names(route, request_body)
+    tool_names: Final = extract_request_tool_names(checked_route, dict(checked_body))
     if not tool_names:
         return
     allowed_set: Final = {str(t) for t in effective}

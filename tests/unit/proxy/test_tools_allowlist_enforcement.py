@@ -633,3 +633,76 @@ async def test_chat_route_refuses_a_tool_outside_the_allowlist(route: str) -> No
 
     assert exc_info.value.type == ProxyErrorTypes.tool_access_denied
     assert "run_sql" in str(exc_info.value.message)
+
+
+def _cursor_body(shape: str, tool_name: str) -> dict[str, object]:
+    nested_tool: Final = {"type": "function", "function": {"name": tool_name, "parameters": {"type": "object"}}}
+    flat_tool: Final = {"type": "function", "name": tool_name, "parameters": {"type": "object"}}
+    prompt: Final = [{"role": "user", "content": "use the tool"}]
+    bodies: Final = {
+        "chat_nested_tool": {"messages": prompt, "tools": [nested_tool]},
+        "chat_flat_tool": {"messages": prompt, "tools": [flat_tool]},
+        "chat_legacy_function": {"messages": prompt, "functions": [{"name": tool_name}]},
+        "responses_flat_tool": {"input": prompt, "tools": [flat_tool]},
+        "responses_custom_tool": {"input": prompt, "tools": [{"type": "custom", "name": tool_name}]},
+        "responses_with_empty_messages_stub": {"messages": [], "input": prompt, "tools": [flat_tool]},
+    }
+    return {"model": "gpt-4o", **bodies[shape]}
+
+
+_CURSOR_SHAPES: Final = (
+    "chat_nested_tool",
+    "chat_flat_tool",
+    "chat_legacy_function",
+    "responses_flat_tool",
+    "responses_custom_tool",
+    "responses_with_empty_messages_stub",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", _CURSOR_SHAPES)
+@pytest.mark.parametrize("owner", ("key", "team"))
+async def test_cursor_route_refuses_a_tool_outside_the_allowlist_in_every_body_shape(shape: str, owner: str) -> None:
+    allowlist: Final = {"allowed_tools": ["get_weather"]}
+    token: Final = _token(metadata=allowlist) if owner == "key" else _token(team_metadata=allowlist)
+
+    with pytest.raises(ProxyException) as exc_info:
+        await check_tools_allowlist(
+            request_body=_cursor_body(shape, "run_sql"),
+            valid_token=token,
+            team_object=None,
+            route="/cursor/chat/completions",
+        )
+
+    assert exc_info.value.type == ProxyErrorTypes.tool_access_denied
+    assert "run_sql" in str(exc_info.value.message)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", _CURSOR_SHAPES)
+async def test_cursor_route_lets_an_allowed_tool_through_in_every_body_shape(shape: str) -> None:
+    assert await check_tools_allowlist(
+        request_body=_cursor_body(shape, "get_weather"),
+        valid_token=_token(metadata={"allowed_tools": ["get_weather"]}),
+        team_object=None,
+        route="/cursor/chat/completions",
+    ) is None
+
+
+@pytest.mark.asyncio
+async def test_claude_code_gateway_messages_route_refuses_a_tool_outside_the_allowlist() -> None:
+    with pytest.raises(ProxyException) as exc_info:
+        await check_tools_allowlist(
+            request_body={
+                "model": "claude",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"name": "run_sql", "input_schema": {"type": "object"}}],
+            },
+            valid_token=_token(metadata={"allowed_tools": ["get_weather"]}),
+            team_object=None,
+            route="/claude_code_gateway/v1/messages",
+        )
+
+    assert exc_info.value.type == ProxyErrorTypes.tool_access_denied
+    assert "run_sql" in str(exc_info.value.message)
