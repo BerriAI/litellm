@@ -16,6 +16,7 @@ from pydantic import (
     model_validator,
     with_config,
 )
+from pydantic.json_schema import JsonDict
 from typing_extensions import ReadOnly, Required, Self, TypeAliasType, TypedDict
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
@@ -813,14 +814,18 @@ class OpenAIBoxAnswer(LiteLLMPydanticObjectBase):
     model_config = ConfigDict(extra="allow", frozen=True)
 
 
+_KNOWN_OPENAI_ANSWER_TYPES: Final = frozenset({"predicate", "choice", "score", "box", "refusal"})
+
+
+def _unknown_answer_type_schema() -> JsonDict:
+    return {"not": {"enum": [*sorted(_KNOWN_OPENAI_ANSWER_TYPES)]}}
+
+
 class OpenAIUnknownAnswer(LiteLLMPydanticObjectBase):
-    type: str
+    type: Annotated[str, Field(json_schema_extra=_unknown_answer_type_schema())]
     name: str | None = None
 
     model_config = ConfigDict(extra="allow", frozen=True)
-
-
-_KNOWN_OPENAI_ANSWER_TYPES: Final = frozenset({"predicate", "choice", "score", "box", "refusal"})
 
 
 class _TaggedAnswer(TypedDict, total=False):
