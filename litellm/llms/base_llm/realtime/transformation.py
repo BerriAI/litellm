@@ -122,7 +122,12 @@ class BaseRealtimeConfig(ABC):
         return False
 
     def setup_session_update_rejection(
-        self, model: str, session: Mapping[str, object], *, setup_sent: bool
+        self,
+        model: str,
+        session: Mapping[str, object],
+        *,
+        setup_sent: bool,
+        held_session: Mapping[str, object] | None = None,
     ) -> RealtimeSessionUpdateRejection | None:
         return None
 

@@ -1023,7 +1023,12 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         return ()
 
     def setup_session_update_rejection(
-        self, model: str, session: Mapping[str, object], *, setup_sent: bool
+        self,
+        model: str,
+        session: Mapping[str, object],
+        *,
+        setup_sent: bool,
+        held_session: Mapping[str, object] | None = None,
     ) -> RealtimeSessionUpdateRejection | None:
         if self.drop_params:
             return None
@@ -1040,7 +1045,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         return (
             self._avatar_rejection(session)
             or self._translation_rejection(session)
-            or self._compression_rejection(session)
+            or self._compression_rejection(held_session or session)
             or self._litellm_events_rejection(session)
             or self._modality_rejection(model, session)
             or self._voice_rejection(model, session)

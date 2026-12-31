@@ -4068,6 +4068,26 @@ _TRANSLATE_SESSION_UPDATE: Final = json.dumps(
 )
 
 
+@pytest.mark.asyncio
+async def test_default_mode_refuses_a_malformed_translation_config_sent_after_a_valid_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    streaming, _ = _gemini_default_mode_streaming(
+        monkeypatch,
+        [
+            _TRANSLATE_SESSION_UPDATE,
+            _session_update({"translation_config": {"targetLanguageCode": 5}}, "evt_bad"),
+            _AUDIO_APPEND,
+        ],
+        model="gemini-4-live-translate",
+    )
+
+    await streaming.client_ack_messages()
+
+    errors: Final = [event["error"] for event in _events_sent_to_client(streaming) if event["type"] == "error"]
+    assert [(error["code"], error["event_id"]) for error in errors] == [("invalid_value", "evt_bad")]
+
+
 def _sent_text_turn_refusal_then_closed_with(streaming: RealTimeStreaming, backend_ws: MagicMock) -> tuple[bool, list]:
     errors: Final = [event["error"] for event in _events_sent_to_client(streaming) if event["type"] == "error"]
     assert [error["type"] for error in errors] == ["invalid_request_error"]
@@ -9510,6 +9530,24 @@ def _backend_frame_kinds(backend_ws: MagicMock) -> list[str]:
 
 def _audio_append(audio: str) -> str:
     return json.dumps({"type": "input_audio_buffer.append", "audio": audio})
+
+
+@pytest.mark.asyncio
+async def test_avatar_turned_off_before_the_first_content_leaves_a_setup_with_the_new_instructions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", False, raising=False)
+    turn_off: Final = json.dumps(
+        {"type": "session.update", "event_id": "evt_off", "session": {"avatar": None, "instructions": "Be brief."}}
+    )
+    streaming, backend_ws = _avatar_streaming([_AVATAR_UPDATE, turn_off, _TEXT_ITEM_CREATE, _RESPONSE_CREATE])
+
+    await streaming.client_ack_messages()
+
+    assert [event for event in _events_sent_to_client(streaming) if event["type"] == "error"] == []
+    setup: Final = json.loads(backend_ws.send.await_args_list[0].args[0])["setup"]
+    assert "avatarConfig" not in setup
+    assert setup["systemInstruction"]["parts"][0]["text"] == "Be brief."
 
 
 @pytest.mark.asyncio
