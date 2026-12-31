@@ -36,6 +36,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 from typing_extensions import assert_never
 
 from litellm._internal_context import request_parent_otel_span, service_target
+from litellm._logging import routed_request_correlation
 from litellm.constants import (
     DEFAULT_COOLDOWN_TIME_SECONDS,
     DEFAULT_MAX_RECURSE_DEPTH,
@@ -3266,7 +3267,7 @@ class RustCore(
             caller_key_origin=caller_key_origin,
         )
         try:
-            with under_total_deadline(async_total_deadline()):
+            with under_total_deadline(async_total_deadline()), routed_request_correlation(prepared):
                 return await self._run_steps(driver, call)
         except BaseException:
             driver.clear_errors()

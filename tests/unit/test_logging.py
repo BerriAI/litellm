@@ -42,6 +42,7 @@ from litellm._logging import (
     drain_rust_log_lines,
     print_startup_message,
     print_startup_warning,
+    routed_request_correlation,
     turn_on_json,
     format_base64_size,
     session_id_var,
@@ -1535,7 +1536,13 @@ def test_plain_log_format_survives_hostile_streams(stdout, stderr):
 
 def _router_success_record() -> logging.LogRecord:
     return logging.LogRecord(
-        "LiteLLM Router", logging.INFO, "router.py", 1, "litellm.acompletion(model=%s)\033[32m 200 OK\033[0m", ("gpt-5.6",), None
+        "LiteLLM Router",
+        logging.INFO,
+        "router.py",
+        1,
+        "litellm.acompletion(model=%s)\033[32m 200 OK\033[0m",
+        ("gpt-5.6",),
+        None,
     )
 
 
@@ -2072,7 +2079,9 @@ def test_print_startup_message_writes_nothing_when_suppressed(
     if json_logs:
         turn_on_json()
 
-    print_startup_message("\033[32mLiteLLM: Proxy initialized with Search Tools:\033[0m\n\033[32m    web-search (tavily)\033[0m")
+    print_startup_message(
+        "\033[32mLiteLLM: Proxy initialized with Search Tools:\033[0m\n\033[32m    web-search (tavily)\033[0m"
+    )
 
     assert capfd.readouterr() == ("", "")
 
@@ -2594,7 +2603,6 @@ def test_json_logs_leave_the_active_request_trace_id_off_garbage_collection_reco
     assert ["trace_id" in record for record in _stderr_records(capfd)] == [False]
 
 
-
 def _json_line(logger_name: str, msg: str = "message", **extra: object) -> dict[str, object]:
     record: Final = logging.LogRecord(
         name=logger_name, level=logging.INFO, pathname="", lineno=0, msg=msg, args=(), exc_info=None
@@ -2651,10 +2659,15 @@ def test_each_litellm_logger_lands_in_its_own_facility():
     from litellm._logging import verbose_access_logger, verbose_db_logger
     from litellm._logging_facilities import facility_of
 
-    loggers: Final = (verbose_logger, verbose_router_logger, verbose_proxy_logger, verbose_db_logger, verbose_access_logger)
+    loggers: Final = (
+        verbose_logger,
+        verbose_router_logger,
+        verbose_proxy_logger,
+        verbose_db_logger,
+        verbose_access_logger,
+    )
     assert [facility_of(logger.name) for logger in loggers] == ["sdk", "router", "proxy", "database", "access"]
     assert verbose_db_logger.parent is verbose_proxy_logger and verbose_access_logger.parent is verbose_proxy_logger
-
 
 
 class _AccessMessages(logging.Handler):
@@ -2693,3 +2706,45 @@ def test_access_logger_bounds_a_scrubbed_access_record_like_any_other_line(monke
     with _access_messages() as messages:
         verbose_access_logger.error("%s", "x" * 1_000, extra=SCRUBBED_ACCESS_RECORD_LOG_EXTRA)
     assert len(messages) == 1 and messages[0].startswith("x" * 50) and len(messages[0]) < 300, messages
+
+
+def test_a_routed_request_ids_yield_to_the_ids_of_the_attempt_in_progress(monkeypatch):
+    monkeypatch.setattr(litellm, "request_correlation_in_logs", True)
+    lg, cap = _make_capture_logger("test.routed_request_correlation")
+
+    with routed_request_correlation({"litellm_session_id": "routed-session", "litellm_trace_id": "routed-trace"}):
+        lg.info("between attempts")
+        attempt = set_trace_id("attempt-trace")
+        lg.info("inside an attempt")
+        trace_id_var.reset(attempt)
+        lg.info("after the attempt")
+    lg.info("after the request")
+
+    assert [(record.get("session_id"), record.get("trace_id")) for record in cap.records] == [
+        ("routed-session", "routed-trace"),
+        (None, "attempt-trace"),
+        ("routed-session", "routed-trace"),
+        (None, None),
+    ]
+
+
+def test_a_routed_request_adds_no_ids_when_correlation_is_off(monkeypatch):
+    monkeypatch.setattr(litellm, "request_correlation_in_logs", False)
+    lg, cap = _make_capture_logger("test.routed_request_correlation_off")
+
+    with routed_request_correlation({"litellm_session_id": "routed-session", "litellm_trace_id": "routed-trace"}):
+        monkeypatch.setattr(litellm, "request_correlation_in_logs", True)
+        lg.info("line")
+
+    assert "session_id" not in cap.records[0]
+    assert "trace_id" not in cap.records[0]
+
+
+def test_a_routed_request_id_cannot_forge_a_log_line(monkeypatch):
+    monkeypatch.setattr(litellm, "request_correlation_in_logs", True)
+    lg, cap = _make_capture_logger("test.routed_request_correlation_forged")
+
+    with routed_request_correlation({"litellm_trace_id": "real\nforged line"}):
+        lg.info("line")
+
+    assert "\n" not in cap.records[0]["trace_id"]
