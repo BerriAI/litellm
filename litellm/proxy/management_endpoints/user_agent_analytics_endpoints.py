@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Final
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import ConfigDict, TypeAdapter
 
+from litellm import constants
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -576,6 +577,13 @@ async def get_tag_summary(
         default=None,
         description="Filter by multiple specific tags (optional, takes precedence over tag_filter)",
     ),
+    limit: int | None = Query(
+        default=None,
+        description="Number of tags to return. Omit to return every tag. "
+        "User-Agent tags are kept first when the cap cuts tags, then most requests",
+        ge=1,
+        le=constants.USAGE_TOP_TAGS_MAX,
+    ),
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """
@@ -586,6 +594,8 @@ async def get_tag_summary(
         end_date: End date for the analytics period (YYYY-MM-DD)
         tag_filter: Optional filter to specific tag (legacy)
         tag_filters: Optional filter to multiple specific tags (takes precedence over tag_filter)
+        limit: Number of tags to return, or every tag when omitted. User-Agent tags are kept first when the cap
+            cuts tags, then most requests
 
     Returns:
         TagSummaryResponse: Summary analytics data by tag
@@ -619,7 +629,7 @@ async def get_tag_summary(
             where_clause += " AND dts.tag ILIKE $3"
             params.append(f"%{tag_filter}%")
 
-        sql_query: Final = f"""
+        tag_totals: Final = f"""
         SELECT 
             dts.tag,
             COUNT(DISTINCT vt.user_id) as unique_users,
@@ -632,10 +642,23 @@ async def get_tag_summary(
         LEFT JOIN "LiteLLM_VerificationToken" vt ON dts.api_key = vt.token
         {where_clause}
         GROUP BY dts.tag
-        ORDER BY total_requests DESC
         """
+        sql_query: Final = (
+            f"{tag_totals} ORDER BY total_requests DESC"
+            if limit is None
+            else f"""
+        SELECT * FROM (
+        {tag_totals}
+        ORDER BY (dts.tag LIKE 'User-Agent:%') DESC, total_requests DESC, dts.tag
+        LIMIT ${len(params) + 1}
+        ) capped
+        ORDER BY total_requests DESC, tag
+        """
+        )
 
-        db_response: Final = _TAG_SUMMARY_ROWS.validate_python(await _query_raw(prisma_client, sql_query, *params))
+        db_response: Final = _TAG_SUMMARY_ROWS.validate_python(
+            await _query_raw(prisma_client, sql_query, *params, *(() if limit is None else (limit,)))
+        )
 
         results: Final = [
             TagSummaryMetrics(

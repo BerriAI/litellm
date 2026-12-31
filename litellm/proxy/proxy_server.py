@@ -643,6 +643,7 @@ from litellm.proxy.common_utils.anthropic_error_payload import (
     anthropic_internal_server_error_response,
     anthropic_validation_error_response,
     keeps_raised_http_status,
+    route_error_content,
     uses_anthropic_error_envelope,
 )
 from litellm.proxy.common_utils.cache_invalidation_pubsub import publish_cache_invalidation
@@ -1041,6 +1042,10 @@ from litellm.proxy.middleware.budget_reservation_release_middleware import (
     BudgetReservationReleaseMiddleware,
 )
 from litellm.proxy.middleware.litellm_response_headers_middleware import LiteLLMResponseHeadersMiddleware
+from litellm.proxy.middleware.malformed_host_header_middleware import (
+    INVALID_HOST_MESSAGE,
+    MalformedHostHeaderMiddleware,
+)
 from litellm.proxy.middleware.redis_request_batch_middleware import RedisRequestBatchMiddleware
 from litellm.proxy.plugin_routes import (
     register_plugins_from_config,
@@ -1089,7 +1094,7 @@ except ImportError:
 from fastapi.exception_handlers import http_exception_handler
 from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.types import Receive, Scope, Send
+from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocketState
 
 from litellm.integrations.lens.config import LensController
@@ -18590,6 +18595,13 @@ async def _count_request_tokens(
     forwarded_count_options: Final = _count_options_with_defaults(
         count_options, deployment_defaults, count_litellm_params.get("additional_drop_params")
     )
+    provider_messages: Final = (
+        [dict(message) for message in counted_chat.messages]
+        if counted_chat is not None
+        else [{"role": "user", "content": prompt}]
+        if prompt_as_message
+        else inference_messages
+    )
 
     counted_request: Final = partial(
         _counted_thinking_request,
@@ -18629,13 +18641,7 @@ async def _count_request_tokens(
                 _try_provider_token_count,
                 await _counter_with_sent_effort(provider_counter, settings, counted_request, counted_deployment),
                 custom_llm_provider,
-                messages=(
-                    [dict(message) for message in counted_chat.messages]
-                    if counted_chat is not None
-                    else [{"role": "user", "content": prompt}]
-                    if prompt_as_message
-                    else inference_messages
-                ),
+                messages=provider_messages,
                 contents=None if prompt_as_message else contents,
                 deployment=count_deployment,
                 request_model=request.model,
@@ -18672,6 +18678,7 @@ async def _count_request_tokens(
                     thinking=await counted_thinking(),
                 )
                 + (chat_template_tool_choice_count(template_model, sent_tool_choice) if counted_carries_tools else 0)
+                + settings.turn_framing.tokens(provider_messages)
             ),
             forwards_request_fields=(context_edits is not None and edited_request is None)
             or bool(forwarded_count_options),
@@ -18776,6 +18783,7 @@ async def _count_request_tokens(
             responses_api=native_responses,
             thinking=await counted_thinking(),
         )
+        + settings.turn_framing.tokens(counted_messages)
     )
     kimi_k3_messages: Final = counted_messages if settings.tokenizer == "kimi_k3" else None
     exact: Final = (
@@ -25628,8 +25636,36 @@ app.add_middleware(
     get_settings=lambda: get_admission_control_settings(general_settings),
     state=admission_control_state,
 )
+
+
+def _invalid_host_response(scope: Scope) -> ASGIApp:
+    otlp_response: Final = tracing_endpoints.otlp_error_response(Request(scope), status.HTTP_400_BAD_REQUEST)
+    if otlp_response is not None:
+        return SecurityHeadersMiddleware(otlp_response)
+    return SecurityHeadersMiddleware(
+        JSONResponse(
+            route_error_content(
+                scope,
+                "invalid_request_error",
+                INVALID_HOST_MESSAGE,
+                {
+                    "error": {
+                        "message": INVALID_HOST_MESSAGE,
+                        "type": "invalid_request_error",
+                        "param": None,
+                        "code": "400",
+                    }
+                },
+            ),
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+    )
+
+
+app.add_middleware(MalformedHostHeaderMiddleware, invalid_host_response=_invalid_host_response)
 app.add_middleware(AccessLogMiddleware)
 app.add_middleware(LiteLLMResponseHeadersMiddleware, include_litellm_headers=_include_litellm_headers)
+
 
 # Added last on purpose - last-added is outermost, and the client-visible URL
 # prefix must be resolved into scope["root_path"] before any inner middleware
