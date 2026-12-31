@@ -1969,12 +1969,11 @@ class _StoredModelDb:
         self.commits_before_every_lock = commits_before_every_lock
         self.locks = 0
         self.db = self
-        self.writer_db = self
         self.litellm_proxymodeltable = self
         self.team_writes: tuple[Mapping[str, object], ...] = ()
         self.litellm_teamtable = SimpleNamespace(find_unique=self._find_team, update=self._update_team)
 
-    async def _find_team(self, *, where: Mapping[str, str], include: object = None) -> LiteLLM_TeamTable:
+    async def _find_team(self, *, where: Mapping[str, str]) -> LiteLLM_TeamTable:
         return LiteLLM_TeamTable(team_id=where["team_id"])
 
     async def _update_team(
@@ -10368,14 +10367,7 @@ class TestTeamMemberAutoRouterWrites:
             litellm_proxymodeltable=table,
             tx=MagicMock(return_value=context),
         )
-        return MagicMock(
-            db=db,
-            writer_db=MagicMock(
-                litellm_uisettings=MagicMock(find_unique=AsyncMock(return_value=None)),
-                litellm_teamtable=db.litellm_teamtable,
-            ),
-            transaction=transaction,
-        )
+        return MagicMock(db=db, writer_db=MagicMock(litellm_uisettings=MagicMock(find_unique=AsyncMock(return_value=None))), transaction=transaction)
 
     @staticmethod
     def _catalog() -> Router:
@@ -10791,9 +10783,8 @@ class TestTeamMemberAutoRouterWrites:
             models=["another-model"],
         ))
         teams: Final = {source.team_id: source, destination.team_id: destination}
-        find_team: Final = AsyncMock(side_effect=lambda *, where, include=None: teams[where["team_id"]])
+        find_team: Final = AsyncMock(side_effect=lambda *, where: teams[where["team_id"]])
         database.db.litellm_teamtable.find_unique = find_team
-        database.writer_db.litellm_teamtable.find_unique = find_team
         database.transaction.litellm_teamtable.find_unique = find_team
         database.db.execute_raw = AsyncMock()
         database.db.litellm_teamtable.update = AsyncMock(return_value=destination)
@@ -10829,9 +10820,8 @@ class TestTeamMemberAutoRouterWrites:
         row: Final = self._row()
         database: Final = self._database(source, row)
         teams: Final = {source.team_id: source, destination.team_id: destination}
-        find_team: Final = AsyncMock(side_effect=lambda *, where, include=None: teams[where["team_id"]])
+        find_team: Final = AsyncMock(side_effect=lambda *, where: teams[where["team_id"]])
         database.db.litellm_teamtable.find_unique = find_team
-        database.writer_db.litellm_teamtable.find_unique = find_team
         database.transaction.litellm_teamtable.find_unique = find_team
         database.db.execute_raw = AsyncMock()
         database.db.litellm_teamtable.update = AsyncMock(return_value=destination)
@@ -10870,9 +10860,8 @@ class TestTeamMemberAutoRouterWrites:
         row = self._row()
         database = self._database(source, row)
         teams = {source.team_id: source, destination.team_id: destination}
-        find_team = AsyncMock(side_effect=lambda *, where, include=None: teams[where["team_id"]])
+        find_team = AsyncMock(side_effect=lambda *, where: teams[where["team_id"]])
         database.db.litellm_teamtable.find_unique = find_team
-        database.writer_db.litellm_teamtable.find_unique = find_team
         database.transaction.litellm_teamtable.find_unique = find_team
         actor = UserAPIKeyAuth(
             user_id="owner",

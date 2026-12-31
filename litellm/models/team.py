@@ -93,7 +93,6 @@ class LiteLLM_TeamTable(TeamBase):
     litellm_model_table: LiteLLM_ModelTable | None = None
     object_permission: LiteLLM_ObjectPermissionTable | None = None
     object_permission_id: str | None = None
-    proxy_admin_wildcards: tuple[str, ...] = ()
     updated_at: datetime | None = None
     created_at: datetime | None = None
 

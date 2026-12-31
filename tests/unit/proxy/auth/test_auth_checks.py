@@ -1904,16 +1904,13 @@ async def test_a_team_models_wildcard_name_still_grants_what_the_team_model_serv
     )
 
 
-def _team_x_object(
-    models: list[str], recorded: list[str] | None, proxy_admin_wildcards: list[str] | None = None
-) -> LiteLLM_TeamTable:
+def _team_x_object(models: list[str], recorded: list[str] | None) -> LiteLLM_TeamTable:
     from litellm.constants import TEAM_MODEL_WILDCARDS_METADATA_KEY
 
     return LiteLLM_TeamTable(
         team_id="team-x",
         models=models,
         metadata={} if recorded is None else {TEAM_MODEL_WILDCARDS_METADATA_KEY: recorded},
-        proxy_admin_wildcards=proxy_admin_wildcards or [],
     )
 
 
@@ -1944,21 +1941,6 @@ async def test_a_recorded_team_model_wildcard_reaches_no_proxy_admin_model_while
     assert denied.value.type == ProxyErrorTypes.team_model_access_denied
 
 
-@pytest.mark.parametrize("public_name", ["admin-*", "*"])
-@pytest.mark.asyncio
-async def test_a_proxy_admins_wildcard_grant_keeps_reaching_proxy_models_beside_a_same_named_team_model(
-    public_name: str,
-) -> None:
-    assert (
-        await can_team_access_model(
-            model="admin-tagged",
-            team_object=_team_x_object(["global-untagged", public_name], [], proxy_admin_wildcards=[public_name]),
-            llm_router=_router_with_team_x_model_named(public_name),
-        )
-        is True
-    )
-
-
 @pytest.mark.parametrize("recorded", [None, [], ["other-*"]])
 @pytest.mark.asyncio
 async def test_a_live_team_models_wildcard_reaches_no_proxy_admin_model_whatever_the_team_record_says(
@@ -1979,7 +1961,7 @@ async def test_a_live_team_models_wildcard_reaches_no_proxy_admin_model_whatever
     "metadata",
     [
         {"team_model_wildcards": "unreadable"},
-        {"proxy_admin_granted_wildcards": ["admin-*"], "proxy_admin_wildcards": ["admin-*"]},
+        {"proxy_admin_granted_wildcards": ["admin-*"], "team_model_wildcards": []},
     ],
 )
 @pytest.mark.asyncio

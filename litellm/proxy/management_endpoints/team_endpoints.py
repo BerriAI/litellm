@@ -127,10 +127,8 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     get_team_object,
     get_user_object,
     invalidate_team_member_spend_state,
-    own_team_model_aliases,
     resolve_effective_team_member_budget,
     team_max_budget_alert_emails_error,
-    team_row_model_aliases,
 )
 from litellm.proxy.auth.auth_utils import (
     enforce_batch_limits_are_admin_only,
@@ -2344,7 +2342,10 @@ async def new_team(
                 )
 
             ## ADD TO TEAM TABLE
-            complete_team_data: Final = LiteLLM_TeamTable.model_validate({**data_json, "model_id": _model_id})
+            complete_team_data: Final = LiteLLM_TeamTable(
+                **data_json,
+                model_id=_model_id,
+            )
 
             # Set Management Endpoint Metadata Fields
             for field in LiteLLM_ManagementEndpoint_MetadataFields_Premium:
@@ -3270,11 +3271,6 @@ async def update_team(
             )
             if regranted_metadata is not None:
                 updated_kv["metadata"] = dict(regranted_metadata)
-            granted_wildcards: Final = _proxy_admin_wildcards_after_update(
-                existing_team.proxy_admin_wildcards, existing_team.models, requested_models
-            )
-            if granted_wildcards is not None:
-                updated_kv["proxy_admin_wildcards"] = list(granted_wildcards)
 
         _current_member_budget_id: Final = (existing_team_row.metadata or {}).get("team_member_budget_id")
         if "team_member_budget_duration" in _team_member_fields_in_request:
@@ -5792,7 +5788,6 @@ def _transform_teams_to_deleted_records(
             "id",
             "budget_limits",  # not in LiteLLM_DeletedTeamTable schema
             "default_team_member_models",  # not in LiteLLM_DeletedTeamTable schema
-            "proxy_admin_wildcards",  # not in LiteLLM_DeletedTeamTable schema
         ):
             record.pop(rel_key, None)
 
@@ -7298,8 +7293,10 @@ async def list_team(
 
         try:
             returned_responses.append(
-                TeamListResponseObject.model_validate(
-                    {**team.model_dump(), "team_memberships": _team_memberships, "keys": keys}
+                TeamListResponseObject(
+                    **team.model_dump(),
+                    team_memberships=_team_memberships,
+                    keys=keys,
                 )
             )
         except Exception as e:
@@ -7510,15 +7507,6 @@ def _without_regranted_team_model_wildcards(
     return {**unrecorded, **({TEAM_MODEL_WILDCARDS_METADATA_KEY: list(kept)} if kept else {})}
 
 
-def _proxy_admin_wildcards_after_update(
-    recorded: Sequence[str], old_models: Sequence[str], new_models: Sequence[str]
-) -> tuple[str, ...] | None:
-    listed: Final = frozenset(new_models)
-    granted_now: Final = (name for name in listed - frozenset(old_models) if "*" in name)
-    kept: Final = tuple(name for name in dict.fromkeys((*recorded, *sorted(granted_now))) if name in listed)
-    return None if kept == tuple(recorded) else kept
-
-
 def _recorded_team_model_wildcards(key: str) -> str:
     return (
         "ARRAY(SELECT jsonb_array_elements_text("
@@ -7535,44 +7523,25 @@ def _team_model_wildcard_record(added_by_team_models: str) -> str:
     )
 
 
-@dataclass(frozen=True, slots=True)
-class AddedByTeamModel:
-    team_model_ids: tuple[str, ...] = ()
-
-
 async def append_team_models(
     *,
     data: TeamModelAddRequest,
     prisma_client: PrismaClient,
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
-    added_by_team_model: AddedByTeamModel | None = None,
+    added_by_team_model: bool = False,
 ) -> "prisma_models.LiteLLM_TeamTable":
     # Atomic array append with dedup at the database level so concurrent
     # BYOK model creates don't overwrite each other's team.models entries.
     # When the team currently has models=[] (unrestricted access), the
     # CASE expression inserts the 'all-proxy-models' sentinel first.
-    # The same statement keeps two records: the wildcard names team models put on the list, in the team's
-    # metadata, and the wildcard names a proxy admin granted, in proxy_admin_wildcards, which stay plain
-    # patterns. A name a team model takes while it is already on the list, with no other team model of the
-    # team behind it, counts as granted. The grants live in their own column so no metadata write can add one.
+    # The same statement records, in the team's metadata, the wildcard names a team model put on the list, since
+    # the team model limit lets those reach only the team's own deployments. A name a proxy admin adds through
+    # this endpoint leaves the record.
     models_to_add: Final = list(data.models)
     old_models: Final = "COALESCE(team.models, ARRAY[]::text[])"
     added_by_team_models: Final = _recorded_team_model_wildcards(TEAM_MODEL_WILDCARDS_METADATA_KEY)
-    proxy_admin_wildcards: Final = "COALESCE(team.proxy_admin_wildcards, ARRAY[]::text[])"
     wildcards_added: Final = "SELECT added FROM unnest($1::text[]) AS added WHERE strpos(added, '*') > 0"
-    alias_backed_names: Final = (
-        own_team_model_aliases(
-            data.team_id,
-            team_row_model_aliases(
-                await TeamRepository(prisma_client, use_writer=True).table.find_unique(
-                    where={"team_id": data.team_id}, include={"litellm_model_table": True}
-                )
-            ),
-        )
-        if added_by_team_model is not None
-        else frozenset[str]()
-    )
     await _execute_raw(prisma_client)(
         'UPDATE "LiteLLM_TeamTable" AS team '
         "SET metadata = CASE "
@@ -7589,24 +7558,6 @@ async def append_team_models(
         "      AS added_by_team_models) AS names"
         "  ) "
         "END, "
-        "proxy_admin_wildcards = CASE "
-        "  WHEN $3::boolean THEN ARRAY(SELECT DISTINCT unnest("
-        f"    ARRAY(SELECT granted FROM unnest({proxy_admin_wildcards}) AS granted "
-        f"          WHERE granted = ANY({old_models}) OR NOT (granted = ANY($1::text[]))) "
-        f"    || ARRAY({wildcards_added} "
-        f"             AND added = ANY({old_models}) "
-        f"             AND NOT (added = ANY({added_by_team_models})) "
-        '             AND NOT EXISTS (SELECT 1 FROM "LiteLLM_ProxyModelTable" AS team_model '
-        "               WHERE starts_with(team_model.model_name, 'model_name_' || $2 || '_') "
-        "                 AND team_model.model_info ->> 'team_id' = $2 "
-        "                 AND team_model.model_info ->> 'team_public_model_name' = added "
-        "                 AND NOT (team_model.model_id = ANY($4::text[]))) "
-        "             AND NOT (added = ANY($5::text[])))"
-        "  )) "
-        "  ELSE ARRAY(SELECT DISTINCT unnest("
-        f"    {proxy_admin_wildcards} || ARRAY({wildcards_added} AND NOT (added = ANY({old_models})))"
-        "  )) "
-        "END, "
         "models = ("
         "  SELECT ARRAY(SELECT DISTINCT unnest("
         "    CASE WHEN cardinality(COALESCE(models, ARRAY[]::text[])) = 0 "
@@ -7618,9 +7569,7 @@ async def append_team_models(
         "WHERE team_id = $2",
         models_to_add,
         data.team_id,
-        added_by_team_model is not None,
-        list(added_by_team_model.team_model_ids if added_by_team_model is not None else ()),
-        list(alias_backed_names),
+        added_by_team_model,
     )
     # Re-fetch via update (write-routed) instead of find_unique (read-routed)
     # to avoid returning stale data from a read replica. The models column

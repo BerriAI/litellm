@@ -40972,11 +40972,6 @@ export interface components {
             organization_id?: string | null;
             /** Policies */
             policies?: string[] | null;
-            /**
-             * Proxy Admin Wildcards
-             * @default []
-             */
-            proxy_admin_wildcards: string[];
             /** Router Settings */
             router_settings?: {
                 [key: string]: unknown;
@@ -42721,11 +42716,6 @@ export interface components {
             organization_id?: string | null;
             /** Policies */
             policies?: string[] | null;
-            /**
-             * Proxy Admin Wildcards
-             * @default []
-             */
-            proxy_admin_wildcards: string[];
             /** Router Settings */
             router_settings?: {
                 [key: string]: unknown;
@@ -55641,11 +55631,6 @@ export interface components {
             organization_id?: string | null;
             /** Policies */
             policies?: string[] | null;
-            /**
-             * Proxy Admin Wildcards
-             * @default []
-             */
-            proxy_admin_wildcards: string[];
             /** Router Settings */
             router_settings?: {
                 [key: string]: unknown;
@@ -55819,11 +55804,6 @@ export interface components {
             organization_id?: string | null;
             /** Policies */
             policies?: string[] | null;
-            /**
-             * Proxy Admin Wildcards
-             * @default []
-             */
-            proxy_admin_wildcards: string[];
             /** Router Settings */
             router_settings?: {
                 [key: string]: unknown;

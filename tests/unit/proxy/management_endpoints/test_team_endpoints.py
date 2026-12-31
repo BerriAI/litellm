@@ -21617,41 +21617,13 @@ def test_a_proxy_admin_granting_a_wildcard_clears_it_from_the_team_model_record(
     assert updated is None or updated["owner"] == "eng"
 
 
-@pytest.mark.parametrize(
-    ("old_models", "new_models", "expected_grants"),
-    [
-        (["g", "gone-*"], ["g", "gone-*", "admin-*"], ("gone-*", "admin-*")),
-        (["g", "gone-*"], ["g", "gone-*"], None),
-        (["g", "gone-*"], ["g"], ()),
-        (["g", "gone-*"], ["g", "gone-*", "plain-model"], None),
-    ],
-)
-def test_a_proxy_admins_wildcard_grants_are_recorded_and_kept_only_while_listed(
-    old_models: list[str], new_models: list[str], expected_grants: tuple[str, ...] | None
-) -> None:
-    from litellm.proxy.management_endpoints.team_endpoints import _proxy_admin_wildcards_after_update
-
-    assert _proxy_admin_wildcards_after_update(["gone-*"], old_models, new_models) == expected_grants
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("stored_metadata", "expected_metadata"),
-    [
-        (
-            {"owner": "eng", "team_model_wildcards": ["admin-*", "team-*"]},
-            {"owner": "eng", "team_model_wildcards": ["team-*"]},
-        ),
-        (None, None),
-    ],
-)
-async def test_update_team_records_a_proxy_admins_new_wildcard_grant_beside_the_team_record(
+async def test_update_team_clears_a_proxy_admins_new_wildcard_grant_from_the_team_model_record(
     mock_db_client: MagicMock,
     mock_admin_auth: UserAPIKeyAuth,
     disable_audit_logging_for_mocked_team: None,
-    stored_metadata: dict[str, object] | None,
-    expected_metadata: dict[str, object] | None,
 ) -> None:
+    stored_metadata: Final = {"owner": "eng", "team_model_wildcards": ["admin-*", "team-*"]}
     mock_cache: Final[MagicMock]
     with (
         patch("litellm.proxy.proxy_server.user_api_key_cache") as mock_cache,
@@ -21689,32 +21661,5 @@ async def test_update_team_records_a_proxy_admins_new_wildcard_grant_beside_the_
             user_api_key_dict=mock_admin_auth,
         )
 
-    written: Final = mock_db_client.db.litellm_teamtable.update.call_args.kwargs["data"]
-    assert (written.get("metadata"), written.get("proxy_admin_wildcards")) == (expected_metadata, ["admin-*"])
-
-
-@pytest.mark.asyncio
-async def test_a_team_model_add_passes_the_names_the_teams_alias_row_maps_to_its_own_team_models() -> None:
-    from litellm.proxy._types import TeamModelAddRequest
-    from litellm.proxy.management_endpoints.team_endpoints import AddedByTeamModel, append_team_models
-
-    team_row: Final = SimpleNamespace(
-        litellm_model_table=SimpleNamespace(
-            model_aliases=json.dumps({"admin-*": "model_name_team-x_legacy", "gpt-alias": "gpt-x"})
-        )
-    )
-    prisma_client: Final = MagicMock()
-    prisma_client.db.execute_raw = AsyncMock(return_value=1)
-    prisma_client.writer_db.litellm_teamtable.find_unique = AsyncMock(return_value=team_row)
-    prisma_client.db.litellm_teamtable.update = AsyncMock(return_value=None)
-
-    with pytest.raises(HTTPException):
-        await append_team_models(
-            data=TeamModelAddRequest(team_id="team-x", models=["admin-*"]),
-            prisma_client=prisma_client,
-            user_api_key_cache=MagicMock(),
-            proxy_logging_obj=MagicMock(),
-            added_by_team_model=AddedByTeamModel(team_model_ids=("new-row",)),
-        )
-
-    assert prisma_client.db.execute_raw.call_args.args[5] == ["admin-*"]
+    written: Final = mock_db_client.db.litellm_teamtable.update.call_args.kwargs["data"]["metadata"]
+    assert written == {"owner": "eng", "team_model_wildcards": ["team-*"]}

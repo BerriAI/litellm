@@ -6218,7 +6218,6 @@ async def can_team_access_model(
             llm_router,
             {**team_row_model_aliases(team_object), **(team_model_aliases or {})},
             stored_team_model_wildcards,
-            team_object.proxy_admin_wildcards,
         )
         if team_object
         else frozenset[str]()
@@ -6317,7 +6316,6 @@ def team_model_wildcards(
     llm_router: RegistryReader | None,
     team_model_aliases: Mapping[str, object] | None = None,
     stored_team_model_wildcards: TeamModelWildcardsByTeam | None = None,
-    proxy_admin_wildcards: Sequence[str] = (),
 ) -> frozenset[str]:
     wildcards: Final = frozenset(filter(_is_wildcard_pattern, team_models))
     if team_id is None or not wildcards:
@@ -6332,7 +6330,7 @@ def team_model_wildcards(
         w for w in wildcards if w in stored_names or (team_id, w) in loaded_team_names or w in legacy_team_aliases
     )
     added_by_team_models: Final = _recorded_team_model_wildcards(team_id, metadata, TEAM_MODEL_WILDCARDS_METADATA_KEY)
-    return wildcards & ((added_by_team_models | current_team_model_names) - frozenset(proxy_admin_wildcards))
+    return wildcards & (added_by_team_models | current_team_model_names)
 
 
 def _group_grants_key(
