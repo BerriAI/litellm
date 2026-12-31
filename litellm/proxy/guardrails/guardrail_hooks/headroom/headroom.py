@@ -67,11 +67,6 @@ from litellm.proxy.guardrails.guardrail_hooks.headroom.gateway_turn import (
     request_rewrites,
 )
 from litellm.proxy.spend_tracking.compression_savings import HEADROOM_GUARDRAIL_PROVIDER
-from litellm.router_utils.fallback_event_handlers import (
-    check_non_standard_fallback_format,
-    fallbacks_disabled_for_request,
-    get_fallback_model_group,
-)
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.guardrails import GuardrailEventHooks, Mode
 from litellm.types.integrations.custom_logger import (
@@ -583,8 +578,9 @@ def _holds_no_prompt_text(value: object) -> bool:
 def _fallback_hops_allowed(request_data: Mapping[str, object]) -> bool:
     """Whether the router may take at least one fallback hop for this request, the hop back to the requested model."""
     from litellm.proxy.proxy_server import llm_router
+    from litellm.router_api import fallbacks_disabled
 
-    if fallbacks_disabled_for_request(request_data):
+    if fallbacks_disabled(request_data):
         return False
     limit: Final = _with_router_settings(request_data).get("max_fallbacks", getattr(llm_router, "max_fallbacks", None))
     return not isinstance(limit, int) or isinstance(limit, bool) or limit > 0
@@ -601,6 +597,7 @@ def _fallbacks_to_requested(
     the router prints fallback targets in its errors, and a format is prompt text.
     """
     from litellm.proxy.proxy_server import llm_router
+    from litellm.router_api import fallback_chain, fallbacks_name_their_targets
 
     requested: Final = {key: request_data[key] for key in rewritten if _holds_no_prompt_text(request_data[key])}
     settings: Final = llm_router.settings() if llm_router is not None else None
@@ -611,9 +608,9 @@ def _fallbacks_to_requested(
         configured: Final = current if _is_object_list(current) else []
         if not configured and name != "fallbacks":
             return None
-        if check_non_standard_fallback_format(configured):
+        if fallbacks_name_their_targets(configured):
             return name, [{returned: [requested, *configured]}]
-        chain, _ = get_fallback_model_group(configured, str(request_data["model"]))  # pyright: ignore[reportArgumentType]  # the fallbacks config shape
+        chain, _ = fallback_chain(configured, str(request_data["model"]))  # pyright: ignore[reportArgumentType]  # the fallbacks config shape
         others: Final = (entry for entry in configured if returned not in (as_str_mapping(entry) or {}))
         return name, [{returned: [requested, *(chain or ())]}, *others]
 
