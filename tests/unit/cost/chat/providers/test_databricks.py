@@ -365,7 +365,7 @@ MODEL_SERVICE_PREFIX: Final = "databricks/system.ai."
 
 
 def _is_billing_field(field: str) -> bool:
-    return "_cost_per_" in field or field.endswith("_token_cost") or field == "scheduled_pricing"
+    return "_cost" in field or field == "scheduled_pricing"
 
 
 def _endpoint_row_name(model_service_row: str) -> str:
