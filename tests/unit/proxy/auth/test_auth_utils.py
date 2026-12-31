@@ -897,10 +897,8 @@ def test_the_proxy_wide_opt_in_lets_a_request_body_name_any_stored_credential(cr
     )
 
 
-def test_a_deployment_opt_in_does_not_let_a_request_body_name_a_stored_credential() -> None:
-    """A key's aliases and fallbacks can move the request off the opted-in deployment after this check, so
-    only the proxy-wide switch lets a request name a stored credential."""
-    with pytest.raises(ValueError, match=r"requires `general_settings\.allow_client_side_credentials = true`"):
+def test_a_deployment_opt_in_lets_a_request_body_name_a_stored_credential() -> None:
+    assert (
         is_request_body_safe(
             request_body={"model": "opted-in", "litellm_credential_name": "team-b-key"},
             general_settings={},
@@ -910,6 +908,8 @@ def test_a_deployment_opt_in_does_not_let_a_request_body_name_a_stored_credentia
             model="opted-in",
             route="/v1/chat/completions",
         )
+        is True
+    )
 
 
 @pytest.mark.parametrize("metadata_key", ("metadata", "litellm_metadata"))
@@ -6863,9 +6863,9 @@ def test_body_aws_field_is_refused_on_a_mixed_provider_group_whose_aws_deploymen
 def test_a_saved_prompt_naming_a_deployments_provider_model_is_judged_by_that_deployment(
     deployment_params: Mapping[str, str], field: str, refused: str | None
 ) -> None:
-    from litellm.proxy.auth.auth_utils import unopted_aws_field_error
+    from litellm.proxy.auth.auth_utils import unopted_body_field_error
 
-    error: Final = unopted_aws_field_error(
+    error: Final = unopted_body_field_error(
         ((field, "caller-chosen"),),
         "bedrock/us.anthropic.claude-haiku-5-5",
         {},
@@ -6889,7 +6889,7 @@ def test_a_saved_prompt_naming_a_deployments_provider_model_is_judged_by_that_de
 def test_a_saved_prompt_naming_a_provider_model_is_not_judged_by_other_models_of_the_same_group(
     prompt_model: str, refused: str | None
 ) -> None:
-    from litellm.proxy.auth.auth_utils import unopted_aws_field_error
+    from litellm.proxy.auth.auth_utils import unopted_body_field_error
 
     router: Final = Router(
         model_list=[
@@ -6900,7 +6900,7 @@ def test_a_saved_prompt_naming_a_provider_model_is_not_judged_by_other_models_of
             },
         ]
     )
-    error: Final = unopted_aws_field_error(
+    error: Final = unopted_body_field_error(
         (("aws_region_name", "us-west-2"),), prompt_model, {}, router, None, runs_as_batch=True
     )
     assert (None if error is None else str(error).split(" is not allowed")[0]) == (

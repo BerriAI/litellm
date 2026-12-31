@@ -558,6 +558,9 @@ _AWS_CREDENTIAL_READING_PROVIDERS: Final[frozenset[str]] = frozenset(
 _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS: Final = _AWS_CREDENTIAL_READING_PROVIDERS | frozenset(
     (LlmProviders.AUTO_ROUTER.value,)
 )
+_MODEL_GROUP_FORWARDING_PROVIDERS: Final[frozenset[str]] = frozenset(
+    (LlmProviders.AUTO_ROUTER.value, LlmProviders.LITELLM_AGENT.value)
+)
 
 
 def _is_prompt_management_prefix(prefix: str) -> bool:
@@ -598,12 +601,24 @@ def _leaves_aws_region_to_caller(litellm_params: Mapping[str, object]) -> bool:
     )
 
 
+def _forwards_to_other_model_groups(litellm_params: Mapping[str, object]) -> bool:
+    model: Final = litellm_params.get("model")
+    declared: Final = litellm_params.get("custom_llm_provider")
+    return (
+        (isinstance(model, str) and _is_prompt_management_prefix(model.partition("/")[0]))
+        or (isinstance(declared, str) and _is_prompt_management_prefix(declared))
+        or _deployment_provider(litellm_params) in _MODEL_GROUP_FORWARDING_PROVIDERS
+    )
+
+
 def _never_reads_aws_fields(litellm_params: Mapping[str, object]) -> bool:
     provider: Final = _deployment_provider(litellm_params)
     return provider is not None and provider not in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
 
 
 def _deployment_allows(param: str, request_body_value: object, litellm_params: LiteLLMParamsTypedDict) -> bool:
+    if param == STORED_CREDENTIAL_PARAM and _forwards_to_other_model_groups(litellm_params):
+        return False
     return (
         param == "aws_region_name"
         and (_leaves_aws_region_to_caller(litellm_params) or _never_reads_aws_fields(litellm_params))
@@ -1065,6 +1080,7 @@ class _OptInGroups:
     every: tuple[str, ...]
     vertex_target: tuple[str, ...]
     aws: tuple[str, ...]
+    stored_credential: tuple[str, ...] = ()
     team_id: str | None = None
 
     def checked_for(self, param: str) -> tuple[str, ...]:
@@ -1072,6 +1088,8 @@ class _OptInGroups:
             return self.vertex_target
         if param in AWS_CREDENTIAL_AND_REGION_PARAMS:
             return self.aws
+        if param == STORED_CREDENTIAL_PARAM:
+            return self.stored_credential
         return self.every
 
 
@@ -1088,10 +1106,14 @@ def _opt_in_key(litellm_params: LiteLLMParamsTypedDict) -> _OptInKey:
 
 def _same_answer_key(
     model_group: str, llm_router: Router, team_id: str | None
-) -> frozenset[tuple[str | None, _OptInKey]] | str:
+) -> frozenset[tuple[str | None, _OptInKey, bool]] | str:
     deployments: Final = _model_group_deployments(model_group, llm_router, team_id)
     key: Final = frozenset(
-        (_deployment_provider(deployment["litellm_params"]), _opt_in_key(deployment["litellm_params"]))
+        (
+            _deployment_provider(deployment["litellm_params"]),
+            _opt_in_key(deployment["litellm_params"]),
+            _forwards_to_other_model_groups(deployment["litellm_params"]),
+        )
         for deployment in deployments
     )
     return key or model_group
@@ -1147,6 +1169,9 @@ def _resolve_opt_in_groups(
         aws=tuple(group for group in served if _model_group_reads_aws(group, llm_router, team_id, unresolved))
         if aws_fields_reach_provider
         else (),
+        stored_credential=served
+        if served_models is not None or unresolved == "reads" or llm_router is None
+        else tuple(group for group in served if _model_group_deployments(group, llm_router, team_id)),
         team_id=team_id,
     )
 
@@ -1191,12 +1216,21 @@ class StoredCredentialNameRejected(ValueError):
     pass
 
 
+_NOT_ALLOWED_IN_BODY: Final = " is not allowed in request body"
+
+
+def rejection_without_setup_hint(message: str) -> str:
+    head, refused, _ = message.partition(f"{_NOT_ALLOWED_IN_BODY}.")
+    return f"{head}{_NOT_ALLOWED_IN_BODY}" if refused else message
+
+
 def _banned_param_error(param: str) -> ValueError:
     if param == STORED_CREDENTIAL_PARAM:
         return StoredCredentialNameRejected(
-            f"Rejected Request: {param} is not allowed in request body. Clientside passthrough of a stored "
-            "credential requires `general_settings.allow_client_side_credentials = true` in your proxy config.yaml. "
-            "This proxy-wide setting also permits other credential and endpoint overrides."
+            f"Rejected Request: {param}{_NOT_ALLOWED_IN_BODY}. Naming a stored credential requires "
+            f"`{param}` in `configurable_clientside_auth_params` on every deployment the request can be served by, "
+            "its aliases and fallbacks included, or `general_settings.allow_client_side_credentials = true` in your "
+            "proxy config.yaml, a proxy-wide setting that also permits other credential and endpoint overrides."
         )
     setting: Final = _PROXY_ALLOWLIST_SETTING_BY_PARAM.get(param)
     team_hint: Final = (
@@ -1210,7 +1244,7 @@ def _banned_param_error(param: str) -> ValueError:
         else f" To allow specific values only, list them in `general_settings.{setting}`{team_hint}."
     )
     return ValueError(
-        f"Rejected Request: {param} is not allowed in request body. "
+        f"Rejected Request: {param}{_NOT_ALLOWED_IN_BODY}. "
         "Clientside passthrough requires explicit admin opt-in via "
         "either `general_settings.allow_client_side_credentials = true` "
         "(proxy-wide) or `configurable_clientside_auth_params` on the "
@@ -1275,6 +1309,7 @@ def _check_banned_params(
     defer_model_checks: bool = False,
     defer_s3_buckets: bool = False,
     admits_stored_credential_name: bool = False,
+    deployments_may_admit_stored_credential_name: bool = True,
 ) -> None:
     """Raise ``ValueError`` if ``body`` carries a banned param without admin opt-in.
 
@@ -1307,7 +1342,8 @@ def _check_banned_params(
         if param == STORED_CREDENTIAL_PARAM:
             if admits_stored_credential_name:
                 continue
-            raise _banned_param_error(param)
+            if not deployments_may_admit_stored_credential_name or _names_no_credential(body[param]):
+                raise _banned_param_error(param)
         if (
             setting := _PROXY_ALLOWLIST_SETTING_BY_PARAM.get(param)
         ) is not None and _ClientSideStorageAllowlist.model_validate(general_settings).admits(setting, body[param]):
@@ -1746,6 +1782,7 @@ def _reject_user_config_credential_names(
             banned_params=(STORED_CREDENTIAL_PARAM,),
             opt_in_groups=opt_in_groups,
             defer_model_checks=defer_model_checks,
+            deployments_may_admit_stored_credential_name=False,
         )
 
 
@@ -1862,26 +1899,48 @@ def _mappings_in(value: object) -> tuple[Mapping[str, object], ...]:
     return tuple(mapping for entry in entries if (mapping := _coerce_metadata_to_dict(entry)) is not None)
 
 
-def carries_aws_credential_or_region(request_body: Mapping[str, object]) -> bool:
+def _bodies_with_fallback_targets(request_body: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
     fallback_targets: Final = tuple(
         target for target in iter_request_fallback_targets(request_body) if isinstance(target, Mapping)
     )
-    bodies: Final = (request_body, *_nested_configs(request_body), *fallback_targets)
-    return any(not _AWS_CREDENTIAL_AND_REGION_FIELDS.isdisjoint(body) for body in bodies)
+    return (request_body, *_nested_configs(request_body), *fallback_targets)
 
 
-def _iter_carried_aws_fields(request_body: Mapping[str, object]) -> Iterator[tuple[str, object]]:
+def carries_aws_credential_or_region(request_body: Mapping[str, object]) -> bool:
+    return any(
+        not _AWS_CREDENTIAL_AND_REGION_FIELDS.isdisjoint(body) for body in _bodies_with_fallback_targets(request_body)
+    )
+
+
+def carries_stored_credential_name(request_body: Mapping[str, object]) -> bool:
+    return any(STORED_CREDENTIAL_PARAM in body for body in _bodies_with_fallback_targets(request_body))
+
+
+def _iter_carried_fields(request_body: Mapping[str, object], params: tuple[str, ...]) -> Iterator[tuple[str, object]]:
     for body in (request_body, *_nested_configs(request_body)):
-        for param in AWS_CREDENTIAL_AND_REGION_PARAMS:
+        for param in params:
             if param in body:
                 yield param, body[param]
 
 
-def carried_aws_fields(request_body: Mapping[str, object]) -> tuple[tuple[str, object], ...]:
-    return tuple(_iter_carried_aws_fields(request_body))
+def carried_stored_credential_names(request_body: Mapping[str, object]) -> tuple[tuple[str, object], ...]:
+    return tuple(_iter_carried_fields(request_body, (STORED_CREDENTIAL_PARAM,)))
 
 
-def unopted_aws_field_error(
+def carried_client_fields(
+    request_body: Mapping[str, object], *, admits_stored_credential_name: bool
+) -> tuple[tuple[str, object], ...]:
+    """The AWS fields and, unless the caller may name any stored credential, the stored credential names a
+    request carries at its root or in a nested config, which a later model swap must judge again."""
+    params: Final = (
+        AWS_CREDENTIAL_AND_REGION_PARAMS
+        if admits_stored_credential_name
+        else (*AWS_CREDENTIAL_AND_REGION_PARAMS, STORED_CREDENTIAL_PARAM)
+    )
+    return tuple(_iter_carried_fields(request_body, params))
+
+
+def unopted_body_field_error(
     fields: tuple[tuple[str, object], ...],
     served_model: str,
     general_settings: Mapping[str, object],
@@ -1892,21 +1951,23 @@ def unopted_aws_field_error(
 ) -> ValueError | None:
     if not fields or general_settings.get("allow_client_side_credentials") is True:
         return None
-    aws_groups: Final = _resolve_opt_in_groups(
-        (served_model,), (), llm_router, team_id, runs_as_batch=runs_as_batch
-    ).aws
+    groups: Final = _resolve_opt_in_groups((served_model,), (), llm_router, team_id, runs_as_batch=runs_as_batch)
     unopted: Final = next(
-        (
-            param
-            for param, value in fields
-            if not all(
-                _allow_model_level_clientside_configurable_parameters(group, param, value, llm_router, team_id)
-                for group in aws_groups
-            )
-        ),
+        (param for param, value in fields if not _every_group_allows(groups, param, value, llm_router, team_id)),
         None,
     )
     return _banned_param_error(unopted) if unopted is not None else None
+
+
+def _every_group_allows(
+    groups: _OptInGroups, param: str, value: object, llm_router: Router | None, team_id: str | None
+) -> bool:
+    if param == STORED_CREDENTIAL_PARAM and _names_no_credential(value):
+        return False
+    return all(
+        _allow_model_level_clientside_configurable_parameters(group, param, value, llm_router, team_id)
+        for group in groups.checked_for(param)
+    )
 
 
 _ClientsideAuthParams: TypeAlias = list[str | ConfigurableClientsideParamsCustomAuth] | None

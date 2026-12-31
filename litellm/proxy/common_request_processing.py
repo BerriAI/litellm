@@ -199,10 +199,14 @@ from litellm.proxy.auth.auth_checks import (
     vector_store_access_check_for_request,
 )
 from litellm.proxy.auth.auth_utils import (
+    body_skips_comma_batch,
+    carried_stored_credential_names,
     check_response_size_is_safe,
     client_side_s3_bucket_check,
     get_request_route,
     is_request_body_safe,
+    runs_as_comma_batch,
+    unopted_body_field_error,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.bug_report_config import build_proxy_bug_report
@@ -1650,6 +1654,34 @@ _DECODED_JSON: Final = TypeAdapter(object)
 _ROUTER_SETTINGS_ADAPTER: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 
 
+def _fallback_refuses_caller_credential_names(
+    served_model: str,
+    *,
+    request: Request,
+    request_data: Mapping[str, object],
+    general_settings: Mapping[str, object],
+    llm_router: Router | None,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> bool:
+    if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return False
+    names: Final = carried_stored_credential_names(request_data)
+    if not names:
+        return False
+    route: Final = get_request_route(request)
+    return (
+        unopted_body_field_error(
+            names,
+            served_model,
+            general_settings,
+            llm_router,
+            user_api_key_dict.team_id,
+            runs_as_batch=runs_as_comma_batch(route, body_skips_comma_batch(route, request_data)),
+        )
+        is not None
+    )
+
+
 def _local_rate_limit_fallback_target(
     target: object,
     *,
@@ -1665,6 +1697,15 @@ def _local_rate_limit_fallback_target(
     if model is None or model == original_model:
         return None
     served_model: Final = pre_call_served_model(model, user_api_key_dict, group_alias)
+    if _fallback_refuses_caller_credential_names(
+        served_model,
+        request=request,
+        request_data=request_data,
+        general_settings=general_settings,
+        llm_router=llm_router,
+        user_api_key_dict=user_api_key_dict,
+    ):
+        return None
     if not isinstance(target, Mapping):
         return model, served_model, request_data, MappingProxyType({})
     if served_model == original_model:
