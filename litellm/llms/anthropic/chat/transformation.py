@@ -1104,6 +1104,66 @@ def _tools_with_strict_forwarded(
     return [forwarded.get(str(fields.get("name")), tool) for fields, tool in zip(fields_by_tool, tools, strict=True)]
 
 
+def _claude_request_compatible_with_thinking(
+    body: Mapping[str, object],
+    model: str,
+    base_model: object,
+    drop_params: bool,
+) -> dict[str, object]:  # mutable-ok: returns the request body
+    thinking: Final = as_str_mapping(body.get("thinking"))
+    thinking_type: Final = thinking.get("type") if thinking is not None else None
+    is_claude: Final = "claude" in model.lower() or (isinstance(base_model, str) and "claude" in base_model.lower())
+    if thinking_type not in ("enabled", "adaptive") or not is_claude:
+        return dict(body)
+
+    temperature: Final = body.get("temperature")
+    top_p: Final = body.get("top_p")
+    tool_choice: Final = as_str_mapping(body.get("tool_choice"))
+    incompatible: Final = (
+        *(("temperature",) if temperature is not None and temperature != 1 else ()),
+        *(("top_p",) if isinstance(top_p, (int, float)) and top_p < 0.95 else ()),
+        *(("top_k",) if body.get("top_k") is not None else ()),
+        # Adaptive thinking accepts forced tool calls; manual extended thinking does not.
+        *(
+            ("tool_choice",)
+            if thinking_type == "enabled" and tool_choice is not None and tool_choice.get("type") in ("any", "tool")
+            else ()
+        ),
+    )
+    if not incompatible:
+        return dict(body)
+    if not drop_params:
+        names: Final = ", ".join(f"{name}={body[name]!r}" for name in incompatible)
+        raise litellm.utils.UnsupportedParamsError(
+            message=(
+                f"{model} does not support {names} when thinking is enabled. "
+                "With thinking, use temperature=1, top_p between 0.95 and 1, and no top_k. "
+                "Extended thinking supports only tool_choice='auto' or 'none'. "
+                f"{DROP_UNSUPPORTED_PARAMS_HINT}"
+            ),
+            status_code=400,
+        )
+
+    litellm.verbose_logger.warning(
+        "Dropping or adjusting parameters incompatible with thinking for model=%s: %s (drop_params=True).",
+        model,
+        ", ".join(incompatible),
+    )
+    auto_tool_choice: Final[Mapping[str, object]] = {
+        "type": "auto",
+        **(
+            {"disable_parallel_tool_use": tool_choice["disable_parallel_tool_use"]}
+            if tool_choice is not None and tool_choice.get("disable_parallel_tool_use") is not None
+            else {}
+        ),
+    }
+    return {
+        key: (dict(auto_tool_choice) if key == "tool_choice" and key in incompatible else value)
+        for key, value in body.items()
+        if key == "tool_choice" or key not in incompatible
+    }
+
+
 class AnthropicConfig(AnthropicModelInfo, BaseConfig):
     """
     Reference: https://docs.anthropic.com/claude/reference/messages_post
@@ -3320,7 +3380,12 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         admitted: Final = admitted_extra_body(extra_body, request_body, drop_params)
         if isinstance(admitted, AnthropicError):
             raise admitted
-        return {**request_body, **admitted}
+        return _claude_request_compatible_with_thinking(
+            {**request_body, **admitted},
+            model=model,
+            base_model=deployment_params.get("base_model"),
+            drop_params=drop_params,
+        )
 
     def transform_extra_body(
         self,
