@@ -1574,6 +1574,28 @@ def test_map_openai_params_upgrades_legacy_thinking_on_adaptive_only_claude(
     assert mapped.get("output_config") == expected_output_config
 
 
+
+@pytest.mark.parametrize(
+    "model, drop_params, expected_thinking",
+    [
+        ("databricks-claude-opus-5-5", True, None),
+        ("databricks-claude-haiku-5-5", True, {"type": "disabled"}),
+        ("databricks-claude-sonnet-5-5", True, {"type": "between_tools"}),
+        ("databricks-claude-opus-5-5", False, {"type": "between_tools"}),
+    ],
+    ids=["dropped_on_always_on", "disabled_on_model_that_can_stop", "kept_where_taken", "kept_without_drop_params"],
+)
+def test_map_openai_params_drops_between_tools_thinking_the_model_rejects_under_drop_params(
+    _use_local_model_cost_map, model, drop_params, expected_thinking
+):
+    mapped = DatabricksConfig().map_openai_params(
+        non_default_params={"thinking": {"type": "between_tools"}},
+        optional_params={},
+        model=model,
+        drop_params=drop_params,
+    )
+    assert mapped.get("thinking") == expected_thinking
+
 def _map_reasoning_effort(model: str, reasoning_effort: str):
     return DatabricksConfig().map_openai_params(
         non_default_params={"reasoning_effort": reasoning_effort},

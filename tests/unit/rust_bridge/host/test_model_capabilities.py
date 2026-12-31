@@ -83,7 +83,7 @@ def test_unmapped_model_keeps_sampling_params_and_no_reasoning_features() -> Non
         pytest.param("my-claude-gateway-alias", None, False, id="unlisted"),
     ],
 )
-def test_only_a_reasoning_model_is_projected_as_lacking_between_tools_thinking(
+def test_only_a_cost_map_answer_projects_a_model_as_lacking_between_tools_thinking(
     monkeypatch: pytest.MonkeyPatch, model: str, flags: dict[str, bool] | None, known_without: bool
 ) -> None:
     if flags is not None:
@@ -104,6 +104,8 @@ def test_only_a_reasoning_model_is_projected_as_lacking_between_tools_thinking(
         pytest.param("us.anthropic.claude-haiku-5-5-20261001-v1:0", "bedrock", True, id="bedrock-profile-id"),
         pytest.param("anthropic/claude-sonnet-5-5", "perplexity_orchestrator", False, id="sonnet-5-5-on-another-host"),
         pytest.param("MiniMax-M3", "minimax", False, id="non-claude-reasoning-model"),
+        pytest.param("claude-sonnet-55", "azure_ai", False, id="custom-name-with-a-two-digit-number"),
+        pytest.param("claude-haiku-5-5", "opencode", True, id="opencode-row"),
     ],
 )
 def test_only_a_cost_map_answer_marks_a_model_as_lacking_between_tools_thinking_on_each_host(
