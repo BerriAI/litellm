@@ -312,6 +312,7 @@ describe("provider_info_helpers", () => {
         Providers.GradientAI,
         Providers.HEROKU,
         Providers.Laya,
+        Providers.LAZU,
         Providers.LEMONADE,
         Providers.LLAMAFILE,
         Providers.MARITALK,
