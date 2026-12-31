@@ -2495,7 +2495,7 @@ def test_get_logging_payload_replaces_rejected_or_prompt_shaped_models_with_the_
     assert payload["model"] == expected_model
 
 
-@pytest.mark.parametrize("error_information", ["the model was rejected", 7, ["rejected"]])
+@pytest.mark.parametrize("error_information", [f"Invalid value for 'model' = {_RAW_MODEL_WITH_PROMPT}", 7, ["rejected"]])
 def test_get_logging_payload_writes_a_placeholdered_failure_row_whose_error_information_is_not_an_object(
     error_information: object,
 ):
@@ -2517,6 +2517,7 @@ def test_get_logging_payload_writes_a_placeholdered_failure_row_whose_error_info
 
     assert payload["status"] == "failure"
     assert _RAW_MODEL_WITH_PROMPT not in payload["model"]
+    assert "Patient has diabetes" not in str(payload["metadata"])
 
 
 @pytest.mark.parametrize("requested_model", [{"bad": "value"}, ["gpt-5.2"], 1])

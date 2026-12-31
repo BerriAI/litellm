@@ -222,6 +222,8 @@ def _scrub_raw_model_from_error_information(
 
 
 def _scrubbed_error_information(error_information: object, raw_model: str) -> object:
+    if isinstance(error_information, str) and raw_model:
+        return _scrub_raw_model_from_error_text(error_information, _raw_model_spellings(raw_model))
     if not isinstance(error_information, Mapping):
         return error_information
     return _scrub_raw_model_from_error_information(

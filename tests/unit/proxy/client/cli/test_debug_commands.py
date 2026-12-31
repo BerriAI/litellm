@@ -125,6 +125,17 @@ def test_report_loads_a_session_whose_failed_row_has_error_details_that_are_not_
     assert shown in result.output
 
 
+@pytest.mark.parametrize("metadata_status", [7, {"x": 1}, ["failure"]])
+@responses.activate
+def test_report_loads_a_session_whose_row_metadata_status_is_not_text(metadata_status):
+    odd_row = {**OK_ROW, "request_id": "req-odd", "metadata": {"status": metadata_status}}
+    _mock_proxy([FAILED_ROW, odd_row], {"req-failed": {}, "req-odd": {}})
+    result = CliRunner().invoke(cli, ["debug", "claude", "--session-id", SESSION, "--recent-bodies", "0"])
+
+    assert result.exit_code == 0, result.output
+    assert "turns: 2, failed: 1" in result.output
+
+
 @responses.activate
 def test_recent_bodies_fetches_latest_turns_even_when_successful():
     _mock_proxy([OK_ROW], {"req-ok": {"proxy_server_request": {"body": {"x": 1}}, "response": {"id": "msg_1"}}})
