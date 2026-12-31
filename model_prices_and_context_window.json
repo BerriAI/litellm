@@ -56803,32 +56803,6 @@
         "supports_response_schema": true,
         "supports_vision": true
     },
-    "moonshot/kimi-k3.2-flash": {
-        "cache_creation_input_token_cost": 3e-07,
-        "cache_creation_input_token_cost_above_1hr": 6e-07,
-        "cache_read_input_token_cost": 6e-09,
-        "input_cost_per_token": 3e-07,
-        "litellm_provider": "moonshot",
-        "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
-        "mode": "chat",
-        "output_cost_per_token": 1.2e-06,
-        "reasoning_effort_levels": [
-            "low",
-            "medium",
-            "high",
-            "xhigh",
-            "max"
-        ],
-        "source": "https://platform.kimi.ai/docs/pricing/chat",
-        "supports_function_calling": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_response_schema": true,
-        "supports_tool_choice": true,
-        "supports_video_input": true,
-        "supports_vision": true
-    },
     "moonshot/kimi-k3": {
         "cache_creation_input_token_cost": 3e-06,
         "cache_creation_input_token_cost_above_1hr": 6e-06,
@@ -108991,6 +108965,7 @@
         "supports_reasoning": true,
         "supports_prompt_caching": true,
         "supports_function_calling": true,
+        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/glm-5-1"
     },
     "empiriolabs/glm-5-2": {
@@ -109073,6 +109048,7 @@
         },
         "supports_prompt_caching": true,
         "supports_function_calling": true,
+        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/glm-5-3"
     },
     "empiriolabs/glm-5-3-flash": {
@@ -109094,6 +109070,7 @@
         },
         "supports_prompt_caching": true,
         "supports_function_calling": true,
+        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/glm-5-3-flash"
     },
     "empiriolabs/glm-5-4": {
@@ -109175,6 +109152,7 @@
         },
         "supports_prompt_caching": true,
         "supports_function_calling": true,
+        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/kimi-k2-7-code"
     },
     "empiriolabs/kimi-k3": {
@@ -109979,6 +109957,7 @@
             "search_context_size_high": 0.02
         },
         "supports_function_calling": true,
+        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-6-flash"
     },
     "empiriolabs/qwen3-6-flash:variant1": {
@@ -110000,6 +109979,7 @@
             "search_context_size_high": 0.01
         },
         "supports_function_calling": true,
+        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-6-flash"
     },
     "empiriolabs/qwen3-6-plus": {
@@ -110021,6 +110001,7 @@
             "search_context_size_high": 0.026
         },
         "supports_function_calling": true,
+        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-6-plus"
     },
     "empiriolabs/qwen3-6-plus:variant1": {
@@ -110042,6 +110023,7 @@
             "search_context_size_high": 0.01
         },
         "supports_function_calling": true,
+        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-6-plus"
     },
     "empiriolabs/qwen3-7-flash": {
@@ -110517,6 +110499,7 @@
         },
         "supports_prompt_caching": true,
         "supports_function_calling": true,
+        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/step-3-7-flash"
     },
     "empiriolabs/step-5": {
@@ -110567,6 +110550,7 @@
         "supports_reasoning": true,
         "supports_prompt_caching": true,
         "supports_function_calling": true,
+        "supports_response_schema": true,
         "supports_audio_input": true,
         "source": "https://empiriolabs.ai/models/stepaudio-3-chat"
     },
