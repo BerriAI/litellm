@@ -6,12 +6,14 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from itertools import chain
 from types import MappingProxyType
-from typing import Final
+from typing import Final, TypedDict
 
 import pytest
 from pydantic import TypeAdapter
+from typing_extensions import ReadOnly
 
 import litellm
+from litellm._logging import verbose_proxy_logger
 from litellm.constants import MAX_STRING_LENGTH_STDOUT_LOG
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
@@ -26,6 +28,7 @@ from litellm.proxy.management_helpers.copied_cache_read_prices import (
     catalog_row_as_of,
     copied_cache_read_prices,
     loaded_catalog_row,
+    registered_deployments,
     runtime_billed_prices,
     warn_on_copied_cache_read_prices,
 )
@@ -116,6 +119,13 @@ FIXTURE_ALIASES: Final = MappingProxyType({"acme-latest": "acme-long-context"})
 
 _LONG_CONTEXT_CACHE_READ_FIELD: Final = re.compile(r"cache_read_input_token_cost_above_\d+k_tokens")
 _RATE_PAIRS: Final = TypeAdapter(tuple[tuple[float, float | None], ...])
+
+
+class _JsonRecord(TypedDict):
+    message: ReadOnly[str]
+
+
+_JSON_RECORD: Final = TypeAdapter(_JsonRecord)
 
 
 def _fixture_row(deployment: Deployment) -> CatalogRow | None:
@@ -398,16 +408,14 @@ def _billed_by_model_id(deployment: Deployment) -> Mapping[str, object]:
     return _billed_without_cost_map_cache_rates(deployment)
 
 
-def _copied_price_warnings(caplog: pytest.LogCaptureFixture) -> tuple[str, ...]:
+def _copied_price_warnings(capsys: pytest.CaptureFixture[str]) -> tuple[str, ...]:
     return tuple(
-        record.getMessage()
-        for record in caplog.records
-        if record.name == "LiteLLM Proxy" and record.levelno == logging.WARNING
+        line for line in capsys.readouterr().out.splitlines() if line.startswith(COPIED_CACHE_READ_PRICE_LOG_PREFIX)
     )
 
 
 def test_the_warning_puts_each_copy_on_its_own_line_with_its_billing_and_ends_with_how_to_clear_it(
-    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     deployments: Final = (
         _deployment("openai/acme-long-context", SHORT_PROMPT_RATE, model_info={"id": "dep-already-short"}),
@@ -415,10 +423,9 @@ def test_the_warning_puts_each_copy_on_its_own_line_with_its_billing_and_ends_wi
         _deployment("openai/acme-short-context", EARLIER_FLAT_ONLY_RATE, model_info={"id": "dep-stale-flat"}),
         _deployment("openai/acme-two-thresholds", SHORT_PROMPT_RATE, model_info={"id": "dep-mixed"}),
     )
-    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
-        named: Final = warn_on_copied_cache_read_prices(deployments, _fixture_row, _billed_by_model_id)
+    named: Final = warn_on_copied_cache_read_prices(deployments, _fixture_row, _billed_by_model_id)
 
-    warnings: Final = _copied_price_warnings(caplog)
+    warnings: Final = _copied_price_warnings(capsys)
     assert len(named) == 4
     assert all(warning.startswith(f"{COPIED_CACHE_READ_PRICE_LOG_PREFIX} ") for warning in warnings)
     header, already_short, stale_long, stale_flat, mixed, closing = (
@@ -453,7 +460,7 @@ def test_the_warning_puts_each_copy_on_its_own_line_with_its_billing_and_ends_wi
     assert f"PATCH /model/<id>/update and the body {CLEAR_COPIED_CACHE_READ_PRICE_BODY}" in closing
 
 
-def test_every_named_model_gets_its_own_record_under_the_stdout_log_limit(caplog: pytest.LogCaptureFixture) -> None:
+def test_every_named_model_gets_its_own_record_under_the_stdout_log_limit(capsys: pytest.CaptureFixture[str]) -> None:
     deployments: Final = tuple(
         _deployment(
             "openai/acme-long-context",
@@ -463,10 +470,9 @@ def test_every_named_model_gets_its_own_record_under_the_stdout_log_limit(caplog
         )
         for index in range(20)
     )
-    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
-        named: Final = warn_on_copied_cache_read_prices(deployments, _fixture_row, _billed_without_cost_map_cache_rates)
+    named: Final = warn_on_copied_cache_read_prices(deployments, _fixture_row, _billed_without_cost_map_cache_rates)
 
-    warnings: Final = _copied_price_warnings(caplog)
+    warnings: Final = _copied_price_warnings(capsys)
     assert len(named) == len(deployments)
     assert all(
         sum(f"(id {deployment.model_info.id})" in warning for warning in warnings) == 1 for deployment in deployments
@@ -475,14 +481,51 @@ def test_every_named_model_gets_its_own_record_under_the_stdout_log_limit(caplog
     assert sum(len(warning) for warning in warnings) > MAX_STRING_LENGTH_STDOUT_LOG
 
 
-def test_nothing_is_logged_when_no_deployment_stores_a_copy(caplog: pytest.LogCaptureFixture) -> None:
-    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
-        named: Final = warn_on_copied_cache_read_prices(
-            (_deployment("openai/acme-long-context", TYPED_RATE),), _fixture_row, _billed_without_cost_map_cache_rates
-        )
+def test_nothing_is_logged_when_no_deployment_stores_a_copy(capsys: pytest.CaptureFixture[str]) -> None:
+    named: Final = warn_on_copied_cache_read_prices(
+        (_deployment("openai/acme-long-context", TYPED_RATE),), _fixture_row, _billed_without_cost_map_cache_rates
+    )
 
     assert named == ()
-    assert _copied_price_warnings(caplog) == ()
+    assert _copied_price_warnings(capsys) == ()
+
+
+@pytest.mark.parametrize("json_logs", (False, True), ids=("plain-logs", "json-logs"))
+def test_the_warning_prints_when_the_proxy_logger_only_shows_errors(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], json_logs: bool
+) -> None:
+    monkeypatch.setattr(litellm, "json_logs", json_logs)
+    previous_level: Final = verbose_proxy_logger.level
+    verbose_proxy_logger.setLevel(logging.ERROR)
+    try:
+        named: Final = warn_on_copied_cache_read_prices(
+            (_deployment("openai/acme-long-context", SHORT_PROMPT_RATE),),
+            _fixture_row,
+            _billed_without_cost_map_cache_rates,
+        )
+    finally:
+        verbose_proxy_logger.setLevel(previous_level)
+
+    lines: Final = tuple(line for line in capsys.readouterr().out.splitlines() if line.strip())
+    messages: Final = tuple(_JSON_RECORD.validate_json(line)["message"] for line in lines) if json_logs else lines
+    assert len(named) == 1
+    assert sum("(id dep-copied)" in message for message in messages) == 1
+    assert all(message.startswith(COPIED_CACHE_READ_PRICE_LOG_PREFIX) for message in messages)
+
+
+def test_a_registered_model_that_does_not_validate_is_skipped_and_the_rest_are_read() -> None:
+    registered: Final = registered_deployments(
+        (
+            {
+                "model_name": "fractional-tpm",
+                "litellm_params": {"model": "openai/acme-long-context", "tpm": "1e6"},
+                "model_info": {"id": "config-fractional-tpm"},
+            },
+            _deployment("openai/acme-long-context", SHORT_PROMPT_RATE).model_dump(),
+        )
+    )
+
+    assert tuple(deployment.model_info.id for deployment in registered) == ("dep-copied",)
 
 
 def _openai_catalog_models_with_a_long_context_cache_read_rate() -> tuple[tuple[str, float], ...]:

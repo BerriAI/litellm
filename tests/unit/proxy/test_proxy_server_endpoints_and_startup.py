@@ -1042,8 +1042,30 @@ def _openai_catalog_model_with_a_long_context_cache_read_rate() -> tuple[str, fl
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("unreadable_config_models", "unreadable_ids"),
+    (
+        pytest.param((), (), id="every-model-validates"),
+        pytest.param(
+            (
+                {
+                    "model_name": "fractional-tpm",
+                    "litellm_params": {"model": "openai/gpt-4o"},
+                    "tpm": "1e6",
+                    "model_info": {"id": "config-fractional-tpm"},
+                },
+            ),
+            ("config-fractional-tpm",),
+            id="a-config-model-with-a-top-level-tpm-that-is-not-a-whole-number",
+        ),
+    ),
+)
 async def test_startup_warns_once_about_a_db_model_storing_the_cost_map_cache_read_rate(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    unreadable_config_models: tuple[Mapping[str, object], ...],
+    unreadable_ids: tuple[str, ...],
 ) -> None:
     monkeypatch.delenv("DISABLE_PRISMA_SCHEMA_UPDATE", raising=False)
     monkeypatch.delenv("STORE_MODEL_IN_DB", raising=False)
@@ -1064,7 +1086,8 @@ async def test_startup_warns_once_about_a_db_model_storing_the_cost_map_cache_re
                         "model_name": "copied-in-config",
                         "litellm_params": copied_params,
                         "model_info": {"id": "config-copied-cache-read"},
-                    }
+                    },
+                    *unreadable_config_models,
                 ],
                 "router_settings": {"model_group_alias": {"copied-alias": "copied-in-db"}},
             }
@@ -1099,7 +1122,6 @@ async def test_startup_warns_once_about_a_db_model_storing_the_cost_map_cache_re
             patch("litellm.proxy.proxy_server.llm_router", config_router),
             patch("litellm.proxy.proxy_server.user_config_file_path", str(config_file)),
             patch("litellm.proxy.proxy_server.AsyncIOScheduler", return_value=scheduler),
-            caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"),
         ):
             await ProxyStartupEvent.initialize_scheduled_background_jobs(
                 general_settings={},
@@ -1116,11 +1138,9 @@ async def test_startup_warns_once_about_a_db_model_storing_the_cost_map_cache_re
         scheduler.shutdown(wait=False)
 
     copied_price_warnings: Final = tuple(
-        message
-        for message in (record.getMessage() for record in caplog.records)
-        if message.startswith("[copied cache read price] ")
+        line for line in capsys.readouterr().out.splitlines() if line.startswith("[copied cache read price] ")
     )
-    assert served_ids == frozenset(("config-copied-cache-read", "db-copied-cache-read"))
+    assert served_ids == frozenset(("config-copied-cache-read", "db-copied-cache-read", *unreadable_ids))
     assert sum('{"litellm_params": {"cache_read_input_token_cost": null}}' in m for m in copied_price_warnings) == 1
     assert sum("(id db-copied-cache-read)" in message for message in copied_price_warnings) == 1
     assert any("'copied-in-db' (id db-copied-cache-read)" in message for message in copied_price_warnings)

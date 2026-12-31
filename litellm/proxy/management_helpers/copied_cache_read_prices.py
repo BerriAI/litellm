@@ -6,9 +6,9 @@ from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import print_startup_warning
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.proxy.management_helpers.copied_cache_read_price_history import LISTED_SHORT_PROMPT_CACHE_READ_PRICES
@@ -298,6 +298,18 @@ def _describe(copied: CopiedCacheReadPrice) -> str:
     )
 
 
+def _deployment(model: object) -> Deployment | None:
+    try:
+        return Deployment.model_validate(model)
+    except ValidationError:
+        return None
+
+
+def registered_deployments(models: Iterable[object]) -> tuple[Deployment, ...]:
+    validated: Final = (_deployment(model) for model in models)
+    return tuple(deployment for deployment in validated if deployment is not None)
+
+
 def warn_on_copied_cache_read_prices(
     deployments: Iterable[Deployment],
     catalog_row: CatalogLookup = loaded_catalog_row,
@@ -314,5 +326,5 @@ def warn_on_copied_cache_read_prices(
         "If nobody set a listed price on purpose, clear it with PATCH /model/<id>/update and the body "
         f"{CLEAR_COPIED_CACHE_READ_PRICE_BODY}, sent with the master key or a proxy admin key.",
     ):
-        verbose_proxy_logger.warning("%s %s", COPIED_CACHE_READ_PRICE_LOG_PREFIX, line)
+        print_startup_warning(f"{COPIED_CACHE_READ_PRICE_LOG_PREFIX} {line}")
     return flagged
