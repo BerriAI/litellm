@@ -7,6 +7,7 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from functools import cache
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Protocol
 from uuid import uuid4
@@ -26,6 +27,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     is_blank_credential,
     provider_of,
     redirects_api_base,
+    redirects_outside,
 )
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
@@ -187,7 +189,7 @@ def _marking_caller_api_bases(router_config: Mapping[str, object], admin: ProxyS
     marking: Final = _CallerApiBaseMarking(
         caller_deployments=tuple(deployments),
         aliases=as_str_mapping(router_config.get("model_group_alias")) or {},
-        admin=admin,
+        admin_endpoints=cache(admin.endpoints),
     )
     defaults: Final = marking.marked_params(as_str_mapping(router_config.get("default_litellm_params")) or {})
     fallback_lists: Final = {
@@ -234,7 +236,7 @@ def _marked_fallback_targets(targets: object, mark_entry: Callable[[object], obj
 class _CallerApiBaseMarking:
     caller_deployments: tuple[object, ...]
     aliases: Mapping[str, object]
-    admin: ProxyServedEndpoints
+    admin_endpoints: Callable[[str | None], frozenset[str]]
 
     def fallback_target(self, entry: object) -> object:
         params: Final = as_str_mapping(entry)
@@ -245,7 +247,7 @@ class _CallerApiBaseMarking:
             return marked
         providers: Final = fallback_target_providers(params, self.caller_deployments, self.aliases)
         vouched: Final = bool(providers) and not any(
-            redirects_api_base(params, *self.admin.vouching(provider)) for provider in providers
+            redirects_outside(params, self.admin_endpoints(provider)) for provider in providers
         )
         return marked if vouched else {**marked, REQUEST_CHOSE_API_BASE_FIELD: True}
 
@@ -284,8 +286,8 @@ class _CallerApiBaseMarking:
     def _chose_api_base(self, params: Mapping[str, object], defaults: Mapping[str, object]) -> bool:
         if not (redirects_api_base(defaults) or redirects_api_base(params)):
             return False
-        vouching: Final = self.admin.vouching(provider_of(params))
-        return redirects_api_base(defaults, *vouching) or redirects_api_base(params, *vouching)
+        endpoints: Final = self.admin_endpoints(provider_of(params))
+        return redirects_outside(defaults, endpoints) or redirects_outside(params, endpoints)
 
 
 def _without_api_base_pins(clientside_params: object) -> object:

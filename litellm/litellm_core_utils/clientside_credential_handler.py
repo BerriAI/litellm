@@ -244,10 +244,13 @@ def _configured_endpoints(configured: Iterable[Mapping[str, object]]) -> frozens
     return frozenset(filter(None, map(_endpoint, values)))
 
 
-def redirects_api_base(request_kwargs: Mapping[str, object], *configured: Mapping[str, object]) -> bool:
-    own: Final = _configured_endpoints(configured)
+def redirects_outside(request_kwargs: Mapping[str, object], endpoints: frozenset[str]) -> bool:
     sent: Final = (request_kwargs.get(key) for key in _ENDPOINT_KEYS)
-    return any(not is_blank_credential(value) and _endpoint(value) not in own for value in sent)
+    return any(not is_blank_credential(value) and _endpoint(value) not in endpoints for value in sent)
+
+
+def redirects_api_base(request_kwargs: Mapping[str, object], *configured: Mapping[str, object]) -> bool:
+    return redirects_outside(request_kwargs, _configured_endpoints(configured))
 
 
 def provider_of(params: Mapping[str, object]) -> str | None:
@@ -343,6 +346,9 @@ class ProxyServedEndpoints:
             *vouching_litellm_params(self.deployments, provider),
             *vouching_fallback_targets(self.fallback_targets, self.deployments, provider, self.aliases),
         )
+
+    def endpoints(self, provider: str | None) -> frozenset[str]:
+        return _configured_endpoints(self.vouching(provider))
 
 
 def client_chose_api_base(litellm_params: Mapping[str, object] | None) -> bool:
