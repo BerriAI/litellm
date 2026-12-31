@@ -617,13 +617,22 @@ def leaves_caller_key_behind(
     return auth == "sigv4" or (anthropic_key and auth == "bearer")
 
 
+_JSON_STRING: Final[TypeAdapter[str]] = TypeAdapter(str)
+
+
 def _is_sap_service_key(caller_key: object) -> bool:
     """Whether the caller's key is a credential document, the shape of a SAP AI Core service key: a mapping, a JSON
     object string or one JSON-encoded again, complete or not, as SAP's own credential reader takes them. Only a SAP
-    deployment reads one; any other provider would get it whole as its bearer."""
-    return isinstance(caller_key, Mapping) or (
-        isinstance(caller_key, str) and caller_key.lstrip().startswith(("{", '"'))
-    )
+    deployment reads one; any other provider would get it whole as its bearer. A quoted opaque key is not one."""
+    if not isinstance(caller_key, str):
+        return isinstance(caller_key, Mapping)
+    text: Final = caller_key.lstrip()
+    if not text.startswith('"'):
+        return text.startswith("{")
+    try:
+        return _JSON_STRING.validate_json(text).lstrip().startswith("{")
+    except ValidationError:
+        return False
 
 
 def _resolves_its_own_openai_key(deployment: Mapping[str, object]) -> bool:

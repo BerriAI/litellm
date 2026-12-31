@@ -1727,6 +1727,25 @@ async def test_sap_embedding_fallback_onto_another_provider_does_not_send_the_ca
     assert "caller-secret" not in f"{sent.headers} {sent.content.decode()}"
 
 
+@pytest.mark.parametrize(
+    ("caller_key", "is_document"),
+    (
+        ('"sk-custom-token"', False),
+        ("sk-custom-token", False),
+        ('"unterminated', False),
+        (' {"clientid": "c"}', True),
+        ("{not json", True),
+        (json.dumps(' {"clientid": "c"}'), True),
+        ({"clientid": "c"}, True),
+        (None, False),
+    ),
+)
+def test_only_a_credential_document_counts_as_a_sap_service_key(caller_key: object, is_document: bool) -> None:
+    from litellm.router_rust.invoke.shaping import _is_sap_service_key  # pyright: ignore[reportPrivateUsage]
+
+    assert _is_sap_service_key(caller_key) is is_document
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_aws_without_env_bearers_or_endpoints")
 async def test_anthropic_fallback_after_an_aws_hop_still_sends_the_caller_key_to_anthropic(
