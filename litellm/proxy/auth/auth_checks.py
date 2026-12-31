@@ -9423,7 +9423,16 @@ async def _current_object_permission(
         parent_otel_span=caller.parent_otel_span,
         proxy_logging_obj=proxy_logging_obj,
     )
-    return loaded if current is None else current
+    if current is not None:
+        return current
+    if PrismaDBExceptionHandler.should_allow_request_on_db_unavailable():
+        return loaded
+    raise ProxyException(
+        message="Could not read the vector store grant to check vector store access",
+        type=ProxyErrorTypes.internal_server_error,
+        param="vector_store",
+        code=status.HTTP_503_SERVICE_UNAVAILABLE,
+    )
 
 
 async def _current_team_object_permission_id(caller: UserAPIKeyAuth, prisma_client: PrismaClient) -> str | None:

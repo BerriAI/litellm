@@ -1835,7 +1835,29 @@ async def test_a_team_given_its_first_grant_mid_batch_reaches_the_store_it_lists
     assert harness.router.aresponses.await_count == 2
 
 
-async def test_a_key_grant_the_database_does_not_answer_for_keeps_the_grant_the_batch_was_created_with(
+async def test_a_key_grant_the_database_does_not_answer_for_fails_the_row_instead_of_using_the_grant_from_batch_create(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    rust_auth_stores.object_permission.seed("key-permission", ConnectionError("object permission table unreachable"))
+    harness: Final = make_runner(
+        content=jsonl(row_for(CHAT_ENDPOINT, "granted-at-create", vector_store_ids=["vs_granted"])),
+        user=allowlisted_key("vs_granted"),
+    )
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
+    ):
+        _, finished = await harness.create_and_finish()
+
+    assert finished.request_counts == BatchRequestCounts(completed=0, failed=1, total=1)
+    row: Final = row_response(harness, "granted-at-create")
+    assert isinstance(row, dict)
+    assert (row["status_code"], row["body"]["error"]["type"]) == (503, "internal_server_error")
+    assert rust_auth_stores.object_permission.lookups == [("key-permission", False)] * 3
+    harness.router.acompletion.assert_not_awaited()
+
+
+async def test_a_key_grant_the_database_does_not_answer_for_keeps_the_grant_from_batch_create_when_requests_are_allowed_on_db_outages(
     rust_auth_stores: RustAuthStores,
 ) -> None:
     rust_auth_stores.object_permission.seed("key-permission", ConnectionError("object permission table unreachable"))
@@ -1849,6 +1871,7 @@ async def test_a_key_grant_the_database_does_not_answer_for_keeps_the_grant_the_
     with (
         patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
         patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
+        patch("litellm.proxy.proxy_server.general_settings", {"allow_requests_on_db_unavailable": True}),
     ):
         _, finished = await harness.create_and_finish()
 
