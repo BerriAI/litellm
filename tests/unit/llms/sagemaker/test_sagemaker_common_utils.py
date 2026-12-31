@@ -1,6 +1,7 @@
 import json
 import logging
 import struct
+import time
 import zlib
 from collections.abc import AsyncIterator, Mapping
 from typing import Final
@@ -1019,6 +1020,25 @@ def test_a_model_message_masks_key_values_in_escaped_or_unclosed_quotes_and_keep
     assert message.startswith('{"error":"grammar is not valid: \\"api_key=')
     assert "or api_key=" in message
     assert message.endswith(' in us-east-1"}')
+
+
+def test_an_echo_with_long_escape_runs_after_key_is_mapped_in_linear_time():
+    echoed_unit: Final = "key=" + "\\" * 2000 + "'" + "\\" * 4096 + "x "
+    error: Final = _masked(
+        _sagemaker_http_error(
+            424,
+            "ModelError",
+            {
+                "Message": "Received client error (422) from primary",
+                "OriginalStatusCode": 422,
+                "OriginalMessage": json.dumps({"error": "grammar is not valid: " + echoed_unit * 12}),
+            },
+        )
+    )
+    started: Final = time.perf_counter()
+    status, _ = client_error_details(error)
+    assert status == 422
+    assert time.perf_counter() - started < 1.0
 
 
 @pytest.mark.parametrize(
