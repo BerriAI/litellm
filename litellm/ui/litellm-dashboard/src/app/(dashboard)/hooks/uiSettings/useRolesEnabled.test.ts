@@ -25,7 +25,7 @@ describe("useRolesEnabled", () => {
   const render = () => renderHook(() => ({ enabled: useRolesEnabled(), query: useUISettings() }), { wrapper }).result;
 
   it("is off while the settings load and on once the proxy says so", async () => {
-    vi.mocked(getUiSettings).mockResolvedValue({ enable_roles: true });
+    vi.mocked(getUiSettings).mockResolvedValue({ enable_custom_roles: true });
     const result = render();
     expect(result.current.enabled).toBe(false);
     await waitFor(() => expect(result.current.enabled).toBe(true));
@@ -46,7 +46,9 @@ describe("useRolesEnabled", () => {
   });
 
   it("turns off when a refresh fails after the flag was on", async () => {
-    vi.mocked(getUiSettings).mockResolvedValueOnce({ enable_roles: true }).mockRejectedValue(new Error("unavailable"));
+    vi.mocked(getUiSettings)
+      .mockResolvedValueOnce({ enable_custom_roles: true })
+      .mockRejectedValue(new Error("unavailable"));
     const result = render();
     await waitFor(() => expect(result.current.enabled).toBe(true));
     await result.current.query.refetch();
