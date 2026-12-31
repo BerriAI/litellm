@@ -5569,7 +5569,7 @@ async def test_a_saved_open_pass_through_at_a_config_routes_path_opens_it_only_w
         initialize_pass_through_endpoints,
     )
 
-    config_route: Final = {"id": "config-route", "path": "/team/models", "target": "https://config.example", "auth": True}
+    config_route: Final = {"id": "config-route", "path": "/team/models", "target": "https://config.example"}
     stored: Final = SimpleNamespace(
         param_name="general_settings",
         param_value={
