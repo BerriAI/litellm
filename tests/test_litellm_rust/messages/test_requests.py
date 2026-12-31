@@ -237,6 +237,33 @@ async def test_the_fit_setting_fits_a_client_thinking_budget_under_the_clamped_m
     assert "fit_thinking_budget_to_max_tokens" not in body
 
 
+@pytest.mark.parametrize(
+    "fit_setting",
+    [
+        pytest.param("nonsense", id="text"),
+        pytest.param(5, id="number"),
+        pytest.param([], id="list"),
+        pytest.param("", id="empty"),
+        pytest.param("x" * 5_000, id="long-text"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_malformed_fit_setting_reads_as_off(server: RecordingServer, fit_setting: object) -> None:
+    await litellm.anthropic_messages(
+        max_tokens=1_500,
+        messages=list(MESSAGES),
+        model="anthropic/claude-test",
+        thinking={"type": "enabled", "budget_tokens": 8_000},
+        api_key="test-key",
+        api_base=server.base_url,
+        fit_thinking_budget_to_max_tokens=fit_setting,
+    )
+
+    body, _ = sent(server)
+    assert body["thinking"] == {"type": "enabled", "budget_tokens": 8_000}
+    assert "fit_thinking_budget_to_max_tokens" not in body
+
+
 @pytest.mark.asyncio
 async def test_the_secret_behind_an_admin_oidc_env_api_key_reaches_the_provider(
     server: RecordingServer, monkeypatch: pytest.MonkeyPatch
