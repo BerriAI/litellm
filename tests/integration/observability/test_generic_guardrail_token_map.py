@@ -65,6 +65,7 @@ LEGACY_FUNCTIONS_MODEL: Final = "token-map-legacy-functions"
 JSON_MODEL: Final = "token-map-json"
 PERMISSIVE_POLICY_MODEL: Final = "token-map-permissive-policy"
 RESPONSES_JSON_MODEL: Final = "token-map-responses-json"
+RESPONSES_SCHEMA_MODEL: Final = "token-map-responses-schema"
 RESPONSES_EXTRA_JSON: Final = "token-map-responses-extra-json"
 RESPONSES_EXTRA_TEXT: Final = "token-map-responses-extra-text"
 BACKGROUND_REPLY: Final = "respond with a background run"
@@ -298,7 +299,7 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
         placeholders: Final = list(dict.fromkeys(_PLACEHOLDERS.findall(sent)))
         if request.target == "/v1/responses" and "use the selected output format" in sent:
             selected: Final = object_value(object_value(body["text"])["format"])["type"]
-            output: Final = json.dumps({"recipients": placeholders}) if selected == "json_object" else placeholders[0]
+            output: Final = json.dumps({"recipients": placeholders}) if selected in ("json_object", "json_schema") else placeholders[0]
             return responses_backend("formatted", stream=body.get("stream") is True, text=output)(request)
         if request.target == "/v1/responses" and "keep the declared field names" in sent:
             fields: Final[dict[str, JsonValue]] = {"42": "first", NAME: "second", "value": "42"}
@@ -514,6 +515,14 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         _model(JSON_MODEL, provider.url, response_format={"type": "json_object"}),
                         _model(PERMISSIVE_POLICY_MODEL, provider.url),
                         _model(RESPONSES_JSON_MODEL, provider.url, text={"format": {"type": "json_object"}}),
+                        _model(
+                            RESPONSES_SCHEMA_MODEL,
+                            provider.url,
+                            text_format={
+                                "type": "json_schema",
+                                "json_schema": {"name": "recipients", "schema": {"type": "object"}, "strict": True},
+                            },
+                        ),
                         _model(
                             RESPONSES_EXTRA_JSON, provider.url, extra_body={"text": {"format": {"type": "json_object"}}}
                         ),
@@ -1363,7 +1372,7 @@ def test_numeric_aliases_in_responses_json_preserve_numeric_values(rig: Rig, str
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
-@pytest.mark.parametrize("model", [RESPONSES_JSON_MODEL, RESPONSES_EXTRA_JSON, RESPONSES_EXTRA_TEXT])
+@pytest.mark.parametrize("model", [RESPONSES_JSON_MODEL, RESPONSES_EXTRA_JSON, RESPONSES_EXTRA_TEXT, RESPONSES_SCHEMA_MODEL])
 def test_cached_responses_preserve_the_deployments_json_format(rig: Rig, stream: bool, model: str) -> None:
     marker: Final = _marker()
     request: Final = {

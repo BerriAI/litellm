@@ -36,7 +36,13 @@ def requests_json_text(request: Mapping[str, object], logging_obj: object = None
     extra: Final = as_str_mapping(request.get("extra_body"))
     if extra is not None and "text" in extra:
         return asks_for_a_json_reply({}, None, request_text=extra["text"])
-    return asks_for_a_json_reply(request, logging_obj, request_text=request.get("text"))
+    text: Final = request.get("text")
+    schema: Final = request.get("text_format")
+    if text is None and schema is not None:
+        if isinstance(schema, type) and issubclass(schema, BaseModel):
+            return True
+        return asks_for_a_json_reply(request, logging_obj, request_text={"format": schema})
+    return asks_for_a_json_reply(request, logging_obj, request_text=text)
 
 
 def rejects_responses_token_map(request: Mapping[str, object]) -> bool:
