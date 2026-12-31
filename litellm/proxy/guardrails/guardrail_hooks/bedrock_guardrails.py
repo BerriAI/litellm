@@ -1316,6 +1316,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
                 event_type=event_type,
                 start_time=start_time,
                 completed_chunk_usages=completed_chunk_usages,
+                allow_chunking=allow_chunking,
             )
             return (
                 BedrockContentChunkResult(
@@ -1406,6 +1407,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         event_type: GuardrailEventHooks,
         start_time: "datetime",
         completed_chunk_usages: list[BedrockGuardrailUsage],  # mutable-ok: passed through to the single-call layer
+        allow_chunking: bool,
     ) -> BedrockGuardrailResponse:
         """Post one ApplyGuardrail call for `content`, retrying with exponential
         backoff on AWS ThrottlingException (HTTP 429).
@@ -1421,6 +1423,10 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         oversized content can never succeed. Retrying it would burn every backoff
         sleep and every (billed) attempt before the caller's bisection gets a
         chance to split the content, at every level of the recursion.
+
+        A text-units-per-second throttle on content over the chunk budget skips
+        the retry the same way, but only when the caller may split it
+        (`allow_chunking`). Content that cannot be split keeps every retry.
         """
         for attempt in range(_BEDROCK_APPLY_GUARDRAIL_MAX_THROTTLE_RETRIES + 1):
             try:
@@ -1438,7 +1444,8 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             except HTTPException as exc:
                 if (
                     exc.status_code != 429
-                    or self._needs_smaller_pieces(exc.detail, content)
+                    or self._is_input_too_large_error(exc.detail)
+                    or (allow_chunking and self._needs_smaller_pieces(exc.detail, content))
                     or attempt >= _BEDROCK_APPLY_GUARDRAIL_MAX_THROTTLE_RETRIES
                 ):
                     raise
