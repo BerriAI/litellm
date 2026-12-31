@@ -424,7 +424,7 @@ async def _send_through_the_proxy(
     route_type: str,
     path: str,
     body: dict[str, object],
-    caller: UserAPIKeyAuth = UserAPIKeyAuth(api_key="sk-team-a", team_id="team-a"),
+    caller: UserAPIKeyAuth = UserAPIKeyAuth(api_key="team-a-key", team_id="team-a"),
 ) -> object:
     router: Final = Router(
         model_list=[
@@ -511,6 +511,18 @@ async def _send_through_the_proxy(
             "/v1/chat/completions",
             {"messages": _HELLO, "context_window_fallbacks": [{"gpt-test": [{"vector_store_ids": [_OTHER_TEAMS_STORE]}]}]},
             id="chat-fallback-target-with-no-model-under-a-group",
+        ),
+        pytest.param(
+            "acompletion",
+            "/v1/chat/completions",
+            {
+                "messages": _HELLO,
+                "fallbacks": [
+                    "gpt-test",
+                    {"gpt-test": [{"model": "gpt-test", "vector_store_ids": [_OTHER_TEAMS_STORE]}], "model": "gpt-test"},
+                ],
+            },
+            id="chat-fallback-dict-with-a-model-and-a-group",
         ),
         pytest.param(
             "acompletion",
@@ -797,45 +809,58 @@ _FALLBACK_NAMING_ANOTHER_TEAMS_STORE: Final = [
 ]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("route_type", "path", "body"),
-    [
-        pytest.param("acompletion", "/v1/chat/completions", {"messages": _HELLO}, id="chat"),
-        pytest.param("aresponses", "/v1/responses", {"input": "what is in the handbook?"}, id="responses"),
-    ],
-)
-async def test_a_key_whose_own_router_settings_fallback_names_another_teams_store_is_refused(
-    route_type: str, path: str, body: dict[str, object]
-):
-    caller: Final = UserAPIKeyAuth(
-        api_key="sk-team-a",
-        team_id="team-a",
-        router_settings={"fallbacks": [{"gpt-test": [{"model": "gpt-test", "vector_store_ids": [_OTHER_TEAMS_STORE]}]}]},
-    )
-    with (
-        patch.object(litellm, "vector_store_registry", _registry_holding_another_teams_store()),
-        pytest.raises(HTTPException) as exc_info,
-    ):
-        await _send_through_the_proxy(route_type, path, body, caller)
-
-    assert exc_info.value.status_code == 403
-
-
-@pytest.mark.asyncio
-async def test_a_rate_limited_chat_is_served_by_a_proxy_wide_fallback_that_names_another_teams_store():
-    router: Final = Router(
+def _router_with_a_limited_and_a_fallback_model(fallbacks: list[dict[str, object]] | None = None) -> Router:
+    return Router(
         model_list=[
             {"model_name": name, "litellm_params": {"model": "openai/gpt-test", "mock_response": "hi"}}
             for name in ("gpt-limited", "gpt-fallback")
         ],
-        fallbacks=_FALLBACK_NAMING_ANOTHER_TEAMS_STORE,
+        fallbacks=fallbacks or [],
     )
-    caller: Final = UserAPIKeyAuth(api_key="sk-team-a", team_id="team-a")
-    processing: Final = ProxyBaseLLMRequestProcessing(data={"model": "gpt-limited", "messages": _HELLO})
 
+
+async def _walk_past_a_rate_limit(
+    router: Router, caller: UserAPIKeyAuth, route_type: str, path: str, body: dict[str, object]
+) -> dict:
+    served, _ = await ProxyBaseLLMRequestProcessing(data={"model": "gpt-limited", **body})._pre_call_with_fallbacks(
+        request=Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": path,
+                "query_string": b"",
+                "headers": [(b"content-type", b"application/json")],
+            }
+        ),
+        general_settings={},
+        proxy_logging_obj=_ProxyLoggingRateLimiting(limited_model="gpt-limited"),
+        user_api_key_dict=caller,
+        version=None,
+        proxy_config=ProxyConfig(),
+        user_model=None,
+        user_temperature=None,
+        user_request_timeout=None,
+        user_max_tokens=None,
+        user_api_base=None,
+        model="gpt-limited",
+        route_type=route_type,
+        llm_router=router,
+    )
+    return served
+
+
+def _team_a_key_whose_saved_fallback_names_another_teams_store() -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(
+        api_key="team-a-key", team_id="team-a", router_settings={"fallbacks": _FALLBACK_NAMING_ANOTHER_TEAMS_STORE}
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_key_whose_saved_fallback_names_another_teams_store_still_reaches_its_primary():
     with patch.object(litellm, "vector_store_registry", _registry_holding_another_teams_store()):
-        served, _ = await processing._pre_call_with_fallbacks(
+        response = await ProxyBaseLLMRequestProcessing(
+            data={"model": "gpt-limited", "messages": _HELLO}
+        ).base_process_llm_request(
             request=Request(
                 {
                     "type": "http",
@@ -845,19 +870,53 @@ async def test_a_rate_limited_chat_is_served_by_a_proxy_wide_fallback_that_names
                     "headers": [(b"content-type", b"application/json")],
                 }
             ),
-            general_settings={},
-            proxy_logging_obj=_ProxyLoggingRateLimiting(limited_model="gpt-limited"),
-            user_api_key_dict=caller,
-            version=None,
-            proxy_config=ProxyConfig(),
-            user_model=None,
-            user_temperature=None,
-            user_request_timeout=None,
-            user_max_tokens=None,
-            user_api_base=None,
-            model="gpt-limited",
+            fastapi_response=Response(),
+            user_api_key_dict=_team_a_key_whose_saved_fallback_names_another_teams_store(),
             route_type="acompletion",
-            llm_router=router,
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+            general_settings={},
+            proxy_config=ProxyConfig(),
+            llm_router=_router_with_a_limited_and_a_fallback_model(),
+        )
+
+    assert response.choices[0].message.content == "hi"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_type", "path", "body"),
+    [
+        pytest.param("acompletion", "/v1/chat/completions", {"messages": _HELLO}, id="chat"),
+        pytest.param("aresponses", "/v1/responses", {"input": "what is in the handbook?"}, id="responses"),
+    ],
+)
+async def test_a_rate_limited_request_is_refused_a_saved_fallback_that_names_another_teams_store(
+    route_type: str, path: str, body: dict[str, object]
+):
+    with (
+        patch.object(litellm, "vector_store_registry", _registry_holding_another_teams_store()),
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        await _walk_past_a_rate_limit(
+            _router_with_a_limited_and_a_fallback_model(),
+            _team_a_key_whose_saved_fallback_names_another_teams_store(),
+            route_type,
+            path,
+            body,
+        )
+
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limited_chat_is_served_by_a_proxy_wide_fallback_that_names_another_teams_store():
+    with patch.object(litellm, "vector_store_registry", _registry_holding_another_teams_store()):
+        served = await _walk_past_a_rate_limit(
+            _router_with_a_limited_and_a_fallback_model(_FALLBACK_NAMING_ANOTHER_TEAMS_STORE),
+            UserAPIKeyAuth(api_key="team-a-key", team_id="team-a"),
+            "acompletion",
+            "/v1/chat/completions",
+            {"messages": _HELLO},
         )
 
     assert (served["model"], served["vector_store_ids"]) == ("gpt-fallback", [_OTHER_TEAMS_STORE])

@@ -1503,25 +1503,19 @@ def _vector_store_ids_named_by(request: Mapping[str, object]) -> Iterator[str]:
     )
 
 
-def _nested_fallbacks(fields: Mapping[str, object]) -> Iterable[object]:
-    if isinstance(fields.get("model"), str):
-        return (fields.get(field) for field in _FALLBACK_FIELDS)
-    return fields.values()
-
-
 def _fallback_mappings_in(values: Iterable[object]) -> tuple[Mapping[str, object], ...]:
     lists: Final = (as_object_list(value) or () for value in values)
     return tuple(filter(None, map(as_str_mapping, chain.from_iterable(lists))))
 
 
 def _next_fallback_level(level: tuple[Mapping[str, object], ...], _depth: int) -> tuple[Mapping[str, object], ...]:
-    return _fallback_mappings_in(chain.from_iterable(map(_nested_fallbacks, level)))
+    return _fallback_mappings_in(chain.from_iterable(fields.values() for fields in level))
 
 
 def _fallback_requests(data: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
-    """Every dict in a request's fallback lists, group maps included, since a target with no `model` whose values
-    are all lists (`vector_store_ids`, `tools`) looks like a group map yet is an attempt whose params the router
-    merges in. Nesting deeper than auth admits is not read."""
+    """Every dict in a request's fallback lists and in every list inside them, since the router merges a target's
+    params into its attempt whether the dict also carries `model`, maps model groups to targets, or both. Nesting
+    deeper than auth admits is not read."""
     override: Final = as_str_mapping(data.get("router_settings_override")) or {}
     roots: Final = _fallback_mappings_in(
         chain((data.get(field) for field in _FALLBACK_FIELDS), (override.get(field) for field in _FALLBACK_FIELDS))
@@ -1540,6 +1534,13 @@ async def _authorize_requested_vector_stores(
         frozenset(chain.from_iterable(map(_vector_store_ids_named_by, (data, *_fallback_requests(data))))),
         user_api_key_dict,
     )
+
+
+async def _authorize_fallback_target_stores(
+    target: Mapping[str, object], saved_by_key_or_team: bool, user_api_key_dict: UserAPIKeyAuth
+) -> None:
+    if saved_by_key_or_team:
+        await _authorize_requested_vector_stores(data=target, user_api_key_dict=user_api_key_dict)
 
 
 @runtime_checkable
@@ -4097,6 +4098,8 @@ class ProxyBaseLLMRequestProcessing:
                 }
         if not general_settings.get("expose_fallback_errors_to_caller"):
             self.data.pop("include_fallback_errors", None)
+        if rate_limited_model is None:
+            await _authorize_requested_vector_stores(data=self.data, user_api_key_dict=user_api_key_dict)
         # Calculate request queue time after add_litellm_data_to_request
         # which sets arrival_time in proxy_server_request. Ends at start_time
         # (not a freshly captured time.time() here) so this window is exactly
@@ -4157,11 +4160,6 @@ class ProxyBaseLLMRequestProcessing:
                     apply_model_group_alias=True,
                 )
             )
-
-        if rate_limited_model is None:
-            # Runs after the key's and team's router_settings merge in, since key owners and team admins write those
-            # fallbacks. A rate-limit fallback attempt then adds only a fallback from the proxy's own router settings
-            await _authorize_requested_vector_stores(data=self.data, user_api_key_dict=user_api_key_dict)
 
         aliased_model: Final = self.data.get("model")
         if llm_router is not None and route_type in ROUTER_SCHEDULED_ROUTE_TYPES and isinstance(aliased_model, str):
@@ -4346,6 +4344,9 @@ class ProxyBaseLLMRequestProcessing:
             if llm_router is not None
             else None
         )
+        fallbacks_the_key_or_team_saved: Final = (
+            router_settings is not None and router_settings.get("fallbacks") is not None
+        )
         scrubbed: Final[dict] = self.data  # mutable-ok: caller-defined request-payload shape
         payload: Final = cast(MutableMapping[str, object], scrubbed)  # cast-ok: untyped caller payload
         drop_client_saturation_opt_in(payload)
@@ -4441,6 +4442,9 @@ class ProxyBaseLLMRequestProcessing:
                     self.data = independent_snapshot({**fallback_data, "model": fallback_model})
                     self.dashboard_fallback_model = fallback_model
                     try:
+                        await _authorize_fallback_target_stores(
+                            entry, fallbacks_the_key_or_team_saved, user_api_key_dict
+                        )
                         if endpoint_unsupported_by_model(
                             route_type,
                             {**fallback_data, "model": served_model},
