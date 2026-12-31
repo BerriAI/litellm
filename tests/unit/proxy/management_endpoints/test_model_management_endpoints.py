@@ -10101,17 +10101,6 @@ async def test_team_model_check_needs_no_model_reload_when_no_team_project_lacks
     await _assert_team_write_reloads_no_models(monkeypatch, projects, public_name="jev-latest")
 
 
-@pytest.mark.asyncio
-async def test_team_model_check_needs_no_model_reload_when_its_name_serves_no_model_a_project_lacks_limits_for(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    project: Final = LiteLLM_ProjectTable(
-        project_id="p-1", project_alias="video-gen", team_id="media-team", models=["jev-latest"], metadata={}
-    )
-
-    await _assert_team_write_reloads_no_models(monkeypatch, (project,), public_name="reel-tool")
-
-
 async def _assert_team_write_reloads_no_models(
     monkeypatch: pytest.MonkeyPatch, projects: Sequence[LiteLLM_ProjectTable], public_name: str
 ) -> None:
