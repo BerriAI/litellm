@@ -167,6 +167,67 @@ describe("Artifacts page", () => {
     );
   });
 
+  it("lets an admin change only the maximum artifacts per user", async () => {
+    const user = userEvent.setup();
+    useAuthorizedMock.mockReturnValue({ userId: "admin", userRole: "Admin", accessToken: "test" });
+    const listing = {
+      artifacts: [],
+      has_more: false,
+      managed_viewer_fields: [],
+      viewer_policy: { allowed_link_domains: [], allowed_image_domains: [], allowed_data_origins: [] },
+      artifact_capacity: { max_artifacts_per_user: 200, managed_by_config: false },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (request: Request) => (request.method === "GET" ? json(listing) : respond(request))),
+    );
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Artifact settings" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const capacity = dialog.getByRole("spinbutton", { name: "Maximum artifacts per user" });
+    const save = dialog.getByRole("button", { name: "Save changes" });
+    expect(capacity).toHaveValue(200);
+    fireEvent.change(capacity, { target: { value: "0" } });
+    expect(save).toBeDisabled();
+    fireEvent.change(capacity, { target: { value: "500" } });
+    await user.click(save);
+    await waitFor(() =>
+      expect(requests("PATCH")).toEqual([
+        { method: "PATCH", path: "/update/ui_settings", body: { artifact_max_per_user: 500 } },
+      ]),
+    );
+  });
+
+  it.each([
+    { value: { max_artifacts_per_user: 12, managed_by_config: true }, display: true },
+    { value: undefined, display: false },
+  ])("handles an artifact cap that cannot be edited ($display)", async ({ value, display }) => {
+    const user = userEvent.setup();
+    useAuthorizedMock.mockReturnValue({ userId: "admin", userRole: "Admin", accessToken: "test" });
+    const listing = {
+      artifacts: [],
+      has_more: false,
+      managed_viewer_fields: [],
+      viewer_policy: { allowed_link_domains: [], allowed_image_domains: [], allowed_data_origins: [] },
+      artifact_capacity: value,
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (request: Request) => (request.method === "GET" ? json(listing) : respond(request))),
+    );
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Artifact settings" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const capacity = dialog.queryByRole("spinbutton", { name: "Maximum artifacts per user" });
+    if (display) {
+      expect(capacity).toBeDisabled();
+      expect(capacity).toHaveValue(12);
+      expect(dialog.getByText("Managed by config")).toBeInTheDocument();
+    } else {
+      expect(capacity).not.toBeInTheDocument();
+    }
+  });
+
   it("saves settings once when Save changes is clicked again right after the first click", async () => {
     const user = userEvent.setup();
     const listing = {

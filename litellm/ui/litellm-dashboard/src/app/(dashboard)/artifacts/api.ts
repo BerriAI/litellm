@@ -55,7 +55,16 @@ export const deleteArtifact = async (artifactId: string): Promise<void> => {
 
 export type ArtifactDomains = components["schemas"]["ArtifactDomains"];
 
-export async function saveArtifactDomains(changes: Partial<ArtifactDomains>) {
-  const body = Object.fromEntries(Object.entries(changes).map(([field, domains]) => [`artifact_${field}`, domains]));
+export async function saveArtifactSettings({
+  changes,
+  capacity,
+}: {
+  changes: Partial<ArtifactDomains>;
+  capacity?: number;
+}) {
+  const body = {
+    ...Object.fromEntries(Object.entries(changes).map(([field, domains]) => [`artifact_${field}`, domains])),
+    ...(capacity === undefined ? {} : { artifact_max_per_user: capacity }),
+  };
   await fetchClient.PATCH("/update/ui_settings", { body });
 }

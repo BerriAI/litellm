@@ -15,14 +15,22 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { toast } from "@/lib/toast";
-import { type ArtifactDomains, type ArtifactListResponse, saveArtifactDomains } from "../api";
+import { type ArtifactDomains, type ArtifactListResponse, saveArtifactSettings } from "../api";
 import { domainFields, parseDomains, toArtifactSettingsForm, toChangedDomains } from "./artifact-settings/mapper";
-import { artifactSettingsSchema, type DomainDraft, type DomainKind } from "./artifact-settings/schema";
+import {
+  type ArtifactCapacity,
+  artifactCapacitySchema,
+  artifactCapacityValue,
+  artifactSettingsSchema,
+  type DomainDraft,
+  type DomainKind,
+} from "./artifact-settings/schema";
 
 function DomainField({
   kind,
@@ -99,25 +107,36 @@ function DomainField({
 interface Props {
   policy: ArtifactDomains;
   managed: string[];
+  capacity?: ArtifactCapacity;
   onSaved: () => void;
 }
 
-function SettingsDialog({ policy, managed, onSaved, close }: Props & { close: () => void }) {
+function SettingsDialog({ policy, managed, capacity, onSaved, close }: Props & { close: () => void }) {
   const { t } = useTranslation();
   const form = useZodForm(artifactSettingsSchema, { defaultValues: toArtifactSettingsForm(policy) });
   const [links, images, data] = useWatch({ control: form.control, name: ["links", "images", "data"] });
+  const [capacityDraft, setCapacityDraft] = useState(() => capacity?.max_artifacts_per_user.toString() ?? "");
+  const parsedCapacity = artifactCapacityValue.safeParse(Number(capacityDraft));
+  const editableCapacity = capacity?.managed_by_config === false;
+  const invalidCapacity = editableCapacity && !parsedCapacity.success;
+  const changedCapacity =
+    editableCapacity && parsedCapacity.success && parsedCapacity.data !== capacity.max_artifacts_per_user
+      ? parsedCapacity.data
+      : undefined;
   const save = useMutation({
-    mutationFn: saveArtifactDomains,
+    mutationFn: saveArtifactSettings,
     onSuccess: () => {
       onSaved();
       close();
       toast.success(t("artifacts.settings.saved"));
     },
   });
-  const canSave = toChangedDomains({ links, images, data }, policy, managed) !== null;
+  const changedDomains = toChangedDomains({ links, images, data }, policy, managed);
+  const hasChanges = changedCapacity !== undefined || Object.keys(changedDomains ?? {}).length > 0;
+  const canSave = !invalidCapacity && changedDomains !== null && hasChanges;
   const submit = form.handleSubmit(async (values) => {
     const changes = toChangedDomains(values, policy, managed);
-    if (changes) await save.mutateAsync(changes).catch(noop);
+    if (canSave && changes) await save.mutateAsync({ changes, capacity: changedCapacity }).catch(noop);
   });
   return (
     <Dialog
@@ -131,6 +150,33 @@ function SettingsDialog({ policy, managed, onSaved, close }: Props & { close: ()
           <DialogTitle>{t("artifacts.settings.title")}</DialogTitle>
           <DialogDescription>{t("artifacts.settings.description")}</DialogDescription>
         </DialogHeader>
+        {capacity && (
+          <section className="grid gap-2">
+            <div className="flex items-center gap-2">
+              <Label htmlFor="artifact-capacity">{t("artifacts.settings.capacity")}</Label>
+              {capacity.managed_by_config && (
+                <span className="text-xs text-muted-foreground">{t("artifacts.settings.managed")}</span>
+              )}
+            </div>
+            <Input
+              id="artifact-capacity"
+              type="number"
+              min={1}
+              step={1}
+              value={capacityDraft}
+              onChange={(event) => setCapacityDraft(event.target.value)}
+              disabled={capacity.managed_by_config}
+              aria-invalid={invalidCapacity}
+              aria-describedby="artifact-capacity-help"
+            />
+            <p
+              id="artifact-capacity-help"
+              className={invalidCapacity ? "text-sm text-destructive" : "text-sm text-muted-foreground"}
+            >
+              {t(invalidCapacity ? "artifacts.settings.capacityInvalid" : "artifacts.settings.capacityHelp")}
+            </p>
+          </section>
+        )}
         {domainFields.map(({ kind, name }) => (
           <Controller
             key={kind}
@@ -171,6 +217,7 @@ export function ArtifactSettings({
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   if (!isAdmin || !page?.viewer_policy) return null;
+  const capacity = "artifact_capacity" in page ? artifactCapacitySchema.safeParse(page.artifact_capacity) : undefined;
   return (
     <>
       <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
@@ -181,6 +228,7 @@ export function ArtifactSettings({
         <SettingsDialog
           policy={page.viewer_policy}
           managed={page.managed_viewer_fields}
+          capacity={capacity?.data}
           onSaved={onSaved}
           close={() => setOpen(false)}
         />
