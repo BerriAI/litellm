@@ -357,13 +357,17 @@ class SlackAlerting(CustomBatchLogger):
         # return list of all values AlertType enum
         return list(AlertType)
 
-    def _configured_url_behind_mask(self, litellm_params: object, api_base: str | None) -> str | None:
-        deployment_id: Final = _masked_deployment_id(litellm_params, api_base)
-        if deployment_id is None:
+    def _configured_url_behind_mask(
+        self, litellm_params: object, api_base: str | None, sent_api_base: str | None
+    ) -> str | None:
+        if api_base is None or "://*****@" not in api_base:
             return None
-        deployment: Final = self.llm_router.registry().deployment(deployment_id) if self.llm_router else None
+        deployment_id: Final = _masked_deployment_id(litellm_params, api_base)
+        deployment: Final = (
+            self.llm_router.registry().deployment(deployment_id) if self.llm_router and deployment_id else None
+        )
         if deployment is None:
-            return deployment_id
+            return sent_api_base or deployment_id
         base_url: Final = (as_str_mapping(deployment.litellm_params.model_extra) or {}).get("base_url")
         return deployment.litellm_params.api_base or (base_url if isinstance(base_url, str) else deployment_id)
 
@@ -380,7 +384,10 @@ class SlackAlerting(CustomBatchLogger):
             litellm_params: Final = kwargs.get("litellm_params", {})
             model: Final = str(kwargs.get("model") or "")
             api_base: Final = litellm.get_api_base(model=model, optional_params=litellm_params)
-            digest_group: Final = self._configured_url_behind_mask(litellm_params, api_base)
+            sent_api_base: Final = (as_str_mapping(kwargs.get("additional_args")) or {}).get("api_base")
+            digest_group: Final = self._configured_url_behind_mask(
+                litellm_params, api_base, sent_api_base if isinstance(sent_api_base, str) else None
+            )
             messages = kwargs.get("messages", None)
             # if messages does not exist fallback to "input"
             if messages is None:

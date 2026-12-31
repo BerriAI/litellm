@@ -84,6 +84,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     StandardLoggingPayloadSetup,
     _extract_response_obj_and_hidden_params,
     _get_status_fields,
+    _hidden_params_for_callbacks,
     get_standard_logging_object_payload,
     mask_api_base_credentials,
     set_callbacks,
@@ -979,6 +980,49 @@ _OPENAI_STREAM: Final = (
     b'"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}\n\n'
     b"data: [DONE]\n\n"
 )
+
+
+def test_callback_hidden_params_for_a_url_without_credentials_show_headers_written_after_logging_starts() -> None:
+    hidden_params: Final[dict[str, object]] = {"api_base": "https://host.test/v1"}
+
+    shown: Final = _hidden_params_for_callbacks(hidden_params)
+    hidden_params["additional_headers"] = {"x-ratelimit-api_key-remaining-requests": 99}
+
+    assert cast(dict[str, object], shown).get("additional_headers") == {"x-ratelimit-api_key-remaining-requests": 99}
+
+
+_OPENAI_TEXT_ANSWER: Final = {
+    "id": "cmpl-userinfo",
+    "object": "text_completion",
+    "created": 1,
+    "model": "gpt-5.6",
+    "choices": [{"index": 0, "text": "ok", "finish_reason": "stop", "logprobs": None}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+
+
+@pytest.mark.asyncio
+async def test_a_text_completion_callback_gets_the_hidden_params_api_base_without_its_userinfo_password(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    recorder: Final = _LoggedCallRecorder()
+    api_base: Final = f"https://user:{_URL_PASSWORD}@host.test/v1"
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    respx_mock.post(host="host.test", path="/v1/completions").mock(
+        return_value=httpx.Response(200, json=_OPENAI_TEXT_ANSWER)
+    )
+
+    response: Final = await litellm.atext_completion(
+        model="text-completion-openai/gpt-5.6", api_base=api_base, api_key="test-key", prompt="hi"
+    )
+    logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+
+    callback_metadata: Final = cast(dict[str, dict[str, object]], logged["litellm_params"])["metadata"]
+    assert (getattr(callback_metadata["hidden_params"], "api_base", None), response._hidden_params["api_base"]) == (
+        "https://*****@host.test/v1",
+        api_base,
+    )
 
 
 @pytest.mark.asyncio

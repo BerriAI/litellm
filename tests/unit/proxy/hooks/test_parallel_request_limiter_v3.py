@@ -1765,6 +1765,44 @@ async def test_post_call_success_hook_attaches_ratelimit_headers_to_dict_respons
 
 
 @pytest.mark.asyncio
+async def test_logging_hook_gives_callbacks_the_ratelimit_headers_when_they_see_a_masked_copy_of_hidden_params():
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import RateLimitResponse, RateLimitStatus
+
+    handler = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+    get_or_create_request_stash().rate_limit_response = RateLimitResponse(
+        overall_code="OK",
+        statuses=[
+            RateLimitStatus(
+                code="OK",
+                current_limit=100,
+                limit_remaining=99,
+                rate_limit_type="requests",
+                descriptor_key="api_key",
+            )
+        ],
+    )
+    url_password = "pass" + "word-" + "x" * 8
+    response = ModelResponse()
+    response._hidden_params = {"api_base": f"https://user:{url_password}@gateway.test/v1"}
+    callback_hidden_params = {"api_base": "https://*****@gateway.test/v1"}
+
+    await handler.async_logging_hook(
+        kwargs={
+            "standard_logging_object": {"hidden_params": {}},
+            "litellm_params": {"metadata": {"hidden_params": callback_hidden_params}},
+        },
+        result=response,
+        call_type="acreate_file",
+    )
+
+    assert (
+        callback_hidden_params["api_base"],
+        callback_hidden_params["additional_headers"]["x-ratelimit-api_key-limit-requests"],
+        callback_hidden_params["additional_headers"]["x-ratelimit-api_key-remaining-requests"],
+    ) == ("https://*****@gateway.test/v1", 100, 99)
+
+
+@pytest.mark.asyncio
 async def test_post_call_success_hook_leaves_raw_provider_dict_untouched():
     from litellm.proxy.hooks.parallel_request_limiter_v3 import RateLimitResponse, RateLimitStatus
 

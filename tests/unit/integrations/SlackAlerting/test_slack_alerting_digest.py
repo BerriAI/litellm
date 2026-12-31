@@ -183,6 +183,39 @@ class TestDigestMode(unittest.IsolatedAsyncioTestCase):
             [("https://*****@gateway.test/v1", 2)],
         )
 
+    async def test_without_a_router_slow_responses_share_a_digest_only_when_they_called_the_same_credentialed_url(self):
+        url_password = "pass" + "word-" + "x" * 8
+        other_password = "pass" + "word-" + "y" * 8
+        slack_alerting = SlackAlerting(
+            alerting=["slack"],
+            alert_types=[AlertType.llm_too_slow],
+            alerting_threshold=1,
+            alert_type_config={"llm_too_slow": {"digest": True, "digest_interval": 0}},
+        )
+        slack_alerting.periodic_started = True
+        started = datetime(2026, 1, 1)
+        for deployment_id, password in (("shared-a", url_password), ("shared-b", url_password), ("twin", other_password)):
+            await slack_alerting.response_taking_too_long_callback(
+                {
+                    "model": "openai/gpt-5.6",
+                    "messages": "hi",
+                    "litellm_params": {
+                        "api_base": "https://*****@gateway.test/v1",
+                        "metadata": {"model_info": {"id": deployment_id}},
+                    },
+                    "additional_args": {"api_base": f"https://user:{password}@gateway.test/v1"},
+                },
+                None,
+                started,
+                started + timedelta(seconds=5),
+            )
+        digested = sorted((entry["api_base"], entry["count"]) for entry in slack_alerting.digest_buckets.values())
+        await slack_alerting._flush_digest_buckets()
+        texts = [item["payload"]["text"] for item in slack_alerting.log_queue]
+
+        self.assertEqual(digested, [("https://*****@gateway.test/v1", 1), ("https://*****@gateway.test/v1", 2)])
+        self.assertEqual([url_password in text or other_password in text for text in texts], [False, False])
+
     async def test_slow_responses_to_one_deployment_get_a_digest_per_called_url(self):
         router = Router(
             model_list=[

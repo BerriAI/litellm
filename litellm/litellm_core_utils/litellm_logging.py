@@ -912,11 +912,23 @@ def mask_api_base_credentials(api_base: str) -> str:
 
 
 def _hidden_params_for_callbacks(hidden_params: object) -> object:
+    from litellm.types.llms.base import HiddenParams
+
+    if isinstance(hidden_params, HiddenParams):
+        shown_api_base: Final = (
+            None if hidden_params.api_base is None else mask_api_base_credentials(hidden_params.api_base)
+        )
+        return (
+            hidden_params
+            if shown_api_base == hidden_params.api_base
+            else hidden_params.model_copy(update={"api_base": shown_api_base})
+        )
     readable: Final = as_str_mapping(hidden_params)
     api_base: Final = readable.get("api_base") if readable is not None else None
     if readable is None or not isinstance(api_base, str):
         return hidden_params
-    return {**readable, "api_base": mask_api_base_credentials(api_base)}
+    masked: Final = mask_api_base_credentials(api_base)
+    return hidden_params if masked == api_base else {**readable, "api_base": masked}
 
 
 @dataclass(frozen=True, slots=True)
