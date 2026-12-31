@@ -11,6 +11,7 @@ from collections import OrderedDict
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -78,7 +79,9 @@ from litellm.integrations.custom_logger_v2.host import enter_request_scope
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
 from litellm.litellm_core_utils.clientside_credential_handler import (
+    CALLER_AZURE_AD_TOKEN_FINGERPRINT,
     FALLBACK_ENTRY_CREDENTIALS_KWARG,
+    credential_fingerprint,
     is_blank_configurable_credential,
     is_blank_credential,
     is_whitespace_only,
@@ -108,6 +111,7 @@ from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call, redacts_no_log_request
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
+from litellm.litellm_core_utils.sensitive_data_masker import CALLER_CREDENTIAL_LOG_MASKER, mask_credentials_in_payload
 from litellm.litellm_core_utils.url_utils import (
     is_url_destination_allowed_by_host,
     provider_url_destination_candidates,
@@ -3798,6 +3802,70 @@ class LiteLLMProxyRequestSetup:
         )
 
 
+_HEADER_DICT_PARAMS: Final = frozenset({"extra_headers", "default_headers"})
+_URL_PARAMS: Final = frozenset({"api_base", "base_url"})
+_URL_SECRET_QUERY_NAMES: Final = frozenset({"sig", "signature", "code"})
+
+
+@lru_cache(maxsize=4096)
+def _is_logged_secret_name(name: str) -> bool:
+    return CALLER_CREDENTIAL_LOG_MASKER.is_sensitive_key(name)
+
+
+def _is_logged_credential_header(name: str, custom: str | None) -> bool:
+    return _is_credential_header(name) or matches_proxy_key_header(name, custom) or _is_logged_secret_name(name)
+
+
+def _logged_header_dict(headers: Mapping[str, object]) -> Mapping[str, object]:
+    custom: Final = configured_proxy_key_header()
+    redacted: Final = {
+        name: REDACTED_HEADER_VALUE if _is_logged_credential_header(name, custom) else value
+        for name, value in headers.items()
+    }
+    return headers if redacted == headers else redacted
+
+
+def _is_secret_query_name(name: str) -> bool:
+    return name.lower() in _URL_SECRET_QUERY_NAMES or _is_logged_secret_name(name)
+
+
+def _logged_url(url: str) -> str:
+    parts: Final = urlsplit(url)
+    query: Final = parse_qsl(parts.query, keep_blank_values=True)
+    if parts.username is None and not any(_is_secret_query_name(name) for name, _ in query):
+        return url
+    host: Final = parts.netloc.rsplit("@", 1)[-1]
+    netloc: Final = (
+        host
+        if parts.username is None
+        else f"{REDACTED_HEADER_VALUE}@{host}"
+        if parts.password is None
+        else f"{parts.username}:{REDACTED_HEADER_VALUE}@{host}"
+    )
+    logged_query: Final = urlencode(
+        [(name, REDACTED_HEADER_VALUE if _is_secret_query_name(name) else value) for name, value in query], safe="*"
+    )
+    return urlunsplit((parts.scheme, netloc, parts.path, logged_query, parts.fragment))
+
+
+def _logged_param(name: str, value: object, nested: bool) -> object:
+    fields: Final = as_str_mapping(value)
+    if name in _HEADER_DICT_PARAMS:
+        return value if fields is None else _logged_header_dict(fields)
+    if name == "extra_body" and not nested:
+        return value if fields is None else _with_caller_credentials_masked(fields, nested=True)
+    if name in _URL_PARAMS and isinstance(value, str):
+        return _logged_url(value)
+    if not _is_logged_secret_name(name):
+        return value
+    return (as_str_mapping(mask_credentials_in_payload({name: value}, CALLER_CREDENTIAL_LOG_MASKER)) or {}).get(name)
+
+
+def _with_caller_credentials_masked(fields: Mapping[str, object], nested: bool = False) -> Mapping[str, object]:
+    logged: Final = {name: _logged_param(name, value, nested) for name, value in fields.items()}
+    return fields if all(logged[name] is value for name, value in fields.items()) else logged
+
+
 def refresh_proxy_server_request_body_snapshot(
     data: MutableMapping[str, object],
     *,
@@ -3845,10 +3913,17 @@ def refresh_proxy_server_request_body_snapshot(
         | _CALLBACK_CREDENTIAL_KEYS
     )
     body: Final = {
-        **{k: v for k, v in without_server_streaming_classification(data).items() if k not in _body_snapshot_exclude},
+        **_with_caller_credentials_masked(
+            {k: v for k, v in without_server_streaming_classification(data).items() if k not in _body_snapshot_exclude}
+        ),
         **({"no-log": True} if is_redacted_no_log_call(data) else {}),
     }
     proxy_server_request["body"] = body
+    caller_azure_ad_token_fingerprint: Final = credential_fingerprint(data.get("azure_ad_token"))
+    if caller_azure_ad_token_fingerprint is not None:
+        proxy_server_request[CALLER_AZURE_AD_TOKEN_FINGERPRINT] = caller_azure_ad_token_fingerprint
+    elif CALLER_AZURE_AD_TOKEN_FINGERPRINT in proxy_server_request:
+        del proxy_server_request[CALLER_AZURE_AD_TOKEN_FINGERPRINT]
     blank_fields: Final = frozenset(key for key, value in body.items() if is_blank_configurable_credential(key, value))
     if blank_fields:
         proxy_server_request["body_fields"] = tuple(sorted(frozenset(body) - blank_fields))
@@ -6206,6 +6281,14 @@ def add_provider_specific_headers_to_request(
     )
 
 
+def _add_to_logged_extra_headers(data: Mapping[str, object], name: str, value: str) -> None:
+    proxy_server_request: Final = as_str_mapping(data.get("proxy_server_request")) or {}
+    body: Final = as_str_mapping(proxy_server_request.get("body")) or {}
+    logged: Final = body.get("extra_headers")
+    if isinstance(logged, dict) and name not in logged:
+        logged[name] = value
+
+
 def _add_otel_traceparent_to_data(data: dict[str, object], request: Request):
     from litellm.proxy.proxy_server import open_telemetry_logger
 
@@ -6227,3 +6310,4 @@ def _add_otel_traceparent_to_data(data: dict[str, object], request: Request):
                 extra_headers: Final[object] = data["extra_headers"]
                 if isinstance(extra_headers, dict) and "traceparent" not in extra_headers:
                     extra_headers["traceparent"] = request.headers["traceparent"]
+                    _add_to_logged_extra_headers(data, "traceparent", request.headers["traceparent"])

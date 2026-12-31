@@ -175,6 +175,18 @@ class SensitiveDataMasker:
 
 
 _default_masker: Final = SensitiveDataMasker()
+CALLER_CREDENTIAL_LOG_MASKER: Final = SensitiveDataMasker(
+    non_sensitive_overrides=frozenset(
+        (
+            *("cost", "cache", "name", "eos", "bos", "idempotency", "browser", "routing"),
+            *("type", "method", "url", "endpoint", "scope", "audience", "profile", "file"),
+        )
+    ),
+    visible_prefix=0,
+    visible_suffix=0,
+    extra_sensitive_patterns=frozenset({"apikey"}),
+    split_camel_case=True,
+)
 _error_masker: Final = SensitiveDataMasker(visible_prefix=4, visible_suffix=0)
 
 

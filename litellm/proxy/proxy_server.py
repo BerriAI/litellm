@@ -896,7 +896,9 @@ from litellm.proxy.litellm_pre_call_utils import (
     add_litellm_data_to_request,
     caller_credential_fields,
     drop_client_set_user_api_key_fields,
+    logging_safe_request_headers,
     parse_litellm_settings_drop_params,
+    refresh_proxy_server_request_body_snapshot,
     request_routing_metadata,
     request_served_model,
     sanitize_for_log,
@@ -22088,13 +22090,15 @@ async def async_queue_request(
         )
 
         # Include original request and headers in the data
+        logged_headers: Final = logging_safe_request_headers(request, general_settings_view(), user_api_key_dict)
         data["proxy_server_request"] = {
             "url": str(request.url),
             "method": request.method,
-            "headers": safe_get_request_headers(request).copy(),
-            "body": copy.copy(data),  # use copy instead of deepcopy
+            "headers": logged_headers,
+            "body": None,
             "caller_credential_fields": caller_credential_fields(data),
         }
+        refresh_proxy_server_request_body_snapshot(data)
 
         data["model"] = (
             general_settings.get("completion_model", None)  # server default
@@ -22122,7 +22126,7 @@ async def async_queue_request(
         queued_metadata.update(LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict))
         _headers: Final = safe_get_request_headers(request).copy()
         _headers.pop("authorization", None)  # do not store the original `sk-..` api key in the db
-        queued_metadata["headers"] = _headers
+        queued_metadata["headers"] = logged_headers
         queued_metadata["user_api_key_alias"] = getattr(user_api_key_dict, "key_alias", None)
         queued_metadata["user_api_key_user_id"] = user_api_key_dict.user_id
         queued_metadata["user_api_key_team_id"] = getattr(user_api_key_dict, "team_id", None)

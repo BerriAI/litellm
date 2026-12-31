@@ -114,6 +114,10 @@ from litellm.litellm_core_utils.chat_completion_agentic_loop import (
     bill_first_round_on_failure,
     maybe_run_chat_completion_agentic_loop,
 )
+from litellm.litellm_core_utils.clientside_credential_handler import (
+    CALLER_AZURE_AD_TOKEN_FINGERPRINT,
+    credential_fingerprint,
+)
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout, StreamKind
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.exception_mapping_utils import mapped_stream_exception
@@ -1945,12 +1949,15 @@ def _complete_azure(ctx: CompletionDispatchContext) -> _CompletionDispatchResult
     custom_llm_provider: Final = ctx.custom_llm_provider
     extra_headers: Final = ctx.extra_headers
     headers = ctx.headers
-    caller_azure_ad_token: Final = str_param(
-        as_str_mapping((as_str_mapping(ctx.litellm_params.get("proxy_server_request")) or {}).get("body")) or {},
-        "azure_ad_token",
-    )
+    proxy_server_request: Final = as_str_mapping(ctx.litellm_params.get("proxy_server_request")) or {}
+    caller_azure_ad_token: Final = str_param(as_str_mapping(proxy_server_request.get("body")) or {}, "azure_ad_token")
+    caller_azure_ad_token_fingerprint: Final = str_param(proxy_server_request, CALLER_AZURE_AD_TOKEN_FINGERPRINT)
+    azure_ad_token_in_use: Final = ctx.litellm_params.get("azure_ad_token")
     caller_sent_azure_ad_token: Final = (
-        caller_azure_ad_token is not None and caller_azure_ad_token == ctx.litellm_params.get("azure_ad_token")
+        caller_azure_ad_token is not None and caller_azure_ad_token == azure_ad_token_in_use
+    ) or (
+        caller_azure_ad_token_fingerprint is not None
+        and caller_azure_ad_token_fingerprint == credential_fingerprint(azure_ad_token_in_use)
     )
     litellm_params: Final = (
         {**ctx.litellm_params, "azure_ad_token": None, "azure_ad_token_provider": None}

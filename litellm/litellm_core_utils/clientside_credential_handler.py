@@ -11,7 +11,9 @@ If given, generate a unique model_id for the deployment.
 Ensures cooldowns are applied correctly.
 """
 
+import hmac
 import re
+import ssl
 from collections.abc import Mapping, MutableMapping
 from types import MappingProxyType
 from typing import Final, cast  # noqa: TID251  # narrows the untyped request dict for mutation
@@ -176,6 +178,16 @@ def without_fallback_entry_holdings(request: Mapping[str, object]) -> Mapping[st
 
 def _held_whole_or_emptied(name: str, value: object, holdings: Mapping[str, tuple[str, ...] | None]) -> bool:
     return name in holdings and (holdings[name] is None or value == {})
+
+
+CALLER_AZURE_AD_TOKEN_FINGERPRINT: Final = "caller_azure_ad_token_fingerprint"
+_CREDENTIAL_FINGERPRINT_KEY: Final = ssl.RAND_bytes(32)
+
+
+def credential_fingerprint(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    return hmac.digest(_CREDENTIAL_FINGERPRINT_KEY, value.encode(), "sha256").hex()
 
 
 def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:

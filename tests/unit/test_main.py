@@ -12868,6 +12868,78 @@ def test_completion_azure_ad_token_is_forwarded(openai_api_response):
     assert route.calls[0].request.headers["Authorization"] == "Bearer my-special-token"
 
 
+_CALLER_ENTRA_TOKEN: Final = "-".join(("caller", "entra", "token", "a1b2c3d4e5f6"))
+_DEPLOYMENT_ENTRA_TOKEN: Final = "-".join(("deployment", "entra", "token", "f6e5d4c3b2a1"))
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("token_in_use", "expected_credential"),
+    [
+        (_CALLER_ENTRA_TOKEN, _CALLER_ENTRA_TOKEN),
+        (_DEPLOYMENT_ENTRA_TOKEN, "deployment-key"),
+        (_CALLER_ENTRA_TOKEN[:4] + "x" * (len(_CALLER_ENTRA_TOKEN) - 8) + _CALLER_ENTRA_TOKEN[-4:], "deployment-key"),
+    ],
+    ids=[
+        "callers-own-token",
+        "deployment-token-after-the-callers-was-dropped",
+        "deployment-token-that-masks-like-the-callers",
+    ],
+)
+def test_azure_completion_uses_the_callers_token_from_the_masked_request_snapshot_over_the_deployment_key(
+    openai_api_response, token_in_use: str, expected_credential: str
+):
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    request: Final = {
+        "model": "gpt-6.1-sol",
+        "azure_ad_token": _CALLER_ENTRA_TOKEN,
+        "proxy_server_request": {"body": None},
+    }
+    refresh_proxy_server_request_body_snapshot(request)
+    route: Final = respx.post("https://example.openai.azure.com/openai/deployments/gpt-6.1-sol/chat/completions").mock(
+        return_value=httpx.Response(200, json=openai_api_response)
+    )
+
+    litellm.completion(
+        model="azure/gpt-6.1-sol",
+        messages=[{"role": "user", "content": "hello"}],
+        api_base="https://example.openai.azure.com",
+        api_version="2023-07-01-preview",
+        api_key="deployment-key",
+        azure_ad_token=token_in_use,
+        proxy_server_request=request["proxy_server_request"],
+    )
+
+    sent: Final = route.calls[0].request.headers
+    presented_credentials: Final = {sent.get("api-key"), sent.get("authorization", "").removeprefix("Bearer ")} - {
+        None,
+        "",
+    }
+    assert _CALLER_ENTRA_TOKEN not in json.dumps(request["proxy_server_request"])
+    assert presented_credentials == {expected_credential}
+
+
+@respx.mock
+def test_azure_completion_uses_the_callers_token_from_a_request_snapshot_built_by_hand(openai_api_response):
+    route: Final = respx.post("https://example.openai.azure.com/openai/deployments/gpt-6.1-sol/chat/completions").mock(
+        return_value=httpx.Response(200, json=openai_api_response)
+    )
+
+    litellm.completion(
+        model="azure/gpt-6.1-sol",
+        messages=[{"role": "user", "content": "hello"}],
+        api_base="https://example.openai.azure.com",
+        api_version="2023-07-01-preview",
+        api_key="deployment-key",
+        azure_ad_token=_CALLER_ENTRA_TOKEN,
+        proxy_server_request={"body": {"azure_ad_token": _CALLER_ENTRA_TOKEN}},
+    )
+
+    sent: Final = route.calls[0].request.headers
+    assert (sent.get("authorization"), sent.get("api-key")) == (f"Bearer {_CALLER_ENTRA_TOKEN}", None)
+
+
 @respx.mock
 def test_completion_azure_extra_headers_are_forwarded(openai_api_response):
     route: Final = respx.post("https://example.openai.azure.com/openai/deployments/gpt-6.1-sol/chat/completions").mock(

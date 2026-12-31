@@ -1485,6 +1485,98 @@ async def test_refreshed_body_fields_follow_a_blank_endpoint_a_hook_filled() -> 
 
 
 @pytest.mark.asyncio
+async def test_body_snapshot_masks_the_provider_credentials_a_caller_sends_but_the_request_keeps_them() -> None:
+    secrets: Final = {
+        name: "-".join(("caller", name, "0123456789abcdef"))
+        for name in ("aws_access_key_id", "aws_secret_access_key", "aws_session_token", "azure_ad_token")
+    }
+    bearer: Final = " ".join(("Bearer", "-".join(("caller", "provider", "key", "0123456789abcdef"))))
+    watsonx_key: Final = "-".join(("caller", "zen", "0123456789abcdef"))
+    sent: Final = {
+        **secrets,
+        "zen_api_key": watsonx_key,
+        "extra_headers": {"Authorization": bearer, "anthropic-beta": "context-1m", "Idempotency-Key": "request-0001"},
+        "extra_body": {"azure_ad_token": secrets["azure_ad_token"], "prompt_cache_key": "conversation-7"},
+    }
+
+    updated: Final = await _request_data_added_by_the_proxy(sent, {}, {"allow_client_side_credentials": True})
+
+    body: Final = updated["proxy_server_request"]["body"]
+    logged: Final = json.dumps(body, default=str)
+    assert [value for value in (*secrets.values(), bearer, watsonx_key) if value in logged] == []
+    assert {name: bool(body.get(name)) for name in (*secrets, "zen_api_key")} == dict.fromkeys(
+        (*secrets, "zen_api_key"), True
+    )
+    assert body["extra_headers"] == {
+        "Authorization": "***REDACTED***",
+        "anthropic-beta": "context-1m",
+        "Idempotency-Key": "request-0001",
+    }
+    assert body["extra_body"]["prompt_cache_key"] == "conversation-7"
+    assert {name: updated[name] for name in secrets} == secrets
+    assert (updated["extra_headers"]["Authorization"], updated["extra_body"]["azure_ad_token"]) == (
+        bearer,
+        secrets["azure_ad_token"],
+    )
+
+
+def test_body_snapshot_keeps_non_secret_names_and_hides_short_secrets_url_secrets_and_gateway_auth() -> None:
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    url_password: Final = "-".join(("caller", "url", "password", "0123456789"))
+    url_signature: Final = "-".join(("caller", "url", "sig", "0123456789abcdef"))
+    gateway_auth: Final = " ".join(("Bearer", "-".join(("caller", "gateway", "0123456789abcdef"))))
+    url_user_token: Final = "-".join(("caller", "url", "user", "token", "0123456789"))
+    camel_case_secret: Final = "-".join(("caller", "camel", "token", "0123456789abcdef"))
+    short_password: Final = "".join(("Summer", "2026!!"))
+    not_secret: Final = {
+        "litellm_credential_name": "prod-openai",
+        "cache_key": "conversation-cache",
+        "eos_token": "</s>",
+        "anthropic_auth_type": "oauth",
+        "token_exchange_endpoint": "https://sts.example/token",
+    }
+    sent_api_base: Final = f"https://user:{url_password}@example.com/v1?sig={url_signature}&api-version=2024-10-21"
+    data: Final = {
+        "model": "gpt-4o-mini",
+        **not_secret,
+        "azure_password": short_password,
+        "api_base": sent_api_base,
+        "extra_headers": {"Helicone-Auth": gateway_auth, "Idempotency-Key": "request-0001", "x-routing-key": "eu-1"},
+        "extra_body": {"accessToken": camel_case_secret},
+        "base_url": f"https://{url_user_token}@example.com/v1",
+        "proxy_server_request": {"body": None},
+    }
+
+    refresh_proxy_server_request_body_snapshot(data)
+
+    body: Final = data["proxy_server_request"]["body"]
+    secrets: Final = (url_password, url_signature, url_user_token, gateway_auth, camel_case_secret, short_password)
+    assert [value for value in secrets if value in json.dumps(body)] == []
+    assert body["azure_password"] == "*" * len(short_password)
+    assert {name: body[name] for name in not_secret} == not_secret
+    assert body["api_base"] == "https://user:***REDACTED***@example.com/v1?sig=***REDACTED***&api-version=2024-10-21"
+    assert body["extra_headers"] == {
+        "Helicone-Auth": "***REDACTED***",
+        "Idempotency-Key": "request-0001",
+        "x-routing-key": "eu-1",
+    }
+    assert body["base_url"] == "https://***REDACTED***@example.com/v1"
+    assert (data["azure_password"], data["api_base"]) == (short_password, sent_api_base)
+
+
+def test_body_snapshot_of_a_deeply_nested_extra_body_keeps_it_as_sent() -> None:
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    nested: Final = functools.reduce(lambda inner, _: {"extra_body": inner}, range(600), {"prompt_cache_key": "kept"})
+    data: Final = {"model": "gpt-4o-mini", "extra_body": nested, "proxy_server_request": {"body": None}}
+
+    refresh_proxy_server_request_body_snapshot(data)
+
+    assert data["proxy_server_request"]["body"]["extra_body"] is nested
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("blank", [None, ""])
 async def test_credential_fields_leave_out_a_blank_api_key(blank: str | None) -> None:
     updated: Final = await _request_data_added_by_the_proxy({"api_key": blank}, {}, {})
@@ -9002,7 +9094,11 @@ def test_traceparent_forwarding_leaves_non_object_extra_headers_for_the_endpoint
     assert data["extra_headers"] == forwarded
 
 
-@pytest.mark.parametrize("extra_headers", ({}, {"X-Kept": "yes"}), ids=("empty_object", "object"))
+@pytest.mark.parametrize(
+    "extra_headers",
+    ({}, {"X-Kept": "yes"}, {"Authorization": " ".join(("Bearer", "-".join(("caller", "key", "0123456789abcdef"))))}),
+    ids=("empty_object", "object", "credential_header"),
+)
 def test_forwarded_traceparent_shows_in_the_logged_request_body(
     extra_headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -9016,6 +9112,7 @@ def test_forwarded_traceparent_shows_in_the_logged_request_body(
         _add_otel_traceparent_to_data(data, request=_make_request_mock("/v1/decisions", {"traceparent": _TRACEPARENT}))
 
     assert data["proxy_server_request"]["body"]["extra_headers"]["traceparent"] == _TRACEPARENT
+    assert data["extra_headers"]["traceparent"] == _TRACEPARENT
 
 
 @pytest.mark.asyncio
