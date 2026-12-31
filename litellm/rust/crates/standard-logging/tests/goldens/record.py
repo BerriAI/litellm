@@ -13,7 +13,7 @@ renders the same document, after these documented normalizations:
 - Separators are compact and non-ASCII is written as is, as serde_json writes them.
 - Floats keep Python's shortest round-trip digits but take serde_json's notation (`3e-6`, not `3e-06`).
 - Values that change from run to run are masked as `MASKS` says: a cache hit's id ends in
-  `_cache_hit<time>` and the logged response's `created` is 0.
+  `_cache_hit<time>`, the logged response's `created` is 0 and `litellm_version` is `<version>`.
 - The metadata keys `get_standard_logging_metadata` copies from the request through a set
   intersection land in set-iteration order, which depends on the hash seed, so they are written in
   the order `StandardLoggingMetadata` declares them.
@@ -79,6 +79,7 @@ MASKS: Final[Mapping[tuple[str, ...], Callable[[object], object]]] = {
     ("id",): lambda value: re.sub(r"_cache_hit[0-9.]+$", "_cache_hit<time>", str(value)),
     # the logged ModelResponse stamps int(time.time()) as created, since an Anthropic body carries none
     ("response", "created"): lambda _: 0,
+    ("litellm_version",): lambda _: "<version>",
 }
 
 

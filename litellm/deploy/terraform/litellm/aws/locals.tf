@@ -97,6 +97,18 @@ locals {
     "/v1/realtime*", "/realtime*",
     "/health*", "/metrics", "/test*",
     "/v1/interactions", "/v1/interactions/*",
+    # The backend answers 404 for every gateway route, so each prefix in
+    # litellm/runtime/gateway/routes/allowlist.py needs a rule here
+    # (tests/unit/gateway/routes/test_allowlist.py checks it).
+    "/v1/skills", "/a2a/*",
+    "/v1/decisions", "/v1/decisions/*", "/decisions", "/decisions/*",
+    "/v1/systemone", "/v1/systemone/*", "/systemone", "/systemone/*", "/eu_jev/v1/systemone", "/debug/memory/summary",
+    "/v1/extraction", "/v1/extraction/*", "/extraction", "/extraction/*",
+    "/v1/video", "/v1/videos", "/videos",
+    "/v1/containers", "/containers",
+    "/v1/evals", "/v1/memory", "/interactions",
+    "/v1/live/sessions", "/v1/live/sessions/*", "/live/sessions", "/live/sessions/*",
+    "/gigachat/*", "/deepgram/*", "/fal_ai/*", "/openrouter/*", "/nvidia_nim/*", "/tinyfish/*", "/watsonx/*",
   ]
 
   # Static UI asset prefixes — handled by the UI service, not the backend
