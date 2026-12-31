@@ -79,13 +79,13 @@ describe("AgentChanges", () => {
     expect(network).not.toHaveBeenCalled();
 
     await user.click(screen.getByRole("button", { name: "Change requests" }));
-    const row = await screen.findByRole("button", { name: /Invoice reader · Edit/ });
+    const row = await screen.findByRole("button", { name: /Invoice reader.*Edit/ });
     expect(listed()).toEqual([{ status: "proposed" }]);
     await user.click(row);
 
     expect(await screen.findByRole("button", { name: "Reject" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Back to the list" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: /Invoice reader · Edit/ })).toHaveFocus());
+    await waitFor(() => expect(screen.getByRole("button", { name: /Invoice reader.*Edit/ })).toHaveFocus());
   });
 
   it("shows a member their own changes in every state and no versions", async () => {
@@ -95,11 +95,26 @@ describe("AgentChanges", () => {
 
     await user.click(screen.getByRole("button", { name: "My changes" }));
 
-    expect(await screen.findAllByRole("button", { name: /Invoice reader · Edit/ })).toHaveLength(2);
+    expect(await screen.findAllByRole("button", { name: /Invoice reader.*Edit/ })).toHaveLength(2);
     expect(listed()).toEqual([{}]);
-    expect(screen.queryByRole("button", { name: "Versions" })).not.toBeInTheDocument();
-    await user.selectOptions(screen.getByRole("combobox", { name: "Show" }), "Rejected");
+    expect(screen.queryByRole("tab", { name: "Versions" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("combobox", { name: "Show" }));
+    await user.click(await screen.findByRole("option", { name: "Rejected" }));
     await waitFor(() => expect(listed().at(-1)).toEqual({ status: "rejected" }));
+  });
+
+  it("shows a deleted agent by its ID and lets none be picked", async () => {
+    proxy([]);
+    show(true, vi.fn(), { changes: "history", historyAgent: "agent-9" });
+    const user = userEvent.setup();
+
+    const picker = await screen.findByRole("combobox", { name: "Agent" });
+    expect(picker).toHaveTextContent("agent-9");
+    await user.click(picker);
+    await user.click(await screen.findByRole("option", { name: "Pick an agent" }));
+
+    expect(picker).toHaveTextContent("Pick an agent");
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
   });
 
   it("restores an older version on top of the newest one", async () => {
@@ -109,9 +124,10 @@ describe("AgentChanges", () => {
     show(true, onDeployed, { changes: "history" });
     const user = userEvent.setup();
 
-    await user.selectOptions(screen.getByRole("combobox", { name: "Agent" }), "Invoice reader");
-    expect(await screen.findByRole("button", { name: /Version 3.*Live ·/ })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Version 2.*Was live ·/ })).toBeInTheDocument();
+    await user.click(screen.getByRole("combobox", { name: "Agent" }));
+    await user.click(await screen.findByRole("option", { name: "Invoice reader" }));
+    expect(await screen.findByRole("row", { name: /Version 3.* Live / })).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: /Version 2.*Was live/ })).toBeInTheDocument();
     await user.click(await screen.findByRole("button", { name: /Version 2/ }));
     await user.click(await screen.findByRole("button", { name: "Restore this version" }));
     expect(screen.getByRole("alertdialog")).toHaveTextContent("Version 3 stays in the history.");
@@ -152,14 +168,14 @@ describe("AgentChanges", () => {
     proxy([change("p1")]);
     show();
     const user = userEvent.setup();
-    const row = () => screen.findByRole("button", { name: /Invoice reader · Edit/ });
+    const row = () => screen.findByRole("button", { name: /Invoice reader.*Edit/ });
     await user.click(screen.getByRole("button", { name: "Change requests" }));
     await user.click(await row());
     await user.click(await screen.findByRole("button", { name: "Back to the list" }));
     await waitFor(async () => expect(await row()).toHaveFocus());
 
-    await user.click(screen.getByRole("button", { name: "Versions" }));
-    await user.click(screen.getByRole("button", { name: "Requests" }));
+    await user.click(screen.getByRole("tab", { name: "Versions" }));
+    await user.click(screen.getByRole("tab", { name: "Requests" }));
     expect(await row()).not.toHaveFocus();
 
     await user.click(await row());

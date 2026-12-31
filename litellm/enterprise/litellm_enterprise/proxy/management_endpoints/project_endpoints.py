@@ -448,7 +448,6 @@ def _raise_on_missing_project_model_quota_on_update(
     resulting_models = _models_after_update(data, existing_project)
     resulting_metadata = _metadata_after_update(data, existing_project)
     _raise_on_project_models_expanding_at_request_time(resulting_models, access_group_names)
-    _raise_on_malformed_limits(resulting_metadata)
     missing: Final = missing_project_model_quota(resulting_models, resulting_metadata, policy, route_of)
     if not missing:
         return
@@ -1082,6 +1081,7 @@ async def update_project(
 
         quota_policy: Final = _project_model_quota_policy(general_settings_view())
         if quota_policy is not None:
+            _raise_on_malformed_limits(data.metadata or {})
             quota_router: Final = (
                 await _router_for_quota_check(
                     quota_policy,

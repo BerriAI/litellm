@@ -78,6 +78,7 @@ class GeminiImageEditConfig(BaseImageEditConfig):
                 params={key: value for key, value in params.items() if key != "images"},
                 model=model,
                 supported_params=self.get_supported_openai_params(model),
+                drop_params=drop_params,
                 parse_image_config_string=True,
             ),
             **({"images": references} if references else {}),

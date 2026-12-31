@@ -411,6 +411,13 @@ class SamplingProvider:
     refused: threading.Event
     holding: queue.Queue[bytes]
 
+    def forget_earlier_samplings(self) -> None:
+        self.held.clear()
+        self.release.clear()
+        self.refused.clear()
+        with self.holding.mutex:
+            self.holding.queue.clear()
+
     def __call__(self, request: Request) -> Reply:
         if request.method == "GET":
             return Reply(body=b'{"object":"list","data":[]}')
@@ -582,6 +589,7 @@ def sampling_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[SamplingR
 
 @pytest.fixture
 def scenario(sampling_rig: SamplingRig) -> Iterator[Scenario]:
+    sampling_rig.provider.forget_earlier_samplings()
     with sampling_rig.gateway.scenario() as owned:
         yield owned
 

@@ -228,24 +228,6 @@ class CohereMessage(LiteLLMBaseModel):
     toolCalls: list[CohereToolCall] | None = None
 
 
-class CohereUserMessage(CohereMessage):
-    """User message in Cohere chat."""
-
-    role: Literal["USER"] = "USER"
-
-
-class CohereChatBotMessage(CohereMessage):
-    """Chatbot message in Cohere chat."""
-
-    role: Literal["CHATBOT"] = "CHATBOT"
-
-
-class CohereSystemMessage(CohereMessage):
-    """System message in Cohere chat."""
-
-    role: Literal["SYSTEM"] = "SYSTEM"
-
-
 class CohereToolMessage(CohereMessage):
     """Tool message in Cohere chat.
 
@@ -387,14 +369,6 @@ class CohereChatResponse(LiteLLMBaseModel):
     searchQueries: list[CohereSearchQuery] | None = None
     toolCalls: list[CohereToolCall] | None = None
     usage: CohereUsage | None = None
-
-
-class CohereChatDetails(LiteLLMBaseModel):
-    """Chat details for Cohere request."""
-
-    compartmentId: str
-    servingMode: OCIServingMode
-    chatRequest: CohereChatRequest
 
 
 class CohereChatResult(LiteLLMBaseModel):

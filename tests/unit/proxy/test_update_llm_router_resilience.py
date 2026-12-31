@@ -15,11 +15,13 @@ import time
 import zlib
 from datetime import datetime, timedelta, timezone
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Final
 
 import httpx
 import pytest
+import yaml
 from prisma.models import LiteLLM_CredentialsTable
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -494,6 +496,34 @@ class TestModelRoutesReloadForQuotaChecks:
 
         assert outcome == ModelRoutesReload(routes_current=True)
         assert sorted(router.registry().names(kind="ids")) == ["config-model", "db-kept"]
+
+    @pytest.mark.asyncio
+    async def test_reload_keeps_a_config_file_model_whose_model_info_says_db_model(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ):
+        config_file: Final = tmp_path / "config.yaml"
+        _ = config_file.write_text(
+            yaml.safe_dump(
+                {
+                    "model_list": [
+                        {
+                            "model_name": "cfg-flagged",
+                            "litellm_params": {"model": _OLD_ROUTE},
+                            "model_info": {"id": "cfg-flagged", "db_model": True},
+                        }
+                    ]
+                }
+            )
+        )
+        proxy_config: Final = ProxyConfig()
+        router, _, _ = await proxy_config.load_config(router=None, config_file_path=str(config_file))
+
+        outcome: Final = await self._reload(
+            monkeypatch, router, [_db_row("db-kept", _OLD_ROUTE)], proxy_config=proxy_config
+        )
+
+        assert outcome == ModelRoutesReload(routes_current=True)
+        assert sorted(router.registry().names(kind="ids")) == ["cfg-flagged", "db-kept"]
 
     @pytest.mark.parametrize(
         "changed_rows",

@@ -20,6 +20,7 @@ import { requiredRule } from "@/components/common_components/formRules";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { invertedSwitchControl, switchControl, tagsControl, textControl } from "./mcpFieldRules";
 import { listControl } from "./mcpFormStore";
+import { useCanEdit } from "./LockableSection";
 
 interface MCPPermissionManagementProps {
   availableAccessGroups: string[];
@@ -120,6 +121,7 @@ const MCPPermissionManagement: React.FC<MCPPermissionManagementProps> = ({
 }) => {
   const { t } = useTranslation();
   const { setValue } = useFormContext<MountedFormValues>();
+  const canShare = useCanEdit("proxy_admin");
   const isOAuth2 = mountedAuthType === AUTH_TYPE.OAUTH2;
   const isNoneAuth = mountedAuthType === AUTH_TYPE.NONE || mountedAuthType == null;
   const watchedExtraHeaders = useWatch({ name: "extra_headers" });
@@ -228,6 +230,7 @@ const MCPPermissionManagement: React.FC<MCPPermissionManagementProps> = ({
                 <Switch
                   aria-label={t("mcpServers.permissionManagement.allowAllKeys.label")}
                   {...switchControl(control)}
+                  disabled={!canShare}
                 />
               )}
             </MountedFormField>
@@ -277,6 +280,7 @@ const MCPPermissionManagement: React.FC<MCPPermissionManagementProps> = ({
                   <Switch
                     aria-label={t("mcpServers.permissionManagement.delegateAuth.label")}
                     {...switchControl(control)}
+                    disabled={!canShare}
                   />
                 )}
               </MountedFormField>
@@ -305,6 +309,7 @@ const MCPPermissionManagement: React.FC<MCPPermissionManagementProps> = ({
                   <Switch
                     aria-label={t("mcpServers.permissionManagement.oauthPassthrough.label")}
                     {...switchControl(control)}
+                    disabled={!canShare}
                   />
                 )}
               </MountedFormField>
@@ -338,6 +343,7 @@ const MCPPermissionManagement: React.FC<MCPPermissionManagementProps> = ({
                 {...tagsControl(control, t)}
                 options={availableAccessGroups.map((group) => ({ label: group, value: group }))}
                 placeholder={t("mcpServers.permissionManagement.accessGroups.placeholder")}
+                disabled={!canShare}
                 className="rounded-lg"
               />
             )}
@@ -371,6 +377,7 @@ const MCPPermissionManagement: React.FC<MCPPermissionManagementProps> = ({
                       })
                     : t("mcpServers.permissionManagement.extraHeaders.placeholder")
                 }
+                disabled={!canShare}
                 className="rounded-lg"
               />
             )}

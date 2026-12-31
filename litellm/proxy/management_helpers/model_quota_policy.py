@@ -1,5 +1,5 @@
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
@@ -257,8 +257,13 @@ def _served_deployment(deployment: Mapping[str, object], matched: re.Match[str])
     )
 
 
-def _pattern_match(regex: str, spellings: frozenset[str]) -> re.Match[str] | None:
-    return next((matched for spelling in spellings if (matched := re.match(regex, spelling)) is not None), None)
+def _pattern_matches_in_router_order(
+    pattern_router: PatternMatchRouter, model: str
+) -> Iterator[tuple[re.Match[str], Sequence[Mapping[str, object]]]]:
+    for request in (model, f"{inferred_provider(model)}/{model}"):
+        for regex, deployments in pattern_router.patterns.items():
+            if (matched := re.match(regex, request)) is not None:
+                yield matched, deployments
 
 
 def _first_pattern_deployments_without(
@@ -266,11 +271,9 @@ def _first_pattern_deployments_without(
 ) -> tuple[Mapping[str, object], ...]:
     if pattern_router is None:
         return ()
-    spellings: Final = _wildcard_spellings(frozenset((model,)))
     matches: Final = (
         (matched, _without(deployments, replaced_id))
-        for regex, deployments in pattern_router.patterns.items()
-        if (matched := _pattern_match(regex, spellings)) is not None
+        for matched, deployments in _pattern_matches_in_router_order(pattern_router, model)
     )
     first: Final = next(((matched, kept) for matched, kept in matches if kept), None)
     if first is None:
@@ -294,12 +297,6 @@ def _routed_deployments_without(
 
 def _routable_name(llm_router: "Router | None", model: str) -> str:
     return model if llm_router is None else llm_router.registry().resolve(model)
-
-
-def _wildcard_spellings(served: frozenset[str]) -> frozenset[str]:
-    return served | frozenset(
-        f"{provider}/{model}" for model in served if (provider := inferred_provider(model)) is not None
-    )
 
 
 def _patterns_tried_before(patterns: Sequence[str], regex: str) -> Sequence[str]:

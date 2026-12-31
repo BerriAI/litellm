@@ -685,6 +685,36 @@ def test_project_quota_check_rejects_a_per_model_limit_that_is_not_an_object(mal
     assert "model_rpm_limit must map each model name to its limit" in str(error.value.detail)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sent", "refused"),
+    [
+        pytest.param({"description": "renamed"}, False, id="a description-only edit"),
+        pytest.param({"model_rpm_limit": {"ex-m": 5}}, False, id="an edit that sends only the other limit"),
+        pytest.param({"model_tpm_limit": "10"}, True, id="an edit that sends a string limit"),
+    ],
+)
+@pytest.mark.parametrize("stored", [0, [], "", False], ids=["stored zero", "stored list", "stored empty", "stored false"])
+async def test_project_update_is_refused_only_for_a_limit_that_is_not_an_object_it_sends(
+    monkeypatch: pytest.MonkeyPatch, stored: object, sent: dict[str, object], refused: bool
+) -> None:
+    mock_prisma: Final = _project_update_mocks(monkeypatch, {"model_tpm_limit": stored})
+    mock_prisma.db.litellm_projecttable.find_unique.return_value.models = []
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", None)
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "general_settings", {"enforce_project_model_quota": _CUSTOMER_QUOTA_POLICY}
+    )
+
+    if not refused:
+        await _run_project_update("project-stored-limit", **sent)
+        mock_prisma.db.litellm_projecttable.update.assert_awaited_once()
+        return
+    with pytest.raises(ProxyException) as error:
+        await _run_project_update("project-stored-limit", **sent)
+    assert "model_tpm_limit must map each model name to its limit" in error.value.message
+    mock_prisma.db.litellm_projecttable.update.assert_not_awaited()
+
+
 def test_update_quota_adds_model_without_quota_rejected():
     """Adding a model via /project/update without quota is rejected (the bypass)."""
     import types
