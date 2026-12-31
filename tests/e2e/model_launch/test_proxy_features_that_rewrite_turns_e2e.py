@@ -17,6 +17,7 @@ from typing import Final
 import pytest
 from anthropic.types import WebSearchTool20250305Param
 from e2e_config import settle_propagation, unique_marker
+from e2e_http import NoBody, unwrap
 from e2e_metadata import Capability, Domain, Provider
 from guardrails.guardrails_client import GuardrailsClient, ToolPermissionParamsBody, ToolPermissionRuleBody
 from lifecycle import ResourceManager
@@ -49,7 +50,7 @@ from model_launch.legs import (
     openai_models,
 )
 from model_launch.replies import Reply
-from models import LiteLLMParamsBody
+from models import LiteLLMParamsBody, ModelDeleteBody
 from proxy_client import ProxyClient
 
 pytestmark = pytest.mark.e2e
@@ -152,11 +153,13 @@ def _after_the_origin_goes(
     longer be served by anyone who decrypts it.
 
     The stack turns affinity on for this one group (`router_settings.model_group_affinity_config`), so no other test's
-    routing changes, and the group's tests run one after another in this file. Each attempt takes its deployments out of
-    the group when it ends, and a deployment left behind by a failed delete fails the next attempt's pin check."""
+    routing changes, and the group's tests run one after another in this file. A delete that fails before turn 4 fails
+    the attempt, and each attempt deletes every deployment it added that is not gone yet when it ends, so only a
+    delete that fails twice leaves one behind to fail the next attempt's pin check."""
     origin_id: Final = proxy.create_model(AFFINITY_GROUP, deployment_params(model, provider_route))
     twin_id: Final = Future[str]()
     successor_id: Final = Future[str]()
+    removed: Final = Future[tuple[str, ...]]()
 
     def change_the_group(turn: int) -> None:
         if turn == TWIN_JOINS_AT:
@@ -165,8 +168,9 @@ def _after_the_origin_goes(
         if turn != TURNS_ON_THE_ORIGIN:
             return
         successor_id.set_result(proxy.create_model(AFFINITY_GROUP, SUCCESSOR_ON_ANOTHER_PROVIDER))
-        proxy.delete_model(origin_id)
-        proxy.delete_model(twin_id.result())
+        _remove(proxy, origin_id)
+        _remove(proxy, twin_id.result())
+        removed.set_result((origin_id, twin_id.result()))
         settle_propagation(time.monotonic())
 
     try:
@@ -174,7 +178,7 @@ def _after_the_origin_goes(
             leg, SUITE_TURNS, Stock.uniform(), before_turn=change_the_group
         )
     finally:
-        for deployment_id in _left_in_the_group(origin_id, twin_id, successor_id):
+        for deployment_id in _left_in_the_group(origin_id, twin_id, successor_id, removed):
             proxy.delete_model(deployment_id)
         settle_propagation(time.monotonic())
     strays: Final = tuple(
@@ -189,10 +193,23 @@ def _after_the_origin_goes(
     return transcript
 
 
-def _left_in_the_group(origin_id: str, twin_id: Future[str], successor_id: Future[str]) -> tuple[str, ...]:
-    if successor_id.done():
-        return (successor_id.result(),)
-    return (origin_id, twin_id.result()) if twin_id.done() else (origin_id,)
+def _remove(proxy: ProxyClient, deployment_id: str) -> None:
+    _ = unwrap(
+        proxy.transport.post(
+            "/model/delete",
+            headers=proxy.management_headers(),
+            json=ModelDeleteBody(id=deployment_id),
+            response_type=NoBody,
+        )
+    )
+
+
+def _left_in_the_group(
+    origin_id: str, twin_id: Future[str], successor_id: Future[str], removed: Future[tuple[str, ...]]
+) -> tuple[str, ...]:
+    added: Final = (origin_id, *(joined.result() for joined in (twin_id, successor_id) if joined.done()))
+    gone: Final = removed.result() if removed.done() else ()
+    return tuple(deployment_id for deployment_id in added if deployment_id not in gone)
 
 
 def _numbered_replies(transcript: Transcript) -> Iterator[tuple[int, Reply]]:
