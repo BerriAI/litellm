@@ -44,6 +44,7 @@ import litellm
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger_v2 import Abort, CallContext, CustomLoggerV2, Field, Hook, on
 from litellm.litellm_core_utils.chat_completion_agentic_loop import billed_responses_follow_up
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -4844,6 +4845,21 @@ class _RequestContentCheck(_RequestCounter):
     enforces_request_content: bool = True
 
 
+class _V2InputCheck(CustomLoggerV2):
+    @on(Hook.pre_call, reads={Field.messages}, may_abort=True)
+    async def check_input(self, view: object, ctx: CallContext[None]) -> Abort | None: ...
+
+
+class _V2ModelCheck(CustomLoggerV2):
+    @on(Hook.pre_call, reads={Field.model}, may_abort=True)
+    async def check_model(self, view: object, ctx: CallContext[None]) -> Abort | None: ...
+
+
+class _V2CostLogger(CustomLoggerV2):
+    @on(Hook.call_ended, reads={Field.cost})
+    async def export(self, view: object, ctx: CallContext[None]) -> None: ...
+
+
 async def _offers_redrive(
     monkeypatch: pytest.MonkeyPatch, callbacks: list[object], metadata: dict[str, object]
 ) -> bool:
@@ -4867,11 +4883,27 @@ async def _offers_redrive(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("callback", "can_redrive"),
-    [(_ModerationCheck(), False), (_RequestContentCheck(), False), (_RequestCounter(), True), (CustomLogger(), True)],
-    ids=["moderation", "content_pre_call_check", "pre_call_counter", "logger"],
+    [
+        (_ModerationCheck(), False),
+        (_RequestContentCheck(), False),
+        (_RequestCounter(), True),
+        (CustomLogger(), True),
+        (_V2InputCheck(), False),
+        (_V2ModelCheck(), True),
+        (_V2CostLogger(), True),
+    ],
+    ids=[
+        "moderation",
+        "content_pre_call_check",
+        "pre_call_counter",
+        "logger",
+        "v2_input_check",
+        "v2_model_check",
+        "v2_logger",
+    ],
 )
 async def test_gateway_turn_offers_no_redrive_while_a_moderation_callback_checks_the_input(
-    monkeypatch: pytest.MonkeyPatch, callback: CustomLogger, can_redrive: bool
+    monkeypatch: pytest.MonkeyPatch, callback: CustomLogger | CustomLoggerV2, can_redrive: bool
 ) -> None:
     assert await _offers_redrive(monkeypatch, [callback], {}) is can_redrive
 

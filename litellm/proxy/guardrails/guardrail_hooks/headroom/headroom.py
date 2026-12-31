@@ -24,6 +24,8 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
+from litellm.integrations.custom_logger_v2 import CustomLoggerV2, Field, Hook
+from litellm.integrations.custom_logger_v2.legacy import hook_subscribers
 from litellm.litellm_core_utils.agentic_loop_settings import DEFAULT_MAX_AGENTIC_LOOPS, validated_max_agentic_loops
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, require_attributes
 from litellm.litellm_core_utils.prompt_templates.factory import (
@@ -88,7 +90,14 @@ from litellm.types.proxy.guardrails.guardrail_hooks.headroom import (
     HeadroomGatewayTurn,
     HeadroomRequestContext,
 )
-from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, GuardrailStatus, LlmProviders, ModelResponse
+from litellm.types.utils import (
+    CallTypes,
+    GenericGuardrailAPIInputs,
+    GuardrailStatus,
+    LlmProviders,
+    Message,
+    ModelResponse,
+)
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -108,6 +117,7 @@ _UNTRANSLATABLE: Final = (ValueError, TypeError, KeyError, AttributeError, litel
 # stalled service holds the caller's request and a pooled connection for 600s or more.
 _COMPRESS_TIMEOUT_SECONDS: Final = 60.0
 HEADROOM_RETRIEVE_TOOL_NAME: Final = "headroom_retrieve"
+_REQUEST_INPUT_FIELDS: Final = frozenset((Field.messages, Field.input, Field.tools))
 _THINKING_BLOCK_TYPES: Final = frozenset(("thinking", "redacted_thinking"))
 _HASH_PATTERN: Final = re.compile(r"[a-f0-9]{12,24}")
 _HASH_CACHE_TTL_SECONDS: Final = 15 * 60
@@ -126,6 +136,10 @@ class _JsonResponse(Protocol):
 
 class _Dumpable(Protocol):
     def model_dump(self) -> object: ...
+
+
+class _HasContent(Protocol):
+    content: object
 
 
 class _SupportsGet(Protocol):
@@ -426,6 +440,8 @@ def _inspects_input_after(callback: object, headroom: CustomGuardrail, request_d
     checks the request already ran, so what Headroom sends in it would go unchecked."""
     if callback is headroom:
         return False
+    if isinstance(callback, CustomLoggerV2):
+        return _v2_pre_call_touches_input(callback)
     if not isinstance(callback, CustomGuardrail):
         return isinstance(callback, CustomLogger) and (
             subclass_overrides_hook(type(callback), "async_moderation_hook")
@@ -438,6 +454,14 @@ def _inspects_input_after(callback: object, headroom: CustomGuardrail, request_d
             request_data, GuardrailEventHooks.pre_call
         )
         and not callback.pre_call_hook_ran_or_raised(request_data)
+    )
+
+
+def _v2_pre_call_touches_input(callback: CustomLoggerV2) -> bool:
+    """Whether a V2 logger's ``pre_call`` handler reads or rewrites the request's input, the one V2 hook given it."""
+    return any(
+        (entry.subscription.reads | entry.subscription.writes) & _REQUEST_INPUT_FIELDS
+        for entry in hook_subscribers(Hook.pre_call, (callback,)).entries
     )
 
 
@@ -574,7 +598,7 @@ def _accepts_tool_choice_none(model: str, custom_llm_provider: object) -> bool:
         return False
 
 
-def _tool_choice_at_cap(response: object, model: str, custom_llm_provider: object) -> dict[str, object]:
+def _tool_choice_at_cap(response: object, model: str, custom_llm_provider: object) -> Mapping[str, object]:
     """The ``tool_choice`` that keeps the last call the loop may make from calling a tool, where the target takes one.
 
     Without one the model may fetch again, and the loop then ends the turn with that answer as a capped loop does.
@@ -591,7 +615,7 @@ def _tool_name(tool: Mapping[str, object]) -> object:
     return function.get("name") if _is_str_object_dict(function) else tool.get("name")
 
 
-def _tool_choice_for_tools(tool_choice: object, tools: Sequence[Mapping[str, object]]) -> dict[str, object]:
+def _tool_choice_for_tools(tool_choice: object, tools: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
     """Stop forcing a named tool that a re-drive took out of the call's tools."""
     if not _is_str_object_dict(tool_choice) or tool_choice.get("type") not in ("tool", "function"):
         return {}
@@ -604,15 +628,35 @@ def _without_thinking(response: object) -> object:
     """The answer without thinking signed over a round the client never saw, which Claude rejects when replayed."""
     if isinstance(response, ModelResponse):
         for choice in response.choices:
-            message = getattr(choice, "message", None)
-            if message is not None and getattr(message, "thinking_blocks", None):
-                message.thinking_blocks = None
+            if _thinking_blocks(choice.message):
+                choice.message.thinking_blocks = None
         return response
-    content: Final = get_attribute_or_key(response, "content", None)
-    if not isinstance(response, dict) or not _is_object_list(content):
+    if not _is_str_object_dict(response):
+        return response
+    content: Final = response.get("content")
+    if not _is_object_list(content):
         return response
     kept: Final = [block for block in content if not _is_thinking_block(block)]
     return response if len(kept) == len(content) else {**response, "content": kept}
+
+
+def _thinking_blocks(message: Message) -> object:
+    return message.thinking_blocks if hasattr(message, "thinking_blocks") else None
+
+
+def _chat_thinking_blocks(response: object) -> object:
+    if isinstance(response, ModelResponse):
+        return _thinking_blocks(response.choices[0].message) if response.choices else None
+    choices: Final = response.get("choices") if _is_str_object_dict(response) else None
+    first_choice: Final = choices[0] if _is_object_list(choices) and choices else None
+    message: Final = first_choice.get("message") if _is_str_object_dict(first_choice) else None
+    return message.get("thinking_blocks") if _is_str_object_dict(message) else None
+
+
+def _response_content(response: object) -> object:
+    if has_attributes(response, _HasContent, "content"):
+        return response.content
+    return response.get("content") if _is_str_object_dict(response) else None
 
 
 def _is_thinking_block(block: object) -> bool:
@@ -650,9 +694,7 @@ def _build_assistant_message_from_response(
     the provider would reject the request. The turn's signed thinking blocks are
     kept, as Claude requires on a tool-calling turn while thinking is on.
     """
-    choices: Final = get_attribute_or_key(response, "choices", None)
-    message: Final = get_attribute_or_key(choices[0], "message", None) if _is_object_list(choices) and choices else None
-    thinking_blocks: Final = get_attribute_or_key(message, "thinking_blocks", None) if message is not None else None
+    thinking_blocks: Final = _chat_thinking_blocks(response)
     return {
         "role": "assistant",
         "content": assistant_text_from_response(response),
@@ -696,7 +738,7 @@ def _build_anthropic_followup_messages(
     on an assistant turn that calls a tool while thinking is on.
     """
     text: Final = assistant_text_from_response(response)
-    content: Final = get_attribute_or_key(response, "content", None)
+    content: Final = _response_content(response)
     thinking: Final = [block for block in content if _is_thinking_block(block)] if _is_object_list(content) else []
     assistant_message: Final[dict[str, object]] = {
         "role": "assistant",
@@ -1534,14 +1576,15 @@ class HeadroomGuardrail(CustomGuardrail):
         kwargs: dict,
     ) -> AgenticLoopPlan:
         redrive: Final = _REQUEST_DATA_ADAPTER.validate_python(tools).get("headroom_redrive")
-        contexts: Final = _request_contexts(_REQUEST_DATA_ADAPTER.validate_python(kwargs))
+        request_kwargs: Final = _REQUEST_DATA_ADAPTER.validate_python(kwargs)
+        contexts: Final = _request_contexts(request_kwargs)
         if isinstance(redrive, _Redrive):
             return self._gateway_redrive_plan(
                 redrive.request,
                 self._with_own_turn(contexts, redrive.turn),
                 model,
                 logging_obj,
-                anthropic_messages_optional_request_params.get("tool_choice"),
+                _REQUEST_DATA_ADAPTER.validate_python(anthropic_messages_optional_request_params).get("tool_choice"),
             )
         tool_calls: Final[list[dict[str, object]]] = tools.get("tool_calls", [])
 
@@ -1568,8 +1611,8 @@ class HeadroomGuardrail(CustomGuardrail):
         optional_params_without_max_tokens: Final = {
             **{k: v for k, v in anthropic_messages_optional_request_params.items() if k != "max_tokens"},
             **(
-                _tool_choice_at_cap(response, model, kwargs.get("custom_llm_provider"))
-                if _at_agentic_loop_cap(kwargs)
+                _tool_choice_at_cap(response, model, request_kwargs.get("custom_llm_provider"))
+                if _at_agentic_loop_cap(request_kwargs)
                 else {}
             ),
         }
@@ -1675,7 +1718,9 @@ class HeadroomGuardrail(CustomGuardrail):
                 model=_agentic_model_name(model, logging_obj),
                 messages=request.messages,
                 tools=None if request.tools is None else [dict(tool) for tool in request.tools],
-                optional_params={} if request.tools is None else _tool_choice_for_tools(tool_choice, request.tools),
+                optional_params={}
+                if request.tools is None
+                else dict(_tool_choice_for_tools(tool_choice, request.tools)),
                 kwargs={HEADROOM_REQUEST_CONTEXT_KEY: contexts},
             ),
             metadata={"tool_type": "headroom_gateway_redrive"},

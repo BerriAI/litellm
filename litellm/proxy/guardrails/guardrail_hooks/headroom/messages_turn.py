@@ -25,7 +25,7 @@ _SYSTEM_ROLES: Final = frozenset(("system", "developer"))
 _MESSAGES_ROLES: Final = frozenset(("system", "user", "assistant"))
 
 
-def _tool_name_mapping(tools: Sequence[Mapping[str, object]]) -> dict[str, str]:
+def _tool_name_mapping(tools: Sequence[Mapping[str, object]]) -> Mapping[str, str]:
     """The truncated names a chat model saw, mapped back to the tool names the Messages request sent."""
     names: Final = (tool.get("name") for tool in tools)
     return {
@@ -39,7 +39,7 @@ def messages_answer(response: object, tools: Sequence[Mapping[str, object]]) -> 
         case ModelResponse():
             return dict(
                 LiteLLMAnthropicMessagesAdapter().translate_openai_response_to_anthropic(
-                    response, tool_name_mapping=_tool_name_mapping(tools)
+                    response, tool_name_mapping=dict(_tool_name_mapping(tools))
                 )
             )
         case ResponsesAPIResponse():
