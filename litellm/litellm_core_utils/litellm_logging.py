@@ -25,7 +25,7 @@ from functools import lru_cache
 from types import FunctionType, MappingProxyType, MethodType, TracebackType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, Protocol, TypeAlias, TypeVar, cast
 
-from httpx import Response, Timeout
+from httpx import Request, Response, Timeout
 from openai import AsyncStream as OpenAIAsyncStream
 from openai import Stream as OpenAIStream
 from pydantic import AllowInfNan, BaseModel, JsonValue, NonNegativeFloat, TypeAdapter, ValidationError
@@ -438,6 +438,14 @@ class _ServedReply(NamedTuple):
     httpx_response: object
     cache_hit: bool
     provider_ms: float | None
+
+    def without_the_request(self) -> "_ServedReply":
+        """The request holds the whole prompt, and a reply is priced from its response alone."""
+        if not isinstance(self.httpx_response, Response):
+            return self
+        kept: Final = copy.copy(self.httpx_response)
+        kept.request = Request("POST", "")
+        return self._replace(httpx_response=kept)
 
 
 class _DiscardedRound(NamedTuple):
@@ -1820,6 +1828,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._failed_attempt_bridged: ModelResponse | None = None
         self.discarded_reply_ms: float | None = None
         self._pricing_refused_tool_loop: bool = False
+        self._refused_loop_bills_time: bool | None = None
         self._route_prices: bool = False
 
         # Init Caching related details
@@ -3889,7 +3898,8 @@ class Logging(LiteLLMLoggingBaseClass):
         except Exception as e:  # noqa: BLE001  # the pricing helpers raise plain Exception and a diagnostic must never break cost tracking
             verbose_logger.debug("zero_cost_diagnostic skipped: %s", e)
             return
-        self.model_call_details["zero_cost_diagnostic"] = finding[0] if finding is not None else None
+        if finding is not None or response_cost or not self._pricing_refused_tool_loop:
+            self.model_call_details["zero_cost_diagnostic"] = finding[0] if finding is not None else None
         if finding is None or self.zero_cost_warned:
             return
         self.zero_cost_warned = True
@@ -4473,7 +4483,15 @@ class Logging(LiteLLMLoggingBaseClass):
     def record_tool_loop_reply(self, response: object) -> None:
         """Only the first reply of a gateway tool loop is parked, so each reply is kept with what it was served at, for
         a content policy fallback to owe them all."""
-        self._tool_loop_replies = (*self._tool_loop_replies, self._take_reply(response))
+        reply: Final = self._take_reply(response)
+        self._tool_loop_replies = (
+            *self._tool_loop_replies[:-1],
+            *(
+                last if last.httpx_response is reply.httpx_response else last.without_the_request()
+                for last in self._tool_loop_replies[-1:]
+            ),
+            reply,
+        )
 
     def _discarded_usage(self, response: object) -> Usage | None:
         try:
@@ -4483,8 +4501,9 @@ class Logging(LiteLLMLoggingBaseClass):
             return None
         return None if usage is None else usage_with_service_tier(usage, served_service_tier(response, None))
 
-    def _discarded_price(self, discarded: _ServedReply, reply_ms: float | None) -> UncachedPrice:
-        """Every other price ignores the time, so a price that moves with it is one per second."""
+    def _discarded_price(self, discarded: _ServedReply, usage: Usage | None, reply_ms: float | None) -> UncachedPrice:
+        """Every other price ignores the time, so a price that moves with it is one per second.
+        One deployment serves a whole tool loop, so the first reply without its own cost answers that for the loop."""
         charge: Final = discarded.upstream_charge or 0.0
         deployment_id: Final = self.get_router_model_id()
         sets_a_price: Final = deployment_id is not None and bool(cost_map_key_declared_prices(deployment_id))
@@ -4498,14 +4517,20 @@ class Logging(LiteLLMLoggingBaseClass):
                 litellm_logging_obj=self,
             )
             return UncachedPrice(cost=stated_cost, cost_breakdown=self.cost_breakdown)
-        served_at: Final = self._price_without_recording(
+        if reply_ms is not None and not discarded.cache_hit and self._refused_loop_bills_time is not False:
+            timed: Final = self._price_for_duration(discarded.response, reply_ms)
+            if self._refused_loop_bills_time:
+                return timed
+            a_second_longer: Final = self._price_for_duration(discarded.response, reply_ms + 1000.0)
+            bills_time: Final = timed.cost != a_second_longer.cost
+            states_a_cost: Final = usage is None or getattr(usage, "cost", None) is not None
+            if discarded.route_cost is None and timed.cost is not None and not states_a_cost:
+                self._refused_loop_bills_time = bills_time
+            if bills_time:
+                return timed
+        return self._price_without_recording(
             discarded.response, cache_hit=discarded.cache_hit, ignore_stamped_cost=False
         )
-        if reply_ms is None or discarded.cache_hit:
-            return served_at
-        timed: Final = self._price_for_duration(discarded.response, reply_ms)
-        a_second_longer: Final = self._price_for_duration(discarded.response, reply_ms + 1000.0)
-        return served_at if timed.cost == a_second_longer.cost else timed
 
     def _price_for_duration(self, response: object, reply_ms: float) -> UncachedPrice:
         self.discarded_reply_ms = reply_ms
@@ -4527,7 +4552,7 @@ class Logging(LiteLLMLoggingBaseClass):
         with self.pricing_left_unrecorded():
             self.cost_breakdown = discarded.breakdown
             self._pricing_refused_tool_loop = in_tool_loop
-            price: Final = self._discarded_price(discarded, discarded.provider_ms if in_tool_loop else None)
+            price: Final = self._discarded_price(discarded, usage, discarded.provider_ms if in_tool_loop else None)
         self._pricing_refused_tool_loop = False
         cost: Final = price.cost or 0.0
         breakdown: Final = price.cost_breakdown
@@ -4537,9 +4562,13 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def _discarded_rounds(self, replies: tuple[_ServedReply, ...]) -> tuple[ServedRound, ...]:
         """The fixed margin is a per-request fee, so a tool loop pays it once however many replies it took."""
+        self._refused_loop_bills_time = None
+        last_response: Final = self._model_call_details_view.get("httpx_response")
         rounds: Final = tuple(
             each for each in (self._discarded_round(reply, len(replies) > 1) for reply in replies) if each is not None
         )
+        if last_response is not None:
+            self.model_call_details["httpx_response"] = last_response
         fee_payer: Final = next((index for index, each in enumerate(rounds) if each.fixed_margin), None)
         return tuple(
             (each.usage, each.cost if index == fee_payer else each.cost - each.fixed_margin)

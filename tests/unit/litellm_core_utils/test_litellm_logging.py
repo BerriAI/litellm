@@ -12113,6 +12113,78 @@ def test_a_refused_tool_loop_prices_each_reply_a_provider_without_a_stated_cost_
     )
 
 
+def test_a_tool_loop_holds_only_the_last_request_it_sent() -> None:
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    reply: Final = _upstream_messages_reply({"input_tokens": 10, "output_tokens": 1})
+    sent: Final[list[weakref.ref[httpx.Request]]] = []
+    for _ in range(4):
+        request = httpx.Request("POST", "https://upstream.test/v1/messages", content=b"prompt")
+        sent.append(weakref.ref(request))
+        logging_obj.model_call_details["httpx_response"] = httpx.Response(200, json=reply, request=request)
+        del request
+        logging_obj.record_tool_loop_reply(reply)
+    gc.collect()
+
+    assert [request() is not None for request in sent] == [False, False, False, True]
+
+
+def test_pricing_a_refused_tool_loop_leaves_the_last_response_with_its_request_on_the_call() -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.stream = False
+    logging_obj.optional_params = {}
+    logging_obj.defer_async_logging = True
+    priced: Final = _upstream_messages_reply({"input_tokens": 10, "output_tokens": 1})
+    without_usage: Final = {key: value for key, value in priced.items() if key != "usage"}
+    for number, reply in enumerate((priced, priced, without_usage)):
+        logging_obj.model_call_details["httpx_response"] = httpx.Response(
+            200, json=reply, request=httpx.Request("POST", "https://upstream.test/v1/messages", json={"turn": number})
+        )
+        _schedule_async_success_logging(logging_obj, reply, now, now, False)
+        logging_obj.record_tool_loop_reply(reply)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert json.loads(logging_obj.model_call_details["httpx_response"].request.content) == {"turn": 2}
+
+
+@pytest.mark.parametrize("last_round_tokens,reason", [(0, "missing_pricing_key"), (5, None)])
+def test_a_refused_tool_loop_reports_the_missing_price_of_its_rounds_only_when_it_cost_nothing(
+    monkeypatch: pytest.MonkeyPatch, last_round_tokens: int, reason: str | None
+) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    rates: Final = {"output_cost_per_token": 0.001}
+    monkeypatch.setitem(litellm.model_cost, "priced-deployment", {**rates, "litellm_provider": "anthropic"})
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.update_from_kwargs(
+        kwargs={},
+        optional_params={},
+        litellm_params={**rates, "metadata": {"model_info": {"id": "priced-deployment", **rates}}},
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "anthropic"
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    refusal: Final = {
+        **_upstream_messages_reply({"input_tokens": 100, "output_tokens": 0}),
+        "content": [],
+        "stop_reason": "refusal",
+    }
+    for reply in (
+        _upstream_messages_reply({"input_tokens": 100, "output_tokens": 0}),
+        _upstream_messages_reply({"input_tokens": 100, "output_tokens": last_round_tokens}),
+        refusal,
+    ):
+        _schedule_async_success_logging(logging_obj, reply, now, now, False)
+        logging_obj.record_tool_loop_reply(reply)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    diagnostic: Final = logging_obj.model_call_details["zero_cost_diagnostic"]
+    assert (diagnostic and diagnostic["reason"]) == reason
+
+
 def test_a_refused_tool_loop_keeps_the_token_details_of_each_bridged_reply() -> None:
     from litellm.utils import _schedule_async_success_logging
 
@@ -12238,6 +12310,45 @@ def test_a_refused_tool_loop_priced_per_second_pays_for_the_model_time_and_not_f
 
     assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx([0.01, 0.02, 0.0, 0.005])
     assert not logging_obj.zero_cost_warned
+
+
+@pytest.mark.parametrize(
+    "first_reply,first_reply_cost", [("cached", 0.0), ("priced by the route", 0.5), ("cost in its usage", 0.5)]
+)
+def test_a_refused_tool_loop_priced_per_second_pays_for_the_model_time_after_a_reply_it_does_not_time(
+    monkeypatch: pytest.MonkeyPatch, first_reply: str, first_reply_cost: float
+) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    rates: Final = {"input_cost_per_second": 0.01, "output_cost_per_second": 0.0}
+    monkeypatch.setitem(litellm.model_cost, "priced-deployment", {**rates, "litellm_provider": "anthropic"})
+    now: Final = datetime.datetime.now()
+    refused: Final = _upstream_messages_reply({"input_tokens": 100, "output_tokens": 5})
+    logging_obj: Final = _logging_obj_answered_by(refused, False, "anthropic")
+    logging_obj.update_from_kwargs(
+        kwargs={},
+        optional_params={},
+        litellm_params={**rates, "metadata": {"model_info": {"id": "priced-deployment", **rates}}},
+    )
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    logging_obj.model_call_details["llm_api_duration_ms"] = 2000.0
+    logging_obj.model_call_details["cache_hit"] = first_reply == "cached"
+    if first_reply == "priced by the route":
+        logging_obj.record_route_cost(first_reply_cost)
+    usage: Final = {"input_tokens": 100, "output_tokens": 5, "cost": first_reply_cost}
+    first: Final = _upstream_messages_reply(usage) if first_reply == "cost in its usage" else refused
+    _schedule_async_success_logging(logging_obj, first, now, now, False)
+    logging_obj.record_tool_loop_reply(first)
+    logging_obj.model_call_details["cache_hit"] = False
+    logging_obj._route_priced_cost = None
+    for _ in range(2):
+        logging_obj.record_tool_loop_reply(refused)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx(
+        [first_reply_cost, 0.02, 0.02]
+    )
 
 
 @pytest.mark.parametrize("tool_rounds", [0, 2])
