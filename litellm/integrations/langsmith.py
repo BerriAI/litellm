@@ -171,6 +171,10 @@ class LangsmithLogger(CustomBatchLogger):
         self._exiting = threading.Event()
         self._exit_deadline: float | None = None
         self._flush_task: asyncio.Task[None] | None = self._start_periodic_flush_task()
+        self._follow_up_flush: asyncio.Task[None] | None = None
+        self._batch_completing_flush: asyncio.Task[None] | None = None
+        self._runs_in_upload = 0
+        self._runs_sent_early = 0
 
     def _start_periodic_flush_task(self) -> asyncio.Task[None] | None:
         """Start the periodic flush task only when an event loop is already running."""
@@ -324,18 +328,20 @@ class LangsmithLogger(CustomBatchLogger):
             if payload["error_str"] is not None and payload["status"] == "failure":
                 data["error"] = payload["error_str"]
 
-            for key in (
-                "id",
-                "parent_run_id",
-                "trace_id",
-                "session_id",
-                "dotted_order",
-            ):
+            run_id: Final = fields["run_id"] or str(uuid.uuid4())
+            lineage: Final = {
+                **fields,
+                "run_id": run_id,
+                "dotted_order": fields["dotted_order"]
+                or self._child_dotted_order(fields["trace_id"], fields["parent_run_id"], run_id),
+            }
+            parent_key: Final = ("parent_run_id",) if lineage["dotted_order"] else ()
+            for key in ("id", *parent_key, "trace_id", "session_id", "dotted_order"):
                 field_key = "run_id" if key == "id" else key
-                if fields[field_key]:
-                    data[key] = fields[field_key]
+                if lineage[field_key]:
+                    data[key] = lineage[field_key]
 
-            self._ensure_required_ids(data, fields["run_id"])
+            self._ensure_required_ids(data, run_id)
             verbose_logger.debug("Langsmith Logging data on langsmith: %s", data)
             return data
         except Exception:
@@ -422,8 +428,7 @@ class LangsmithLogger(CustomBatchLogger):
                 len(self.log_queue),
                 self.batch_size,
             )
-            if len(self.log_queue) >= self.batch_size:
-                await self.flush_queue()
+            await self._flush_when_due()
         except Exception:
             verbose_logger.exception("Langsmith Layer Error - error logging async success event.")
 
@@ -459,8 +464,7 @@ class LangsmithLogger(CustomBatchLogger):
                 len(self.log_queue),
                 self.batch_size,
             )
-            if len(self.log_queue) >= self.batch_size:
-                await self.flush_queue()
+            await self._flush_when_due()
         except Exception:
             verbose_logger.exception("Langsmith Layer Error - error logging async failure event.")
 
@@ -741,10 +745,33 @@ class LangsmithLogger(CustomBatchLogger):
             self.log_queue[:0] = queue_objects
             del self.log_queue[: max(0, len(self.log_queue) - self.max_queue_size)]
 
+    async def _flush_when_due(self) -> None:
+        if len(self.log_queue) >= self.batch_size:
+            await self.flush_queue()
+        elif len(self.log_queue) + self._runs_sent_early >= self.batch_size:
+            # A slow upload already holds the flush lock, so this logging call returns while the rest of the batch uploads
+            if self._batch_completing_flush is None or self._batch_completing_flush.done():
+                self._batch_completing_flush = asyncio.create_task(self.flush_queue())
+        elif (self._follow_up_flush is None or self._follow_up_flush.done()) and len(
+            self.log_queue
+        ) + self._runs_in_upload >= self.batch_size:
+            # An upload takes its runs out of the queue first, so the runs logged during a full one are sent right after it
+            self._follow_up_flush = asyncio.create_task(self._upload_queue(early=True))
+
     async def flush_queue(self) -> None:
+        await self._upload_queue(early=False)
+
+    async def _upload_queue(self, *, early: bool) -> None:
         async with self.flush_lock:
+            # Runs a follow-up upload sent early still count toward the batch they were logged in
+            sent_early: Final = self._runs_sent_early
+            self._runs_sent_early = sent_early + len(self.log_queue) if early else 0
             if self.log_queue:
-                await self.async_send_batch()
+                self._runs_in_upload = len(self.log_queue) + (0 if early else sent_early)
+                try:
+                    await self.async_send_batch()
+                finally:
+                    self._runs_in_upload = 0
             self.last_flush_time = time.time()
 
     def _take_queue_objects(self) -> tuple[LangsmithQueueObject, ...]:
@@ -768,6 +795,14 @@ class LangsmithLogger(CustomBatchLogger):
         )
 
         return _RUN_RESPONSE.validate_python(response.json())
+
+    def _child_dotted_order(self, trace_id: object, parent_run_id: object, run_id: object) -> str | None:
+        """LangSmith rejects a child run whose dotted_order does not run from its trace through its parent,
+        and accepts one minted from the ids alone, so a caller that names only its parent and trace still nests."""
+        if not trace_id or not parent_run_id:
+            return None
+        ancestors: Final = (trace_id,) if str(parent_run_id) == str(trace_id) else (trace_id, parent_run_id)
+        return ".".join(self.make_dot_order(run_id=ancestor) for ancestor in (*ancestors, run_id))
 
     def make_dot_order(self, run_id: object):
         st: Final = datetime.now(timezone.utc)

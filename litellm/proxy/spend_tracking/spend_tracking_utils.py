@@ -3,12 +3,12 @@ import ipaddress
 import os
 import re
 import secrets
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime
 from datetime import datetime as dt
 from functools import partial
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, cast, runtime_checkable
 
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
@@ -27,6 +27,7 @@ from litellm.constants import (
     LITELLM_TRUNCATION_DB_SAFEGUARD_NOTE,
     LITTELM_CLI_SERVICE_ACCOUNT_NAME,
     LITTELM_INTERNAL_HEALTH_SERVICE_ACCOUNT_NAME,
+    MAX_SPEND_LOG_JSON_DEPTH,
     MAX_STRING_LENGTH_COMPACTION_SUMMARY_IN_DB,
     REDACTED_BY_LITELM_STRING,
     ROUTE_CALL_TYPE_METADATA_KEY,
@@ -61,7 +62,9 @@ from litellm.litellm_core_utils.litellm_logging import (
     request_model_access_groups_from_litellm_params,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
-from litellm.litellm_core_utils.redact_messages import numeric_compression_stats
+from litellm.litellm_core_utils.provider_error_fields import PROMPT_BEARING_PROVIDER_ERROR_KEYS
+from litellm.litellm_core_utils.provider_error_fields import map_nested_error_strings as _map_nested_error_strings
+from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call, numeric_compression_stats
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, strip_null_bytes
 from litellm.litellm_core_utils.secret_redaction import redact_tokens
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
@@ -694,7 +697,7 @@ def _without_incoherent_prefix_block_hashes(payload: SpendLogsPayload) -> SpendL
     retained_spend: Final = {key: value for key, value in spend_logs_metadata.items() if key != "prefix_block_hashes"}
     status: Final = {"prefix_block_hashes_status": "token_count_mismatch"} if hashes is not None else {}
     retained: Final = {**metadata, "spend_logs_metadata": {**retained_spend, **status}}
-    return {**payload, "metadata": safe_dumps(retained, non_finite_as_null=True)}
+    return {**payload, "metadata": safe_dumps(retained, MAX_SPEND_LOG_JSON_DEPTH, non_finite_as_null=True)}
 
 
 def get_logging_payload(
@@ -792,6 +795,26 @@ async def _query_raw_rows(
     return await query_raw_within_statement_timeout(prisma_client, sql_query, *args)
 
 
+class SpendLogEqualityFilters(NamedTuple):
+    sql: str
+    params: tuple[str, ...]
+
+
+def spend_log_equality_filters(
+    team_id: str | None, customer_id: str | None, first_param: int
+) -> SpendLogEqualityFilters:
+    """Leaves an unset filter out of the SQL, since Postgres keeps planning around a `$n IS NULL OR` it cannot drop."""
+    chosen: Final = tuple(
+        (column, value)
+        for column, value in (("sl.team_id", team_id), ("sl.end_user", customer_id))
+        if value is not None
+    )
+    return SpendLogEqualityFilters(
+        sql="".join(f"AND {column} = ${index} " for index, (column, _) in enumerate(chosen, start=first_param)),
+        params=tuple(value for _, value in chosen),
+    )
+
+
 async def get_spend_by_team(
     start_date: dt,
     end_date: dt,
@@ -799,7 +822,8 @@ async def get_spend_by_team(
     prisma_client: PrismaClient,
     customer_id: str | None = None,
 ) -> Sequence[Mapping[str, object]]:
-    sql_query: Final = """
+    filters: Final = spend_log_equality_filters(team_id, customer_id, first_param=3)
+    sql_query: Final = f"""
     WITH SpendByModelApiKey AS (
         SELECT
             date_trunc('day', sl."startTime") AS group_by_day,
@@ -817,8 +841,7 @@ async def get_spend_by_team(
         WHERE
             sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
             AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
-            AND ($3::text IS NULL OR sl.team_id = $3)
-            AND ($4::text IS NULL OR sl.end_user = $4)
+            {filters.sql}
         GROUP BY
             date_trunc('day', sl."startTime"),
             tt.team_alias,
@@ -855,7 +878,7 @@ async def get_spend_by_team(
             group_by_day;
     """
 
-    db_response: Final = await _query_raw_rows(prisma_client, sql_query, start_date, end_date, team_id, customer_id)
+    db_response: Final = await _query_raw_rows(prisma_client, sql_query, start_date, end_date, *filters.params)
     if db_response is None:
         return []
 
@@ -1011,6 +1034,23 @@ def _without_tokens(value: str) -> str:
     return redact_tokens(strip_null_bytes(value), REDACTED_BY_LITELM_STRING)
 
 
+def _joined_tokens(entries: object) -> str:
+    return "".join(
+        token
+        for entry in as_object_list(entries) or ()
+        if isinstance(token := entry if isinstance(entry, str) else message_field(entry, "token"), str)
+    )
+
+
+def _logprobs_spell_a_token(logprobs: object) -> bool:
+    fields: Final = as_str_mapping(logprobs)
+    token_lists: Final = (
+        (logprobs,) if fields is None else tuple(fields.get(name) for name in ("content", "refusal", "tokens"))
+    )
+    spelled: Final = tuple(strip_null_bytes(_joined_tokens(tokens)) for tokens in token_lists)
+    return any(_without_tokens(text) != text for text in spelled)
+
+
 def _truncated_for_db(value: str, max_length: int) -> str:
     if len(value) <= max_length:
         return value
@@ -1041,12 +1081,32 @@ def _bounded_compaction_summary(
     return None if summary is None else with_compaction_summary(value, _compaction_summary_for_db(summary))
 
 
+_MAX_DEPTH_EXCEEDED: Final = "MaxDepthExceeded"
+
+
+class _WalkedMember(NamedTuple):
+    mask_credentials: bool
+
+
+def _stored_member(
+    parent: Mapping[str, object], key: str, member: object, mask_credentials: bool, keep_compaction_blocks: bool
+) -> str | None | _WalkedMember:
+    if mask_credentials and _is_request_body_credential(key, member):
+        return REDACTED_BY_LITELM_STRING
+    if key == "logprobs" and _logprobs_spell_a_token(member):
+        return None
+    bounded_summary: Final = _bounded_compaction_summary(parent, key, member, keep_compaction_blocks)
+    if bounded_summary is not None:
+        return bounded_summary
+    return _WalkedMember(mask_credentials and not _is_spend_log_content(parent, key))
+
+
 def _sanitize_request_body_for_spend_logs_payload(
     request_body: Mapping[str, object],
-    visited: set[int] | None = None,
     max_string_length_prompt_in_db: int | None = None,
     mask_credentials: bool = True,
     keep_compaction_blocks: bool = False,
+    max_depth: int = MAX_SPEND_LOG_JSON_DEPTH,
 ) -> dict[str, object]:
     """
     Recursively sanitize request body to prevent logging large base64 strings or other large values.
@@ -1055,39 +1115,49 @@ def _sanitize_request_body_for_spend_logs_payload(
     At every nesting level, also strips keys listed in _SENSITIVE_REQUEST_BODY_KEYS (e.g. secret_fields,
     which holds raw HTTP headers including Authorization tokens), and replaces string values under keys
     SensitiveDataMasker classifies as credentials with REDACTED_BY_LITELM_STRING, except inside tool payloads
-    and logprobs. When enabled, token-shaped substrings (e.g. a GitHub token in a tool result) are masked everywhere.
+    and logprobs. When enabled, token-shaped substrings (e.g. a GitHub token in a tool result) are masked everywhere,
+    and logprobs whose tokens join into one are dropped.
+
+    A value nested more than max_depth levels below request_body is stored as _MAX_DEPTH_EXCEEDED, the cut safe_dumps
+    makes when it writes the result. The walk takes one stack frame per level, as safe_dumps does, so a body safe_dumps
+    can store never reaches Python's recursion limit here.
     """
-    if visited is None:
-        visited = set()
-    if max_string_length_prompt_in_db is None:
-        max_string_length_prompt_in_db = _get_max_string_length_prompt_in_db()
+    max_length: Final = (
+        max_string_length_prompt_in_db
+        if max_string_length_prompt_in_db is not None
+        else _get_max_string_length_prompt_in_db()
+    )
+    visited: Final[set[int]] = set()  # mutable-ok: ids of the mappings walked so far, which cuts reference cycles
 
-    # Get the object's memory address to track visited objects
-    obj_id: Final = id(request_body)
-    if obj_id in visited:
-        return {}
-    visited.add(obj_id)
+    def _members(mapping: Mapping[str, object], mask: bool) -> Iterator[tuple[str, object, str | None | _WalkedMember]]:
+        return (
+            (key, member, _stored_member(mapping, key, member, mask, keep_compaction_blocks))
+            for key, member in mapping.items()
+            if key not in _SENSITIVE_REQUEST_BODY_KEYS
+        )
 
-    def _sanitize_value(value: object, mask_credentials: bool) -> object:
-        if isinstance(value, Mapping):
-            return _sanitize_request_body_for_spend_logs_payload(
-                value, visited, max_string_length_prompt_in_db, mask_credentials, keep_compaction_blocks
-            )
-        elif isinstance(value, list):
-            return [_sanitize_value(item, mask_credentials) for item in value]
-        elif isinstance(value, str):
-            return _truncated_for_db(_without_tokens(value), max_string_length_prompt_in_db)
+    def _walk_spend_log_body(value: object, mask: bool, levels_left: int) -> object:
+        if levels_left < 0:
+            return _MAX_DEPTH_EXCEEDED
+        mapping: Final = as_str_mapping(value)
+        if mapping is not None:
+            if id(mapping) in visited:
+                return {}
+            visited.add(id(mapping))
+            return {
+                key: _walk_spend_log_body(member, stored.mask_credentials, levels_left - 1)
+                if isinstance(stored, _WalkedMember)
+                else stored
+                for key, member, stored in _members(mapping, mask)
+            }
+        items: Final = as_object_list(value)
+        if items is not None:
+            return [_walk_spend_log_body(item, mask, levels_left - 1) for item in items]
+        if isinstance(value, str):
+            return _truncated_for_db(_without_tokens(value), max_length)
         return value
 
-    def _stored_value(key: str, value: object) -> object:
-        if mask_credentials and _is_request_body_credential(key, value):
-            return REDACTED_BY_LITELM_STRING
-        bounded_summary: Final = _bounded_compaction_summary(request_body, key, value, keep_compaction_blocks)
-        if bounded_summary is not None:
-            return bounded_summary
-        return _sanitize_value(value, mask_credentials and not _is_spend_log_content(request_body, key))
-
-    return {k: _stored_value(k, v) for k, v in request_body.items() if k not in _SENSITIVE_REQUEST_BODY_KEYS}
+    return dict(as_str_mapping(_walk_spend_log_body(request_body, mask_credentials, max_depth)) or {})
 
 
 # Quoted-key form: ``"input"`` / ``'messages'`` / ``"prompt"`` followed by
@@ -1341,8 +1411,8 @@ def sanitize_error_information_for_spend_logs(
     Scoped to the spend-log path — OTEL/Datadog/etc. callbacks still receive
     the untruncated error per ``LITELLM_TRUNCATION_DB_SAFEGUARD_NOTE``.
     """
-    if error_information is None:
-        return None
+    if not isinstance(error_information, Mapping):
+        return error_information
 
     persisted: Final = (
         {**error_information, "error_message": original_exception.spend_log_error_message}
@@ -1358,8 +1428,6 @@ def sanitize_error_information_for_spend_logs(
                 sanitized[field] = _redact_prompt_leaks_in_error_string(value)
         provider_fields: Final[object] = _OBJECT_MAPPING.validate_python(sanitized).get("provider_specific_fields")
         if isinstance(provider_fields, Mapping):
-            from litellm.litellm_core_utils.provider_error_fields import PROMPT_BEARING_PROVIDER_ERROR_KEYS
-
             sanitized["provider_specific_fields"] = _map_nested_error_strings(
                 _OBJECT_MAPPING.validate_python(provider_fields),
                 _redact_prompt_leaks_in_error_string,
@@ -1442,57 +1510,6 @@ def _masked_ip_text(text: str) -> str:
     )
 
 
-def _map_nested_error_strings(
-    value: object,
-    transform: Callable[[str], str],
-    *,
-    redacted_keys: frozenset[str] = frozenset(),
-) -> object:
-    if isinstance(value, str):
-        return transform(value)
-    if not isinstance(value, (Mapping, list)):
-        return value
-    root: Final[dict[object, object] | list[object]] = (  # mutable-ok: iterative tree copy avoids recursion limit
-        {} if isinstance(value, Mapping) else []
-    )
-    stack: Final[list[tuple[object, dict[object, object] | list[object]]]] = [  # mutable-ok: explicit DFS work stack
-        (value, root)
-    ]
-    while stack:
-        current, target = stack.pop()
-        if isinstance(current, Mapping) and isinstance(target, dict):
-            for key, item in _OBJECT_MAPPING.validate_python(current).items():
-                if isinstance(key, str) and key.lower() in redacted_keys:
-                    target[key] = REDACTED_BY_LITELM_STRING
-                elif isinstance(item, str):
-                    target[key] = transform(item)
-                elif isinstance(item, Mapping):
-                    child_dict: dict[object, object] = {}  # mutable-ok: populated iteratively from work stack
-                    target[key] = child_dict
-                    stack.append((_OBJECT_MAPPING.validate_python(item), child_dict))
-                elif isinstance(item, list):
-                    child_list: list[object] = []  # mutable-ok: populated iteratively from work stack
-                    target[key] = child_list
-                    stack.append((_OBJECT_LIST.validate_python(item), child_list))
-                else:
-                    target[key] = item
-        elif isinstance(current, list) and isinstance(target, list):
-            for item in _OBJECT_LIST.validate_python(current):
-                if isinstance(item, str):
-                    target.append(transform(item))
-                elif isinstance(item, Mapping):
-                    child_dict_item: dict[object, object] = {}  # mutable-ok: populated iteratively from work stack
-                    target.append(child_dict_item)
-                    stack.append((_OBJECT_MAPPING.validate_python(item), child_dict_item))
-                elif isinstance(item, list):
-                    child_list_item: list[object] = []  # mutable-ok: populated iteratively from work stack
-                    target.append(child_list_item)
-                    stack.append((_OBJECT_LIST.validate_python(item), child_list_item))
-                else:
-                    target.append(item)
-    return root
-
-
 def _error_information_without_ip_addresses(error_information: Mapping[object, object]) -> Mapping[object, object]:
     """The error information with every IP address in its error message, traceback, and provider fields masked."""
     return {
@@ -1551,9 +1568,11 @@ def _disables_prompt_storage(tenant_metadata: object) -> bool:
 
 def is_no_log_call(kwargs: Mapping[str, object]) -> bool:
     litellm_params: Final = as_str_mapping(kwargs.get("litellm_params"))
+    if litellm_params is None:
+        return False
     return (
-        litellm_params is not None and litellm_params.get("no-log") is True and not litellm.global_disable_no_log_param
-    )
+        litellm_params.get("no-log") is True and not litellm.global_disable_no_log_param
+    ) or is_redacted_no_log_call(litellm_params)
 
 
 def should_store_prompts_for_call(kwargs: Mapping[str, object]) -> bool:
@@ -1628,4 +1647,4 @@ def spend_log_row_with_retained_metadata(
         return row
     metadata: Final = _SPEND_LOGS_METADATA_ADAPTER.validate_json(metadata_json)
     retained: Final = {name: value for name, value in metadata.items() if fields.keeps(name)}
-    return {**row, "metadata": safe_dumps(retained, non_finite_as_null=True)}
+    return {**row, "metadata": safe_dumps(retained, MAX_SPEND_LOG_JSON_DEPTH, non_finite_as_null=True)}

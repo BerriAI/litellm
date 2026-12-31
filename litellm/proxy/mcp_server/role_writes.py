@@ -58,7 +58,7 @@ if TYPE_CHECKING:
 
 _TIME: Final = TypeAdapter(datetime)
 # Deciding takes the time the submission was last changed, which only reading it gives.
-_DECIDES: Final = NeedsPermissions(frozenset({Permission.MCP_SUBMISSION_READ, Permission.MCP_SUBMISSION_DECIDE}))
+_DECIDES: Final = NeedsPermissions(frozenset({Permission.MCP_SUBMISSION_READ, Permission.MCP_SUBMISSION_APPROVE}))
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,7 +221,7 @@ async def _name_is_claimed(prisma_client: "PrismaClient", names: Sequence[str], 
 
 def _refuse_own_submission(submitted: LiteLLM_MCPServerTable, caller: UserAPIKeyAuth) -> None:
     # Nobody decides their own submission, and an unknown submitter could be the reviewer.
-    if submitted.submitted_by is None or submitted.submitted_by == caller.user_id:
+    if submitted.submitted_by is None or not caller.user_id or submitted.submitted_by == caller.user_id:
         require(caller, NeedsProxyAdmin())
 
 

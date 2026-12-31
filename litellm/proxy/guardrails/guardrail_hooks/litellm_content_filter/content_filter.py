@@ -91,6 +91,7 @@ _StreamItemT = TypeVar("_StreamItemT")
 _JSON_ENTRIES: Final = TypeAdapter(list[object])
 GAP_WORD_TOKENIZER: Final = re.compile(r"\b\w+\b")
 SENTENCE_TERMINATORS: Final = re.compile(r"[.!?]+")
+ESCAPED_LINE_BREAK: Final = re.compile(r"\\[nr]")
 
 
 WORD_NUMBER_MAP: Final = {
@@ -374,6 +375,29 @@ class CategoryFileData(TypedDict, total=False):
     additional_block_words: Sequence[str]
     phrase_patterns: Sequence[str]
     match_whole_words: ReadOnly[bool]
+
+
+def _scan_views(text: str) -> tuple[str, ...]:
+    """The text as written, then a same-length copy whose escaped line breaks are whitespace, when they differ."""
+    unescaped: Final = ESCAPED_LINE_BREAK.sub(" \n", text)
+    return (text,) if unescaped == text else (text, unescaped)
+
+
+def _without_edge_escapes(span: tuple[int, int], text: str, view: str) -> tuple[int, int]:
+    """The span a view matched, without the escaped line breaks that view turned into whitespace at its edges."""
+    start: Final = next((at for at in range(*span) if text[at] == view[at]), span[1])
+    end: Final = next((at + 1 for at in reversed(range(start, span[1])) if text[at] == view[at]), start)
+    return start, end
+
+
+def _holds_any(phrases: Sequence[str], text: str) -> bool:
+    return any(phrase in text for phrase in phrases)
+
+
+def _matches_escaped_break_as_written(keyword: str) -> bool:
+    """Whether a keyword can match the characters of an escaped line break, which the unescaped view hides."""
+    first: Final = keyword[:1]
+    return not (first.isalnum() or first == "_") or first in "nr" or "\\" in keyword or "*" in keyword
 
 
 def _contains_whole_phrase(phrase: str, text: str) -> bool:
@@ -1052,6 +1076,24 @@ class ContentFilterGuardrail(CustomGuardrail):
     def _find_pattern_spans(self, text: str, pattern_entry: CompiledPatternEntry) -> list[tuple[int, int]]:
         """Return all match spans for a pattern, applying contextual rules if required."""
 
+        return self._merge_spans(
+            list(
+                itertools.chain.from_iterable(
+                    self._find_pattern_spans_as_written(text, view, pattern_entry) for view in _scan_views(text)
+                )
+            )
+        )
+
+    def _find_pattern_spans_as_written(
+        self, text: str, view: str, pattern_entry: CompiledPatternEntry
+    ) -> Sequence[tuple[int, int]]:
+        spans: Final = (
+            (span, _without_edge_escapes(span, text, view))
+            for span in self._find_pattern_spans_in_view(view, pattern_entry)
+        )
+        return [trimmed if trimmed[0] < trimmed[1] else span for span, trimmed in spans]
+
+    def _find_pattern_spans_in_view(self, text: str, pattern_entry: CompiledPatternEntry) -> Sequence[tuple[int, int]]:
         regex: Final[Pattern[str]] = pattern_entry["regex"]
         keyword_regex: Final[Pattern[str] | None] = pattern_entry.get("keyword_regex")
         allow_word_numbers: Final[bool] = pattern_entry.get("allow_word_numbers", False)
@@ -1295,7 +1337,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         return None
 
     def _check_category_keywords(
-        self, text: str, exceptions: list[str]
+        self, text: str, exceptions: list[str], absent: frozenset[str] = frozenset()
     ) -> tuple[str, str, str, ContentFilterAction] | None:
         """
         Check text for category keywords.
@@ -1303,6 +1345,7 @@ class ContentFilterGuardrail(CustomGuardrail):
         Args:
             text: Text to check
             exceptions: List of exception phrases to ignore
+            absent: Keywords already known not to match the text
 
         Returns:
             Tuple of (keyword, category, severity, action) if match found, None otherwise
@@ -1321,6 +1364,8 @@ class ContentFilterGuardrail(CustomGuardrail):
             severity,
             action,
         ) in self.always_block_category_keywords.items():
+            if keyword in absent:
+                continue
             keyword_pattern_str = self._keyword_to_regex_pattern(keyword)
             if " " in keyword:
                 keyword_found = bool(re.search(keyword_pattern_str, text_lower))
@@ -1333,6 +1378,8 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         # Check category keywords
         for keyword, (category, severity, action) in self.category_keywords.items():
+            if keyword in absent:
+                continue
             # Convert asterisks (*) in keywords to regex wildcards
             # Asterisks are used in the source data to obfuscate profanity (e.g., "fu*c*k" -> "fuck")
             # We treat * as a wildcard matching zero or one character
@@ -1371,6 +1418,24 @@ class ContentFilterGuardrail(CustomGuardrail):
                 )
                 return (keyword, category, severity, action)
         return None
+
+    def _category_keywords_absent_from(self, unescaped: str) -> frozenset[str]:
+        """
+        The category keywords that match no view of a text, found by scanning only its unescaped view.
+
+        A keyword that cannot match an escaped line break as written matches the text as written only where it
+        also matches the unescaped view, so one scan of that view rules it out of both.
+        """
+        unescaped_lower: Final = unescaped.lower()
+        return frozenset(
+            keyword
+            for keyword in itertools.chain(self.always_block_category_keywords, self.category_keywords)
+            if not _matches_escaped_break_as_written(keyword) and not self._keyword_in(keyword, unescaped_lower)
+        )
+
+    def _keyword_in(self, keyword: str, text_lower: str) -> bool:
+        keyword_pattern: Final = self._keyword_to_regex_pattern(keyword)
+        return bool(re.search(keyword_pattern if " " in keyword else r"\b" + keyword_pattern + r"\b", text_lower))
 
     def _check_blocked_words(self, text: str) -> tuple[str, ContentFilterAction, str | None] | None:
         """
@@ -1671,19 +1736,33 @@ class ContentFilterGuardrail(CustomGuardrail):
             all_exceptions.extend(category.exceptions)
 
         # Check conditional categories first
-        conditional_match: Final = self._check_conditional_categories(text, all_exceptions)
+        views: Final = _scan_views(text)
+        conditional_match: Final = next(
+            filter(None, (self._check_conditional_categories(view, all_exceptions) for view in views)), None
+        )
         if conditional_match:
             matched_phrase, category_name, severity, action = conditional_match
             self._handle_conditional_match(matched_phrase, category_name, severity, action, detections)
 
         # Check phrase patterns (regex-based paraphrase detection)
-        phrase_match: Final = self._check_phrase_patterns(text, all_exceptions)
+        phrase_match: Final = next(
+            filter(None, (self._check_phrase_patterns(view, all_exceptions) for view in views)), None
+        )
         if phrase_match:
             matched_phrase, category_name, severity, action = phrase_match
             self._handle_conditional_match(matched_phrase, category_name, severity, action, detections)
 
         # Check category keywords
-        category_keyword_match: Final = self._check_category_keywords(text, all_exceptions)
+        keyword_views: Final = tuple(view for view in views if not _holds_any(all_exceptions, view.lower()))
+        absent_keywords: Final[frozenset[str]] = (
+            self._category_keywords_absent_from(views[-1]) if len(keyword_views) > 1 else frozenset()
+        )
+        category_keyword_match: Final = next(
+            filter(
+                None, (self._check_category_keywords(view, all_exceptions, absent_keywords) for view in keyword_views)
+            ),
+            None,
+        )
         if category_keyword_match:
             keyword, category_name, severity, action = category_keyword_match
             text = self._handle_category_keyword_match(keyword, category_name, severity, action, text, detections)
