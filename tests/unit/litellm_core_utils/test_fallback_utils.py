@@ -2083,8 +2083,9 @@ async def test_acompletion_context_window_fallback_runs_a_hook_that_edits_messag
 
 @pytest.mark.timeout(30, method="thread")
 @pytest.mark.asyncio
-async def test_acompletion_context_window_fallback_to_a_named_provider_uses_that_providers_credentials(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("target", ["anthropic/claude-haiku-5-5", "claude-haiku-5-5"])
+async def test_acompletion_context_window_fallback_to_another_provider_uses_that_providers_credentials(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, target: str
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "num_retries", None)
@@ -2098,7 +2099,7 @@ async def test_acompletion_context_window_fallback_to_a_named_provider_uses_that
         model=SMALL_CONTEXT_MODEL,
         messages=[{"role": "user", "content": "hello"}],
         api_key="caller-openai-key",
-        context_window_fallback_dict={SMALL_CONTEXT_MODEL: "anthropic/claude-haiku-4-5"},
+        context_window_fallback_dict={SMALL_CONTEXT_MODEL: target},
     )
 
     assert [call.request.headers.get("x-api-key") for call in anthropic.calls] == ["anthropic-env-key"]

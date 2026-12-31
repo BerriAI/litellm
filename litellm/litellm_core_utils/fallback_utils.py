@@ -328,11 +328,10 @@ def context_window_fallback_snapshot(request_kwargs: Mapping[str, object], model
     return {**copied, "litellm_logging_obj": request_kwargs.get("litellm_logging_obj")}
 
 
-def _names_another_provider(plan: _FallbackPlan, target: str) -> bool:
-    named: Final = target.split("/", 1)[0] if "/" in target else None
-    if named not in litellm.provider_list:
-        return False
-    return named != _provider_of(plan.original_model, plan.base_kwargs.get("custom_llm_provider"))
+def _reaches_another_provider(plan: _FallbackPlan, target: str) -> bool:
+    requested_provider: Final = plan.base_kwargs.get("custom_llm_provider")
+    original_provider: Final = _provider_of(plan.original_model, requested_provider)
+    return original_provider is None or original_provider != _provider_of(target, requested_provider)
 
 
 def _context_window_fallback(
@@ -340,7 +339,7 @@ def _context_window_fallback(
 ) -> tuple[_FallbackPlan, _FallbackAttempt]:
     positional: Final[Mapping[str, object]] = inspect.signature(call).bind_partial(*args).arguments
     plan: Final = _fallback_plan({**positional, **without(request_kwargs, "context_window_fallback_dict")})
-    provider_bound: Final = _PROVIDER_BOUND_PARAMS if _names_another_provider(plan, target) else frozenset[str]()
+    provider_bound: Final = _PROVIDER_BOUND_PARAMS if _reaches_another_provider(plan, target) else frozenset[str]()
     inherited: Final = without(plan.base_kwargs, *_MODEL_BOUND_PARAMS, "model_info", *provider_bound)
     request: Final = filter_internal_params(_REQUEST_KWARGS.validate_python(safe_deep_copy(inherited)))
     return plan, _FallbackAttempt(
