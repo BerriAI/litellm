@@ -737,6 +737,37 @@ async def test_a_team_key_naming_a_store_is_refused_when_the_store_lookup_fails(
 
 
 @pytest.mark.asyncio
+async def test_a_chat_naming_another_teams_store_that_only_the_database_holds_is_refused():
+    other_teams_row = LiteLLM_ManagedVectorStoresTable(
+        vector_store_id=_OTHER_TEAMS_STORE,
+        custom_llm_provider="openai",
+        vector_store_name=None,
+        vector_store_description=None,
+        vector_store_metadata=None,
+        created_at=None,
+        updated_at=None,
+        litellm_credential_name=None,
+        litellm_params={},
+        team_id="team-b",
+        user_id=None,
+    )
+    with (
+        patch.object(litellm, "vector_store_registry", VectorStoreRegistry(vector_stores=[])),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch(
+            "litellm.proxy.auth.auth_checks.get_managed_vector_store_rows_by_uuids",
+            AsyncMock(return_value=[other_teams_row]),
+        ),
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        await _send_through_the_proxy(
+            "acompletion", "/v1/chat/completions", {"messages": _HELLO, "vector_store_ids": [_OTHER_TEAMS_STORE]}
+        )
+
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.asyncio
 async def test_vertex_discovery_denies_other_team_vector_store_credentials():
     from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
         _base_vertex_proxy_route,
