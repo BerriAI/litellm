@@ -4605,6 +4605,34 @@ async def test_gateway_turn_moves_the_request_only_to_a_proxy_model_the_caller_m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "alias_fields",
+    [
+        pytest.param({"aliases": {"gpt-5-mini": "gpt-5-mini-team"}}, id="key_alias"),
+        pytest.param({"team_model_aliases": {"gpt-5-mini": "gpt-5-mini-team"}}, id="team_alias"),
+    ],
+)
+async def test_gateway_turn_keeps_the_model_when_the_caller_has_an_alias_for_the_returned_name(
+    monkeypatch: pytest.MonkeyPatch, alias_fields: dict[str, object]
+) -> None:
+    data: Final = _routed_request(["all-proxy-models"])
+    data["metadata"]["user_api_key_auth"] = UserAPIKeyAuth(
+        api_key="hashed-key", models=["all-proxy-models"], **alias_fields
+    )
+    private: Final = {"model_name": "gpt-5-mini-team", "litellm_params": {"model": "openai/gpt-5-mini", "api_key": "x"}}
+
+    await _gateway_turn_on_proxy(
+        monkeypatch,
+        data,
+        {"model": "gpt-5-mini"},
+        [*_PROXY_MODELS, private],
+        gateway_turn_request_fields=frozenset({"model"}),
+    )
+
+    assert data["model"] == "gpt-5"
+
+
+@pytest.mark.asyncio
 async def test_gateway_turn_keeps_the_model_when_the_body_is_unsafe_for_the_returned_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

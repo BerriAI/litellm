@@ -484,6 +484,9 @@ async def _caller_may_use(request_data: Mapping[str, object], model: str) -> boo
     ):
         verbose_proxy_logger.debug("Headroom: keeping %s; the caller could not fall back to it by name", requested)
         return False
+    if _caller_aliases(model, auth, llm_router):
+        verbose_proxy_logger.debug("Headroom: keeping the requested model; the caller has an alias for %s", model)
+        return False
     try:
         deployments: Final = llm_router.registry().deployments(model, source="for_request", request=request_data)
         if not deployments:
@@ -525,6 +528,15 @@ async def _caller_may_use(request_data: Mapping[str, object], model: str) -> boo
     if verdict != "allowed":
         verbose_proxy_logger.debug("Headroom: keeping the requested model; %s is %s for this caller", model, verdict)
     return verdict == "allowed"
+
+
+def _caller_aliases(model: str, auth: UserAPIKeyAuth, llm_router: Router) -> bool:
+    """Whether the caller's key or team, or the proxy's alias map, sends ``model`` elsewhere. No alias is applied
+    after this guardrail, so a move to that name would skip it and run the shared model."""
+    from litellm.proxy.litellm_pre_call_utils import caller_alias_target, global_then_key_alias_target
+
+    targets: Final = (caller_alias_target(model, auth, llm_router), global_then_key_alias_target(model, auth))
+    return any(target != model for target in targets)
 
 
 def _with_router_settings(request_data: Mapping[str, object]) -> Mapping[str, object]:
