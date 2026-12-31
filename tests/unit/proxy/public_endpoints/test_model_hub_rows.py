@@ -435,9 +435,7 @@ def test_a_dead_router_never_matches_a_new_one_at_the_same_address():
     assert live == model_hub_rows._served_state(second, ()).router
 
 
-def _publish_one_more(
-    published: list[str], router: litellm.Router
-) -> Callable[[], None]:  # mutable-ok: the test edits this list in place
+def _publish_one_more(published: list[str], router: litellm.Router) -> Callable[[], None]:
     published.append(HIDDEN)
     return lambda: published.remove(HIDDEN)
 
@@ -459,9 +457,7 @@ def _alias_one_more(published: list[str], router: litellm.Router) -> Callable[[]
 async def test_a_change_made_during_a_build_and_undone_after_it_is_not_kept(
     monkeypatch: pytest.MonkeyPatch,
     router: litellm.Router,
-    change: Callable[
-        [list[str], litellm.Router], Callable[[], None]
-    ],  # mutable-ok: the change edits the published list in place
+    change: Callable[[list[str], litellm.Router], Callable[[], None]],
 ):
     published: Final = ["*"]
     every_name: Final = await _hub_names(monkeypatch, published)
@@ -495,9 +491,7 @@ async def test_a_change_made_during_a_build_and_undone_after_it_is_not_kept(
 async def test_a_change_undone_after_a_build_reads_but_before_it_completes_is_not_kept(
     monkeypatch: pytest.MonkeyPatch,
     router: litellm.Router,
-    change: Callable[
-        [list[str], litellm.Router], Callable[[], None]
-    ],  # mutable-ok: the change edits the published list in place
+    change: Callable[[list[str], litellm.Router], Callable[[], None]],
 ):
     published: Final = ["*"]
     every_name: Final = await _hub_names(monkeypatch, published)
@@ -507,7 +501,10 @@ async def test_a_change_undone_after_a_build_reads_but_before_it_completes_is_no
     started: Final = asyncio.Event()
     changed: Final = asyncio.Event()
 
+    listings: Final = Mock()
+
     async def held_after_read(serving: litellm.Router) -> tuple[str, ...]:
+        listings()
         names: Final = await name_every_group(serving)
         started.set()
         await changed.wait()
@@ -518,14 +515,40 @@ async def test_a_change_undone_after_a_build_reads_but_before_it_completes_is_no
     await started.wait()
     undo: Final = change(published, router)
     changed.set()
-    # The build resumes, reads the changed state and finishes. This yield lets the caller undo the change
-    # before the build's done callbacks run.
     await asyncio.sleep(0)
     undo()
-    mid_build: Final = await reading
-    assert isinstance(mid_build, tuple), mid_build
-    assert {row.info.model_group for row in mid_build} != set(every_name)
+    after_undo: Final = await reading
+    assert isinstance(after_undo, tuple), after_undo
 
+    assert listings.call_count == 2, "the build that read the changed state was not thrown away and redone"
+    assert tuple(row.info.model_group for row in after_undo) == every_name
+    assert await _hub_names(monkeypatch, published) == every_name
+    assert listings.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("clock")
+async def test_an_alias_shown_only_while_a_build_starts_is_not_kept(
+    monkeypatch: pytest.MonkeyPatch, router: litellm.Router
+):
+    published: Final = ["*"]
+    every_name: Final = await _hub_names(monkeypatch, published)
+    assert HIDDEN_ALIAS not in every_name
+    model_hub_rows._EVERY_NAME.clear()
+    model_hub_rows._ROWS.clear()
+    aliases: Final = router.registry().aliases()
+    hidden: Final = aliases[HIDDEN_ALIAS]
+
+    reading: Final = asyncio.create_task(published_hub_rows())
+    await asyncio.sleep(0)
+    assert len(model_hub_rows._EVERY_NAME) == 1, "the read has not started its names build yet"
+    aliases[HIDDEN_ALIAS] = NAMED
+    await asyncio.sleep(0)
+    aliases[HIDDEN_ALIAS] = hidden
+    after_undo: Final = await reading
+    assert isinstance(after_undo, tuple), after_undo
+
+    assert tuple(row.info.model_group for row in after_undo) == every_name
     assert await _hub_names(monkeypatch, published) == every_name
 
 

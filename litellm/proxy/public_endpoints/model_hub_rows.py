@@ -82,6 +82,14 @@ def publishes_every_model_group() -> bool:
             return False
 
 
+def _published_list() -> Sequence[object]:
+    match litellm.public_model_groups:
+        case [*names]:
+            return names
+        case _:
+            return ()
+
+
 def _routed_deployments(model_group: str, router: "Router") -> Sequence[Mapping[str, object]]:
     registry: Final = router.registry()
     alias_target: Final = registry.resolve(model_group, kind="alias")
@@ -129,39 +137,56 @@ def _served_state(router: "Router", names: Sequence[object]) -> _ServedState:
     )
 
 
-_NamingAnswer: TypeAlias = tuple[_ServedState, tuple[str, ...]]
-_EVERY_NAME: Final = TTLCache[_ServedState, asyncio.Task[_NamingAnswer]](maxsize=1, ttl=MODEL_HUB_CACHE_TTL_SECONDS)
+@dataclass(frozen=True, slots=True)
+class _Naming:
+    """The names one build produced. built_for is None when the served state moved while it built."""
+
+    built_for: _ServedState | None
+    names: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _NamesRead:
+    names: Sequence[str]
+    current: bool
+
+
+_EVERY_NAME: Final = TTLCache[_ServedState, asyncio.Task[_Naming]](maxsize=1, ttl=MODEL_HUB_CACHE_TTL_SECONDS)
 _ROWS: Final = TTLCache[_ServedState, tuple[ModelGroupRow, ...]](maxsize=1, ttl=MODEL_HUB_CACHE_TTL_SECONDS)
 
 
 async def published_model_group_names(router: "Router") -> Sequence[str]:
+    """A read that got names built for another state than its own reads once more, against the state as it is now."""
+    first: Final = await _read_published_names(router)
+    if first.current:
+        return first.names
+    return (await _read_published_names(router)).names
+
+
+async def _read_published_names(router: "Router") -> _NamesRead:
     public_names: Final = litellm.public_model_groups or ()
     if not publishes_every_model_group():
-        return public_names
+        return _NamesRead(names=public_names, current=True)
     state: Final = _served_state(router, public_names)
     existing: Final = _EVERY_NAME.get(state)
     naming: Final = (
-        existing
-        if existing is not None and _answers_for(existing, state)
-        else _start_naming_every_group(state, router, public_names)
+        existing if existing is not None and _answers_for(existing, state) else _start_naming_every_group(state, router)
     )
-    _, names = await asyncio.shield(naming)
-    return names
+    built: Final = await asyncio.shield(naming)
+    return _NamesRead(names=built.names, current=built.built_for == state)
 
 
-def _answers_for(naming: asyncio.Task[_NamingAnswer], state: _ServedState) -> bool:
+def _answers_for(naming: asyncio.Task[_Naming], state: _ServedState) -> bool:
     """A pending build may still answer. A finished one only answers for the state it read."""
     if not naming.done():
         return True
-    return not naming.cancelled() and naming.exception() is None and naming.result()[0] == state
+    return not naming.cancelled() and naming.exception() is None and naming.result().built_for == state
 
 
-def _start_naming_every_group(
-    state: _ServedState, router: "Router", public_names: Sequence[object]
-) -> asyncio.Task[_NamingAnswer]:
-    naming: Final = asyncio.create_task(_name_every_group(router, public_names))
+def _start_naming_every_group(state: _ServedState, router: "Router") -> asyncio.Task[_Naming]:
+    naming: Final = asyncio.create_task(_name_every_group(router))
 
-    def keep_only_a_current_answer(done: asyncio.Task[_NamingAnswer]) -> None:
+    def keep_only_a_current_answer(done: asyncio.Task[_Naming]) -> None:
         if _EVERY_NAME.get(state) is done and not _answers_for(done, state):
             del _EVERY_NAME[state]
 
@@ -170,20 +195,25 @@ def _start_naming_every_group(
     return naming
 
 
-async def _name_every_group(router: "Router", public_names: Sequence[object]) -> _NamingAnswer:
+async def _name_every_group(router: "Router") -> _Naming:
     from litellm.proxy.proxy_server import every_model_group_name
 
+    # The listing reads its candidate names before it first suspends and the rest is read after it returns,
+    # so the state is taken on both sides: names built across a change hold for no state.
+    before: Final = _served_state(router, litellm.public_model_groups or ())
     every_name: Final = await every_model_group_name(router)
-    names: Final = tuple(
-        dict.fromkeys(
-            (
-                *(name for name in every_name if any(map(_publicly_served, _routed_deployments(name, router)))),
-                *_names_listed_one_by_one(public_names),
+    after: Final = _served_state(router, litellm.public_model_groups or ())
+    return _Naming(
+        built_for=after if before == after else None,
+        names=tuple(
+            dict.fromkeys(
+                (
+                    *(name for name in every_name if any(map(_publicly_served, _routed_deployments(name, router)))),
+                    *_names_listed_one_by_one(_published_list()),
+                )
             )
-        )
+        ),
     )
-    # Read the state in the same synchronous step as the names, so the answer records what it was built from.
-    return _served_state(router, litellm.public_model_groups or ()), names
 
 
 async def _published_model_group_rows() -> tuple[ModelGroupRow, ...] | None:
