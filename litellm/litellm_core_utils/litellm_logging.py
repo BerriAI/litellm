@@ -88,7 +88,6 @@ from litellm.cost.shared.guardrail_cost import (
     with_guardrail_entry,
 )
 from litellm.cost.shared.model_resolution import (
-    base_model_declares_rates,
     base_model_for_pricing,
     base_model_pricing_provider,
     bedrock_arn_without_rates,
@@ -4511,12 +4510,15 @@ class Logging(LiteLLMLoggingBaseClass):
         breakdown: Final = price.cost_breakdown
         priced_by_breakdown: Final = breakdown is not None and math.isclose(breakdown.get("total_cost", 0.0), cost)
         fee: Final = min(_fixed_margin(breakdown), cost) if priced_by_breakdown else 0.0
-        base_model: Final = get_base_model_from_metadata(model_call_details=self.model_call_details)
-        provider: Final = str(self._model_call_details_view.get("custom_llm_provider"))
+        full_price: Final = (
+            breakdown.get("original_cost", 0.0) if breakdown is not None and priced_by_breakdown else 0.0
+        )
+        base_model: Final = get_base_model_from_metadata(model_call_details=self.model_call_details) or ""
+        listed_as: Final = f"{self._model_call_details_view.get('custom_llm_provider')}/{self.model}"
         has_own_price: Final = (
-            cost > fee
-            or any(map(_lists_a_price, (self.get_router_model_id(), f"{provider}/{self.model}")))
-            or (base_model is not None and base_model_declares_rates(base_model, provider))
+            max(cost - fee, full_price) > 0
+            or any(map(_lists_a_price, (self.get_router_model_id(), listed_as)))
+            or any(map(_is_listed_as_free, (base_model, base_model.partition("/")[2])))
         )
         return _DiscardedRound(usage, cost if has_own_price else cost + (discarded.upstream_charge or 0.0), fee)
 
@@ -9483,9 +9485,18 @@ def _get_custom_logger_settings_from_proxy_server(callback_name: str) -> dict:
     return {}
 
 
-def _lists_a_price(model: str | None) -> bool:
+def _listed_prices(model: str | None) -> tuple[object, ...]:
     row: Final = as_str_mapping(model_cost_table.published().get(model)) if model is not None else None
-    return row is not None and any(row.get(key) is not None for key in _CUSTOM_PRICING_KEYS)
+    return () if row is None else tuple(row[key] for key in _CUSTOM_PRICING_KEYS if row.get(key) is not None)
+
+
+def _lists_a_price(model: str | None) -> bool:
+    return bool(_listed_prices(model))
+
+
+def _is_listed_as_free(model: str) -> bool:
+    prices: Final = _listed_prices(model)
+    return bool(prices) and not any(prices)
 
 
 def use_custom_pricing_for_model(litellm_params: object) -> bool:
