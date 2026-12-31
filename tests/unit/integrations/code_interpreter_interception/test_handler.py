@@ -6,10 +6,12 @@ config and records how it is called.
 """
 
 import asyncio
+import importlib
 import json
 import math
 import time
 import uuid
+from concurrent.futures import Future
 from datetime import datetime, timezone
 from collections.abc import Callable, Mapping, Sequence
 from typing import Final
@@ -2673,6 +2675,72 @@ async def test_a_streamed_native_responses_request_prices_each_model_call_of_the
     assert (usage.input_tokens, usage.output_tokens) == _usage_of_every_round(rounds)
     assert usage.cost == pytest.approx(_price_of_every_round(rounds))
     (logged,) = await recorder.success_logs_of(litellm_call_id)
+    assert (logged["prompt_tokens"], logged["completion_tokens"]) == _usage_of_every_round(rounds)
+    assert logged["response_cost"] == pytest.approx(_price_of_every_round(rounds))
+
+
+class _SyncSuccessLogRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: tuple[tuple[object, StandardLoggingPayload], ...] = ()
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        payload: Final = TypeAdapter(StandardLoggingPayload).validate_python(kwargs["standard_logging_object"])
+        self.logged = (*self.logged, (kwargs.get("litellm_call_id"), payload))
+
+
+class _InlineExecutor:
+    def submit(self, fn: Callable[..., object], /, *args: object, **kwargs: object) -> Future[object]:
+        future: Final = Future[object]()
+        future.set_result(fn(*args, **kwargs))
+        return future
+
+
+@pytest.mark.parametrize(
+    "rounds",
+    [((150_000, 10),), ((150_000, 10), (150_000, 10))],
+    ids=["no_code_run", "rounds_under_the_long_context_tier"],
+)
+def test_a_sync_streamed_native_responses_request_prices_each_model_call_of_the_code_interpreter_loop_at_its_own_tier(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, rounds: Sequence[tuple[int, int]]
+):
+    litellm.register_model(
+        {
+            "hosted_vllm/tiered-model": {
+                "litellm_provider": "hosted_vllm",
+                "mode": "chat",
+                "input_cost_per_token": _INPUT_COST_PER_TOKEN,
+                "input_cost_per_token_above_200k_tokens": _INPUT_COST_PER_TOKEN * 10,
+                "output_cost_per_token": _OUTPUT_COST_PER_TOKEN,
+            }
+        }
+    )
+    for module in ("litellm.utils", "litellm.litellm_core_utils.streaming_handler", "litellm.responses.streaming_iterator"):
+        monkeypatch.setattr(importlib.import_module(module), "executor", _InlineExecutor())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _SyncSuccessLogRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox()), recorder])
+    respx_mock.post(f"{_VLLM_API_BASE}/responses").mock(side_effect=_provider_replies(_responses_round, rounds))
+    litellm_call_id: Final = f"ci-sync-responses-stream-{len(rounds)}"
+
+    stream: Final = litellm.responses(
+        model="hosted_vllm/tiered-model",
+        api_base=_VLLM_API_BASE,
+        api_key="transport-only",
+        input="compute",
+        tools=list(_CODE_INTERPRETER_TOOLS),
+        stream=True,
+        litellm_call_id=litellm_call_id,
+    )
+    events: Final = list(stream)
+
+    completed: Final = next(event for event in events if getattr(event, "type", None) == "response.completed")
+    usage: Final = completed.response.usage
+    assert (usage.input_tokens, usage.output_tokens) == _usage_of_every_round(rounds)
+    assert usage.cost == pytest.approx(_price_of_every_round(rounds))
+    (logged,) = tuple(payload for logged_call_id, payload in recorder.logged if logged_call_id == litellm_call_id)
     assert (logged["prompt_tokens"], logged["completion_tokens"]) == _usage_of_every_round(rounds)
     assert logged["response_cost"] == pytest.approx(_price_of_every_round(rounds))
 

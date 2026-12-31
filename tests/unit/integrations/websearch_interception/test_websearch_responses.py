@@ -8,9 +8,10 @@ builds a Responses-format follow-up request.
 
 import asyncio
 import datetime
+import importlib
 import json
-import time
 from collections.abc import AsyncIterable, Callable, Iterable
+from concurrent.futures import Future
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -871,16 +872,17 @@ def _async_responses(stream: bool) -> object:
     return asyncio.run(_async_responses_drained(stream))
 
 
-def _settled_rows(spend: _LoggedSpend, call_type: str) -> list[tuple[int, int, float]]:
-    give_up_at: Final = time.monotonic() + 10
-    seen: list[tuple[int, int, float]] = []  # mutable-ok: rows seen on the previous poll
-    while time.monotonic() < give_up_at:
-        rows = spend.rows_for(call_type)  # rebind-ok: polled until the logging threads stop adding rows
-        if rows and rows == seen:
-            return rows
-        seen = rows  # rebind-ok: polled until the logging threads stop adding rows
-        time.sleep(0.5)
-    return seen
+class _InlineExecutor:
+    def submit(self, fn: Callable[..., object], /, *args: object, **kwargs: object) -> Future[object]:
+        future: Final = Future[object]()
+        future.set_result(fn(*args, **kwargs))
+        return future
+
+
+@pytest.fixture
+def inline_logging(monkeypatch: pytest.MonkeyPatch) -> None:
+    for module in ("litellm.utils", "litellm.litellm_core_utils.streaming_handler", "litellm.responses.streaming_iterator"):
+        monkeypatch.setattr(importlib.import_module(module), "executor", _InlineExecutor())
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
@@ -896,6 +898,7 @@ def test_intercepted_search_turn_bills_every_model_round_it_served(
     monkeypatch: pytest.MonkeyPatch,
     large_round_model: respx.Route,
     perplexity_search: respx.Route,
+    inline_logging: None,
 ) -> None:
     spend: Final = _LoggedSpend()
     monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"]), spend])
@@ -915,7 +918,7 @@ def test_intercepted_search_turn_bills_every_model_round_it_served(
         for usage in served
     ]
     assert len(served) > 1
-    assert _settled_rows(spend, call_type) == [
+    assert spend.rows_for(call_type) == [
         (
             sum(usage["input_tokens"] for usage in served),
             sum(usage["output_tokens"] for usage in served),
