@@ -1201,6 +1201,7 @@ async def run_responses_row_through_a_router(body: Mapping[str, object], success
         ),
         ({"metadata": {"order": "row-1", "model_info": {"base_model": "other-model"}}}, {"order": "row-1"}),
         ({"metadata": {"order": "row-1", "original_model_group": "other-group"}}, {"order": "row-1"}),
+        ({"metadata": {"order": "row-1", "status": "draft"}}, {"order": "row-1", "status": "draft"}),
     ],
     ids=[
         "row-sets-metadata",
@@ -1210,6 +1211,7 @@ async def run_responses_row_through_a_router(body: Mapping[str, object], success
         "row-metadata-sets-internal-rate-limit-keys",
         "row-metadata-sets-its-own-pricing-model",
         "row-metadata-sets-router-bookkeeping",
+        "row-metadata-sets-its-own-status",
     ],
 )
 async def test_responses_rows_send_the_provider_only_the_rows_own_metadata(
@@ -1239,6 +1241,7 @@ async def test_responses_rows_send_the_provider_only_the_rows_own_metadata(
     assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
     assert row.upstream_body.get("metadata") == upstream_metadata
     assert row.logged_metadata.get("requester_metadata") == upstream_metadata
+    assert row.logged_payload["status"] == "success"
     assert row.logged_metadata["user_api_key"] == LiteLLMProxyRequestSetup.get_logged_api_key(row.harness.user)
     assert row.logged_metadata["user_api_key_alias"] == "alias-1"
     assert row.logged_metadata["session_id"] == "session-1"

@@ -172,13 +172,13 @@ def _caller_tags(fields: Mapping[str, object]) -> tuple[str, ...]:
 def _provider_metadata(body: Mapping[str, object], own: Mapping[str, object]) -> Mapping[str, object]:
     if body.get("metadata") is None:
         return {}
-    return {"metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(own))}
+    return {"metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(own), proxy_bucket=False)}
 
 
 def _requester_metadata(body: Mapping[str, object], own: Mapping[str, object]) -> Mapping[str, object]:
     if body.get("metadata") is None:
         return {}
-    return {"requester_metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(own))}
+    return {"requester_metadata": LiteLLMProxyRequestSetup.caller_metadata(dict(own), proxy_bucket=False)}
 
 
 def _row_caller_fields(caller: Mapping[str, object], own: Mapping[str, object]) -> Mapping[str, object]:

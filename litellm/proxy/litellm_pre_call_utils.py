@@ -3176,13 +3176,13 @@ class LiteLLMProxyRequestSetup:
         )
 
     @staticmethod
-    def caller_metadata(value: object) -> dict[str, object]:
+    def caller_metadata(value: object, *, proxy_bucket: bool = True) -> dict[str, object]:
         if not isinstance(value, dict):
             return {}
         return {
             key: field
             for key, field in _REQUEST_FIELDS.validate_python(value).items()
-            if not _is_caller_copy_of_proxy_key(key, proxy_bucket=True)
+            if not _is_caller_copy_of_proxy_key(key, proxy_bucket=proxy_bucket)
         }
 
     @staticmethod
