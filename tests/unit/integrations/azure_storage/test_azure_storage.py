@@ -1313,6 +1313,38 @@ async def test_subclass_with_its_own_upload_method_ends_its_flush_at_a_failed_up
     assert logger._retries is None
 
 
+class _LoggerWhoseOwnAppendRefusesOneLog(AzureBlobStorageLogger):
+    async def _append_data(self, client, base_url: str, json_payload: str) -> None:
+        if "chatcmpl-2" in base_url:
+            raise RuntimeError("the subclass's append refused this log")
+        await super()._append_data(client, base_url, json_payload)
+
+
+class _LoggerWhoseOwnSignInFailsOnce(AzureBlobStorageLogger):
+    sign_ins: int = 0
+
+    async def set_valid_azure_ad_token(self) -> None:
+        self.sign_ins += 1
+        if self.sign_ins == 2:
+            raise RuntimeError("the subclass's identity refused the sign-in")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_lake", ["entra"], indirect=True)
+@pytest.mark.parametrize("subclass", [_LoggerWhoseOwnAppendRefusesOneLog, _LoggerWhoseOwnSignInFailsOnce])
+async def test_subclass_with_its_own_append_or_sign_in_ends_its_flush_at_a_failed_upload_as_before(
+    data_lake, subclass: type[AzureBlobStorageLogger]
+):
+    logger: Final = subclass()
+    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
+
+    await _log_and_flush(logger, _chat_events("chatcmpl-1", "chatcmpl-2", "chatcmpl-3"))
+
+    assert [json.loads(content)["id"] for content in data_lake.files.values() if content] == ["chatcmpl-1"]
+    assert logger._held == []
+    assert logger._retries is None
+
+
 class _LoggerWithItsOwnBatchLoop(AzureBlobStorageLogger):
     async def async_send_batch(self) -> None:
         for item in tuple(self.log_queue):
@@ -1846,7 +1878,7 @@ async def test_newer_log_replaces_the_empty_file_that_the_failed_try_of_the_olde
 @pytest.mark.asyncio
 @pytest.mark.parametrize("data_lake", ["entra"], indirect=True)
 @pytest.mark.parametrize("retry_stores_the_older_log", [True, False])
-async def test_entra_log_sent_after_a_failed_upload_waits_for_the_retry_of_its_file_and_replaces_what_it_left(
+async def test_newer_log_held_untried_replaces_an_empty_file_but_never_the_log_a_retry_stored(
     data_lake, retry_stores_the_older_log: bool
 ):
     logger: Final = AzureBlobStorageLogger(clock=lambda: 1_000.0)
@@ -1874,8 +1906,9 @@ async def test_entra_log_sent_after_a_failed_upload_waits_for_the_retry_of_its_f
     await logger.retry_held_logs()
 
     assert json.loads(next(content for path, content in data_lake.files.items() if "call-1" in path))["status"] == (
-        "success"
+        "failure" if retry_stores_the_older_log else "success"
     )
+    assert logger._held == []
 
 
 @pytest.mark.asyncio
