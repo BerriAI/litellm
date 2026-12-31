@@ -2,10 +2,10 @@
 #    On success, logs events to Promptlayer
 import re
 import traceback
-from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, MutableMapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, MutableMapping, Sequence
 from datetime import datetime
 from functools import cache
-from itertools import chain, takewhile
+from itertools import takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Optional
 
@@ -1249,11 +1249,3 @@ NO_OP_STREAM_CHUNK_HOOK: Final = CustomLogger.async_post_call_streaming_hook
 def subclass_overrides_hook(cls: type, hook_name: str, base: type = CustomLogger) -> bool:
     below_base: Final = takewhile(lambda klass: klass is not base, cls.__mro__)
     return any(hook_name in vars(klass) for klass in below_base)
-
-
-def registered_server_fulfilled_tool_names(callbacks: Iterable[object]) -> frozenset[str]:
-    return frozenset(
-        chain.from_iterable(
-            callback.server_fulfilled_tool_names for callback in callbacks if isinstance(callback, CustomLogger)
-        )
-    )

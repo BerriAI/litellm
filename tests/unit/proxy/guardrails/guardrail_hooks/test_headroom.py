@@ -4688,6 +4688,8 @@ async def _plan_after_a_resolved_retrieve(
     guardrail: HeadroomGuardrail, tool_choice: object, loop_kwargs: Mapping[str, object]
 ) -> AgenticLoopPlan:
     retrieve_hash: Final = "b573993006976af767214fac"
+    request: Final[dict[str, object]] = {HEADROOM_REQUEST_CONTEXT_KEY: _issued_context(retrieve_hash), **loop_kwargs}
+    guardrail.mark_retrieve_tool_added(request)
     with patch.object(
         guardrail.async_handler, "get", new_callable=AsyncMock, return_value=_make_retrieve_response("full rows")
     ):
@@ -4711,7 +4713,7 @@ async def _plan_after_a_resolved_retrieve(
             anthropic_messages_optional_request_params={"tool_choice": json.loads(json.dumps(tool_choice)), "max_tokens": 64},
             logging_obj=None,
             stream=False,
-            kwargs={HEADROOM_REQUEST_CONTEXT_KEY: _issued_context(retrieve_hash), **loop_kwargs},
+            kwargs=request,
         )
 
 

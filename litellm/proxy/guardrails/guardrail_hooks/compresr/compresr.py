@@ -40,7 +40,6 @@ from litellm.integrations.custom_guardrail import (
     is_server_classified_stream,
     log_guardrail_information,
 )
-from litellm.integrations.custom_logger import registered_server_fulfilled_tool_names
 from litellm.litellm_core_utils.agentic_loop_settings import (
     is_first_agentic_round,
     is_last_agentic_follow_up,
@@ -1195,8 +1194,8 @@ class CompresrGuardrail(CustomGuardrail):
         registered: Final[Sequence[object]] = litellm.callbacks
         follow_up_tool_choice: Final = retrieve_follow_up_tool_choice(
             request_params.get("tool_choice"),
-            own_tool_names=self.server_fulfilled_tool_names,
-            server_fulfilled_tool_names=registered_server_fulfilled_tool_names(registered),
+            own_tool_names=self.own_added_tool_names(request),
+            added_tool_names=self.server_tool_names_added_to(request, registered),
             resolved_any=resolved_any,
             first_round=is_first_agentic_round(request),
             last_follow_up=is_last_agentic_follow_up(request),

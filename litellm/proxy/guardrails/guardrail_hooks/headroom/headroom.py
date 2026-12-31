@@ -23,7 +23,6 @@ from litellm.integrations.custom_guardrail import (
     is_server_classified_stream,
     log_guardrail_information,
 )
-from litellm.integrations.custom_logger import registered_server_fulfilled_tool_names
 from litellm.litellm_core_utils.agentic_loop_settings import (
     is_first_agentic_round,
     is_last_agentic_follow_up,
@@ -1157,13 +1156,14 @@ class HeadroomGuardrail(CustomGuardrail):
             merged_tools = list(existing_tools) if isinstance(existing_tools, list) else [retrieve_tool]
 
         if not has_headroom_retrieve_tool(existing_tools):
-            self._allow_added_retrieve_tool(request_data)
+            self._claim_added_retrieve_tool(request_data)
         return {**inputs, "structured_messages": compressed, "tools": merged_tools}  # pyright: ignore[reportReturnType]
 
-    def _allow_added_retrieve_tool(
+    def _claim_added_retrieve_tool(
         self,
-        request_data: dict[str, object],  # mutable-ok: the outgoing request the choice is written on
+        request_data: dict[str, object],  # mutable-ok: the outgoing request the marker and choice are written on
     ) -> None:
+        self.mark_retrieve_tool_added(request_data)
         if (
             "tool_choice" in request_data
             and not is_server_classified_stream(request_data)
@@ -1291,8 +1291,8 @@ class HeadroomGuardrail(CustomGuardrail):
         registered: Final[Sequence[object]] = litellm.callbacks
         follow_up_tool_choice: Final = retrieve_follow_up_tool_choice(
             _REQUEST_DATA_ADAPTER.validate_python(anthropic_messages_optional_request_params).get("tool_choice"),
-            own_tool_names=self.server_fulfilled_tool_names,
-            server_fulfilled_tool_names=registered_server_fulfilled_tool_names(registered),
+            own_tool_names=self.own_added_tool_names(request),
+            added_tool_names=self.server_tool_names_added_to(request, registered),
             resolved_any=any(_issued_in(_retrieve_hash(tc), live_contexts) for tc in tool_calls),
             first_round=is_first_agentic_round(request),
             last_follow_up=is_last_agentic_follow_up(request),

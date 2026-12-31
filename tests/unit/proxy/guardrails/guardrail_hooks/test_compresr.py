@@ -28,6 +28,7 @@ import pytest
 from fastapi import HTTPException
 
 import litellm
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.constants import PRE_CALL_EXECUTED_GUARDRAILS_KEY
 from litellm.integrations.custom_guardrail import guardrail_request_data_with_streaming
@@ -1346,10 +1347,15 @@ async def test_agentic_plan_returns_stored_original(guardrail: CompresrGuardrail
 
 
 async def _plan_after_a_resolved_retrieve(
-    guardrail: CompresrGuardrail, tool_choice: Mapping[str, object], loop_kwargs: Mapping[str, object]
+    guardrail: CompresrGuardrail,
+    tool_choice: Mapping[str, object],
+    loop_kwargs: Mapping[str, object],
+    also_added_by: tuple[CustomGuardrail, ...] = (),
 ) -> AgenticLoopPlan:
     hash_value: Final = hashlib.sha256(TOOL_OUTPUT.encode()).hexdigest()[:24]
-    guardrail._store_originals(_scoped_store_key(_logging_obj("call-id-1")), {hash_value: TOOL_OUTPUT})
+    request: Final = await _compressed_request(guardrail)
+    for adder in also_added_by:
+        adder.mark_retrieve_tool_added(request)
     return await guardrail.async_build_agentic_loop_plan(
         tools={"tool_calls": [_retrieve_tool_call(hash_value, "call_abc")]},
         model="gpt-5.6",
@@ -1361,7 +1367,7 @@ async def _plan_after_a_resolved_retrieve(
         anthropic_messages_optional_request_params={"tool_choice": json.loads(json.dumps(tool_choice))},
         logging_obj=_logging_obj("call-id-1"),
         stream=False,
-        kwargs=dict(loop_kwargs),
+        kwargs={**request, **loop_kwargs},
     )
 
 
@@ -1419,6 +1425,45 @@ async def test_last_follow_up_the_loop_allows_sends_the_callers_choice_without_t
 
 class _OtherRetrieveToolCallback(CustomLogger):
     server_fulfilled_tool_names: ClassVar[frozenset[str]] = frozenset({"other_retrieve"})
+
+
+class _SharedNameRetrieveGuardrail(CustomGuardrail):
+    server_fulfilled_tool_names: ClassVar[frozenset[str]] = frozenset({"shared_retrieve"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("other_guardrail_added_its_tool", "kept_tools"),
+    [
+        pytest.param(False, [{"type": "function", "name": "shared_retrieve"}], id="callers_own_tool_is_kept"),
+        pytest.param(True, [], id="other_guardrails_added_tool_is_dropped"),
+    ],
+)
+async def test_last_follow_up_drops_another_guardrails_tool_only_when_it_added_that_tool(
+    guardrail: CompresrGuardrail,
+    monkeypatch: pytest.MonkeyPatch,
+    other_guardrail_added_its_tool: bool,
+    kept_tools: list[object],
+):
+    other: Final = _SharedNameRetrieveGuardrail(guardrail_name="shared-name-guardrail")
+    monkeypatch.setattr(litellm, "callbacks", [guardrail, other])
+    tool_choice: Final = {
+        "type": "allowed_tools",
+        "mode": "auto",
+        "tools": [
+            {"type": "function", "name": "shared_retrieve"},
+            {"type": "function", "name": COMPRESR_RETRIEVE_TOOL_NAME},
+        ],
+    }
+
+    plan: Final = await _plan_after_a_resolved_retrieve(
+        guardrail, tool_choice, {"_agentic_loop_depth": 2}, (other,) if other_guardrail_added_its_tool else ()
+    )
+
+    assert plan.request_patch is not None
+    assert plan.request_patch.optional_params["tool_choice"] == (
+        {"type": "allowed_tools", "mode": "auto", "tools": kept_tools} if kept_tools else "none"
+    )
 
 
 @pytest.mark.asyncio

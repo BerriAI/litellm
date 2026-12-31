@@ -550,6 +550,10 @@ def _record_guardrail_marker(
     data["metadata"] = {PRE_CALL_EXECUTED_GUARDRAILS_KEY: [marker]}
 
 
+def _added_its_server_tools(callback: CustomLogger, request: Mapping[str, object]) -> bool:
+    return not isinstance(callback, CustomGuardrail) or callback.retrieve_tool_added(request)
+
+
 def is_retrieve_tool_added_marker(marker: object) -> bool:
     return isinstance(marker, str) and marker.startswith(f"{_RETRIEVE_TOOL_ADDED_TOKEN}:")
 
@@ -1321,6 +1325,15 @@ class CustomGuardrail(CustomLogger):
 
     def retrieve_tool_added(self, data: Mapping[str, object]) -> bool:
         return _request_carries_marker(data, self._retrieve_tool_added_marker())
+
+    def own_added_tool_names(self, request: Mapping[str, object]) -> frozenset[str]:
+        return self.server_fulfilled_tool_names if self.retrieve_tool_added(request) else frozenset()
+
+    def server_tool_names_added_to(self, request: Mapping[str, object], callbacks: Iterable[object]) -> frozenset[str]:
+        answering: Final = (c for c in (self, *callbacks) if isinstance(c, CustomLogger))
+        return frozenset(
+            chain.from_iterable(c.server_fulfilled_tool_names for c in answering if _added_its_server_tools(c, request))
+        )
 
     def tool_answering_pre_call_markers(self, callbacks: Iterable[object]) -> frozenset[str]:
         answering: Final = (
