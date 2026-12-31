@@ -35,10 +35,16 @@ class CoolingDeployment:
     ends_at: float | None
     reported_at: float
     report: int
+    served_while_cooling: bool = False
 
     def running(self, now: float) -> bool:
         """Whether the cooldown has a known end that ``now`` has not reached."""
         return self.ends_at is not None and now < self.ends_at
+
+    def awaits_its_end(self, now: float) -> bool:
+        """Whether the cooldown keeps its lines at 2 until its known end: it is running and the router sends the
+        deployment no request before then."""
+        return self.running(now) and not self.served_while_cooling
 
     def sent_after_report(self, sent_at: float | None) -> bool:
         """Whether a request whose provider call started at ``sent_at`` was sent after the latest cooldown report."""
@@ -76,7 +82,9 @@ class DeploymentStateSeriesTracker:
     latest cooldown written. A length counts only while no later cooldown of the deployment has been reported, as the
     store can answer for the earlier cooldown after the later one was written. Requests write their own series, 0 on a
     success and 1 on a failure. A request whose series is a held line writes nothing on it while a holder is inside its
-    known cooldown, and after that writes as with no cooldown, a success clearing the line whenever it was sent. Series
+    known cooldown, and after that writes as with no cooldown, a success clearing the line whenever it was sent. A cooldown reported as ``served_while_cooling``, as
+    under health-check routing with an allowed fails policy, where the router still sends requests to a group whose
+    deployments all cool down, recovers on its first success sent after the report, without waiting for its end. Series
     are told apart by ``exported_line``, the line the metric exports each one on: under a label filter several
     deployments can hold one line, and a recovered deployment keeps holding it while another holder is inside its known
     cooldown.
@@ -110,8 +118,9 @@ class DeploymentStateSeriesTracker:
         with self._lock:
             self._write_request(DeploymentState.PARTIAL_OUTAGE, series)
 
-    def complete_outage(self, derived_from_config: DeploymentStateSeries) -> int:
-        """Reports a cooldown on the series and returns the report, which ``cooldown_lasts`` takes."""
+    def complete_outage(self, derived_from_config: DeploymentStateSeries, served_while_cooling: bool = False) -> int:
+        """Reports a cooldown on the series and returns the report, which ``cooldown_lasts`` takes.
+        ``served_while_cooling`` says the router can still send the deployment requests before the cooldown ends."""
         with self._lock:
             model_id: Final = derived_from_config.model_id
             line: Final = self._line(derived_from_config)
@@ -122,6 +131,7 @@ class DeploymentStateSeriesTracker:
                 ends_at=earlier.ends_at if earlier is not None and earlier.running(now) else None,
                 reported_at=self._wall_clock(),
                 report=next(self._reports),
+                served_while_cooling=served_while_cooling,
             )
             held: Final = self._held.get(line)
             self._held[line] = HeldLine(
@@ -139,7 +149,7 @@ class DeploymentStateSeriesTracker:
                 self._cooling[model_id] = replace(cooling, ends_at=self._clock() + seconds)
 
     def _recovered(self, cooling: CoolingDeployment, sent_at: float | None) -> bool:
-        return not cooling.running(self._clock()) and cooling.sent_after_report(sent_at)
+        return not cooling.awaits_its_end(self._clock()) and cooling.sent_after_report(sent_at)
 
     def _recover(self, cooling: CoolingDeployment, sent_at: float | None) -> None:
         for line in cooling.lines:
@@ -147,10 +157,10 @@ class DeploymentStateSeriesTracker:
                 self._clear(line)
 
     def _clears(self, line: Hashable, sent_at: float | None) -> bool:
-        """Whether a success sent at ``sent_at`` clears the line: every holder's known end has passed and the request
-        was sent after every holder's latest report."""
+        """Whether a success sent at ``sent_at`` clears the line: no holder awaits its known end and the request was
+        sent after every holder's latest report."""
         holders: Final = tuple(self._cooling[holder] for holder in self._held[line].holders)
-        return not any(holder.running(self._clock()) for holder in holders) and all(
+        return not any(holder.awaits_its_end(self._clock()) for holder in holders) and all(
             holder.sent_after_report(sent_at) for holder in holders
         )
 
