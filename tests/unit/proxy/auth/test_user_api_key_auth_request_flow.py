@@ -3685,6 +3685,7 @@ async def test_deferred_body_check_uses_only_the_authenticated_teams_deployments
         ({"aliases": {"key-alias": "pinned-bedrock"}}, "key-alias", {}, False),
         ({}, "no-aws", {"completion_model": "pinned-bedrock"}, False),
         ({}, "unserved-group", {}, False),
+        ({"router_settings": {"fallbacks": [{"no-aws": ["pinned-bedrock"]}]}}, "no-aws-backup,no-aws", {}, False),
     ],
     ids=[
         "plain_group",
@@ -3697,6 +3698,7 @@ async def test_deferred_body_check_uses_only_the_authenticated_teams_deployments
         "key_alias_to_bedrock",
         "completion_model_bedrock",
         "unserved_model",
+        "comma_batch_member_s_router_settings_fallback_to_bedrock",
     ],
 )
 async def test_body_aws_fields_are_checked_against_every_model_the_key_can_be_served_by(
@@ -14201,6 +14203,24 @@ async def test_only_a_proxy_admin_may_name_a_stored_credential_in_a_request_body
             None,
             False,
         ),
+        (
+            {"router_settings": {"fallbacks": [{"no-vertex": ["pinned-vertex"]}]}},
+            "no-vertex-backup, no-vertex",
+            None,
+            False,
+        ),
+        (
+            {"router_settings": {"model_group_alias": {"no-vertex": "pinned-vertex"}}},
+            "no-vertex-backup, no-vertex",
+            None,
+            False,
+        ),
+        (
+            {"router_settings": {"fallbacks": [{"no-vertex": ["no-vertex-backup"]}]}},
+            "no-vertex-backup, no-vertex",
+            None,
+            True,
+        ),
     ],
     ids=[
         "plain_group",
@@ -14213,6 +14233,9 @@ async def test_only_a_proxy_admin_may_name_a_stored_credential_in_a_request_body
         "request_fallbacks_replace_the_router_settings_fallback",
         "strategy_router_leaves_the_field_to_its_tiers",
         "router_settings_fallback_chain_through_a_config_alias",
+        "comma_batch_member_s_router_settings_fallback_to_pinned_vertex",
+        "comma_batch_member_s_router_settings_alias_to_pinned_vertex",
+        "comma_batch_with_router_settings_fallback_to_plain_group",
     ],
 )
 async def test_body_vertex_fields_are_checked_against_every_model_the_key_can_be_served_by(

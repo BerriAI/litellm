@@ -126,6 +126,7 @@ from litellm.proxy.auth.auth_utils import (
     GOOGLE_NATIVE_MODEL_PATH_PARAM,
     StoredCredentialNameRejected,
     abbreviate_api_key,
+    batch_members,
     bearer_credential,
     carries_pinned_field,
     checks_team_s3_buckets_in_handler,
@@ -154,6 +155,7 @@ from litellm.proxy.auth.auth_utils import (
     route_in_additonal_public_routes,
     router_alias_of,
     router_settings_fallback_model_names,
+    runs_as_comma_batch,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import (
     CustomerBudgetExceededError,
@@ -512,6 +514,8 @@ async def body_check_served_models(
     valid_token: UserAPIKeyAuth,
     llm_router: litellm.Router | None,
     dispatch: HandlerDispatch | None = None,
+    *,
+    runs_as_batch: bool,
 ) -> BodyCheckServedModels:
     from litellm.proxy import proxy_server as proxy
 
@@ -521,8 +525,12 @@ async def body_check_served_models(
     router_settings: Final[Mapping[str, object]] = settings if isinstance(settings, Mapping) else MappingProxyType({})
     general_settings: Final = proxy.general_settings_view()
     cli_model: Final = proxy.user_model_view()
+    request_model: Final = request_data.get("model")
+    request_models: Final = (
+        batch_members((request_model,), runs_as_batch) if isinstance(request_model, str) else (request_model,)
+    )
     selected: Final = (
-        request_data.get("model"),
+        *request_models,
         cli_model,
         general_settings.get("completion_model")
         if dispatch is None or dispatch.kind in _COMPLETION_MODEL_KINDS
@@ -3139,7 +3147,13 @@ async def _recheck_request_body_after_key_lookup(
     body_model: Final = request_data.get("model")
     dispatch: Final = handler_dispatch(request)
     served: Final = (
-        await body_check_served_models(request_data, user_api_key_auth_obj, llm_router, dispatch)
+        await body_check_served_models(
+            request_data,
+            user_api_key_auth_obj,
+            llm_router,
+            dispatch,
+            runs_as_batch=runs_as_comma_batch(route, parsed_body_skips_comma_batch(request)),
+        )
         if carries_pinned
         else None
     )

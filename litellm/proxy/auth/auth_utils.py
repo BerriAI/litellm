@@ -1019,7 +1019,7 @@ def parsed_body_skips_comma_batch(request: Request) -> bool:
     return body is not None and body_skips_comma_batch(get_request_route(request), body)
 
 
-def _batch_members(models: tuple[str, ...], runs_as_batch: bool) -> tuple[str, ...]:
+def batch_members(models: tuple[str, ...], runs_as_batch: bool) -> tuple[str, ...]:
     if not runs_as_batch:
         return models
     return tuple(
@@ -1090,7 +1090,7 @@ def _resolve_opt_in_groups(
     aws_fields_reach_provider: bool = True,
     runs_as_batch: bool = True,
 ) -> _OptInGroups:
-    requested: Final = (*_batch_members(models, runs_as_batch), *fallback_models)
+    requested: Final = (*batch_members(models, runs_as_batch), *fallback_models)
     if len(frozenset(requested[1:])) > _MAX_OPT_IN_FALLBACK_MODELS:
         raise ValueError(
             f"Rejected Request: the request names more than {_MAX_OPT_IN_FALLBACK_MODELS} fallback models, "
@@ -1102,7 +1102,7 @@ def _resolve_opt_in_groups(
         if served_models is None
         else _distinct_opt_in_groups(
             _opt_in_model_groups(
-                (*_batch_members(served_models, runs_as_batch), *served_fallback_models) or ("",), llm_router, team_id
+                (*batch_members(served_models, runs_as_batch), *served_fallback_models) or ("",), llm_router, team_id
             ),
             llm_router,
             team_id,
