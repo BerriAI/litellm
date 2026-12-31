@@ -46,21 +46,26 @@ class DatabaseRelay:
         self._writers = ()
 
     async def _serve(self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter) -> None:
-        if self.tripped.is_set() and (
+        tripped_before_connect: Final = self.tripped.is_set()
+        if tripped_before_connect and (
             self._outage_seconds is None or time.monotonic() - self._tripped_at < self._outage_seconds
         ):
             self.refused += 1
             client_writer.close()
             return
-        if self.tripped.is_set():
-            self.reconnected.set()
         server_reader, server_writer = await asyncio.open_connection(self._upstream_host, self._upstream_port)
+        if tripped_before_connect:
+            self.reconnected.set()
+        elif self.tripped.is_set():
+            await close_writer(server_writer)
+            return
         self._writers = (*self._writers, client_writer, server_writer)
+        scanner: Final = TriggerScanner(self._trigger)
 
         async def forward(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, inspect: bool) -> None:
             try:
                 while chunk := await reader.read(65536):
-                    if inspect and self._armed.is_set() and not self.tripped.is_set() and self._trigger in chunk:
+                    if inspect and self._armed.is_set() and not self.tripped.is_set() and scanner.feed(chunk):
                         self._tripped_at = time.monotonic()
                         self.tripped.set()
                         self._drop_all()

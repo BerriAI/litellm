@@ -50,9 +50,11 @@ PUBLISHED_DBU_PER_MILLION: Final = {
     "databricks/databricks-gpt-6-sol": ("28.571", "142.857", "35.714", "2.857"),
     "databricks/databricks-claude-opus-5-5": ("57.143", "285.714", "71.429", "2.857"),
     "databricks/databricks-claude-fable-5-1": ("142.858", "714.286", "178.572", "3.572"),
+    "databricks/system.ai.claude-fable-5-1-pre-efs-zdr": ("142.857", "714.286", "178.571", "3.571"),
     "databricks/databricks-claude-fable-5": ("142.858", "714.286", "178.572", "14.286"),
     "databricks/databricks-claude-fable-5-2": ("114.286", "571.429", "142.857", "2.857"),
     "databricks/system.ai.claude-fable-5-2": ("114.286", "571.429", "142.857", "2.857"),
+    "databricks/system.ai.claude-fable-5-2-pre-efs-zdr": ("114.286", "571.429", "142.857", "2.857"),
     "databricks/databricks-claude-opus-5": ("71.429", "357.143", "89.286", "7.143"),
     "databricks/databricks-claude-opus-4-8": ("71.429", "357.143", "89.286", "7.143"),
     "databricks/databricks-claude-opus-4-7": ("71.429", "357.143", "89.286", "7.143"),
@@ -283,12 +285,14 @@ def test_a_cache_write_rate_effective_later_bills_at_the_input_rate_before_and_t
         "databricks/system.ai.gpt-6-2-sol",
         "databricks/system.ai.claude-opus-5-6",
         "databricks/system.ai.claude-sonnet-5-6",
+        "databricks/system.ai.claude-fable-5-1-pre-efs-zdr",
+        "databricks/system.ai.claude-fable-5-2-pre-efs-zdr",
     ),
 )
 def test_unity_gateway_cache_billing_uses_published_dbu_rates(local_model_cost_map: None, model: str) -> None:
     """Standard short-context DBUs from
     https://www.databricks.com/product/pricing/proprietary-foundation-model-serving,
-    read 2026-12-19 and 2026-12-23; cache writes have a published rate, not an input-rate fallback."""
+    read 2026-12-19, 2026-12-23, and 2026-12-29; cache writes have a published rate, not an input-rate fallback."""
     input_rate, output_rate, write_rate, read_rate = tuple(
         _dollars_per_token(rate) for rate in PUBLISHED_DBU_PER_MILLION[model]
     )
