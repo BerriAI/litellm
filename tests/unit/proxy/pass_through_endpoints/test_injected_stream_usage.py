@@ -57,6 +57,7 @@ class TestStreamUsageRelay:
             request_body={"model": MODEL, "messages": [], "stream": True},
             general_settings={},
             supports_stream_options=lambda: True,
+            served_by_vllm=lambda: True,
         )
 
         assert relay.body == {"model": MODEL, "messages": [], "stream": True, "stream_options": {"include_usage": True}}
@@ -66,7 +67,11 @@ class TestStreamUsageRelay:
         body = {"model": MODEL, "messages": [], "stream": True, "stream_options": {"include_usage": True}}
 
         relay = stream_usage_relay(
-            endpoint="v1/chat/completions", request_body=body, general_settings={}, supports_stream_options=lambda: True
+            endpoint="v1/chat/completions",
+            request_body=body,
+            general_settings={},
+            supports_stream_options=lambda: True,
+            served_by_vllm=lambda: True,
         )
 
         assert relay.body == body
@@ -76,7 +81,11 @@ class TestStreamUsageRelay:
         body = {"model": MODEL, "messages": [], "stream": True}
 
         relay = stream_usage_relay(
-            endpoint="chat/completions", request_body=body, general_settings={}, supports_stream_options=lambda: False
+            endpoint="chat/completions",
+            request_body=body,
+            general_settings={},
+            supports_stream_options=lambda: False,
+            served_by_vllm=lambda: True,
         )
 
         assert relay.body == body
@@ -86,13 +95,18 @@ class TestStreamUsageRelay:
         body = {"model": MODEL, "prompt": "Hi", "stream": True}
 
         by_default = stream_usage_relay(
-            endpoint="completions", request_body=body, general_settings={}, supports_stream_options=lambda: True
+            endpoint="completions",
+            request_body=body,
+            general_settings={},
+            supports_stream_options=lambda: True,
+            served_by_vllm=lambda: True,
         )
         always = stream_usage_relay(
             endpoint="v1/completions",
             request_body=body,
             general_settings={"always_include_stream_usage": True},
             supports_stream_options=lambda: True,
+            served_by_vllm=lambda: True,
         )
 
         assert by_default.body == always.body == {**body, "stream_options": {"include_usage": True}}
@@ -106,6 +120,7 @@ class TestStreamUsageRelay:
             request_body=body,
             general_settings={"always_include_stream_usage": False},
             supports_stream_options=lambda: True,
+            served_by_vllm=lambda: True,
         )
 
         assert relay.body == body
@@ -116,7 +131,11 @@ class TestStreamUsageRelay:
         body = {"model": MODEL, "messages": [], "stream": True, "stream_options": {"include_usage": include_usage}}
 
         relay = stream_usage_relay(
-            endpoint="chat/completions", request_body=body, general_settings={}, supports_stream_options=lambda: True
+            endpoint="chat/completions",
+            request_body=body,
+            general_settings={},
+            supports_stream_options=lambda: True,
+            served_by_vllm=lambda: True,
         )
 
         assert relay.body == {**body, "stream_options": {"include_usage": True}}
@@ -130,7 +149,11 @@ class TestStreamUsageRelay:
         )
 
         relay = stream_usage_relay(
-            endpoint="chat/completions", request_body=body, general_settings={}, supports_stream_options=lambda: True
+            endpoint="chat/completions",
+            request_body=body,
+            general_settings={},
+            supports_stream_options=lambda: True,
+            served_by_vllm=lambda: True,
         )
 
         assert relay.body == {**body, "stream_options": {"include_usage": True}}
@@ -141,7 +164,11 @@ class TestStreamUsageRelay:
         body = {"model": MODEL, "messages": [], "stream": stream, "stream_options": {"include_usage": None}}
 
         relay = stream_usage_relay(
-            endpoint="chat/completions", request_body=body, general_settings={}, supports_stream_options=lambda: True
+            endpoint="chat/completions",
+            request_body=body,
+            general_settings={},
+            supports_stream_options=lambda: True,
+            served_by_vllm=lambda: True,
         )
 
         assert relay.body == body
@@ -165,7 +192,11 @@ class TestStreamUsageRelay:
         body = {"model": MODEL, "messages": [], "stream": True, "stream_options": stream_options}
 
         relay = stream_usage_relay(
-            endpoint="chat/completions", request_body=body, general_settings={}, supports_stream_options=lambda: True
+            endpoint="chat/completions",
+            request_body=body,
+            general_settings={},
+            supports_stream_options=lambda: True,
+            served_by_vllm=lambda: True,
         )
 
         assert relay.body == body
@@ -175,7 +206,11 @@ class TestStreamUsageRelay:
         body = {"model": MODEL, "messages": [], "stream": True, "stream_options": {"continuous_usage_stats": True}}
 
         relay = stream_usage_relay(
-            endpoint="chat/completions", request_body=body, general_settings={}, supports_stream_options=lambda: True
+            endpoint="chat/completions",
+            request_body=body,
+            general_settings={},
+            supports_stream_options=lambda: True,
+            served_by_vllm=lambda: True,
         )
 
         assert relay.body == {**body, "stream_options": {"include_usage": True}}
@@ -185,11 +220,60 @@ class TestStreamUsageRelay:
         body = {"model": MODEL, "input": "Hi", "stream": True}
 
         relay = stream_usage_relay(
-            endpoint="embeddings", request_body=body, general_settings={}, supports_stream_options=lambda: True
+            endpoint="embeddings",
+            request_body=body,
+            general_settings={},
+            supports_stream_options=lambda: True,
+            served_by_vllm=lambda: True,
         )
 
         assert relay.body == body
         assert relay.strips_usage is False
+
+    @pytest.mark.parametrize("include_usage", ["false", "no", "0", 0, 0.0, "true", 1])
+    def test_a_usage_flag_only_vllm_accepts_reaches_any_other_server_as_the_caller_sent_it(self, include_usage):
+        body = {"model": MODEL, "messages": [], "stream": True, "stream_options": {"include_usage": include_usage}}
+
+        relay = stream_usage_relay(
+            endpoint="chat/completions",
+            request_body=body,
+            general_settings={},
+            supports_stream_options=lambda: True,
+            served_by_vllm=lambda: False,
+        )
+
+        assert relay.body == body
+        assert relay.strips_usage is False
+
+    @pytest.mark.parametrize("stream", ["true", 1, "yes"])
+    def test_a_stream_flag_only_vllm_reads_as_true_reaches_any_other_server_as_the_caller_sent_it(self, stream):
+        body = {"model": MODEL, "messages": [], "stream": stream, "stream_options": {"include_usage": None}}
+
+        relay = stream_usage_relay(
+            endpoint="chat/completions",
+            request_body=body,
+            general_settings={},
+            supports_stream_options=lambda: True,
+            served_by_vllm=lambda: False,
+        )
+
+        assert relay.body == body
+        assert relay.strips_usage is False
+
+    @pytest.mark.parametrize("stream_options", [{"include_usage": None}, {"include_usage": False}, {}])
+    def test_a_null_or_false_usage_flag_gets_usage_injected_and_stripped_on_any_other_server(self, stream_options):
+        body = {"model": MODEL, "messages": [], "stream": True, "stream_options": stream_options}
+
+        relay = stream_usage_relay(
+            endpoint="completions",
+            request_body=body,
+            general_settings={},
+            supports_stream_options=lambda: True,
+            served_by_vllm=lambda: False,
+        )
+
+        assert relay.body == {**body, "stream_options": {"include_usage": True}}
+        assert relay.strips_usage is True
 
 
 class TestWithoutInjectedUsageFrames:
