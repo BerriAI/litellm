@@ -614,7 +614,8 @@ def test_terminate_does_not_escalate_once_the_proxy_has_stopped(monkeypatch):
 
 class _ProxyHeldUnreapedByAnotherLite:
     """What `lite autoroute stop` sees while a `lite autoroute start` in another terminal still holds the proxy: SIGTERM
-    makes it exit, and from then on macOS refuses its group with EPERM while its zombie still accepts a signal by pid."""
+    makes it exit, and from then on macOS refuses its group with EPERM while its zombie still accepts a signal by
+    pid."""
 
     def __init__(self) -> None:
         self.pid: Final = 4242
@@ -683,6 +684,22 @@ def test_a_recorded_pid_this_user_may_not_signal_counts_as_running_only_while_th
     monkeypatch.setattr(process_module, "is_port_available", lambda port: port_is_free)
 
     assert is_running(4242, 4321) is expected
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
+@pytest.mark.parametrize(
+    ("serving", "port_is_free", "expected"),
+    [(True, False, True), (True, True, False), (False, True, True)],
+    ids=["serving_proxy_holding_its_port", "pid_reused_after_a_serving_proxy_exited", "proxy_still_starting"],
+)
+def test_a_live_recorded_pid_this_user_may_signal_counts_as_running_by_the_records_serving_mark(
+    monkeypatch, serving, port_is_free, expected
+):
+    monkeypatch.setattr(process_module.os, "getsid", lambda pid: pid)
+    monkeypatch.setattr(process_module.os, "killpg", lambda _pgid, _sig: None)
+    monkeypatch.setattr(process_module, "is_port_available", lambda port: port_is_free)
+
+    assert is_running(4242, 4321, serving=serving) is expected
 
 
 @pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
@@ -867,7 +884,7 @@ def test_stopping_the_launched_proxy_shrugs_off_the_refusal_when_it_exits_betwee
 class TestPidRecordRoundTrip:
     def test_write_then_read_round_trips(self, tmp_path):
         path = tmp_path / "pid.json"
-        record = PidRecord(pid=123, port=4000, config_path="/tmp/config.yaml", log_path="/tmp/proxy.log")
+        record = PidRecord(pid=123, port=4000, config_path="/tmp/config.yaml", log_path="/tmp/proxy.log", serving=True)
 
         write_pid_record(record, path)
 
@@ -890,6 +907,12 @@ class TestPidRecordRoundTrip:
 
         with pytest.raises(UpError, match="invalid or unexpected JSON"):
             read_pid_record(path)
+
+    def test_a_record_written_before_the_serving_mark_reads_as_not_yet_serving(self, tmp_path):
+        path = tmp_path / "pid.json"
+        path.write_text(json.dumps({"pid": 123, "port": 4321, "config_path": "c", "log_path": "l"}))
+
+        assert read_pid_record(path) == PidRecord(pid=123, port=4321, config_path="c", log_path="l", serving=False)
 
     def test_clear_removes_an_existing_record(self, tmp_path):
         path = tmp_path / "pid.json"

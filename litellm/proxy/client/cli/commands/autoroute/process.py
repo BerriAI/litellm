@@ -34,12 +34,14 @@ class ProcessLaunchError(Exception):
 @dataclass(frozen=True, slots=True)
 class PidRecord:
     """No proxy lite launched has a pid of 1 or below, and on Linux signalling the group of pid 1 signals every process
-    the user owns, since killpg(1) is kill(-1)."""
+    the user owns, since killpg(1) is kill(-1). serving turns true once the proxy answered its health check, and from
+    then on it holds its port until it exits."""
 
     pid: Annotated[int, Field(gt=1)]
     port: int
     config_path: str
     log_path: str
+    serving: bool = False
 
 
 _PID_RECORD_ADAPTER: Final = TypeAdapter(PidRecord)
@@ -305,7 +307,13 @@ def write_pid_record(record: PidRecord, path: Path | None = None) -> None:
     resolved_path.parent.mkdir(parents=True, exist_ok=True)
     with open(resolved_path, "w") as f:
         json.dump(
-            {"pid": record.pid, "port": record.port, "config_path": record.config_path, "log_path": record.log_path},
+            {
+                "pid": record.pid,
+                "port": record.port,
+                "config_path": record.config_path,
+                "log_path": record.log_path,
+                "serving": record.serving,
+            },
             f,
             indent=2,
         )
@@ -374,16 +382,17 @@ def _responds(pid: int, *, whole_group: bool, refusal_means_exited: bool = False
     return True
 
 
-def is_running(pid: int, port: int) -> bool:
-    """A recorded pid this user may not signal is another account's live proxy only while something still holds the
-    proxy's port. Once the port is free the proxy is gone and its pid went to another account's process."""
+def is_running(pid: int, port: int, *, serving: bool = False) -> bool:
+    """Once the record says the proxy was serving, or when this user may not signal the pid, it counts as the proxy
+    only while the proxy's port is in use, since a free port then means the proxy is gone and another process got its
+    pid. A proxy still starting has not bound its port, so before it serves, a live pid this user may signal counts."""
     try:
         _signal_proxy(pid, 0, whole_group=_leads_proxy_session(pid, port))
     except ProcessLookupError:
         return False
     except PermissionError:
         return not is_port_available(port)
-    return True
+    return not serving or not is_port_available(port)
 
 
 def _stop(running: Callable[[bool], bool], send: Callable[[int], None], grace_period: float) -> None:
