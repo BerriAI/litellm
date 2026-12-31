@@ -5,12 +5,12 @@ import json
 import re
 import threading
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import lru_cache, partial, reduce
-from itertools import chain, repeat
+from itertools import accumulate, chain, repeat
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Optional, Protocol, Union, cast, get_args
 
@@ -60,7 +60,7 @@ from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMExcepti
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
-    decode_streamed_error_body,
+    decode_error_body,
     get_async_httpx_client,
     get_httpx_client,
 )
@@ -94,6 +94,8 @@ from litellm.types.llms.vertex_ai import (
     GeminiImageURLListItem,
     GeminiThinkingConfig,
     GenerateContentResponseBody,
+    GroundingSegment,
+    GroundingSupport,
     HttpxContentType,
     HttpxPartType,
     LogprobsResult,
@@ -410,6 +412,44 @@ def _with_delta_images(choice: "StreamingChoices", images: tuple[ImageURLListIte
 def _candidate_finish_fields(candidate: Candidates) -> Mapping[str, str] | None:
     reason: Final = candidate.get("finishReason")
     return MappingProxyType({"native_finish_reason": reason}) if reason is not None else None
+
+
+def _char_offset(utf8_text: bytes, byte_offset: int) -> int:
+    return len(utf8_text[:byte_offset].decode(errors="ignore")) + max(0, byte_offset - len(utf8_text))
+
+
+def _segment_origin(utf8_text: bytes, segments: Sequence[GroundingSegment], piece_starts: Sequence[int]) -> int:
+    """
+    The byte of the answer that ``segments`` are counted from. Some Gemini models count
+    from the last text part when the answer has several, and a stream does not mark where
+    that part begins, only each segment's own text shows it.
+    """
+    placed: Final = tuple(
+        (segment.get("startIndex", 0), text.encode()) for segment in segments if (text := segment.get("text"))
+    )
+    if all(utf8_text.startswith(text, start) for start, text in placed):
+        return 0
+    return max(
+        (0, *reversed(piece_starts)),
+        key=lambda origin: sum(utf8_text.startswith(text, origin + start) for start, text in placed),
+    )
+
+
+def _own_origin(utf8_text: bytes, segment: GroundingSegment, piece_starts: Sequence[int], shared: int) -> int:
+    """
+    ``shared`` unless this segment's own text shows it is counted from another answer part:
+    with several cited parts, Gemini counts each part's segments from that part.
+    """
+    text: Final = segment.get("text", "").encode()
+    start: Final = segment.get("startIndex", 0)
+    if not text or utf8_text.startswith(text, shared + start):
+        return shared
+    return next((origin for origin in (0, *piece_starts) if utf8_text.startswith(text, origin + start)), shared)
+
+
+def _answer_pieces(parts: Sequence[HttpxPartType]) -> tuple[str, ...]:
+    contents: Final = (VertexGeminiConfig().get_assistant_content_message(parts=[part])[0] for part in parts)
+    return tuple(filter(None, contents))
 
 
 def _candidate_parts(candidate: Candidates) -> Sequence[HttpxPartType]:
@@ -1979,6 +2019,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         model: str,
         allow_integer_enums: bool = True,
         pin_consts: bool = True,
+        copy_branch_names: bool = True,
     ):
         new_value = deepcopy(value)
         # remove 'strict' from json schema (not supported by Gemini)
@@ -2015,10 +2056,13 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 # - Standard JSON Schema format (lowercase types)
                 # - Supports additionalProperties
                 # - No propertyOrdering needed
-                json_schema: Final[Mapping[str, object]] = schema
+                json_schema: Final = cast(Mapping[str, JsonValue], schema)  # cast-ok: response_format is JSON
+                pins: Final = pin_consts and has_const(cast(JsonValue, schema))  # cast-ok: response schemas are JSON
                 optional_params["response_json_schema"] = with_pins_that_fit(
-                    partial(build_json_schema, json_schema),
-                    pin_consts and has_const(cast(JsonValue, schema)),  # cast-ok: response schemas are JSON
+                    lambda pinned: build_json_schema(
+                        json_schema, pinned, copy_branch_names=copy_branch_names and (pinned or not pins)
+                    ),
+                    pins,
                 )
             else:
                 # Use responseSchema (default, backwards compatible)
@@ -2192,25 +2236,6 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                         f"Cannot specify both `{param_name}` (which maps to `{param_description}`) "
                         "and `thinking_level` in the same request. "
                         "For Gemini 3 models, use `thinking_level` instead."
-                    ),
-                    status_code=400,
-                )
-
-    @staticmethod
-    def _validate_thinking_level_conflicts(
-        optional_params: dict,
-    ) -> None:
-        """
-        Validate that thinking_level and thinking_budget are not both specified.
-        Called when setting thinking_level.
-        """
-        if "thinkingConfig" in optional_params:
-            existing_config: Final = optional_params["thinkingConfig"]
-            if "thinkingBudget" in existing_config:
-                raise litellm.utils.UnsupportedParamsError(
-                    message=(
-                        "Cannot specify both `thinking_level` and `thinking_budget` in the same request. "
-                        "For Gemini 3 models, use `thinking_level` instead of `thinking_budget`."
                     ),
                     status_code=400,
                 )
@@ -2477,7 +2502,9 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         if not has_const(cast(JsonValue, schema_parts)):  # cast-ok: tools and response formats are JSON request data
             return True
         response_params: Final[dict[str, object]] = {}  # mutable-ok: the transformation writes the schema into it
-        self.apply_response_schema_transformation(response_format, response_params, model, allow_integer_enums)
+        self.apply_response_schema_transformation(
+            response_format, response_params, model, allow_integer_enums, copy_branch_names=False
+        )
         tools: Final = [
             with_enums_that_fit(
                 self._tools_builder(
@@ -2506,6 +2533,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         *,
         allowed_openai_params: Sequence[str] = (),
         allow_unsupported_n: bool = False,
+        copy_branch_names: bool = True,
     ) -> dict:
         request_params: Final = tool_params_without_hosted_mcp(
             non_default_params,
@@ -2591,6 +2619,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     model=model,
                     allow_integer_enums=allow_integer_enums,
                     pin_consts=pins_fit,
+                    copy_branch_names=copy_branch_names,
                 )
             elif param == "frequency_penalty":
                 if self._supports_penalty_parameters(model):
@@ -2802,16 +2831,6 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         }
 
     _GEMINI_FINISH_REASON_KEYS: Final[frozenset[str]] = frozenset(get_args(GeminiFinishReason))
-
-    @staticmethod
-    def get_finish_reason_mapping() -> dict[str, OpenAIChatCompletionFinishReason]:
-        """
-        Return Dictionary of Gemini/Vertex AI finish reasons and their
-        OpenAI-compatible mappings.
-        """
-        from litellm.litellm_core_utils.core_helpers import _FINISH_REASON_MAP
-
-        return {k: v for k, v in _FINISH_REASON_MAP.items() if k in VertexGeminiConfig._GEMINI_FINISH_REASON_KEYS}
 
     def translate_exception_str(self, exception_string: str):
         if (
@@ -3627,16 +3646,22 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
     def _convert_grounding_metadata_to_annotations(
         grounding_metadata: list[dict],
         content_text: str | None,
+        piece_starts: Sequence[int] = (),
     ) -> list[ChatCompletionAnnotation]:
         """
         Convert Vertex AI grounding metadata to OpenAI-style annotations.
+
+        Gemini counts segment offsets in UTF-8 bytes of the answer, OpenAI annotations count characters.
         """
 
         annotations: Final[list[ChatCompletionAnnotation]] = []
+        utf8_text: Final = None if content_text is None else content_text.encode()
 
         for metadata in grounding_metadata:
             # Extract groundingSupports - these map text segments to sources
-            grounding_supports = metadata.get("groundingSupports", [])
+            grounding_supports = cast(  # cast-ok: Candidates types these supports, the caller only widens them
+                Sequence[GroundingSupport], metadata.get("groundingSupports", [])
+            )
             grounding_chunks = metadata.get("groundingChunks", [])
 
             # Build a map of chunk indices to web URIs
@@ -3649,6 +3674,14 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                         "title": web_data.get("title", ""),
                     }
 
+            shared_origin = (
+                0
+                if utf8_text is None
+                else _segment_origin(
+                    utf8_text, tuple(support.get("segment", {}) for support in grounding_supports), piece_starts
+                )
+            )
+
             # Process each grounding support to create annotations
             for support in grounding_supports:
                 segment = support.get("segment", {})
@@ -3658,15 +3691,20 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 # Get the chunk indices for this support
                 chunk_indices = support.get("groundingChunkIndices", [])
 
-                if start_index is not None and end_index is not None and chunk_indices:
+                if isinstance(start_index, int) and isinstance(end_index, int) and chunk_indices:
+                    origin = 0 if utf8_text is None else _own_origin(utf8_text, segment, piece_starts, shared_origin)
                     for chunk_index in chunk_indices:
                         if chunk_index not in chunk_to_uri_map:
                             continue
                         uri_info = chunk_to_uri_map[chunk_index]
 
                         url_citation: ChatCompletionAnnotationURLCitation = {
-                            "start_index": start_index,
-                            "end_index": end_index,
+                            "start_index": start_index
+                            if utf8_text is None
+                            else _char_offset(utf8_text, origin + start_index),
+                            "end_index": end_index
+                            if utf8_text is None
+                            else _char_offset(utf8_text, origin + end_index),
                             "url": uri_info["url"],
                             "title": uri_info["title"],
                         }
@@ -3688,6 +3726,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         keeps_requested_audio_format: bool = False,
         wraps_raw_audio_as_wav: bool = False,
         streamed_function_calls: Mapping[int, Sequence[ArgumentsFragment]] = MappingProxyType({}),
+        streamed_answers: Mapping[int, Sequence[str]] = MappingProxyType({}),
     ) -> tuple[list[dict[str, object]], list[dict[str, object]], list, list, int]:
         """
         Helper method to process candidates and extract metadata
@@ -3779,9 +3818,14 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     chat_completion_message["reasoning_content"] = reasoning_content
 
                 if candidate_grounding_metadata:
+                    pieces = (
+                        *streamed_answers.get(candidate.get("index", idx), ()),
+                        *_answer_pieces(candidate["content"]["parts"]),
+                    )
                     annotations = VertexGeminiConfig._convert_grounding_metadata_to_annotations(
                         grounding_metadata=candidate_grounding_metadata,
-                        content_text=content,
+                        content_text="".join(pieces),
+                        piece_starts=tuple(accumulate((len(piece.encode()) for piece in pieces[:-1]), initial=0)),
                     )
                     if annotations:
                         chat_completion_message["annotations"] = annotations
@@ -3895,6 +3939,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         keeps_requested_audio_format: bool = False,
         *,
         streamed_function_calls: Mapping[int, Sequence[ArgumentsFragment]] = MappingProxyType({}),
+        streamed_answers: Mapping[int, Sequence[str]] = MappingProxyType({}),
     ) -> tuple[  # mutable-ok: mirrors override contract
         list[dict[str, object]],
         list[dict[str, object]],
@@ -3910,6 +3955,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             thought_signature_in_tool_call_id,
             keeps_requested_audio_format,
             streamed_function_calls=streamed_function_calls,
+            streamed_answers=streamed_answers,
         )
 
     def transform_response(
@@ -4196,6 +4242,17 @@ def _log_generate_request(
     )
 
 
+def _rejected_stream_error(rejection: httpx.HTTPStatusError) -> VertexAIError:
+    return VertexAIError(
+        status_code=rejection.response.status_code,
+        message=VertexGeminiConfig().translate_exception_str(
+            decode_error_body(rejection.response.content, rejection.response)
+        ),
+        headers=rejection.response.headers,
+        response=rejection.response,
+    )
+
+
 async def make_call(
     client: AsyncHTTPHandler | None,  # module-level client
     gemini_client: AsyncHTTPHandler | None,  # if passed by user
@@ -4228,13 +4285,9 @@ async def make_call(
         )
         response.raise_for_status()
     except httpx.HTTPStatusError as e:
-        exception_string: Final = decode_streamed_error_body(await e.response.aread())
+        await e.response.aread()
         known_cached_contents.forget_rejected(request_body.get("cachedContent"), e.response.status_code)
-        raise VertexAIError(
-            status_code=e.response.status_code,
-            message=VertexGeminiConfig().translate_exception_str(exception_string),
-            headers=e.response.headers,
-        )
+        raise _rejected_stream_error(e)
     if response.status_code != 200 and response.status_code != 201:
         raise VertexAIError(
             status_code=response.status_code,
@@ -4306,7 +4359,7 @@ def make_sync_call(
         )
     except httpx.HTTPStatusError as e:
         known_cached_contents.forget_rejected(request_body.get("cachedContent"), e.response.status_code)
-        raise
+        raise _rejected_stream_error(e)
 
     if response.status_code != 200 and response.status_code != 201:
         raise VertexAIError(
@@ -4503,7 +4556,7 @@ class VertexLLM(VertexBase):
             completion_stream=None,
             make_call=open_with_fresh_cache,
             model=model,
-            custom_llm_provider="vertex_ai_beta",
+            custom_llm_provider="gemini" if custom_llm_provider == "gemini" else "vertex_ai_beta",
             logging_obj=logging_obj,
         )
         return streaming_response
@@ -4825,7 +4878,7 @@ class VertexLLM(VertexBase):
                 completion_stream=None,
                 make_call=open_with_fresh_cache,
                 model=model,
-                custom_llm_provider="vertex_ai_beta",
+                custom_llm_provider="gemini" if custom_llm_provider == "gemini" else "vertex_ai_beta",
                 logging_obj=logging_obj,
             )
 
@@ -5122,6 +5175,9 @@ class ModelResponseIterator:
         self._web_search_calls_by_choice: Mapping[int, Mapping[str, ResponseFunctionWebSearch]] = MappingProxyType({})
         self._answer_offset: int = 0
         self._hop_answer_bytes: int = 0
+        self._streamed_answers: Final[  # mutable-ok: appending keeps the work per chunk constant on long answers
+            defaultdict[int, list[str]]
+        ] = defaultdict(list)
         self._held_thought_images: Mapping[int, tuple[ImageURLListItem, ...]] = MappingProxyType({})
         self._image_settled_indexes: frozenset[int] = frozenset()
         self._fails_malformed_without_output: Final = fails_malformed_without_output
@@ -5194,7 +5250,10 @@ class ModelResponseIterator:
             thought_signature_in_tool_call_id=self.thought_signature_in_tool_call_id,
             keeps_requested_audio_format=self._keeps_requested_audio_format,
             streamed_function_calls=streamed.fragments,
+            streamed_answers=self._streamed_answers,
         )
+        for idx, candidate in enumerate(streamed.candidates):
+            self._streamed_answers[candidate.get("index", idx)].extend(_answer_pieces(_candidate_parts(candidate)))
 
         # Track whether tool_calls have been seen across streaming chunks.
         # Gemini sends tool_calls and finishReason in separate chunks,
@@ -5698,6 +5757,8 @@ class ModelResponseIterator:
                 return self.chunk_parser(chunk=decoded)
 
     def _common_chunk_parsing_logic(self, chunk: str) -> Optional["ModelResponseStream"]:
+        if chunk.startswith(":") and not self._json_buffer:
+            return None
         try:
             chunk = litellm.CustomStreamWrapper.strip_sse_data_from_chunk(chunk) or ""
             if len(chunk) > 0:

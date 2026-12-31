@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 
 import litellm
@@ -218,7 +220,23 @@ def test_remove_prompt_is_a_no_op_for_an_unknown_registry_key(isolated_callbacks
 
 @pytest.mark.parametrize(
     ("raw_version", "expected"),
-    [(2, 2), ("2", 2), (None, None), ("v2", None), (True, None), (2.0, None)],
+    [(2, 2), ("2", 2), ("１", 1), ("١٢", 12), (None, None), ("v2", None), (True, None), (2.0, None)],
 )
 def test_parse_prompt_version_accepts_integers_and_json_strings(raw_version: object, expected: int | None) -> None:
     assert parse_prompt_version(raw_version) == expected
+
+
+@pytest.mark.parametrize("raw_version", ["²", "１²", "①"])
+def test_parse_prompt_version_ignores_digit_strings_int_cannot_parse(raw_version: str) -> None:
+    assert raw_version.isdigit()
+    assert parse_prompt_version(raw_version) is None
+
+
+def test_parse_prompt_version_ignores_digit_strings_over_the_int_digit_limit() -> None:
+    digit_limit = 640
+    previous_limit = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(digit_limit)
+    try:
+        assert parse_prompt_version("9" * (digit_limit + 1)) is None
+    finally:
+        sys.set_int_max_str_digits(previous_limit)

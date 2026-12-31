@@ -105,10 +105,6 @@ class ReplicateConfig(BaseConfig):
             "top_p",
             "stop",
             "seed",
-            "tools",
-            "tool_choice",
-            "functions",
-            "function_call",
         ]
 
     def map_openai_params(
@@ -128,10 +124,8 @@ class ReplicateConfig(BaseConfig):
                     optional_params["max_tokens"] = value
                 else:
                     optional_params["max_new_tokens"] = value
-            if param == "temperature":
-                optional_params["temperature"] = value
-            if param == "top_p":
-                optional_params["top_p"] = value
+            if param in ("temperature", "top_p", "seed"):
+                optional_params[param] = value
             if param == "stop":
                 optional_params["stop_sequences"] = value
 

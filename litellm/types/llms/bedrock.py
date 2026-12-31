@@ -122,6 +122,14 @@ class BedrockConverseReasoningContentBlock(TypedDict, total=False):
     redactedContent: str
 
 
+@dataclass(frozen=True, slots=True)
+class BedrockConverseReasoningSigner:
+    name: str
+
+
+BedrockConverseReasoningTarget: TypeAlias = Literal["claude", "other"] | BedrockConverseReasoningSigner
+
+
 class BedrockConverseReasoningContentBlockDelta(TypedDict, total=False):
     signature: str
     redactedContent: str
@@ -535,9 +543,28 @@ class ServerSentEvent:
 COHERE_EMBEDDING_INPUT_TYPES = Literal["search_document", "search_query", "classification", "clustering", "image"]
 
 
+class CohereEmbeddingTextContent(TypedDict):
+    type: ReadOnly[Literal["text"]]
+    text: ReadOnly[str]
+
+
+class CohereEmbeddingImageUrl(TypedDict):
+    url: ReadOnly[str]
+
+
+class CohereEmbeddingImageContent(TypedDict):
+    type: ReadOnly[Literal["image_url"]]
+    image_url: ReadOnly[CohereEmbeddingImageUrl]
+
+
+class CohereEmbeddingInput(TypedDict):
+    content: ReadOnly[Sequence[CohereEmbeddingTextContent | CohereEmbeddingImageContent]]
+
+
 class CohereEmbeddingRequest(TypedDict, total=False):
     texts: list[str]
     images: list[str]
+    inputs: ReadOnly[Sequence[CohereEmbeddingInput]]
     input_type: Required[COHERE_EMBEDDING_INPUT_TYPES]
     truncate: Literal["NONE", "START", "END"]
     embedding_types: Literal["float", "int8", "uint8", "binary", "ubinary"]
@@ -548,13 +575,6 @@ class CohereEmbeddingRequest(TypedDict, total=False):
 
 class CohereEmbeddingRequestWithModel(CohereEmbeddingRequest):
     model: Required[str]
-
-
-class CohereEmbeddingResponse(TypedDict):
-    embeddings: list[list[float]]
-    id: str
-    response_type: Literal["embedding_floats"]
-    texts: list[str]
 
 
 class AmazonTitanV2EmbeddingRequest(TypedDict, total=False):
@@ -624,13 +644,6 @@ class TwelveLabsMarengoEmbeddingRequest(TypedDict, total=False):
     useFixedLengthSec: float
     minClipSec: int
     embeddingOption: list[TWELVELABS_EMBEDDING_OPTIONS]
-
-
-class TwelveLabsMarengoEmbeddingResponse(TypedDict):
-    embedding: list[float]
-    embeddingOption: TWELVELABS_EMBEDDING_OPTIONS
-    startSec: float
-    endSec: float
 
 
 TWELVELABS_MARENGO_3_INPUT_TYPES: TypeAlias = Literal["text", "image", "video", "audio", "text_image", "multi_input"]
@@ -860,35 +873,8 @@ class NovaSegmentedEmbeddingParams(TypedDict, total=False):
     audio: NovaAudioParamsWithSegmentation
 
 
-class NovaEmbeddingRequest(TypedDict, total=False):
-    schemaVersion: str  # "nova-multimodal-embed-v1"
-    taskType: Literal["SINGLE_EMBEDDING", "SEGMENTED_EMBEDDING"]
-    singleEmbeddingParams: NovaSingleEmbeddingParams
-    segmentedEmbeddingParams: NovaSegmentedEmbeddingParams
-
-
-class NovaEmbeddingItem(TypedDict, total=False):
-    embeddingType: NOVA_EMBEDDING_TYPES
-    embedding: Required[list[float]]
-    truncatedCharLength: int  # Only for text
-
-
-class NovaEmbeddingResponse(TypedDict):
-    embeddings: list[NovaEmbeddingItem]
-
-
 class NovaS3OutputDataConfig(TypedDict):
     s3Uri: str
-
-
-class NovaOutputDataConfig(TypedDict):
-    s3OutputDataConfig: NovaS3OutputDataConfig
-
-
-class NovaAsyncInvokeRequest(TypedDict):
-    modelId: str
-    modelInput: NovaEmbeddingRequest
-    outputDataConfig: NovaOutputDataConfig
 
 
 AmazonEmbeddingRequest = (
@@ -1110,40 +1096,6 @@ class BedrockCreateBatchRequest(TypedDict, total=False):
 
 
 BedrockBatchJobStatus = Literal["Submitted", "InProgress", "Completed", "Failed", "Stopping", "Stopped"]
-
-
-class BedrockCreateBatchResponse(TypedDict):
-    """
-    Response structure from creating a Bedrock batch inference job.
-
-    Reference: https://docs.aws.amazon.com/bedrock/latest/APIReference/API_CreateModelInvocationJob.html
-    """
-
-    jobArn: str
-    jobName: str
-    status: BedrockBatchJobStatus
-
-
-class BedrockGetBatchResponse(TypedDict, total=False):
-    """
-    Response structure from getting a Bedrock batch inference job.
-
-    Reference: https://docs.aws.amazon.com/bedrock/latest/APIReference/API_GetModelInvocationJob.html
-    """
-
-    jobArn: str
-    jobName: str
-    modelId: str
-    roleArn: str
-    status: BedrockBatchJobStatus
-    message: str | None
-    submitTime: str | None
-    lastModifiedTime: str | None
-    endTime: str | None
-    inputDataConfig: BedrockInputDataConfig
-    outputDataConfig: BedrockOutputDataConfig
-    timeoutDurationInHours: int | None
-    clientRequestToken: str | None
 
 
 class BedrockToolBlock(TypedDict, total=False):

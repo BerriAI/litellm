@@ -63,7 +63,7 @@ impl Refusal {
         Self {
             kind: Some(record::denied_type(*list).to_owned()),
             at_authentication: true,
-            ..Self::new(StatusCode::FORBIDDEN, denial.to_string())
+            ..Self::new(StatusCode::NOT_FOUND, denial.to_string())
         }
     }
 }

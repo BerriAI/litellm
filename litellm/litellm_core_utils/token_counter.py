@@ -36,6 +36,10 @@ from litellm.constants import (
     DEFAULT_IMAGE_TOKEN_COUNT,
     DEFAULT_IMAGE_WIDTH,
     DEFAULT_MAX_RECURSE_DEPTH,
+    GEMINI_2_ONE_PAGE_PDF_TOKENS,
+    GEMINI_2_PDF_PAGE_TOKENS,
+    GEMINI_HIGH_PDF_PAGE_TOKENS,
+    GEMINI_PDF_PAGE_TOKENS,
     MAX_IMAGE_URL_DOWNLOAD_SIZE_MB,
     MAX_LONG_SIDE_FOR_IMAGE_HIGH_RES,
     MAX_SHORT_SIDE_FOR_IMAGE_HIGH_RES,
@@ -65,7 +69,7 @@ from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_custom_tool_format_to_responses_shape,
 )
-from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR, gemini_file_detail
 from litellm.litellm_core_utils.tokenizer import HuggingFaceTokenizer, OpenAIEncoding
 
 if TYPE_CHECKING:
@@ -101,6 +105,28 @@ class UnsupportedContentTypeError(ValueError):
     pass
 
 
+def _deployment_token_limit(
+    model: str, custom_llm_provider: str | None, deployment_model_info: Mapping[str, object] | None, field: str
+) -> int | None:
+    from litellm.utils import own_token_limit, own_token_limit_applies
+
+    own: Final = own_token_limit(deployment_model_info, field)
+    return own if own is not None and own_token_limit_applies(model, custom_llm_provider, field) else None
+
+
+def _looked_up_max_input_tokens(
+    model: str, api_base: str | None, api_key: str | None, has_own_output_limit: bool
+) -> object:
+    from litellm.utils import get_model_info_for_call
+
+    try:
+        return get_model_info_for_call(model, None, api_base, api_key)["max_input_tokens"]
+    except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for an unmapped model
+        if has_own_output_limit:
+            return None
+        raise
+
+
 def get_modified_max_tokens(
     model: str,
     base_model: str,
@@ -110,6 +136,8 @@ def get_modified_max_tokens(
     buffer_num: float | None,
     api_base: str | None = None,
     api_key: str | None = None,
+    deployment_model_info: Mapping[str, object] | None = None,
+    custom_llm_provider: str | None = None,
 ) -> int | None:
     """
     Params:
@@ -117,20 +145,23 @@ def get_modified_max_tokens(
     Returns the user's max output tokens, adjusted for:
     - the size of input - for models where input + output can't exceed X
     - model max output tokens - for models where there is a separate output token limit
+
+    A limit the deployment's own ``model_info`` sets counts where the catalog sets none for ``model``.
     """
     try:
         if user_max_tokens is None:
             return None
 
-        from litellm.utils import get_model_info_for_call
-
-        max_output_tokens: Final = litellm.get_max_tokens(model=base_model)  # assume min context window is 4k tokens
+        own_max_output_tokens: Final = _deployment_token_limit(
+            model, custom_llm_provider, deployment_model_info, "max_output_tokens"
+        )
+        max_output_tokens: Final = (
+            own_max_output_tokens if own_max_output_tokens is not None else litellm.get_max_tokens(model=base_model)
+        )
 
         ## UNKNOWN MAX OUTPUT TOKENS - return user defined amount
         if max_output_tokens is None:
             return user_max_tokens
-
-        _model_info: Final = get_model_info_for_call(model, None, api_base, api_key)
 
         input_tokens = litellm.token_counter(model=base_model, messages=messages)
 
@@ -146,7 +177,15 @@ def get_modified_max_tokens(
         input_tokens += int(token_buffer)
         verbose_logger.debug("max_output_tokens: %s, user_max_tokens: %s", max_output_tokens, user_max_tokens)
         ## CASE 1: model input + output can't exceed X - happens when max input = max output, e.g. gpt-3.5-turbo
-        if _model_info["max_input_tokens"] == max_output_tokens:
+        own_max_input_tokens: Final = _deployment_token_limit(
+            model, custom_llm_provider, deployment_model_info, "max_input_tokens"
+        )
+        max_input_tokens: Final = (
+            own_max_input_tokens
+            if own_max_input_tokens is not None
+            else _looked_up_max_input_tokens(model, api_base, api_key, own_max_output_tokens is not None)
+        )
+        if max_input_tokens == max_output_tokens:
             verbose_logger.debug("input_tokens: %s, max_output_tokens: %s", input_tokens, max_output_tokens)
             if input_tokens > max_output_tokens:
                 pass  # allow call to fail normally - don't set max_tokens to negative.
@@ -766,7 +805,7 @@ _MEDIA_FILE_CHARS_PER_TOKEN: Final = 4
 _EmbeddingInputT = TypeVar("_EmbeddingInputT")
 
 
-def _max_input_tokens(model: str) -> int | None:
+def max_input_tokens(model: str) -> int | None:
     try:
         limit: Final = litellm.get_model_info(model).get("max_input_tokens")
     except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for an unmapped model
@@ -776,7 +815,7 @@ def _max_input_tokens(model: str) -> int | None:
 
 def _media_file_tokens(data: str, models: Sequence[str]) -> int:
     text_estimate: Final = len(data) // _MEDIA_FILE_CHARS_PER_TOKEN
-    ceilings: Final = tuple(map(_max_input_tokens, models))
+    ceilings: Final = tuple(map(max_input_tokens, models))
     known_ceilings: Final = tuple(ceiling for ceiling in ceilings if ceiling is not None)
     if not known_ceilings or len(known_ceilings) != len(ceilings):
         return text_estimate
@@ -1015,7 +1054,7 @@ TokenCounterFunction = Callable[[str], int]
 Type for a function that counts tokens in a string.
 """
 
-PdfPagePricing: TypeAlias = Literal["openai", "claude", "text"]
+PdfPagePricing: TypeAlias = Literal["openai", "claude", "text", "gemini", "gemini_high", "gemini_2"]
 PdfDocumentPricing: TypeAlias = PdfPagePricing | Literal["single_image"]
 
 
@@ -1194,10 +1233,21 @@ def _is_openai_or_azure_model(model: str) -> bool:
     return _is_openai_chat_model(model) or _openai_model_family(model) is not None or _is_azure_openai_chat_model(model)
 
 
+_GEMINI_MAJOR_VERSION: Final = re.compile(r"gemini-(\d+)")
+
+
+def _gemini_pdf_page_pricing(model: str) -> PdfPagePricing:
+    version: Final = _GEMINI_MAJOR_VERSION.search(model)
+    return "gemini_2" if version is not None and int(version.group(1)) <= 2 else "gemini"
+
+
 def pdf_page_pricing(model: str | None) -> PdfPagePricing:
-    if _is_openai_or_azure_model(model or ""):
+    name: Final = model or ""
+    if _is_openai_or_azure_model(name):
         return "openai"
-    return "text" if _reads_pdf_pages_as_text(model or "") else "claude"
+    if "gemini" in name.lower():
+        return _gemini_pdf_page_pricing(name.lower())
+    return "text" if _reads_pdf_pages_as_text(name) else "claude"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1415,9 +1465,13 @@ def _count_messages(
         return num_tokens
     for message in messages:
         num_tokens += params.tokens_per_message
+        msg_map = as_str_mapping(message)
+        thinking_block_texts = _thinking_block_texts(msg_map.get("thinking_blocks")) if msg_map is not None else ()
         for key, value in message.items():
             if value is None:
                 pass
+            elif key == "reasoning_content" and thinking_block_texts:
+                continue
             elif key in ("tool_calls", "function_call"):
                 num_tokens += _count_function_call_tokens(key, value, message, params.count_function)
             elif key == "tool_call_id" and isinstance(value, str):
@@ -1435,6 +1489,11 @@ def _count_messages(
                     params.pdf_pricing,
                     media_models=params.media_models,
                     text_field_by_block_type=params.text_field_by_block_type,
+                )
+            elif key == "thinking_blocks":
+                num_tokens += max(
+                    sum(map(params.count_function, thinking_block_texts)),
+                    _skipped_reasoning_tokens(msg_map, thinking_block_texts, params.count_function),
                 )
             elif key == "provider_specific_fields":
                 num_tokens += sum(map(params.count_function, _compaction_summaries(value)))
@@ -1454,6 +1513,30 @@ def _count_messages(
 
 _OBJECT_LIST: Final = TypeAdapter(list[object])
 REPLY_PRIMER_TOKENS: Final = 3
+
+
+def _thinking_block_texts(thinking_blocks: object) -> tuple[str, ...]:
+    if not isinstance(thinking_blocks, Sequence) or isinstance(thinking_blocks, (str, bytes, bytearray)):
+        return ()
+    return tuple(
+        thinking
+        for item in _OBJECT_LIST.validate_python(thinking_blocks)
+        if (block := as_str_mapping(item)) is not None
+        and block.get("type") == "thinking"
+        and isinstance(thinking := block.get("thinking"), str)
+        and thinking
+    )
+
+
+def _skipped_reasoning_tokens(
+    msg_map: Mapping[str, object] | None, thinking_block_texts: tuple[str, ...], count_function: TokenCounterFunction
+) -> int:
+    if msg_map is None or not thinking_block_texts:
+        return 0
+    reasoning_content: Final = msg_map.get("reasoning_content")
+    if not isinstance(reasoning_content, str) or reasoning_content == "".join(thinking_block_texts):
+        return 0
+    return count_function(reasoning_content)
 
 
 def _compaction_summaries(provider_specific_fields: object) -> tuple[str, ...]:
@@ -1540,6 +1623,39 @@ def _named_function_definitions(tools: Sequence[object]) -> Iterable[Mapping[str
 
 def sends_function_tools(tools: Sequence[object] | None) -> bool:
     return tools is not None and any(_named_function_definitions(tools))
+
+
+def _block_type(block: object) -> object:
+    fields: Final = as_str_mapping(block)
+    return None if fields is None else fields.get("type")
+
+
+def _is_user_turn(message: Mapping[str, object]) -> bool:
+    if message.get("role") != "user":
+        return False
+    blocks: Final = as_object_list(message.get("content"))
+    return not blocks or any(_block_type(block) != "tool_result" for block in blocks)
+
+
+def _tool_call_count(message: Mapping[str, object]) -> int:
+    if message.get("role") != "assistant":
+        return 0
+    tool_calls: Final = as_object_list(message.get("tool_calls")) or ()
+    tool_use_blocks: Final = sum(
+        _block_type(block) == "tool_use" for block in as_object_list(message.get("content")) or ()
+    )
+    return len(tool_calls) + int(message.get("function_call") is not None) + tool_use_blocks
+
+
+@dataclass(frozen=True, slots=True)
+class TurnFraming:
+    user_turn: int = 0
+    tool_call: int = 0
+
+    def tokens(self, messages: Sequence[object] | None) -> int:
+        conversation: Final = tuple(message for message in map(as_str_mapping, messages or ()) if message is not None)
+        later_user_turns: Final = max(sum(map(_is_user_turn, conversation)) - 1, 0)
+        return self.user_turn * later_user_turns + self.tool_call * sum(map(_tool_call_count, conversation))
 
 
 def _without_false_strict(function: Mapping[str, object]) -> Mapping[str, object]:
@@ -2116,10 +2232,35 @@ def _pdf_page_tokens(page: _PdfPage, count_function: TokenCounterFunction, pdf_p
             return _claude_pdf_page_tokens(page, count_function)
         case "text":
             return count_function(page.extract_text() or "")
+        case "gemini" | "gemini_high" | "gemini_2":
+            return _GEMINI_PDF_PAGE_TOKENS[pdf_pricing]
 
 
-def _pdf_document_framing_tokens(pdf_pricing: PdfPagePricing) -> int:
-    return TEXT_READ_PDF_DOCUMENT_TOKENS if pdf_pricing == "text" else 0
+_GEMINI_PDF_PAGE_TOKENS: Final = MappingProxyType(
+    {
+        "gemini": GEMINI_PDF_PAGE_TOKENS,
+        "gemini_high": GEMINI_HIGH_PDF_PAGE_TOKENS,
+        "gemini_2": GEMINI_2_PDF_PAGE_TOKENS,
+    }
+)
+
+
+def _pdf_document_tokens(page_tokens: tuple[int, ...], pdf_pricing: PdfPagePricing) -> int:
+    match pdf_pricing:
+        case "text":
+            return sum(page_tokens) + TEXT_READ_PDF_DOCUMENT_TOKENS
+        case "gemini_2" if len(page_tokens) == 1:
+            return GEMINI_2_ONE_PAGE_PDF_TOKENS
+        case _:
+            return sum(page_tokens)
+
+
+def _file_pdf_pricing(pdf_pricing: PdfPagePricing, detail: str | None) -> PdfPagePricing:
+    match pdf_pricing, detail:
+        case "gemini", "high":
+            return "gemini_high"
+        case _:
+            return pdf_pricing
 
 
 def _pdf_or_none(operation: Callable[[], T_Retval]) -> T_Retval | None:
@@ -2157,9 +2298,8 @@ def _count_inline_pdf_tokens(
     if reader is None:
         return None
     return _pdf_or_none(
-        lambda: (
-            sum(_pdf_page_tokens(page, count_function, pdf_pricing) for page in reader.pages)
-            + _pdf_document_framing_tokens(pdf_pricing)
+        lambda: _pdf_document_tokens(
+            tuple(_pdf_page_tokens(page, count_function, pdf_pricing) for page in reader.pages), pdf_pricing
         )
     )
 
@@ -2199,13 +2339,15 @@ def _read_page_tokens(page: _ReadPdfPage, pdf_pricing: PdfPagePricing) -> int:
             return _read_claude_page_tokens(page)
         case "text":
             return page.text_tokens
+        case "gemini" | "gemini_high" | "gemini_2":
+            return _GEMINI_PDF_PAGE_TOKENS[pdf_pricing]
 
 
 def _read_pdf_tokens(pages: tuple[_ReadPdfPage, ...] | None, pdf_pricing: PdfDocumentPricing) -> int | None:
     if pages is None or pdf_pricing == "single_image":
         return None
     return _pdf_or_none(
-        lambda: sum(_read_page_tokens(page, pdf_pricing) for page in pages) + _pdf_document_framing_tokens(pdf_pricing)
+        lambda: _pdf_document_tokens(tuple(_read_page_tokens(page, pdf_pricing) for page in pages), pdf_pricing)
     )
 
 
@@ -2479,7 +2621,38 @@ _ANTHROPIC_SERVER_TOOL_FIELDS: Final = MappingProxyType(
         "text_editor_code_execution_tool_result_error": ("error_code", "error_message"),
     }
 )
+_ANTHROPIC_CLIENT_TOOL_TYPES: Final = ("tool_use", "tool_result", "search_result")
 _ANTHROPIC_DOCUMENT: Final = TypeAdapter(AnthropicMessagesDocumentParam)
+
+
+def _is_anthropic_tool_or_document_block(block: Mapping[str, object]) -> bool:
+    block_type: Final = block.get("type")
+    return (
+        block_type in _ANTHROPIC_CLIENT_TOOL_TYPES
+        or block_type == "document"
+        or (isinstance(block_type, str) and block_type in _ANTHROPIC_SERVER_TOOL_FIELDS)
+    )
+
+
+def _count_single_content_block(
+    block: Mapping[str, object],
+    count_function: TokenCounterFunction,
+    use_default_image_token_count: bool,
+    pdf_pricing: PdfPagePricing,
+    *,
+    media_models: Sequence[str],
+) -> int:
+    try:
+        return _count_content_list(
+            count_function,
+            cast(list[AnthropicMessagesTextParam], [block]),  # cast-ok: _count_content_list checks each block's type
+            use_default_image_token_count,
+            None,
+            pdf_pricing,
+            media_models=media_models,
+        )
+    except UnsupportedContentTypeError as e:
+        raise ValueError(str(e)) from e
 
 
 def _count_anthropic_content(
@@ -2544,14 +2717,24 @@ def _count_anthropic_content(
                     and field_name == "content"
                     and (field_mapping := as_str_mapping(content[field_name])) is not None
                 ):
-                    tokens += _count_anthropic_content(
-                        field_mapping,
-                        count_function,
-                        use_default_image_token_count,
-                        default_token_count,
-                        pdf_pricing,
-                        _content_depth=_content_depth + 1,
-                        media_models=media_models,
+                    tokens += (
+                        _count_anthropic_content(
+                            field_mapping,
+                            count_function,
+                            use_default_image_token_count,
+                            default_token_count,
+                            pdf_pricing,
+                            _content_depth=_content_depth + 1,
+                            media_models=media_models,
+                        )
+                        if _is_anthropic_tool_or_document_block(field_mapping)
+                        else _count_single_content_block(
+                            field_mapping,
+                            count_function,
+                            use_default_image_token_count,
+                            pdf_pricing,
+                            media_models=media_models,
+                        )
                     )
                 else:
                     tokens += count_function(str(field_value))
@@ -2588,6 +2771,19 @@ def _count_tool_reference_block(c: Mapping[str, object], count_function: TokenCo
     """Anthropic tool-search pointer to a deferred tool, whose definition the ``tools`` param already counts."""
     tool_name: Final = str(c.get("tool_name") or "")
     return count_function(tool_name) if tool_name else 0
+
+
+def _count_reasoning_item(item: Mapping[str, object], count_function: TokenCounterFunction) -> int:
+    """A reasoning item in chat message content counts its ``text`` and its ``summary``, the fields a chat provider
+    is sent: Mistral and the Responses bridge the text, Databricks the summary. No chat provider is sent the item's
+    id, status or ``encrypted_content``, which alone is thousands of tokens, so counting them refused, trimmed, rate
+    limited and billed chats for a prompt the provider never got. The summary counts whole, as an upper bound."""
+    return sum(count_function(str(sent)) for sent in (item.get("text"), item.get("summary")) if sent)
+
+
+_TEXT_ONLY_BLOCK_COUNTERS: Final[Mapping[str, Callable[[Mapping[str, object], TokenCounterFunction], int]]] = (
+    MappingProxyType({"tool_reference": _count_tool_reference_block, "reasoning": _count_reasoning_item})
+)
 
 
 def messages_contain_input_audio_content_blocks(messages: object) -> bool:
@@ -2680,11 +2876,9 @@ def _count_content_list(
                     c.get("file"),
                     count_function,
                     use_default_image_token_count,
-                    pdf_pricing,
+                    _file_pdf_pricing(pdf_pricing, gemini_file_detail(c)),
                 )
-            elif (
-                c["type"] in ("tool_use", "tool_result", "search_result") or c["type"] in _ANTHROPIC_SERVER_TOOL_FIELDS
-            ):
+            elif c["type"] in _ANTHROPIC_CLIENT_TOOL_TYPES or c["type"] in _ANTHROPIC_SERVER_TOOL_FIELDS:
                 num_tokens += _count_anthropic_content(
                     c,
                     count_function,
@@ -2693,8 +2887,8 @@ def _count_content_list(
                     pdf_pricing,
                     media_models=media_models,
                 )
-            elif c["type"] == "tool_reference":
-                num_tokens += _count_tool_reference_block(c, count_function)
+            elif (count_block := _TEXT_ONLY_BLOCK_COUNTERS.get(c["type"])) is not None:
+                num_tokens += count_block(c, count_function)
             elif (change := as_str_mapping(c)) is not None and change.get("type") in ("tool_addition", "tool_removal"):
                 num_tokens += _tool_change_tokens(count_function, as_str_mapping(change.get("tool")))
             elif c["type"] == "input_audio":
@@ -2777,11 +2971,11 @@ def _function_definitions_for_tool(tool: Mapping[str, object]) -> Iterable[Mappi
     if "input_schema" not in tool and is_custom_tool_fields(tool.get("type"), function, custom):
         yield _custom_tool_definition(custom if custom is not None else tool)
         return
-    declarations: Final = tool.get("function_declarations") or tool.get("functionDeclarations")
-    if isinstance(declarations, list):
+    declarations: Final = as_object_list(tool.get("functionDeclarations") or tool.get("function_declarations"))
+    if declarations is not None:
         for declaration in declarations:
-            if isinstance(declaration, Mapping):
-                yield declaration
+            if (fields := as_str_mapping(declaration)) is not None:
+                yield _google_declaration_definition(fields)
         return
     input_schema: Final = tool.get("input_schema")
     parameters: Final = input_schema or tool.get("parameters") or {}
@@ -2811,6 +3005,18 @@ def _custom_tool_definition(custom: Mapping[str, object]) -> Mapping[str, object
         "name": custom.get("name"),
         **({"description": "\n".join(description_parts)} if description_parts else {}),
     }
+
+
+_GOOGLE_DECLARATION_PARAMETERS_KEYS: Final = ("parametersJsonSchema", "parameters_json_schema", "parameters")
+
+
+def _google_declaration_definition(declaration: Mapping[str, object]) -> Mapping[str, object]:
+    selected: Final = next(
+        (declaration[key] for key in _GOOGLE_DECLARATION_PARAMETERS_KEYS if declaration.get(key) is not None), None
+    )
+    parameters: Final = as_str_mapping(selected)
+    fields: Final = {key: value for key, value in declaration.items() if key not in _GOOGLE_DECLARATION_PARAMETERS_KEYS}
+    return fields if parameters is None else {**fields, "parameters": parameters}
 
 
 def _format_single_function_definition(function: Mapping[str, object]) -> tuple[str, ...]:
