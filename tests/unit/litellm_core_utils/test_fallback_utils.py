@@ -18,6 +18,7 @@ import litellm
 from litellm.caching.caching import Cache, DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_prompt_management import CustomPromptManagement
 from litellm.integrations.dotprompt.dotprompt_manager import DotpromptManager
 from litellm.integrations.generic_prompt_management.generic_prompt_manager import GenericPromptManager
 from litellm.litellm_core_utils import litellm_logging, streaming_handler
@@ -1386,8 +1387,12 @@ async def test_acompletion_fallback_naming_its_own_prompt_sends_the_model_that_p
 @pytest.mark.timeout(30, method="thread")
 @pytest.mark.parametrize(
     "fallback",
-    [{"api_key": "second-key"}, {"model": "openai/primary", "api_key": "second-key"}],
-    ids=["no-model", "same-model"],
+    [
+        {"api_key": "second-key"},
+        {"model": "openai/primary", "api_key": "second-key"},
+        {"model": "primary", "custom_llm_provider": "openai", "api_key": "second-key"},
+    ],
+    ids=["no-model", "same-model", "same-model-spelled-without-its-provider-prefix"],
 )
 @pytest.mark.asyncio
 async def test_acompletion_fallback_that_only_swaps_the_key_retries_the_model_the_template_pins(
@@ -1444,6 +1449,76 @@ async def test_fallback_named_with_a_registered_prompt_managers_prefix_reaches_t
     _ = await python_acompletion(**request) if is_async else python_completion(**request)
 
     assert _requested_models(route) == ("primary", "backup")
+
+
+class _RegionalModels(CustomPromptManagement):
+    def get_chat_completion_prompt(
+        self, model: str, messages: list[object], non_default_params: dict[str, object], *_: object, **__: object
+    ) -> tuple[str, list[object], dict[str, object]]:
+        return f"{model}-eu", messages, non_default_params
+
+    async def async_get_chat_completion_prompt(
+        self, model: str, messages: list[object], non_default_params: dict[str, object], *_: object, **__: object
+    ) -> tuple[str, list[object], dict[str, object]]:
+        return f"{model}-eu", messages, non_default_params
+
+
+@pytest.mark.timeout(30, method="thread")
+@pytest.mark.parametrize("is_async", [True, False], ids=["acompletion", "completion"])
+@pytest.mark.asyncio
+async def test_fallback_sends_the_model_a_prompt_manager_maps_the_listed_model_to(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=[_model_unavailable(), httpx.Response(200, json=OPENAI_ANSWER)]
+    )
+    request: Final = {
+        "model": "openai/primary",
+        "messages": [{"role": "user", "content": "hello"}],
+        "prompt_id": "regional",
+        "callbacks": [_RegionalModels()],
+        "fallbacks": ["openai/backup"],
+        "api_key": "openai-key",
+    }
+
+    _ = await python_acompletion(**request) if is_async else python_completion(**request)
+
+    assert _requested_models(route) == ("primary-eu", "backup-eu")
+
+
+@pytest.mark.timeout(30, method="thread")
+@pytest.mark.asyncio
+async def test_acompletion_fallback_leaves_the_endpoint_of_a_template_pinned_to_another_provider_behind(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    _ = (tmp_path / "brief.prompt").write_text(
+        "---\nmodel: azure/pinned-deployment\napi_base: https://template-endpoint.example\n"
+        'api_version: "2024-10-21"\n---\nUser: hello\n'
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    monkeypatch.setenv("AZURE_API_KEY", "azure-env-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-env-key")
+    template_endpoint: Final = respx_mock.route(host="template-endpoint.example").mock(
+        return_value=_model_unavailable()
+    )
+    openai: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=OPENAI_ANSWER)
+    )
+
+    _ = await python_acompletion(
+        model="openai/primary",
+        messages=[{"role": "user", "content": "hello"}],
+        prompt_id="brief",
+        callbacks=[DotpromptManager(prompt_directory=str(tmp_path))],
+        fallbacks=["openai/backup"],
+    )
+
+    assert len(template_endpoint.calls) == 1
+    assert _requested_models(openai) == ("backup",)
+    assert openai.calls.last.request.headers["authorization"] == "Bearer openai-env-key"
 
 
 @pytest.mark.timeout(30, method="thread")

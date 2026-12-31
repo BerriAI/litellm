@@ -27,7 +27,7 @@ from litellm.types.litellm_params import PROMPT_MANAGEMENT_APPLIED_FIELD
 from litellm.types.utils import CallTypes, CustomPricingLiteLLMParams
 
 FALLBACK_ATTEMPT_KWARG: Final = f"{INTERNAL_KWARG_PREFIX}fallback_attempt"
-KEEPS_ITS_MODEL_KWARG: Final = f"{INTERNAL_KWARG_PREFIX}fallback_keeps_its_model"
+PINNED_MODEL_KWARG: Final = f"{INTERNAL_KWARG_PREFIX}fallback_replaces_the_pinned_model"
 
 FallbackChain: TypeAlias = tuple[str | dict[str, object], ...]
 _FALLBACK_CHAIN: Final = TypeAdapter(FallbackChain)
@@ -45,7 +45,6 @@ _GLOBAL_FALLBACKS_OFF: Final[ContextVar[bool]] = ContextVar("litellm_global_mode
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 _Messages = TypeVar("_Messages")
-_Params = TypeVar("_Params")
 
 
 @contextmanager
@@ -119,7 +118,7 @@ def routes_through_a_prompt_manager(model: str | None) -> bool:
     )
 
 
-def _provider_of(model: str, custom_llm_provider: object) -> str | None:
+def _resolved(model: str, custom_llm_provider: object) -> tuple[str, str] | None:
     from litellm.integrations.litellm_agent.litellm_agent_model_resolver import LITELLM_AGENT_PREFIX
     from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 
@@ -127,16 +126,19 @@ def _provider_of(model: str, custom_llm_provider: object) -> str | None:
         return resolve_model_and_provider_for_metadata(
             model.removeprefix(LITELLM_AGENT_PREFIX),
             custom_llm_provider if isinstance(custom_llm_provider, str) else None,
-        )[1]
+        )
     except litellm.exceptions.BadRequestError:
         return None
 
 
-def _inherited_kwargs(
+def _provider_of(model: str, custom_llm_provider: object) -> str | None:
+    resolved: Final = _resolved(model, custom_llm_provider)
+    return None if resolved is None else resolved[1]
+
+
+def _params_left_behind(
     base_kwargs: Mapping[str, object], original_model: str, model: str, overrides: Mapping[str, object]
-) -> Mapping[str, object]:
-    if model == original_model:
-        return base_kwargs
+) -> frozenset[str]:
     requested_provider: Final = base_kwargs.get("custom_llm_provider")
     original_provider: Final = _provider_of(original_model, requested_provider)
     provider: Final = _provider_of(model, overrides.get("custom_llm_provider")) or _provider_of(
@@ -149,7 +151,15 @@ def _inherited_kwargs(
     model_bound: Final = (
         _MODEL_BOUND_PARAMS | {"custom_llm_provider"} if routes_through_a_prompt_manager(model) else _MODEL_BOUND_PARAMS
     )
-    dropped: Final = (model_bound | _PROVIDER_BOUND_PARAMS) if switches_provider else model_bound
+    return (model_bound | _PROVIDER_BOUND_PARAMS) if switches_provider else model_bound
+
+
+def _inherited_kwargs(
+    base_kwargs: Mapping[str, object], original_model: str, model: str, overrides: Mapping[str, object]
+) -> Mapping[str, object]:
+    if model == original_model:
+        return base_kwargs
+    dropped: Final = _params_left_behind(base_kwargs, original_model, model, overrides)
     return {key: value for key, value in base_kwargs.items() if key not in dropped}
 
 
@@ -222,33 +232,60 @@ def _named_for_a_registered_prompt_manager(model: str) -> bool:
     )
 
 
+def _names_the_requests_model(plan: _FallbackPlan, model: str, overrides: Mapping[str, object]) -> bool:
+    if model == plan.original_model:
+        return True
+    requested_provider: Final = plan.base_kwargs.get("custom_llm_provider")
+    resolved: Final = _resolved(model, overrides.get("custom_llm_provider") or requested_provider)
+    return resolved is not None and resolved == _resolved(plan.original_model, requested_provider)
+
+
 def _keeps_its_model(plan: _FallbackPlan, model: str, overrides: Mapping[str, object]) -> bool:
     return (
-        model != plan.original_model
+        not _names_the_requests_model(plan, model, overrides)
         and _inherits_the_requests_prompt(model, overrides)
         and not _named_for_a_registered_prompt_manager(model)
     )
 
 
-def _listed_fallback_attempt(plan: _FallbackPlan, fallback: str | Mapping[str, object]) -> _FallbackAttempt:
+def _listed_fallback_attempt(
+    plan: _FallbackPlan, fallback: str | Mapping[str, object], pinned_model: str | None
+) -> _FallbackAttempt:
     attempt: Final = _fallback_attempt(plan, fallback)
-    if not _keeps_its_model(plan, attempt.model, _NO_OVERRIDES if isinstance(fallback, str) else fallback):
+    overrides: Final = _NO_OVERRIDES if isinstance(fallback, str) else fallback
+    if pinned_model is None or not _keeps_its_model(plan, attempt.model, overrides):
         return attempt
-    return _FallbackAttempt(model=attempt.model, kwargs={**attempt.kwargs, KEEPS_ITS_MODEL_KWARG: True})
+    return _FallbackAttempt(model=attempt.model, kwargs={**attempt.kwargs, PINNED_MODEL_KWARG: pinned_model})
+
+
+def _model_the_first_attempts_prompt_picked(logging_obj: object) -> str | None:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    return logging_obj.prompt_rendered_model if isinstance(logging_obj, Logging) else None
 
 
 def _fallback_attempts(plan: _FallbackPlan) -> Iterator[_FallbackAttempt]:
     fallbacks: Final = _top_level_fallbacks(plan) if plan.nested_fallbacks is None else plan.nested_fallbacks
-    return (_listed_fallback_attempt(plan, fallback) for fallback in fallbacks)
+    pinned_model: Final = _model_the_first_attempts_prompt_picked(plan.logging_obj)
+    return (_listed_fallback_attempt(plan, fallback, pinned_model) for fallback in fallbacks)
 
 
 def with_the_attempts_own_model(
-    request_kwargs: Mapping[str, object], requested_model: str, prompt: tuple[str, _Messages, _Params]
-) -> tuple[str, _Messages, _Params]:
-    if request_kwargs.get(KEEPS_ITS_MODEL_KWARG) is not True:
+    request_kwargs: Mapping[str, object],
+    requested_model: str,
+    prompt: tuple[str, _Messages, Mapping[str, object]],
+) -> tuple[str, _Messages, Mapping[str, object]]:
+    rendered_model, messages, params = prompt
+    if rendered_model != request_kwargs.get(PINNED_MODEL_KWARG):
         return prompt
-    _, messages, params = prompt
-    return requested_model, messages, params
+    left_behind: Final = _params_left_behind(
+        params, rendered_model, requested_model, {"custom_llm_provider": request_kwargs.get("custom_llm_provider")}
+    )
+    return (
+        requested_model,
+        messages,
+        {key: value for key, value in params.items() if key not in left_behind or request_kwargs.get(key) is value},
+    )
 
 
 async def _fallback_response(plan: _FallbackPlan, attempt: _FallbackAttempt) -> object:
