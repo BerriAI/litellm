@@ -3377,7 +3377,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         )
         if isinstance(admitted, AnthropicError):
             raise admitted
-        return admitted
+        if not drops_unsupported_params(litellm_params.get("drop_params")):
+            return admitted
+        accepted: Final = without_params_thinking_rejects({**request, **admitted}, model)
+        return {key: accepted[key] for key in admitted if key in accepted}
 
     def _apply_output_config(
         self,
