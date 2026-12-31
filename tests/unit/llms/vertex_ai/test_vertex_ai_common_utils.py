@@ -3856,6 +3856,24 @@ def test_build_vertex_schema_sends_untyped_properties_next_to_union_branches_as_
     ]
 
 
+@pytest.mark.parametrize("keyword", ["oneOf", "anyOf"])
+@pytest.mark.parametrize(
+    "other_branch, key, value",
+    [({"type": "null"}, "nullable", True), ({"type": "string"}, "type", "string")],
+    ids=["null", "string"],
+)
+def test_build_vertex_schema_keeps_a_non_object_branch_next_to_untyped_properties(
+    keyword: str, other_branch: JsonValue, key: str, value: JsonValue
+):
+    email: Final = {"properties": {"email": {"type": "string"}}}
+
+    built: Final = build_vertex_schema(
+        {"type": "object", "properties": {"contact": {**email, keyword: [email, other_branch]}}}
+    )
+
+    assert any(branch.get(key) == value for branch in built["properties"]["contact"]["anyOf"])
+
+
 def test_map_function_sends_oneof_tool_branches_and_leaves_caller_tools_alone():
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 

@@ -1947,6 +1947,13 @@ def _branch_types(branch: Mapping[str, object]) -> tuple[str, ...]:
     return tuple(item for item in _list_field(branch, "type") if isinstance(item, str))
 
 
+def _takes_only_objects(branch: object) -> bool:
+    return isinstance(branch, dict) and all(
+        branch_type == "object"
+        for branch_type in _branch_types(cast("Mapping[str, object]", branch))  # cast-ok: a JSON Schema object
+    )
+
+
 def _merged_type(branch_types: Sequence[str], listed_type: str) -> str | None:
     if not branch_types or listed_type in branch_types:
         return listed_type
@@ -2087,8 +2094,9 @@ def _converted_node(
 ) -> tuple[Mapping[str, object], AnyOfMergeBudget]:
     type_val: Final = node.get("type")
     listed_types: Final = (type_val,) if isinstance(type_val, str) else _list_field(node, "type")
-    type_names: Final = listed_types or (("object",) if _dict_field(node, "properties") else ())
     existing_branches: Final = _list_field(node, "anyOf")
+    infers_object: Final = bool(_dict_field(node, "properties")) and all(map(_takes_only_objects, existing_branches))
+    type_names: Final = listed_types or (("object",) if infers_object else ())
     if len(type_names) <= 1 and not any((existing_branches, "items" in node, _dict_field(node, "properties"))):
         return ({**node, "type": type_names[0]} if type_names else {**node}), budget
     tries_merge: Final = bool(type_names and existing_branches)
