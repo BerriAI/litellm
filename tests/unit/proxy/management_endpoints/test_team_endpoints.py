@@ -21640,14 +21640,23 @@ def test_an_unreadable_team_model_record_is_dropped_when_a_proxy_admin_grants_a_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_metadata", "expected_metadata"),
+    [
+        (
+            {"owner": "eng", "team_model_wildcards": ["admin-*", "team-*"]},
+            {"owner": "eng", "team_model_wildcards": ["team-*"], "proxy_admin_granted_wildcards": ["admin-*"]},
+        ),
+        (None, {"proxy_admin_granted_wildcards": ["admin-*"]}),
+    ],
+)
 async def test_update_team_records_a_proxy_admins_new_wildcard_grant_in_the_team_metadata(
     mock_db_client: MagicMock,
     mock_admin_auth: UserAPIKeyAuth,
     disable_audit_logging_for_mocked_team: None,
+    stored_metadata: dict[str, object] | None,
+    expected_metadata: dict[str, object],
 ) -> None:
-    from litellm.constants import PROXY_ADMIN_WILDCARDS_METADATA_KEY, TEAM_MODEL_WILDCARDS_METADATA_KEY
-
-    stored_metadata: Final = {"owner": "eng", TEAM_MODEL_WILDCARDS_METADATA_KEY: ["admin-*", "team-*"]}
     mock_cache: Final[MagicMock]
     with (
         patch("litellm.proxy.proxy_server.user_api_key_cache") as mock_cache,
@@ -21686,8 +21695,4 @@ async def test_update_team_records_a_proxy_admins_new_wildcard_grant_in_the_team
         )
 
     written: Final = mock_db_client.db.litellm_teamtable.update.call_args.kwargs["data"]["metadata"]
-    assert written == {
-        "owner": "eng",
-        TEAM_MODEL_WILDCARDS_METADATA_KEY: ["team-*"],
-        PROXY_ADMIN_WILDCARDS_METADATA_KEY: ["admin-*"],
-    }
+    assert written == expected_metadata

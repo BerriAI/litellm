@@ -3258,12 +3258,14 @@ async def update_team(
                     },
                 }
 
-        if isinstance(existing_team_row.metadata, dict) and isinstance(updated_kv.get("models"), list):
+        if isinstance(updated_kv.get("models"), list):
             regranted_metadata: Final = _with_proxy_admin_wildcard_grants(
                 _TEAM_METADATA_ADAPTER.validate_python(
                     updated_kv["metadata"]
                     if isinstance(updated_kv.get("metadata"), dict)
                     else existing_team_row.metadata
+                    if isinstance(existing_team_row.metadata, dict)
+                    else {}
                 ),
                 existing_team.models,
                 _MODEL_NAMES.validate_python(updated_kv["models"]),
@@ -7581,7 +7583,10 @@ async def append_team_models(
         "                   WHERE starts_with(team_model.model_name, 'model_name_' || $2 || '_') "
         "                     AND team_model.model_info ->> 'team_id' = $2 "
         "                     AND team_model.model_info ->> 'team_public_model_name' = added "
-        "                     AND NOT (team_model.model_id = ANY($4::text[]))))"
+        "                     AND NOT (team_model.model_id = ANY($4::text[]))) "
+        "                 AND NOT starts_with(COALESCE((SELECT team_aliases.aliases ->> added "
+        "                   FROM \"LiteLLM_ModelTable\" AS team_aliases WHERE team_aliases.id = team.model_id), ''), "
+        "                   'model_name_' || $2 || '_'))"
         "      )) AS granted"
         "    ) AS names"
         "  ) "

@@ -6217,7 +6217,7 @@ async def can_team_access_model(
             team_object.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # untyped team metadata, validated in team_model_wildcards
             team_object.models,
             llm_router,
-            team_model_aliases,
+            {**_team_object_model_aliases(team_object), **(team_model_aliases or {})},
             stored_team_model_wildcards,
         )
         if team_object
@@ -6259,6 +6259,11 @@ async def can_team_access_model(
 
 
 _RECORDED_TEAM_MODEL_WILDCARDS: Final = TypeAdapter(tuple[str, ...])
+
+
+def _team_object_model_aliases(team_object: LiteLLM_TeamTable) -> Mapping[str, object]:
+    aliases: Final = attribute_or_none(attribute_or_none(team_object, "litellm_model_table"), "model_aliases")
+    return as_str_mapping(_safe_json_loads_obj(aliases) if isinstance(aliases, str) else aliases) or {}
 
 
 def _stored_team_model_wildcard(row: object) -> tuple[str, str] | None:

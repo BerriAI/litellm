@@ -1998,6 +1998,27 @@ async def test_an_unreadable_team_record_never_opens_proxy_admin_models(metadata
 
 
 @pytest.mark.asyncio
+async def test_an_older_team_model_kept_only_in_the_teams_own_aliases_reaches_no_proxy_admin_model() -> None:
+    from litellm.models.team import LiteLLM_ModelTable
+
+    with pytest.raises(ProxyException) as denied:
+        await can_team_access_model(
+            model="admin-tagged",
+            team_object=LiteLLM_TeamTable(
+                team_id="team-x",
+                models=["global-untagged", "admin-*"],
+                litellm_model_table=LiteLLM_ModelTable(
+                    model_aliases={"admin-*": "model_name_team-x_legacy"}, created_by="admin", updated_by="admin"
+                ),
+            ),
+            llm_router=_proxy_admin_router(),
+            stored_team_model_wildcards={},
+        )
+
+    assert denied.value.type == ProxyErrorTypes.team_model_access_denied
+
+
+@pytest.mark.asyncio
 async def test_a_team_models_wildcard_grants_no_name_the_router_cannot_route() -> None:
     with pytest.raises(ProxyException) as denied:
         await can_team_access_model(
