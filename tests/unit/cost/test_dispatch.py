@@ -17805,6 +17805,18 @@ def test_mcp_tool_call_is_priced_from_the_server_rates(
     assert cost == pytest.approx(expected)
 
 
+@pytest.mark.parametrize("tool_listing", [None, [], [{"name": "search_web", "inputSchema": {"type": "object"}}]])
+def test_mcp_tool_listing_is_free_and_needs_no_llm_provider(tool_listing: object) -> None:
+    cost: Final = completion_cost(
+        completion_response=tool_listing,
+        model="MCP: list_tools",
+        call_type="list_mcp_tools",
+        litellm_logging_obj=_agent_or_tool_logging("list_mcp_tools"),
+    )
+
+    assert cost == 0.0
+
+
 @pytest.mark.parametrize(
     ("call_type", "response"),
     [

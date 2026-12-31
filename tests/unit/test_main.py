@@ -19157,3 +19157,112 @@ def test_sync_moderation_with_an_explicit_provider_never_sends_the_openai_key(on
 
     assert only_the_openai_key_is_set not in route.calls.last.request.headers["authorization"]
     assert json.loads(route.calls.last.request.content)["model"] == "some-model"
+
+
+def _moderation_call(**params: object) -> Mapping[str, object]:
+    return {"input": "hi", "model": "some-model", "api_base": _OTHER_PROVIDER_MODERATION_BASE, **params}
+
+
+def _moderate_sync_with(**params: object) -> object:
+    return litellm.moderation(**_moderation_call(**params))
+
+
+def _moderate_async_with(**params: object) -> object:
+    return asyncio.run(litellm.amoderation(**_moderation_call(**params)))
+
+
+def _moderation_request_timeouts(moderate: Callable[..., object], *calls: Mapping[str, object]) -> list[object]:
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_OTHER_PROVIDER_MODERATION_BASE}/moderations").respond(
+            200, json=dict(_MODERATION_RESPONSE)
+        )
+        for params in calls:
+            moderate(**params)
+    return [call.request.extensions["timeout"] for call in route.calls]
+
+
+def _every_limit(seconds: float) -> Mapping[str, float]:
+    return {"connect": seconds, "read": seconds, "write": seconds, "pool": seconds}
+
+
+_BOTH_MODERATION_ENTRY_POINTS: Final = pytest.mark.parametrize(
+    "moderate", (_moderate_sync_with, _moderate_async_with), ids=("sync", "async")
+)
+
+
+@_BOTH_MODERATION_ENTRY_POINTS
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    (
+        ({"timeout": 0.5}, _every_limit(0.5)),
+        ({"timeout": "0.5"}, _every_limit(0.5)),
+        ({"timeout": httpx.Timeout(9.0, connect=2.0)}, {"connect": 2.0, "read": 9.0, "write": 9.0, "pool": 9.0}),
+        ({"request_timeout": 0.5}, _every_limit(0.5)),
+        ({"timeout": 0.5, "request_timeout": 9.0}, _every_limit(0.5)),
+        ({"model": None, "timeout": 0.5}, _every_limit(0.5)),
+    ),
+    ids=("number", "string", "httpx-timeout", "request-timeout", "timeout-wins", "no-model"),
+)
+def test_moderation_request_is_sent_with_the_callers_timeout(
+    only_the_openai_key_is_set: str,
+    moderate: Callable[..., object],
+    params: Mapping[str, object],
+    expected: Mapping[str, float],
+):
+    assert _moderation_request_timeouts(moderate, params) == [expected]
+
+
+@_BOTH_MODERATION_ENTRY_POINTS
+def test_moderation_request_is_sent_with_the_configured_global_timeout(
+    only_the_openai_key_is_set: str, monkeypatch: pytest.MonkeyPatch, moderate: Callable[..., object]
+):
+    monkeypatch.setattr(litellm, "request_timeout", 0.5)
+    monkeypatch.setattr(litellm, "request_timeout_explicitly_set", True)
+
+    assert _moderation_request_timeouts(moderate, {}, {"timeout": 0.25}) == [_every_limit(0.5), _every_limit(0.25)]
+
+
+@_BOTH_MODERATION_ENTRY_POINTS
+def test_moderation_timeout_only_applies_to_its_own_request(
+    only_the_openai_key_is_set: str, monkeypatch: pytest.MonkeyPatch, moderate: Callable[..., object]
+):
+    monkeypatch.setattr(litellm, "request_timeout_explicitly_set", False)
+
+    before, limited, after = _moderation_request_timeouts(moderate, {}, {"timeout": 0.5}, {})
+
+    assert (limited, after) == (_every_limit(0.5), before)
+    assert before != limited
+
+
+@pytest.mark.parametrize(
+    ("router_timeout", "deployment_timeout", "request_params", "expected"),
+    (
+        (0.5, None, {}, 0.5),
+        (None, 0.5, {}, 0.5),
+        (9.0, 0.5, {}, 0.5),
+        (None, 9.0, {"timeout": 0.5}, 0.5),
+        (None, 0.5, {"timeout": 9.0}, 9.0),
+        (9.0, None, {"timeout": 0.5}, 0.5),
+    ),
+    ids=("router", "deployment", "deployment-wins", "request-wins-shorter", "request-wins-longer", "request-over-router"),
+)
+def test_router_moderation_request_is_sent_with_the_configured_timeout(
+    only_the_openai_key_is_set: str,
+    router_timeout: float | None,
+    deployment_timeout: float | None,
+    request_params: Mapping[str, object],
+    expected: float,
+):
+    deployment: Final = {
+        "model": "openai/some-model",
+        "api_base": _OTHER_PROVIDER_MODERATION_BASE,
+        "timeout": deployment_timeout,
+    }
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "moderation", "litellm_params": deployment}], timeout=router_timeout
+    )
+
+    def moderate() -> object:
+        return asyncio.run(router.amoderation(input="hi", model="moderation", **request_params))
+
+    assert _moderation_request_timeouts(moderate, {}) == [_every_limit(expected)]
