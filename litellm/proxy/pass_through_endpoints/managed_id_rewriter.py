@@ -1088,8 +1088,8 @@ class BatchOutputResponseOwners:
     async def relay(self, stream: AsyncGenerator[bytes, None]) -> AsyncGenerator[bytes, None]:
         async with aclosing(stream) as chunks:
             async for chunk in chunks:
-                yield chunk
                 await self.feed(chunk)
+                yield chunk
         await self.finish()
 
     async def feed(self, chunk: bytes) -> None:
@@ -1104,6 +1104,7 @@ class BatchOutputResponseOwners:
         lines: Final = self._complete_lines(chunk)
         if self._owner is not None:
             await self._record(lines, self._owner)
+            await self._write_pending()
 
     async def finish(self) -> None:
         if self._owner is not None:

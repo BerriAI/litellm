@@ -2817,11 +2817,48 @@ class TestBatchOutputResponseOwners:
         output_file_id = await _poll_completed_batch(database, _BATCH_OWNER, _RAW_OUTPUT_FILE_ID)
         lookups_before = database.files.lookups
 
-        await _download(database, _BATCH_OWNER, output_file_id, _batch_output(line_ids) + chat_lines)
+        content = _batch_output(line_ids) + chat_lines
+
+        await _download(database, _BATCH_OWNER, output_file_id, content, chunk_size=len(content))
 
         assert [len(write) for write in database.objects.writes] == expected_write_sizes
         assert database.files.lookups - lookups_before == expected_lookups
         assert {f"passthrough:openai:{response_id}" for response_id in line_ids} <= database.objects.rows.keys()
+
+    @pytest.mark.asyncio
+    async def test_each_response_id_has_its_owner_before_its_line_reaches_the_client(self):
+        response_ids = (
+            "resp_early00000000000000000001",
+            "resp_early00000000000000000002",
+            "resp_early00000000000000000003",
+        )
+        lines = [_batch_output_line(response_id, f"task-{n}") for n, response_id in enumerate(response_ids)]
+        database = _InMemoryManagedTables()
+        output_file_id = await _poll_completed_batch(database, _BATCH_OWNER, _RAW_OUTPUT_FILE_ID)
+        payload = decode(output_file_id)
+        assert payload is not None
+        owners = batch_output_response_owners(
+            provider="openai",
+            method="GET",
+            route=f"/openai/v1/files/{output_file_id}/content",
+            upstream_path=f"/v1/files/{payload.raw_provider_id}/content",
+            user_api_key_dict=_BATCH_OWNER,
+            prisma_client=database,
+        )
+        assert owners is not None
+        first_chunk = lines[0] + lines[1][:40]
+        download = owners.relay(_chunks(b"".join(lines), len(first_chunk)))
+
+        received = await anext(download)
+        issued_on_receipt = await _issued(database, response_ids)
+        await download.aclose()
+
+        assert received == first_chunk
+        assert issued_on_receipt == {
+            response_ids[0]: "issued",
+            response_ids[1]: "unissued",
+            response_ids[2]: "unissued",
+        }
 
     @pytest.mark.asyncio
     async def test_a_failed_write_serves_the_bytes_untouched_and_stops_recording(self):
