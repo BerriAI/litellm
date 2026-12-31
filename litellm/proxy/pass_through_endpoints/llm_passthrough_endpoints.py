@@ -8,6 +8,7 @@ Use litellm with Anthropic SDK, Vertex AI SDK, Cohere SDK, etc.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hmac
 import inspect
@@ -24,6 +25,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, TypeAlias, cast, runtime_checkable
 from urllib.parse import quote, unquote, urlsplit
 
+import anyio
 import httpx
 import openai
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, Security, WebSocket
@@ -1032,6 +1034,9 @@ async def vllm_proxy_route(
                 endpoint,
             )
             return await _relay_upstream_response(upstream_error.response)
+        except asyncio.CancelledError:
+            await _release_cancelled_relay_hold(proxy_logging_obj, admitted_request, user_api_key_dict)
+            raise
         except Exception as error:
             await release_pre_call_hold(proxy_logging_obj, admitted_request, error, user_api_key_dict)
             raise
@@ -2994,17 +2999,60 @@ async def name_azure_ai_search_index_definition(
     safe_set_request_parsed_body(request, {**body, "name": vector_store_index})
 
 
-async def _relay_upstream_bytes(
-    upstream: AsyncGenerator[bytes, bytes], release: Callable[[], Awaitable[None]]
-) -> AsyncGenerator[bytes, None]:
+async def _released_even_if_cancelled(release: Callable[[], Awaitable[None]]) -> None:
+    with anyio.CancelScope(shield=True):
+        await release()
+
+
+async def _release_cancelled_relay_hold(
+    proxy_logging_obj: ProxyLoggingType, admitted_request: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
+) -> None:
+    with anyio.CancelScope(shield=True):
+        await release_pre_call_hold(
+            proxy_logging_obj,
+            admitted_request,
+            HTTPException(status_code=499, detail="Client closed the request"),
+            user_api_key_dict,
+        )
+
+
+async def _relay_upstream_bytes(upstream: AsyncGenerator[bytes, bytes]) -> AsyncGenerator[bytes, None]:
     try:
         async for chunk in upstream:
             yield chunk
     finally:
+        await upstream.aclose()
+
+
+class _ReleasedOnClose:
+    """Gives the relay's parallel slot back once its body ends or is closed, read or not. A keepalive relay
+    whose client leaves after a ping closes a body nobody started, and an async generator's ``finally``
+    never runs for a body that was never started."""
+
+    def __init__(self, body: AsyncGenerator[bytes, None], release: Callable[[], Awaitable[None]]) -> None:
+        self._body: Final = body
+        self._release: Final = release
+        self._closed = False
+
+    def __aiter__(self) -> _ReleasedOnClose:
+        return self
+
+    async def __anext__(self) -> bytes:
         try:
-            await upstream.aclose()
+            return await anext(self._body)
+        except BaseException:
+            await self.aclose()
+            raise
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            with anyio.CancelScope(shield=True):
+                await self._body.aclose()
         finally:
-            await release()
+            await _released_even_if_cancelled(self._release)
 
 
 async def _relay_response_bytes(
@@ -3017,7 +3065,7 @@ async def _relay_response_bytes(
         try:
             await upstream.aclose()
         finally:
-            await release()
+            await _released_even_if_cancelled(release)
 
 
 async def _relay_upstream_response(upstream: httpx.Response) -> Response:
@@ -3032,7 +3080,7 @@ async def _relayed_then_released(upstream: httpx.Response, release: Callable[[],
     try:
         return await _relay_upstream_response(upstream)
     finally:
-        await release()
+        await _released_even_if_cancelled(release)
 
 
 async def _relay_azure_router_model(
@@ -3099,8 +3147,9 @@ async def _answered_relay_call(
 ) -> object:
     try:
         answer: Final = await router_call
-    except Exception:
-        await proxy_logging_obj.update_request_status(litellm_call_id=litellm_call_id, status="fail")
+    except (Exception, asyncio.CancelledError):
+        with anyio.CancelScope(shield=True):
+            await proxy_logging_obj.update_request_status(litellm_call_id=litellm_call_id, status="fail")
         raise
     await proxy_logging_obj.update_request_status(litellm_call_id=litellm_call_id, status="success")
     return answer
@@ -3159,6 +3208,9 @@ async def _relay_router_model(
         )
     except httpx.HTTPStatusError as upstream_error:
         return await _relay_upstream_response(upstream_error.response)
+    except asyncio.CancelledError:
+        await _release_cancelled_relay_hold(proxy_logging_obj, admitted_request, user_api_key_dict)
+        raise
     except Exception as error:
         await release_pre_call_hold(proxy_logging_obj, admitted_request, error, user_api_key_dict)
         rejection: Final = entra_rejection_in(error)
@@ -3177,10 +3229,13 @@ async def _relay_router_model(
     if inspect.isasyncgen(result):
         sse_headers: Final = {"content-type": "text/event-stream"}
         return StreamingResponse(
-            content=wrap_passthrough_sse_bytes_with_keepalive_pings(
-                stream=_relay_upstream_bytes(result, release_slot),
-                ping_interval_seconds=litellm.sse_keepalive_ping_interval_seconds,
-                upstream_headers=sse_headers,
+            content=_ReleasedOnClose(
+                wrap_passthrough_sse_bytes_with_keepalive_pings(
+                    stream=_relay_upstream_bytes(result),
+                    ping_interval_seconds=litellm.sse_keepalive_ping_interval_seconds,
+                    upstream_headers=sse_headers,
+                ),
+                release_slot,
             ),
             status_code=200,
             headers=sse_headers,
@@ -3188,10 +3243,13 @@ async def _relay_router_model(
 
     upstream_stream: Final = cast(AsyncPassthroughStreamingResponse, result)
     return StreamingResponse(
-        content=wrap_passthrough_sse_bytes_with_keepalive_pings(
-            stream=_relay_upstream_bytes(upstream_stream, release_slot),
-            ping_interval_seconds=litellm.sse_keepalive_ping_interval_seconds,
-            upstream_headers=upstream_stream.headers,
+        content=_ReleasedOnClose(
+            wrap_passthrough_sse_bytes_with_keepalive_pings(
+                stream=_relay_upstream_bytes(upstream_stream),
+                ping_interval_seconds=litellm.sse_keepalive_ping_interval_seconds,
+                upstream_headers=upstream_stream.headers,
+            ),
+            release_slot,
         ),
         status_code=upstream_stream.status_code,
         headers=HttpPassThroughEndpointHelpers.get_response_headers(

@@ -2451,10 +2451,21 @@ async def _call_relay_route(
     return getattr(answered, "status_code", None)
 
 
+@pytest.mark.parametrize(
+    "limits",
+    [
+        pytest.param({"max_parallel_requests": 1}, id="key"),
+        pytest.param({"user_id": "relay-limits-user", "user_max_parallel_requests": 1}, id="internal-user"),
+    ],
+)
 @pytest.mark.parametrize("route", list(_RELAY_ROUTES))
 @pytest.mark.asyncio
 async def test_router_model_relay_refuses_a_call_beyond_the_key_parallel_limit_while_another_is_in_flight(
-    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch, route: str
+    respx_mock: respx.MockRouter,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    limits: Mapping[str, object],
 ) -> None:
     monkeypatch.setenv("GIGACHAT_ACCESS_TOKEN", "relay-limits-gigachat-token")
     _relay_limited_proxy(monkeypatch, {"model_name": "relay-group", "litellm_params": _RELAY_ROUTES[route][0]})
@@ -2473,7 +2484,7 @@ async def test_router_model_relay_refuses_a_call_beyond_the_key_parallel_limit_w
     upstream: Final = respx_mock.post(url__regex=r"^https?://(relay-upstream\.local|bedrock-runtime\.)").mock(
         side_effect=held_answer
     )
-    caller: Final = _relay_caller(max_parallel_requests=1)
+    caller: Final = UserAPIKeyAuth(api_key=hash_token(f"relay-limits-{uuid4()}"), **limits)  # pyright: ignore[reportArgumentType]  # pydantic fields by keyword
 
     first: Final = asyncio.create_task(_call_relay_route(route, caller))
     await asyncio.wait_for(in_flight.wait(), timeout=10)
@@ -2669,6 +2680,77 @@ async def test_router_model_relay_still_counts_cohere_texts_when_an_optional_fie
     assert upstream.call_count == 0
 
 
+@pytest.mark.parametrize("keepalive", [0.05, None], ids=["keepalive", "no-keepalive"])
+@pytest.mark.parametrize("answered_before_the_drop", [False, True], ids=["relay-waiting", "relay-answered"])
+@pytest.mark.parametrize("route", ["azure", "nvidia_nim"])
+@pytest.mark.asyncio
+async def test_router_model_relay_gives_back_the_parallel_slot_when_the_client_drops_its_stream(
+    respx_mock: respx.MockRouter,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    answered_before_the_drop: bool,
+    keepalive: float | None,
+) -> None:
+    from fastapi.responses import StreamingResponse
+
+    _relay_limited_proxy(monkeypatch, {"model_name": "relay-group", "litellm_params": _RELAY_ROUTES[route][0]})
+    upstream_answered: Final = asyncio.Event()
+
+    async def slow_stream(request: httpx.Request) -> httpx.Response:
+        if not answered_before_the_drop:
+            await asyncio.sleep(0.5)
+        upstream_answered.set()
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_USAGE_REPORTING_STREAM)
+
+    respx_mock.post(url__startswith="http://relay-upstream.local").mock(side_effect=slow_stream)
+    caller: Final = _relay_caller(max_parallel_requests=1)
+    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", keepalive)
+    _, path, query, payload = _RELAY_ROUTES[route]
+    body: Final = json.dumps({**payload, "stream": True}).encode()
+    dropped: Final = await _keepalive_relay(route, path, query, body, caller)
+    assert isinstance(dropped, StreamingResponse)
+    first_frame: Final = await anext(dropped.body_iterator)
+    if answered_before_the_drop:
+        await asyncio.wait_for(upstream_answered.wait(), timeout=5)
+    await dropped.body_iterator.aclose()
+    await asyncio.sleep(0.2)
+    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", None)
+
+    after_the_drop: Final = await asyncio.create_task(_call_relay_route(route, caller, {"stream": True}))
+
+    assert first_frame
+    assert after_the_drop == 200
+
+
+async def _keepalive_relay(route: str, path: str, query: bytes, body: bytes, caller: UserAPIKeyAuth) -> object:
+    from fastapi import Response
+
+    from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints
+
+    scope: Final = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "query_string": query,
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 51234),
+        "server": ("proxy.local", 4000),
+        "state": {},
+    }
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    return await getattr(llm_passthrough_endpoints, f"{route}_proxy_route")(
+        endpoint=path.removeprefix(f"/{route}/"), request=Request(scope, receive), fastapi_response=Response(), user_api_key_dict=caller
+    )
+
+
 _LEGACY_COMPLETION_PATHS: Final = {
     "vllm": ("/vllm/completions", b"", "completions"),
     "azure": (
@@ -2684,6 +2766,7 @@ async def _relay_raw(
     route: str, path: str, query: bytes, endpoint: str, content_type: bytes, body: bytes, caller: UserAPIKeyAuth
 ) -> int | None:
     from fastapi import Response
+    from fastapi.responses import StreamingResponse
 
     from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints
 
@@ -2711,6 +2794,9 @@ async def _relay_raw(
         )
     except ProxyException as refused:
         return int(refused.code)
+    if isinstance(answered, StreamingResponse):
+        async for _ in answered.body_iterator:
+            pass
     return getattr(answered, "status_code", None)
 
 
@@ -2754,6 +2840,8 @@ async def test_router_model_relay_counts_a_legacy_completions_answers_billed_tok
     assert 3 * reserved <= tpm_limit < 2 * billed, "only the billed tokens of two answers can fill the window"
     assert statuses == [200, 200, 429]
     assert upstream.call_count == 2
+
+
 
 
 class _SuccessRecorder(CustomLogger):
