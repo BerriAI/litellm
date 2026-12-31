@@ -3,15 +3,20 @@
 
 One admin page load or one background flush that reads every row of a growing table pins Postgres.
 Reported under litellm/: a Prisma `find_many` or `count` on a growing table with no `take=` (one that can
-be None is no bound) and a `group_by`, each with no equality filter on a column `litellm/proxy/schema.prisma`
-declares unique by itself, and SQL (Python string literals and the `.sql` files under litellm/rust) that
-reads a growing table with neither a `LIMIT` on a non-aggregate statement nor an equality on such a column
-in every `OR` branch of a filter. Unique expression indexes the schema cannot declare, `LOWER(column)`, come
-from the migrations. Receivers resolve through repositories, helper functions, `self` attributes, local
-names, and the call sites of a function that takes the table as an argument; a receiver that does not
-resolve is skipped.
-Record a real bound with `# bounded-read-ok: <reason>` on the reported line or alone on the line above,
-or with `-- bounded-read-ok: <reason>` anywhere in a `.sql` file.
+be None, such as a mapping `.get` with no default or a call whose return annotation allows None, is no
+bound) and a `group_by`, each with no equality filter on a column `litellm/proxy/schema.prisma` declares
+unique by itself, and SQL that reads a growing table with neither a `LIMIT` on a non-aggregate statement
+nor an equality on such a column in every `OR` branch of a filter. SQL is read from Python string literals,
+the `.sql` files under litellm/rust, and the string literals and `concat!` calls of the `.rs` files there
+outside `tests/` directories and `#[cfg(test)]` modules. Postgres folds an unquoted name to lowercase, so a
+mixed-case table counts only double-quoted, which keeps prose that names a table from reading as SQL.
+Unique expression indexes the schema cannot declare, `LOWER(column)`, come from the migrations. Receivers
+resolve through repositories, helper functions and the tuples they return, `self` attributes, local names,
+FastAPI `Depends` providers, and the call sites of a function that takes the table as an argument. A
+receiver that can be one of several tables is checked against each, and one that does not resolve is
+skipped.
+Record a real bound with `# bounded-read-ok: <reason>` (`// bounded-read-ok: <reason>` in Rust) on the
+reported line or alone on the line above, or with `-- bounded-read-ok: <reason>` anywhere in a `.sql` file.
 
 Existing findings live in `unbounded_reads_baseline.txt`, keyed without line numbers. A finding the
 baseline lacks fails the run, as does an entry no finding matches; `--update-baseline` rewrites it.
@@ -31,7 +36,7 @@ import tokenize
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from functools import cache, reduce
-from itertools import accumulate, groupby, takewhile
+from itertools import accumulate, chain, groupby, takewhile
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, TypeAlias, TypeVar
@@ -79,6 +84,32 @@ NEVER: Final = r"(?!x)x"
 
 MARKER: Final = re.compile(r"#\s*bounded-read-ok(?::[ \t]*(?P<reason>[^#]*))?")
 SQL_MARKER: Final = re.compile(r"--\s*bounded-read-ok(?::[ \t]*(?P<reason>[^\n]*))?")
+RUST_MARKER: Final = re.compile(r"//\s*bounded-read-ok(?::[ \t]*(?P<reason>[^\n]*))?")
+
+RUST_TOKEN: Final = re.compile(
+    r"(?P<comment>//[^\n]*|/\*(?:[^/*]|/(?!\*)|\*(?!/)|/\*(?:[^*]|\*(?!/))*\*/)*\*/)"
+    r'|(?P<raw>[bc]?r(?P<hashes>#*)"(?P<raw_text>.*?)"(?P=hashes))'
+    r'|(?P<plain>[bc]?"(?P<text>(?:[^"\\]|\\.)*)")'
+    r"|(?P<char>'(?:[^'\\\n]|\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]{1,6}\}|.))')"
+    r"|(?P<word>[A-Za-z_]\w*!?)"
+    r"|(?P<punct>\S)",
+    re.DOTALL,
+)
+RUST_ESCAPE: Final = re.compile(
+    r"\\(?:\n\s*|x(?P<byte>[0-9A-Fa-f]{2})|u\{(?P<code>[0-9A-Fa-f]{1,6})\}|(?P<char>.))", re.DOTALL
+)
+RUST_ESCAPES: Final = MappingProxyType({"n": "\n", "r": "\r", "t": "\t", "0": "\0"})
+RUST_TEST_ATTRIBUTE: Final = ("#", "[", "cfg", "(", "test", ")", "]")
+RUST_TEST_INNER_ATTRIBUTE: Final = ("#", "!", "[", "cfg", "(", "test", ")", "]")
+RUST_TEST_MODULE: Final = re.compile(
+    r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)\s*;"
+)
+RUST_SKIPPED_DIRECTORIES: Final = frozenset({"tests", "target"})
+RUST_MODULE_ROOTS: Final = frozenset({"lib.rs", "main.rs", "mod.rs"})
+RUST_SCOPED_ITEMS: Final = frozenset({"fn", "mod", "trait", "impl", "macro_rules!"})
+RUST_ITEM_BOUNDARIES: Final = frozenset({"{", "}", ";", "]", "unsafe", "default"})
+OPENERS: Final = frozenset({"(", "[", "{"})
+CLOSERS: Final = frozenset({")", "]", "}"})
 
 CLASS_DEFINITION: Final = re.compile(r"^[ \t]*class[ \t]+(\w+)", re.MULTILINE)
 FUNCTION_DEFINITION: Final = re.compile(r"^[ \t]*(?:async[ \t]+)?def[ \t]+(\w+)", re.MULTILINE)
@@ -211,12 +242,15 @@ def parse_schema(text: str, lowered: frozenset[tuple[str, str]] = frozenset()) -
         replace(table, lowered=frozenset(column for name, column in lowered if name == table.sql_name.lower()))
         for table in parsed
     )
-    growing: Final = _alternation(table.sql_name for table in tables if table.growing)
+    names: Final = tuple(table.sql_name for table in tables if table.growing)
+    growing: Final = _alternation(names)
+    folded: Final = _alternation(name for name in names if name == name.lower())
     return Schema(
         by_accessor=MappingProxyType({table.accessor: table for table in tables}),
         by_sql_name=MappingProxyType({table.sql_name.lower(): table for table in tables}),
         references=re.compile(
-            rf'\b(?P<keyword>FROM|JOIN|UPDATE)\s+(?:ONLY\s+)?(?:"?public"?\s*\.\s*)?"?(?P<table>{growing})"?(?![\w"])'
+            rf'\b(?P<keyword>FROM|JOIN|UPDATE)\s+(?:ONLY\s+)?(?:"?public"?\s*\.\s*)?'
+            rf'(?:"(?P<quoted>(?-i:{growing}))"|(?P<folded>{folded})(?![\w"]))'
             rf"(?:\s+(?:AS\s+)?(?!(?:{SQL_NOT_AN_ALIAS})\b)(?P<alias>[A-Za-z_]\w*))?",
             re.IGNORECASE,
         ),
@@ -327,7 +361,7 @@ class FunctionInfo:
 
 @dataclass(frozen=True, slots=True)
 class TableValue:
-    accessor: str
+    accessors: frozenset[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -335,7 +369,12 @@ class Instance:
     cls: ClassInfo
 
 
-Value: TypeAlias = TableValue | Instance
+@dataclass(frozen=True, slots=True)
+class TupleValue:
+    items: tuple[Value | None, ...]
+
+
+Value: TypeAlias = TableValue | Instance | TupleValue
 
 
 @dataclass(frozen=True, slots=True)
@@ -360,6 +399,11 @@ class Context:
 class Bound:
     expr: ast.expr
     context: Context
+
+
+@dataclass(frozen=True, slots=True)
+class Rebound:
+    bounds: tuple[Bound, ...]
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -460,30 +504,47 @@ def _loaded(index: Index, paths: tuple[Path, ...]) -> Iterator[Module]:
     return (module for module in map(index.load, paths) if isinstance(module, Module))
 
 
+def _imported_names(node: ast.ImportFrom) -> Iterator[tuple[str, tuple[str, str]]]:
+    return ((alias.asname or alias.name, (node.module or "", alias.name)) for alias in node.names)
+
+
+@cache
+def module_imports(module: Module) -> Mapping[str, tuple[str, str]]:
+    found: Final = (
+        node for node in ast.walk(module.tree) if isinstance(node, ast.ImportFrom) and node.module and not node.level
+    )
+    return MappingProxyType(dict(chain.from_iterable(map(_imported_names, found))))
+
+
+def _defines_module(path: Path, dotted: str) -> bool:
+    parts: Final = tuple(dotted.split("."))
+    stem: Final = path.with_suffix("").parts
+    return stem[-len(parts) :] == parts or stem[-len(parts) - 1 :] == (*parts, "__init__")
+
+
+def _candidates(files: Mapping[str, tuple[Path, ...]], module: Module, name: str) -> tuple[str, tuple[Path, ...]]:
+    imported: Final = module_imports(module).get(name)
+    if imported is None:
+        return name, files.get(name, ())
+    source, original = imported
+    paths: Final = files.get(original, ())
+    return original, tuple(path for path in paths if _defines_module(path, source)) or paths
+
+
 def find_class(index: Index, module: Module, name: str) -> ClassInfo | None:
     local: Final = module_classes(module).get(name, ())
     if local:
         return _single(local)
-    return _single(
-        tuple(
-            info
-            for found in _loaded(index, index.class_files.get(name, ()))
-            for info in module_classes(found).get(name, ())
-        )
-    )
+    original, paths = _candidates(index.class_files, module, name)
+    return _single(tuple(info for found in _loaded(index, paths) for info in module_classes(found).get(original, ())))
 
 
 def find_function(index: Index, module: Module, name: str) -> FunctionInfo | None:
     local: Final = module_functions(module).get(name, ())
     if local:
         return _single(local)
-    return _single(
-        tuple(
-            info
-            for found in _loaded(index, index.function_files.get(name, ()))
-            for info in module_functions(found).get(name, ())
-        )
-    )
+    original, paths = _candidates(index.function_files, module, name)
+    return _single(tuple(info for found in _loaded(index, paths) for info in module_functions(found).get(original, ())))
 
 
 def _scope_nodes(node: ast.AST) -> Iterator[ast.AST]:
@@ -505,12 +566,24 @@ def _scope_nodes(node: ast.AST) -> Iterator[ast.AST]:
             yield from _scope_nodes(child)
 
 
+def _unpacked(elements: list[ast.expr], value: ast.expr | None) -> tuple[ast.expr | None, ...]:
+    star: Final = next((at for at, element in enumerate(elements) if isinstance(element, ast.Starred)), len(elements))
+    return tuple(
+        None
+        if value is None or isinstance(element, ast.Starred)
+        else ast.Subscript(value=value, slice=ast.Constant(at if at < star else at - len(elements)), ctx=ast.Load())
+        for at, element in enumerate(elements)
+    )
+
+
 def _target_names(target: ast.expr, value: ast.expr | None) -> Iterator[tuple[str, ast.expr | None]]:
     match target:
         case ast.Name(id=name):
             yield name, value
         case ast.Tuple(elts=elts) | ast.List(elts=elts):
-            yield from (pair for element in elts for pair in _target_names(element, None))
+            yield from chain.from_iterable(
+                _target_names(element, part) for element, part in zip(elts, _unpacked(elts, value))
+            )
         case ast.Starred(value=inner):
             yield from _target_names(inner, None)
         case _:
@@ -564,21 +637,79 @@ def scope_bindings(node: ast.AST) -> Mapping[str, tuple[ast.expr | None, ...]]:
     )
 
 
-def _only_binding(values: tuple[ast.expr | None, ...], context: Context) -> Bound | None:
-    return Bound(values[0], context) if len(values) == 1 and values[0] is not None else None
+def _bindings(values: tuple[ast.expr | None, ...], context: Context) -> Bound | Rebound | None:
+    known: Final = tuple(value for value in values if value is not None)
+    if not known or len(known) < len(values):
+        return None
+    return Bound(known[0], context) if len(known) == 1 else Rebound(tuple(Bound(value, context) for value in known))
 
 
-def lookup(name: str, context: Context, depth: int | None = None) -> Bound | Value | None:
+def _parameter_defaults(node: FunctionNode) -> Mapping[str, ast.expr | None]:
+    arguments: Final = node.args
+    positional: Final = (*arguments.posonlyargs, *arguments.args)
+    defaulted: Final = positional[len(positional) - len(arguments.defaults) :]
+    return MappingProxyType(
+        {
+            **{arg.arg: default for arg, default in zip(defaulted, arguments.defaults)},
+            **{arg.arg: default for arg, default in zip(arguments.kwonlyargs, arguments.kw_defaults)},
+        }
+    )
+
+
+def _parameter_annotations(node: FunctionNode) -> Mapping[str, ast.expr | None]:
+    arguments: Final = node.args
+    return MappingProxyType(
+        {arg.arg: arg.annotation for arg in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs)}
+    )
+
+
+def _depends_target(expr: ast.expr | None) -> ast.expr | None:
+    match expr:
+        case ast.Call(func=ast.Name(id="Depends") | ast.Attribute(attr="Depends"), args=[target, *_]):
+            return target
+        case ast.Call(func=ast.Name(id="Depends") | ast.Attribute(attr="Depends"), keywords=keywords):
+            return next((keyword.value for keyword in keywords if keyword.arg == "dependency"), None)
+        case ast.Subscript(
+            value=ast.Name(id="Annotated") | ast.Attribute(attr="Annotated"), slice=ast.Tuple(elts=[_, *metadata])
+        ):
+            return next((target for target in map(_depends_target, metadata) if target is not None), None)
+        case _:
+            return None
+
+
+def _module_alias(module: ast.Module, annotation: ast.expr | None) -> ast.expr | None:
+    if not isinstance(annotation, ast.Name):
+        return None
+    values: Final = scope_bindings(module).get(annotation.id, ())
+    return values[0] if len(values) == 1 else None
+
+
+@cache
+def provided_by(module: ast.Module, node: FunctionNode, name: str) -> ast.Call | None:
+    annotation: Final = _parameter_annotations(node).get(name)
+    declared: Final = (_parameter_defaults(node).get(name), annotation, _module_alias(module, annotation))
+    target: Final = next((found for found in map(_depends_target, declared) if found is not None), None)
+    return None if target is None else ast.Call(func=target, args=[], keywords=[])
+
+
+def _parameter_value(frame: Frame, name: str, context: Context, level: int) -> Bound | Value | None:
+    if name in frame.arguments:
+        return frame.arguments[name]
+    provider: Final = provided_by(context.module.tree, frame.node, name)
+    return None if provider is None else Bound(provider, replace(context, frames=context.frames[: level - 1]))
+
+
+def lookup(name: str, context: Context, depth: int | None = None) -> Bound | Rebound | Value | None:
     level: Final = len(context.frames) if depth is None else depth
     if level == 0:
-        return _only_binding(scope_bindings(context.module.tree).get(name, ()), replace(context, frames=()))
+        return _bindings(scope_bindings(context.module.tree).get(name, ()), replace(context, frames=()))
     frame: Final = context.frames[level - 1]
     bindings: Final = scope_bindings(frame.node)
     if name not in bindings:
         return lookup(name, context, level - 1)
     if name in _parameters(frame.node):
-        return frame.arguments.get(name) if len(bindings[name]) == 1 else None
-    return _only_binding(bindings[name], replace(context, frames=context.frames[:level]))
+        return _parameter_value(frame, name, context, level) if len(bindings[name]) == 1 else None
+    return _bindings(bindings[name], replace(context, frames=context.frames[:level]))
 
 
 @cache
@@ -686,11 +817,19 @@ def defines_method(index: Index, cls: ClassInfo, method: str) -> bool:
     )
 
 
+def _agree(left: Value | None, right: Value | None) -> Value | None:
+    match left, right:
+        case TableValue(accessors=ours), TableValue(accessors=theirs):
+            return TableValue(ours | theirs)
+        case TupleValue(items=ours), TupleValue(items=theirs) if len(ours) == len(theirs):
+            return TupleValue(tuple(_agree(mine, other) for mine, other in zip(ours, theirs)))
+        case _:
+            return left if left == right else None
+
+
 def _agreed(values: Iterator[Value | None]) -> Value | None:
     first: Final = next(values, None)
-    if first is None:
-        return None
-    return first if all(value == first for value in values) else None
+    return None if first is None else reduce(_agree, values, first)
 
 
 def _bind_arguments(
@@ -741,21 +880,31 @@ def class_member(index: Index, instance: Instance, attr: str, context: Context) 
             return inline(index, owner.module, method, instance, None, context)
         declared = table_name(owner.node) if attr == TABLE_PROPERTY else None
         if declared is not None:
-            return TableValue(declared) if declared in index.schema.by_accessor else None
+            return TableValue(frozenset({declared})) if declared in index.schema.by_accessor else None
         if self_assignments(owner.node, attr):
             return _assigned_member(index, owner, attr, instance, context)
     return None
 
 
+def find_method(index: Index, instance: Instance, attr: str) -> tuple[ClassInfo, FunctionNode] | None:
+    return next(
+        (
+            (cls, method)
+            for cls, method in ((cls, class_function(cls.node, attr)) for cls in mro(index, instance.cls))
+            if method is not None
+        ),
+        None,
+    )
+
+
 def _call_member(index: Index, call: ast.Call, owner: ast.expr, attr: str, context: Context) -> Value | None:
     receiver: Final = resolve(index, owner, context)
-    if not isinstance(receiver, Instance):
-        return None
-    for cls in mro(index, receiver.cls):
-        method = class_function(cls.node, attr)
-        if method is not None:
-            return inline(index, cls.module, method, receiver, call, context)
-    return None
+    found: Final = find_method(index, receiver, attr) if isinstance(receiver, Instance) else None
+    return None if found is None else inline(index, found[0].module, found[1], receiver, call, context)
+
+
+def _element(value: Value | None, at: int) -> Value | None:
+    return value.items[at] if isinstance(value, TupleValue) and -len(value.items) <= at < len(value.items) else None
 
 
 def _call_named(index: Index, call: ast.Call, name: str, context: Context) -> Value | None:
@@ -766,12 +915,18 @@ def _call_named(index: Index, call: ast.Call, name: str, context: Context) -> Va
     return None if function is None else inline(index, function.module, function.node, None, call, context)
 
 
+def _resolve_bound(index: Index, bound: Bound) -> Value | None:
+    entered: Final = bound.context.entering(id(bound.expr))
+    return None if entered is None else resolve(index, bound.expr, entered)
+
+
 def _resolve_name(index: Index, name: str, context: Context) -> Value | None:
     found: Final = lookup(name, context)
     match found:
-        case Bound(expr=expr, context=bound_context):
-            entered = bound_context.entering(id(expr))
-            return None if entered is None else resolve(index, expr, entered)
+        case Bound():
+            return _resolve_bound(index, found)
+        case Rebound(bounds=bounds):
+            return _agreed(_resolve_bound(index, bound) for bound in bounds)
         case _:
             return found
 
@@ -781,12 +936,16 @@ def resolve(index: Index, expr: ast.expr, context: Context) -> Value | None:
         case ast.Await(value=inner):
             return resolve(index, inner, context)
         case ast.Attribute(attr=attr) if attr in index.schema.by_accessor:
-            return TableValue(attr)
+            return TableValue(frozenset({attr}))
         case ast.Attribute(value=owner, attr=attr):
             receiver = resolve(index, owner, context)
             return class_member(index, receiver, attr, context) if isinstance(receiver, Instance) else None
+        case ast.Tuple(elts=elts) if not any(isinstance(element, ast.Starred) for element in elts):
+            return TupleValue(tuple(resolve(index, element, context) for element in elts))
+        case ast.Subscript(value=inner, slice=ast.Constant(value=int(at))):
+            return _element(resolve(index, inner, context), at)
         case ast.Call(func=ast.Name(id="getattr"), args=[_, ast.Constant(value=str(attr)), *_]):
-            return TableValue(attr) if attr in index.schema.by_accessor else None
+            return TableValue(frozenset({attr})) if attr in index.schema.by_accessor else None
         case ast.Call(func=ast.Name(id="cast") | ast.Attribute(attr="cast"), args=[_, inner]):
             return resolve(index, inner, context)
         case ast.Call(func=ast.Name(id=name)):
@@ -843,18 +1002,23 @@ def _calls_function(name: str) -> Callable[[ast.Call], bool]:
     return matches
 
 
-def read_table(index: Index, call: ast.Call, context: Context) -> Table | None:
+def value_tables(index: Index, value: Value | None) -> tuple[Table, ...]:
+    if not isinstance(value, TableValue):
+        return ()
+    return tuple(index.schema.by_accessor[accessor] for accessor in sorted(value.accessors))
+
+
+def read_tables(index: Index, call: ast.Call, context: Context) -> tuple[Table, ...]:
     if not isinstance(call.func, ast.Attribute):
-        return None
+        return ()
     target: Final = resolve(index, call.func.value, context)
     match target:
-        case TableValue(accessor=accessor):
-            return index.schema.by_accessor.get(accessor)
+        case TableValue():
+            return value_tables(index, target)
         case Instance(cls=cls) if not defines_method(index, cls, call.func.attr):
-            table = class_member(index, target, TABLE_PROPERTY, context)
-            return index.schema.by_accessor.get(table.accessor) if isinstance(table, TableValue) else None
+            return value_tables(index, class_member(index, target, TABLE_PROPERTY, context))
         case _:
-            return None
+            return ()
 
 
 def _is_none(expr: ast.expr) -> bool:
@@ -890,55 +1054,81 @@ def _default_is_none(default: ast.expr | None) -> bool:
 
 
 def _parameter_may_be_none(node: FunctionNode, name: str) -> bool:
-    arguments: Final = node.args
-    positional: Final = (*arguments.posonlyargs, *arguments.args)
-    defaulted: Final = positional[len(positional) - len(arguments.defaults) :]
-    defaults: Final = MappingProxyType(
-        {
-            **{arg.arg: default for arg, default in zip(defaulted, arguments.defaults)},
-            **{arg.arg: default for arg, default in zip(arguments.kwonlyargs, arguments.kw_defaults)},
-        }
+    return _default_is_none(_parameter_defaults(node).get(name)) or _annotation_allows_none(
+        _parameter_annotations(node).get(name)
     )
-    annotations: Final = MappingProxyType({arg.arg: arg.annotation for arg in (*positional, *arguments.kwonlyargs)})
-    return _default_is_none(defaults.get(name)) or _annotation_allows_none(annotations.get(name))
 
 
-def _assigned_may_be_none(values: tuple[ast.expr | None, ...], context: Context) -> bool:
+def _assigned_may_be_none(index: Index, values: tuple[ast.expr | None, ...], context: Context) -> bool:
     return any(
-        entered is not None and may_be_none(value, entered)
-        for value in values
-        if value is not None
-        for entered in (context.entering(id(value)),)
+        entered is not None and may_be_none(index, value, entered)
+        for value, entered in ((value, context.entering(id(value))) for value in values if value is not None)
     )
 
 
-def _name_may_be_none(name: str, context: Context, level: int) -> bool:
+def _name_may_be_none(index: Index, name: str, context: Context, level: int) -> bool:
     if level == 0:
-        return _assigned_may_be_none(scope_bindings(context.module.tree).get(name, ()), replace(context, frames=()))
+        return _assigned_may_be_none(
+            index, scope_bindings(context.module.tree).get(name, ()), replace(context, frames=())
+        )
     frame: Final = context.frames[level - 1]
     bindings: Final = scope_bindings(frame.node)
     if name not in bindings:
-        return _name_may_be_none(name, context, level - 1)
+        return _name_may_be_none(index, name, context, level - 1)
     scoped: Final = replace(context, frames=context.frames[:level])
     return (name in _parameters(frame.node) and _parameter_may_be_none(frame.node, name)) or _assigned_may_be_none(
-        bindings[name], scoped
+        index, bindings[name], scoped
     )
 
 
-def may_be_none(expr: ast.expr, context: Context) -> bool:
+def _callee(index: Index, call: ast.Call, context: Context) -> FunctionNode | None:
+    match call.func:
+        case ast.Name(id=name):
+            function = find_function(index, context.module, name)
+            return None if function is None else function.node
+        case ast.Attribute(value=owner, attr=attr):
+            receiver = resolve(index, owner, context)
+            found = find_method(index, receiver, attr) if isinstance(receiver, Instance) else None
+            return None if found is None else found[1]
+        case _:
+            return None
+
+
+def _is_mapping_get(call: ast.Call) -> bool:
+    return (
+        isinstance(call.func, ast.Attribute)
+        and call.func.attr == "get"
+        and 1 <= len(call.args) <= 2
+        and not any(isinstance(arg, ast.Starred) for arg in call.args)
+    )
+
+
+def _call_may_be_none(index: Index, call: ast.Call, context: Context) -> bool:
+    callee: Final = _callee(index, call, context)
+    if callee is not None:
+        return _annotation_allows_none(callee.returns)
+    if not _is_mapping_get(call):
+        return False
+    defaults: Final = (*call.args[1:], *(keyword.value for keyword in call.keywords if keyword.arg == "default"))
+    return not defaults or any(may_be_none(index, default, context) for default in defaults)
+
+
+def may_be_none(index: Index, expr: ast.expr, context: Context) -> bool:
     match expr:
         case ast.Constant(value=None):
             return True
         case ast.IfExp(body=body, orelse=orelse):
-            return may_be_none(body, context) or may_be_none(orelse, context)
+            return may_be_none(index, body, context) or may_be_none(index, orelse, context)
         case ast.BoolOp(op=ast.Or(), values=[*_, last]):
-            return may_be_none(last, context)
+            return may_be_none(index, last, context)
         case ast.BoolOp(values=values):
-            return any(may_be_none(value, context) for value in values)
-        case ast.NamedExpr(value=value):
-            return may_be_none(value, context)
+            return any(may_be_none(index, value, context) for value in values)
+        case ast.NamedExpr(value=value) | ast.Await(value=value):
+            return may_be_none(index, value, context)
         case ast.Name(id=name):
-            return _name_may_be_none(name, context, len(context.frames))
+            return _name_may_be_none(index, name, context, len(context.frames))
+        case ast.Call():
+            return _call_may_be_none(index, expr, context)
         case _:
             return False
 
@@ -1019,7 +1209,7 @@ def bounded_or_opaque(index: Index, call: ast.Call, table: Table, context: Conte
     keywords: Final = {keyword.arg: keyword.value for keyword in call.keywords}
     take: Final = keywords.get("take") if _method(call) in TAKE_BOUNDED else None
     where: Final = keywords.get("where")
-    return (take is not None and not may_be_none(take, context)) or (
+    return (take is not None and not may_be_none(index, take, context)) or (
         where is not None and where_bounds(index, where, table, context)
     )
 
@@ -1058,10 +1248,9 @@ def call_sites(index: Index, module: Module, frame: Frame) -> Iterator[CallSite]
         yield CallSite(frame.node, bool(frame.arguments), call, context)
 
 
-def _site_table(index: Index, site: CallSite, parameter: str) -> Table | None:
+def _site_tables(index: Index, site: CallSite, parameter: str) -> tuple[Table, ...]:
     argument: Final = site_argument(site, parameter)
-    value: Final = None if argument is None else resolve(index, argument, site.context)
-    return index.schema.by_accessor.get(value.accessor) if isinstance(value, TableValue) else None
+    return () if argument is None else value_tables(index, resolve(index, argument, site.context))
 
 
 def _at_site(
@@ -1080,7 +1269,7 @@ def site_bounds(index: Index, call: ast.Call, table: Table, context: Context, si
     keywords: Final = MappingProxyType({keyword.arg: keyword.value for keyword in call.keywords})
     take: Final = _at_site(keywords, "take", context, site) if _method(call) in TAKE_BOUNDED else None
     where: Final = _at_site(keywords, "where", context, site)
-    return (take is not None and not may_be_none(*take)) or (
+    return (take is not None and not may_be_none(index, *take)) or (
         where is not None and where_bounds(index, where[0], table, where[1])
     )
 
@@ -1091,18 +1280,18 @@ def _passed_tables(index: Index, module: Module, call: ast.Call, context: Contex
         return
     frame, parameter = found
     for site in call_sites(index, module, frame):
-        table = _site_table(index, site, parameter)
-        if table is not None and table.growing and not site_bounds(index, call, table, context, site):
-            yield table
+        yield from (
+            table
+            for table in _site_tables(index, site, parameter)
+            if table.growing and not site_bounds(index, call, table, context, site)
+        )
 
 
 def unbounded_tables(index: Index, module: Module, call: ast.Call, context: Context) -> tuple[Table, ...]:
-    table: Final = read_table(index, call, context)
-    if table is None:
+    tables: Final = read_tables(index, call, context)
+    if not tables:
         return tuple(dict.fromkeys(_passed_tables(index, module, call, context)))
-    if not table.growing or bounded_or_opaque(index, call, table, context):
-        return ()
-    return (table,)
+    return tuple(table for table in tables if table.growing and not bounded_or_opaque(index, call, table, context))
 
 
 def _columns_hint(names: frozenset[str]) -> str:
@@ -1277,7 +1466,7 @@ def unbounded_references(schema: Schema, text: str) -> Iterator[Reference]:
     for statement in SQL_STATEMENT.finditer(cleaned):
         body = statement.group()
         for match in schema.references.finditer(body):
-            table = schema.by_sql_name[match.group("table").lower()]
+            table = schema.by_sql_name[(match.group("quoted") or match.group("folded")).lower()]
             keyword = match.group("keyword").upper()
             if not statement_is_bounded(body, match.start(), table, match.group("alias"), keyword == "JOIN"):
                 yield Reference(statement.start() + match.start(), table, keyword)
@@ -1443,6 +1632,291 @@ def check_sql_file(schema: Schema, path: Path) -> tuple[Finding, ...]:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class RustToken:
+    kind: str
+    start: int
+    end: int
+    text: str
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class RustSource:
+    text: str
+    tokens: tuple[RustToken, ...]
+    comments: tuple[RustToken, ...]
+    depths: tuple[int, ...]
+    closes: Mapping[int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class RustItem:
+    start: int
+    end: int
+    name: str
+
+
+def _rust_unescape(match: re.Match[str]) -> str:
+    code: Final = match.group("byte") or match.group("code")
+    if code is not None:
+        return chr(int(code, 16))
+    char: Final = match.group("char")
+    return "" if char is None else RUST_ESCAPES.get(char, char)
+
+
+def _rust_token(match: re.Match[str]) -> RustToken:
+    raw: Final = match.group("raw_text")
+    plain: Final = match.group("text")
+    if raw is not None:
+        return RustToken("string", match.start(), match.end(), raw)
+    if plain is not None:
+        return RustToken("string", match.start(), match.end(), RUST_ESCAPE.sub(_rust_unescape, plain))
+    return RustToken(match.lastgroup or "punct", match.start(), match.end(), match.group())
+
+
+def _bracket_delta(token: RustToken) -> int:
+    if token.kind != "punct":
+        return 0
+    return 1 if token.text in OPENERS else -1 if token.text in CLOSERS else 0
+
+
+def _bracket_pairs(tokens: tuple[RustToken, ...], depths: tuple[int, ...]) -> Mapping[int, int]:
+    brackets: Final = sorted(
+        (depths[at] if token.text in OPENERS else depths[at + 1], at)
+        for at, token in enumerate(tokens)
+        if _bracket_delta(token)
+    )
+    return MappingProxyType(
+        {
+            opener: closer
+            for (level, opener), (next_level, closer) in zip(brackets, brackets[1:])
+            if level == next_level and tokens[opener].text in OPENERS and tokens[closer].text in CLOSERS
+        }
+    )
+
+
+def parse_rust(text: str) -> RustSource:
+    scanned: Final = tuple(map(_rust_token, RUST_TOKEN.finditer(text)))
+    tokens: Final = tuple(token for token in scanned if token.kind != "comment")
+    depths: Final = tuple(accumulate(map(_bracket_delta, tokens), initial=0))
+    return RustSource(
+        text=text,
+        tokens=tokens,
+        comments=tuple(token for token in scanned if token.kind == "comment"),
+        depths=depths,
+        closes=_bracket_pairs(tokens, depths),
+    )
+
+
+def _item_terminator(source: RustSource, start: int) -> int | None:
+    level: Final = source.depths[start]
+    within: Final = takewhile(lambda at: source.depths[at] >= level, range(start, len(source.tokens)))
+    return next((at for at in within if source.depths[at] == level and source.tokens[at].text in ("{", ";")), None)
+
+
+def _without_generics(header: tuple[RustToken, ...]) -> tuple[RustToken, ...]:
+    if not header or header[0].text != "<":
+        return header
+    arrows: Final = frozenset(
+        at
+        for at, (before, token) in enumerate(zip(header, header[1:]), 1)
+        if before.text == "-" and token.text == ">" and before.end == token.start
+    )
+    depths: Final = tuple(
+        accumulate(
+            1 if token.text == "<" else -1 if token.text == ">" and at not in arrows else 0
+            for at, token in enumerate(header)
+        )
+    )
+    end: Final = next((at for at, depth in enumerate(depths) if depth == 0), len(header) - 1)
+    return header[end + 1 :]
+
+
+def _impl_name(header: tuple[RustToken, ...]) -> str | None:
+    words: Final = tuple(token.text for token in _without_generics(header))
+    clause: Final = words[: words.index("where")] if "where" in words else words
+    target: Final = clause[len(clause) - clause[::-1].index("for") :] if "for" in clause else clause
+    path: Final = tuple(
+        word for word in takewhile(lambda text: text != "<", target) if word[0].isalpha() or word[0] == "_"
+    )
+    return path[-1] if path else None
+
+
+def _rust_item(source: RustSource, at: int) -> RustItem | None:
+    terminator: Final = _item_terminator(source, at)
+    end: Final = None if terminator is None else source.closes.get(terminator)
+    if terminator is None or end is None:
+        return None
+    following: Final = source.tokens[at + 1]
+    name: Final = (
+        _impl_name(source.tokens[at + 1 : terminator])
+        if source.tokens[at].text == "impl"
+        else following.text
+        if following.kind == "word"
+        else None
+    )
+    return None if name is None else RustItem(source.tokens[at].start, source.tokens[end].end, name)
+
+
+def _starts_item(source: RustSource, at: int) -> bool:
+    token: Final = source.tokens[at]
+    if token.kind != "word" or token.text not in RUST_SCOPED_ITEMS:
+        return False
+    previous: Final = source.tokens[at - 1].text if at else "}"
+    return token.text != "impl" or previous in RUST_ITEM_BOUNDARIES
+
+
+def rust_items(source: RustSource) -> tuple[RustItem, ...]:
+    starts: Final = (at for at in range(len(source.tokens) - 1) if _starts_item(source, at))
+    return tuple(item for item in (_rust_item(source, at) for at in starts) if item is not None)
+
+
+def rust_scope_finder(items: tuple[RustItem, ...]) -> Callable[[int], str]:
+    def scope_at(offset: int) -> str:
+        enclosing: Final = sorted((item for item in items if item.start <= offset < item.end), key=lambda i: i.start)
+        return ".".join(item.name for item in enclosing) or MODULE_SCOPE
+
+    return scope_at
+
+
+def _test_region(source: RustSource, at: int) -> tuple[int, int] | None:
+    terminator: Final = _item_terminator(source, at + len(RUST_TEST_ATTRIBUTE))
+    if terminator is None:
+        return None
+    return source.tokens[at].start, source.tokens[source.closes.get(terminator, terminator)].end
+
+
+def rust_test_regions(source: RustSource) -> tuple[tuple[int, int], ...]:
+    texts: Final = tuple(token.text for token in source.tokens)
+    width: Final = len(RUST_TEST_ATTRIBUTE)
+    attributes: Final = tuple(at for at, text in enumerate(texts) if text == "#")
+    if any(source.depths[at] == 0 and texts[at : at + width + 1] == RUST_TEST_INNER_ATTRIBUTE for at in attributes):
+        return ((0, len(source.text)),)
+    starts: Final = (at for at in attributes if texts[at : at + width] == RUST_TEST_ATTRIBUTE)
+    return tuple(region for region in (_test_region(source, at) for at in starts) if region is not None)
+
+
+def _concat_piece(source: RustSource, begin: int, end: int) -> str:
+    first: Final = source.tokens[begin]
+    if end - begin == 1 and first.kind == "string":
+        return first.text
+    if first.text == "concat!" and source.closes.get(begin + 1) == end - 1:
+        return _concat_text(source, begin)
+    return SLOT
+
+
+def _concat_text(source: RustSource, at: int) -> str:
+    opener: Final = at + 1
+    closer: Final = source.closes[opener]
+    level: Final = source.depths[opener] + 1
+    commas: Final = tuple(
+        comma
+        for comma in range(opener + 1, closer)
+        if source.depths[comma] == level and source.tokens[comma].text == ","
+    )
+    pieces: Final = zip((opener + 1, *(comma + 1 for comma in commas)), (*commas, closer))
+    return "".join(_concat_piece(source, begin, end) for begin, end in pieces if begin < end)
+
+
+def rust_sql_texts(source: RustSource) -> Iterator[tuple[int, str]]:
+    regions: Final = rust_test_regions(source)
+    concats: Final = tuple(
+        (at, source.closes[at + 1])
+        for at, token in enumerate(source.tokens[:-1])
+        if token.text == "concat!" and at + 1 in source.closes
+    )
+    outermost: Final = tuple(
+        (at, closer) for at, closer in concats if not any(o < at and closer <= c for o, c in concats)
+    )
+    joined: Final = frozenset(chain.from_iterable(range(at, closer + 1) for at, closer in outermost))
+
+    def live(offset: int) -> bool:
+        return not any(start <= offset < end for start, end in regions)
+
+    yield from (
+        (source.tokens[at].start, _concat_text(source, at)) for at, _ in outermost if live(source.tokens[at].start)
+    )
+    yield from (
+        (token.start, token.text)
+        for at, token in enumerate(source.tokens)
+        if token.kind == "string" and at not in joined and live(token.start)
+    )
+
+
+def _rust_markers(text: str, comments: tuple[RustToken, ...]) -> tuple[tuple[RustToken, Marker], ...]:
+    found: Final = ((comment, RUST_MARKER.search(comment.text)) for comment in comments)
+    return tuple(
+        (
+            comment,
+            Marker(
+                reason=(match.group("reason") or "").strip(),
+                standalone=not text[text.rfind("\n", 0, comment.start) + 1 : comment.start].strip(),
+            ),
+        )
+        for comment, match in found
+        if match is not None and comment.text.startswith("//")
+    )
+
+
+def _rust_references(schema: Schema, source: RustSource) -> Iterator[tuple[int, Reference]]:
+    for offset, sql in rust_sql_texts(source):
+        yield from ((offset, reference) for reference in unbounded_references(schema, sql))
+
+
+def check_rust_file(schema: Schema, path: Path, text: str) -> tuple[Finding, ...]:
+    if not schema.mentions.search(text) and "bounded-read-ok" not in text:
+        return ()
+    source: Final = parse_rust(text)
+    scope_at: Final = rust_scope_finder(rust_items(source))
+    markers: Final = _rust_markers(text, source.comments)
+    exempt: Final = Markers(MappingProxyType({_line_at(text, comment.start): marker for comment, marker in markers}))
+    return (
+        *(
+            Finding(
+                path,
+                _line_at(text, comment.start),
+                "marker",
+                "`// bounded-read-ok` needs a reason naming the bound: `// bounded-read-ok: <reason>`",
+                scope=scope_at(comment.start),
+                subject="bounded-read-ok",
+            )
+            for comment, marker in markers
+            if not marker.valid
+        ),
+        *(
+            Finding(
+                path,
+                line,
+                "raw-sql",
+                _raw_sql_message(reference, "//"),
+                scope=scope_at(offset),
+                table=reference.table.model,
+                subject=reference.keyword,
+            )
+            for offset, reference, line in (
+                (offset, reference, _line_at(text, offset)) for offset, reference in _rust_references(schema, source)
+            )
+            if not exempt.exempt(line)
+        ),
+    )
+
+
+def _declared_test_modules(path: Path, text: str) -> Iterator[Path]:
+    base: Final = path.parent if path.name in RUST_MODULE_ROOTS else path.parent / path.stem
+    for match in RUST_TEST_MODULE.finditer(text):
+        yield from ((base / f"{match.group(1)}.rs").resolve(), (base / match.group(1)).resolve())
+
+
+def rust_test_files(sources: Mapping[Path, str]) -> Callable[[Path], bool]:
+    declared: Final = frozenset(chain.from_iterable(_declared_test_modules(p, text) for p, text in sources.items()))
+
+    def test_only(path: Path) -> bool:
+        resolved: Final = path.resolve()
+        return any(candidate in declared for candidate in (resolved, *resolved.parents))
+
+    return test_only
+
+
 def read_source(path: Path) -> str | Finding:
     try:
         return path.read_text(encoding="utf-8")
@@ -1460,13 +1934,18 @@ def _in_sql_root(path: Path) -> bool:
     return any(relative.startswith(f"{root}/") for root in SQL_ROOTS)
 
 
+def is_rust_source(path: Path) -> bool:
+    return _in_sql_root(path) and not RUST_SKIPPED_DIRECTORIES & frozenset(Path(repo_relative(path)).parts)
+
+
 def collect_paths(raw: Iterable[str]) -> Iterator[Path]:
     for item in raw:
         path = Path(item)
         if path.is_dir():
             yield from sorted(path.rglob("*.py"))
             yield from sorted(sql for sql in path.rglob("*.sql") if _in_sql_root(sql))
-        elif path.suffix in (".py", ".sql"):
+            yield from sorted(rust for rust in path.rglob("*.rs") if is_rust_source(rust))
+        elif path.suffix in (".py", ".sql", ".rs"):
             yield path
 
 
@@ -1481,13 +1960,21 @@ def scan(paths: Iterable[Path], schema: Schema) -> tuple[Finding, ...]:
         if READ_CALL.search(source) or schema.mentions.search(source) or "bounded-read-ok" in source
     )
     modules: Final = tuple(module for module in loaded if isinstance(module, Module))
+    rust: Final = tuple((path, read_source(path)) for path in chosen if path.suffix == ".rs")
+    rust_sources: Final = MappingProxyType({path: source for path, source in rust if isinstance(source, str)})
+    test_only: Final = rust_test_files(rust_sources)
     return tuple(
         sorted(
             (
-                *(finding for _, finding in read if isinstance(finding, Finding)),
+                *(finding for _, finding in (*read, *rust) if isinstance(finding, Finding)),
                 *(finding for finding in loaded if isinstance(finding, Finding)),
                 *(finding for module in modules for finding in check_module(index, module)),
                 *(finding for path in chosen if path.suffix == ".sql" for finding in check_sql_file(schema, path)),
+                *chain.from_iterable(
+                    check_rust_file(schema, path, source)
+                    for path, source in rust_sources.items()
+                    if not test_only(path)
+                ),
             ),
             key=lambda f: (str(f.path), f.line, f.kind),
         )
