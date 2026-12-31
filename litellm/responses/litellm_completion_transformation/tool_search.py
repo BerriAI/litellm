@@ -1,3 +1,5 @@
+import hashlib
+import json
 from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
@@ -223,6 +225,47 @@ def resolved_llm_provider(model: str, custom_llm_provider: str | None) -> str | 
         return resolve_model_and_provider_for_metadata(model, custom_llm_provider)[1]
     except BadRequestError:
         return None
+
+
+def _deployment_scope(provider: str, model: str, request_kwargs: Mapping[str, object]) -> tuple[object, ...]:
+    from litellm.llms.bedrock.claude_platform.common_utils import BedrockClaudePlatformMixin
+    from litellm.llms.bedrock.common_utils import BedrockModelInfo
+    from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+
+    match provider:
+        case LlmProviders.VERTEX_AI.value:
+            return (
+                VertexBase.explicit_vertex_ai_project(request_kwargs),
+                VertexBase.explicit_vertex_ai_location(request_kwargs),
+                VertexBase.explicit_vertex_ai_credentials(request_kwargs),
+            )
+        case LlmProviders.BEDROCK.value:
+            return (
+                BedrockModelInfo.get_bedrock_route(model),
+                request_kwargs.get("aws_region_name"),
+                BedrockClaudePlatformMixin.workspace_id(request_kwargs),
+            )
+        case _:
+            return ()
+
+
+def search_result_origin(
+    model: str, custom_llm_provider: str | None, request_kwargs: Mapping[str, object]
+) -> str | None:
+    """
+    Claude rejects a search result another project, platform, or endpoint
+    encrypted, so a result names the deployment scope that returned it, as the
+    provider resolves it, hashed since the client sees it.
+    """
+    provider: Final = resolved_llm_provider(model, custom_llm_provider)
+    if provider is None:
+        return None
+    scope: Final = json.dumps(
+        [request_kwargs.get("api_base"), *_deployment_scope(provider, model, request_kwargs)],
+        default=str,
+        sort_keys=True,
+    )
+    return f"{provider}:{hashlib.sha256(scope.encode()).hexdigest()[:16]}"
 
 
 def provider_builds_anthropic_request(model: str, custom_llm_provider: str | None) -> bool:

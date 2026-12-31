@@ -49,7 +49,6 @@ from litellm.responses.litellm_completion_transformation.reasoning_items import 
 from litellm.responses.litellm_completion_transformation.tool_search import (
     ToolSearchExecution,
     build_tool_search_call,
-    resolved_llm_provider,
     tool_search_routing,
 )
 from litellm.responses.litellm_completion_transformation.tool_search_results import (
@@ -247,6 +246,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         tool_call_provider_fields: bool = False,
         compaction_summary: CompactionSummaryStream | None = None,
         earlier_searches: Sequence[Mapping[str, object]] = (),
+        hosted_tool_results_origin: str | None = None,
     ):
         self.model: str = model
         self.earlier_searches: Final = earlier_searches
@@ -255,7 +255,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self.request_input: str | ResponseInputParam = request_input
         self.responses_api_request: ResponsesAPIOptionalRequestParams = responses_api_request
         self.custom_llm_provider: str | None = custom_llm_provider
-        self._hosted_tool_results_provider: Final = resolved_llm_provider(model, custom_llm_provider)
+        self._hosted_tool_results_origin: Final = hosted_tool_results_origin
         self.litellm_metadata: Mapping[str, object] | None = litellm_metadata or {}
         self.tool_call_provider_fields: Final = tool_call_provider_fields
         self._compaction_summary: Final = compaction_summary
@@ -863,7 +863,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
 
     def _reserve_hosted_tool_result_index(self, call_id: str) -> None:
         if (
-            self._hosted_tool_results_provider is None
+            self._hosted_tool_results_origin is None
             or call_id in self._hosted_tool_result_index_by_call_id
             or not hosted_tool_results_of(self._accumulated_provider_specific_fields, frozenset((call_id,)))
         ):
@@ -874,15 +874,15 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self, call_id: str, search: ResponseFunctionWebSearch
     ) -> tuple[BaseLiteLLMOpenAIResponseObject, ...]:
         output_index: Final = self._hosted_tool_result_index_by_call_id.get(call_id)
-        provider: Final = self._hosted_tool_results_provider
+        origin: Final = self._hosted_tool_results_origin
         results: Final = (
             ()
-            if output_index is None or provider is None or search.status == "in_progress"
+            if output_index is None or origin is None or search.status == "in_progress"
             else hosted_tool_results_of(self._accumulated_provider_specific_fields, frozenset((call_id,)))
         )
-        if output_index is None or provider is None or not results:
+        if output_index is None or origin is None or not results:
             return ()
-        item: Final = hosted_tool_result_reasoning_item(results[0], provider)
+        item: Final = hosted_tool_result_reasoning_item(results[0], origin)
         self._closed_item_output_indexes[item.id] = output_index
         return (
             self._next_output_item_added(
@@ -2105,7 +2105,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 ),
                 responses_api_request=self.responses_api_request,
                 earlier_searches=self.earlier_searches,
-                hosted_tool_results_provider=self._hosted_tool_results_provider,
+                hosted_tool_results_origin=self._hosted_tool_results_origin,
             )
         )
         partial: Final = self._with_encoded_response_id(
@@ -2131,7 +2131,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                     chat_completion_response=self._split_where_the_stream_split(litellm_model_response),
                     responses_api_request=self.responses_api_request,
                     earlier_searches=self.earlier_searches,
-                    hosted_tool_results_provider=self._hosted_tool_results_provider,
+                    hosted_tool_results_origin=self._hosted_tool_results_origin,
                 )
             )
 

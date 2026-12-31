@@ -28,6 +28,7 @@ from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_cal
 from litellm.responses.litellm_completion_transformation.streaming_iterator import (
     LiteLLMCompletionStreamingIterator,
 )
+from litellm.responses.litellm_completion_transformation.tool_search import search_result_origin
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import (
     BaseLiteLLMOpenAIResponseObject,
@@ -806,6 +807,7 @@ async def test_a_streamed_paused_claude_turn_resends_its_finished_search_with_th
         request_input="Play the sister city chain.",
         responses_api_request={"tools": [{"type": "web_search"}]},
         custom_llm_provider="anthropic",
+        hosted_tool_results_origin=search_result_origin("claude-sonnet-5-5", "anthropic", {}),
     )
 
     events: Final = await _collect_events(iterator, sync_mode)
@@ -863,6 +865,7 @@ async def test_a_streamed_claude_search_from_an_unknown_provider_carries_no_resu
         request_input="Play the sister city chain.",
         responses_api_request={"tools": [{"type": "web_search"}]},
         custom_llm_provider=None,
+        hosted_tool_results_origin=search_result_origin("in-house-search-model", None, {}),
     )
 
     events: Final = await _collect_events(iterator, sync_mode=False)
@@ -3008,6 +3011,7 @@ async def test_a_web_search_that_finishes_before_the_answer_is_announced_before_
         request_input="search",
         responses_api_request={"tools": [{"type": "web_search"}]},
         custom_llm_provider="anthropic",
+        hosted_tool_results_origin=search_result_origin("claude-fable-5-1", "anthropic", {}),
     )
 
     events: Final = (
@@ -3098,6 +3102,7 @@ async def test_a_web_search_that_finishes_after_text_started_never_interrupts_th
         request_input="How many people live in Linz?",
         responses_api_request={"tools": [{"type": "web_search"}]},
         custom_llm_provider="anthropic",
+        hosted_tool_results_origin=search_result_origin("claude-haiku-4-5", "anthropic", {}),
     )
 
     events: Final = [event.model_dump(exclude_none=True) for event in await _collect_events(iterator, sync_mode)]

@@ -42,7 +42,7 @@ from litellm.responses.litellm_completion_transformation.streaming_iterator impo
 )
 from litellm.responses.litellm_completion_transformation.tool_search import (
     has_client_tool_search,
-    resolved_llm_provider,
+    search_result_origin,
 )
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
@@ -198,8 +198,10 @@ def _bridged_reply(
     litellm_metadata: object,
     tool_call_provider_fields: bool,
     summarizes_into_compaction: bool,
+    request_kwargs: Mapping[str, object],
     earlier_searches: Sequence[Mapping[str, object]] = (),
 ) -> ResponsesAPIResponse | BaseResponsesAPIStreamingIterator:
+    hosted_tool_results_origin: Final = search_result_origin(model, custom_llm_provider, request_kwargs)
     if isinstance(completion_response, ModelResponse):
         return LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
             chat_completion_response=(
@@ -210,7 +212,7 @@ def _bridged_reply(
             request_input=request_input,
             responses_api_request=responses_api_request,
             earlier_searches=earlier_searches,
-            hosted_tool_results_provider=resolved_llm_provider(model, custom_llm_provider),
+            hosted_tool_results_origin=hosted_tool_results_origin,
         )
     if isinstance(completion_response, litellm.CustomStreamWrapper):
         return LiteLLMCompletionStreamingIterator(
@@ -225,6 +227,7 @@ def _bridged_reply(
                 CompactionSummaryStream(llm_provider=custom_llm_provider) if summarizes_into_compaction else None
             ),
             earlier_searches=earlier_searches,
+            hosted_tool_results_origin=hosted_tool_results_origin,
         )
     raise ValueError(f"Unexpected response type: {type(completion_response)}")
 
@@ -386,6 +389,7 @@ class LiteLLMCompletionTransformationHandler:
             litellm_metadata=request_kwargs.get("litellm_metadata"),
             tool_call_provider_fields=not embeds_thought_signature_in_tool_call_id(request_kwargs),
             summarizes_into_compaction=summarizes,
+            request_kwargs=request_kwargs,
         )
 
     async def _async_response_api_handler_after_earlier_searches(
@@ -492,5 +496,6 @@ class LiteLLMCompletionTransformationHandler:
             litellm_metadata=request_kwargs.get("litellm_metadata"),
             tool_call_provider_fields=not embeds_thought_signature_in_tool_call_id(request_kwargs),
             summarizes_into_compaction=summarizes_into_compaction,
+            request_kwargs=request_kwargs,
             earlier_searches=hosted_searches_sent(completion_request.get("messages")) if previous_response_id else (),
         )

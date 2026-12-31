@@ -2685,6 +2685,49 @@ def test_searches_that_ran_beside_a_tool_call_reach_a_non_claude_model_as_text(r
     assert [f"{city} population" in replayed_text for city in _CITIES_SEARCHED_BESIDE_A_TOOL_CALL] == [True, True]
 
 
+@pytest.mark.parametrize(
+    ("next_api_base", "replays_the_result"),
+    [("https://claude-a.example", True), ("https://claude-b.example", False)],
+    ids=["same-endpoint", "other-endpoint"],
+)
+def test_a_resent_claude_search_result_goes_back_as_its_block_only_to_the_endpoint_that_returned_it(
+    respx_mock: respx.MockRouter, next_api_base: str, replays_the_result: bool
+) -> None:
+    endpoint_a: Final = respx_mock.post("https://claude-a.example/v1/messages").mock(
+        side_effect=[
+            _anthropic_message(_RAN_SEARCH, _RAN_SEARCH_RESULT, _TEXT_BEFORE_PENDING_SEARCH),
+            _anthropic_message({"type": "text", "text": "From tokyo.example."}),
+        ]
+    )
+    endpoint_b: Final = respx_mock.post("https://claude-b.example/v1/messages").mock(
+        return_value=_anthropic_message({"type": "text", "text": "From tokyo.example."})
+    )
+    ask: Final = {"role": "user", "content": "Chain sister cities."}
+
+    first: Final = litellm.responses(
+        model=_MODEL,
+        input=[ask],
+        tools=[{"type": "web_search"}],
+        api_key="mock_api_key",
+        api_base="https://claude-a.example",
+    )
+    litellm.responses(
+        model=_MODEL,
+        input=[
+            ask,
+            *(item.model_dump(exclude_none=True) for item in first.output),
+            {"role": "user", "content": "Which page did you use?"},
+        ],
+        tools=[{"type": "web_search"}],
+        api_key="mock_api_key",
+        api_base=next_api_base,
+    )
+    resent_to: Final = endpoint_a if replays_the_result else endpoint_b
+    sent_blocks: Final = list(chain.from_iterable(_assistant_turns(resent_to.calls.last.request)))
+
+    assert (_RAN_SEARCH_RESULT in sent_blocks) == replays_the_result
+
+
 async def _codex_follow_up_body(**kwargs: object) -> Mapping[str, object]:
     anthropic: Final = _RecordingRawAnthropicMessages()
     with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([_SEARCH_TURN, _CALENDAR_TURN])):

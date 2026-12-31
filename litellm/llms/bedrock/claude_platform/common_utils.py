@@ -95,6 +95,10 @@ class BedrockClaudePlatformMixin(BaseAWSLLM):
         return BedrockError(status_code=status_code, message=error_message, headers=headers)
 
     @staticmethod
+    def workspace_id(litellm_params: Mapping[str, object]) -> str | None:
+        return BedrockClaudePlatformMixin._get_workspace_id({}, litellm_params)
+
+    @staticmethod
     def _get_workspace_id(optional_params: Mapping[str, object], litellm_params: Mapping[str, object]) -> str | None:
         workspace_id = (
             optional_params.get("workspace_id")

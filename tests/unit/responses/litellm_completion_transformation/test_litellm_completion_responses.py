@@ -31,7 +31,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
 from litellm.litellm_core_utils.tool_fields import DeferredTopLevelTool, NamespaceMember, chat_member_name
 from litellm.responses.litellm_completion_transformation.reasoning_items import encode_thinking_blocks
-from litellm.responses.litellm_completion_transformation.tool_search import tool_search_routing
+from litellm.responses.litellm_completion_transformation.tool_search import search_result_origin, tool_search_routing
 from litellm.responses.litellm_completion_transformation.transformation import (
     TOOL_CALLS_CACHE,
     ChatCompletionSession,
@@ -5880,10 +5880,13 @@ _ANTHROPIC_WEB_FETCH_TURN: Final[tuple[dict[str, object], ...]] = (
 )
 
 
+_ANTHROPIC_RESULTS_ORIGIN: Final = search_result_origin("anthropic/claude-sonnet-5-5", None, {})
+
+
 def _anthropic_turn_on_responses(
     content: Sequence[Mapping[str, object]],
     stop_reason: str = "tool_use",
-    hosted_tool_results_provider: str | None = None,
+    hosted_tool_results_origin: str | None = None,
 ) -> ResponsesAPIResponse:
     from unittest.mock import MagicMock
 
@@ -5922,7 +5925,7 @@ def _anthropic_turn_on_responses(
             ]
         },
         chat_completion_response=chat_response,
-        hosted_tool_results_provider=hosted_tool_results_provider,
+        hosted_tool_results_origin=hosted_tool_results_origin,
     )
 
 
@@ -6063,7 +6066,7 @@ def _claude_assistant_blocks(history: list[dict[str, object]], model: str) -> li
 
 def test_a_resent_paused_claude_turn_gives_claude_its_finished_search_with_the_result() -> None:
     response: Final = _anthropic_turn_on_responses(
-        _PAUSED_SEARCH_CHAIN, stop_reason="pause_turn", hosted_tool_results_provider="anthropic"
+        _PAUSED_SEARCH_CHAIN, stop_reason="pause_turn", hosted_tool_results_origin=_ANTHROPIC_RESULTS_ORIGIN
     )
 
     assistant_blocks: Final = _claude_assistant_blocks(_resent_turn(response), _ANTHROPIC_MODEL)
@@ -6079,7 +6082,7 @@ def test_a_resent_paused_claude_turn_gives_claude_its_finished_search_with_the_r
 
 def test_a_resent_claude_search_whose_result_item_was_dropped_goes_back_as_text() -> None:
     response: Final = _anthropic_turn_on_responses(
-        _PAUSED_SEARCH_CHAIN, stop_reason="pause_turn", hosted_tool_results_provider="anthropic"
+        _PAUSED_SEARCH_CHAIN, stop_reason="pause_turn", hosted_tool_results_origin=_ANTHROPIC_RESULTS_ORIGIN
     )
 
     assistant_blocks: Final = _claude_assistant_blocks(
@@ -6095,7 +6098,7 @@ def test_a_resent_claude_search_whose_result_item_was_dropped_goes_back_as_text(
 
 def test_a_claude_search_result_from_anthropic_goes_back_as_text_to_claude_on_vertex() -> None:
     response: Final = _anthropic_turn_on_responses(
-        _PAUSED_SEARCH_CHAIN, stop_reason="pause_turn", hosted_tool_results_provider="anthropic"
+        _PAUSED_SEARCH_CHAIN, stop_reason="pause_turn", hosted_tool_results_origin=_ANTHROPIC_RESULTS_ORIGIN
     )
 
     assistant_blocks: Final = _claude_assistant_blocks(_resent_turn(response), "vertex_ai/claude-sonnet-5-5")
@@ -6104,9 +6107,116 @@ def test_a_claude_search_result_from_anthropic_goes_back_as_text_to_claude_on_ve
     assert any("Tokyo sister cities" in str(block.get("text", "")) for block in assistant_blocks)
 
 
+@pytest.mark.parametrize(
+    ("first_model", "first_deployment", "next_model", "next_deployment", "replays_the_result"),
+    [
+        (
+            "vertex_ai/claude-sonnet-5-5",
+            {"vertex_project": "project-a"},
+            "vertex_ai/claude-sonnet-5-5",
+            {"vertex_project": "project-a"},
+            True,
+        ),
+        (
+            "vertex_ai/claude-sonnet-5-5",
+            {"vertex_project": "project-a"},
+            "vertex_ai/claude-sonnet-5-5",
+            {"vertex_project": "project-b"},
+            False,
+        ),
+        (
+            "bedrock/claude_platform/claude-sonnet-5-5",
+            {"aws_region_name": "us-east-1"},
+            "bedrock/claude_platform/claude-sonnet-5-5",
+            {"aws_region_name": "us-east-1"},
+            True,
+        ),
+        (
+            "bedrock/claude_platform/claude-sonnet-5-5",
+            {"aws_region_name": "us-east-1"},
+            "bedrock/invoke/us.anthropic.claude-sonnet-5-5",
+            {"aws_region_name": "us-east-1"},
+            False,
+        ),
+        (
+            "anthropic/claude-sonnet-5-5",
+            {"api_base": "https://claude-a.example"},
+            "anthropic/claude-sonnet-5-5",
+            {"api_base": "https://claude-b.example"},
+            False,
+        ),
+        (
+            "vertex_ai/claude-sonnet-5-5",
+            {"vertex_ai_project": "project-a"},
+            "vertex_ai/claude-sonnet-5-5",
+            {"vertex_project": "project-a"},
+            True,
+        ),
+        (
+            "vertex_ai/claude-sonnet-5-5",
+            {"vertex_ai_project": "project-a"},
+            "vertex_ai/claude-sonnet-5-5",
+            {"vertex_ai_project": "project-b"},
+            False,
+        ),
+        (
+            "vertex_ai/claude-sonnet-5-5",
+            {"vertex_credentials": '{"project_id": "project-a"}'},
+            "vertex_ai/claude-sonnet-5-5",
+            {"vertex_credentials": '{"project_id": "project-b"}'},
+            False,
+        ),
+        (
+            "bedrock/claude_platform/claude-sonnet-5-5",
+            {"aws_region_name": "us-east-1", "aws_workspace_id": "workspace-a"},
+            "bedrock/claude_platform/claude-sonnet-5-5",
+            {"aws_region_name": "us-east-1", "aws_workspace_id": "workspace-b"},
+            False,
+        ),
+    ],
+    ids=[
+        "same-vertex-project",
+        "other-vertex-project",
+        "same-claude-platform",
+        "claude-platform-to-bedrock-invoke",
+        "other-anthropic-endpoint",
+        "same-vertex-project-by-alias",
+        "other-vertex-project-by-alias",
+        "other-vertex-credentials",
+        "other-claude-platform-workspace-by-alias",
+    ],
+)
+def test_a_claude_search_result_goes_back_as_its_block_only_to_the_deployment_that_returned_it(
+    first_model: str,
+    first_deployment: dict[str, str],
+    next_model: str,
+    next_deployment: dict[str, str],
+    replays_the_result: bool,
+) -> None:
+    response: Final = _anthropic_turn_on_responses(
+        _PAUSED_SEARCH_CHAIN,
+        stop_reason="pause_turn",
+        hosted_tool_results_origin=search_result_origin(first_model, None, first_deployment),
+    )
+
+    bridged: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model=next_model,
+        input=cast(ResponseInputParam, _resent_turn(response)),
+        responses_api_request=cast(ResponsesAPIOptionalRequestParams, {"tools": [{"type": "web_search"}]}),
+        names_non_string_fields=True,
+        **next_deployment,
+    )
+    assistant_blocks: Final = anthropic_messages_pt(
+        messages=bridged["messages"], model="claude-sonnet-5-5", llm_provider="anthropic"
+    )[1]["content"]
+
+    assert (_TOKYO_SEARCH_RESULT in assistant_blocks) == replays_the_result
+    assert any("Tokyo sister cities" in str(block.get("text", "")) for block in assistant_blocks) != replays_the_result
+
+
 def test_a_resent_claude_search_reaches_a_non_anthropic_model_as_text() -> None:
     response: Final = _anthropic_turn_on_responses(
-        _PAUSED_SEARCH_CHAIN[:3], stop_reason="end_turn", hosted_tool_results_provider="anthropic"
+        _PAUSED_SEARCH_CHAIN[:3], stop_reason="end_turn", hosted_tool_results_origin=_ANTHROPIC_RESULTS_ORIGIN
     )
 
     bridged: Final = _bridge_to("gemini/gemini-3.8-flash", _resent_turn(response))

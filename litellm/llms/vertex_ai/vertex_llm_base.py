@@ -1442,6 +1442,17 @@ class VertexBase:
         )
 
     @staticmethod
+    def explicit_vertex_ai_project(params: Mapping[str, object]) -> str | None:
+        for configured in (params.get("vertex_project"), params.get("vertex_ai_project")):
+            if isinstance(configured, str) and configured:
+                return configured
+        return None
+
+    @staticmethod
+    def explicit_vertex_ai_credentials(params: Mapping[str, object]) -> object:
+        return params.get("vertex_credentials") or params.get("vertex_ai_credentials")
+
+    @staticmethod
     def explicit_vertex_ai_location(params: Mapping[str, object]) -> str | None:
         """
         The location explicitly configured in the given params, without any

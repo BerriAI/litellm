@@ -80,21 +80,16 @@ def decode_thinking_blocks(encrypted_content: object) -> tuple[Mapping[str, obje
     return blocks or None
 
 
-def encode_hosted_tool_result(result: Mapping[str, object], custom_llm_provider: str) -> str:
-    """
-    Claude rejects a search result another platform encrypted, so the result
-    names the provider that returned it.
-    """
-    origin: Final = {"type": _HOSTED_TOOL_RESULT_ORIGIN_TYPE, "custom_llm_provider": custom_llm_provider}
-    return json.dumps([dict(result), origin], separators=(",", ":"))
+def encode_hosted_tool_result(result: Mapping[str, object], origin: str) -> str:
+    return json.dumps(
+        [dict(result), {"type": _HOSTED_TOOL_RESULT_ORIGIN_TYPE, "origin": origin}], separators=(",", ":")
+    )
 
 
-def decode_hosted_tool_results_from(
-    encrypted_content: object, custom_llm_provider: str
-) -> tuple[Mapping[str, object], ...]:
+def decode_hosted_tool_results_from(encrypted_content: object, origin: str) -> tuple[Mapping[str, object], ...]:
     members: Final = tuple(filter(None, map(_json_object, _json_members(encrypted_content))))
-    origin: Final = {"type": _HOSTED_TOOL_RESULT_ORIGIN_TYPE, "custom_llm_provider": custom_llm_provider}
-    return tuple(filter(is_hosted_tool_result, members)) if origin in members else ()
+    tag: Final = {"type": _HOSTED_TOOL_RESULT_ORIGIN_TYPE, "origin": origin}
+    return tuple(filter(is_hosted_tool_result, members)) if tag in members else ()
 
 
 def decode_late_hosted_tool_results(encrypted_content: object) -> tuple[Mapping[str, object], ...]:
