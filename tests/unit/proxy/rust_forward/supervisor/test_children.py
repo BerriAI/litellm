@@ -1,6 +1,7 @@
 import socket
 from typing import Final
 
+from litellm._version import version
 from litellm.constants import GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS
 from litellm.proxy.proxy_cli import run_server
 from litellm.proxy.rust_forward.mode import Supervised, rust_forward_mode
@@ -52,6 +53,7 @@ def test_rust_child_serves_public_port_and_forwards_to_private_listener() -> Non
         "LITELLM_FORWARD_UPSTREAM_KEEPALIVE": "2",
         "LITELLM_FORWARD_SHUTDOWN_DRAIN": str(2.5 + GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS),
         "LITELLM_FORWARD_CONFIG": "",
+        "LITELLM_FORWARD_VERSION": version,
     }
 
 

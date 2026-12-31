@@ -58,6 +58,38 @@ def test_s3_v2_mixed_surface_burst_bounds_puts_one_object_per_response_id(gatewa
     assert matched_ids(payloads, answered)
 
 
+def test_s3_v2_objects_name_the_litellm_version_that_wrote_them(gateway: Gateway, tmp_path: Path) -> None:
+    marker: Final = "s3ver" + uuid.uuid4().hex[:8]
+    sink: Final = RecordingS3Sink(delay_seconds=0.1)
+    with wire_server(surface_reply) as provider, wire_server(sink.respond) as bucket:
+        config: Final = s3_config(tmp_path, bucket.url, {})
+        with (
+            owned_proxy(gateway, tmp_path, {"DEFAULT_S3_FLUSH_INTERVAL_SECONDS": "3"}, config=config) as candidate,
+            candidate.scenario() as scenario,
+        ):
+            running_version: Final = object_value(candidate.get("/health/readiness/details"))["litellm_version"]
+            openai_model: Final = scenario.model(api_base=provider.url + "/v1", api_key="synthetic-provider-key")
+            anthropic_model: Final = scenario.model(
+                model="anthropic/claude-sonnet-4-5-20250929", api_base=provider.url, api_key="synthetic-provider-key"
+            )
+            unreachable_model: Final = scenario.model(
+                api_base="http://127.0.0.1:1/v1", api_key="synthetic-provider-key", num_retries=0
+            )
+            key: Final = scenario.key(models=[openai_model, anthropic_model, unreachable_model])
+            for surface in SURFACES:
+                call_surface(candidate, surface, openai_model, anthropic_model, key, f"{marker}-{surface}")
+            failed: Final = candidate.request(
+                "POST",
+                "/v1/chat/completions",
+                {"model": unreachable_model, "messages": [{"role": "user", "content": f"{marker}-failure"}]},
+                key=key,
+            )
+            payloads: Final = collect_payloads(sink, len(SURFACES) + 1)
+    assert failed.status_code >= 500, failed.text
+    assert sorted(str(payload["status"]) for payload in payloads) == ["failure", *["success"] * len(SURFACES)]
+    assert [payload.get("litellm_version") for payload in payloads] == [running_version] * len(payloads)
+
+
 def test_s3_v2_mixed_surface_batch_writes_ndjson_lines_per_response_id(gateway: Gateway, tmp_path: Path) -> None:
     marker: Final = "s3mixb" + uuid.uuid4().hex[:8]
     sink: Final = RecordingS3Sink()
