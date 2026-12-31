@@ -2395,8 +2395,8 @@ def test_an_azure_connection_reset_with_no_message_names_the_error_type(
     assert raised.value.message.endswith("APIConnectionError - ReadError")
 
 
-@pytest.mark.parametrize("custom_llm_provider", ["cohere", "cohere_chat"])
-def test_a_cohere_stream_cut_keeps_its_provider_and_model_without_a_traceback(
+@pytest.mark.parametrize("custom_llm_provider", ["cohere", "cohere_chat", "aleph_alpha"])
+def test_a_stream_cut_on_a_provider_with_its_own_mapper_keeps_its_provider_and_model_without_a_traceback(
     custom_llm_provider: str, quiet_exception_mapping
 ) -> None:
     stream_cut: Final = httpx.ReadError(
@@ -2416,7 +2416,7 @@ def test_a_cohere_stream_cut_keeps_its_provider_and_model_without_a_traceback(
     assert "test_exception_mapping_utils.py" not in str(raised.value)
 
 
-@pytest.mark.parametrize("custom_llm_provider", ["cohere", "cohere_chat", "anthropic"])
+@pytest.mark.parametrize("custom_llm_provider", ["cohere", "cohere_chat", "aleph_alpha", "anthropic"])
 def test_a_connection_error_with_no_attached_request_maps_to_the_error_line_without_a_traceback(
     custom_llm_provider: str, quiet_exception_mapping
 ) -> None:
@@ -2429,6 +2429,37 @@ def test_a_connection_error_with_no_attached_request_maps_to_the_error_line_with
 
     assert raised.value.llm_provider == custom_llm_provider
     assert raised.value.message.endswith("Exception - Server disconnected")
+    assert "test_exception_mapping_utils.py" not in str(raised.value)
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["cohere_chat", "anthropic"])
+def test_a_connection_error_with_no_message_names_the_error_type(
+    custom_llm_provider: str, quiet_exception_mapping
+) -> None:
+    with pytest.raises(litellm.APIConnectionError) as raised:
+        _raise_and_map(
+            model="some-model",
+            original_exception=httpx.ReadError("", request=httpx.Request("POST", "https://api.example.com/v1/chat")),
+            custom_llm_provider=custom_llm_provider,
+        )
+
+    assert raised.value.message.endswith("Exception - ReadError")
+
+
+@pytest.mark.parametrize("status_code", [403, 404, 422, 503])
+def test_an_aleph_alpha_status_it_does_not_map_itself_maps_by_status(status_code: int, quiet_exception_mapping) -> None:
+    expected_class, expected_status = OPENAI_SHAPED[status_code]
+
+    with pytest.raises(openai.APIError) as raised:
+        _raise_and_map(
+            model="luminous-base",
+            original_exception=_UpstreamHTTPError(status_code=status_code),
+            custom_llm_provider="aleph_alpha",
+        )
+
+    assert type(raised.value) is expected_class
+    assert raised.value.status_code == expected_status
+    assert raised.value.llm_provider == "aleph_alpha"
     assert "test_exception_mapping_utils.py" not in str(raised.value)
 
 

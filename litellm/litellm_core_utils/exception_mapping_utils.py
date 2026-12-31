@@ -1883,14 +1883,6 @@ def _map_cohere_exception(
             model=model,
             response=getattr(original_exception, "response", None),
         )
-    elif hasattr(original_exception, "status_code"):
-        raise APIError(
-            status_code=original_exception.status_code,
-            message=f"CohereException - {original_exception.message}",
-            llm_provider="cohere",
-            model=model,
-            request=getattr(original_exception, "request", None),
-        )
 
 
 def _map_huggingface_exception(
@@ -2272,8 +2264,6 @@ def _map_aleph_alpha_exception(
                 model=model,
                 response=getattr(original_exception, "response", None),
             )
-        raise cast(Exception, original_exception)
-    raise cast(Exception, original_exception)
 
 
 def _map_ollama_exception(
@@ -3322,7 +3312,7 @@ def exception_type(
             )
             if _is_connection_error(original_exception):
                 raise APIConnectionError(
-                    message=f"{exception_provider} - {error_str}",
+                    message=f"{exception_provider} - {error_str or type(original_exception).__name__}",
                     llm_provider=custom_llm_provider,
                     model=model,
                 )
