@@ -419,12 +419,13 @@ class RouteChecks:
     def _routes_a_key_grant_must_cover(route: str, request: Request | None) -> tuple[str, ...]:
         """
         A pass-through may forward ``route`` upstream in any decoded or resolved form, so a key's own route entries
-        must cover each of them. Any other route is served as it arrived, so its own form is the only one.
+        must cover each of them as well as the route as sent, which is all they matched before. Any other route is
+        served as it arrived, so its own form is the only one.
         """
         if route.startswith(_PROVIDER_PASS_THROUGH_PREFIXES) or RouteChecks._served_by_configured_pass_through(
             route=route, request=request
         ):
-            return RouteChecks.forwarded_pass_through_routes(route)
+            return tuple(dict.fromkeys((*_upstream_routes(route), *RouteChecks.forwarded_pass_through_routes(route))))
         return (route,)
 
     @staticmethod

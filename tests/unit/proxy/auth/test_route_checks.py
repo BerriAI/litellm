@@ -6371,8 +6371,13 @@ def _key_route_check_outcome(route: str, auth: bool) -> str:
 @pytest.mark.parametrize("auth", [True, False], ids=["auth-true", "auth-unset"])
 @pytest.mark.parametrize(
     "route",
-    ["/v1/live/public/../sessions", "/v1/live/public/%2e%2e/sessions", "/v1/live/public%2F..%2Fsessions"],
-    ids=["dot-segments", "encoded-dot-segments", "encoded-slashes"],
+    [
+        "/v1/live/public/../sessions",
+        "/v1/live/public/%2e%2e/sessions",
+        "/v1/live/public%2F..%2Fsessions",
+        "/v1/live/public%2Fsessions",
+    ],
+    ids=["dot-segments", "encoded-dot-segments", "encoded-slashes", "escaped-slash-the-upstream-may-keep"],
 )
 def test_a_key_own_allowed_routes_hold_on_every_path_a_pass_through_forwards(route: str, auth: bool):
     outcome: Final = _key_route_check_outcome(route, auth)
