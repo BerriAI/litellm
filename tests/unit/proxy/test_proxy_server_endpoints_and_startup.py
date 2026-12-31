@@ -16132,6 +16132,7 @@ async def test_moderations_failure_body_is_openai_shaped(failure, expected_type,
     request.body = AsyncMock(return_value=b'{"input": "hi"}')
     fake_logging = MagicMock()
     fake_logging.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
+    fake_logging.during_call_hook = AsyncMock(side_effect=lambda data, **_: data)
     fake_logging.post_call_failure_hook = AsyncMock()
 
     with (
@@ -16191,6 +16192,7 @@ async def test_moderations_response_carries_litellm_call_id_header():
         ) as mock_logging,  # test-quality-ok: module global, no injection point
     ):
         mock_logging.pre_call_hook = AsyncMock(side_effect=lambda user_api_key_dict, data, call_type: data)
+        mock_logging.during_call_hook = AsyncMock(side_effect=lambda data, **_: data)
         mock_logging.update_request_status = AsyncMock()
         result = await proxy_server_module.moderations(
             request=request,

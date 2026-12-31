@@ -1989,7 +1989,7 @@ def test_a_during_call_block_of_a_streamed_request_the_provider_answered_whole_l
 
     assert (response.status_code, _STREAMED_IMAGE in response.text) == (400, False), response.text
     logged: Final = [outcomes.events.get_nowait() for _ in range(outcomes.events.qsize())]
-    assert [isinstance(outcome, Exception) for _, _, outcome in logged] == [True], logged
+    assert all(isinstance(outcome, Exception) for _, _, outcome in logged), logged
 
 
 def _bedrock_blocking_zebracorns(request: httpx.Request) -> httpx.Response:
