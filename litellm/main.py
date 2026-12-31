@@ -5227,7 +5227,7 @@ def completion(
         stop=cast(str | list[str] | None, stop)  # cast-ok: the validator checks the caller's untyped stop
     )
     stream_options = stream_options_or_refuse(  # rebind-ok: completion() reads its arguments back through locals()
-        stream_options, model, drop_policy(kwargs)
+        stream_options, model, kwargs
     )
     thinking = validate_and_fix_thinking_param(thinking=thinking)
 
@@ -7713,7 +7713,10 @@ async def atext_completion(*args: object, **kwargs) -> TextCompletionResponse | 
     kwargs["acompletion"] = True
     custom_llm_provider = None
     try:
-        stream_options: Final = stream_options_or_refuse(kwargs.get("stream_options"), str(model), drop_policy(kwargs))
+        call_kwargs: Final = _REQUEST_KWARGS_ADAPTER.validate_python(kwargs)
+        stream_options: Final = stream_options_or_refuse(
+            call_kwargs.get("stream_options"), str(call_kwargs.get("model")), call_kwargs
+        )
         # Use a partial function to pass your keyword arguments
         func: Final = partial(text_completion, *args, **kwargs)
 
@@ -7839,7 +7842,7 @@ def text_completion(
             # only use engine when model not passed
             model = _engine
         kwargs.pop("engine")
-    resolved_stream_options: Final = stream_options_or_refuse(stream_options, model or "", drop_policy(kwargs))
+    resolved_stream_options: Final = stream_options_or_refuse(stream_options, model or "", kwargs)
 
     text_completion_response = TextCompletionResponse()
 

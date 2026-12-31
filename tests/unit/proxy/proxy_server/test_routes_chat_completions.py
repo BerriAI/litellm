@@ -357,6 +357,7 @@ _STREAM_BODY: Final = (
 )
 _MISTRAL: Final = "mistral/mistral-small-latest"
 _OPENAI: Final = "openai/gpt-5.4-mini"
+_WILDCARD_OPENAI: Final = "openai/gpt-5.4-nano"
 _PROVIDER_URLS: Final = {
     _MISTRAL: "https://api.mistral.ai/v1/chat/completions",
     _OPENAI: "https://api.openai.com/v1/chat/completions",
@@ -381,6 +382,10 @@ def streaming_providers(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockR
             {
                 "model_name": "openai-dropping",
                 "litellm_params": {"model": _OPENAI, "api_key": "fake-provider-key", "drop_params": True},
+            },
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "fake-provider-key", "drop_params": True},
             },
         ],
         num_retries=2,
@@ -433,6 +438,7 @@ def test_a_stream_with_a_non_object_stream_options_is_a_400_that_never_calls_the
         (_OPENAI, {"drop_params": True}),
         (_OPENAI, {"additional_drop_params": ["stream_options"]}),
         ("openai-dropping", {}),
+        (_WILDCARD_OPENAI, {}),
     ],
 )
 @pytest.mark.parametrize("stream_options", _MALFORMED_STREAM_OPTIONS)
@@ -441,7 +447,7 @@ def test_a_dropped_non_object_stream_options_is_sent_and_answered_like_an_absent
     client, auth_as, streaming_providers, monkeypatch, model, drop_fields, stream_options, general_settings
 ):
     monkeypatch.setattr(proxy_server, "general_settings", general_settings)
-    provider: Final = streaming_providers[_OPENAI if model == "openai-dropping" else model]
+    provider: Final = streaming_providers[_OPENAI if model in ("openai-dropping", _WILDCARD_OPENAI) else model]
 
     dropped: Final = _stream(client, auth_as, model, stream_options=stream_options, **drop_fields)
     sent_when_dropped: Final = _sent_stream_options(provider)

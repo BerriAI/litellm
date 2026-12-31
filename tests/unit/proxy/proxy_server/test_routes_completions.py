@@ -16,7 +16,9 @@ from http.client import HTTPMessage
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+import respx
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
@@ -273,3 +275,65 @@ def test_completion_failure_body_types_the_status_it_answers_with(
     assert response.status_code == expected_status
     error = response.json()["error"]
     assert (error["type"], error["param"], error["code"]) == (expected_type, None, str(expected_status))
+
+
+_CHAT_STREAM: Final = (
+    'data: {"id":"c1","object":"chat.completion.chunk","created":0,"model":"m",'
+    '"choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}],'
+    '"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}\n\n'
+    "data: [DONE]\n\n"
+)
+
+
+@pytest.fixture
+def wildcard_dropping_openai(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter) -> respx.Route:
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_CHAT_STREAM)
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "fake-provider-key", "drop_params": True},
+            }
+        ],
+        num_retries=2,
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    for name, value in (
+        ("llm_router", router),
+        ("llm_model_list", router.registry().all()),
+        ("prisma_client", None),
+        ("user_model", None),
+    ):
+        monkeypatch.setattr(proxy_server, name, value)
+    return route
+
+
+def _text_frames(text: str) -> list[object]:
+    return [
+        {key: value for key, value in json.loads(line).items() if key not in ("id", "created")}
+        if line != "[DONE]"
+        else line
+        for line in (frame.removeprefix("data: ") for frame in text.split("\n\n") if frame)
+    ]
+
+
+@pytest.mark.parametrize("stream_options", [5, "yes", [], True])
+@pytest.mark.parametrize("general_settings", [{}, {"always_include_stream_usage": True}], ids=["default", "always"])
+def test_a_wildcard_deployment_that_drops_a_non_object_stream_options_streams_text_like_an_absent_one(
+    client, auth_as, wildcard_dropping_openai, monkeypatch, stream_options, general_settings
+):
+    monkeypatch.setattr(proxy_server, "general_settings", general_settings)
+    payload: Final = {"model": "openai/gpt-5.4-nano", "prompt": "hi", "stream": True}
+
+    with auth_as():
+        dropped: Final = client.post("/v1/completions", json={**payload, "stream_options": stream_options})
+    sent_when_dropped: Final = json.loads(wildcard_dropping_openai.calls.last.request.content).get("stream_options")
+    with auth_as():
+        absent: Final = client.post("/v1/completions", json=payload)
+
+    assert dropped.status_code == absent.status_code == 200
+    assert _text_frames(dropped.text) == _text_frames(absent.text)
+    assert sent_when_dropped == json.loads(wildcard_dropping_openai.calls.last.request.content).get("stream_options")
+    assert wildcard_dropping_openai.call_count == 2
