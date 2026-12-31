@@ -277,6 +277,88 @@ def test_a_request_labeled_like_the_group_line_before_the_cooldown_ended_leaves_
     assert gauge == {chat: HEALTHY, group_series("dep-1"): COMPLETE_OUTAGE}
 
 
+def served_while_cooling_down(
+    cooldown_seconds: float,
+) -> tuple[DeploymentStateSeriesTracker, Gauge, ManualClock, DeploymentStateSeries]:
+    """dep-1 answered once, then cooled down for ``cooldown_seconds`` at 0 under a router that still sends it requests."""
+    tracker, gauge, clock = tracker_on_a_clock()
+    chat: Final = request_series("dep-1")
+    tracker.healthy(chat, sent_at=clock.now)
+    clock.now = 1.0
+    tracker.cooldown_lasts(
+        "dep-1", cooldown_seconds, report=tracker.complete_outage(group_series("dep-1"), served_while_cooling=True)
+    )
+    return tracker, gauge, clock, chat
+
+
+def test_a_success_sent_inside_the_cooldown_clears_the_group_line_of_a_deployment_served_while_cooling() -> None:
+    tracker, gauge, clock, chat = served_while_cooling_down(cooldown_seconds=60.0)
+    clock.now = 2.0
+
+    tracker.healthy(chat, sent_at=clock.now)
+
+    assert gauge == {chat: HEALTHY, group_series("dep-1"): HEALTHY}
+
+
+@pytest.mark.parametrize(
+    "sent_at", [pytest.param(0.5, id="sent_before_the_report"), pytest.param(None, id="no_provider_call")]
+)
+def test_a_success_not_sent_after_the_report_leaves_the_group_line_of_a_deployment_served_while_cooling_at_two(
+    sent_at: float | None,
+) -> None:
+    tracker, gauge, clock, chat = served_while_cooling_down(cooldown_seconds=60.0)
+    clock.now = 2.0
+
+    tracker.healthy(chat, sent_at=sent_at)
+
+    assert gauge == {chat: HEALTHY, group_series("dep-1"): COMPLETE_OUTAGE}
+
+
+def test_a_failure_inside_the_cooldown_leaves_the_group_line_of_a_deployment_served_while_cooling_at_two() -> None:
+    tracker, gauge, clock, chat = served_while_cooling_down(cooldown_seconds=60.0)
+    clock.now = 2.0
+
+    tracker.partial_outage(chat)
+
+    assert gauge == {chat: PARTIAL_OUTAGE, group_series("dep-1"): COMPLETE_OUTAGE}
+
+
+def test_a_shared_group_line_stays_at_two_until_each_deployment_served_while_cooling_has_its_own_success() -> None:
+    tracker, gauge, clock = tracker_exporting_without_model_id()
+    for model_id in ("dep-a", "dep-b"):
+        tracker.cooldown_lasts(
+            model_id, 60.0, report=tracker.complete_outage(group_series(model_id), served_while_cooling=True)
+        )
+    clock.now = 2.0
+
+    tracker.healthy(request_series("dep-a"), sent_at=clock.now)
+
+    assert gauge == {SHARED_GROUP_LINE: COMPLETE_OUTAGE, SHARED_REQUEST_LINE: HEALTHY}
+
+    clock.now = 3.0
+    tracker.healthy(request_series("dep-b"), sent_at=clock.now)
+
+    assert gauge == {SHARED_GROUP_LINE: HEALTHY, SHARED_REQUEST_LINE: HEALTHY}
+
+
+def test_a_cooldown_length_read_after_a_deployment_recovered_inside_its_cooldown_leaves_it_recovered() -> None:
+    tracker, gauge, clock = tracker_exporting_without_model_id()
+    reports: Final = {
+        model_id: tracker.complete_outage(group_series(model_id), served_while_cooling=True)
+        for model_id in ("dep-a", "dep-b")
+    }
+    for model_id, report in reports.items():
+        tracker.cooldown_lasts(model_id, 60.0, report=report)
+    clock.now = 2.0
+    tracker.healthy(request_series("dep-a"), sent_at=clock.now)
+    tracker.cooldown_lasts("dep-a", 58.0, report=reports["dep-a"])
+    clock.now = 3.0
+
+    tracker.healthy(request_series("dep-b"), sent_at=clock.now)
+
+    assert gauge == {SHARED_GROUP_LINE: HEALTHY, SHARED_REQUEST_LINE: HEALTHY}
+
+
 def test_a_cooldown_with_no_known_length_lasts_until_the_next_success() -> None:
     tracker, gauge, clock, chat = cooled_down(cooldown_seconds=None)
     clock.now = 86_400.0

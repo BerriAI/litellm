@@ -354,7 +354,8 @@ def spend_log_row_input(
     model_group: Final = _string_or_empty(metadata.get("model_group")) or (
         _string_or_empty(payload.get("model_group")) if payload is not None else ""
     )
-    logged_provider: Final = kwargs.get("custom_llm_provider") or (
+    request_provider: Final = _string_or_empty(kwargs.get("custom_llm_provider"))
+    logged_provider: Final = request_provider or (
         _string_or_empty(payload.get("custom_llm_provider")) if payload is not None else ""
     )
     cache_key: Final = (
@@ -398,6 +399,7 @@ def spend_log_row_input(
         },
         "kwargs": {
             **_projected(kwargs, _KWARGS_KEYS | _STORED_PROMPT_KWARGS_KEYS if stores_prompts else _KWARGS_KEYS),
+            "custom_llm_provider": _bounded(request_provider) if request_provider else None,
             "response_headers": _projected_headers(kwargs.get("response_headers"), _SPILLOVER_HEADERS),
             "turn_off_message_logging": _bounded(dynamic_params.get("turn_off_message_logging"))
             if dynamic_params

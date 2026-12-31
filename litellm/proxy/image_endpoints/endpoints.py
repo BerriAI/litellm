@@ -240,6 +240,8 @@ async def image_generation(
             )
 
         ### CALL HOOKS ### - modify incoming data / reject request before calling the model
+        if "messages" in data:
+            del data["messages"]
         prompt_value: Final = data.get("prompt")
         if prompt_value is not None:
             # Reformat the image prompt as a chat message so guardrails can process it.

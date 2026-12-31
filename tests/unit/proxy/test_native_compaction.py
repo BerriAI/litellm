@@ -87,6 +87,23 @@ async def test_child_preserves_credentials_and_isolates_context(protocol: Litera
 
 
 @pytest.mark.asyncio
+async def test_claude_code_gateway_parent_compacts_through_its_own_messages_route() -> None:
+    # The backend component serves /claude_code_gateway and answers 404 for /v1/messages, like this app
+    app: Final = FastAPI()
+
+    @app.post("/claude_code_gateway/v1/messages")
+    async def endpoint(request: Request) -> Mapping[str, object]:
+        return MappingProxyType({"summary": "compacted", "path": request.url.path})
+
+    parent: Final = _request(app)
+    parent.scope["route"] = app.router.routes[-1]
+
+    child: Final = await with_proxy_compaction_executor(_child("messages"), parent)
+
+    assert child == {"summary": "compacted", "path": "/gateway/claude_code_gateway/v1/messages"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("protocol", ("chat", "messages"))
 @pytest.mark.parametrize("policy", ("allowed", "denied", "forged", "router_alias", "unrelated_alias"))
 async def test_real_proxy_child_auth_privacy_and_body_policy(

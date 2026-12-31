@@ -646,7 +646,6 @@ class TestOpenAIChatCompletionsHandlerToolCallsInput:
 
         assert [message["content"] for message in data["messages"]] == ["HELLO", "HI THERE!"]
 
-
 class TestOpenAIChatCompletionsHandlerToolCallsOutput:
     """Test output processing with tool calls"""
 
@@ -1464,6 +1463,39 @@ class TestOpenAIChatCompletionsHandlerStreamingOutput:
         assert fragments[0][0].id == "call_1"
         assert chunks[3].choices[0].delta.tool_calls is None
         assert chunks[3].choices[0].finish_reason == "tool_calls"
+
+    @pytest.mark.asyncio
+    async def test_deliver_ended_stream_rewrites_reaches_each_parallel_tool_call_sent_on_one_index(self):
+        from litellm.types.utils import ChatCompletionDeltaToolCall, Function
+
+        handler = OpenAIChatCompletionsHandler()
+        template = self._ended_tool_call_stream_chunks()
+        chunks = [
+            template[0].model_copy(deep=True),
+            template[0].model_copy(deep=True),
+            template[3],
+        ]
+        for chunk, (call_id, fruit) in zip(chunks, (("call_1", "persimmon"), ("call_2", "quince"))):
+            chunk.choices[0].delta.tool_calls = [
+                ChatCompletionDeltaToolCall(
+                    id=call_id,
+                    index=0,
+                    type="function",
+                    function=Function(name="lookup_fruit", arguments=f'{{"fruit": "{fruit}"}}'),
+                )
+            ]
+
+        await handler.process_output_streaming_response(
+            responses_so_far=chunks,
+            guardrail_to_apply=MockGuardrail(guardrail_name="test"),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert [
+            (chunk.choices[0].delta.tool_calls[0].id, chunk.choices[0].delta.tool_calls[0].function.arguments)
+            for chunk in chunks[:2]
+        ] == [("call_1", '{"fruit": "PERSIMMON"}'), ("call_2", '{"fruit": "QUINCE"}')]
 
     @pytest.mark.asyncio
     async def test_deliver_ended_stream_rewrites_writes_tool_call_name_back_into_chunks(self):
