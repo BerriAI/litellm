@@ -1,14 +1,12 @@
-from typing import Literal, TypeAlias
+from typing import Annotated, Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from litellm.cost.model_config.base import ChatModelCostMapConfig
 from litellm.cost.price_fields import Price
 
-GeminiImageAspectRatio: TypeAlias = Literal[
-    "1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9"
-]
-GeminiImageSize: TypeAlias = Literal["512", "1K", "2K", "4K", "8K"]
+GeminiImageAspectRatio: TypeAlias = Annotated[str, Field(strict=True, pattern=r"^[1-9][0-9]*:[1-9][0-9]*$")]
+GeminiImageSize: TypeAlias = Annotated[str, Field(strict=True, pattern=r"^[1-9][0-9]*K?$")]
 
 
 class GeminiChatModelCostMapConfig(ChatModelCostMapConfig):
@@ -20,7 +18,7 @@ class GeminiChatModelCostMapConfig(ChatModelCostMapConfig):
 
     image_aspect_ratios: tuple[GeminiImageAspectRatio, ...] | None = None
     image_sizes: tuple[GeminiImageSize, ...] | None = None
-    max_image_size: GeminiImageSize | None = None
+    max_image_size: Literal["512", "1K", "2K", "4K", "8K"] | None = None
     requires_thought_signature: StrictBool | None = None
     supports_continuation: StrictBool | None = None
     supports_custom_image_size: StrictBool | None = None

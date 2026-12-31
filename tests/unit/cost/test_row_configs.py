@@ -207,17 +207,22 @@ def test_a_computer_tool_version_this_release_does_not_list_keeps_the_rest_of_th
     ) == ("computer_20260801", True)
 
 
-def test_gemini_image_limits_keep_the_max_image_size_beside_them() -> None:
+def test_a_gemini_image_ratio_or_size_this_release_does_not_list_keeps_the_rest_of_the_config_object() -> None:
     row: Final = {
         "gemini_chat_model_config": {
+            "image_aspect_ratios": ["16:9", "2:1"],
+            "image_sizes": ["4K", "16K"],
+            "uses_thinking_level": True,
             "max_image_size": "8K",
-            "image_sizes": ["1K", "8K"],
-            "image_aspect_ratios": ["1:1"],
-            "supports_custom_image_size": True,
         },
     }
 
-    assert with_row_configs(row)["gemini_max_image_size"] == "8K"
+    assert (
+        with_row_configs(row)["gemini_image_aspect_ratios"],
+        with_row_configs(row)["gemini_image_sizes"],
+        with_row_configs(row)["gemini_uses_thinking_level"],
+        with_row_configs(row)["gemini_max_image_size"],
+    ) == (["16:9", "2:1"], ["4K", "16K"], True, "8K")
 
 
 def test_a_config_object_that_writes_a_key_every_chat_model_has_is_ignored_and_the_flat_field_is_read() -> None:
