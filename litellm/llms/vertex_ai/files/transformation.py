@@ -943,12 +943,9 @@ def _openai_batch_jsonl_entry_to_vertex_anthropic_row(
     request: Final[Mapping[str, object]] = (
         anthropic_request
         if extra_body is None
-        else {
-            **anthropic_request,
-            **config.transform_extra_body(
-                extra_body=extra_body, request=anthropic_request, model=bare_model, litellm_params=request_state
-            ),
-        }
+        else config.merge_extra_body(
+            extra_body=extra_body, request=anthropic_request, model=bare_model, litellm_params=request_state
+        )
     )
     return {"custom_id": str(custom_id), "request": request}
 
