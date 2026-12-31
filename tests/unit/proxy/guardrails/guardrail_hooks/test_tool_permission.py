@@ -3442,11 +3442,16 @@ class TestToolPermissionGuardrailAnthropicMessages:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("call_type", "tool_choice", "relaxed_choice"),
-        [("acompletion", "required", "none"), ("anthropic_messages", {"type": "any"}, {"type": "none"})],
+        ("call_type", "tool_choice", "sent_choice"),
+        [
+            ("acompletion", "required", "none"),
+            ("anthropic_messages", {"type": "any"}, {"type": "any"}),
+            ("pass_through_endpoint", {"type": "any"}, {"type": "any"}),
+        ],
+        ids=["chat_drops_the_added_tool", "messages_keeps_it", "pass_through_keeps_it"],
     )
-    async def test_pre_call_rewrite_relaxes_a_forced_choice_when_only_a_tool_addition_tool_is_left(
-        self, call_type: CallTypesLiteral, tool_choice: object, relaxed_choice: object
+    async def test_pre_call_rewrite_keeps_a_forced_choice_only_where_a_tool_addition_tool_reaches_claude(
+        self, call_type: CallTypesLiteral, tool_choice: object, sent_choice: object
     ) -> None:
         guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "rewrite")
         data = {
@@ -3459,7 +3464,7 @@ class TestToolPermissionGuardrailAnthropicMessages:
 
         result = await self._run_pre_call(guardrail, data, call_type)
 
-        assert (result["tools"], result["tool_choice"]) == ([], relaxed_choice)
+        assert (result["tools"], result["tool_choice"]) == ([], sent_choice)
 
     @pytest.mark.asyncio
     async def test_pre_call_rewrite_keeps_a_forced_choice_naming_an_allowed_tool_addition_tool(self) -> None:

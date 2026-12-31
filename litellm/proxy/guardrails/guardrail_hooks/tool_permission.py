@@ -98,6 +98,7 @@ _REFERENCE_NAME_KEYS: Final = MappingProxyType(
 )
 _COMPACTION_BLOCK_TYPE: Final = "compaction"
 _DIRECTIVE_FIELD: Final = "output_config"
+_CHAT_CALL_TYPES: Final = frozenset({CallTypes.completion, CallTypes.acompletion})
 _DECLARATION_KEYS: Final = ("functionDeclarations", "function_declarations")
 _NON_TOOL_PART_KEYS: Final = frozenset({*_DECLARATION_KEYS, "cachePoint", "type"})
 _TOOL_CONFIG_KEYS: Final = ("toolConfig", "tool_config")
@@ -1882,12 +1883,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
         return frozenset(tool_type for _, tool_type in targets if tool_type is not None)
 
     def _rewritten_tool_choice(
-        self,
-        tool_choice: object,
-        removed_names: frozenset[str],
-        removed_types: frozenset[str],
-        tools_remain: bool,
-        added_names: frozenset[str],
+        self, tool_choice: object, removed_names: frozenset[str], removed_types: frozenset[str], tools_remain: bool
     ) -> object:
         named: Final = self._get_named_tool_choice(tool_choice)
         if named is not None and named in removed_names:
@@ -1900,8 +1896,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
         if choice is not None and allowed is not None:
             kept: Final = [entry for entry in allowed if not _is_removed_entry(entry, removed_names, removed_types)]
             return _with_allowed_tool_entries(choice, kept) if kept and tools_remain else _none_tool_choice(choice)
-        names_a_missing_tool: Final = named is not None and named not in added_names
-        if not tools_remain and (names_a_missing_tool or _requires_a_tool(tool_choice)):
+        if not tools_remain and (named is not None or _requires_a_tool(tool_choice)):
             return _none_tool_choice(tool_choice)
         return tool_choice
 
@@ -1909,6 +1904,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
         self,
         data: dict[str, object],
         denied_targets: frozenset[_ToolTarget],
+        added_tools_reach_the_model: bool,
     ):
         """
         Remove denied tools from the request, and relax any tool_choice that would still require one
@@ -1936,13 +1932,16 @@ class ToolPermissionGuardrail(CustomGuardrail):
         kept_types: Final = self._tool_types_in(kept_sent_tools)
         removed_types: Final = self._tool_types_in(sent_tools) - kept_types
 
-        tools_remain: Final = bool(kept_listed_tools) or bool(kept_sent.mcp_servers)
+        tools_remain: Final = (
+            bool(kept_listed_tools)
+            or bool(kept_sent.mcp_servers)
+            or (added_tools_reach_the_model and bool(kept_added_tools))
+        )
         rewrite_choice: Final = partial(
             self._rewritten_tool_choice,
             removed_names=removed_names,
             removed_types=removed_types,
             tools_remain=tools_remain,
-            added_names=self._referable_names_in(kept_added_tools),
         )
         rewritten: Final = tuple(
             self._rewritten_layer_fields(kept, rewrite_choice, removed_names, "function" in kept_types)
@@ -2130,7 +2129,9 @@ class ToolPermissionGuardrail(CustomGuardrail):
             raise _policy_violation(detection_message)
 
         if denied:
-            self._modify_request_with_permission_errors(data, frozenset(target for target, _ in denied))
+            self._modify_request_with_permission_errors(
+                data, frozenset(target for target, _ in denied), call_type not in _CHAT_CALL_TYPES
+            )
 
         verbose_proxy_logger.debug("Tool Permission Guardrail Pre-Call Hook: All tools allowed")
 
