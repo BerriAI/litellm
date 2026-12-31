@@ -1,13 +1,21 @@
-import { Cloud } from "lucide-react";
+import { MoreHorizontal, Pause, Play, RefreshCw } from "lucide-react";
 import { type KeyboardEvent, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { Logo } from "@/components/molecules/logo/Logo";
-import { Button } from "@/components/ui/button";
-import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { StatusBadge } from "@/components/shared/table_cells";
+import { buttonVariants } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/cva.config";
-import { accountStatus, CLOUDS, scopeOf, type Tone } from "./discoveryRows";
+import { type AccountStatus, accountStatus, CLOUDS, scopeOf } from "./discoveryRows";
 import type { Source } from "./discoveryTypes";
-import { ActionButton, type Controls, PauseIcon, ScanningSwitch, SyncIcon, usePauseResume } from "./ScanControls";
+import { type Controls, ScanningSwitch, usePauseResume } from "./ScanControls";
 import type { Discovery } from "./useDiscovery";
 
 /** A held key repeats its click, which would undo the change it just made. */
@@ -17,52 +25,53 @@ function ignoreHeldKey(event: KeyboardEvent) {
   event.stopPropagation();
 }
 
-const DOT: Record<Tone, string> = {
-  success: "bg-success",
-  busy: "animate-pulse bg-info motion-reduce:animate-none",
-  idle: "bg-muted-foreground/50",
-  warning: "bg-warning",
-  error: "bg-destructive",
-};
-
 interface RowProps {
   source: Source;
   discovery: Discovery;
   controls?: Controls;
 }
 
-function AccountActions({ source, discovery, controls }: RowProps & { controls: Controls }) {
+function AccountMenu({ source, discovery, controls }: RowProps & { controls: Controls }) {
   const { t } = useTranslation();
   const { paused, busy, problem, toggle, dismiss } = usePauseResume(source, controls);
   const result = discovery.syncResult(source.source_id);
   const syncing = discovery.isSyncing(source);
   const stopped = discovery.health?.stopped ?? false;
   const unavailable = stopped || paused;
-  const action = t(paused ? "agents.discovery.resume" : "agents.discovery.pause");
   const refused = problem ?? (result && "refused" in result ? result.refused : undefined);
   const later = result && "eligible" in result && !syncing ? result.eligible : undefined;
   const note = refused
     ? t(`agents.discovery.errors.${refused}`)
     : later && t("agents.discovery.queued", { time: new Date(later).toLocaleTimeString() });
 
+  function scan() {
+    dismiss();
+    void discovery.sync(source.source_id);
+  }
+
   return (
     <>
-      <div className="col-start-3 row-start-1 flex items-center gap-1 self-start">
-        <ActionButton
-          label={t("agents.discovery.sync")}
-          name={t("agents.discovery.syncAccount", { name: source.name })}
-          disabled={unavailable || syncing || busy}
-          onClick={() => {
-            dismiss();
-            void discovery.sync(source.source_id);
-          }}
+      <DropdownMenu>
+        <DropdownMenuTrigger
+          aria-label={t("agents.discovery.actionsFor", { name: source.name })}
+          className={cn(
+            buttonVariants({ variant: "ghost", size: "icon-sm" }),
+            "col-start-3 row-start-1 text-muted-foreground",
+          )}
         >
-          <SyncIcon spinning={syncing} />
-        </ActionButton>
-        <ActionButton label={action} name={`${action} ${source.name}`} disabled={busy} onClick={toggle}>
-          <PauseIcon paused={paused} />
-        </ActionButton>
-      </div>
+          <MoreHorizontal className="size-4" />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="w-44">
+          <DropdownMenuItem disabled={unavailable || syncing || busy} onClick={scan}>
+            <RefreshCw />
+            {t("agents.discovery.sync")}
+          </DropdownMenuItem>
+          <DropdownMenuItem disabled={busy} onClick={toggle}>
+            {paused ? <Play /> : <Pause />}
+            {t(paused ? "agents.discovery.resume" : "agents.discovery.pause")}
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
       <p
         role="status"
         className={cn(note ? "col-span-2 col-start-2 text-xs" : "sr-only", refused && "text-destructive")}
@@ -73,26 +82,32 @@ function AccountActions({ source, discovery, controls }: RowProps & { controls: 
   );
 }
 
+function AccountState({ tone, text }: AccountStatus) {
+  if (tone === "error" || tone === "warning") return <StatusBadge tone={tone} label={text} />;
+  return (
+    <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+      {tone === "busy" && <Spinner className="size-3" />}
+      {text}
+    </span>
+  );
+}
+
 function AccountRow({ source, discovery, controls }: RowProps) {
   const { t } = useTranslation();
-  const status = accountStatus(source, discovery.isSyncing(source), discovery.now, t);
   const cloud = CLOUDS[source.provider];
   return (
-    <li className="grid grid-cols-[auto_minmax(0,1fr)_auto] gap-x-3 gap-y-0.5 px-4 py-3">
+    <li className="grid grid-cols-[auto_minmax(0,1fr)_auto] gap-x-3 gap-y-1 py-3">
       <Logo src={cloud.logo} label={cloud.name} className="mt-px size-4.5 object-contain" />
-      <div className="col-start-2 flex min-w-0 flex-col gap-0.5">
-        <span className="truncate text-sm font-medium text-foreground" title={source.name}>
+      <div className="col-start-2 flex min-w-0 flex-col items-start gap-1">
+        <span className="max-w-full truncate font-medium" title={source.name}>
           {source.name}
         </span>
-        <span className="truncate text-xs text-muted-foreground" title={scopeOf(source)}>
+        <span className="max-w-full truncate text-xs text-muted-foreground" title={scopeOf(source)}>
           {scopeOf(source)}
         </span>
-        <span className="mt-1 flex items-center gap-1.5 text-xs text-foreground">
-          <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", DOT[status.tone])} />
-          {status.text}
-        </span>
+        <AccountState {...accountStatus(source, discovery.isSyncing(source), discovery.now, t)} />
       </div>
-      {controls && <AccountActions source={source} discovery={discovery} controls={controls} />}
+      {controls && <AccountMenu source={source} discovery={discovery} controls={controls} />}
     </li>
   );
 }
@@ -112,52 +127,29 @@ export function DiscoveredAccounts({
 }) {
   const { t } = useTranslation();
   const panel = useRef<HTMLDivElement>(null);
-  const failed = sources.filter(
-    (s) => accountStatus(s, discovery.isSyncing(s), discovery.now, t).tone === "error",
-  ).length;
 
   return (
-    <>
-      <Button
-        variant="outline"
-        className="relative"
-        aria-label={failed ? t("agents.discovery.accountsFailed", { count: failed }) : undefined}
-        onClick={() => onOpenChange(true)}
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      {/* The first control stops every scan, so a repeated Enter must not land on it. */}
+      <SheetContent
+        ref={panel}
+        initialFocus={panel}
+        onKeyDownCapture={ignoreHeldKey}
+        className="gap-0 overflow-y-auto outline-none data-[side=right]:w-full data-[side=right]:sm:max-w-md"
       >
-        <Cloud className="max-lg:hidden" />
-        {t("agents.discovery.accounts")}
-        {failed > 0 && (
-          <span
-            aria-hidden="true"
-            className="absolute -top-1.5 -right-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] leading-none font-medium text-white tabular-nums"
-          >
-            {failed}
-          </span>
-        )}
-      </Button>
-      <Sheet open={open} onOpenChange={onOpenChange}>
-        {/* The first control stops every scan, so a repeated Enter must not land on it. */}
-        <SheetContent
-          ref={panel}
-          initialFocus={panel}
-          onKeyDownCapture={ignoreHeldKey}
-          className="gap-0 overflow-y-auto outline-none data-[side=right]:w-full data-[side=right]:sm:max-w-md"
-        >
-          <SheetHeader className="border-b border-border">
-            <SheetTitle className="leading-8">{t("agents.discovery.accounts")}</SheetTitle>
-          </SheetHeader>
-          {controls && (
-            <div className="border-b border-border px-4 py-3">
-              <ScanningSwitch {...controls} stopped={discovery.health?.stopped ?? false} />
-            </div>
-          )}
-          <ul className="divide-y divide-border">
+        <SheetHeader className="pr-12">
+          <SheetTitle>{t("agents.discovery.accounts")}</SheetTitle>
+          <SheetDescription>{t("agents.discovery.accountsHint")}</SheetDescription>
+        </SheetHeader>
+        <div className="px-4 pb-4">
+          {controls && <ScanningSwitch {...controls} stopped={discovery.health?.stopped ?? false} />}
+          <ul className="mt-2 divide-y divide-border">
             {sources.map((source) => (
               <AccountRow key={source.source_id} source={source} discovery={discovery} controls={controls} />
             ))}
           </ul>
-        </SheetContent>
-      </Sheet>
-    </>
+        </div>
+      </SheetContent>
+    </Sheet>
   );
 }

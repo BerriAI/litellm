@@ -29,7 +29,7 @@ from openai.types.responses.response_create_params import ResponseInputParam
 from openai.types.responses.tool_choice_custom_param import ToolChoiceCustomParam
 from openai.types.responses.tool_choice_function_param import ToolChoiceFunctionParam
 from openai.types.responses.tool_param import FunctionToolParam
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -315,7 +315,66 @@ def _is_echoable(name: str, value: object) -> bool:
     return True
 
 
-def _echoable_request_params(request: Mapping[str, object]) -> _EchoedResponsesRequestParams:
+_FIELDS_THE_BRIDGE_CHECKS: Final = MappingProxyType(
+    {"instructions": "a string or a list of content parts", "truncation": "'auto' or 'disabled'", "text": "an object"}
+)
+
+
+class _InstructionPart(TypedDict):
+    text: ReadOnly[str]
+
+
+class _InstructionPartObject(BaseModel):
+    model_config = ConfigDict(frozen=True, from_attributes=True)
+
+    text: str
+
+
+_INSTRUCTION_PARTS_ADAPTER: Final = TypeAdapter(list[_InstructionPart | _InstructionPartObject])
+
+
+def _is_dict_part(part: object) -> bool:
+    return isinstance(part, Mapping)
+
+
+def _as_chat_text_part(part: object) -> object:
+    if _is_dict_part(part):
+        return part
+    return {"type": "text", "text": _InstructionPartObject.model_validate(part).text}
+
+
+def _sdk_instruction_parts(instructions: object) -> tuple[object, ...]:
+    if not isinstance(instructions, (tuple, list)):
+        return ()
+    parts: Final = _OBJECT_LIST_ADAPTER.validate_python(instructions)
+    if not _is_instruction_part_list(parts):
+        return ()
+    if isinstance(instructions, list) and all(_is_dict_part(part) for part in parts):
+        return ()
+    return tuple(_as_chat_text_part(part) for part in parts)
+
+
+def _is_instruction_part_list(value: object) -> bool:
+    try:
+        _ = _INSTRUCTION_PARTS_ADAPTER.validate_python(value)
+    except ValidationError:
+        return False
+    return True
+
+
+def _bridge_can_send(name: str, value: object) -> bool:
+    return (name == "instructions" and _is_instruction_part_list(value)) or _is_echoable(name, value)
+
+
+def malformed_bridge_fields(request: Mapping[str, object]) -> tuple[tuple[str, str, object], ...]:
+    return tuple(
+        (name, expected, request[name])
+        for name, expected in _FIELDS_THE_BRIDGE_CHECKS.items()
+        if name in request and not _bridge_can_send(name, request[name])
+    )
+
+
+def echoable_request_params(request: Mapping[str, object]) -> _EchoedResponsesRequestParams:
     echoable: Final = {
         name: request[name]
         for name in _EchoedResponsesRequestParams.__optional_keys__
@@ -327,7 +386,7 @@ def _echoable_request_params(request: Mapping[str, object]) -> _EchoedResponsesR
 def echoed_reasoning(
     request: Mapping[str, object],
 ) -> dict[str, object] | None:  # mutable-ok: assigned to ResponsesAPIResponse.reasoning, a dict field
-    reasoning: Final = _echoable_request_params(request).get("reasoning")
+    reasoning: Final = echoable_request_params(request).get("reasoning")
     return None if reasoning is None else {"effort": None, "summary": None, **reasoning}
 
 
@@ -533,6 +592,11 @@ def _responses_file_part(item: Mapping[str, object]) -> _ResponsesFilePart:
     )
 
 
+def _responses_audio_file_part(item: Mapping[str, object]) -> _ResponsesFilePart:
+    audio_format: Final = as_str_mapping(item.get("format"))
+    return _responses_file_part(item if audio_format is None else {**item, "format": audio_format.get("type")})
+
+
 def decode_responses_media(item: Mapping[str, object]) -> _ResponsesMediaPart | None:
     kind: Final = item.get("type")
     if kind in ("input_image", "image_url", "computer_screenshot") and any(key in item for key in ("image_url", "url")):
@@ -541,6 +605,8 @@ def decode_responses_media(item: Mapping[str, object]) -> _ResponsesMediaPart | 
         return image if (image_url if isinstance(image_url, str) else image_url["url"]) else None
     if kind == "input_audio" and "input_audio" in item:
         return _responses_audio_part(item)
+    if kind == "input_audio" and item.get("file_id"):
+        return _responses_audio_file_part(item)
     if kind in ("input_file", "file"):
         nested: Final = item.get("file")
         declared: Final = any(
@@ -994,9 +1060,14 @@ def _thinking_blocks_of(reasoning_messages: Sequence[object]) -> tuple[object, .
 
 
 def _are_side_by_side_thinking_blocks_of_unknown_place(reasoning_messages: Sequence[object]) -> bool:
+    from litellm.llms.anthropic.common_utils import is_narration_block
+
     blocks: Final = _thinking_blocks_of(reasoning_messages)
     return len(blocks) > 1 and all(
-        message_field(block, "type") == "thinking" and message_field(block, "text_offset") is None for block in blocks
+        message_field(block, "type") == "thinking"
+        and message_field(block, "text_offset") is None
+        and not is_narration_block(block)
+        for block in blocks
     )
 
 
@@ -1028,6 +1099,47 @@ def _reasoning_items_before_text_and_a_client_tool_call(input_items: Sequence[Ma
         if item.get("type") == "reasoning"
         and _is_assistant_text_item(following)
         and text_runs_end_in_a_client_tool_call[index + 1]
+    )
+
+
+def _reasoning_items_of_a_text_only_answer(
+    input_items: Sequence[Mapping[str, object]], no_tool_step_in_its_turn: bool
+) -> frozenset[int]:
+    def _is_reasoning_or_text(item: Mapping[str, object]) -> bool:
+        return item.get("type") == "reasoning" or _is_assistant_text_item(item)
+
+    def _answer_ends_in_a_client_tool_call(rest_of_answer_does: bool, item: Mapping[str, object]) -> bool:
+        return rest_of_answer_does if _is_reasoning_or_text(item) else item.get("type") in _TOOL_CALL_ITEM_TYPES
+
+    def _text_follows_in_answer(text_follows_next_item: bool, item: Mapping[str, object]) -> bool:
+        return _is_assistant_text_item(item) or (item.get("type") == "reasoning" and text_follows_next_item)
+
+    turns: Final = tuple(accumulate(int(_starts_a_turn(item)) for item in input_items))
+    turns_with_a_tool_step: Final = (
+        frozenset(
+            turn
+            for turn, item in zip(turns, input_items, strict=True)
+            if not _starts_a_turn(item) and not _is_reasoning_or_text(item)
+        )
+        if no_tool_step_in_its_turn
+        else frozenset[int]()
+    )
+    answers_end_in_a_client_tool_call: Final[tuple[bool, ...]] = tuple(
+        accumulate(reversed(input_items), _answer_ends_in_a_client_tool_call, initial=False)
+    )[:0:-1]
+    text_follows_in_answer: Final[tuple[bool, ...]] = tuple(
+        accumulate(reversed(input_items), _text_follows_in_answer, initial=False)
+    )[:0:-1]
+    return frozenset(
+        index
+        for index, (turn, item) in enumerate(zip(turns, input_items, strict=True))
+        if item.get("type") == "reasoning"
+        and text_follows_in_answer[index]
+        and (
+            turn not in turns_with_a_tool_step
+            if no_tool_step_in_its_turn
+            else not answers_end_in_a_client_tool_call[index]
+        )
     )
 
 
@@ -1473,6 +1585,23 @@ def target_binds_thinking_blocks(model: str, custom_llm_provider: str | None) ->
     except BadRequestError:
         return False
     return AnthropicModelInfo.supports_model_capability(model, "supports_thinking_block_binding", resolved_provider)
+
+
+_PROVIDERS_READING_A_WHOLE_TOOL_TURN_AS_ONE_WITH_A_REMOTE_MCP_STEP: Final = frozenset({"anthropic", "vertex_ai"})
+
+
+def target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step(model: str, custom_llm_provider: str | None) -> bool:
+    """Only the routes this was run on live. Bedrock and the rest keep reading up to the next tool step."""
+    from litellm.exceptions import BadRequestError
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
+    try:
+        return (
+            resolve_model_and_provider_for_metadata(model=model, custom_llm_provider=custom_llm_provider)[1]
+            in _PROVIDERS_READING_A_WHOLE_TOOL_TURN_AS_ONE_WITH_A_REMOTE_MCP_STEP
+        )
+    except BadRequestError:
+        return False
 
 
 def routes_to_snowflake(model: str, custom_llm_provider: str | None) -> bool:
@@ -2040,6 +2169,9 @@ class LiteLLMCompletionResponsesConfig:
                 _resolved_chat_config(model, custom_llm_provider)
             ),
             target_binds_thinking_blocks=target_binds_thinking_blocks(model, custom_llm_provider),
+            target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step=target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step(
+                model, custom_llm_provider
+            ),
             target_writes_thinking_blocks_apart=target_writes_thinking_blocks_apart(model, custom_llm_provider),
         )
         converted_messages: Final = (
@@ -2151,6 +2283,7 @@ class LiteLLMCompletionResponsesConfig:
         request_has_remote_mcp: bool | None = None,
         target_binds_thinking_blocks: bool = False,
         target_writes_thinking_blocks_apart: bool = False,
+        target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step: bool = False,
     ) -> list[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -2245,6 +2378,7 @@ class LiteLLMCompletionResponsesConfig:
             ),
             target_binds_thinking_blocks=target_binds_thinking_blocks,
             target_writes_thinking_blocks_apart=target_writes_thinking_blocks_apart,
+            target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step=target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step,
         )
         try:
             converted: Final = (
@@ -2487,6 +2621,7 @@ class LiteLLMCompletionResponsesConfig:
         request_has_remote_mcp: bool = False,
         target_binds_thinking_blocks: bool = False,
         target_writes_thinking_blocks_apart: bool = False,
+        target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step: bool = False,
     ) -> list[
         AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall | ChatCompletionResponseMessage
     ]:
@@ -2505,14 +2640,24 @@ class LiteLLMCompletionResponsesConfig:
         blocks to their history. It writes several blocks in a row with no step
         between them and rejects a turn resent without any of them, so its own
         turns keep every block. A turn an older Claude model wrote is still read
-        as one that may hold a remote MCP step.
+        as one that may hold a remote MCP step, except for a reasoning item of
+        an answer that is only text. That item is replayed the same with or without a
+        remote MCP tool, since this model also rejects a block it did not see on
+        an earlier turn of the same chat.
+
+        ``target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step`` is on
+        for Anthropic direct and Vertex AI. There an answer is only text when
+        its turn has no tool step of any kind. Elsewhere it is one that does
+        not end in a client tool call.
 
         ``target_writes_thinking_blocks_apart`` is on for a Claude model that
         does not bind thinking blocks. It never writes two of them in a row, so
         a reasoning item holding several unmarked blocks ahead of text and a
         client tool call was saved before blocks recorded their place, with
         text between them. That item keeps only its newest block, since Claude
-        rejects the blocks side by side.
+        rejects the blocks side by side. It is also on for a name that hides a
+        model that does bind them, such as an inference profile ARN, so an item
+        with a narration block, which only those models write, keeps every block.
         """
         messages: list[
             AllMessageValues
@@ -2542,6 +2687,14 @@ class LiteLLMCompletionResponsesConfig:
                 if replay_reasoning and target_writes_thinking_blocks_apart
                 else frozenset[int]()
             )
+            reasoning_items_of_a_text_only_answer: Final = (
+                _reasoning_items_of_a_text_only_answer(
+                    input_items,
+                    no_tool_step_in_its_turn=target_reads_a_whole_tool_turn_as_one_with_a_remote_mcp_step,
+                )
+                if replay_reasoning and request_has_remote_mcp and target_binds_thinking_blocks
+                else frozenset[int]()
+            )
             for index, (turn, _input) in enumerate(zip(turns, input_items, strict=True)):
                 chat_completion_messages = (
                     LiteLLMCompletionResponsesConfig._transform_responses_api_input_item_to_chat_completion_message(
@@ -2569,6 +2722,7 @@ class LiteLLMCompletionResponsesConfig:
                     and request_has_remote_mcp
                     and target_binds_thinking_blocks
                     and _input.get("type") == "reasoning"
+                    and index not in reasoning_items_of_a_text_only_answer
                     and _are_written_by_a_model_that_does_not_bind_them(chat_completion_messages)
                 )
                 if (
@@ -3881,11 +4035,16 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def transform_instructions_to_system_message(
-        instructions: str | None,
+        instructions: str | tuple[object, ...] | None,
     ) -> ChatCompletionSystemMessage:
         """
         Transform a Instructions into a system message
         """
+        sdk_parts: Final = _sdk_instruction_parts(instructions)
+        if sdk_parts:
+            return ChatCompletionSystemMessage(role="system", content=list(sdk_parts))
+        if isinstance(instructions, tuple):
+            return ChatCompletionSystemMessage(role="system", content=list(instructions) or "")
         return ChatCompletionSystemMessage(role="system", content=instructions or "")
 
     @staticmethod
@@ -4607,7 +4766,7 @@ class LiteLLMCompletionResponsesConfig:
         finish_reason: Final = choices[0].finish_reason if choices else None
         paused_turn: Final = bool(choices) and LiteLLMCompletionResponsesConfig._is_paused_turn(choices[0])
 
-        echoed: Final = _echoable_request_params(responses_api_request)
+        echoed: Final = echoable_request_params(responses_api_request)
         chat_usage: Final = getattr(chat_completion_response, "usage", None)
         incomplete_details: Final = (
             None

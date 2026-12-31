@@ -1,4 +1,4 @@
-import asyncio, concurrent.futures, datetime, httpx, importlib, litellm, logging, os, pytest, sys, threading
+import asyncio, concurrent.futures, datetime, httpx, importlib, json, litellm, logging, os, pytest, sys, threading
 import types
 
 
@@ -373,3 +373,34 @@ def test_helicone_request_drops_attachments_only_when_strip_base64_files_from_lo
     assert client.post.call_args.kwargs["json"]["providerRequest"]["json"]["messages"] == [
         {"role": "user", "content": [question] if strip else [image, question]}
     ]
+
+
+def test_helicone_logs_an_sdk_request_whose_metadata_carries_the_callers_otel_span(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    posted: Final[list[dict[str, object]]] = []
+
+    def helicone(request: httpx.Request) -> httpx.Response:
+        posted.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    monkeypatch.setenv("HELICONE_API_KEY", "helicone-key")
+    monkeypatch.setattr(
+        litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(helicone)))
+    )
+    now: Final = datetime.datetime(2026, 1, 1)
+    logged: Final[list[str]] = []
+
+    HeliconeLogger().log_success(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        response_obj={"id": "chatcmpl-1"},
+        start_time=now,
+        end_time=now,
+        print_verbose=logged.append,
+        kwargs={"litellm_params": {"metadata": {"customer": "acme", "litellm_parent_otel_span": object()}}},
+    )
+
+    assert [log["providerRequest"]["meta"] for log in posted] == [
+        {"Helicone-Auth": "Bearer helicone-key", "customer": "acme"}
+    ], logged
