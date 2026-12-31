@@ -104,6 +104,8 @@ _POST_CALL_CHECKED_TOKEN: Final = secrets.token_hex(16)
 
 _GUARDRAIL_BLOCK_STATUS_CODES: Final = frozenset({400, 403, 422})
 
+GUARDRAIL_REFUSAL_ERRORS: Final = (GuardrailRaisedException, BlockedPiiEntityError)
+
 DEFAULT_ADVISORY_MESSAGE: Final = (
     "The user's latest message was flagged for {reason} by a content safety "
     "guardrail. This may be a false positive. Use your judgment: respond "
@@ -524,7 +526,7 @@ def _superseded_guardrail_entry(
     return bool(settings_names[index]) and settings_names[index] <= frozenset[str]().union(*settings_names[:index])
 
 
-def _request_is_streaming(data: object, event_type: GuardrailEventHooks | None = None) -> bool:
+def request_is_streaming(data: object, event_type: GuardrailEventHooks | None = None) -> bool:
     if event_type in _REALTIME_STREAMING_HOOKS:
         return True
     if not isinstance(data, Mapping):
@@ -1678,6 +1680,9 @@ class CustomGuardrail(CustomLogger):
     def supports_scan_tool_calls_as_text(self) -> bool:
         return False
 
+    def supports_token_map(self) -> bool:
+        return False
+
     def supports_scan_only_tool_results(self) -> bool:
         """Whether this guardrail can scan tool-result content.
 
@@ -1747,7 +1752,7 @@ class CustomGuardrail(CustomLogger):
         )
         if scope == "both":
             return True
-        is_streaming: Final = _request_is_streaming(data, event_type)
+        is_streaming: Final = request_is_streaming(data, event_type)
         if scope == "streaming":
             return is_streaming
         return not is_streaming

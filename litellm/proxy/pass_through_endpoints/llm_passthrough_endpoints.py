@@ -36,6 +36,8 @@ import litellm
 from litellm import get_llm_provider
 from litellm._logging import (
     CALLER_ERROR_LOG_EXTRA,
+    redact_aws_sigv4_echoes,
+    redact_aws_sigv4_echoes_in_body,
     redact_internal_details_from_client_message,
     verbose_proxy_logger,
 )
@@ -87,6 +89,7 @@ from litellm.llms.azure.passthrough.transformation import (
     foreign_azure_deployment,
     is_azure_body_model_inference_endpoint,
 )
+from litellm.llms.base_llm.passthrough.transformation import replace_path_segment
 from litellm.llms.bedrock.passthrough.transformation import is_bedrock_streaming_endpoint
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.llms.deepgram.common_utils import (
@@ -178,6 +181,7 @@ from litellm.proxy.common_utils.token_count_log import (
     logged_provider_token_count,
     rejected_token_count,
 )
+from litellm.proxy.middleware.billable_request_metrics_middleware import mark_model_group_relay
 from litellm.proxy.pass_through_endpoints.injected_stream_usage import (
     stream_usage_relay,
     without_injected_usage_frames,
@@ -963,6 +967,7 @@ async def vllm_proxy_route(
     is_router_model: Final = is_passthrough_request_using_router_model(request_body, llm_router)
     is_streaming_request: Final = is_passthrough_request_streaming(request_body)
     if is_router_model and llm_router:
+        _mark_a_relay_that_rewrites_the_path(request, endpoint, str(request_body.get("model")))
         is_json_request: Final = is_json_content_type(request.headers.get("content-type", ""))
         relay: Final = stream_usage_relay(
             endpoint=endpoint,
@@ -1575,7 +1580,7 @@ async def opensearch_proxy_route(  # noqa: ANN201  # returns create_pass_through
     setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, prepared.body)
     setattr(request.state, LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY, {})
     safe_set_request_parsed_body(request, {})
-    return await endpoint_func(request, fastapi_response, user_api_key_dict)
+    return await _without_aws_sigv4_echoes(await endpoint_func(request, fastapi_response, user_api_key_dict))
 
 
 async def is_streaming_request_fn(request: Request) -> bool:
@@ -1777,6 +1782,24 @@ def _aws_error_type(error: Exception, handled: ProxyException) -> str | None:
     return next((value for name, value in handled.headers.items() if name.lower() == AWS_ERROR_TYPE_HEADER), None)
 
 
+async def _relayed_body(relayed: Response) -> bytes:
+    if not isinstance(relayed, StreamingResponse):
+        return bytes(relayed.body)
+    chunks: Final = tuple([chunk async for chunk in relayed.body_iterator])
+    return b"".join(chunk.encode(relayed.charset) if isinstance(chunk, str) else bytes(chunk) for chunk in chunks)
+
+
+async def _without_aws_sigv4_echoes(relayed: object) -> object:
+    if not isinstance(relayed, Response) or relayed.status_code < 400:
+        return relayed
+    return Response(
+        content=redact_aws_sigv4_echoes_in_body(await _relayed_body(relayed)),
+        status_code=relayed.status_code,
+        headers={name: value for name, value in relayed.headers.items() if name != "content-length"},
+        background=relayed.background,
+    )
+
+
 def _bedrock_error_response(error: Exception, handled: HTTPException) -> Response | None:
     """Bedrock's own error response, for an error Bedrock answered the passthrough request with an AWS error
     type."""
@@ -1789,7 +1812,7 @@ def _bedrock_error_response(error: Exception, handled: HTTPException) -> Respons
         name: upstream.headers[name] for name in (AWS_ERROR_TYPE_HEADER, "content-type") if name in upstream.headers
     }
     return Response(
-        content=upstream.content,
+        content=redact_aws_sigv4_echoes(upstream.text),
         status_code=upstream.status_code,
         headers={**(handled.headers or {}), **passed_through},
     )
@@ -2286,7 +2309,7 @@ async def bedrock_proxy_route(
         user_api_key_dict,
     )
 
-    return received_value
+    return await _without_aws_sigv4_echoes(received_value)
 
 
 COMPREHEND_MEDICAL_TARGET_PREFIX: Final = "ComprehendMedical_20181030"
@@ -2383,7 +2406,7 @@ async def comprehend_medical_proxy_route(
     )
     setattr(request.state, LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY, data)
     setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, prepped.body)
-    return await endpoint_func(request, fastapi_response, user_api_key_dict)
+    return await _without_aws_sigv4_echoes(await endpoint_func(request, fastapi_response, user_api_key_dict))
 
 
 @router.post(
@@ -2679,7 +2702,7 @@ async def transcribe_proxy_route(
     )
     setattr(request.state, LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY, request_body)
     setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, prepped.body)
-    return await endpoint_func(request, fastapi_response, user_api_key_dict)
+    return await _without_aws_sigv4_echoes(await endpoint_func(request, fastapi_response, user_api_key_dict))
 
 
 @router.post(
@@ -3025,6 +3048,11 @@ async def _relay_azure_router_model(
     )
 
 
+def _mark_a_relay_that_rewrites_the_path(request: Request, endpoint: str, model_group: str) -> None:
+    if replace_path_segment(endpoint, model_group, "") != endpoint:
+        mark_model_group_relay(request)
+
+
 async def _relay_router_model(
     llm_router: litellm.Router,
     model: str,
@@ -3036,6 +3064,7 @@ async def _relay_router_model(
 ) -> Response:
     from litellm.proxy.litellm_pre_call_utils import passthrough_request_headers
 
+    _mark_a_relay_that_rewrites_the_path(request, endpoint, model)
     try:
         result: Final = _DECODED_JSON.validate_python(
             await llm_router.allm_passthrough_route(
@@ -5528,6 +5557,7 @@ async def gigachat_proxy_route(
     # If router model, use dedicated router passthrough handler
     # This uses the same common processing path as non-router models
     if model and is_router_model and llm_router:
+        _mark_a_relay_that_rewrites_the_path(request, endpoint, model)
         return await handle_gigachat_passthrough_router_model(
             model=model,
             endpoint=endpoint,

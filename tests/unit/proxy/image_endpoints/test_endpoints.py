@@ -1721,6 +1721,77 @@ def test_image_prompt_masked_by_pre_call_guardrails_reaches_the_provider_masked(
     assert (sent_to_provider["prompt"], "messages" in sent_to_provider) == (expected_prompt, False), sent_to_provider
 
 
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        pytest.param(
+            {"prompt": [{"type": "text", "text": "card for jane@example.com"}]},
+            (200, "card for <EMAIL_ADDRESS>"),
+            id="text_parts_prompt",
+        ),
+        pytest.param(
+            {"messages": [{"role": "user", "content": "card for jane@example.com"}]},
+            (400, None),
+            id="messages_without_prompt",
+        ),
+        pytest.param(
+            {"prompt": [{"type": "text", "text": {"value": "card for jane@example.com"}}]},
+            (400, None),
+            id="text_part_holding_an_object",
+        ),
+    ],
+)
+def test_only_guarded_prompt_text_reaches_the_image_generation_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    body: dict[str, object],
+    expected: tuple[int, str | None],
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_EmailMaskingGuardrail()])
+    with _streaming_image_client(monkeypatch, respx_mock, "generation") as client:
+        upstream: Final = respx_mock.post("https://openai.test/v1/images/generations").mock(
+            return_value=httpx.Response(200, json={"created": 1, "data": [{"url": "https://images.example/card.png"}]})
+        )
+        response: Final = client.post("/v1/images/generations", json={"model": "image-model", **body})
+
+    sent_prompt: Final = meteorjson.loads(upstream.calls.last.request.content)["prompt"] if upstream.called else None
+    assert (response.status_code, sent_prompt) == expected, response.text
+
+
+@pytest.mark.parametrize(
+    ("prompt", "expected"),
+    [
+        pytest.param(
+            [{"type": "text", "text": "card for jane@example.com"}],
+            (200, ["card for <EMAIL_ADDRESS>"]),
+            id="text_parts_prompt",
+        ),
+        pytest.param(
+            [{"type": "text", "text": {"value": "card for jane@example.com"}}],
+            (400, None),
+            id="text_part_holding_an_object",
+        ),
+    ],
+)
+def test_only_guarded_prompt_text_reaches_the_image_edit_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt: list[dict[str, object]],
+    expected: tuple[int, list[str] | None],
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_EmailMaskingGuardrail()])
+    with _streaming_image_client(monkeypatch, respx_mock, "edit") as client:
+        upstream: Final = respx_mock.post("https://openai.test/v1/images/edits").mock(
+            return_value=httpx.Response(200, json={"created": 1, "data": [{"url": "https://images.example/card.png"}]})
+        )
+        response: Final = client.post("/v1/images/edits", json={"model": "image-model", "prompt": prompt})
+
+    sent_prompts: Final = (
+        httpx.QueryParams(upstream.calls.last.request.content.decode()).get_list("prompt") if upstream.called else None
+    )
+    assert (response.status_code, sent_prompts) == expected, response.text
+
+
 class _TextPartsPromptHook(CustomLogger):
     async def async_pre_call_hook(
         self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
