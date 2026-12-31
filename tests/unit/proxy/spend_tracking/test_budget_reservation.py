@@ -1416,6 +1416,24 @@ async def test_a_budget_hold_counts_every_choice_a_request_or_deployment_lets_th
         pytest.param((), {}, 1, id="no-session"),
         pytest.param(((b"x-litellm-session-id", b"session-0001"),), {}, 3, id="litellm-session-header"),
         pytest.param(((b"x-claude-code-session-id", b"e96634a3-fa28-4083"),), {}, 3, id="client-session-header"),
+        pytest.param(
+            ((b"x-litellm-session-id", b""), (b"x-litellm-session-id", b"session-0001")),
+            {},
+            3,
+            id="repeated-session-header-ending-in-a-session",
+        ),
+        pytest.param(
+            ((b"x-litellm-session-id", b"session-0001"), (b"x-litellm-session-id", b"")),
+            {},
+            1,
+            id="repeated-session-header-ending-empty",
+        ),
+        pytest.param(
+            ((b"baggage", b"a=b"), (b"baggage", b"session.id=session-0001")),
+            {},
+            3,
+            id="repeated-baggage-ending-in-a-session",
+        ),
         pytest.param((), {"missing_session_id": "generate"}, 3, id="proxy-stamps-a-session-id"),
     ],
 )

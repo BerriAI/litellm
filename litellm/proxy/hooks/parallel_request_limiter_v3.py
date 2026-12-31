@@ -6,6 +6,7 @@ This is currently in development and not yet ready for production.
 
 import asyncio
 import functools
+import inspect
 import itertools
 import json
 import logging
@@ -612,7 +613,7 @@ def _custom_code_can_change_the_model(router: "Router") -> bool:
 
 
 def _callback_can_change_the_model(callback: object) -> bool:
-    own_methods: Final = getattr(callback, "__dict__", None) or {}
+    own_methods: Final[Mapping[str, object]] = getattr(callback, "__dict__", None) or {}
     return _hook_type_can_change_the_model(type(callback)) or not _model_changing_methods(type(callback)).isdisjoint(
         own_methods
     )
@@ -631,13 +632,23 @@ def _hook_type_can_change_the_model(callback_type: type) -> bool:
 
 @functools.lru_cache(maxsize=256)
 def _model_changing_methods(callback_type: type) -> frozenset[str]:
+    from litellm.integrations.prompt_management_base import PromptManagementBase
+
     if issubclass(callback_type, CustomLoggerV2):
         return frozenset(
             sub.handler
             for hook, sub in callback_type.subscriptions.items()
             if hook in _MODEL_CHANGING_HOOKS and sub.writes
         )
-    return _MODEL_CHANGING_METHODS if issubclass(callback_type, CustomLogger) else frozenset()
+    prompt_methods: Final[frozenset[str]] = (
+        frozenset(name for name, _ in inspect.getmembers(PromptManagementBase, inspect.isfunction))
+        if issubclass(callback_type, PromptManagementBase)
+        else frozenset()
+    )
+    logger_methods: Final[frozenset[str]] = (
+        _MODEL_CHANGING_METHODS if issubclass(callback_type, CustomLogger) else frozenset()
+    )
+    return prompt_methods | logger_methods
 
 
 def _ships_with_litellm(klass: type) -> bool:

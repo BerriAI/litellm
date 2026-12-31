@@ -5076,11 +5076,12 @@ def pre_call_served_model(model: str, user_api_key_dict: UserAPIKeyAuth, model_g
 
 
 def request_session_id(request: Request, body: Mapping[str, object]) -> str | None:
+    headers: Final = dict(request.headers.items())
     return (
-        get_chain_id_from_headers(dict(request.headers))
+        get_chain_id_from_headers(headers)
         or _get_anthropic_session_id_from_metadata(body.get("metadata"))
         or _caller_body_session_id(body, "litellm_metadata")
-        or _session_id_from_baggage(request.headers.get("baggage", ""))
+        or _session_id_from_baggage(headers.get("baggage", ""))
     )
 
 

@@ -2054,6 +2054,12 @@ class _SubclassedPromptManager(GenericPromptManager):
         return True
 
 
+def _shipped_prompt_manager_with_a_helper_on_the_object() -> GenericPromptManager:
+    manager: Final = GenericPromptManager(api_base="http://prompts.invalid")
+    manager.should_run_prompt_management = lambda *args, **kwargs: True  # pyright: ignore[reportAttributeAccessIssue]  # the admin's code sets the helper on the object
+    return manager
+
+
 def _logger_with_a_deployment_hook_on_the_object() -> CustomLogger:
     logger: Final = _SpendLogger()
     logger.async_pre_call_deployment_hook = _DeploymentModelSwap().async_pre_call_deployment_hook  # pyright: ignore[reportAttributeAccessIssue]  # the admin's code sets the hook on the object
@@ -2071,6 +2077,10 @@ def _logger_with_a_deployment_hook_on_the_object() -> CustomLogger:
         pytest.param(_AgenticLoopModelSwap, 3, id="agentic-loop-plan"),
         pytest.param(_SubclassedPromptManager, 3, id="subclass-of-a-shipped-prompt-manager"),
         pytest.param(_logger_with_a_deployment_hook_on_the_object, 3, id="hook-set-on-the-object"),
+        pytest.param(
+            _shipped_prompt_manager_with_a_helper_on_the_object, 3, id="prompt-manager-helper-set-on-a-shipped-object"
+        ),
+        pytest.param(partial(GenericPromptManager, api_base="http://prompts.invalid"), 1, id="shipped-prompt-manager"),
         pytest.param(_V2Observer, 1, id="v2-read-only"),
         pytest.param(_SpendLogger, 1, id="logging-only"),
         pytest.param(partial(_GuardrailWithoutItsOwnHooks, guardrail_name="custom-check"), 1, id="shipped-hooks-only"),
