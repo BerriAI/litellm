@@ -1,3 +1,4 @@
+import datetime
 import importlib.util
 import sys
 from collections.abc import Mapping, Sequence
@@ -10,22 +11,6 @@ import pytest
 import respx
 
 import litellm
-from litellm import completion
-
-
-def test_wandb_logging():
-    try:
-        response = completion(
-            model="claude-3-5-haiku-20241022",
-            messages=[{"role": "user", "content": "Hi 👋 - i'm claude"}],
-            max_tokens=10,
-            temperature=0.2,
-        )
-        print(response)
-    except litellm.Timeout as e:
-        pass
-    except Exception as e:
-        print(e)
 
 
 @dataclass(frozen=True)
@@ -88,3 +73,34 @@ def test_wandb_chat_completion_trace_lists_each_request_message_with_its_role(mo
         )
     ]
     assert trace.root_span.end_time_ms - trace.root_span.start_time_ms == 1500
+
+
+@pytest.mark.parametrize("strip", [True, False])
+def test_wandb_trace_drops_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    weights_biases: Final = _weights_biases_with_stub_trace_tree(monkeypatch)
+    run: Final = MagicMock()
+    monkeypatch.setattr(sys.modules["wandb"], "init", lambda: run, raising=False)
+    question: Final = {"type": "text", "text": "What is in this scan?"}
+    image: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+    logged_content: Final = [question] if strip else [image, question]
+    now: Final = datetime.datetime(2026, 1, 1)
+
+    weights_biases.WeightsBiasesLogger().log_event(
+        kwargs={"model": "gpt-4o", "messages": [{"role": "user", "content": [image, question]}]},
+        response_obj={
+            "object": "chat.completion",
+            "model": "gpt-4o",
+            "created": 1767225600,
+            "choices": [{"message": {"role": "assistant", "content": "a scan"}}],
+        },
+        start_time=now,
+        end_time=now,
+        print_verbose=lambda _: None,
+    )
+
+    trace: Final = run.log.call_args.args[0]["trace"]
+    assert trace.model_dict["request"]["messages"] == [{"role": "user", "content": logged_content}]
+    assert trace.root_span.results[0].inputs == {"request": f"\n\n**user**: {logged_content}\n"}

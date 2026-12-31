@@ -1,6 +1,7 @@
 import json
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Final
 
 import httpx
@@ -19,22 +20,68 @@ _MODERATION_BLOCKED: Final[dict[str, JsonValue]] = {
         "code": "moderation_blocked",
     }
 }
+# Body shape from a live Azure OpenAI gpt-image-1-mini repro (api-version 2025-04-01-preview) on 2026-12-15
+_AZURE_MODERATION_BLOCKED: Final[dict[str, JsonValue]] = {
+    "error": {
+        "message": "Your request was rejected by the safety system. If you believe this is an error, contact us "
+        "at Azure support ticket and include the request ID 00000000-0000-4000-8000-000000000000. "
+        "safety_violations=[sexual].",
+        "type": "image_generation_user_error",
+        "param": None,
+        "code": "moderation_blocked",
+        "moderation_details": {"moderation_stage": "input", "categories": ["sexual"]},
+    }
+}
 _FALLBACK_IMAGE: Final = "ZmFsbGJhY2s="
+_AZURE_API_VERSION: Final = "2025-04-01-preview"
 
 
-def test_moderation_blocked_image_prompt_triggers_content_policy_fallback(gateway: Gateway) -> None:
+@dataclass(frozen=True, slots=True)
+class _Provider:
+    model: str
+    chat_model: str
+    blocked_body: Mapping[str, JsonValue]
+    parameters: Mapping[str, JsonValue]
+    route_prefix: str
+    query: str
+
+    def target(self, base: str, model: str, path: str) -> str:
+        return f"/{base}{self.route_prefix.format(deployment=model.split('/', 1)[1])}/{path}{self.query}"
+
+
+_OPENAI: Final = _Provider(
+    model="openai/gpt-image-1",
+    chat_model="openai/gpt-6.2-sol",
+    blocked_body=_MODERATION_BLOCKED,
+    parameters={"api_key": "synthetic-openai-key"},
+    route_prefix="",
+    query="",
+)
+_AZURE: Final = _Provider(
+    model="azure/gpt-image-2",
+    chat_model="azure/gpt-6.2-sol",
+    blocked_body=_AZURE_MODERATION_BLOCKED,
+    parameters={"api_key": "synthetic-azure-key", "api_version": _AZURE_API_VERSION},
+    route_prefix="/openai/deployments/{deployment}",
+    query=f"?api-version={_AZURE_API_VERSION}",
+)
+_PROVIDERS: Final = pytest.mark.parametrize("vendor", [_OPENAI, _AZURE], ids=["openai", "azure"])
+
+
+def _blocked_then_image_for(provider: _Provider) -> Callable[[Request], Reply]:
     def respond(request: Request) -> Reply:
         if request.target.startswith("/blocked/"):
-            return Reply(status=400, body=json.dumps(_MODERATION_BLOCKED).encode())
+            return Reply(status=400, body=json.dumps(provider.blocked_body).encode())
         return Reply(body=json.dumps({"created": 1700000000, "data": [{"b64_json": _FALLBACK_IMAGE}]}).encode())
 
-    with wire_server(respond) as wire, gateway.scenario() as scenario:
-        blocked: Final = scenario.model(
-            model="openai/gpt-image-1", api_base=f"{wire.url}/blocked", api_key="synthetic-openai-key"
-        )
-        fallback: Final = scenario.model(
-            model="openai/gpt-image-1", api_base=f"{wire.url}/fallback", api_key="synthetic-openai-key"
-        )
+    return respond
+
+
+@_PROVIDERS
+def test_moderation_blocked_image_prompt_triggers_content_policy_fallback(gateway: Gateway, vendor: _Provider) -> None:
+    with wire_server(_blocked_then_image_for(vendor)) as wire, gateway.scenario() as scenario:
+        blocked: Final = scenario.model(model=vendor.model, api_base=f"{wire.url}/blocked", **vendor.parameters)
+        fallback: Final = scenario.model(model=vendor.model, api_base=f"{wire.url}/fallback", **vendor.parameters)
         response: Final = gateway.request(
             "POST",
             "/v1/images/generations",
@@ -47,8 +94,30 @@ def test_moderation_blocked_image_prompt_triggers_content_policy_fallback(gatewa
         assert response.status_code == 200, response.text
         assert response.json()["data"][0]["b64_json"] == _FALLBACK_IMAGE
         assert [request.target for request in wire.drain()] == [
-            "/blocked/images/generations",
-            "/fallback/images/generations",
+            vendor.target("blocked", vendor.model, "images/generations"),
+            vendor.target("fallback", vendor.model, "images/generations"),
+        ]
+
+
+def _provider_error_fields(body: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    error: Final = body["error"]
+    assert isinstance(error, dict)
+    return {name: value for name, value in error.items() if name not in {"message", "type", "param"}}
+
+
+@_PROVIDERS
+def test_moderation_blocked_image_prompt_without_a_fallback_keeps_the_provider_error_fields(
+    gateway: Gateway, vendor: _Provider
+) -> None:
+    with wire_server(_blocked_then_image_for(vendor)) as wire, gateway.scenario() as scenario:
+        blocked: Final = scenario.model(model=vendor.model, api_base=f"{wire.url}/blocked", **vendor.parameters)
+        response: Final = gateway.request(
+            "POST", "/v1/images/generations", {"model": blocked, "prompt": "a transparent lighthouse at dawn"}
+        )
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["provider_specific_fields"] == _provider_error_fields(vendor.blocked_body)
+        assert [request.target for request in wire.drain()] == [
+            vendor.target("blocked", vendor.model, "images/generations")
         ]
 
 
@@ -83,20 +152,11 @@ _PNG: Final = (
 )
 
 
-def _blocked_then_image(request: Request) -> Reply:
-    if request.target.startswith("/blocked/"):
-        return Reply(status=400, body=json.dumps(_MODERATION_BLOCKED).encode())
-    return Reply(body=json.dumps({"created": 1700000000, "data": [{"b64_json": _FALLBACK_IMAGE}]}).encode())
-
-
-def test_moderation_blocked_image_edit_triggers_content_policy_fallback(gateway: Gateway) -> None:
-    with wire_server(_blocked_then_image) as wire, gateway.scenario() as scenario:
-        blocked: Final = scenario.model(
-            model="openai/gpt-image-1", api_base=f"{wire.url}/blocked", api_key="synthetic-openai-key"
-        )
-        fallback: Final = scenario.model(
-            model="openai/gpt-image-1", api_base=f"{wire.url}/fallback", api_key="synthetic-openai-key"
-        )
+@_PROVIDERS
+def test_moderation_blocked_image_edit_triggers_content_policy_fallback(gateway: Gateway, vendor: _Provider) -> None:
+    with wire_server(_blocked_then_image_for(vendor)) as wire, gateway.scenario() as scenario:
+        blocked: Final = scenario.model(model=vendor.model, api_base=f"{wire.url}/blocked", **vendor.parameters)
+        fallback: Final = scenario.model(model=vendor.model, api_base=f"{wire.url}/fallback", **vendor.parameters)
         key: Final = scenario.key(router_settings={"content_policy_fallbacks": [{blocked: [fallback]}]})
         response: Final = gateway.request_multipart(
             "/v1/images/edits",
@@ -106,20 +166,20 @@ def test_moderation_blocked_image_edit_triggers_content_policy_fallback(gateway:
         )
         assert response.status_code == 200, response.text
         assert response.json()["data"][0]["b64_json"] == _FALLBACK_IMAGE
-        assert [request.target for request in wire.drain()] == ["/blocked/images/edits", "/fallback/images/edits"]
+        assert [request.target for request in wire.drain()] == [
+            vendor.target("blocked", vendor.model, "images/edits"),
+            vendor.target("fallback", vendor.model, "images/edits"),
+        ]
 
 
-def test_moderation_blocked_openai_chat_stays_a_bad_request(gateway: Gateway) -> None:
+@_PROVIDERS
+def test_moderation_blocked_chat_stays_a_bad_request(gateway: Gateway, vendor: _Provider) -> None:
     def respond(request: Request) -> Reply:
-        return Reply(status=400, body=json.dumps(_MODERATION_BLOCKED).encode())
+        return Reply(status=400, body=json.dumps(vendor.blocked_body).encode())
 
     with wire_server(respond) as wire, gateway.scenario() as scenario:
-        blocked: Final = scenario.model(
-            model="openai/gpt-6.2-sol", api_base=f"{wire.url}/blocked", api_key="synthetic-openai-key"
-        )
-        fallback: Final = scenario.model(
-            model="openai/gpt-6.2-sol", api_base=f"{wire.url}/fallback", api_key="synthetic-openai-key"
-        )
+        blocked: Final = scenario.model(model=vendor.chat_model, api_base=f"{wire.url}/blocked", **vendor.parameters)
+        fallback: Final = scenario.model(model=vendor.chat_model, api_base=f"{wire.url}/fallback", **vendor.parameters)
         response: Final = gateway.request(
             "POST",
             "/v1/chat/completions",
@@ -130,11 +190,13 @@ def test_moderation_blocked_openai_chat_stays_a_bad_request(gateway: Gateway) ->
             },
         )
         assert response.status_code == 400, response.text
-        assert [request.target for request in wire.drain()] == ["/blocked/chat/completions"]
+        assert [request.target for request in wire.drain()] == [
+            vendor.target("blocked", vendor.chat_model, "chat/completions")
+        ]
 
 
 def test_moderation_blocked_image_edit_on_hosted_vllm_stays_a_bad_request(gateway: Gateway) -> None:
-    with wire_server(_blocked_then_image) as wire, gateway.scenario() as scenario:
+    with wire_server(_blocked_then_image_for(_OPENAI)) as wire, gateway.scenario() as scenario:
         blocked: Final = scenario.model(
             model="hosted_vllm/served-image-model", api_base=f"{wire.url}/blocked", api_key="synthetic-vllm-key"
         )
@@ -235,6 +297,40 @@ def test_streamed_image_blocked_before_its_first_event_falls_back(gateway: Gatew
         assert response.status_code == 200, response.text
         assert _FALLBACK_IMAGE in response.text, response.text
         assert _targets(wire) == (f"/blocked/images/{path}", f"/fallback/images/{path}")
+
+
+# Event shape from a live Azure OpenAI gpt-image-1-mini streamed edit (api-version 2025-04-01-preview) on 2026-12-22
+_AZURE_STREAMED_MODERATION_BLOCKED: Final[dict[str, JsonValue]] = {
+    "type": "error",
+    "error": {
+        "type": "image_generation_user_error",
+        "code": "moderation_blocked",
+        "message": "Your request was rejected by the safety system. If you believe this is an error, contact us "
+        "at Azure support ticket and include the request ID 00000000-0000-4000-8000-000000000000. "
+        "safety_violations=[sexual].",
+        "param": None,
+    },
+    "sequence_number": 0,
+}
+
+
+def test_streamed_azure_image_edit_blocked_before_its_first_event_falls_back(gateway: Gateway) -> None:
+    def respond(request: Request) -> Reply:
+        if request.target.startswith("/blocked/"):
+            return Reply(content_type="text/event-stream", chunks=(_sse(_AZURE_STREAMED_MODERATION_BLOCKED),))
+        return Reply(content_type="text/event-stream", chunks=(_streamed_completed_image("image_edit"),))
+
+    with wire_server(respond) as wire, gateway.scenario() as scenario:
+        blocked: Final = scenario.model(model=_AZURE.model, api_base=f"{wire.url}/blocked", **_AZURE.parameters)
+        fallback: Final = scenario.model(model=_AZURE.model, api_base=f"{wire.url}/fallback", **_AZURE.parameters)
+        key: Final = scenario.key(router_settings={"content_policy_fallbacks": [{blocked: [fallback]}]})
+        response: Final = _stream_image(gateway, "edit", blocked, key)
+        assert response.status_code == 200, response.text
+        assert _FALLBACK_IMAGE in response.text, response.text
+        assert _targets(wire) == (
+            _AZURE.target("blocked", _AZURE.model, "images/edits"),
+            _AZURE.target("fallback", _AZURE.model, "images/edits"),
+        )
 
 
 @_STREAMED_KINDS

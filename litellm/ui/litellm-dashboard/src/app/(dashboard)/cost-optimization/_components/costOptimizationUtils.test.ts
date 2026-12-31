@@ -10,7 +10,9 @@ import {
   classificationRatePer1kTurns,
   computeCacheLeakage,
   formatRangeLabel,
+  leakageRowsFromKeyRows,
   localIsoDay,
+  pct,
   savingsSeriesOf,
   toCumulative,
   topToolsBySpend,
@@ -105,14 +107,52 @@ describe("computeCacheLeakage", () => {
       day("2026-07-01", {
         h1: {
           alias: "svc-a",
-          metrics: { prompt_tokens: 1000, cache_read_input_tokens: 400, cache_creation_input_tokens: 100 },
+          metrics: { prompt_tokens: 10000, cache_read_input_tokens: 5450, cache_creation_input_tokens: 2000 },
         },
       }),
     ];
     const { rows } = computeCacheLeakage(results);
     expect(rows).toHaveLength(1);
-    expect(rows[0].uncachedPromptTokens).toBe(500);
-    expect(rows[0].cacheHitRatio).toBeCloseTo(0.4, 6);
+    expect(rows[0].promptTokens).toBe(10000);
+    expect(rows[0].cacheReadTokens).toBe(5450);
+    expect(rows[0].cacheWriteTokens).toBe(2000);
+    expect(rows[0].uncachedPromptTokens).toBe(2550);
+    expect(rows[0].uncachedPromptRatio).toBeCloseTo(0.255, 6);
+    expect(rows[0].cacheHitRatio).toBeCloseTo(0.545, 6);
+  });
+
+  it("omits keys with all cache writes and no reads while carrying counts for remaining rows", () => {
+    const rows = leakageRowsFromKeyRows(
+      [
+        {
+          api_key: "all-writes",
+          metrics: metrics({ prompt_tokens: 5000, cache_read_input_tokens: 0, cache_creation_input_tokens: 5000 }),
+          metadata: { key_alias: "all-writes", team_id: null },
+        },
+        {
+          api_key: "zero-input",
+          metrics: metrics({ prompt_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }),
+          metadata: { key_alias: "zero-input", team_id: null },
+        },
+        {
+          api_key: "mixed",
+          metrics: metrics({ prompt_tokens: 10000, cache_read_input_tokens: 5450, cache_creation_input_tokens: 2000 }),
+          metadata: { key_alias: "mixed", team_id: "team-1" },
+        },
+      ],
+      null,
+    );
+    expect(rows.map((r) => r.label)).toEqual(["mixed"]);
+    const expectedRow = {
+      promptTokens: 10000,
+      cacheReadTokens: 5450,
+      cacheWriteTokens: 2000,
+      uncachedPromptTokens: 2550,
+      potentialSavings: null,
+    };
+    expect(rows[0]).toMatchObject(expectedRow);
+    expect(rows[0].uncachedPromptRatio).toBeCloseTo(0.255, 6);
+    expect(rows[0].cacheHitRatio).toBeCloseTo(0.545, 6);
   });
 
   it("prices leakage at the portfolio's realized cache-read discount and drops fully cached keys", () => {
@@ -284,13 +324,31 @@ describe("computeCacheLeakage by model", () => {
     const results = [
       modelDay("2026-07-01", { "bedrock/claude-sonnet-4-6": { prompt_tokens: 1000 } }),
       modelDay("2026-07-02", {
-        "bedrock/claude-sonnet-4-6": { prompt_tokens: 2500, cache_read_input_tokens: 500 },
+        "bedrock/claude-sonnet-4-6": {
+          prompt_tokens: 2500,
+          cache_read_input_tokens: 500,
+          cache_creation_input_tokens: 250,
+        },
       }),
     ];
     const { rows } = computeCacheLeakage(results, "model");
     expect(rows).toHaveLength(1);
-    expect(rows[0].uncachedPromptTokens).toBe(3000);
+    expect(rows[0].promptTokens).toBe(3500);
+    expect(rows[0].cacheReadTokens).toBe(500);
+    expect(rows[0].cacheWriteTokens).toBe(250);
+    expect(rows[0].uncachedPromptTokens).toBe(2750);
+    expect(rows[0].uncachedPromptRatio).toBeCloseTo(2750 / 3500, 6);
     expect(rows[0].cacheHitRatio).toBeCloseTo(500 / 3500, 6);
+  });
+});
+
+describe("pct", () => {
+  it("rounds ratios to one decimal place", () => {
+    expect(pct(0.545)).toBe("54.5%");
+    expect(pct(0.255)).toBe("25.5%");
+    expect(pct(1 / 3)).toBe("33.3%");
+    expect(pct(2 / 3)).toBe("66.7%");
+    expect(pct(0)).toBe("0.0%");
   });
 });
 

@@ -407,25 +407,6 @@ class A2AConfig(BaseConfig):
             json_mode=json_mode,
         )
 
-    def _openai_message_to_a2a_message(self, message: Mapping[str, object]) -> dict[str, object]:
-        """
-        Convert OpenAI message to A2A message format.
-
-        Args:
-            message: OpenAI message dict
-
-        Returns:
-            A2A message dict
-        """
-        content: Final = message.get("content", "")
-        role: Final = message.get("role", "user")
-
-        return {
-            "role": role,
-            "parts": [{"kind": "text", "text": str(content)}],
-            "messageId": str(uuid.uuid4()),
-        }
-
     def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> BaseLLMException:
         """Return appropriate error class for A2A errors"""
         # Convert headers to dict if needed

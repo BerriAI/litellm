@@ -41,6 +41,10 @@ _REJECTION: Final = BedrockError(
     status_code=400,
     message='{"message":"The model returned the following errors: output_config.format: Extra inputs are not permitted"}',
 )
+_CONFIG_REJECTION: Final = BedrockError(
+    status_code=400,
+    message='{"message":"The model returned the following errors: output_config: Extra inputs are not permitted"}',
+)
 _GRAMMAR_REJECTION: Final = BedrockError(
     status_code=400,
     message='{"message":"The model returned the following errors: The compiled grammar is too large, which would cause '
@@ -89,8 +93,8 @@ _MODES: Final = pytest.mark.parametrize("asynchronous", [False, True], ids=["syn
 @_MODES
 @pytest.mark.parametrize(
     "rejection",
-    [_REJECTION, _GRAMMAR_REJECTION],
-    ids=["format_not_permitted", "compiled_grammar_too_large"],
+    [_REJECTION, _CONFIG_REJECTION, _GRAMMAR_REJECTION],
+    ids=["format_not_permitted", "config_not_permitted", "compiled_grammar_too_large"],
 )
 def test_a_native_output_rejection_is_sent_again_once_with_the_fallback_params(
     asynchronous: bool, rejection: BedrockError
@@ -273,8 +277,8 @@ def test_a_permission_denial_reaches_the_caller_unless_the_retry_buffers_the_str
 
 @pytest.mark.parametrize(
     ("error", "advises_opting_out"),
-    [(_REJECTION, True), (_SCHEMA_REFUSAL, False)],
-    ids=["native_output_unsupported", "schema_refused"],
+    [(_REJECTION, True), (_CONFIG_REJECTION, True), (_SCHEMA_REFUSAL, False)],
+    ids=["native_output_unsupported", "output_config_unsupported", "schema_refused"],
 )
 def test_a_rejection_logs_the_retry_and_advises_opting_out_only_when_native_output_is_unsupported(
     error: BedrockError, advises_opting_out: bool, caplog: pytest.LogCaptureFixture
@@ -285,7 +289,7 @@ def test_a_rejection_logs_the_retry_and_advises_opting_out_only_when_native_outp
         _call(bedrock, _FALLBACK)
 
     assert _MODEL in caplog.text
-    assert ("supports_bedrock_native_structured_output: false" in caplog.text) is advises_opting_out
+    assert ("supports_native_structured_output: false" in caplog.text) is advises_opting_out
 
 
 _STRICT_FALLBACK: Final = NativeOutputFallback(optional_params={"tools": "without_strict"}, litellm_params={})
