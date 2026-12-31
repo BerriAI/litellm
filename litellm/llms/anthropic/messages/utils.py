@@ -7,6 +7,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
+from functools import reduce
 from itertools import chain, starmap
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, get_args
@@ -156,9 +157,12 @@ def openai_strict_json_schema(schema: object) -> object:
 
     OpenAI strict structured outputs rejects any schema that leaves an object open or a property optional, and any
     annotation next to a ``$ref`` below the root, such as the description the Anthropic SDK writes for a nested model.
-    That ``$ref`` moves into an ``anyOf`` of one, which accepts the same values. The root stays as it is, because
-    providers refuse a root ``anyOf``.
+    That ``$ref`` is replaced by the definition it points at, which is what the OpenAI SDK does with one.
     """
+    return _strict_schema(schema, object_mapping(schema) or {}, frozenset())
+
+
+def _strict_schema(schema: object, root: Mapping[str, object], inlined: frozenset[str]) -> object:
     source: Final = object_mapping(schema)
     if source is None:
         return copy.deepcopy(schema)
@@ -168,19 +172,26 @@ def openai_strict_json_schema(schema: object) -> object:
         if properties is not None and _includes_type(source.get("type"), "object")
         else {}
     )
-    return {**{key: _strict_subschema(key, value) for key, value in source.items()}, **closing}
+    return {**{key: _strict_subschema(key, value, root, inlined) for key, value in source.items()}, **closing}
 
 
-def _strict_nested_schema(schema: object) -> object:
+def _strict_nested_schema(schema: object, root: Mapping[str, object], inlined: frozenset[str]) -> object:
     source: Final = object_mapping(schema)
-    return openai_strict_json_schema(schema if source is None else _ref_under_any_of(source))
+    ref: Final = None if source is None else source.get("$ref")
+    if source is None or not isinstance(ref, str) or ref in inlined:
+        return _strict_schema(schema, root, inlined)
+    annotations: Final = {key: value for key, value in source.items() if key != "$ref"}
+    target: Final = _definition(root, ref) if annotations and _ANNOTATION_KEYWORDS.issuperset(annotations) else None
+    if target is None:
+        return _strict_schema(schema, root, inlined)
+    return _strict_schema({**target, **annotations}, root, inlined | {ref})
 
 
-def _ref_under_any_of(source: Mapping[str, object]) -> Mapping[str, object]:
-    rest: Final = {key: value for key, value in source.items() if key != "$ref"}
-    if "$ref" not in source or not rest or any(key not in _ANNOTATION_KEYWORDS for key in rest):
-        return source
-    return {"anyOf": [{"$ref": source["$ref"]}], **rest}
+def _definition(root: Mapping[str, object], ref: str) -> Mapping[str, object] | None:
+    if not ref.startswith("#/"):
+        return None
+    names: Final = (name.replace("~1", "/").replace("~0", "~") for name in ref[2:].split("/"))
+    return reduce(lambda found, name: None if found is None else object_mapping(found.get(name)), names, root)
 
 
 _OPENAI_STRICT_MODE_KEYWORDS: Final = frozenset(
@@ -278,19 +289,23 @@ def _includes_type(schema_type: object, name: str) -> bool:
     return schema_type == name if types is None else name in types
 
 
-def _strict_subschema(key: str, value: object) -> object:
+def _strict_subschema(key: str, value: object, root: Mapping[str, object], inlined: frozenset[str]) -> object:
     if key == "items":
-        return _strict_nested_schema(value)
+        return _strict_nested_schema(value, root, inlined)
     if key == "properties" or key in _SUBSCHEMA_MAP_KEYWORDS:
         named: Final = object_mapping(value)
         return (
             copy.deepcopy(value)
             if named is None
-            else {name: _strict_nested_schema(subschema) for name, subschema in named.items()}
+            else {name: _strict_nested_schema(subschema, root, inlined) for name, subschema in named.items()}
         )
     if key in _SUBSCHEMA_LIST_KEYWORDS:
         variants: Final = _json_array(value)
-        return copy.deepcopy(value) if variants is None else [_strict_nested_schema(variant) for variant in variants]
+        return (
+            copy.deepcopy(value)
+            if variants is None
+            else [_strict_nested_schema(variant, root, inlined) for variant in variants]
+        )
     return copy.deepcopy(value)
 
 

@@ -368,7 +368,7 @@ class TestOutputConfigStructuredOutput:
         }
 
     def test_chat_strict_schema_keeps_a_root_ref_with_a_sibling_keyword_at_the_root(self):
-        """zod-to-json-schema writes the root as ``$ref`` plus ``$schema``, and providers refuse a root ``anyOf``."""
+        """zod-to-json-schema writes the root as ``$ref`` plus ``$schema``, and OpenAI accepts that root as sent."""
         schema: Final = {"$ref": "#/definitions/Answer", "definitions": {"Answer": self._ANSWER}, "title": "Root"}
         request: Final = _make_request(output_format={"type": "json_schema", "schema": schema})
         chat, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
@@ -388,7 +388,7 @@ class TestOutputConfigStructuredOutput:
         ],
     )
     def test_chat_strict_schema_leaves_a_ref_next_to_a_constraint_as_sent(self, sibling: Dict[str, object]):
-        """Groq and Gemini accept a ``$ref`` next to ``enum`` or ``required`` and refuse it once it sits in ``anyOf``."""
+        """Groq and Gemini accept a ``$ref`` next to ``enum`` or ``required``, so only annotations replace it."""
         constrained: Final = {"$ref": "#/$defs/Answer", **sibling}
         schema: Final = {
             "type": "object",
@@ -400,7 +400,7 @@ class TestOutputConfigStructuredOutput:
 
         assert chat["response_format"]["json_schema"]["schema"]["properties"]["constrained"] == constrained
 
-    def test_chat_strict_schema_moves_a_ref_with_a_description_under_any_of(self):
+    def test_chat_strict_schema_replaces_a_ref_that_has_a_description_with_its_definition(self):
         """The Anthropic SDK sends a nested pydantic model with a field description as ``$ref`` plus ``description``,
         and OpenAI strict mode returns a 400 for any keyword next to ``$ref``."""
         described: Final = {"$ref": "#/$defs/Answer", "description": "The answer"}
@@ -417,7 +417,7 @@ class TestOutputConfigStructuredOutput:
             "schema": {
                 "type": "object",
                 "properties": {
-                    "described": {"anyOf": [{"$ref": "#/$defs/Answer"}], "description": "The answer"},
+                    "described": {**self._CLOSED_ANSWER, "description": "The answer"},
                     "bare": {"$ref": "#/$defs/Answer"},
                 },
                 "$defs": {"Answer": self._CLOSED_ANSWER},
@@ -425,6 +425,19 @@ class TestOutputConfigStructuredOutput:
                 "additionalProperties": False,
             },
             "strict": True,
+        }
+
+    def test_chat_strict_schema_replaces_a_described_ref_to_a_recursive_definition_once(self):
+        node: Final = {"type": "object", "properties": {"next": {"$ref": "#/$defs/Node", "description": "Next node"}}}
+        schema: Final = {"type": "object", "properties": {"head": {"$ref": "#/$defs/Node"}}, "$defs": {"Node": node}}
+        request: Final = _make_request(output_format={"type": "json_schema", "schema": schema})
+        chat, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
+
+        closing: Final = {"required": ["next"], "additionalProperties": False}
+        assert chat["response_format"]["json_schema"]["schema"]["$defs"]["Node"] == {
+            "type": "object",
+            "properties": {"next": {**node, "description": "Next node", **closing}},
+            **closing,
         }
 
     def test_strict_schema_keeps_properties_named_like_schema_keywords(self):
