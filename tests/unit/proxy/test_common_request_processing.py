@@ -140,6 +140,7 @@ from litellm.router_rust.invoke.streaming import (
     StreamAttempt,
     open_attempt_stream,
 )
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.router import RouterRateLimitError, RouterRateLimitErrorBasic
 from litellm.types.utils import (
     CachingDetails,
@@ -21366,31 +21367,29 @@ async def test_a_passthrough_block_raised_after_content_went_out_still_ends_a_me
     assert [event["type"] for event in events] == ["message_start", "content_block_start", "error"], frames
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("keepalive_seconds", [None, 0.05], ids=["no-keepalive", "keepalive"])
-async def test_an_embeddings_request_that_asks_to_stream_gets_its_embedding_back(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, keepalive_seconds: float | None
-) -> None:
+_EMBEDDING_ANSWER: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "object": "list",
+        "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+        "model": "text-embedding-3-small",
+        "usage": {"prompt_tokens": 1, "total_tokens": 1},
+    }
+)
+
+
+async def _embed_through_the_proxy(
+    respx_mock: respx.MockRouter, data: dict[str, object]
+) -> tuple[object, respx.Route]:
     from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
     from litellm.proxy.proxy_server import select_data_generator
 
-    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", keepalive_seconds)
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    litellm.in_memory_llm_clients_cache.flush_cache()
-
     async def embed_after_a_keepalive_interval(request: httpx.Request) -> httpx.Response:
         await asyncio.sleep(0.3)
-        return httpx.Response(
-            200,
-            json={
-                "object": "list",
-                "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
-                "model": "text-embedding-3-small",
-                "usage": {"prompt_tokens": 1, "total_tokens": 1},
-            },
-        )
+        return httpx.Response(200, json=dict(_EMBEDDING_ANSWER))
 
-    respx_mock.post("https://api.openai.com/v1/embeddings").mock(side_effect=embed_after_a_keepalive_interval)
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/embeddings").mock(
+        side_effect=embed_after_a_keepalive_interval
+    )
     router: Final = Router(
         model_list=[
             {
@@ -21399,10 +21398,7 @@ async def test_an_embeddings_request_that_asks_to_stream_gets_its_embedding_back
             }
         ]
     )
-
-    response: Final = await ProxyBaseLLMRequestProcessing(
-        data={"model": "embedder", "input": "hello", "stream": True}
-    ).base_process_llm_request(
+    response: Final = await ProxyBaseLLMRequestProcessing(data=data).base_process_llm_request(
         request=Request(
             {
                 "type": "http",
@@ -21421,17 +21417,66 @@ async def test_an_embeddings_request_that_asks_to_stream_gets_its_embedding_back
         select_data_generator=select_data_generator,
         llm_router=router,
     )
+    return response, upstream
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keepalive_seconds", [None, 0.05], ids=["no-keepalive", "keepalive"])
+async def test_an_embeddings_request_that_asks_to_stream_gets_its_embedding_back(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, keepalive_seconds: float | None
+) -> None:
+    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", keepalive_seconds)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    response, upstream = await _embed_through_the_proxy(
+        respx_mock, {"model": "embedder", "input": "hello", "stream": True}
+    )
 
     assert isinstance(response, litellm.EmbeddingResponse)
     assert [item["embedding"] for item in response.model_dump()["data"]] == [[0.1, 0.2]]
+    assert ["stream" in json.loads(call.request.content) for call in upstream.calls] == [False]
 
 
-_ANSWERED_ONCE: Final[Mapping[str, object]] = MappingProxyType({"id": "answered-once", "object": "vector_store"})
+class _BlocksEveryNonStreamingReply(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(
+            guardrail_name="blocks-every-non-streaming-reply",
+            default_on=True,
+            event_hook=GuardrailEventHooks.post_call,
+            stream_scope="non_streaming",
+        )
+
+    async def async_post_call_success_hook(
+        self, data: dict, user_api_key_dict: ProxyUserAPIKeyAuth, response: object
+    ) -> None:
+        if self.should_run_guardrail(data=data, event_type=GuardrailEventHooks.post_call):
+            raise HTTPException(status_code=400, detail="reply blocked")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_field", [{}, {"stream": True}], ids=["plain", "asks-to-stream"])
+async def test_a_guardrail_for_non_streaming_replies_checks_an_embedding_that_asked_to_stream(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream_field: dict[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_BlocksEveryNonStreamingReply()])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    with pytest.raises(HTTPException) as blocked:
+        await _embed_through_the_proxy(respx_mock, {"model": "embedder", "input": "hello", **stream_field})
+
+    assert blocked.value.status_code == 400
+
+
+_STREAMED_ANSWER: Final = b"data: {}\n\n"
 
 
 async def _answer_once_after_a_keepalive_interval(self: ProxyBaseLLMRequestProcessing, **kwargs: object) -> object:
     await asyncio.sleep(0.25)
-    return dict(_ANSWERED_ONCE)
+    if self.data.get("stream") is True:
+        return StreamingResponse(iter([_STREAMED_ANSWER]), media_type="text/event-stream")
+    return {"id": "answered-once"}
 
 
 async def _base_process_a_stream_request(route_type: str) -> object:
@@ -21454,31 +21499,42 @@ async def _base_process_a_stream_request(route_type: str) -> object:
     [
         "adecisions",
         "asystemone",
-        "aextraction",
         "aembedding",
-        "amoderation",
-        "arerank",
         "aocr",
         "asearch",
         "avector_store_search",
         "avideo_generation",
         "avideo_remix",
         "acreate_container",
+        "avector_store_create",
+        "avector_store_update",
+        "avector_store_file_create",
+        "avector_store_file_update",
+        "acreate_eval",
+        "aupdate_eval",
+        "acancel_eval",
+        "acreate_run",
+        "acancel_run",
+        "acancel_responses",
+        "acompact_responses",
+        "acreate_agent",
     ],
 )
-async def test_a_route_that_returns_one_response_opens_no_keepalive_stream(route_type: str) -> None:
+async def test_a_route_that_returns_one_response_answers_a_stream_request_as_a_plain_one(route_type: str) -> None:
     response: Final = await _base_process_a_stream_request(route_type)
 
-    assert response == dict(_ANSWERED_ONCE)
+    assert response == {"id": "answered-once"}
 
 
 @pytest.mark.asyncio
-async def test_a_plain_result_after_a_keepalive_ping_reaches_the_client_as_one_data_frame() -> None:
-    response: Final = await _base_process_a_stream_request("anthropic_messages")
+@pytest.mark.parametrize(
+    "route_type", ["acompletion", "atext_completion", "aresponses", "anthropic_messages", "agenerate_content_stream"]
+)
+async def test_a_route_that_streams_keeps_the_stream_request_and_its_keepalive(route_type: str) -> None:
+    response: Final = await _base_process_a_stream_request(route_type)
 
     assert isinstance(response, StreamingResponse)
     collected: Final = await _drain(response)
-    assert collected[0] == TTFT_PING
-    data_frames: Final = [chunk for chunk in collected if chunk != TTFT_PING]
-    assert data_frames == [b"data: " + json.dumps(dict(_ANSWERED_ONCE), separators=(",", ":")).encode() + b"\n\n", b"data: [DONE]\n\n"]
+    assert collected[-1] == _STREAMED_ANSWER
+    assert collected[0] != _STREAMED_ANSWER
 

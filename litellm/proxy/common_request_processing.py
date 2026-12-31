@@ -44,7 +44,6 @@ import anyio
 import httpx
 import meteorjson
 from fastapi import HTTPException, Request, status
-from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -2519,6 +2518,31 @@ _TTFT_KEEPALIVE_HEADERS: Final[Mapping[str, str]] = MappingProxyType(
 )
 
 
+_ONE_RESPONSE_ROUTE_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        "acancel_eval",
+        "acancel_responses",
+        "acancel_run",
+        "acompact_responses",
+        "acreate_agent",
+        "acreate_eval",
+        "acreate_run",
+        "aupdate_eval",
+        "avector_store_create",
+        "avector_store_file_create",
+        "avector_store_file_update",
+        "avector_store_update",
+    }
+)
+
+
+_ROUTES_THAT_CHECK_STREAM_THEMSELVES: Final[frozenset[str]] = frozenset({"aextraction"})
+
+
+def route_returns_one_response(route_type: str) -> bool:
+    return call_type_returns_one_response(route_type) or route_type in _ONE_RESPONSE_ROUTE_TYPES
+
+
 def ttft_keepalive_interval(request_data: Mapping[str, object], llm_router: Router | None = None) -> float | None:
     """The operator's keepalive interval, but only for a request that asked to stream.
 
@@ -2589,16 +2613,12 @@ def _encoded_chunk(chunk: str | bytes | memoryview) -> bytes:
     return chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
 
 
-def _rendered_response(produced: object) -> object:
-    return produced if isinstance(produced, Response) else JSONResponse(content=jsonable_encoder(produced))
-
-
 async def _relay_late_response(produced: object, framing: LateSseFraming) -> AsyncGenerator[bytes, None]:
     """Replay a Response that was built after a keepalive had already opened the wire."""
     if not isinstance(produced, StreamingResponse):
         # The status line is already on the wire, so a non-streaming body, an error
         # body included, can only reach the client as an SSE frame.
-        for frame in framing.body(_rendered_response(produced)):
+        for frame in framing.body(produced):
             yield frame
         return
 
@@ -4704,6 +4724,10 @@ class ProxyBaseLLMRequestProcessing:
         ``litellm_settings.sse_keepalive_ping_interval_seconds``.
         """
         self.route_type = route_type
+        returns_one_response: Final = route_returns_one_response(route_type)
+        request_data: Final = cast(MutableMapping[str, object], self.data)  # cast-ok: untyped request body
+        if returns_one_response and route_type not in _ROUTES_THAT_CHECK_STREAM_THEMSELVES and "stream" in request_data:
+            del request_data["stream"]
         answers_as_anthropic: Final = route_type == "anthropic_messages"
 
         async def _audit_late_failure(exc: Exception) -> HTTPException | None:
@@ -4745,9 +4769,7 @@ class ProxyBaseLLMRequestProcessing:
                     first_chunk_framing=sse_framing.first_chunk,
                 ),
             ),
-            ping_interval_seconds=(
-                None if call_type_returns_one_response(route_type) else ttft_keepalive_interval(self.data, llm_router)
-            ),
+            ping_interval_seconds=None if returns_one_response else ttft_keepalive_interval(request_data, llm_router),
             on_late_failure=_audit_late_failure,
             late_framing=ANTHROPIC_LATE_SSE_FRAMING if answers_as_anthropic else sse_framing.late,
             on_passthrough_block=on_passthrough_block,
@@ -4875,7 +4897,7 @@ class ProxyBaseLLMRequestProcessing:
 
         _post_call_guardrails_active: Final = self._has_post_call_guardrails()
 
-        streams: Final = not call_type_returns_one_response(route_type) and self._is_streaming_request(
+        streams: Final = not route_returns_one_response(route_type) and self._is_streaming_request(
             data=self.data, is_streaming_request=is_streaming_request
         )
         if not streams:
