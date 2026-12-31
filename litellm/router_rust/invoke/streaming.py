@@ -2311,6 +2311,12 @@ def _bridged_stream_failure(source: object) -> Exception | None:
     return failure if isinstance(failure, Exception) else None
 
 
+def _frame_failure(error_event: tuple[str, str, int], model: str, bridged_failure: Exception | None) -> Exception:
+    from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
+
+    return bridged_failure if bridged_failure is not None else anthropic_error_frame_exception(*error_event, model)
+
+
 def _anthropic_recoverable_frame_error(
     attempt: StreamAttempt,
     error_event: tuple[str, str, int] | None,
@@ -2330,7 +2336,7 @@ def _anthropic_recoverable_frame_error(
     error_type, message, status_code = error_event
     if status_code == 413:
         return (
-            anthropic_error_frame_exception(error_type, message, status_code, model_group)
+            _frame_failure(error_event, model_group, bridged_failure)
             if attempt.policy().get("regular_takeover") is True
             else None
         )
@@ -2368,14 +2374,9 @@ def _hop_error_frame(
     model: str,
     bridged_failure: Exception | None,
 ) -> bytes:
-    from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
-
     if attempt.explain_failure is None or not isinstance(chunk, (bytes, bytearray)):  # pyright: ignore[reportUnnecessaryIsInstance]  # bridge-path chunks are not always bytes
         return chunk
-    hop_error: Final = (
-        bridged_failure if bridged_failure is not None else anthropic_error_frame_exception(*error_event, model)
-    )
-    explained: Final = attempt.explain_failure(provider_error(hop_error))
+    explained: Final = attempt.explain_failure(provider_error(_frame_failure(error_event, model, bridged_failure)))
     if explained is None:
         return chunk
     message: Final = _client_failure_message(*explained)

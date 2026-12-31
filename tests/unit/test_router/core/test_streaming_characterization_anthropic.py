@@ -27,6 +27,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.pass_through_endpoints.streaming_handler import PassThroughStreamingHandler
 from litellm.proxy.utils import ProxyLogging
+from litellm.responses.streaming_iterator import map_stream_error_to_exception
 from litellm.router_core import RouterCore
 from litellm.router_rust.invoke.streaming import FallbackAwareAnthropicMessagesStream
 from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
@@ -1759,6 +1760,47 @@ async def test_a_primary_error_frame_whose_fallback_stream_fails_before_content_
     primary, _, fallback = frame_error_message(frames[1]).partition(OUTCOME)
     assert "primary overloaded" in primary
     assert "fallback down" in fallback
+
+
+BRIDGED_BODY_SIZE_ERROR: Final = "litellm.BadRequestError: OpenAIException - Request bodies must be at most 64 MiB."
+
+
+def bridged_too_large(model: str) -> Callable[..., ByteStream]:
+    bridged_failure: Final = map_stream_error_to_exception(
+        {"code": "context_length_exceeded", "message": "Request bodies must be at most 64 MiB."}, model, "openai"
+    )
+    return anthropic_stream(MESSAGE_START, REQUEST_TOO_LARGE_FRAME, stream_failure=bridged_failure)
+
+
+async def test_a_bridged_request_too_large_frame_whose_fallback_also_fails_carries_each_bridged_error_once(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", bridged_too_large("a"))
+    host.answer("openai/b", bridged_too_large("b"))
+    core = with_router_debug(make_core, host)
+    frames = await collect_bytes(await open_stream(core))
+    forwarded: Final = TypeAdapter(dict[str, dict[str, str] | str]).validate_json(frames[-1].split(b"data: ", 1)[1])
+    assert forwarded["error"] == {
+        "type": "request_too_large",
+        "message": f"{BRIDGED_BODY_SIZE_ERROR}{OUTCOME}{BRIDGED_BODY_SIZE_ERROR}",
+    }
+    assert host.deployments_called() == ["a", "b"]
+
+
+async def test_a_bridged_request_too_large_frame_whose_request_fallback_also_fails_raises_the_bridges_413(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.set_dynamic(expose_router_debug_in_errors=True)
+    host.answer("openai/a", bridged_too_large("a"))
+    host.answer("openai/b", bridged_too_large("b"))
+    core = make_core(model_list=GROUPS_AB, num_retries=0)
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await collect_bytes(await open_stream(core, fallbacks=["b"]))
+    assert (raised.value.status_code, raised.value.message) == (
+        413,
+        f"{BRIDGED_BODY_SIZE_ERROR}{OUTCOME}{BRIDGED_BODY_SIZE_ERROR}",
+    )
+    assert host.deployments_called() == ["a", "b"]
 
 
 async def test_a_fallback_streams_error_frame_after_content_is_forwarded_verbatim(
