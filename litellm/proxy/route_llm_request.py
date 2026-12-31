@@ -7,7 +7,6 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Protocol
 from uuid import uuid4
@@ -168,10 +167,15 @@ async def _route_user_config_request(
 def _proxy_served_endpoints(admin_router: LitellmRouter | None) -> ProxyServedEndpoints:
     if admin_router is None:
         return ProxyServedEndpoints()
-    settings: Final = admin_router.settings().as_dict()
+    snapshot: Final = admin_router.settings()
+    settings: Final = snapshot.as_dict()
     return ProxyServedEndpoints(
         deployments=tuple(admin_router.registry().all() or ()),
-        fallback_targets=fallback_entry_targets(settings.get("fallbacks"), settings.get("context_window_fallbacks")),
+        fallback_targets=fallback_entry_targets(
+            settings.get("fallbacks"),
+            settings.get("context_window_fallbacks"),
+            attribute_or_none(snapshot, "content_policy_fallbacks"),
+        ),
         aliases=as_str_mapping(settings.get("model_group_alias")) or {},
     )
 
@@ -180,20 +184,19 @@ def _marking_caller_api_bases(router_config: Mapping[str, object], admin: ProxyS
     deployments: Final = as_object_list(router_config.get("model_list"))
     if deployments is None:
         return router_config
-    defaults: Final = _without_chose_api_base_flag(as_str_mapping(router_config.get("default_litellm_params")) or {})
-    mark_entry: Final = partial(
-        _marked_fallback_target,
+    marking: Final = _CallerApiBaseMarking(
         caller_deployments=tuple(deployments),
         aliases=as_str_mapping(router_config.get("model_group_alias")) or {},
         admin=admin,
     )
+    defaults: Final = marking.marked_params(as_str_mapping(router_config.get("default_litellm_params")) or {})
     fallback_lists: Final = {
-        name: _marked_fallback_list(router_config[name], mark_entry)
+        name: _marked_fallback_list(router_config[name], marking.fallback_target)
         for name in FALLBACK_LIST_SETTINGS
         if name in router_config
     }
     default_fallbacks: Final = (
-        {"default_fallbacks": _marked_fallback_targets(router_config["default_fallbacks"], mark_entry)}
+        {"default_fallbacks": _marked_fallback_targets(router_config["default_fallbacks"], marking.fallback_target)}
         if "default_fallbacks" in router_config
         else {}
     )
@@ -202,7 +205,7 @@ def _marking_caller_api_bases(router_config: Mapping[str, object], admin: ProxyS
         **({"default_litellm_params": defaults} if "default_litellm_params" in router_config else {}),
         **fallback_lists,
         **default_fallbacks,
-        "model_list": [_marked_if_caller_api_base(deployment, defaults, admin) for deployment in deployments],
+        "model_list": [marking.deployment(deployment, defaults) for deployment in deployments],
     }
 
 
@@ -227,38 +230,69 @@ def _marked_fallback_targets(targets: object, mark_entry: Callable[[object], obj
     return [mark_entry(entry) for entry in entries]
 
 
-def _marked_fallback_target(
-    entry: object,
-    *,
-    caller_deployments: tuple[object, ...],
-    aliases: Mapping[str, object],
-    admin: ProxyServedEndpoints,
-) -> object:
-    params: Final = as_str_mapping(entry)
-    if params is None or not redirects_api_base(params):
-        return entry
-    providers: Final = fallback_target_providers(params, caller_deployments, aliases)
-    vouched: Final = bool(providers) and not any(
-        redirects_api_base(params, *admin.vouching(provider)) for provider in providers
-    )
-    return entry if vouched else {**params, REQUEST_CHOSE_API_BASE_FIELD: True}
+@dataclass(frozen=True, slots=True)
+class _CallerApiBaseMarking:
+    caller_deployments: tuple[object, ...]
+    aliases: Mapping[str, object]
+    admin: ProxyServedEndpoints
+
+    def fallback_target(self, entry: object) -> object:
+        params: Final = as_str_mapping(entry)
+        if params is None:
+            return entry
+        marked: Final = self.marked_params(params)
+        if not redirects_api_base(params):
+            return marked
+        providers: Final = fallback_target_providers(params, self.caller_deployments, self.aliases)
+        vouched: Final = bool(providers) and not any(
+            redirects_api_base(params, *self.admin.vouching(provider)) for provider in providers
+        )
+        return marked if vouched else {**marked, REQUEST_CHOSE_API_BASE_FIELD: True}
+
+    def deployment(self, deployment: object, defaults: Mapping[str, object]) -> object:
+        stored: Final = as_str_mapping(deployment)
+        params: Final = None if stored is None else as_str_mapping(stored.get("litellm_params"))
+        if stored is None or params is None:
+            return deployment
+        marked: Final = self.marked_params(params)
+        if not self._chose_api_base(params, defaults):
+            return {**stored, "litellm_params": marked}
+        return {**stored, "litellm_params": {**marked, REQUEST_CHOSE_API_BASE_FIELD: True}}
+
+    def marked_params(self, params: Mapping[str, object]) -> Mapping[str, object]:
+        return {
+            key: self._marked_value(key, value) for key, value in params.items() if key != REQUEST_CHOSE_API_BASE_FIELD
+        }
+
+    def _marked_value(self, key: str, value: object) -> object:
+        match key:
+            case "configurable_clientside_auth_params":
+                return _without_api_base_pins(value)
+            case "fallbacks":
+                return _marked_fallback_targets(value, self.fallback_target)
+            case "model_list":
+                return self._marked_deployments(value)
+            case _:
+                return value
+
+    def _marked_deployments(self, model_list: object) -> object:
+        deployments: Final = as_object_list(model_list)
+        if deployments is None:
+            return model_list
+        return [self.deployment(deployment, {}) for deployment in deployments]
+
+    def _chose_api_base(self, params: Mapping[str, object], defaults: Mapping[str, object]) -> bool:
+        if not (redirects_api_base(defaults) or redirects_api_base(params)):
+            return False
+        vouching: Final = self.admin.vouching(provider_of(params))
+        return redirects_api_base(defaults, *vouching) or redirects_api_base(params, *vouching)
 
 
-def _without_chose_api_base_flag(params: Mapping[str, object]) -> Mapping[str, object]:
-    return {key: value for key, value in params.items() if key != REQUEST_CHOSE_API_BASE_FIELD}
-
-
-def _marked_if_caller_api_base(
-    deployment: object, defaults: Mapping[str, object], admin: ProxyServedEndpoints
-) -> object:
-    stored: Final = as_str_mapping(deployment)
-    if stored is None:
-        return deployment
-    params: Final = as_str_mapping(stored.get("litellm_params")) or {}
-    vouching: Final = admin.vouching(provider_of(params))
-    if not (redirects_api_base(defaults, *vouching) or redirects_api_base(params, *vouching)):
-        return deployment
-    return {**stored, "litellm_params": {**params, REQUEST_CHOSE_API_BASE_FIELD: True}}
+def _without_api_base_pins(clientside_params: object) -> object:
+    entries: Final = as_object_list(clientside_params)
+    if entries is None:
+        return clientside_params
+    return [entry for entry in entries if "api_base" not in (as_str_mapping(entry) or {})]
 
 
 def _request_router(router_config: Mapping[str, object]) -> LitellmRouter:
