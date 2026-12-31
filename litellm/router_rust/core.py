@@ -4989,9 +4989,20 @@ def _fallback_target_params(request: Mapping[str, object], params: Mapping[str, 
     if extra_body is None:
         return params
     listed_by_the_request: Final = _extra_bodies_the_request_lists(request)
-    if listed_by_the_request is None or extra_body in listed_by_the_request:
+    if listed_by_the_request is None or _is_listed(extra_body, listed_by_the_request):
         return params
     return with_deployment_extra_body(params)
+
+
+def _is_listed(extra_body: object, listed: tuple[object, ...]) -> bool:
+    return extra_body in map(_as_the_core_returns_it, listed)
+
+
+def _as_the_core_returns_it(value: object) -> object:
+    returned: Final[object] = json.loads(  # pyright: ignore[reportAny]  # plain JSON
+        json.dumps(value, default=_json_default), parse_constant=lambda _: None
+    )
+    return returned
 
 
 class _Driver:

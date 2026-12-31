@@ -3287,6 +3287,12 @@ _ROUTER_CONFIG_FALLBACKS: Final = [{"fb-broken": [_FALLBACK_SETTING_THE_UPSTREAM
         ),
         pytest.param(None, {"fallbacks": [_FALLBACK_SETTING_THE_UPSTREAM_MODEL]}, [], id="callers-own"),
         pytest.param(None, {"fallbacks": _ROUTER_CONFIG_FALLBACKS}, [], id="callers-own-group"),
+        pytest.param(
+            None,
+            {"fallbacks": [{"model": "served", "extra_body": {"model": "gpt-6-luna", "temperature": float("nan")}}]},
+            [],
+            id="callers-own-holding-a-nan",
+        ),
     ),
 )
 async def test_fallback_target_extra_body_is_sent_only_when_the_router_config_sets_it(
