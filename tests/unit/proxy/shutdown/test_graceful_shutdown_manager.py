@@ -7,13 +7,21 @@ sleeping for a fixed worst-case duration.
 """
 
 import asyncio
+import json
 import signal
 import time
 from typing import Final, Literal
 from unittest.mock import AsyncMock
 
+import anyio
 import pytest
+from mcp.server.lowlevel import Server as MCPServer
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from mcp.shared.message import SessionMessage
+from mcp.types import CallToolResult, TextContent, jsonrpc_message_adapter
+from starlette.types import Message, Scope
 from uvicorn import Config
+from uvicorn import Server as UvicornServer
 
 from litellm.proxy.shutdown.graceful_shutdown_manager import (
     DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT,
@@ -370,3 +378,178 @@ async def test_lifespan_request_drain_does_not_restart_an_exhausted_budget(monke
     monkeypatch.setenv("GRACEFUL_SHUTDOWN_TIMEOUT", "30")
     GracefulShutdownManager.start_shutdown(clock=lambda: 100.0)
     assert await GracefulShutdownManager.wait_for_drain(count_fn=lambda: 2, clock=lambda: 130.0) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_signal", [signal.SIGTERM, signal.SIGINT])
+async def test_in_flight_mcp_tool_call_still_returns_its_result_after_an_exit_signal(
+    exit_signal: signal.Signals,
+) -> None:
+    tool_started: Final = asyncio.Event()
+    release_tool: Final = asyncio.Event()
+
+    async def call_tool(_context: object, _params: object) -> CallToolResult:
+        tool_started.set()
+        await release_tool.wait()
+        return CallToolResult(content=[TextContent(type="text", text="tool-completed-result")])
+
+    sessions: Final = StreamableHTTPSessionManager(app=MCPServer("slow", on_call_tool=call_tool), stateless=True)
+    body: Final = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "slow"}})
+    inbound: Final[asyncio.Queue[Message]] = asyncio.Queue()
+    inbound.put_nowait({"type": "http.request", "body": body.encode(), "more_body": False})
+    sent: Final[list[bytes]] = []
+
+    async def send(message: Message) -> None:
+        sent.append(message.get("body", b""))
+
+    scope: Final[Scope] = {
+        "type": "http",
+        "method": "POST",
+        "path": "/mcp",
+        "query_string": b"",
+        "headers": [
+            (b"host", b"127.0.0.1:4000"),
+            (b"content-type", b"application/json"),
+            (b"accept", b"application/json, text/event-stream"),
+        ],
+    }
+    uvicorn_server: Final = UvicornServer(Config("unused:app"))
+    original_sigterm: Final = signal.signal(signal.SIGTERM, uvicorn_server.handle_exit)
+    original_sigint: Final = signal.signal(signal.SIGINT, uvicorn_server.handle_exit)
+    try:
+        with GracefulShutdownManager.drain_sse_responses_on_exit_signal():
+            async with sessions.run():
+                request: Final = asyncio.create_task(sessions.handle_request(scope, inbound.get, send))
+                await asyncio.wait_for(tool_started.wait(), timeout=5)
+                signal.raise_signal(exit_signal)
+                shutdown_started: Final = GracefulShutdownManager.is_shutting_down()
+                await asyncio.wait((request,), timeout=1)
+                release_tool.set()
+                await asyncio.wait_for(request, timeout=5)
+    finally:
+        signal.signal(signal.SIGTERM, original_sigterm)
+        signal.signal(signal.SIGINT, original_sigint)
+
+    assert b"tool-completed-result" in b"".join(sent)
+    assert shutdown_started
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_signal", [signal.SIGTERM, signal.SIGINT])
+async def test_in_flight_legacy_sse_mcp_tool_call_still_returns_its_result_after_an_exit_signal(
+    exit_signal: signal.Signals,
+) -> None:
+    from mcp.server.runner import serve_loop
+
+    from litellm.proxy.mcp_server.server import _serve_until_exit_signal
+    from litellm.proxy.mcp_server.sse_transport import UnansweredRequests
+
+    tool_started: Final = asyncio.Event()
+    release_tool: Final = asyncio.Event()
+
+    async def call_tool(_context: object, _params: object) -> CallToolResult:
+        tool_started.set()
+        await release_tool.wait()
+        return CallToolResult(content=[TextContent(type="text", text="tool-completed-result")])
+
+    server: Final = MCPServer("slow", on_call_tool=call_tool)
+    to_server, server_reads = anyio.create_memory_object_stream[SessionMessage | Exception](8)
+    server_writes, from_server = anyio.create_memory_object_stream[SessionMessage](8)
+    unanswered: Final = UnansweredRequests()
+    read_stream, write_stream = unanswered.track(server_reads, server_writes)
+
+    async def client_sends(message: dict[str, object]) -> None:
+        await to_server.send(SessionMessage(jsonrpc_message_adapter.validate_python({"jsonrpc": "2.0", **message})))
+
+    uvicorn_server: Final = UvicornServer(Config("unused:app"))
+    original_sigterm: Final = signal.signal(signal.SIGTERM, uvicorn_server.handle_exit)
+    original_sigint: Final = signal.signal(signal.SIGINT, uvicorn_server.handle_exit)
+    try:
+        with GracefulShutdownManager.drain_sse_responses_on_exit_signal():
+            serving: Final = asyncio.create_task(
+                _serve_until_exit_signal(
+                    serve_loop(
+                        server,
+                        read_stream,
+                        write_stream,
+                        lifespan_state=None,
+                        init_options=server.create_initialization_options(),
+                    ),
+                    unanswered,
+                )
+            )
+            await client_sends(
+                {
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "client", "version": "1"},
+                    },
+                }
+            )
+            await asyncio.wait_for(from_server.receive(), timeout=5)
+            await client_sends({"method": "notifications/initialized"})
+            await client_sends({"id": 2, "method": "tools/call", "params": {"name": "slow", "arguments": {}}})
+            await asyncio.wait_for(tool_started.wait(), timeout=5)
+            signal.raise_signal(exit_signal)
+            await asyncio.wait((serving,), timeout=1)
+            still_serving_the_call: Final = not serving.done()
+            release_tool.set()
+            await asyncio.wait_for(serving, timeout=5)
+            answer: Final = from_server.receive_nowait() if still_serving_the_call else None
+    finally:
+        signal.signal(signal.SIGTERM, original_sigterm)
+        signal.signal(signal.SIGINT, original_sigint)
+
+    assert still_serving_the_call, "the exit signal ended the connection while its tool call was still running"
+    assert answer is not None
+    assert "tool-completed-result" in answer.message.model_dump_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_signal", [signal.SIGTERM, signal.SIGINT])
+async def test_idle_mcp_stream_ends_on_an_exit_signal_but_not_on_a_prestop_drain(exit_signal: signal.Signals) -> None:
+    from litellm.proxy.mcp_server.server import _serve_until_exit_signal
+
+    uvicorn_server: Final = UvicornServer(Config("unused:app"))
+    original_sigterm: Final = signal.signal(signal.SIGTERM, uvicorn_server.handle_exit)
+    original_sigint: Final = signal.signal(signal.SIGINT, uvicorn_server.handle_exit)
+    try:
+        with GracefulShutdownManager.drain_sse_responses_on_exit_signal():
+            serving: Final = asyncio.create_task(_serve_until_exit_signal(asyncio.Event().wait()))
+            GracefulShutdownManager.start_shutdown()
+            await asyncio.wait((serving,), timeout=0.3)
+            still_open_during_prestop_drain: Final = not serving.done()
+
+            signal.raise_signal(exit_signal)
+            await asyncio.wait_for(serving, timeout=5)
+    finally:
+        signal.signal(signal.SIGTERM, original_sigterm)
+        signal.signal(signal.SIGINT, original_sigint)
+
+    assert still_open_during_prestop_drain
+
+
+@pytest.mark.asyncio
+async def test_mcp_stream_serving_errors_still_reach_the_caller() -> None:
+    from litellm.proxy.mcp_server.server import _serve_until_exit_signal
+
+    async def fail() -> None:
+        raise RuntimeError("session broke")
+
+    with pytest.raises(RuntimeError, match="session broke"):
+        await _serve_until_exit_signal(fail())
+
+
+def test_sse_responses_keep_their_own_exit_handling_when_exit_signals_cannot_be_captured() -> None:
+    from sse_starlette.sse import AppStatus
+
+    original_sigterm: Final = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        before: Final = AppStatus.enable_automatic_graceful_drain
+        with GracefulShutdownManager.drain_sse_responses_on_exit_signal():
+            assert AppStatus.enable_automatic_graceful_drain is before
+    finally:
+        signal.signal(signal.SIGTERM, original_sigterm)

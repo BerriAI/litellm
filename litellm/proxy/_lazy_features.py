@@ -18,12 +18,13 @@ from dataclasses import dataclass, field
 from functools import partial
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol, TypeAlias
 
 from starlette.routing import BaseRoute, Match
 from starlette.types import ASGIApp, Lifespan, Receive, Scope, Send
 
 from litellm._logging import verbose_proxy_logger
+from litellm.integrations.otel.mount import name_server_span_after_route_load
 from litellm.litellm_core_utils.core_helpers import has_attributes, require_attributes
 from litellm.proxy.route_metadata import RouteCategory, include_router, mark_routes
 from litellm.proxy.route_priority import (
@@ -120,6 +121,8 @@ class LazyFeature:
         return any(path.startswith(p) for p in self.path_prefixes) or any(path.endswith(s) for s in self.path_suffixes)
 
 
+LazyPathFilter: TypeAlias = Callable[[LazyFeature, str], bool]
+
 LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
     LazyFeature(
         name="guardrails",
@@ -150,6 +153,12 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
         route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.policy_engine.policy_resolve_endpoints",
         path_prefixes=("/policies/resolve", "/policies/attachments/estimate-impact"),
+    ),
+    LazyFeature(
+        name="agent_discovery",
+        route_category=RouteCategory.MANAGEMENT,
+        module_path="litellm.proxy.agent_discovery.api",
+        path_prefixes=("/v1/agents/discovery/",),
     ),
     LazyFeature(
         name="agents",
@@ -506,6 +515,7 @@ class LazyFeatureMiddleware:
                 if _eager_route_wins(self._fastapi_app, feat, scope):
                     continue
                 await _force_load(self._fastapi_app, feat, self._features)
+        name_server_span_after_route_load(len(self._fastapi_app.routes))
         await self.app(scope, receive, send)
 
 
@@ -531,6 +541,26 @@ def _lazy_slots(app: "FastAPI") -> Mapping[str, BaseRoute | None]:
 def _lazy_routes(app: "FastAPI") -> Mapping[str, tuple[BaseRoute, ...]]:
     state: Final = app.state
     return state.lazy_routes if has_attributes(state, _LazyRoutesState, "lazy_routes") else MappingProxyType({})
+
+
+class _LazyPathFilterState(Protocol):
+    @property
+    def serves_lazy_path(self) -> LazyPathFilter: ...
+
+
+def _serves_every_path(feat: LazyFeature, path: str) -> bool:
+    return True
+
+
+def limit_lazy_paths(app: "FastAPI", serves: LazyPathFilter) -> None:
+    app.state.serves_lazy_path = serves  # rebind-ok: the app owns which lazy paths it serves
+
+
+def lazy_path_filter(app: "FastAPI") -> LazyPathFilter:
+    state: Final = app.state
+    if not has_attributes(state, _LazyPathFilterState, "serves_lazy_path"):
+        return _serves_every_path
+    return state.serves_lazy_path
 
 
 def reserve_lazy_slot(app: "FastAPI", name: str, features: tuple[LazyFeature, ...] = LAZY_FEATURES) -> None:
@@ -643,6 +673,12 @@ def _lazy_lock(app: "FastAPI", module_path: str) -> asyncio.Lock:
 def register_feature_routes(app: "FastAPI", feat: LazyFeature, module: object) -> tuple[BaseRoute, ...]:
     routes_before: Final = frozenset(id(route) for route in app.router.routes)
     feat.register_fn(app, module)
+    serves: Final = lazy_path_filter(app)
+    app.router.routes[:] = [  # rebind-ok: the app owns its route table
+        route
+        for route in app.router.routes
+        if id(route) in routes_before or serves(feat, str(getattr(route, "path", "")))
+    ]
     added: Final = tuple(route for route in app.router.routes if id(route) not in routes_before)
     if feat.route_category is not None:
         mark_routes(added, feat.route_category)
@@ -829,6 +865,7 @@ def inject_lazy_stubs(
     schema: dict,
     loaded_modules: AbstractSet[str],
     features: tuple[LazyFeature, ...] = LAZY_FEATURES,
+    serves: LazyPathFilter = _serves_every_path,
 ) -> dict:
     """Inject openapi entries for features not in loaded_modules. Uses the
     snapshot file when available (full route info), otherwise falls back to a
@@ -848,7 +885,8 @@ def inject_lazy_stubs(
             fragment = require_attributes(snapshot, _SnapshotLookup, "get").get(feat.name) if snapshot else None
             if fragment:
                 for p, ops in _snapshot_entries(_snapshot_child(fragment, "paths", {})):
-                    paths.setdefault(p, ops)
+                    if serves(feat, str(p)):
+                        paths.setdefault(p, ops)
                 for name, sch in _snapshot_entries(
                     _snapshot_child(_snapshot_child(fragment, "components", {}), "schemas", {})
                 ):
@@ -856,7 +894,7 @@ def inject_lazy_stubs(
                 continue
 
             prefix = feat.path_prefixes[0]
-            if prefix in paths:
+            if prefix in paths or not serves(feat, prefix):
                 continue
             paths[prefix] = {
                 "get": {

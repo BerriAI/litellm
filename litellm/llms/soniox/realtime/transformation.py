@@ -519,6 +519,10 @@ class SonioxEventTransformer:
             self._final_tokens.clear()
         self._finalizes.append(discards_turn)
 
+    @property
+    def processed_audio(self) -> bool:
+        return self._processed_ms > 0
+
     def take_unbilled_usage(self, stream_ms: int = 0) -> RealtimeInputAudioTranscriptionDurationUsage | None:
         billable_ms: Final = max(self._processed_ms, stream_ms)
         unbilled_ms: Final = billable_ms - self._billed_ms
@@ -763,6 +767,9 @@ class SonioxRealtimeConfig(BaseRealtimeConfig):
     def session_refusal(self) -> Exception | None:
         return self._transformer.refusal
 
+    def forwards_session_instructions(self) -> bool:
+        return False
+
     def unbilled_usage_on_session_close(self, model: str) -> RealtimeInputAudioTranscriptionUsage | None:
         started_at: Final = self._started_at
         if self._transformer.refusal is not None:
@@ -778,7 +785,7 @@ class SonioxRealtimeConfig(BaseRealtimeConfig):
         )
 
     def _take_unbilled_context_tokens(self) -> int:
-        if self._start_request is None or self._context_billed:
+        if self._start_request is None or self._context_billed or not self._transformer.processed_audio:
             return 0
         self._context_billed = True
         return _billed_context_tokens(self._start_request)

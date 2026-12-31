@@ -965,6 +965,73 @@ async def test_a_github_copilot_request_keeps_its_tool_result_whole_and_is_offer
     assert sent == request
 
 
+def _listing(topic: str) -> str:
+    return "\n".join(f"{topic} alpha bravo charlie delta echo foxtrot golf hotel {line}" for line in range(400))
+
+
+def _tool_exchange(tool_use_id: str, result: str) -> tuple[dict[str, object], ...]:
+    return (
+        {"role": "assistant", "content": [{"type": "tool_use", "id": tool_use_id, "name": "search", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_use_id, "content": result}]},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "request_sent_whole"),
+    [("anthropic/claude-haiku-5-5", True), ("github_copilot/claude-sonnet-4-5", False)],
+    ids=["anthropic", "github copilot compressed as before"],
+)
+async def test_the_users_request_is_kept_whole_past_tool_results_on_every_route_but_github_copilot(
+    model: str, request_sent_whole: bool
+) -> None:
+    request: Final = "Fix the billing invoice ledger. Do not touch the production database."
+    messages: Final = [
+        {"role": "user", "content": request},
+        *_tool_exchange("toolu_1", _listing("old listing")),
+        *_tool_exchange("toolu_2", _listing("new listing")),
+    ]
+    half_a_listing: Final = token_counter(model="gpt-4o", text=_listing("new listing")) // 2
+    logger: Final = CompressionInterceptionLogger(compression_trigger=half_a_listing, compression_target=half_a_listing)
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={"model": model, "messages": messages}, call_type=CallTypes.anthropic_messages
+    )
+
+    assert sent is not None
+    sent_messages: Final = TypeAdapter(list[dict[str, object]]).validate_python(sent["messages"])
+    assert sent_messages != messages
+    assert (sent_messages[0]["content"] == request) is request_sent_whole
+
+
+@pytest.mark.asyncio
+async def test_an_opencode_subagent_report_is_not_taken_for_the_users_request() -> None:
+    ask: Final = "Fix the rounding in the billing ledger. Never edit the production database."
+    report: Final = "\n".join(("<task_result>", _listing("subagent report"), "</task_result>"))
+    messages: Final = [
+        {"role": "user", "content": ask},
+        {"role": "assistant", "content": "I asked a subagent to look into it."},
+        {"role": "user", "content": report},
+        *_tool_exchange("toolu_1", "billing ledger rounding"),
+    ]
+    half_a_report: Final = token_counter(model="gpt-4o", text=report) // 2
+    logger: Final = CompressionInterceptionLogger(compression_trigger=half_a_report, compression_target=half_a_report)
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            "model": "anthropic/claude-haiku-5-5",
+            "messages": messages,
+            "litellm_metadata": {"user_agent": "opencode/1.2.0"},
+        },
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert sent is not None
+    sent_messages: Final = TypeAdapter(list[dict[str, object]]).validate_python(sent["messages"])
+    assert sent_messages[0]["content"] == ask
+    assert sent_messages[2]["content"] != report
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("thinks_by_default", [False, True])
 async def test_a_streamed_request_reads_stubs_back_unless_its_model_thinks_by_default(
@@ -1077,3 +1144,101 @@ async def test_a_session_of_only_screenshots_past_the_window_share_goes_out_with
         ],
     }
     assert "tools" not in sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deployment",
+    [
+        {"model": "openai/gpt-5.5"},
+        {"model": "anthropic/claude-haiku-4-5", "stream": True, "thinking": {"type": "enabled", "budget_tokens": 1024}},
+    ],
+)
+async def test_a_route_left_whole_is_still_compressed_once_its_request_overflows_the_window(
+    deployment: dict[str, object],
+) -> None:
+    fits: Final = await _left_out_weather_result({**deployment, "model_info": {"max_input_tokens": 1_000_000}})
+    overflowing: Final = CompressionInterceptionLogger(compression_trigger=1000, compression_target=500)
+
+    sent: Final = await overflowing.async_pre_call_deployment_hook(
+        kwargs={**deployment, "model_info": {"max_input_tokens": 3000}, "messages": list(_LONG_SESSION)},
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert fits == (_WEATHER_REPORT, False, True)
+    assert sent is not None
+    forwarded: Final = _MESSAGES.validate_python(sent["messages"])
+    assert _LONG_SESSION[2] not in forwarded, "the long tool result was sent whole"
+    assert token_counter(model="gpt-4o", messages=forwarded) < 2000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "deployment",
+    [
+        {"model": "openai/gpt-5.5"},
+        {"model": "anthropic/claude-haiku-4-5", "stream": True, "thinking": {"type": "enabled", "budget_tokens": 1024}},
+    ],
+)
+async def test_a_route_left_whole_is_not_offered_the_retrieval_tool_when_its_overflowing_request_is_compressed(
+    deployment: dict[str, object],
+) -> None:
+    session: Final = [
+        _notes("gardening", "Tomatoes need six hours of sun and deep watering twice a week. "),
+        {"role": "assistant", "content": "Noted the gardening notes."},
+        _notes("medieval history", "The Hanseatic League tied Baltic trading towns together. "),
+        {"role": "assistant", "content": "Noted the history notes."},
+        _notes("astronomy", "Jupiter's Great Red Spot is a storm wider than Earth. "),
+        {"role": "assistant", "content": "Noted the astronomy notes."},
+        {"role": "user", "content": "Which month should I book the plumber for?"},
+    ]
+    logger: Final = CompressionInterceptionLogger(compression_trigger=1000, compression_target=500)
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={**deployment, "model_info": {"max_input_tokens": 1500}, "messages": list(session)},
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert sent is not None
+    assert token_counter(model="gpt-4o", messages=_MESSAGES.validate_python(sent["messages"])) < 1000
+    assert "tools" not in sent
+
+
+@pytest.mark.asyncio
+async def test_kept_tool_calls_that_alone_overflow_the_window_are_dropped_as_before() -> None:
+    edit_call: Final = {
+        "role": "assistant",
+        "content": [
+            {
+                "type": "tool_use",
+                "id": "toolu_edit",
+                "name": "edit_file",
+                "input": {"new_content": "The Hanseatic League tied Baltic trading towns together.\n" * 300},
+            }
+        ],
+    }
+    session: Final = [
+        {"role": "user", "content": "Rewrite the history page."},
+        edit_call,
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_edit", "content": "Applied the edit to one line.\n" * 120}
+            ],
+        },
+        {"role": "assistant", "content": "Rewritten."},
+        {"role": "user", "content": "History notes:\n" + "Lübeck led the league for three centuries.\n" * 200},
+        {"role": "assistant", "content": "Noted the history notes."},
+        {"role": "user", "content": "Which month should I book the plumber for?"},
+    ]
+    logger: Final = CompressionInterceptionLogger(compression_trigger=1000, compression_target=500)
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={"model": "anthropic/claude-haiku-4-5", "model_info": {"max_input_tokens": 3000}, "messages": session},
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert sent is not None
+    forwarded: Final = _MESSAGES.validate_python(sent["messages"])
+    assert edit_call not in forwarded, "the oversized tool call was sent whole"
+    assert token_counter(model="gpt-4o", messages=forwarded) < 2000

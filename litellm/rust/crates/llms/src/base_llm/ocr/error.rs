@@ -63,12 +63,12 @@ pub enum Error {
     InvalidDataUri,
     #[error("inline OCR document exceeds the size limit")]
     InlineDocumentTooLarge,
-    #[error("invalid OCR pages: {0}. {hint}", hint = DROP_PARAMS_HINT)]
-    Pages(PagesFault),
-    #[error("invalid OCR features. {hint}", hint = DROP_PARAMS_HINT)]
-    Features,
-    #[error("invalid OCR outputContentFormat, expected text or markdown. {hint}", hint = DROP_PARAMS_HINT)]
-    OutputContentFormat,
+    #[error("invalid OCR {param}: {fault}. {hint}", hint = DROP_PARAMS_HINT)]
+    Pages { param: String, fault: PagesFault },
+    #[error("invalid OCR {param}. {hint}", hint = DROP_PARAMS_HINT)]
+    Features { param: String },
+    #[error("invalid OCR {param}, expected text or markdown. {hint}", hint = DROP_PARAMS_HINT)]
+    OutputContentFormat { param: String },
     #[error("unsupported OCR param {param}: {reason}. {hint}", hint = DROP_PARAMS_HINT)]
     UnsupportedParam { param: String, reason: &'static str },
     #[error("OCR model cannot be a dot segment")]
@@ -223,9 +223,9 @@ impl Error {
             | Self::MissingDocumentUrl
             | Self::InvalidDataUri
             | Self::InlineDocumentTooLarge
-            | Self::Pages(_)
-            | Self::Features
-            | Self::OutputContentFormat
+            | Self::Pages { .. }
+            | Self::Features { .. }
+            | Self::OutputContentFormat { .. }
             | Self::UnsupportedParam { .. }
             | Self::DotModel
             | Self::TooLarge { .. }
@@ -266,9 +266,9 @@ impl Error {
             | Self::MissingDocumentUrl
             | Self::InvalidDataUri
             | Self::InlineDocumentTooLarge
-            | Self::Pages(_)
-            | Self::Features
-            | Self::OutputContentFormat
+            | Self::Pages { .. }
+            | Self::Features { .. }
+            | Self::OutputContentFormat { .. }
             | Self::UnsupportedParam { .. }
             | Self::DotModel
             | Self::TooLarge { .. }
@@ -301,6 +301,12 @@ impl Error {
         {
             return Some(status);
         }
+        if let Self::Auth(error) = self
+            && litellm_error::find::<litellm_auth_aws::Error>(error)
+                .is_some_and(litellm_auth_aws::Error::is_unusable_caller_credentials)
+        {
+            return Some(401);
+        }
         self.is_request().then_some(400)
     }
 
@@ -320,16 +326,20 @@ impl Error {
             | Self::MissingDocumentUrl
             | Self::InvalidDataUri
             | Self::InlineDocumentTooLarge
-            | Self::Pages(_)
-            | Self::Features
-            | Self::OutputContentFormat
+            | Self::Pages { .. }
+            | Self::Features { .. }
+            | Self::OutputContentFormat { .. }
             | Self::UnsupportedParam { .. }
             | Self::DotModel
             | Self::InvalidProvider(_)
             | Self::InvalidModel { .. }
             | Self::Params(_)
             | Self::Headers(_) => true,
-            Self::Auth(error) => error.is_request(),
+            Self::Auth(error) => {
+                error.is_request()
+                    || litellm_error::find::<litellm_auth_aws::Error>(error)
+                        .is_some_and(litellm_auth_aws::Error::is_request)
+            }
             Self::Http(error) => error.is_request(),
             Self::DocumentDownload(error) => error.is_request() || error.is_unreachable_media(),
             Self::Provider { .. }
@@ -376,9 +386,9 @@ impl Error {
             | Self::MissingDocumentUrl
             | Self::InvalidDataUri
             | Self::InlineDocumentTooLarge
-            | Self::Pages(_)
-            | Self::Features
-            | Self::OutputContentFormat
+            | Self::Pages { .. }
+            | Self::Features { .. }
+            | Self::OutputContentFormat { .. }
             | Self::UnsupportedParam { .. }
             | Self::DotModel
             | Self::InvalidProvider(_)
@@ -392,5 +402,71 @@ impl Error {
             | Self::Headers(_)
             | Self::DocumentDownload(_) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    fn aws(failure: litellm_auth_aws::Error) -> Error {
+        Error::Auth(litellm_auth::Error::from(failure))
+    }
+
+    fn process_failure() -> Source {
+        Source::new(io::Error::other("credential process exited with status 1"))
+    }
+
+    #[rstest]
+    #[case::missing_profile(
+        aws(litellm_auth_aws::Error::ProfileNotFound { profile: "absent".into() }),
+        Some(401)
+    )]
+    #[case::sso_login(
+        aws(litellm_auth_aws::Error::SsoLoginRequired {
+            profile: "sso".into(),
+            source: process_failure(),
+        }),
+        Some(401)
+    )]
+    #[case::credential_process(
+        aws(litellm_auth_aws::Error::Credentials {
+            flow: litellm_auth_aws::CredentialFlow::Profile,
+            source: process_failure(),
+        }),
+        None
+    )]
+    #[case::web_identity_token_naming_the_environment(
+        aws(litellm_auth_aws::Error::WebIdentityTokenReference),
+        Some(400)
+    )]
+    #[case::web_identity_token_reference_resolving_to_nothing(
+        aws(litellm_auth_aws::Error::Credentials {
+            flow: litellm_auth_aws::CredentialFlow::WebIdentity,
+            source: Source::new(litellm_auth_aws::Error::MissingWebIdentityToken),
+        }),
+        Some(401)
+    )]
+    #[case::web_identity_token_secret_store_outage(
+        aws(litellm_auth_aws::Error::Credentials {
+            flow: litellm_auth_aws::CredentialFlow::WebIdentity,
+            source: Source::new(litellm_auth_aws::Error::WebIdentityToken(process_failure())),
+        }),
+        None
+    )]
+    #[case::missing_azure_key(
+        Error::Auth(litellm_auth::Error::MissingApiKey {
+            provider: "Azure AI",
+            environment_variable: "AZURE_AI_API_KEY",
+        }),
+        None
+    )]
+    fn aws_credentials_the_caller_must_fix_answer_4xx(
+        #[case] error: Error,
+        #[case] status: Option<u16>,
+    ) {
+        assert_eq!(error.http_status_code(), status);
     }
 }

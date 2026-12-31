@@ -6,6 +6,7 @@ import json
 import logging
 import threading
 import uuid
+from collections.abc import Callable, Mapping
 from typing import Final, cast
 
 import pytest
@@ -32,6 +33,7 @@ from litellm.router_utils.prompt_caching_cache import PROMPT_CACHE_PIN_TTL_SECON
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import StandardLoggingPayload
 from litellm.utils import get_prompt_cache_min_tokens, is_prompt_caching_valid_prompt, token_counter
+from tests.unit.conftest import BEDROCK_TTL_PROBE, ONE_HOUR_CACHE_WRITE_PRICE, REGIONAL_ROW_TTL_VERDICTS
 
 MODEL_GROUP_ALIAS = "my-claude-group"
 OPUS_4_6_MIN_TOKENS = 4096
@@ -154,6 +156,140 @@ def test_bedrock_application_profile_uses_its_base_model_for_one_hour_ttl() -> N
         )
         is True
     )
+
+
+@pytest.mark.parametrize(
+    ("model_info", "map_rows", "honored"),
+    [
+        pytest.param({"bedrock_supports_prompt_cache_ttl": True}, {}, True, id="deployment-declares-support"),
+        pytest.param(dict(ONE_HOUR_CACHE_WRITE_PRICE), {}, False, id="deployment-hour-price-alone"),
+        pytest.param(
+            {"bedrock_supports_prompt_cache_ttl": False},
+            {BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE},
+            False,
+            id="deployment-declares-none-over-the-map-price",
+        ),
+        pytest.param(None, {BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE}, True, id="map-prices-the-hour"),
+        pytest.param(None, {}, False, id="neither"),
+    ],
+)
+@pytest.mark.parametrize("stamped_under", ["model_info", "litellm_metadata", "metadata"])
+def test_bedrock_one_hour_pin_follows_the_deployment_ttl_verdict(
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+    model_info: Mapping[str, object] | None,
+    map_rows: Mapping[str, Mapping[str, object]],
+    honored: bool,
+    stamped_under: str,
+) -> None:
+    map_bedrock_rows(map_rows)
+    standard_logging_object: Final = cast(
+        StandardLoggingPayload,
+        {"custom_llm_provider": "bedrock", "model": f"bedrock/converse/us.{BEDROCK_TTL_PROBE}"},
+    )
+    deployment_info: Final = None if model_info is None else dict(model_info)
+    litellm_params: Final = (
+        {"model_info": deployment_info}
+        if stamped_under == "model_info"
+        else {"model_info": None, stamped_under: {"model_info": deployment_info}}
+    )
+
+    assert _honors_one_hour_cache_ttl(standard_logging_object, litellm_params) is honored
+
+
+@pytest.mark.parametrize(("map_rows", "honored"), REGIONAL_ROW_TTL_VERDICTS)
+@pytest.mark.parametrize("route", ["bedrock/invoke/", "bedrock/converse/", "invoke/"])
+def test_bedrock_one_hour_pin_reads_the_regional_row_of_a_routed_logged_model(
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+    map_rows: Mapping[str, Mapping[str, object]],
+    honored: bool,
+    route: str,
+) -> None:
+    map_bedrock_rows(map_rows)
+    standard_logging_object: Final = cast(
+        StandardLoggingPayload,
+        {"custom_llm_provider": "bedrock", "model": f"{route}us.{BEDROCK_TTL_PROBE}"},
+    )
+
+    assert _honors_one_hour_cache_ttl(standard_logging_object, {"model_info": None}) is honored
+
+
+def test_bedrock_one_hour_pin_reads_a_row_keyed_by_the_whole_logged_route_first(
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+) -> None:
+    map_bedrock_rows({f"bedrock/mantle/{BEDROCK_TTL_PROBE}": ONE_HOUR_CACHE_WRITE_PRICE})
+    standard_logging_object: Final = cast(
+        StandardLoggingPayload,
+        {"custom_llm_provider": "bedrock", "model": f"bedrock/mantle/{BEDROCK_TTL_PROBE}"},
+    )
+
+    assert _honors_one_hour_cache_ttl(standard_logging_object, {"model_info": None}) is True
+
+
+@pytest.mark.parametrize("declared", [True, False])
+@pytest.mark.parametrize("model_map_prices_the_hour", [True, False])
+@pytest.mark.parametrize(
+    "configured_model", [f"bedrock_mantle/{BEDROCK_TTL_PROBE}", f"bedrock_mantle/us-east-1/{BEDROCK_TTL_PROBE}"]
+)
+@pytest.mark.parametrize("logged_as", ["configured", "resolved"])
+def test_bedrock_mantle_one_hour_pin_follows_the_deployment_flag_like_the_mantle_wire(
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+    declared: bool,
+    model_map_prices_the_hour: bool,
+    configured_model: str,
+    logged_as: str,
+) -> None:
+    from litellm.llms.bedrock_mantle.messages.transformation import BedrockMantleAnthropicMessagesConfig
+    from litellm.types.router import GenericLiteLLMParams
+
+    map_bedrock_rows({BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE} if model_map_prices_the_hour else {})
+    resolved_model, custom_llm_provider, _, _ = litellm.get_llm_provider(configured_model)
+    standard_logging_object: Final = cast(
+        StandardLoggingPayload,
+        {
+            "custom_llm_provider": custom_llm_provider,
+            "model": configured_model if logged_as == "configured" else resolved_model,
+            "model_map_information": {"model_map_value": dict(ONE_HOUR_CACHE_WRITE_PRICE) if model_map_prices_the_hour else {}},
+        },
+    )
+    deployment_info: Final = {"bedrock_supports_prompt_cache_ttl": declared}
+    sent: Final = BedrockMantleAnthropicMessagesConfig().transform_anthropic_messages_request(
+        model=resolved_model,
+        messages=[{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}],
+        anthropic_messages_optional_request_params={"max_tokens": 8},
+        litellm_params=GenericLiteLLMParams(model_info=deployment_info),
+        headers={},
+    )
+
+    assert _honors_one_hour_cache_ttl(standard_logging_object, {"model_info": deployment_info}) is declared
+    assert ("ttl" in sent["messages"][0]["content"][0]["cache_control"]) is declared
+
+
+@pytest.mark.parametrize(
+    ("model_map_value", "honored"),
+    [
+        pytest.param(dict(ONE_HOUR_CACHE_WRITE_PRICE), True, id="mantle-row-prices-the-hour"),
+        pytest.param({"cache_creation_input_token_cost": 3.75e-06}, False, id="mantle-row-prices-only-five-minutes"),
+        pytest.param(None, False, id="no-mantle-row"),
+    ],
+)
+@pytest.mark.parametrize("model_info", [None, {"cache_creation_input_token_cost_above_1hr": 6e-06}])
+def test_bedrock_mantle_one_hour_pin_without_the_flag_follows_the_logged_cost_row(
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+    model_map_value: Mapping[str, object] | None,
+    honored: bool,
+    model_info: Mapping[str, object] | None,
+) -> None:
+    map_bedrock_rows({})
+    standard_logging_object: Final = cast(
+        StandardLoggingPayload,
+        {
+            "custom_llm_provider": "bedrock_mantle",
+            "model": BEDROCK_TTL_PROBE,
+            "model_map_information": {"model_map_value": None if model_map_value is None else dict(model_map_value)},
+        },
+    )
+
+    assert _honors_one_hour_cache_ttl(standard_logging_object, {"model_info": model_info}) is honored
 
 
 def test_bedrock_application_profile_cache_hit_reads_base_model_from_metadata_model_info() -> None:

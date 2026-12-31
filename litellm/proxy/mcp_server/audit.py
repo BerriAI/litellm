@@ -134,7 +134,7 @@ def audit_mcp_server(
             _changed_fields(_compared_values(before), _compared_values(after)) if before and after else None
         )
         # The rows never carry the accounts column, so the write says whether it changed.
-        named: Final = ("additional_auth",) if accounts is not None and accounts.changed else ()
+        named: Final = ("auth_profiles",) if accounts is not None and accounts.changed else ()
         changed: Final = tuple(sorted((*compared, *named))) if compared is not None else named or None
         _write(
             LitellmTableNames.MCP_SERVER_TABLE_NAME,

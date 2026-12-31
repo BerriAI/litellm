@@ -4,7 +4,7 @@ import json
 import re
 from collections.abc import Iterator, Mapping
 from datetime import date
-from itertools import chain
+from itertools import chain, product
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
@@ -16,7 +16,11 @@ import litellm
 from litellm.cost.entry import completion_cost
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.litellm_core_utils.fallback_generalizations import match_capability_generalizations
-from litellm.litellm_core_utils.reasoning_effort_capability import resolve_supported_reasoning_efforts
+from litellm.litellm_core_utils.reasoning_effort_capability import (
+    REASONING_EFFORT_ADVERTISEMENT_ORDER,
+    resolve_supported_reasoning_efforts,
+)
+from litellm.llms.azure.chat.gpt_reasoning_transformation import AzureOpenAIGPT5Config
 from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUsageInfo
 from litellm.llms.bedrock.common_utils import BedrockModelInfo
 from litellm.llms.openai.chat.gpt_reasoning_transformation import is_gpt_reasoning_series_name
@@ -814,6 +818,73 @@ def test_azure_gpt_6_1_sol_rows_accept_the_same_reasoning_efforts_as_the_openai_
     assert resolve_supported_reasoning_efforts(prices[row], deployment_is_mapped=True) == openai_efforts
 
 
+AZURE_DATA_ZONES: Final = frozenset(("eu", "us", "apac", "global", "us-gov"))
+# TODO: drop each row once a live Azure deployment of its model shows the data zone row takes its global row's efforts
+AZURE_DATA_ZONE_ROWS_PENDING_LIVE_PROOF: Final = frozenset(
+    ("azure/eu/gpt-5.3-codex", "azure/us/gpt-5.3-codex", "azure/eu/gpt-5.2-pro", "azure/us/gpt-5.2-pro")
+)
+# TODO: align these once the Codex catalog lists only the efforts Azure's Responses API takes. Aligning them today
+# lists minimal there, which that API refuses, while refusing minimal breaks chat requests Azure accepts
+AZURE_DATA_ZONE_ROWS_PENDING_A_MINIMAL_DECISION: Final = frozenset(
+    f"azure/{zone}/{model}" for zone, model in product(("eu", "us"), ("gpt-5.2", "gpt-5.4-mini", "gpt-5.4-nano"))
+)
+# TODO: align these once accepting none no longer makes LiteLLM refuse top_p on requests that set no effort, which
+# these rows answer 200 today
+AZURE_DATA_ZONE_ROWS_PENDING_A_TOP_P_DECISION: Final = frozenset(
+    ("azure/eu/gpt-5.5-2026-04-23", "azure/us/gpt-5.5-2026-04-23")
+)
+AZURE_DATA_ZONE_ROWS_KEPT_AS_ON_MAIN: Final = (
+    AZURE_DATA_ZONE_ROWS_PENDING_LIVE_PROOF
+    | AZURE_DATA_ZONE_ROWS_PENDING_A_MINIMAL_DECISION
+    | AZURE_DATA_ZONE_ROWS_PENDING_A_TOP_P_DECISION
+)
+
+
+def _azure_data_zone_global_row(name: str, prices: CostMap) -> str | None:
+    parts: Final = name.split("/")
+    if len(parts) != 3 or parts[0] != "azure" or parts[1] not in AZURE_DATA_ZONES:
+        return None
+    global_row: Final = f"azure/{parts[2]}"
+    return global_row if global_row in prices and AzureOpenAIGPT5Config.is_model_gpt_5_model(name) else None
+
+
+def _azure_data_zone_pairs(prices: CostMap) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (name, global_row)
+        for name in prices
+        if name not in AZURE_DATA_ZONE_ROWS_KEPT_AS_ON_MAIN
+        and (global_row := _azure_data_zone_global_row(name, prices)) is not None
+    )
+
+
+def test_azure_data_zone_gpt_5_rows_accept_every_reasoning_effort_their_global_row_accepts(
+    prices: CostMap, local_model_cost_map: None
+) -> None:
+    pairs: Final = _azure_data_zone_pairs(prices)
+    assert pairs
+    refused: Final = tuple(
+        f"{zone} refuses {level}, which {twin} accepts"
+        for (zone, twin), level in product(pairs, REASONING_EFFORT_ADVERTISEMENT_ORDER)
+        if AzureOpenAIGPT5Config.refuses_reasoning_effort_level(zone, level)
+        and not AzureOpenAIGPT5Config.refuses_reasoning_effort_level(twin, level)
+    )
+    assert refused == ()
+
+
+def test_azure_data_zone_gpt_5_rows_default_to_the_same_reasoning_effort_as_their_global_row(
+    prices: CostMap, local_model_cost_map: None
+) -> None:
+    pairs: Final = _azure_data_zone_pairs(prices)
+    assert pairs
+    drifted: Final = tuple(
+        f"{zone} and {twin} disagree on whether an omitted reasoning_effort means none"
+        for zone, twin in pairs
+        if AzureOpenAIGPT5Config.effort_resolves_to_none(zone, None)
+        != AzureOpenAIGPT5Config.effort_resolves_to_none(twin, None)
+    )
+    assert drifted == ()
+
+
 # https://ai.google.dev/gemini-api/docs/models/deep-research-preview-04-2026
 @pytest.mark.parametrize("model", ["gemini/deep-research-preview-04-2026", "gemini/deep-research-max-preview-04-2026"])
 def test_gemini_deep_research_previews_accept_the_documented_input_window(prices: dict, model: str):
@@ -864,6 +935,19 @@ def test_openai_gpt_4_series_aliases_retire_with_their_snapshots(path: Path, ali
         _ShutdownRow.model_validate(prices[snapshot]) for snapshot in OPENAI_GPT_4_SERIES_SNAPSHOTS[alias]
     )
     assert snapshot_shutdowns == {_ShutdownRow.model_validate(prices[alias])}
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_gpt_4o_mini_realtime_preview_snapshot_retired_before_its_live_successor(path: Path) -> None:
+    prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    retired: Final = _ShutdownRow.model_validate(prices["gpt-4o-mini-realtime-preview-2024-12-17"])
+    # openai-python d0aebdd (2026-12-16) announces 2026-05-07 for this snapshot, and
+    # https://developers.openai.com/api/docs/models/gpt-4o-mini-realtime-preview marks it Shut down (2026-12-27)
+    assert retired.deprecation_date == "2026-05-07"
+    assert retired.successor_model is not None
+    successor: Final = _ShutdownRow.model_validate(prices[retired.successor_model])
+    assert successor.litellm_provider == "openai"
+    assert successor.deprecation_date is None or successor.deprecation_date > retired.deprecation_date
 
 
 @pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
@@ -1078,6 +1162,24 @@ def test_every_bedrock_openai_gpt_row_advertises_xhigh(prices: dict):
         and "xhigh" not in (resolve_supported_reasoning_efforts(entry, deployment_is_mapped=True) or ())
     ]
     assert missing == []
+
+
+BEDROCK_SIGNED_REASONING_FAMILIES: Final = (r"openai\.gpt-(?!oss)", r"xai\.grok-", r"amazon\.ergo-")
+
+
+@pytest.mark.parametrize("family", BEDROCK_SIGNED_REASONING_FAMILIES)
+def test_every_bedrock_converse_row_of_a_signed_reasoning_family_names_the_same_signer(
+    prices: CostMap, family: str
+) -> None:
+    """A row without the signer silently drops that model's reasoning on every follow-up turn."""
+    pattern: Final = re.compile(family)
+    signers: Final = {
+        name: entry.get("bedrock_converse_reasoning_signer")
+        for name, entry in prices.items()
+        if entry.get("litellm_provider") in ("bedrock", "bedrock_converse") and pattern.search(name)
+    }
+    assert signers
+    assert len(set(signers.values())) == 1 and None not in signers.values(), signers
 
 
 GOOGLE_GEMINI_PROVIDERS: Final = frozenset({"gemini", "vertex_ai", "vertex_ai-language-models"})
@@ -1580,6 +1682,40 @@ def test_azure_realtime_specialized_models_follow_openai_modes(prices: dict, mod
     assert openai["mode"] == azure["mode"] == mode
     assert azure["supports_audio_input"] is True
     assert set(openai.get("supported_endpoints", ())) <= set(azure.get("supported_endpoints", ()))
+
+
+def test_openai_transcription_successors_serve_the_endpoints_of_the_model_they_replace(prices: CostMap) -> None:
+    successors: Final = {
+        name: str(entry["successor_model"])
+        for name, entry in prices.items()
+        if entry.get("litellm_provider") == "openai"
+        and entry.get("mode") == "audio_transcription"
+        and "successor_model" in entry
+    }
+    unserved_endpoints: Final = {
+        name: sorted(set(prices[name]["supported_endpoints"]) - set(prices[successor]["supported_endpoints"]))
+        for name, successor in successors.items()
+    }
+
+    assert successors
+    assert unserved_endpoints == dict.fromkeys(successors, [])
+
+
+def test_bedrock_openai_rows_that_advertise_web_search_price_each_search(prices: CostMap) -> None:
+    web_search_rows: Final = {
+        name: entry
+        for name, entry in prices.items()
+        if name.startswith(("us.openai.", "global.openai.", "bedrock_mantle/openai."))
+        and entry.get("supports_web_search") is True
+    }
+    unpriced: Final = sorted(
+        name
+        for name, entry in web_search_rows.items()
+        if not all(price > 0 for price in entry.get("search_context_cost_per_query", {"unpriced": 0}).values())
+    )
+
+    assert web_search_rows
+    assert unpriced == [], "a search on these rows is logged at zero cost"
 
 
 def test_elevenlabs_rows_list_realtime_only_for_speech_to_text(prices: dict) -> None:

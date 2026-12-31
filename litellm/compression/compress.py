@@ -25,7 +25,9 @@ from litellm.compression.message_stubbing import (
 )
 from litellm.compression.retrieval_tool import build_retrieval_tool
 from litellm.compression.scoring.bm25 import bm25_score_messages
-from litellm.litellm_core_utils.token_counter import token_counter
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.harness_context import SYSTEM_REMINDER_MARKERS, MarkerPairs, human_text
+from litellm.litellm_core_utils.token_counter import max_input_tokens, token_counter
 from litellm.types.compression import CompressedResult
 from litellm.types.utils import CallTypes
 
@@ -111,6 +113,9 @@ def _content_to_text(content: object) -> str:
     return " ".join(parts)
 
 
+_READABLE_RESULT_BLOCK_TYPES: Final = frozenset({"text", "search_result"})
+
+
 def _readable_text(content: object) -> str | None:
     if isinstance(content, str):
         return content
@@ -118,9 +123,24 @@ def _readable_text(content: object) -> str | None:
         blocks: Final = _MAPPING_LIST.validate_python(content)
     except ValidationError:
         return None
-    if not all(block.get("type") == "text" for block in blocks):
+    if not all(block.get("type") in _READABLE_RESULT_BLOCK_TYPES for block in blocks):
         return None
-    return _content_to_text(blocks)
+    return " ".join(map(_result_block_text, blocks))
+
+
+def _result_block_text(block: Mapping[str, object]) -> str:
+    if block.get("type") != "search_result":
+        return _content_to_text(block)
+    labels: Final = (str(block[field]) for field in ("title", "source") if block.get(field))
+    return "\n".join((*labels, _content_to_text(block.get("content", ""))))
+
+
+def _has_search_result(content: object) -> bool:
+    try:
+        blocks: Final = _MAPPING_LIST.validate_python(content)
+    except ValidationError:
+        return False
+    return any(block.get("type") == "search_result" for block in blocks)
 
 
 def _normalize_messages_for_compression(
@@ -149,14 +169,6 @@ def _normalize_messages_for_compression(
             }
         )
     return normalized_messages, original_messages
-
-
-def _extract_last_user_message(messages: Sequence[Mapping[str, object]]) -> str:
-    """Return the text content of the last user message."""
-    for msg in reversed(messages):
-        if msg.get("role") == "user":
-            return _content_to_text(msg.get("content", ""))
-    return ""
 
 
 def _extract_tool_use_ids(content: object) -> list[str]:
@@ -292,6 +304,81 @@ def get_protected_indices(messages: Sequence[Mapping[str, object]]) -> tuple[int
     last_user: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "user")[-1:]
     assistant_indices: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "assistant")
     return tuple(dict.fromkeys(system_indices + last_user + assistant_indices[-1:] + _cached_prefix_indices(messages)))
+
+
+_ALWAYS_KEPT_REQUEST_SHARE_OF_LIMIT: Final = 0.02
+_CLIENT_NOTICE_MARKERS: Final[MarkerPairs] = (
+    ("<environment_details>", "</environment_details>"),
+    ("<task-notification>", "</task-notification>"),
+)
+# The local token count reads up to 40% below Claude 5.x's own tokenizer, so a request whose local count passes
+# half the window can already be over it.
+COUNTED_SHARE_OF_CONTEXT_WINDOW: Final = 0.5
+
+
+def _holds_tool_result(content: object) -> bool:
+    return any((as_str_mapping(part) or {}).get("type") == "tool_result" for part in as_object_list(content) or ())
+
+
+def _request_index(messages: Sequence[Mapping[str, object]], harness_markers: MarkerPairs) -> int | None:
+    """The newest user turn holding text its user typed, past the tool results and harness text beside it."""
+    return next(
+        (
+            index
+            for index in reversed(range(len(messages)))
+            if messages[index].get("role") == "user" and human_text(messages[index].get("content"), harness_markers)
+        ),
+        None,
+    )
+
+
+def _ranking_query(messages: Sequence[Mapping[str, object]], request: int | None, harness_markers: MarkerPairs) -> str:
+    last_user: Final = next(
+        (index for index in reversed(range(len(messages))) if messages[index].get("role") == "user"), None
+    )
+    if last_user is None:
+        return ""
+    last_content: Final = messages[last_user].get("content", "")
+    if request is None or (request == last_user and not _holds_tool_result(last_content)):
+        return _content_to_text(last_content)
+    return human_text(messages[request].get("content"), harness_markers)
+
+
+def _request_limit(model: str, stub_attachments_past_tokens: int | None, compression_trigger: int) -> int:
+    if stub_attachments_past_tokens is not None:
+        return stub_attachments_past_tokens
+    context_window: Final = max_input_tokens(model)
+    return compression_trigger if context_window is None else int(context_window * COUNTED_SHARE_OF_CONTEXT_WINDOW)
+
+
+def _request_kept_whole(
+    messages: Sequence[Mapping[str, object]],
+    request: int | None,
+    kept_indices: AbstractSet[int],
+    model: str,
+    sent_beside_kept_rows: int,
+    limit: int,
+    compression_trigger: int,
+) -> tuple[int, ...]:
+    """When the last user message is not the request, as mid tool loop, the request is kept whole while it is no
+    bigger than ``compression_trigger`` and fits under ``limit`` beside everything else sent whole. A request under 2%
+    of ``limit`` is kept anyway, since its stub would save almost nothing and the rest of the prompt decides whether it
+    overflows. A request typed beside a tool result needs nothing more, since a left-out tool exchange keeps its text
+    and stubs only the result, and one holding an image or document is left to the attachment rules, since the count
+    cannot see its size."""
+    if request is None or request in kept_indices:
+        return ()
+    content: Final = messages[request].get("content")
+    if _holds_tool_result(content) or _has_attachment(content):
+        return ()
+    request_tokens: Final = token_counter(model=model, messages=[dict(messages[request])])
+    if request_tokens > compression_trigger:
+        return ()
+    if request_tokens <= limit * _ALWAYS_KEPT_REQUEST_SHARE_OF_LIMIT:
+        return (request,)
+    kept_rows: Final = [dict(messages[index]) for index in sorted(kept_indices)]
+    kept_tokens: Final = token_counter(model=model, messages=kept_rows) if kept_rows else 0
+    return (request,) if kept_tokens + sent_beside_kept_rows + request_tokens <= limit else ()
 
 
 def _replays_thinking(message: Mapping[str, object]) -> bool:
@@ -557,8 +644,12 @@ def _get_dropped_tool_span_indices(kept_indices: set[int], tool_exchange_spans: 
     return dropped_tool_span_indices
 
 
-def _stubbable_result_text(block: Mapping[str, object], index: int) -> str | None:
+def _stubbable_result_text(block: Mapping[str, object], index: int, stubs_search_results: bool) -> str | None:
+    """A search result stays whole while the request is clear of the context window, since a stub can only be read
+    back as text and the model can no longer cite the source."""
     if block.get("type") != "tool_result":
+        return None
+    if not stubs_search_results and _has_search_result(block.get("content")):
         return None
     text: Final = _readable_text(block.get("content", ""))
     if text is None or len(stub_tool_result_text(text, f"message_{index}")) >= len(text):
@@ -604,7 +695,9 @@ def _stub_tool_results(
         return message, {}
     results: Final = {
         position: text
-        for position, text in enumerate(map(partial(_stubbable_result_text, index=index), blocks))
+        for position, text in enumerate(
+            map(partial(_stubbable_result_text, index=index, stubs_search_results=stubs_unreadable), blocks)
+        )
         if text is not None
     }
     claimed_keys: Final = set(taken_keys)
@@ -699,6 +792,27 @@ def _server_tool_turns_kept_whole(
     return _server_tool_turns(messages) - frozenset(chain.from_iterable(tool_exchange_spans))
 
 
+def _opening_request_crowded_out(
+    messages: Sequence[Mapping[str, object]],
+    normalized_messages: Sequence[Mapping[str, object]],
+    model: str,
+    compression_target: int,
+    kept_tool_call_tokens: int,
+    kept_indices: AbstractSet[int],
+) -> tuple[int, int] | None:
+    """The first user message states the task and its standing rules. The tool calls a long session keeps can use up
+    the target before any message is ranked, so when they leave no room for it, it is kept ahead of the ranking.
+    Returns its index and its tokens, which the caller adds to the target so the ranked messages keep their room."""
+    opening: Final = next(
+        (index for index, message in enumerate(normalized_messages) if message.get("role") == "user"), None
+    )
+    if opening is None or opening in kept_indices or _has_attachment(messages[opening].get("content")):
+        return None
+    tokens: Final = token_counter(model=model, text=str(normalized_messages[opening].get("content", "") or ""))
+    crowded_out: Final = tokens <= compression_target < kept_tool_call_tokens + tokens
+    return (opening, tokens) if crowded_out else None
+
+
 def _left_out_tool_results(
     messages: Sequence[Mapping[str, object]],
     tool_exchange_spans: Sequence[AbstractSet[int]],
@@ -724,6 +838,35 @@ def _left_out_exchange_costs(
         token_counter(model=model, text=str(normalized_messages[index].get("content", "") or "")) for index in span
     )
     return dropped, 0
+
+
+def _whole_search_result_tokens(
+    model: str,
+    tool_exchange_spans: Sequence[AbstractSet[int]],
+    kept_indices: AbstractSet[int],
+    stubbed_tool_results: Mapping[int, _SentMessage],
+) -> int:
+    """Tokens of the left-out search results that are sent whole to keep their source links. Ranking cannot save
+    them, so the caller adds them to the target and the user's own messages keep their room."""
+    left_out_results: Final = (
+        stubbed_tool_results[max(span)][0]
+        for span in tool_exchange_spans
+        if not span & kept_indices and max(span) in stubbed_tool_results
+    )
+    texts: Final = chain.from_iterable(_whole_search_result_texts(result.get("content")) for result in left_out_results)
+    return sum(token_counter(model=model, text=text) for text in texts)
+
+
+def _whole_search_result_texts(content: object) -> tuple[str, ...]:
+    try:
+        blocks: Final = _MAPPING_LIST.validate_python(content)
+    except ValidationError:
+        return ()
+    return tuple(
+        _readable_text(block.get("content")) or _content_to_text(block.get("content"))
+        for block in blocks
+        if block.get("type") == "tool_result" and _has_search_result(block.get("content"))
+    )
 
 
 def _message_as_sent(
@@ -796,6 +939,7 @@ def compress(
     thinking_block_binding: bool | None = None,
     stub_attachments_past_tokens: int | None = None,
     drops_left_out_tool_exchanges: bool = False,
+    harness_markers: MarkerPairs = SYSTEM_REMINDER_MARKERS,
 ) -> CompressedResult:
     """
     Compress a list of messages by replacing low-relevance content with stubs.
@@ -834,11 +978,22 @@ def compress(
         stub_attachments_past_tokens: Past this many tokens a request could overflow the
             model's context window, so a left-out message holding an image or document is
             stubbed too, as is a left-out tool result holding one, though only their text can
-            be read back. Below it they are sent whole.
+            be read back. Below it they are sent whole. It also caps the user's request once a
+            tool result follows it: the request stays whole while it is no bigger than
+            ``compression_trigger`` and it and everything else sent whole fit under this cap, or
+            while it is under 2% of the cap. Without it the cap is half the
+            model's context window from the cost map, or ``compression_trigger`` for a model the
+            cost map lacks.
         drops_left_out_tool_exchanges: Compress the way this function did before it kept
             left-out tool calls, for a route with no live proof of the newer behavior. A
             left-out tool exchange is dropped whole, attachments and server tool turns get
-            no special handling, and a result that saves nothing is still returned.
+            no special handling, a result that saves nothing is still returned, and the last
+            user message is the request even when it holds only tool results, since a request
+            kept whole beside dropped tool calls sends the model back to make them again.
+        harness_markers: The marker pairs around text a coding agent adds to a user turn
+            that its user never typed, such as ``<system-reminder>`` blocks, which are never
+            taken for the request. ``<environment_details>`` blocks and ``<task-notification>``
+            turns are never taken for it either.
 
     Returns:
         A ``CompressedResult`` dict containing compressed messages, token
@@ -897,6 +1052,7 @@ def compress(
                 base_model=base_model,
                 stub_attachments_past_tokens=stub_attachments_past_tokens,
                 drops_left_out_tool_exchanges=drops_left_out_tool_exchanges,
+                harness_markers=harness_markers,
             )
 
         return _compress_around_replayed_thinking(
@@ -911,7 +1067,10 @@ def compress(
         )
 
     # Extract query for relevance scoring
-    query: Final = _extract_last_user_message(normalized_messages)
+    request_markers: Final = (*harness_markers, *_CLIENT_NOTICE_MARKERS)
+    reads_request: Final = not drops_left_out_tool_exchanges and _is_anthropic_call_type(call_type_str)
+    request_index: Final = _request_index(original_messages, request_markers) if reads_request else None
+    query: Final = _ranking_query(original_messages, request_index, request_markers)
 
     # Score each message
     bm25_scores: Final = bm25_score_messages(query, normalized_messages)
@@ -977,11 +1136,40 @@ def compress(
         else _left_out_exchange_costs(original_messages, normalized_messages, span, model, stubbed_tool_results)
         for span in tool_exchange_spans
     )
+    ranking_target: Final = compression_target + _whole_search_result_tokens(
+        model, tool_exchange_spans, kept_indices, stubbed_tool_results
+    )
+    crowded_out_opening: Final = (
+        None
+        if drops_left_out_tool_exchanges or any(0 in span for span in tool_exchange_spans)
+        else _opening_request_crowded_out(
+            original_messages,
+            normalized_messages,
+            model,
+            compression_target,
+            kept_tool_call_tokens=sum(left_out for _whole, left_out in tool_exchange_costs),
+            kept_indices=kept_indices,
+        )
+    )
+    opening_tokens: Final = 0 if crowded_out_opening is None else crowded_out_opening[1]
+    if crowded_out_opening is not None:
+        kept_indices.add(crowded_out_opening[0])
+    kept_indices.update(
+        _request_kept_whole(
+            original_messages,
+            request_index,
+            kept_indices,
+            model,
+            sent_beside_kept_rows=sum(left_out for _whole, left_out in tool_exchange_costs),
+            limit=_request_limit(model, stub_attachments_past_tokens, compression_trigger),
+            compression_trigger=compression_trigger,
+        )
+    )
     kept_indices, truncated_overrides = _select_kept_indices_for_budget(
         normalized_messages=normalized_messages,
         original_messages=original_messages,
         combined_scores=combined_scores,
-        compression_target=compression_target,
+        compression_target=ranking_target + opening_tokens,
         model=model,
         initial_kept_indices=kept_indices,
         tool_exchange_spans=tool_exchange_spans,
