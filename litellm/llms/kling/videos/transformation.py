@@ -1,6 +1,6 @@
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, NoReturn
+from typing import TYPE_CHECKING, Final, Literal
 from urllib.parse import urlencode
 
 import httpx
@@ -12,16 +12,16 @@ from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.url_utils import async_safe_get, encode_url_path_segment, join_api_base, safe_get
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.videos.async_task_utils import (
+    OPENROUTER_VIDEO_FIELDS,
     input_reference_url,
     polled_video_models,
     routed_video_models,
-    unsupported_video_fields,
     video_image_params,
 )
 from litellm.llms.base_llm.videos.transformation import BaseVideoConfig
 from litellm.llms.custom_httpx.http_handler import (
-    _get_httpx_client,  # pyright: ignore[reportPrivateUsage, reportUnknownVariableType]  # shared factory has no public alias or typed params
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # shared factory leaves params untyped
+    get_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # shared factory leaves params untyped
 )
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.router import GenericLiteLLMParams
@@ -117,10 +117,10 @@ def _settings(model: str, params: Mapping[str, object], has_frames: bool) -> _Se
     ratio: Final = params.get("aspect_ratio", None if has_frames else size_ratio)
     if has_frames and ratio is not None:
         raise _invalid(model, "The first frame determines the aspect ratio. Omit aspect_ratio.")
-    if ratio is not None and (
-        not isinstance(ratio, str) or ratio not in _RATIOS or (size_ratio and ratio != size_ratio)
-    ):
-        raise _invalid(model, "Unsupported Kling aspect_ratio or mismatch with size.")
+    if ratio is not None and (not isinstance(ratio, str) or ratio not in _RATIOS):
+        raise _invalid(model, "Unsupported Kling aspect_ratio.")
+    if ratio and size_ratio and ratio != size_ratio:
+        raise _invalid(model, "Kling aspect_ratio and size disagree.")
     return _Settings(duration=seconds, resolution=resolution, aspect_ratio=ratio)
 
 
@@ -175,10 +175,15 @@ def _task(response: httpx.Response, *, create: bool = False) -> _Task:
                 f"Kling error {reply.code}: {reply.message} (request {reply.request_id})",
             )
         if create:
-            return _Task.model_validate(reply.data)
+            created: Final = _Task.model_validate(reply.data)
+            if created.status not in _STATUS:
+                raise ValueError("Unknown Kling create status.")
+            return created
         task_id: Final = response.request.url.params.get("task_ids")
         tasks: Final = _TASKS.validate_python(reply.data)
     except ValidationError as exc:
+        if create:
+            raise ValueError("Malformed Kling create response.") from exc
         raise _error(502, "Malformed Kling task response.") from exc
     for task in tasks:
         if task.id == task_id:
@@ -208,12 +213,26 @@ def _video(task: _Task, model: str | None, served: str | None, settings: _Settin
 
 def _download_url(response: httpx.Response) -> str:
     task: Final = _task(response)
+    if task.status not in _STATUS:
+        raise _error(502, "Unknown Kling task status.")
+    if task.status == "failed":
+        raise _error(400, task.message or "Kling video generation failed.")
     if task.status != "succeeded":
-        raise _error(409, task.message or "Kling video is not ready.")
+        raise _error(400, "Kling video is not ready.")
     output: Final = task.video
     if not output or not output.url:
         raise _error(502, "Kling task was missing its video output.")
     return output.url
+
+
+_UNSUPPORTED: Final = (OPENROUTER_VIDEO_FIELDS - {"duration", "aspect_ratio", "frame_images"}) | {
+    "image",
+    "characters",
+    "parameters",
+    "content",
+    "contents",
+    "settings",
+}
 
 
 class KlingVideoConfig(BaseVideoConfig):
@@ -237,14 +256,11 @@ class KlingVideoConfig(BaseVideoConfig):
         model: str,
         drop_params: bool,
     ) -> dict[str, object]:  # mutable-ok: BaseVideoConfig contract
-        unsupported: Final = unsupported_video_fields(
-            video_create_optional_params,
-            model,
-            "kling",
-            drop_params,
-            frozenset({"duration", "aspect_ratio", "frame_images"}),
-        )
-        return {key: value for key, value in video_create_optional_params.items() if key not in unsupported}
+        return {
+            key: value
+            for key, value in video_create_optional_params.items()
+            if not drop_params or key not in _UNSUPPORTED
+        }
 
     def validate_environment(
         self,
@@ -278,6 +294,9 @@ class KlingVideoConfig(BaseVideoConfig):
         headers: dict[str, str],  # mutable-ok: BaseVideoConfig contract
     ) -> tuple[dict[str, object], RequestFiles, str]:  # mutable-ok: BaseVideoConfig contract
         params: Final = video_create_optional_request_params
+        unsupported: Final = tuple(key for key in params if key in _UNSUPPORTED and params[key] is not None)
+        if unsupported and not (litellm_params.drop_params or litellm.drop_params):
+            raise _invalid(model, f"Kling video generation does not support {', '.join(unsupported)}.")
         if not prompt.strip():
             raise _invalid(model, "Kling requires a prompt.")
         frames: Final = _frames(model, params)
@@ -340,7 +359,7 @@ class KlingVideoConfig(BaseVideoConfig):
         logging_obj: "Logging",
         client: "HTTPHandler | None" = None,
     ) -> bytes:
-        response: Final = safe_get(client or _get_httpx_client(), _download_url(raw_response))
+        response: Final = safe_get(client or get_httpx_client(), _download_url(raw_response))
         response.raise_for_status()
         return response.content
 
@@ -369,12 +388,57 @@ class KlingVideoConfig(BaseVideoConfig):
             status_code=402 if code == 1102 else status_code, message=error_message, headers=headers
         )
 
-    def _unsupported(self, *args: object, **kwargs: object) -> NoReturn:
+    def transform_video_remix_request(
+        self,
+        video_id: str,
+        prompt: str,
+        api_base: str,
+        litellm_params: GenericLiteLLMParams,
+        headers: dict[str, str],  # mutable-ok: BaseVideoConfig contract
+        extra_body: dict[str, object] | None = None,  # mutable-ok: BaseVideoConfig contract
+    ) -> tuple[str, dict[str, object]]:  # mutable-ok: BaseVideoConfig contract
+        raise NotImplementedError("Video remix is not supported by Kling.")
+
+    def transform_video_remix_response(
+        self,
+        raw_response: httpx.Response,
+        logging_obj: "Logging",
+        custom_llm_provider: str | None = None,
+    ) -> VideoObject:
+        raise NotImplementedError("Video remix is not supported by Kling.")
+
+    def transform_video_list_request(
+        self,
+        api_base: str,
+        litellm_params: GenericLiteLLMParams,
+        headers: dict[str, str],  # mutable-ok: BaseVideoConfig contract
+        after: str | None = None,
+        limit: int | None = None,
+        order: str | None = None,
+        extra_query: dict[str, object] | None = None,  # mutable-ok: BaseVideoConfig contract
+    ) -> tuple[str, dict[str, object]]:  # mutable-ok: BaseVideoConfig contract
         raise NotImplementedError("Kling supports video creation, status and content only.")
 
-    transform_video_delete_request = _unsupported
-    transform_video_delete_response = _unsupported
-    transform_video_list_request = _unsupported
-    transform_video_list_response = _unsupported
-    transform_video_remix_request = _unsupported
-    transform_video_remix_response = _unsupported
+    def transform_video_list_response(
+        self,
+        raw_response: httpx.Response,
+        logging_obj: "Logging",
+        custom_llm_provider: str | None = None,
+    ) -> dict[str, str]:  # mutable-ok: BaseVideoConfig contract
+        raise NotImplementedError("Video list is not supported by Kling.")
+
+    def transform_video_delete_request(
+        self,
+        video_id: str,
+        api_base: str,
+        litellm_params: GenericLiteLLMParams,
+        headers: dict[str, str],  # mutable-ok: BaseVideoConfig contract
+    ) -> tuple[str, dict[str, object]]:  # mutable-ok: BaseVideoConfig contract
+        raise NotImplementedError("Kling supports video creation, status and content only.")
+
+    def transform_video_delete_response(
+        self,
+        raw_response: httpx.Response,
+        logging_obj: "Logging",
+    ) -> VideoObject:
+        raise NotImplementedError("Video delete is not supported by Kling.")

@@ -47,6 +47,8 @@ video = litellm.video_generation(
 ## Gateway
 
 ```yaml
+general_settings:
+  health_check_skip_disabled_background_models: true
 model_list:
   - model_name: kling-video
     litellm_params:
@@ -63,7 +65,7 @@ curl "$LITELLM_BASE_URL/v1/videos" \
   -d '{"model":"kling-video","prompt":"A paper boat moves across a still pond.","seconds":"3","resolution":"480p"}'
 ```
 
-Use the same gateway key for `GET /v1/videos/{id}` and `GET /v1/videos/{id}/content`. Video health checks can submit paid jobs, so the example disables background checks for this deployment.
+Use the same gateway key for `GET /v1/videos/{id}` and `GET /v1/videos/{id}/content`. Video health checks can submit paid jobs, so the example disables background checks for this deployment and tells on-demand `GET /health` calls to skip disabled models.
 
 ## Duration, resolution and spend
 

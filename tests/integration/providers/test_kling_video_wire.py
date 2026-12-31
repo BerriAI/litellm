@@ -58,6 +58,7 @@ def media_gateway(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFac
 def test_kling_video_create_poll_and_download_bills_once(media_gateway: Gateway, with_frame: bool) -> None:
     gateway: Final = media_gateway
     frame: Final = "https://example.org/initial.png"
+    resolution: Final = "480p" if with_frame else "1080p"
     task_id: Final = uuid4().hex
     with wire_server(partial(_provider, task_id)) as wire, gateway.scenario() as scenario:
         model: Final = deployed(gateway, scenario, model=f"kling/{_MODEL}", api_base=wire.url, api_key=_KEY)
@@ -69,7 +70,7 @@ def test_kling_video_create_poll_and_download_bills_once(media_gateway: Gateway,
                 "model": model,
                 "prompt": _PROMPT,
                 "seconds": "3",
-                **({"input_reference": frame} if with_frame else {"size": "1920x1080"}),
+                **({"input_reference": frame, "resolution": resolution} if with_frame else {"size": "1920x1080"}),
             },
             key=key,
         )
@@ -90,7 +91,7 @@ def test_kling_video_create_poll_and_download_bills_once(media_gateway: Gateway,
         create, poll, content_poll, download = wire.drain()
         kind: Final = "image" if with_frame else "text"
         assert (create.method, create.target) == ("POST", f"/{kind}-to-video/{_MODEL}")
-        settings: Final = {"duration": 3, "resolution": "1080p"}
+        settings: Final = {"duration": 3, "resolution": resolution}
         assert json.loads(create.body) == (
             {
                 "contents": [{"type": "prompt", "text": _PROMPT}, {"type": "first_frame", "url": frame}],
@@ -105,7 +106,7 @@ def test_kling_video_create_poll_and_download_bills_once(media_gateway: Gateway,
             assert request.headers["authorization"] == f"Bearer {_KEY}"
         assert (download.method, download.target) == ("GET", "/clip.mp4")
         assert "authorization" not in download.headers
-        settled_spend(key, 3 * rate("kling", "output_cost_per_second_1080p", _MODEL))
+        settled_spend(key, 3 * rate("kling", f"output_cost_per_second_{resolution}", _MODEL))
 
 
 @pytest.mark.parametrize(
@@ -140,3 +141,34 @@ def test_kling_rejects_invalid_settings_before_submitting_a_billable_job(gateway
             assert response.status_code == (400 if size == "1280x720" else 200), response.text
         (request,) = wire.drain()
         assert json.loads(request.body)["settings"]["resolution"] == "1080p"
+
+
+def test_deployment_rate_applies_to_the_default_duration(gateway: Gateway) -> None:
+    override: Final = 0.015
+    with wire_server(partial(_provider, uuid4().hex)) as wire, gateway.scenario() as scenario:
+        model: Final = deployed(
+            gateway,
+            scenario,
+            model=f"kling/{_MODEL}",
+            api_base=wire.url,
+            api_key=_KEY,
+            output_cost_per_second_1080p=override,
+        )
+        key: Final = scenario.key(models=[model])
+        response: Final = gateway.request("POST", "/v1/videos", {"model": model, "prompt": _PROMPT}, key=key)
+        assert response.status_code == 200, response.text
+        (create,) = wire.drain()
+        assert json.loads(create.body)["settings"] == {"duration": 30, "resolution": "1080p"}
+        settled_spend(key, 30 * override)
+
+
+def test_malformed_accepted_job_is_not_created_twice(gateway: Gateway) -> None:
+    def accepted(_: Request) -> Reply:
+        return Reply(body=json.dumps({"code": 0, "data": {"status": "submitted"}}).encode())
+
+    with wire_server(accepted) as wire, gateway.scenario() as scenario:
+        model: Final = deployed(gateway, scenario, model=f"kling/{_MODEL}", api_base=wire.url, api_key=_KEY)
+        response: Final = gateway.request("POST", "/v1/videos", {"model": model, "prompt": _PROMPT, "seconds": "3"})
+        assert response.status_code == 502, response.text
+        assert "provider accepted the create" in response.text
+        assert len(wire.drain()) == 1

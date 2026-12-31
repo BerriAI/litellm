@@ -12,7 +12,9 @@ import litellm
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.kling.videos.transformation import KlingVideoConfig
+from litellm.llms.openai.common_utils import create_may_already_exist
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.videos.utils import extract_original_video_id
 
@@ -193,4 +195,40 @@ def test_download_requires_a_completed_video(log: Logging, state: str) -> None:
     task: Final = {"id": _TASK, "status": state, "outputs": [{"type": "image", "url": "https://example.org/unused"}]}
     with pytest.raises(BaseLLMException) as raised:
         _CONFIG.transform_video_content_response(_response([task]), log)
-    assert raised.value.status_code == (502 if state == "succeeded" else 409)
+    assert raised.value.status_code == (502 if state == "succeeded" else 400)
+
+
+@pytest.mark.parametrize("field", ["input_references", "image", "characters", "parameters", "contents", "settings"])
+def test_unsupported_inputs_do_not_turn_into_text_only_creates(field: str) -> None:
+    def unexpected(_: httpx.Request) -> httpx.Response:
+        pytest.fail("An unsupported input reached the provider.")
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(unexpected)) as client,
+        pytest.raises(litellm.BadRequestError, match=field),
+    ):
+        litellm.video_generation(
+            model=f"kling/{_MODEL}",
+            prompt=_PROMPT,
+            api_key=uuid4().hex,
+            client=HTTPHandler(client=client),
+            extra_body={field: [_FIRST]},
+        )
+
+
+@pytest.mark.parametrize("task", [{"status": "submitted"}, {"id": "new", "status": "unknown"}])
+def test_an_accepted_unreadable_create_is_unsafe_to_retry(task: Mapping[str, str]) -> None:
+    def accepted(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"code": 0, "data": task})
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(accepted)) as client,
+        pytest.raises(litellm.BadGatewayError) as failure,
+    ):
+        litellm.video_generation(
+            model=f"kling/{_MODEL}",
+            prompt=_PROMPT,
+            api_key=uuid4().hex,
+            client=HTTPHandler(client=client),
+        )
+    assert create_may_already_exist(failure.value)
