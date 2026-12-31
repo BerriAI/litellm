@@ -97,9 +97,6 @@ _MCP_TOOLSET_TYPE: Final = "mcp_toolset"
 _HOSTED_SERVER_NAME_FIELDS: Final = MappingProxyType({"mcp": "server_label", _MCP_TOOLSET_TYPE: "mcp_server_name"})
 _TOOL_CARRYING_INPUT_TYPES: Final = frozenset({"tool_search_output", ADDITIONAL_TOOLS_INPUT_ITEM_TYPE})
 _TOOL_CHANGE_TYPES: Final = frozenset({"tool_addition", "tool_removal"})
-_ADDED_TOOL_CALL_TYPES: Final = frozenset(
-    {CallTypes.anthropic_messages.value, CallTypes.aanthropic_messages.value, CallTypes.pass_through.value}
-)
 _REFERENCE_NAME_KEYS: Final = MappingProxyType(
     {"tool_reference": "name", "mcp_toolset_reference": "server_name", "mcp_tool_reference": "server_name"}
 )
@@ -1930,7 +1927,6 @@ class ToolPermissionGuardrail(CustomGuardrail):
         denied_targets: frozenset[_ToolTarget],
         added: Sequence[_AddedTool],
         judged: Sequence[_AddedTool],
-        call_type: str,
     ):
         """
         Remove denied tools from the request, and relax any tool_choice that would still require one
@@ -1972,8 +1968,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
             removed_names=removed_names,
             removed_types=removed_types,
             tools_remain=tools_remain,
-            added_tool_can_be_forced=bool(kept_added_tools)
-            and (call_type in _ADDED_TOOL_CALL_TYPES or not tools_were_listed),
+            added_tool_can_be_forced=bool(kept_added_tools) and not tools_were_listed,
         )
         rewritten: Final = tuple(
             self._rewritten_layer_fields(kept, rewrite_choice, removed_names, "function" in kept_types)
@@ -2163,9 +2158,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
             raise _policy_violation(detection_message)
 
         if denied:
-            self._modify_request_with_permission_errors(
-                data, frozenset(target for target, _ in denied), added, judged, call_type
-            )
+            self._modify_request_with_permission_errors(data, frozenset(target for target, _ in denied), added, judged)
 
         verbose_proxy_logger.debug("Tool Permission Guardrail Pre-Call Hook: All tools allowed")
 
