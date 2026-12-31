@@ -1089,6 +1089,12 @@ async def test_non_list_tools_left_untouched_when_injecting(guardrail: CompresrG
     assert result["tools"] is odd_tools
 
 
+_CALLERS_OWN_RETRIEVE_TOOL: Final = {
+    "type": "function",
+    "function": {"name": COMPRESR_RETRIEVE_TOOL_NAME, "parameters": {"type": "object", "properties": {}}},
+}
+
+
 CHAT_ALLOWED_TOOLS_CHOICE: Final = {
     "type": "allowed_tools",
     "allowed_tools": {"mode": "required", "tools": [{"type": "function", "function": {"name": "web_search"}}]},
@@ -1238,6 +1244,15 @@ async def test_request_with_no_retrieve_loop_keeps_the_allowed_tools_choice(
     )
 
     assert request_data["tool_choice"] == tool_choice
+
+
+@pytest.mark.asyncio
+async def test_a_callers_own_retrieve_tool_keeps_the_callers_allowed_tools_choice(guardrail: CompresrGuardrail):
+    _, request_data = await _apply_with_tool_choice(
+        guardrail, CHAT_ALLOWED_TOOLS_CHOICE, _logging_obj("call-id-1"), tools=[_CALLERS_OWN_RETRIEVE_TOOL]
+    )
+
+    assert request_data["tool_choice"] == CHAT_ALLOWED_TOOLS_CHOICE
 
 
 def test_extract_compresr_tool_calls_tolerates_missing_keys():
@@ -1438,7 +1453,9 @@ _ALLOWED_TOOLS_AUTO: Final = {
 }
 
 
-async def _compressed_request(*guardrails: CompresrGuardrail, call_id: str = "call-id-1") -> dict[str, object]:
+async def _compressed_request(
+    *guardrails: CompresrGuardrail, call_id: str = "call-id-1", tools: list[object] | None = None
+) -> dict[str, object]:
     request_data: Final[dict[str, object]] = {
         "model": "gpt-5.6",
         "tool_choice": json.loads(json.dumps(_ALLOWED_TOOLS_AUTO)),
@@ -1446,7 +1463,9 @@ async def _compressed_request(*guardrails: CompresrGuardrail, call_id: str = "ca
     for compressing in guardrails:
         with patch.object(compressing.async_handler, "post", AsyncMock(return_value=_make_single_compress_response())):
             await compressing.apply_guardrail(
-                inputs=GenericGuardrailAPIInputs(structured_messages=[dict(m) for m in AGENT_MESSAGES]),
+                inputs=GenericGuardrailAPIInputs(
+                    structured_messages=[dict(m) for m in AGENT_MESSAGES], **({} if tools is None else {"tools": tools})
+                ),
                 request_data=request_data,
                 input_type="request",
                 logging_obj=_logging_obj(call_id),
@@ -1494,15 +1513,24 @@ async def test_retrieve_call_for_an_unknown_hash_is_answered_instead_of_reaching
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "compressed_by",
-    [(), ("other-compresr",)],
-    ids=["no_compresr_ran_on_the_request", "another_compresr_added_its_tool"],
+    ("compressing_guardrail_names", "callers_tools"),
+    [((), None), (("other-compresr",), None), (("compresr",), [_CALLERS_OWN_RETRIEVE_TOOL])],
+    ids=[
+        "no_compresr_ran_on_the_request",
+        "another_compresr_added_its_tool",
+        "the_caller_already_sent_the_retrieve_tool",
+    ],
 )
 async def test_retrieve_call_on_a_request_this_guardrail_never_added_its_tool_to_is_left_to_the_client(
-    guardrail: CompresrGuardrail, monkeypatch: pytest.MonkeyPatch, compressed_by: tuple[str, ...]
+    guardrail: CompresrGuardrail,
+    monkeypatch: pytest.MonkeyPatch,
+    compressing_guardrail_names: tuple[str, ...],
+    callers_tools: list[object] | None,
 ):
     monkeypatch.setattr(litellm, "callbacks", [guardrail])
-    request: Final = await _compressed_request(*(_make_guardrail(guardrail_name=name) for name in compressed_by))
+    request: Final = await _compressed_request(
+        *(_make_guardrail(guardrail_name=name) for name in compressing_guardrail_names), tools=callers_tools
+    )
 
     plan: Final = await _plan_for_hash(guardrail, "e" * 24, request=request)
 
