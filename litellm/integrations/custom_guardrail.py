@@ -36,6 +36,7 @@ from litellm.caching import DualCache
 from litellm.caching.evicted_client_closer import running_loop_token
 from litellm.cost.shared.guardrail_cost import (
     ProxyRecordedGuardrailInformation,
+    log_guardrail_entries,
     proxy_recorded,
     proxy_recorded_entries,
 )
@@ -142,6 +143,16 @@ def _scanned_texts_lock(cache_key: str) -> asyncio.Lock:
         created: Final = asyncio.Lock()
         _SCANNED_TEXTS_LOCKS[key] = created
         return created
+
+
+class DuringRunCollector(Protocol):
+    def add(self, record: object) -> None: ...
+
+
+# Set while a during_call or during_mcp_call hook task starts, so the records its guardrail runs log are collected
+during_records: Final[contextvars.ContextVar[DuringRunCollector | None]] = contextvars.ContextVar(
+    "litellm_during_records", default=None
+)
 
 
 def _infer_event_type_from_function_name(
@@ -1707,6 +1718,9 @@ class CustomGuardrail(CustomLogger):
     def supports_scan_tool_calls_as_text(self) -> bool:
         return False
 
+    def supports_token_map(self) -> bool:
+        return False
+
     def supports_scan_only_tool_results(self) -> bool:
         """Whether this guardrail can scan tool-result content.
 
@@ -2041,9 +2055,11 @@ class CustomGuardrail(CustomLogger):
                 # should not happen
                 container[key] = [existing, slg]
 
+        if (collector := during_records.get()) is not None:
+            collector.add(slg)
         _, metadata_bucket = get_or_create_metadata_bucket(request_data)
         _append_guardrail_info(metadata_bucket)
-        _sync_guardrail_info_to_logging_obj(request_data, request_data.get("litellm_logging_obj"))
+        _sync_guardrail_info_to_logging_obj(request_data, request_data.get("litellm_logging_obj"), fresh=slg)
 
         _guardrail_self_recorded.set(True)
 
@@ -2289,17 +2305,13 @@ class CustomGuardrail(CustomLogger):
         return None
 
 
-def _append_slg_to_litellm_params(lp: object, entries: Sequence[object]) -> None:
+def _append_slg_to_litellm_params(lp: object, entries: Sequence[object], fresh: object = None) -> None:
     """Merge guardrail entries into a single litellm_params dict."""
     if not isinstance(lp, dict):
         return
     if lp.get("metadata") is None:
         lp["metadata"] = {}
-    existing: Final = lp["metadata"].setdefault("standard_logging_guardrail_information", [])
-    already_logged: Final = frozenset(map(id, existing))
-    for entry in entries:
-        if id(entry) not in already_logged and entry not in existing:
-            existing.append(entry)
+    log_guardrail_entries(lp["metadata"].setdefault("standard_logging_guardrail_information", []), entries, fresh)
 
 
 def _guardrail_log_in(metadata: object) -> list[object] | None:
@@ -2726,7 +2738,7 @@ def release_held_reasoning_spans(entries: Iterable[object]) -> None:
         _release_held_span(entry)
 
 
-def _sync_guardrail_info_to_logging_obj(request_data: dict, logging_obj: object) -> None:
+def _sync_guardrail_info_to_logging_obj(request_data: dict, logging_obj: object, fresh: object = None) -> None:
     """Copy standard_logging_guardrail_information from request_data into logging_obj.
 
     The @log_guardrail_information decorator writes guardrail info to
@@ -2745,8 +2757,8 @@ def _sync_guardrail_info_to_logging_obj(request_data: dict, logging_obj: object)
         return
     entries: Final[list[object]] = slg_info if isinstance(slg_info, list) else [slg_info]
     mcd: Final = getattr(logging_obj, "model_call_details", None) or {}
-    _append_slg_to_litellm_params(getattr(logging_obj, "litellm_params", None), entries)
-    _append_slg_to_litellm_params(mcd.get("litellm_params"), entries)
+    _append_slg_to_litellm_params(getattr(logging_obj, "litellm_params", None), entries, fresh)
+    _append_slg_to_litellm_params(mcd.get("litellm_params"), entries, fresh)
 
 
 _PRE_CALL_CONTENT_KEYS: Final = frozenset(

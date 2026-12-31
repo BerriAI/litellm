@@ -28,7 +28,7 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
-from functools import reduce
+from functools import lru_cache, reduce
 from itertools import accumulate, chain, count, groupby, pairwise
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional, Protocol, TypeAlias, cast
@@ -134,6 +134,7 @@ _PRESIDIO_ANONYMIZE_ADAPTER: Final[TypeAdapter[_PresidioAnonymizeResponse | None
 )
 _DECODED_JSON: Final = TypeAdapter(object)
 _TRANSLATED_RESPONSE: Final = TypeAdapter(object)
+_GUARDRAIL_ENTRY: Final = TypeAdapter(dict[str, object])
 
 
 class _JsonResponse(Protocol):
@@ -706,6 +707,22 @@ def _resolve_overlapping_spans(analyze_results: Sequence[_DetectionFields]) -> t
 _NUMBERED_TOKEN: Final = re.compile(r"<(.+)_\d+>")
 
 
+def _sets_extra_body(entry: object, guardrail_name: str | None) -> bool:
+    if guardrail_name is None or not isinstance(entry, dict):
+        return False
+    settings: Final = _GUARDRAIL_ENTRY.validate_python(entry).get(guardrail_name)
+    return isinstance(settings, dict) and "extra_body" in settings
+
+
+@lru_cache(maxsize=256)
+def _warn_once_ignored_extra_body(guardrail_name: str | None) -> None:
+    verbose_proxy_logger.warning(
+        "Presidio guardrail %s: ignoring the extra_body a request set for it, since only the guardrail's own "
+        "config decides what it scans",
+        guardrail_name,
+    )
+
+
 class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
     user_api_key_cache = None
     ad_hoc_recognizers: list[str] | None = None
@@ -915,9 +932,10 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         if presidio_config and presidio_config.language:
             analyze_payload["language"] = presidio_config.language
 
-        casted_analyze_payload: Final[dict] = cast(dict, analyze_payload)
-        casted_analyze_payload.update(self.get_guardrail_dynamic_request_body_params(request_data=request_data))
-        return cast(PresidioAnalyzeRequest, casted_analyze_payload)
+        requested: Final = self.get_guardrail_from_metadata(request_data)
+        if any(_sets_extra_body(entry, self.guardrail_name) for entry in requested):
+            _warn_once_ignored_extra_body(self.guardrail_name)
+        return analyze_payload
 
     async def analyze_text(
         self,
