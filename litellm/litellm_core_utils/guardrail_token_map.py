@@ -26,7 +26,7 @@ CONFLICTING_TOKEN_MAP: Final = (
     "that overlaps a placeholder of another guardrail, so the request was refused"
 )
 UNRESTORABLE_TOKEN_MAP: Final = (
-    "the guardrail returned a token_map, which is only restored on proxy /chat/completions or /v1/messages requests that run the "
+    "the guardrail returned a token_map, which requires proxy requests that support token restoration, run the "
     "guardrail in pre_call mode (not in a pre_call policy pipeline, with run_in_parallel, with scan_raw_request or "
     "on a fallback model alone) and use no legacy functions, custom tools, comma-separated models or MCP tools with "
     "require_approval: never, so the request was refused"
@@ -244,15 +244,23 @@ def restored_json_reply(text: str, token_map: TokenMap) -> str:
     return restored_json(text, token_map)
 
 
+@dataclass(frozen=True, slots=True)
+class NativeTokenMapRoute:
+    call_type: str
+    restore_reply: Callable[[object, TokenMap, Mapping[str, object], object], object]
+    rejects_tools: Callable[[Mapping[str, object]], bool] | None = None
+
+
 class GuardrailTokenMaps:
     """One request's token maps by the name of the guardrail that may return them."""
 
-    __slots__ = ("_returned", "restoring", "serves_a_stream")
+    __slots__ = ("_returned", "native_route", "restoring", "serves_a_stream")
 
     def __init__(self) -> None:
         self._returned: Mapping[str | None, Mapping[str, str]] = MappingProxyType({})
         self.restoring: TokenMap = _NOTHING_TO_RESTORE
         self.serves_a_stream: bool = False
+        self.native_route: NativeTokenMapRoute | None = None
 
     def __deepcopy__(self, memo: object) -> GuardrailTokenMaps:
         return self
@@ -315,6 +323,15 @@ def hides_tool_calls(*, tools: object, functions: object, function_call: object)
     """Custom and legacy tool calls are never rewritten, so their placeholders would reach the client."""
     offered: Final = (as_str_mapping(tool) or {} for tool in as_object_list(tools) or ())
     return bool(functions or function_call) or any(tool.get("type") == "custom" for tool in offered)
+
+
+def executes_or_hides_tool_calls(data: Mapping[str, object]) -> bool:
+    offered: Final = data.get("tools")
+    tools: Final = (as_str_mapping(tool) or {} for tool in as_object_list(offered) or ())
+    runs: Final = any(tool.get("type") == "mcp" and tool.get("require_approval") == "never" for tool in tools)
+    return runs or hides_tool_calls(
+        tools=offered, functions=data.get("functions"), function_call=data.get("function_call")
+    )
 
 
 def refuse_hidden_tool_calls(carrier: object, *, tools: object, functions: object, function_call: object) -> None:

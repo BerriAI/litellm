@@ -6,6 +6,7 @@ from typing import Final
 import pytest
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.guardrail_token_map import GuardrailTokenMaps, token_map_of
 from litellm.llms.anthropic.messages.stream_assembly import anthropic_sse_frames
 from litellm.proxy.anthropic_endpoints.token_map import restored_messages_reply, restored_messages_stream
@@ -70,3 +71,30 @@ async def test_interleaved_blocks_release_settled_text_and_drop_the_map_on_disco
         {"type": "text_delta", "text": "restored"},
     )
     assert not maps.restores_reply()
+
+
+@pytest.mark.asyncio
+async def test_schema_text_releases_settled_fields_and_restores_a_nested_json_string() -> None:
+    maps: Final = GuardrailTokenMaps()
+    maps.open_slot("privacy")
+    maps.keep("privacy", {"<V>": 'A "B"\\C\n'})
+    structured: Final = {"output_config": {"format": {"type": "json_schema"}}}
+    nested: Final = json.dumps({"contact": "<V>"})
+    opening: Final = '{"title":"first",'
+    rest: Final = '"body":' + json.dumps(nested) + "}"
+    stop: Final = 'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+
+    async def source() -> AsyncGenerator[str, None]:
+        yield _frame("content_block_start", 0, "content_block", {"type": "text", "text": ""})
+        for piece in (opening, *rest):
+            yield _frame("content_block_delta", 0, "delta", {"type": "text_delta", "text": piece})
+        yield stop
+
+    async with aclosing(restored_messages_stream(source(), maps, structured)) as stream:
+        _ = await anext(stream)
+        assert anthropic_sse_frames((await anext(stream),))[0].event["delta"] == {"type": "text_delta", "text": opening}
+        later: Final = [frame async for frame in stream]
+    fields: Final = tuple(event.event.get("delta") for event in anthropic_sse_frames(later))
+    pieces: Final = (piece["text"] for delta in fields if (piece := as_str_mapping(delta)) is not None)
+    restored: Final = json.loads(opening + "".join(str(piece) for piece in pieces))
+    assert json.loads(restored["body"])["contact"] == 'A "B"\\C\n'

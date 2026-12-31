@@ -10,11 +10,13 @@ from pydantic import BaseModel, TypeAdapter
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, loads_json_object
 from litellm.litellm_core_utils.guardrail_token_map import (
     GuardrailTokenMaps,
+    NativeTokenMapRoute,
     StreamingTokenText,
     TokenMap,
     restored_json,
     restored_json_reply,
     restored_text,
+    token_maps_of,
 )
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler, is_server_tool_use
 from litellm.llms.anthropic.messages.stream_assembly import anthropic_sse_frames
@@ -60,7 +62,7 @@ def _json_text(request_data: Mapping[str, object]) -> bool:
     return fmt.get("type") == "json_schema"
 
 
-def restored_messages_reply(response: object, token_map: TokenMap, request_data: Mapping[str, object]) -> object:
+def restored_messages_reply(response: object, token_map: TokenMap, request_data: Mapping[str, object], _logging_obj: object = None) -> object:
     blocks: Final = AnthropicMessagesHandler.response_content(response)
     if not blocks:
         return response
@@ -96,12 +98,51 @@ def _event_frame(event: Mapping[str, object], raw: str = "") -> str:
     return "\n".join((*header, f"data: {json.dumps(event, ensure_ascii=False)}", "", ""))
 
 
+class _StructuredText:
+    """A quoted JSON value can contain JSON of its own. Its closing quote settles the escaping level."""
+
+    def __init__(self, token_map: TokenMap) -> None:
+        self._tokens: Final = token_map
+        self._outside: Final = StreamingTokenText(token_map, as_json=True)
+        self._quoted: io.StringIO | None = None
+        self._escaped: bool = False
+
+    def append(self, text: str) -> str:
+        visible: Final = io.StringIO()
+        outside: Final = io.StringIO()
+        for char in text:
+            if self._quoted is None:
+                if char == '"':
+                    _ = visible.write(self._outside.append(outside.getvalue()) + self._outside.finish())
+                    _ = outside.seek(0)
+                    _ = outside.truncate()
+                    self._quoted = io.StringIO()
+                    _ = self._quoted.write(char)
+                else:
+                    _ = outside.write(char)
+                continue
+            _ = self._quoted.write(char)
+            if self._escaped:
+                self._escaped = False
+            elif char == "\\":
+                self._escaped = True
+            elif char == '"':
+                _ = visible.write(restored_json(self._quoted.getvalue(), self._tokens))
+                self._quoted = None
+        return visible.getvalue() + self._outside.append(outside.getvalue())
+
+    def finish(self) -> str:
+        return self._outside.finish() + (
+            restored_json(self._quoted.getvalue(), self._tokens) if self._quoted is not None else ""
+        )
+
+
 class _Block:
     def __init__(self, kind: str, token_map: TokenMap, *, json_text: bool) -> None:
         self.kind: Final = kind
         self._tokens: Final = token_map
         self._document: Final = io.StringIO() if kind == "tool_use" else None
-        self._text: Final = StreamingTokenText(token_map, as_json=json_text)
+        self._text: Final = _StructuredText(token_map) if json_text else StreamingTokenText(token_map)
 
     def append(self, piece: str) -> str:
         if self._document is None:
@@ -186,3 +227,18 @@ async def restored_messages_stream(
                 yield state.frame(frame)
     finally:
         token_maps.drop()
+
+
+def client_messages_stream(stream: AsyncGenerator[str, None], request_data: Mapping[str, object]) -> AsyncGenerator[str, None]:
+    token_maps: Final = token_maps_of(request_data.get("litellm_logging_obj"))
+    return restored_messages_stream(stream, token_maps, request_data) if token_maps.restores_reply() else stream
+
+
+def _rejects_tools(data: Mapping[str, object]) -> bool:
+    if data.get("mcp_servers") or data.get("functions") or data.get("function_call"):
+        return True
+    tools: Final = (as_str_mapping(tool) or {} for tool in as_object_list(data.get("tools")) or ())
+    return any(tool.get("type") not in (None, "custom") or "input_schema" not in tool for tool in tools)
+
+
+MESSAGES_TOKEN_MAP_ROUTE: Final = NativeTokenMapRoute("anthropic_messages", restored_messages_reply, _rejects_tools)

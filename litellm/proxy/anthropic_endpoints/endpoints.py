@@ -25,6 +25,7 @@ from litellm.llms.anthropic.messages.context_management import (
     AnthropicContextManagementError,
 )
 from litellm.llms.anthropic.messages.native.mcp_gateway_calls import with_request_gateway_calls_replayed
+from litellm.proxy.anthropic_endpoints.token_map import MESSAGES_TOKEN_MAP_ROUTE
 from litellm.proxy._types import *
 from litellm.proxy.anthropic_endpoints.answered_status import with_answered_status
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -195,7 +196,11 @@ async def anthropic_response(
     )
 
     data: Final = dict(with_request_gateway_calls_replayed(await read_request_body(request=request)))
-    base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data, route_type="anthropic_messages")
+    base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(
+        data=data,
+        route_type="anthropic_messages",
+        native_token_map_route=MESSAGES_TOKEN_MAP_ROUTE if user_api_key_dict.request_route == "/v1/messages" else None,
+    )
     try:
         result: Final = await base_llm_response_processor.base_process_llm_request(
             request=request,

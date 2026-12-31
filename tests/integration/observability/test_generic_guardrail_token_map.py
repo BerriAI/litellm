@@ -700,7 +700,7 @@ def _messages(
 ) -> Message:
     messages: Final[tuple[MessageParam, ...]] = ({"role": "user", "content": f"Look up {email} for {NAME} ({marker})"},)
     tools: Final[tuple[ToolParam, ...]] = (
-        {"name": "lookup_profile", "input_schema": {"type": "object", "properties": {"who": {"type": "array"}}}},
+        {"type": "custom", "name": "lookup_profile", "input_schema": {"type": "object", "properties": {"who": {"type": "array"}}}},
     )
     extra: Final = {"guardrails": list(guardrails)}
     with Anthropic(
