@@ -5051,6 +5051,7 @@ class LlmProviders(str, Enum):
     GALADRIEL = "galadriel"
     NEBIUS = "nebius"
     INFINITY = "infinity"
+    TEXTMINE = "textmine"
     DEEPGRAM = "deepgram"
     ELEVENLABS = "elevenlabs"
     GRADIUM = "gradium"
