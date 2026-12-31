@@ -3995,6 +3995,58 @@ async def test_managed_vector_store_create_answers_503_when_the_database_drops_a
     assert database_name not in raised.value.message
 
 
+@pytest.mark.asyncio
+async def test_managed_vector_store_create_with_a_body_model_creates_a_store_on_each_target(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    from fastapi import Response
+    from litellm_enterprise.proxy.hooks.managed_vector_stores import _PROXY_LiteLLMManagedVectorStores
+
+    from litellm import Router
+    from litellm.proxy.vector_store_endpoints.endpoints import vector_store_create
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/vector_stores").mock(
+        side_effect=lambda request: httpx.Response(
+            200,
+            json={
+                "id": f"vs_{request.headers['authorization'].removeprefix('Bearer test-key-')}",
+                "object": "vector_store",
+                "created_at": 0,
+            },
+        )
+    )
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_managedvectorstoretable.create = AsyncMock()
+    managed: Final = _PROXY_LiteLLMManagedVectorStores(
+        internal_usage_cache=MagicMock(async_set_cache=AsyncMock()), prisma_client=prisma_client
+    )
+    llm_router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": "openai/text-embedding-3-small", "api_key": f"test-key-{name}"},
+            }
+            for name in ("embed-a", "embed-b")
+        ]
+    )
+    _install_managed_vector_stores(monkeypatch, managed, llm_router)
+
+    response: Final = await vector_store_create(
+        request=_vector_store_create_request(
+            {"name": "docs", "model": "embed-a", "target_model_names": "embed-a,embed-b"}
+        ),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+    )
+
+    assert sorted(call.request.headers["authorization"] for call in upstream.calls) == [
+        "Bearer test-key-embed-a",
+        "Bearer test-key-embed-b",
+    ]
+    assert response["object"] == "vector_store"
+
+
 class _RecordingSuccessLogger(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
@@ -4046,7 +4098,9 @@ async def test_managed_vector_store_create_logs_each_model_under_its_own_deploym
     _install_managed_vector_stores(monkeypatch, managed, llm_router)
 
     await vector_store_create(
-        request=_vector_store_create_request({"name": "docs", "target_model_names": "embed-a,embed-b"}),
+        request=_vector_store_create_request(
+            {"name": "docs", "target_model_names": "embed-a,embed-b", "metadata": {"project": "search"}}
+        ),
         fastapi_response=Response(),
         user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
     )

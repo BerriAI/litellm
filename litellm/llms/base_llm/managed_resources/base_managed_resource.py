@@ -55,6 +55,13 @@ def _own_metadata_buckets(request_data: Mapping[str, object]) -> Mapping[str, ob
     }
 
 
+def _per_model_request(request_data: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        **{field: value for field, value in request_data.items() if field != "model"},
+        **_own_metadata_buckets(request_data),
+    }
+
+
 @runtime_checkable
 class _HasIdentifier(Protocol):
     id: str
@@ -402,7 +409,7 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
             individual_response = await self.create_resource_for_model(
                 llm_router=llm_router,
                 model=model,
-                request_data={**request_data, **_own_metadata_buckets(request_data)},
+                request_data=dict(_per_model_request(request_data)),
                 litellm_parent_otel_span=litellm_parent_otel_span,
             )
             responses.append(individual_response)
