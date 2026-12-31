@@ -911,6 +911,7 @@ CHAT_RESPONSE_FORMATS: Final[tuple[dict[str, JsonValue], ...]] = (
             "strict": True,
         },
     },
+    {"type": "json_schema", "json_schema": {"schema": WEATHER_SCHEMA, "strict": True}},
 )
 
 
@@ -959,9 +960,37 @@ async def test_openai_format_count_sends_every_response_format_field_chat_comple
     assert isinstance(counted_text, dict)
     counted_format: Final = counted_text["format"]
     assert isinstance(counted_format, dict)
-    expected: Final = {"type": sent_format["type"], **sent_format.get("json_schema", {})}
 
-    assert {field: counted_format.get(field) for field in expected} == expected
+    assert counted_format == {"type": sent_format["type"], **sent_format.get("json_schema", {})}
+
+
+@pytest.mark.asyncio
+async def test_openai_format_count_sends_the_schema_for_a_bridged_chat_with_a_legacy_function_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_format: Final[dict[str, JsonValue]] = {
+        "type": "json_schema",
+        "json_schema": {"name": "weather", "schema": WEATHER_SCHEMA, "strict": True},
+    }
+    with respx.mock:
+        route: Final = respx.post(COUNT_URL).mock(return_value=httpx.Response(200, json={"input_tokens": 10}))
+        await OpenAITokenCounter().count_tokens(
+            model_to_use="gpt-6.2-sol",
+            messages=[
+                {"role": "user", "content": "Weather in Paris?"},
+                {"role": "function", "name": "get_weather", "content": "cloudy"},
+            ],
+            contents=None,
+            deployment=_chat_deployment({}, {"mode": "responses"}),
+            request_model="openai/gpt-6.2-sol",
+            messages_format="openai",
+            chat_params={"response_format": response_format},
+        )
+
+    assert json.loads(route.calls.last.request.content).get("text") == {
+        "format": {"type": "json_schema", "name": "weather", "schema": WEATHER_SCHEMA, "strict": True}
+    }
 
 
 @pytest.mark.asyncio

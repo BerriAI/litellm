@@ -312,12 +312,9 @@ def _chat_response_text(
     json_schema: Final = as_str_mapping(sent_format.get("json_schema", {}))
     if sent_format.get("type") != "json_schema" or json_schema is None:
         return None
-    bridged: Final = LiteLLMResponsesTransformationHandler().transform_response_format_to_text_format(response_format)
-    bridged_format: Final = None if bridged is None else bridged.get("format")
-    description: Final = json_schema.get("description")
-    if bridged_format is None or not sent_on_chat_completions or not isinstance(description, str):
-        return bridged
-    return {"format": {**bridged_format, "description": description}}
+    if sent_on_chat_completions:
+        return {"format": {**json_schema, "type": "json_schema"}}
+    return LiteLLMResponsesTransformationHandler().transform_response_format_to_text_format(response_format)
 
 
 def _lenient_chat_request_parts(
