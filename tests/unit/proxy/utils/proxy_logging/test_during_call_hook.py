@@ -156,7 +156,7 @@ class _ConcurrentRouterStandIn(CustomGuardrail):
 
 
 def _route_text(item: object) -> str:
-    return str(item.get("content")) if isinstance(item, dict) else str(item)
+    return str(item.get("content", item.get("text"))) if isinstance(item, dict) else str(item)
 
 
 class _FieldReadingModerator(CustomGuardrail):
@@ -326,6 +326,10 @@ async def test_keys_the_live_request_gains_or_changes_while_during_call_guardrai
         pytest.param("aresponses", "input", "hi", id="responses-string-input"),
         pytest.param("atext_completion", "prompt", "hi", id="text-completion-string-prompt"),
         pytest.param("aresponses", "input", {"role": "user", "content": "hi"}, id="responses-object-input"),
+        pytest.param("acreate_interaction", "input", "hi", id="interaction-string-input"),
+        pytest.param("acreate_interaction", "input", [{"role": "user", "content": "hi"}], id="interaction-turns"),
+        pytest.param("acreate_interaction", "input", [{"type": "text", "text": "hi"}], id="interaction-content-parts"),
+        pytest.param("acreate_interaction", "input", {"type": "text", "text": "hi"}, id="interaction-single-content"),
     ],
 )
 async def test_a_moderator_reading_the_route_text_blocks_a_keyword_in_the_client_system_prompt(

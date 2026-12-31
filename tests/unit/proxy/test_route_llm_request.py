@@ -1654,6 +1654,11 @@ def test_create_interaction_accepts_input_or_a_continuation_token(data: dict[str
             {"litellm_system_prompt": [{"type": "text", "text": "Answer in French."}]},
             "/responses: Invalid type for 'litellm_system_prompt': expected a string, but got an array instead.",
         ),
+        (
+            "acreate_interaction",
+            {"litellm_system_prompt": [{"type": "text", "text": "Answer in French."}]},
+            "/interactions: Invalid type for 'litellm_system_prompt': expected a string, but got an array instead.",
+        ),
     ],
 )
 def test_wrong_typed_conversation_field_is_a_400_naming_it(
@@ -1687,6 +1692,7 @@ def test_wrong_typed_conversation_field_is_a_400_naming_it(
         ("atext_completion", {"litellm_system_prompt": None}),
         ("aresponses", {"litellm_system_prompt": "Answer in French."}),
         ("aresponses", {"litellm_system_prompt": None}),
+        ("acreate_interaction", {"input": "hi", "litellm_system_prompt": "Answer in French."}),
     ],
 )
 def test_well_typed_or_unchecked_body_passes_the_type_check(route_type: str, data: dict[str, object]) -> None:

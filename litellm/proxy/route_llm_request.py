@@ -558,6 +558,7 @@ BODY_PARAM_SHAPES_BY_ROUTE: Final[Mapping[str, Mapping[str, BodyParamShape]]] = 
         "anthropic_messages": MappingProxyType({"messages": _REQUIRED_ARRAY}),
         "aresponses": MappingProxyType({"input": _RESPONSES_INPUT, "litellm_system_prompt": _STRING}),
         "atext_completion": MappingProxyType({"litellm_system_prompt": _STRING}),
+        "acreate_interaction": MappingProxyType({"litellm_system_prompt": _STRING}),
     }
 )
 
