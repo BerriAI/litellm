@@ -3002,6 +3002,8 @@ async def test_azure_and_chatgpt_responses_api_web_search_makes_no_unbilled_last
 
 
 BEDROCK_MANTLE_RESPONSES_URL: Final = "https://bedrock-mantle.us-east-1.api.aws/openai/v1/responses"
+BEDROCK_MANTLE_CHAT_URL: Final = "https://bedrock-mantle.us-east-1.api.aws/v1/chat/completions"
+BEDROCK_MANTLE_OPENAI_CHAT_URL: Final = "https://bedrock-mantle.us-east-1.api.aws/openai/v1/chat/completions"
 
 
 @pytest.mark.asyncio
@@ -3011,7 +3013,13 @@ BEDROCK_MANTLE_RESPONSES_URL: Final = "https://bedrock-mantle.us-east-1.api.aws/
     [{}, {"model_info": {"mode": "chat"}}],
     ids=["served on responses", "pinned to mode chat"],
 )
-async def test_bedrock_mantle_gpt_5_web_search_options_turn_stops_at_the_agentic_loop_cap(
+@pytest.mark.parametrize(
+    "search_request",
+    [{"web_search_options": {}}, {"tools": [{"type": "web_search"}]}],
+    ids=["web_search_options", "web_search tool"],
+)
+async def test_bedrock_mantle_gpt_5_search_turn_answers_after_the_agentic_loop_cap(
+    search_request: dict[str, object],
     deployment_model_info: dict[str, object],
     stream: bool,
     monkeypatch: pytest.MonkeyPatch,
@@ -3020,24 +3028,60 @@ async def test_bedrock_mantle_gpt_5_web_search_options_turn_stops_at_the_agentic
 ):
     monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["bedrock_mantle"])])
     litellm.in_memory_llm_clients_cache.flush_cache()
-    respx_mock.post(BEDROCK_MANTLE_RESPONSES_URL).mock(
+    responses_route: Final = respx_mock.post(BEDROCK_MANTLE_RESPONSES_URL).mock(
         side_effect=_responses_reply_asking_for_another_search_until_enough_results
     )
+    chat_route: Final = respx_mock.post(BEDROCK_MANTLE_OPENAI_CHAT_URL).mock(
+        side_effect=_openai_reply_asking_for_another_search_until_enough_results
+    )
 
-    await _answer_text(
+    answer: Final = await _answer_text(
         await litellm.acompletion(
             model="bedrock_mantle/openai.gpt-5.6-sol",
             messages=[{"role": "user", "content": "Who won the last World Cup?"}],
-            web_search_options={},
             max_agentic_loops=1,
             api_key="mantle-test-key",
             aws_region_name="us-east-1",
             stream=stream,
+            **search_request,
             **deployment_model_info,
         )
     )
 
     assert perplexity_search.call_count == 1
+    assert responses_route.call_count + chat_route.call_count == _model_calls_in_a_turn_that_reaches_the_cap(1)
+    assert answer == WORLD_CUP_ANSWER
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streamed", "streamed"])
+async def test_bedrock_mantle_chat_model_search_turn_answers_after_the_agentic_loop_cap(
+    stream: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    perplexity_search: respx.Route,
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["bedrock_mantle"])])
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    chat_route: Final = respx_mock.post(BEDROCK_MANTLE_CHAT_URL).mock(
+        side_effect=_openai_reply_asking_for_another_search_until_enough_results
+    )
+
+    answer: Final = await _answer_text(
+        await litellm.acompletion(
+            model="bedrock_mantle/openai.gpt-oss-120b",
+            messages=[{"role": "user", "content": "Who won the last World Cup?"}],
+            tools=[{"type": "web_search"}],
+            max_agentic_loops=1,
+            api_key="mantle-test-key",
+            aws_region_name="us-east-1",
+            stream=stream,
+        )
+    )
+
+    assert perplexity_search.call_count == 1
+    assert chat_route.call_count == _model_calls_in_a_turn_that_reaches_the_cap(1)
+    assert answer == WORLD_CUP_ANSWER
 
 
 def _tool_names(tools: Sequence[Mapping[str, object]]) -> list[object]:
