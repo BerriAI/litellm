@@ -76,6 +76,7 @@ SEARCH_TURNS: Final = (
 WEB_SEARCHING: Final = MessagesClient(server_tools=(WEB_SEARCH_TOOL,))
 SAFEGUARDED: Final = MessagesClient(extra_body=MappingProxyType({"safeguards": [{"type": "dangerous_tool_use"}]}))
 SAFEGUARD_CLASSIFIER_MODEL: Final = "gemini-3.8-flash"
+AFFINITY_TURNS: Final = (SUITE_TURNS[0], SUITE_TURNS[2], SUITE_TURNS[1], SUITE_TURNS[3])
 TWIN_JOINS_AT: Final = 1
 TURNS_ON_THE_ORIGIN: Final = 3
 AFFINITY_GROUP: Final = "e2e-model-launch-affinity"
@@ -166,8 +167,10 @@ def _after_the_origin_goes(
 ) -> Transcript:
     """Turn 1 runs on the launch deployment alone. Before turn 2 a second deployment of the same model joins the group,
     so a request that sends encrypted reasoning back stays on the deployment that wrote it only if the router pins it,
-    while a request with no reasoning in its history has nothing to pin and may go to either. Before turn 4 a
-    deployment on another provider joins and both leave, so no one left can decrypt the reasoning in the history.
+    while a request with no reasoning in its history has nothing to pin and may go to either. Turn 2 is the suite's
+    turn with no tool call, moved up because a model often writes no reasoning on a tool turn, so turn 3's requests
+    send reasoning back while both deployments share the group. Before turn 4 a deployment on another provider joins
+    and both leave, so no one left can decrypt the reasoning in the history.
 
     The stack turns affinity on for this one group (`router_settings.model_group_affinity_config`), so no other test's
     routing changes, and the group's tests run one after another in this file. A delete that fails before turn 4 fails
@@ -192,7 +195,7 @@ def _after_the_origin_goes(
 
     try:
         transcript: Final = Launch(sdk, resources.key(), AFFINITY_GROUP).hold(
-            leg, SUITE_TURNS, Stock.uniform(), before_turn=change_the_group
+            leg, AFFINITY_TURNS, Stock.uniform(), before_turn=change_the_group
         )
     finally:
         for deployment_id in _left_in_the_group(origin_id, twin_id, successor_id, removed):
