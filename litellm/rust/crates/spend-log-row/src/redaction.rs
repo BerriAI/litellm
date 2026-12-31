@@ -396,13 +396,13 @@ fn request_field_redactions(params: &Value, call_type: &Value) -> Vec<(&'static 
         .filter(|field| is_set(params, field))
         .map(|field| (field, redaction_marker()))
         .collect();
-    if let resumption @ Value::Dict(_) = get_or_none(params, "resumption") {
-        if is_set(resumption, "token") {
-            redactions.push((
-                "resumption",
-                edit_dict(resumption, |_, copy| copy.set("token", redaction_marker())),
-            ));
-        }
+    if let resumption @ Value::Dict(_) = get_or_none(params, "resumption")
+        && is_set(resumption, "token")
+    {
+        redactions.push((
+            "resumption",
+            edit_dict(resumption, |_, copy| copy.set("token", redaction_marker())),
+        ));
     }
     for field in NESTED_REQUEST_FIELDS {
         if let nested @ Value::Dict(_) = get_or_none(params, field) {
