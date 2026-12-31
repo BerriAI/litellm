@@ -4154,7 +4154,7 @@ from collections.abc import AsyncIterator, Iterator
 
 
 class CustomStreamingDecoder:
-    async def aiter_bytes(
+    def aiter_bytes(
         self, iterator: AsyncIterator[bytes]
     ) -> AsyncIterator[GenericStreamingChunk | StreamingChatCompletionChunk | None]:
         raise NotImplementedError

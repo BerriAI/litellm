@@ -951,11 +951,13 @@ class CustomStreamWrapper:
         reference count then, since the logging object no longer keeps it.
         Waiting for the cyclic collector instead can close the connection
         inside httpcore's pool lock while a later sync call holds it, which
-        deadlocks that call. When the stream sits in a reference cycle, the
-        collector still finalizes it, so the close then runs on a worker thread
-        instead of the thread the collector interrupted. close() runs in a copy
-        of the current context, so its unguarded correlation restore cannot
-        overwrite a newer call's ids.
+        deadlocks that call. When the wrapper sits in a reference cycle, the
+        collector still finalizes it, so this close then runs on a worker thread
+        instead of the thread the collector interrupted. That only covers a
+        stream nothing has read yet: a started provider stream in the same
+        cycle runs its own finalizer on the collecting thread. close() runs in
+        a copy of the current context, so its unguarded correlation restore
+        cannot overwrite a newer call's ids.
 
         The correlation-context cleanup only meaningfully applies to streams created by wrapper_async(): it
         leaves contextvars "open" across the caller's iteration, so if the
@@ -990,14 +992,7 @@ class CustomStreamWrapper:
         if getattr(self, "_closed", True) or getattr(self, "completion_stream", None) is None:
             return False
         logging_obj: Final[LiteLLMLoggingObject | None] = getattr(self, "logging_obj", None)
-        if logging_obj is None:
-            return False
-        litellm_params: Final = require_attributes(
-            _DECODED_JSON.validate_python(logging_obj.model_call_details.get("litellm_params", {})),
-            _ParamsLookupLike,
-            "get",
-        )
-        return logging_obj.is_sync_litellm_request(litellm_params)
+        return logging_obj is not None and logging_obj.is_sync_call()
 
     def close(self) -> None:
         stream_to_close: Final = cast(object, self.completion_stream)  # cast-ok: completion_stream is untyped

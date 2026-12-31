@@ -3022,7 +3022,7 @@ class Logging(LiteLLMLoggingBaseClass):
             verbose_logger.exception("LiteLLM.LoggingError: [Non-Blocking] Exception occurred while logging %s", e)
 
     def _retained_original_response(self, original_response: object) -> object:
-        if self._is_sync_call() and isinstance(original_response, Iterator):
+        if self.is_sync_call() and isinstance(original_response, Iterator):
             return _STREAM_STARTED_ORIGINAL_RESPONSE
         if isinstance(original_response, dict):
             return (
@@ -3032,7 +3032,7 @@ class Logging(LiteLLMLoggingBaseClass):
             )
         return original_response
 
-    def _is_sync_call(self) -> bool:
+    def is_sync_call(self) -> bool:
         litellm_params: Final[object] = self.model_call_details.get("litellm_params") or {}
         if not callable(getattr(litellm_params, "get", None)):
             return True
