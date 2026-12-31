@@ -50,6 +50,7 @@ _REDACTED_SECRET: Final = b"[REDACTED]"
 _DECODED_JSON: Final = TypeAdapter(object)
 _CREATE_TRANSPORTS: Final = frozenset({"webrtc", "sip"})
 _DO_NOT_RETRY_HEADERS: Final = MappingProxyType({SHOULD_RETRY_HEADER: "false"})
+_PROVIDER_RETRY_HEADERS: Final = (SHOULD_RETRY_HEADER, "retry-after")
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,8 +339,12 @@ def _provider_answer(
         content=_without_secret(response.content, _trunk_password(sent_body)),
         status_code=response.status_code,
         media_type=_provider_content_type(response.headers, "application/json"),
-        headers=None if headers is None else dict(headers),
+        headers={**_provider_retry_headers(response.headers), **(headers or {})},
     )
+
+
+def _provider_retry_headers(upstream: httpx.Headers) -> Mapping[str, str]:
+    return {name: upstream[name] for name in _PROVIDER_RETRY_HEADERS if name in upstream}
 
 
 async def _routing_data(request: Request, user_api_key_dict: UserAPIKeyAuth, model: str) -> Mapping[str, object]:

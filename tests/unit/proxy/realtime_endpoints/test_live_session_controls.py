@@ -6,6 +6,7 @@ from typing import Final
 import httpx
 import pytest
 import respx
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from starlette.testclient import WebSocketTestSession
 from starlette.requests import ClientDisconnect
@@ -449,9 +450,15 @@ def test_a_raw_id_opens_no_socket_to_the_provider(
     assert connector.urls == []
 
 
+@pytest.mark.parametrize("include_litellm_headers", [True, False])
 def test_an_accepted_call_hands_back_a_token_only_the_accepting_key_can_use(
-    client_for: _ClientFor, started_sidebands: list[_LiveSession], respx_mock: respx.MockRouter
+    client_for: _ClientFor,
+    started_sidebands: list[_LiveSession],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    include_litellm_headers: bool,
 ) -> None:
+    monkeypatch.setattr(litellm, "include_litellm_headers", include_litellm_headers)
     respx_mock.post(f"{_UPSTREAM}/live_inbound/accept").mock(return_value=httpx.Response(200))
     hangup: Final = respx_mock.post(f"{_UPSTREAM}/live_inbound/hangup").mock(return_value=httpx.Response(200))
     respx_mock.get(f"{_UPSTREAM}/live_inbound/content").mock(
@@ -1094,6 +1101,7 @@ def test_a_fork_is_ended_when_the_provider_reports_a_delegation_the_caller_may_n
 
     assert (response.status_code == 201) is forked, response.text
     assert forked or "This session delegates to gpt-delegated" in response.text
+    assert forked or response.headers["x-should-retry"] == "false", "an SDK retry would create another fork"
     assert connector.urls == ["wss://api.openai.com/v1/live/sessions/live_forked/attach"]
     assert (connector.upstream.sent == ['{"type": "session.close"}']) is not forked
     assert not hangup.called
@@ -1134,6 +1142,27 @@ def test_a_fork_whose_session_the_proxy_cannot_read_is_ended(
     assert response.status_code == 503, response.text
     assert response.headers["x-should-retry"] == "false", "an SDK retry would create another fork"
     assert hangup.called
+    assert started_sidebands == [_LiveSession(session_id="live_forked", model="live-group", deployment_id="deployment-1")]
+
+
+def test_a_fork_whose_delegation_check_fails_on_the_server_is_closed_and_refused_without_a_retry(
+    client_for: _ClientFor, monkeypatch: pytest.MonkeyPatch, started_sidebands: list[_LiveSession]
+) -> None:
+    async def _team_policy_unavailable(*_args: object) -> None:
+        raise HTTPException(status_code=503, detail="Team policy is unavailable")
+
+    monkeypatch.setattr(live_session_controls, "authorize_reported_delegation", _team_policy_unavailable)
+    connector: Final = _relay_through(monkeypatch, (_STARTED, _SESSION_CLOSED), speaks_first=True)
+    token: Final = _session_token(_SESSION, _OWNER, stored=True)
+
+    with respx.mock(assert_all_called=False) as provider:
+        provider.post(f"{_UPSTREAM}/live_upstream/fork").mock(return_value=httpx.Response(201, json=_FORKED_ANSWER))
+        response: Final = client_for(_OWNER).post(f"/v1/live/sessions/{token}/fork", json=_FORK_BODY)
+
+    assert response.status_code == 503, response.text
+    assert "Team policy is unavailable" in response.text
+    assert response.headers["x-should-retry"] == "false", "an SDK retry would create another fork"
+    assert connector.upstream.sent == ['{"type": "session.close"}']
     assert started_sidebands == [_LiveSession(session_id="live_forked", model="live-group", deployment_id="deployment-1")]
 
 

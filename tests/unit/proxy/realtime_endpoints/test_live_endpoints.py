@@ -369,6 +369,22 @@ def test_a_sip_call_that_cannot_be_hung_up_returns_its_token_in_the_503(
     )
 
 
+def test_a_provider_error_keeps_the_providers_retry_headers(
+    live_client: TestClient, respx_mock: respx.MockRouter
+) -> None:
+    respx_mock.post("https://api.openai.com/v1/live/sessions").mock(
+        return_value=httpx.Response(
+            503, json={"error": {"message": "busy"}}, headers={"x-should-retry": "false", "retry-after": "7"}
+        )
+    )
+
+    response: Final = live_client.post("/v1/live/sessions", json=_SIP_BODY)
+
+    assert response.status_code == 503, response.text
+    assert response.headers["x-should-retry"] == "false", "a client behind another proxy would retry the create"
+    assert response.headers["retry-after"] == "7"
+
+
 @pytest.mark.parametrize("upstream_status", [400, 500])
 def test_the_trunk_password_reaches_the_provider_and_no_log_or_error_body(
     live_client: TestClient,

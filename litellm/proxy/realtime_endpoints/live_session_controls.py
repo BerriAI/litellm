@@ -58,6 +58,7 @@ from litellm.proxy.route_priority import yields_to_configured_pass_through
 from litellm.realtime_api import main as realtime_main
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.realtime import (
+    LIVE_SESSION_ID_HEADER,
     LiveSessionAcceptRequest,
     LiveSessionForkRequest,
     LiveSessionForkResponse,
@@ -84,7 +85,6 @@ _INBOUND_GRANT_NEEDED: Final = (
 )
 _INBOUND_NEEDS_ONE_DEPLOYMENT: Final = "An inbound call needs a model group with exactly one OpenAI or Azure deployment"
 _INBOUND_MODEL_QUERY: Final = "The model group whose one deployment received the inbound call"
-LIVE_SESSION_ID_HEADER: Final = "x-litellm-live-session-id"
 LIVE_SESSION_ID_FIELD: Final = "litellm_session_id"
 _INVALID_FORK_START: Final = (
     "First message must be a session.start JSON object whose session.model, if set, is the source session's model"
@@ -318,13 +318,34 @@ async def _refuse_a_fork_beyond_its_delegation(
                 caller,
                 hang_up=lambda: _hung_up(deployment.upstream, forked_id),
             )
-    except (ProxyException, HTTPException):
-        raise
+    except (ProxyException, HTTPException) as refused:
+        raise _not_to_be_retried(refused) from refused
     except Exception as unreadable:  # noqa: BLE001  # no sideband on the fork, so it is ended by hangup and refused
         await _hung_up(deployment.upstream, forked_id)
         raise HTTPException(
             status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE, detail=_FORK_UNREADABLE, headers=_DO_NOT_RETRY_HEADERS
         ) from unreadable
+
+
+def _not_to_be_retried(refused: ProxyException | HTTPException) -> ProxyException | HTTPException:
+    match refused:
+        case HTTPException():
+            return HTTPException(
+                status_code=refused.status_code,
+                detail=refused.detail,
+                headers={**(refused.headers or {}), **_DO_NOT_RETRY_HEADERS},
+            )
+        case ProxyException():
+            return ProxyException(
+                message=refused.message,
+                type=refused.type,
+                param=refused.param,
+                code=refused.code,
+                headers={**refused.headers, **_DO_NOT_RETRY_HEADERS},
+                openai_code=None if refused.openai_code is None else str(refused.openai_code),
+                provider_specific_fields=refused.provider_specific_fields,
+                keep_status=True,
+            )
 
 
 async def _admitted_or_closed(

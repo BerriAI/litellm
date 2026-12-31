@@ -1,5 +1,5 @@
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 from pydantic import ConfigDict, Field
 from typing_extensions import NotRequired, ReadOnly, TypedDict
@@ -13,6 +13,9 @@ from .llms.openai import (
 )
 
 ALL_DELTA_TYPES = Literal["text", "audio"]
+
+
+LIVE_SESSION_ID_HEADER: Final = "x-litellm-live-session-id"
 
 
 class RealtimeResponseTransformInput(TypedDict):
