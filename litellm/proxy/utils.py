@@ -429,6 +429,7 @@ from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
 )
+from litellm.router_api import RoutingContext
 from litellm.router_attempt import for_requested_model
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.integrations.slack_alerting import DEFAULT_ALERT_TYPES
@@ -2677,16 +2678,25 @@ def _is_custom_input_hook(callback: object) -> bool:
     )
 
 
-def _deployment_guardrails(deployment: Mapping[str, object]) -> tuple[object, ...]:
-    guardrails: Final = _as_str_mapping(deployment.get("litellm_params")).get("guardrails")
+def _guardrails_in(litellm_params: Mapping[str, object]) -> tuple[object, ...]:
+    guardrails: Final = litellm_params.get("guardrails")
     if isinstance(guardrails, str):
         return (guardrails,)
     return tuple(as_object_list(guardrails) or ())
 
 
+def _deployment_guardrails(deployment: Mapping[str, object]) -> tuple[object, ...]:
+    return _guardrails_in(_as_str_mapping(deployment.get("litellm_params")))
+
+
 def _model_level_guardrails(llm_router: Router | None) -> tuple[object, ...]:
-    deployments: Final = (llm_router.registry().deployments() if llm_router is not None else None) or ()
-    return tuple(chain.from_iterable(_deployment_guardrails(deployment) for deployment in deployments))
+    if llm_router is None:
+        return ()
+    deployments: Final = llm_router.registry().deployments() or ()
+    return (
+        *chain.from_iterable(_deployment_guardrails(deployment) for deployment in deployments),
+        *_guardrails_in(RoutingContext(llm_router).default_litellm_params()),
+    )
 
 
 def _overrides_hook(callback: object, hook_name: str) -> bool:
@@ -4330,7 +4340,8 @@ class ProxyLogging:
         """
         Whether a guardrail or hook may read this request's content before the provider call, on the model it names
         or on any model a fallback, alias, or auto router can send it to. A model-level input guardrail anywhere on
-        the proxy counts, since any of those hops can reach it, and so does a moderation callback, which reads every
+        the proxy counts, since any of those hops can reach it, as does one in the router's default_litellm_params,
+        which the router adds to every call, and so does a moderation callback, which reads every
         request's messages during the call, and a pre-call, during-call, or pre-deployment-call hook that does not
         ship with LiteLLM, since what it reads is its own.
         """

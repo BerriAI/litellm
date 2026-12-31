@@ -21398,6 +21398,7 @@ async def _outbound_messages(
     body: Mapping[str, object],
     callbacks: Sequence[object] | None = None,
     fallback_guardrails: Sequence[str] = (),
+    router_default_guardrails: Sequence[str] = (),
 ) -> tuple[str, str]:
     from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
 
@@ -21430,6 +21431,7 @@ async def _outbound_messages(
             },
         ],
         num_retries=0,
+        default_litellm_params={"guardrails": list(router_default_guardrails)} if router_default_guardrails else None,
     )
     with respx.mock(assert_all_called=True) as respx_mock:
         primary: Final = respx_mock.post(f"{_PROMPT_TEXT_PRIMARY_API_BASE}/chat/completions").mock(
@@ -21549,6 +21551,24 @@ async def test_a_request_that_can_fall_back_to_a_model_with_its_own_guardrail_dr
         body=_CLIENT_CONTINUE_BODY,
         callbacks=[_input_guardrail(default_on=False)],
         fallback_guardrails=("input-filter",),
+    )
+
+    assert "zebracorn" not in primary
+    assert "zebracorn" not in fallback
+    assert "deployment continue" in fallback
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_the_router_adds_to_every_call_drops_the_callers_continue_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary, fallback = await _outbound_messages(
+        monkeypatch,
+        guarded=False,
+        caller=ProxyUserAPIKeyAuth(api_key="hashed-key"),
+        body=_CLIENT_CONTINUE_BODY,
+        callbacks=[_input_guardrail(default_on=False)],
+        router_default_guardrails=("input-filter",),
     )
 
     assert "zebracorn" not in primary
