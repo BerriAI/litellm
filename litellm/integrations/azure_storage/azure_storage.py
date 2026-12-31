@@ -238,10 +238,6 @@ def _storage_is_failing(results: Sequence[AzureStorageLogQueueItem | None]) -> b
     return len(last) == _MAX_FAILED_UPLOADS_IN_A_ROW and None not in last
 
 
-def _retry_time(log: AzureStorageLogQueueItem) -> float:
-    return log.retry_at
-
-
 def _queued_log(kwargs: Mapping[str, object], payload: StandardLoggingPayload) -> AzureStorageLogQueueItem:
     payload_id: Final = payload.get("id")
     event_key: Final = payload_id and logged_event_key(kwargs, payload_id)
@@ -584,7 +580,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         async with self._retry_lock:
             now: Final = self._clock()
             results: Final[list[AzureStorageLogQueueItem | None]] = []  # mutable-ok: uploads run one at a time
-            for item in sorted((held for held in self._held if held.retry_at <= now), key=_retry_time):
+            for item in tuple(held for held in self._held if held.retry_at <= now):
                 if _storage_is_failing(results):
                     break
                 if any(held is item for held in self._held):
@@ -957,8 +953,9 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         # expire old clients to recover from connection issues
         expired: Final = self._service_client_timeout and self._service_client_timeout <= self._clock()
         if expired and self._service_client and len(self._files_being_written) < 2:
-            await self._service_client.close()
+            old_client: Final = self._service_client
             self._service_client = None
+            await old_client.close()
         if not self._service_client:
             service_client: Final = self._new_service_client()
             self._service_client = service_client

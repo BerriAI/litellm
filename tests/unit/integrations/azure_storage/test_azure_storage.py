@@ -1203,8 +1203,12 @@ async def test_log_whose_upload_fails_stays_queued_and_is_uploaded_by_the_next_f
         if logger.azure_storage_account_key
         else (["chatcmpl-1.json"], ["chatcmpl-2", "chatcmpl-3"])
     )
-    assert _file_names(store.created) == ["chatcmpl-1.json", "chatcmpl-2.json", "chatcmpl-3.json", "chatcmpl-2.json"]
-    assert json.loads(store.files[store.created[-1]])["id"] == "chatcmpl-2"
+    assert sorted(_file_names(store.created)) == ["chatcmpl-1.json", *["chatcmpl-2.json"] * 2, "chatcmpl-3.json"]
+    assert [json.loads(content)["id"] for _, content in sorted(store.files.items())] == [
+        "chatcmpl-1",
+        "chatcmpl-2",
+        "chatcmpl-3",
+    ]
     assert _waiting(logger) == []
 
 
@@ -2868,6 +2872,8 @@ class _AgingDataLake:
         self.clients: Final[list[_AgingClient]] = []
         self.append_started: Final = asyncio.Event()
         self.append_released: Final = asyncio.Event()
+        self.close_started: Final = asyncio.Event()
+        self.close_held: Final = asyncio.Lock()
 
     def __call__(self, **_: object) -> "_AgingClient":
         client: Final = _AgingClient(self)
@@ -2889,6 +2895,9 @@ class _AgingClient:
 
     async def close(self) -> None:
         self.closed = True
+        self.lake.close_started.set()
+        async with self.lake.close_held:
+            return
 
 
 class _AgingFile:
@@ -2984,6 +2993,32 @@ async def test_a_retry_once_the_client_is_an_hour_old_leaves_the_flush_upload_in
     assert _file_names(sorted(lake.files)) == ["chatcmpl-flushed.json", "chatcmpl-held.json", "chatcmpl-later.json"]
     assert logger._held == []
     assert (clients_while_two_uploads_ran, [client.closed for client in lake.clients]) == (1, [True, False])
+
+
+@pytest.mark.asyncio
+async def test_a_retry_that_starts_while_the_hour_old_client_is_closing_uploads_through_the_new_one(
+    mock_env_vars, monkeypatch
+):
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "dGVzdC1rZXk=")
+    lake: Final = _AgingDataLake()
+    lake.append_released.set()
+    clock: Final = _MovableClock()
+
+    with patch.dict(sys.modules, {"azure.storage.filedatalake.aio": SimpleNamespace(DataLakeServiceClient=lake)}):
+        logger: Final = AzureBlobStorageLogger(clock=clock)
+        await _log_and_flush(logger, _chat_events("chatcmpl-first"))
+        logger.log_queue.clear()
+        logger._hold(_queued_log(*_chat_events("chatcmpl-held")[0]), tried=False)
+        clock.now += _DEFAULT_TTL_FOR_HTTPX_CLIENTS + 1
+        async with lake.close_held:
+            upload: Final = asyncio.create_task(_log_and_flush(logger, _chat_events("chatcmpl-flushed")))
+            await asyncio.wait_for(lake.close_started.wait(), timeout=5)
+            await asyncio.wait_for(logger.retry_held_logs(), timeout=5)
+        await asyncio.wait_for(upload, timeout=5)
+
+    assert _file_names(sorted(lake.files)) == ["chatcmpl-first.json", "chatcmpl-flushed.json", "chatcmpl-held.json"]
+    assert logger._held == []
 
 
 @pytest.mark.asyncio
