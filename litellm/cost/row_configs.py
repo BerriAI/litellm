@@ -72,7 +72,17 @@ ROW_CONFIG_TYPES: Final[Mapping[str, RowConfigType]] = MappingProxyType(
             ),
         ),
         "gemini_realtime_model_config": RowConfigType(
-            GeminiRealtimeModelCostMapConfig, MappingProxyType(_prefixed("gemini", "audio_only_live", "native_audio"))
+            GeminiRealtimeModelCostMapConfig,
+            MappingProxyType(
+                _prefixed(
+                    "gemini",
+                    "audio_only_live",
+                    "compression_default_trigger_tokens",
+                    "compression_max_trigger_tokens",
+                    "compression_min_trigger_tokens",
+                    "native_audio",
+                )
+            ),
         ),
         "openai_chat_model_config": RowConfigType(OpenAIChatModelCostMapConfig),
         "anthropic_provider_config": RowConfigType(

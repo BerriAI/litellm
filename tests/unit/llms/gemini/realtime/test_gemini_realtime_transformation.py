@@ -4114,17 +4114,6 @@ def test_session_update_without_context_window_compression_leaves_it_out_of_the_
             "session.context_window_compression.trigger_tokens",
         ),
         ({"context_window_compression": {"trigger_tokens": -5.0}}, "session.context_window_compression.trigger_tokens"),
-        # Live API triggerTokens runs from 5,000 to 128,000, per
-        # https://firebase.google.com/docs/ai-logic/live-api/sessions (read 2026-12-30)
-        ({"context_window_compression": {"trigger_tokens": 4999}}, "session.context_window_compression.trigger_tokens"),
-        (
-            {"context_window_compression": {"trigger_tokens": 128001}},
-            "session.context_window_compression.trigger_tokens",
-        ),
-        (
-            {"context_window_compression": {"sliding_window": {"target_tokens": 3000}}},
-            "session.context_window_compression.sliding_window.target_tokens",
-        ),
         (
             {"context_window_compression": {"trigger_tokens": "9" * 20}},
             "session.context_window_compression.trigger_tokens",
@@ -4161,6 +4150,11 @@ def test_session_update_with_a_malformed_context_window_compression_is_rejected(
         {"trigger_tokens": 128000},
         {"trigger_tokens": 5000.0},
         {"trigger_tokens": 5000, "sliding_window": {"target_tokens": 0}},
+        {"trigger_tokens": 1},
+        {"trigger_tokens": 4999},
+        {"trigger_tokens": 2**63 - 1},
+        {"trigger_tokens": "9223372036854775807"},
+        {"sliding_window": {"target_tokens": 40000}},
     ],
 )
 def test_session_update_with_a_well_formed_context_window_compression_is_not_rejected(
@@ -4223,8 +4217,8 @@ def test_session_update_forwards_the_token_counts_google_accepts(
 @pytest.mark.parametrize(
     ("compression", "expected"),
     [
-        ({"trigger_tokens": 0, "sliding_window": {"target_tokens": 512}}, {"slidingWindow": {}}),
-        ({"sliding_window": {"target_tokens": 512}}, {"slidingWindow": {}}),
+        ({"trigger_tokens": 0, "sliding_window": {"target_tokens": 512}}, {"slidingWindow": {"targetTokens": 512}}),
+        ({"sliding_window": {"target_tokens": 512}}, {"slidingWindow": {"targetTokens": 512}}),
         ({"trigger_tokens": 25600, "sliding_window": []}, {"triggerTokens": 25600, "slidingWindow": {}}),
         ({"sliding_window": {"target_tokens": True}}, {"slidingWindow": {}}),
         ({"window": {}, "trigger_tokens": 25600}, {"triggerTokens": 25600, "slidingWindow": {}}),
@@ -4246,6 +4240,113 @@ def test_drop_params_leaves_a_non_object_compression_out_of_the_setup() -> None:
     session: Final = {"context_window_compression": "on"}
 
     assert "contextWindowCompression" not in _setup_for(session, GeminiRealtimeConfig(drop_params=True))
+
+
+@pytest.mark.parametrize(
+    "compression",
+    [
+        {"trigger_tokens": 2000},
+        {"trigger_tokens": 131072, "sliding_window": {"target_tokens": 65536}},
+        {"sliding_window": {"target_tokens": 40000}},
+    ],
+)
+def test_a_model_with_no_compression_limits_in_the_cost_map_forwards_counts_a_narrower_model_refuses(
+    compression: Mapping[str, object],
+) -> None:
+    session: Final = {"context_window_compression": compression}
+    forwarded: Final = _setup_for(session)["contextWindowCompression"]
+
+    assert GeminiRealtimeConfig().setup_session_update_rejection(_NATIVE_AUDIO_MODEL, session, setup_sent=False) is None
+    assert forwarded == _setup_for(session, GeminiRealtimeConfig(drop_params=True))["contextWindowCompression"]
+    assert forwarded != {"slidingWindow": {}}
+
+
+_LIMITED_COMPRESSION_MODEL: Final = "gemini-live-limited-compression-test"
+
+
+@pytest.fixture
+def limited_compression_model(monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        _LIMITED_COMPRESSION_MODEL,
+        {
+            "mode": "realtime",
+            "gemini_compression_min_trigger_tokens": 5000,
+            "gemini_compression_max_trigger_tokens": 128000,
+            "gemini_compression_default_trigger_tokens": 32000,
+        },
+    )
+    return _LIMITED_COMPRESSION_MODEL
+
+
+@pytest.mark.parametrize(
+    ("compression", "param"),
+    [
+        ({"trigger_tokens": 4999}, "session.context_window_compression.trigger_tokens"),
+        ({"trigger_tokens": 128001}, "session.context_window_compression.trigger_tokens"),
+        ({"trigger_tokens": "0128001"}, "session.context_window_compression.trigger_tokens"),
+        (
+            {"sliding_window": {"target_tokens": 32001}},
+            "session.context_window_compression.sliding_window.target_tokens",
+        ),
+        (
+            {"trigger_tokens": 6000, "sliding_window": {"target_tokens": 7000}},
+            "session.context_window_compression.sliding_window.target_tokens",
+        ),
+    ],
+)
+def test_a_model_whose_cost_map_row_limits_compression_refuses_counts_outside_the_limits(
+    limited_compression_model: str, compression: Mapping[str, object], param: str
+) -> None:
+    rejection: Final = GeminiRealtimeConfig().setup_session_update_rejection(
+        limited_compression_model, {"context_window_compression": compression}, setup_sent=False
+    )
+
+    assert rejection is not None
+    assert (rejection.code, rejection.param) == ("invalid_value", param)
+
+
+@pytest.mark.parametrize(
+    "compression",
+    [
+        {"trigger_tokens": 5000},
+        {"trigger_tokens": 128000, "sliding_window": {"target_tokens": 128000}},
+        {"sliding_window": {"target_tokens": 32000}},
+    ],
+)
+def test_a_model_whose_cost_map_row_limits_compression_accepts_counts_inside_the_limits(
+    limited_compression_model: str, compression: Mapping[str, object]
+) -> None:
+    session: Final = {"context_window_compression": compression}
+
+    rejection: Final = GeminiRealtimeConfig().setup_session_update_rejection(
+        limited_compression_model, session, setup_sent=False
+    )
+
+    assert rejection is None
+
+
+@pytest.mark.parametrize(
+    ("compression", "expected"),
+    [
+        (
+            {"trigger_tokens": 4999, "sliding_window": {"target_tokens": 12800}},
+            {"slidingWindow": {"targetTokens": 12800}},
+        ),
+        ({"trigger_tokens": 4999, "sliding_window": {"target_tokens": 40000}}, {"slidingWindow": {}}),
+        ({"trigger_tokens": 128001}, {"slidingWindow": {}}),
+    ],
+)
+def test_drop_params_drops_only_the_counts_outside_a_models_compression_limits(
+    limited_compression_model: str, compression: Mapping[str, object], expected: dict[str, object]
+) -> None:
+    messages: Final = GeminiRealtimeConfig(drop_params=True).transform_realtime_request(
+        json.dumps({"type": "session.update", "session": {"context_window_compression": compression}}),
+        limited_compression_model,
+        session_configuration_request=None,
+    )
+
+    assert json.loads(messages[0])["setup"]["contextWindowCompression"] == expected
 
 
 def _without_event_id(events: Sequence[OpenAIRealtimeEvents]) -> list[dict[str, object]]:

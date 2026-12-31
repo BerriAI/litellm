@@ -12,6 +12,7 @@ Validates:
 import asyncio
 import base64
 import json
+from pathlib import Path
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
@@ -1077,6 +1078,53 @@ def test_vertex_session_update_forwards_context_window_compression() -> None:
         "triggerTokens": 25600,
         "slidingWindow": {"targetTokens": 12800},
     }
+
+
+_SHIPPED_COST_MAP: Final = Path(litellm.__file__).parent / "model_prices_and_context_window_backup.json"
+_NATIVE_AUDIO_GA_MODEL: Final = "gemini-live-2.5-flash-native-audio"
+
+
+@pytest.fixture
+def shipped_native_audio_row(monkeypatch: pytest.MonkeyPatch) -> str:
+    rows: Final = json.loads(_SHIPPED_COST_MAP.read_text())
+    monkeypatch.setitem(litellm.model_cost, _NATIVE_AUDIO_GA_MODEL, rows[_NATIVE_AUDIO_GA_MODEL])
+    return _NATIVE_AUDIO_GA_MODEL
+
+
+@pytest.mark.parametrize(
+    ("compression", "param"),
+    [
+        # Vertex closes this model's session with 1007 "Context window trigger tokens must be within
+        # [5000, 128000]" and caps a target sent alone at its 32,000 default trigger (live check, 2026-12-30)
+        ({"trigger_tokens": 4999}, "session.context_window_compression.trigger_tokens"),
+        ({"trigger_tokens": 128001}, "session.context_window_compression.trigger_tokens"),
+        (
+            {"sliding_window": {"target_tokens": 40000}},
+            "session.context_window_compression.sliding_window.target_tokens",
+        ),
+    ],
+)
+def test_vertex_native_audio_refuses_the_compression_counts_vertex_closes_its_session_for(
+    shipped_native_audio_row: str, compression: dict[str, object], param: str
+) -> None:
+    rejection: Final = _vertex_config().setup_session_update_rejection(
+        shipped_native_audio_row, {"context_window_compression": compression}, setup_sent=False
+    )
+
+    assert rejection is not None
+    assert (rejection.code, rejection.param) == ("invalid_value", param)
+
+
+def test_a_vertex_live_model_without_compression_limits_forwards_a_trigger_below_5000() -> None:
+    model: Final = "gemini-live-model-with-no-cost-map-row"
+    session: Final = {"context_window_compression": {"trigger_tokens": 2000}}
+
+    messages: Final = _vertex_config().transform_realtime_request(
+        json.dumps({"type": "session.update", "session": session}), model, session_configuration_request=None
+    )
+
+    assert _vertex_config().setup_session_update_rejection(model, session, setup_sent=False) is None
+    assert json.loads(messages[0])["setup"]["contextWindowCompression"] == {"triggerTokens": 2000, "slidingWindow": {}}
 
 
 class _LiveTranslateGenerationConfig(TypedDict):

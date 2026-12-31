@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt
 
 from litellm.cost.model_config.base import ChatModelCostMapConfig
 from litellm.cost.price_fields import Price
@@ -49,4 +49,7 @@ class GeminiRealtimeModelCostMapConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     audio_only_live: StrictBool | None = None
+    compression_default_trigger_tokens: StrictInt | None = None
+    compression_max_trigger_tokens: StrictInt | None = None
+    compression_min_trigger_tokens: StrictInt | None = None
     native_audio: StrictBool | None = None

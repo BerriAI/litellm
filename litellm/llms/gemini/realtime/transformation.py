@@ -7,6 +7,7 @@ import math
 import re
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal, cast
@@ -235,9 +236,7 @@ _SLIDING_WINDOW_KEYS: Final = ("sliding_window", "slidingWindow")
 _TARGET_TOKENS_KEYS: Final = ("target_tokens", "targetTokens")
 _COMPRESSION_KEYS: Final = frozenset((*_TRIGGER_TOKENS_KEYS, *_SLIDING_WINDOW_KEYS))
 _TOKEN_COUNT: Final = re.compile(r"[0-9]+")
-_MAX_TOKEN_COUNT: Final = 128_000
-_MAX_TOKEN_COUNT_DIGITS: Final = len(str(_MAX_TOKEN_COUNT))
-_MIN_TRIGGER_TOKENS: Final = 5000
+_INT64_MAX: Final = 2**63 - 1
 _MIN_TARGET_TOKENS: Final = 0
 _DURATION_SECONDS: Final = re.compile(r"([0-9]+(?:\.[0-9]+)?)s")
 _LITELLM_EVENTS_KEY: Final = "litellm_events"
@@ -259,6 +258,13 @@ class _ContextWindowCompressionSetup(TypedDict, total=False):
     contextWindowCompression: ReadOnly[_ContextWindowCompression]
 
 
+@dataclass(frozen=True, slots=True)
+class _CompressionLimits:
+    min_trigger: int = 1
+    max_trigger: int = _INT64_MAX
+    default_trigger: int | None = None
+
+
 def _present_key(settings: Mapping[str, object], keys: tuple[str, str]) -> str | None:
     return next((key for key in reversed(tuple(settings)) if key in keys), None)
 
@@ -268,18 +274,32 @@ def _present_value(settings: Mapping[str, object], keys: tuple[str, str]) -> obj
     return None if key is None else settings[key]
 
 
-def _token_count(value: object, minimum: int) -> int | str | None:
+def _token_count(value: object, minimum: int, maximum: int) -> int | str | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, float):
-        return int(value) if value.is_integer() and minimum <= value <= _MAX_TOKEN_COUNT else None
+        return int(value) if value.is_integer() and minimum <= value <= maximum else None
     if isinstance(value, int):
-        return value if minimum <= value <= _MAX_TOKEN_COUNT else None
+        return value if minimum <= value <= maximum else None
     if not isinstance(value, str) or not _TOKEN_COUNT.fullmatch(value):
         return None
     digits: Final = value.lstrip("0") or "0"
-    in_range: Final = len(digits) <= _MAX_TOKEN_COUNT_DIGITS and minimum <= int(digits) <= _MAX_TOKEN_COUNT
+    in_range: Final = len(digits) <= len(str(maximum)) and minimum <= int(digits) <= maximum
     return value if in_range else None
+
+
+def _cost_map_count(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _requested_trigger(settings: Mapping[str, object], limits: _CompressionLimits) -> int | str | None:
+    return _token_count(_present_value(settings, _TRIGGER_TOKENS_KEYS), limits.min_trigger, limits.max_trigger)
+
+
+def _count_expectation(minimum: int, maximum: int) -> str:
+    if maximum < _INT64_MAX:
+        return f"a whole token count from {minimum} to {maximum}"
+    return "a whole token count" if minimum == 0 else f"a whole token count of at least {minimum}"
 
 
 def _token_number(count: int | str) -> int:
@@ -287,12 +307,12 @@ def _token_number(count: int | str) -> int:
 
 
 def _malformed_token_count(
-    path: str, settings: Mapping[str, object], keys: tuple[str, str], minimum: int
+    path: str, settings: Mapping[str, object], keys: tuple[str, str], minimum: int, maximum: int
 ) -> tuple[str, str] | None:
     key: Final = _present_key(settings, keys)
-    if key is None or settings[key] is None or _token_count(settings[key], minimum) is not None:
+    if key is None or settings[key] is None or _token_count(settings[key], minimum, maximum) is not None:
         return None
-    return f"{path}.{key}", f"a whole token count from {minimum} to {_MAX_TOKEN_COUNT}"
+    return f"{path}.{key}", _count_expectation(minimum, maximum)
 
 
 def _malformed_sliding_window(path: str, value: object) -> tuple[str, str] | None:
@@ -302,36 +322,37 @@ def _malformed_sliding_window(path: str, value: object) -> tuple[str, str] | Non
     unknown_key: Final = next((key for key in window if key not in _TARGET_TOKENS_KEYS), None)
     if unknown_key is not None:
         return path, f"only target_tokens, not '{unknown_key}'"
-    return _malformed_token_count(path, window, _TARGET_TOKENS_KEYS, _MIN_TARGET_TOKENS)
+    return _malformed_token_count(path, window, _TARGET_TOKENS_KEYS, _MIN_TARGET_TOKENS, _INT64_MAX)
 
 
 def _requested_target(settings: Mapping[str, object]) -> int | str | None:
     window: Final = as_str_mapping(_present_value(settings, _SLIDING_WINDOW_KEYS)) or {}
-    return _token_count(_present_value(window, _TARGET_TOKENS_KEYS), _MIN_TARGET_TOKENS)
+    return _token_count(_present_value(window, _TARGET_TOKENS_KEYS), _MIN_TARGET_TOKENS, _INT64_MAX)
 
 
-def _target_above_trigger(target: int | str | None, trigger: int | str | None) -> bool:
-    return target is not None and trigger is not None and _token_number(target) > _token_number(trigger)
+def _kept_target(target: int | str | None, trigger: int | str | None, limits: _CompressionLimits) -> bool:
+    cap: Final = limits.default_trigger if trigger is None else _token_number(trigger)
+    return target is not None and (cap is None or _token_number(target) <= cap)
 
 
-def _kept_target(target: int | str | None, trigger: int | str | None) -> bool:
-    return target is not None and trigger is not None and not _target_above_trigger(target, trigger)
-
-
-def _malformed_target(path: str, settings: Mapping[str, object]) -> tuple[str, str] | None:
+def _malformed_target(path: str, settings: Mapping[str, object], limits: _CompressionLimits) -> tuple[str, str] | None:
     target: Final = _requested_target(settings)
-    trigger: Final = _token_count(_present_value(settings, _TRIGGER_TOKENS_KEYS), _MIN_TRIGGER_TOKENS)
-    if target is None or _kept_target(target, trigger):
+    trigger: Final = _requested_trigger(settings, limits)
+    if target is None or _kept_target(target, trigger, limits):
         return None
     window_key: Final = _present_key(settings, _SLIDING_WINDOW_KEYS)
     target_key: Final = _present_key(
         as_str_mapping(_present_value(settings, _SLIDING_WINDOW_KEYS)) or {}, _TARGET_TOKENS_KEYS
     )
-    expected: Final = "a count no larger than trigger_tokens" if trigger is not None else "trigger_tokens beside it"
+    expected: Final = (
+        "a count no larger than trigger_tokens"
+        if trigger is not None
+        else f"trigger_tokens beside it, or a count no larger than {limits.default_trigger}, this model's default"
+    )
     return f"{path}.{window_key}.{target_key}", expected
 
 
-def _malformed_compression_param(path: str, value: object) -> tuple[str, str] | None:
+def _malformed_compression_param(path: str, value: object, limits: _CompressionLimits) -> tuple[str, str] | None:
     settings: Final = as_str_mapping(value)
     if settings is None:
         return path, "an object"
@@ -341,22 +362,24 @@ def _malformed_compression_param(path: str, value: object) -> tuple[str, str] | 
     window_key: Final = _present_key(settings, _SLIDING_WINDOW_KEYS)
     window_value: Final = None if window_key is None else settings[window_key]
     return (
-        _malformed_token_count(path, settings, _TRIGGER_TOKENS_KEYS, _MIN_TRIGGER_TOKENS)
+        _malformed_token_count(path, settings, _TRIGGER_TOKENS_KEYS, limits.min_trigger, limits.max_trigger)
         or (None if window_value is None else _malformed_sliding_window(f"{path}.{window_key}", window_value))
-        or _malformed_target(path, settings)
+        or _malformed_target(path, settings, limits)
     )
 
 
-def _context_window_compression_setup(session: Mapping[str, object]) -> _ContextWindowCompressionSetup:
+def _context_window_compression_setup(
+    session: Mapping[str, object], limits: _CompressionLimits
+) -> _ContextWindowCompressionSetup:
     settings: Final = as_str_mapping(_present_value(session, _COMPRESSION_SESSION_KEYS))
     if settings is None:
         empty: Final[_ContextWindowCompressionSetup] = {}
         return empty
-    trigger: Final = _token_count(_present_value(settings, _TRIGGER_TOKENS_KEYS), _MIN_TRIGGER_TOKENS)
+    trigger: Final = _requested_trigger(settings, limits)
     target: Final = _requested_target(settings)
     trigger_part: Final[_ContextWindowCompression] = {"triggerTokens": trigger} if trigger is not None else {}
     window: Final[_SlidingWindow] = (
-        {"targetTokens": target} if target is not None and _kept_target(target, trigger) else {}
+        {"targetTokens": target} if target is not None and _kept_target(target, trigger, limits) else {}
     )
     setup: Final[_ContextWindowCompressionSetup] = {
         "contextWindowCompression": {**trigger_part, "slidingWindow": window}
@@ -838,7 +861,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             },
             **({"generationConfig": generation_config} if generation_config else {}),
             **({"avatarConfig": dict(avatar_config)} if avatar_config else {}),
-            **_context_window_compression_setup(session_params),
+            **_context_window_compression_setup(session_params, self._compression_limits(model)),
         }
 
     @staticmethod
@@ -957,6 +980,18 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         return MappingProxyType({name: value for name, value in fields if value is not None})
 
     @classmethod
+    def _compression_limits(cls, model: str) -> _CompressionLimits:
+        entry: Final = cls._model_cost_entry(model)
+        any_model: Final = _CompressionLimits()
+        min_trigger: Final = _cost_map_count(entry.get("gemini_compression_min_trigger_tokens"))
+        max_trigger: Final = _cost_map_count(entry.get("gemini_compression_max_trigger_tokens"))
+        return _CompressionLimits(
+            min_trigger=any_model.min_trigger if min_trigger is None else min_trigger,
+            max_trigger=any_model.max_trigger if max_trigger is None else max_trigger,
+            default_trigger=_cost_map_count(entry.get("gemini_compression_default_trigger_tokens")),
+        )
+
+    @classmethod
     def _is_audio_only_live_model(cls, model: str) -> bool:
         entry: Final = cls._model_cost_entry(model)
         return bool(entry.get("gemini_native_audio") or entry.get("gemini_audio_only_live"))
@@ -1045,7 +1080,7 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         return (
             self._avatar_rejection(session)
             or self._translation_rejection(session)
-            or self._compression_rejection(held_session or session)
+            or self._compression_rejection(model, held_session or session)
             or self._litellm_events_rejection(session)
             or self._modality_rejection(model, session)
             or self._voice_rejection(model, session)
@@ -1065,11 +1100,15 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
             param=param,
         )
 
-    @staticmethod
-    def _compression_rejection(session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
+    @classmethod
+    def _compression_rejection(cls, model: str, session: Mapping[str, object]) -> RealtimeSessionUpdateRejection | None:
         key: Final = _present_key(session, _COMPRESSION_SESSION_KEYS)
         value: Final = None if key is None else session[key]
-        malformed: Final = None if value is None else _malformed_compression_param(f"session.{key}", value)
+        malformed: Final = (
+            None
+            if value is None
+            else _malformed_compression_param(f"session.{key}", value, cls._compression_limits(model))
+        )
         if malformed is None:
             return None
         param, expected = malformed
