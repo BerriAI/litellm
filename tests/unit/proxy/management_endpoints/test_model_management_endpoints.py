@@ -4287,6 +4287,39 @@ class TestTeamModelNamedLikeAProxyModel:
         assert "admin-tagged" in store.teams["team-dst"].models
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("arrives_by", ["rename", "move"])
+    async def test_a_team_model_that_arrives_beside_an_older_one_keeps_a_granted_name(self, arrives_by: str) -> None:
+        store: Final = _TeamModelStore(
+            {"team-t": ("global-untagged", "admin-tagged"), "team-other": ("global-untagged",)}
+        )
+        older: Final = await _create_team_model(store, "team-t", "admin-tagged")
+        store.rows = tuple(
+            row.model_copy(
+                update={
+                    "model_info": {k: v for k, v in row.model_info.items() if k != "team_model_added_public_name"}
+                }
+            )
+            for row in store.rows
+        )
+        arriving: Final = (
+            await _create_team_model(store, "team-t", "own-name")
+            if arrives_by == "rename"
+            else await _create_team_model(store, "team-other", "admin-tagged")
+        )
+
+        await _patch_team_model(
+            store,
+            arriving,
+            updateDeployment(model_name="admin-tagged", model_info=ModelInfo(team_id="team-t"))
+            if arrives_by == "rename"
+            else updateDeployment(model_info=ModelInfo(team_id="team-t")),
+        )
+        await _clean_up_after(store, store.delete(older))
+        await _clean_up_after(store, store.delete(arriving))
+
+        assert "admin-tagged" in store.teams["team-t"].models
+
+    @pytest.mark.asyncio
     async def test_a_stored_record_that_is_not_a_boolean_reads_as_none(self) -> None:
         store: Final = _TeamModelStore({"team-t": ("global-untagged",)})
         model_id: Final = await _create_team_model(store, "team-t", "admin-tagged")

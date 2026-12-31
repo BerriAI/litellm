@@ -445,6 +445,9 @@ def _proxy_model_table(prisma_client: PrismaClient) -> _ProxyModelTable:
     return ModelRepository(prisma_client).table
 
 
+_ADDED_PUBLIC_NAME_RECORD: Final = "team_model_added_public_name"
+
+
 def _writer_proxy_model_table(prisma_client: PrismaClient) -> _ProxyModelTable:
     return ModelRepository(WriterPinnedClient(prisma_client.db)).table
 
@@ -1769,7 +1772,8 @@ def update_db_model(
     # and cache read/write costs) so this path cannot be used to null out privileged
     # model_info fields like team_id or access groups. SPECIAL_MODEL_INFO_PARAMS are
     # mirrored between litellm_params and model_info by Deployment.__init__, so the
-    # clear propagates to both blobs.
+    # clear propagates to both blobs. The team model's added-name record is cleared the
+    # same way, since its caller always sets it, a None meaning the record is unknown.
     if updated_patch.litellm_params:
         for field in updated_patch.litellm_params.model_fields_set:
             if getattr(updated_patch.litellm_params, field) is None and field in NULL_CLEARABLE_LITELLM_PARAMS:
@@ -1787,7 +1791,9 @@ def update_db_model(
     if updated_patch.model_info:
         for field in updated_patch.model_info.model_fields_set:
             if getattr(updated_patch.model_info, field) is not None or not (
-                field in SPECIAL_MODEL_INFO_PARAMS or is_server_derived_pricing_key(field)
+                field in SPECIAL_MODEL_INFO_PARAMS
+                or field == _ADDED_PUBLIC_NAME_RECORD
+                or is_server_derived_pricing_key(field)
             ):
                 continue
             merged_model_info.pop(field, None)
