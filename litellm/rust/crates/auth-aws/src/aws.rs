@@ -594,6 +594,20 @@ async fn build_provider(
     flow: AwsAuthFlow,
     loader: &NativeProviderLoader,
 ) -> Result<SharedCredentialsProvider, Error> {
+    if !matches!(
+        flow,
+        AwsAuthFlow::AssumeRole { .. } | AwsAuthFlow::WebIdentity { .. }
+    ) && let Some(tags) = resolved
+        .session_tags
+        .as_ref()
+        .filter(|tags| !tags.is_empty())
+    {
+        tracing::warn!(
+            "aws_session_tags {:?} are not applied: this deployment sets no aws_role_name, so no STS AssumeRole call \
+             carries them.",
+            tags.iter().map(|tag| tag.key.as_str()).collect::<Vec<_>>()
+        );
+    }
     match flow {
         AwsAuthFlow::SessionToken {
             access_key_id,
@@ -717,6 +731,12 @@ async fn build_provider(
                 .session_policy
                 .clone()
                 .or_else(|| resolved.session_policy.map(str::to_owned)),
+            unapplied_tag_keys: resolved
+                .session_tags
+                .into_iter()
+                .flatten()
+                .map(|tag| tag.key)
+                .collect(),
         })),
     }
 }
@@ -819,6 +839,7 @@ struct WebIdentityProvider {
     role: String,
     session_name: String,
     policy: Option<String>,
+    unapplied_tag_keys: Vec<String>,
 }
 
 impl WebIdentityProvider {
@@ -872,6 +893,16 @@ impl ProvideCredentials for WebIdentityProvider {
             let credentials = response.credentials().ok_or_else(|| {
                 CredentialsError::provider_error(Error::MissingWebIdentityCredentials)
             })?;
+            if !self.unapplied_tag_keys.is_empty() {
+                tracing::warn!(
+                    "aws_session_tags {:?} are not applied to role {}: STS AssumeRoleWithWebIdentity takes no Tags \
+                     parameter, so these credentials carry none of them. On this login AWS reads session tags only \
+                     from the web identity token's https://aws.amazon.com/tags claim, which the token issuer has to \
+                     set and the role's trust policy has to allow with sts:TagSession.",
+                    self.unapplied_tag_keys,
+                    self.role
+                );
+            }
             let expiration = SystemTime::try_from(*credentials.expiration())
                 .map_err(CredentialsError::provider_error)?;
             Ok(Credentials::new(
@@ -3071,6 +3102,156 @@ mod tests {
         assert_eq!(request.form["RoleSessionName"], "oidc-session");
         assert_eq!(request.form["DurationSeconds"], "3600");
         assert_eq!(request.form.get("Policy").map(String::as_str), policy);
+    }
+
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl litellm_tracing::Sink for Warnings {
+        fn is_enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
+            *metadata.level() == litellm_tracing::Level::WARN
+        }
+
+        fn emit(&self, record: &litellm_tracing::Record) {
+            self.0.lock().unwrap().push(record.message.clone());
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::tags(Some(vec![AwsSessionTag { key: "team".into(), value: "growth".into() }]), 1)]
+    #[case::no_tags(None, 0)]
+    #[case::empty_tags(Some(vec![]), 0)]
+    #[tokio::test]
+    async fn a_web_identity_login_warns_that_session_tags_are_not_sent(
+        #[case] aws_session_tags: Option<Vec<AwsSessionTag>>,
+        #[case] expected_warnings: usize,
+    ) {
+        let sts = Sts::default();
+        let warnings = Warnings::default();
+        let source = AwsCredentialSource::from_params(
+            &AwsParams {
+                aws_web_identity_token: Some("oidc/file/var/run/secrets/token".into()),
+                aws_role_name: Some(TARGET_ROLE.into()),
+                aws_session_name: Some("oidc-session".into()),
+                aws_session_tags,
+                ..AwsParams::default()
+            },
+            &no_env,
+        );
+
+        let credentials = litellm_tracing::Logger::new(warnings.clone())
+            .instrument(source.resolve(
+                &sts_service(&sts, Some(Arc::new(Tokens(Some("resolved.jwt.value"))))),
+                "us-east-1",
+                BEDROCK_SERVICE,
+                &no_env,
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(credentials.access_key_id(), "web-access");
+        let [request] = sts.sent().try_into().unwrap();
+        assert!(
+            request.form.keys().all(|key| !key.starts_with("Tags")),
+            "{:?}",
+            request.form
+        );
+        let logged = warnings.0.lock().unwrap().clone();
+        let unapplied: Vec<&String> = logged
+            .iter()
+            .filter(|line| line.contains("aws_session_tags"))
+            .collect();
+        assert_eq!(unapplied.len(), expected_warnings, "{logged:?}");
+        assert!(
+            unapplied
+                .iter()
+                .all(|line| line.contains(TARGET_ROLE) && line.contains("\"team\"")),
+            "{logged:?}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_web_identity_login_sts_refuses_logs_no_tag_warning() {
+        let sts = Sts {
+            unreachable: true,
+            ..Sts::default()
+        };
+        let warnings = Warnings::default();
+        let source = AwsCredentialSource::from_params(
+            &AwsParams {
+                aws_web_identity_token: Some("oidc/file/var/run/secrets/token".into()),
+                aws_role_name: Some(TARGET_ROLE.into()),
+                aws_session_name: Some("oidc-session".into()),
+                aws_session_tags: Some(vec![AwsSessionTag {
+                    key: "team".into(),
+                    value: "growth".into(),
+                }]),
+                ..AwsParams::default()
+            },
+            &no_env,
+        );
+
+        let result = litellm_tracing::Logger::new(warnings.clone())
+            .instrument(source.resolve(
+                &sts_service(&sts, Some(Arc::new(Tokens(Some("resolved.jwt.value"))))),
+                "us-east-1",
+                BEDROCK_SERVICE,
+                &no_env,
+            ))
+            .await;
+
+        assert!(result.is_err());
+        let logged = warnings.0.lock().unwrap().clone();
+        assert!(
+            logged.iter().all(|line| !line.contains("are not applied")),
+            "{logged:?}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::tags(Some(vec![AwsSessionTag { key: "team".into(), value: "growth".into() }]), 1)]
+    #[case::no_tags(None, 0)]
+    #[tokio::test]
+    async fn session_tags_without_a_role_warn_that_no_assume_role_carries_them(
+        #[case] aws_session_tags: Option<Vec<AwsSessionTag>>,
+        #[case] expected_warnings: usize,
+    ) {
+        let sts = Sts::default();
+        let warnings = Warnings::default();
+        let source = AwsCredentialSource::from_params(
+            &AwsParams {
+                aws_access_key_id: Some("static-access".into()),
+                aws_secret_access_key: Some("static-secret".into()),
+                aws_region_name: Some("us-east-1".into()),
+                aws_session_tags,
+                ..AwsParams::default()
+            },
+            &no_env,
+        );
+
+        let credentials = litellm_tracing::Logger::new(warnings.clone())
+            .instrument(source.resolve(
+                &sts_service(&sts, None),
+                "us-east-1",
+                BEDROCK_SERVICE,
+                &no_env,
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(credentials.access_key_id(), "static-access");
+        assert!(sts.sent().is_empty());
+        let logged = warnings.0.lock().unwrap().clone();
+        let unapplied: Vec<&String> = logged
+            .iter()
+            .filter(|line| line.contains("sets no aws_role_name"))
+            .collect();
+        assert_eq!(unapplied.len(), expected_warnings, "{logged:?}");
+        assert!(
+            unapplied.iter().all(|line| line.contains("\"team\"")),
+            "{logged:?}"
+        );
     }
 
     #[rstest::rstest]
