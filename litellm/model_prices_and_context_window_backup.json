@@ -99299,6 +99299,7 @@
         "mode": "chat",
         "output_cost_per_token": 2.5e-05,
         "source": "https://docs.perplexity.ai/docs/orchestrator/models",
+        "successor_model": "perplexity_orchestrator/anthropic/claude-opus-5-6",
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses",
@@ -99351,6 +99352,7 @@
         "mode": "chat",
         "output_cost_per_token": 1.5e-05,
         "source": "https://docs.perplexity.ai/docs/orchestrator/models",
+        "successor_model": "perplexity_orchestrator/anthropic/claude-sonnet-5-6",
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses",
