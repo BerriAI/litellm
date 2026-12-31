@@ -1724,6 +1724,14 @@ def get_last_user_message(messages: list[AllMessageValues]) -> str | None:
     return result if result else None
 
 
+def retrieval_query_index(messages: Sequence[object]) -> int | None:
+    """The last user message, or the last message that is not a tool result when there is no user message."""
+    roles: Final = tuple((as_str_mapping(message) or {}).get("role") for message in messages)
+    user_turns: Final = tuple(index for index, role in enumerate(roles) if role == "user")
+    other_turns: Final = tuple(index for index, role in enumerate(roles) if role not in ("tool", "function"))
+    return max(user_turns or other_turns, default=None)
+
+
 def set_last_user_message(messages: list[AllMessageValues], content: str) -> list[AllMessageValues]:
     """
     Set the last user message

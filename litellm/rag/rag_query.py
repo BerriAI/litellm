@@ -5,6 +5,7 @@ from typing import Final, Literal, Protocol, TypeVar
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.litellm_core_utils.core_helpers import require_attributes
+from litellm.litellm_core_utils.prompt_templates.common_utils import retrieval_query_index
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionUserMessage
 from litellm.types.rerank import RerankResponse
 from litellm.types.utils import ModelResponse
@@ -76,14 +77,15 @@ class RAGQuery:
         """
         Extract the query from the last user message.
         """
-        if not messages or len(messages) == 0:
+        query_index: Final = retrieval_query_index(messages)
+        if query_index is None:
             return None
 
-        last_message: Final = messages[-1]
-        if not isinstance(last_message, dict) or "content" not in last_message:
+        query_message: Final = messages[query_index]
+        if not isinstance(query_message, dict) or "content" not in query_message:
             return None
 
-        content: Final = last_message["content"]
+        content: Final = query_message["content"]
 
         if isinstance(content, str):
             return content

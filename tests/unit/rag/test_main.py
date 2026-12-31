@@ -442,6 +442,53 @@ async def test_aquery_forwards_filters_to_vector_store_search(
 
 
 @pytest.mark.asyncio
+async def test_aquery_keeps_a_tool_result_right_after_its_tool_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    question: Final = {"role": "user", "content": "weather in Paris, and our travel policy?"}
+    tool_call: Final = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}],
+    }
+    tool_result: Final = {"role": "tool", "tool_call_id": "call_1", "content": "18C sunny"}
+
+    with respx.mock(assert_all_called=True) as respx_mock:
+        search_route: Final = respx_mock.post("https://example.com/v1/vector_stores/vs_test_123/search").mock(
+            return_value=httpx.Response(
+                200, json={"object": "vector_store.search_results.page", "search_query": "q", "data": []}
+            )
+        )
+        chat_route: Final = respx_mock.post("https://example.com/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-test",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "gpt-4o-mini",
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": "answer"}, "finish_reason": "stop"}
+                    ],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                },
+            )
+        )
+        await litellm.aquery(
+            model="openai/gpt-4o-mini",
+            messages=[question, tool_call, tool_result],
+            retrieval_config={"vector_store_id": "vs_test_123", "custom_llm_provider": "openai"},
+            api_key="<API_KEY>",
+            api_base="https://example.com/v1",
+        )
+        search_body: Final = json.loads(search_route.calls.last.request.content)
+        chat_body: Final = json.loads(chat_route.calls.last.request.content)
+
+    assert search_body["query"] == question["content"]
+    assert [message["role"] for message in chat_body["messages"]] == ["user", "user", "assistant", "tool"]
+    assert chat_body["messages"][1]["content"] == question["content"]
+
+
+@pytest.mark.asyncio
 async def test_aquery_forwards_provider_retrieval_config_and_router_to_search():
     """
     Regression: provider-specific retrieval_config keys (aws_region_name,

@@ -6,6 +6,7 @@ from typing import Final, Literal, Protocol
 
 import pytest
 from fastapi import HTTPException
+from openai.types.chat import ChatCompletionMessage
 
 import litellm
 from litellm._logging import verbose_logger
@@ -145,10 +146,11 @@ async def _run_hook(
     vector_store_ids: list[str],
     logging_obj: FakeLoggingObj,
     request_params: Mapping[str, object] = MappingProxyType({}),
+    request_messages: Iterable[AllMessageValues] = ({"role": "user", "content": "what is litellm?"},),
 ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
     return await hook.async_get_chat_completion_prompt(
         model="chat-model",
-        messages=[{"role": "user", "content": "what is litellm?"}],
+        messages=list(request_messages),
         non_default_params={"vector_store_ids": vector_store_ids, **request_params},
         prompt_id=None,
         prompt_variables=None,
@@ -232,6 +234,70 @@ async def test_every_healthy_vector_store_contributes_its_own_context(registry_w
         "Context:\n\ncontext from vs-two\n\n",
         "what is litellm?",
     ]
+
+
+_SYSTEM: Final[AllMessageValues] = {"role": "system", "content": "be brief"}
+_QUESTION: Final[AllMessageValues] = {"role": "user", "content": "what is litellm?"}
+_TOOL_CALL: Final[AllMessageValues] = {
+    "role": "assistant",
+    "content": None,
+    "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}],
+}
+_TOOL_RESULT: Final[AllMessageValues] = {"role": "tool", "tool_call_id": "call_1", "content": "18C sunny"}
+_CONTEXT: Final[AllMessageValues] = {"role": "user", "content": "Context:\n\ncontext from vs-one\n\n"}
+_SDK_TOOL_CALL: Final = ChatCompletionMessage.model_validate(_TOOL_CALL)
+_PREFILL: Final[AllMessageValues] = {"role": "assistant", "content": "LiteLLM is"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sent", "expected"),
+    [
+        ((_QUESTION, _TOOL_CALL, _TOOL_RESULT), (_CONTEXT, _QUESTION, _TOOL_CALL, _TOOL_RESULT)),
+        (
+            (_SYSTEM, _QUESTION, _TOOL_CALL, _TOOL_RESULT, _TOOL_CALL, _TOOL_RESULT),
+            (_SYSTEM, _CONTEXT, _QUESTION, _TOOL_CALL, _TOOL_RESULT, _TOOL_CALL, _TOOL_RESULT),
+        ),
+        ((_QUESTION, _SDK_TOOL_CALL, _TOOL_RESULT), (_CONTEXT, _QUESTION, _SDK_TOOL_CALL, _TOOL_RESULT)),
+        ((_QUESTION, _PREFILL), (_CONTEXT, _QUESTION, _PREFILL)),
+        (
+            ({"role": "user", "content": "hi"}, _PREFILL, _QUESTION),
+            ({"role": "user", "content": "hi"}, _PREFILL, _CONTEXT, _QUESTION),
+        ),
+        (
+            ({"role": "system", "content": "what is litellm?"},),
+            (_CONTEXT, {"role": "system", "content": "what is litellm?"}),
+        ),
+        (
+            ({"role": "system", "content": "what is litellm?"}, _TOOL_RESULT),
+            (_CONTEXT, {"role": "system", "content": "what is litellm?"}, _TOOL_RESULT),
+        ),
+    ],
+    ids=[
+        "tool result",
+        "second tool round",
+        "tool call passed back as the openai sdk object",
+        "assistant prefill",
+        "new user turn",
+        "no user message",
+        "tool result without a user message",
+    ],
+)
+async def test_the_context_goes_right_before_the_question_it_was_searched_with(
+    registry_with: RegisterStores, sent: tuple[AllMessageValues, ...], expected: tuple[AllMessageValues, ...]
+) -> None:
+    registry_with("vs-one")
+    router: Final = RecordingRouter()
+
+    _, messages, _ = await _run_hook(
+        VectorStorePreCallHook(proxy_runtime=FakeProxyRuntime(router=router)),
+        ["vs-one"],
+        FakeLoggingObj({}),
+        request_messages=sent,
+    )
+
+    assert [call["query"] for call in router.calls] == ["what is litellm?"]
+    assert messages == list(expected)
 
 
 @pytest.mark.asyncio
