@@ -45,7 +45,7 @@ from litellm.proxy.guardrails.guardrail_hooks.presidio import (
     _SsePreface,
 )
 from litellm.proxy.guardrails.guardrail_initializers import initialize_presidio
-from litellm.proxy.policy_engine.pipeline_executor import UndeliverableStreamRewrite
+from litellm.proxy.policy_engine.pipeline_executor import PipelineExecutor, UndeliverableStreamRewrite
 from litellm.types.guardrails import Guardrail, GuardrailEventHooks, LitellmParams, Mode, PiiAction, PiiEntityType
 from litellm.types.llms.openai import (
     BaseLiteLLMOpenAIResponseObject,
@@ -61,6 +61,7 @@ from litellm.types.llms.openai import (
     ResponsesAPIStreamEvents,
 )
 from litellm.types.proxy.guardrails.guardrail_hooks.presidio import PresidioAnalyzeRequest, PresidioAnalyzeResponseItem
+from litellm.types.proxy.policy_engine.pipeline_types import PipelineStep
 from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
     Choices,
@@ -2817,8 +2818,13 @@ async def _post_call_through_each(
 
     if not callbacks:
         return response
-    checked: Final = await UnifiedLLMGuardrails().async_post_call_success_hook(
-        {"guardrail_to_apply": callbacks[0]}, UserAPIKeyAuth(api_key="test-key", request_route=route), response
+    data: Final = {"guardrail_to_apply": callbacks[0]}
+    checked: Final = (
+        await UnifiedLLMGuardrails().async_post_call_success_hook(
+            data, UserAPIKeyAuth(api_key="test-key", request_route=route), response
+        )
+        if callbacks[0].should_run_guardrail(data=data, event_type=GuardrailEventHooks.post_call)
+        else response
     )
     return await _post_call_through_each(callbacks[1:], route, checked)
 
@@ -2832,9 +2838,7 @@ async def _logged_through_each(callbacks: Sequence[OPTIONAL_PresidioPIIMasking],
     return await _logged_through_each(callbacks[1:], logged)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["post_call", ["pre_call", "post_call"]], ids=["post_call", "pre_and_post_call"])
-@pytest.mark.parametrize(
+_REPLIES_WITH_THINKING: Final = pytest.mark.parametrize(
     ("route", "reply", "thinking_of"),
     [
         ("/v1/messages", _messages_reply_with_thinking, _messages_reply_thinking),
@@ -2842,7 +2846,14 @@ async def _logged_through_each(callbacks: Sequence[OPTIONAL_PresidioPIIMasking],
     ],
     ids=["messages", "chat_completions"],
 )
-async def test_one_post_call_presidio_guardrail_sends_a_replys_thinking_to_the_analyzer_once(
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode", ["post_call", ["pre_call", "post_call"], "pre_call"], ids=["post_call", "pre_and_post_call", "pre_call"]
+)
+@_REPLIES_WITH_THINKING
+async def test_a_presidio_guardrail_that_checks_replies_sends_a_replys_thinking_to_the_analyzer_once(
     mode: str | list[str], route: str, reply: Callable[[str], object], thinking_of: Callable[[object], tuple[str, ...]]
 ) -> None:
     analyzed: Final[list[str]] = []  # mutable-ok: callee-filled text log
@@ -2851,6 +2862,64 @@ async def test_one_post_call_presidio_guardrail_sends_a_replys_thinking_to_the_a
 
     assert set(thinking_of(result)) == {"Restating it: <PHONE_NUMBER>."}
     assert len([text for text in analyzed if text.startswith("Restating it")]) == 1
+
+
+_PRESIDIO_STEP: Final = PipelineStep(guardrail="presidio-mask", on_pass="allow", on_fail="block", on_error="block")
+
+
+@pytest.mark.asyncio
+@_REPLIES_WITH_THINKING
+async def test_a_presidio_policy_pipeline_step_masks_a_replys_thinking(
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    reply: Callable[[str], object],
+    thinking_of: Callable[[object], tuple[str, ...]],
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    analyzed: Final[list[str]] = []  # mutable-ok: callee-filled text log
+    sent: Final = reply(_PHONE)
+    async with _initialized_presidio_guardrails("post_call", analyzed):
+        result: Final = await PipelineExecutor.execute_steps(
+            steps=[_PRESIDIO_STEP],
+            mode="post_call",
+            data={"model": "m", "response": sent},
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key", request_route=route),
+            call_type="acompletion",
+            policy_name="pii-policy",
+        )
+
+    assert result.terminal_action == "allow"
+    assert set(thinking_of((result.modified_data or {}).get("response", sent))) == {"Restating it: <PHONE_NUMBER>."}
+
+
+@pytest.mark.asyncio
+async def test_a_presidio_policy_pipeline_step_masks_streamed_v1_messages_thinking_and_keeps_its_signature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    upstream: Final = (
+        _message_start_sse(),
+        *_thinking_block_sse(0, f"Restating it: {_PHONE}.", signature="sig-a"),
+        *_text_block_sse(1, "Saved."),
+        _block_stop_sse(1),
+        *_MESSAGE_END_SSE,
+    )
+    chunks: Final[list[object]] = list(upstream)  # mutable-ok: the pipeline rewrites the buffered stream in place
+    analyzed: Final[list[str]] = []  # mutable-ok: callee-filled text log
+    async with _initialized_presidio_guardrails("post_call", analyzed):
+        result: Final = await PipelineExecutor.execute_steps(
+            steps=[_PRESIDIO_STEP],
+            mode="post_call",
+            data={"model": "m"},
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key", request_route="/v1/messages"),
+            call_type="anthropic_messages",
+            policy_name="pii-policy",
+            streaming_chunks=chunks,
+            endpoint_translation=AnthropicMessagesHandler(),
+        )
+
+    assert result.terminal_action == "allow"
+    assert chunks == _masked_phone(upstream)
 
 
 @pytest.mark.asyncio

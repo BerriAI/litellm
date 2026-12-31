@@ -858,7 +858,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         presidio_entities_deny_list: list[PiiEntityType | str] | None = None,
         presidio_analyze_chunk_size_bytes: int | None = None,
         mask_tool_calls: bool = False,
-        scans_reasoning: bool = True,
+        reasoning_checked_by: CustomGuardrail | None = None,
         _callback_role: Literal["scan", "restore"] | None = None,
         **kwargs,
     ):
@@ -875,7 +875,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         self.output_parse_pii = output_parse_pii or False
         self.apply_to_output = apply_to_output
         self.mask_tool_calls: Final = mask_tool_calls
-        self._scans_reasoning: Final = scans_reasoning
+        self._reasoning_checked_by: Final = reasoning_checked_by
         self._callback_role = _callback_role
 
         # When output_parse_pii or apply_to_output is enabled, the guardrail must
@@ -2613,7 +2613,11 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         }
 
     def scans_output_reasoning(self, request_data: Mapping[str, object]) -> bool:
-        return self._scans_reasoning and not self._restores_response_text(request_data)
+        if self._restores_response_text(request_data):
+            return False
+        return self._reasoning_checked_by is None or not self._reasoning_checked_by.should_run_guardrail(
+            data=request_data, event_type=GuardrailEventHooks.post_call
+        )
 
     def _restores_response_text(self, request_data: Mapping[str, object]) -> bool:
         return self._callback_role == "restore" or (
