@@ -176,7 +176,7 @@ def _strict_nested_schema(schema: object) -> object:
 
 
 def _ref_under_any_of(source: Mapping[str, object]) -> Mapping[str, object]:
-    if "$ref" not in source or "anyOf" in source:
+    if "$ref" not in source or any(key in source for key in _SUBSCHEMA_LIST_KEYWORDS):
         return source
     rest: Final = {key: value for key, value in source.items() if key != "$ref"}
     if all(key in _SUBSCHEMA_MAP_KEYWORDS for key in rest):

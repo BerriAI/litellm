@@ -379,6 +379,16 @@ class TestOutputConfigStructuredOutput:
             "title": "Root",
         }
 
+    @pytest.mark.parametrize("combiner", ["anyOf", "oneOf", "allOf"])
+    def test_chat_strict_schema_leaves_a_ref_next_to_a_combiner_as_sent(self, combiner: str):
+        """A second combiner next to the caller's own turns a schema Perplexity accepts into one it refuses."""
+        combined: Final = {"$ref": "#/$defs/Answer", combiner: [{"$ref": "#/$defs/Answer"}]}
+        schema: Final = {"type": "object", "properties": {"combined": combined}, "$defs": {"Answer": self._ANSWER}}
+        request: Final = _make_request(output_format={"type": "json_schema", "schema": schema})
+        chat, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
+
+        assert chat["response_format"]["json_schema"]["schema"]["properties"]["combined"] == combined
+
     def test_chat_strict_schema_moves_a_ref_with_a_description_under_any_of(self):
         """The Anthropic SDK sends a nested pydantic model with a field description as ``$ref`` plus ``description``,
         and OpenAI strict mode returns a 400 for any keyword next to ``$ref``."""
@@ -3507,7 +3517,10 @@ PYTHON_PAGE_OPEN: Final = {
                 }
             ],
         ),
-        ({**PYTHON_SEARCH_CALL, "status": "failed"}, {"type": "web_search_tool_result_error", "error_code": "unavailable"}),
+        (
+            {**PYTHON_SEARCH_CALL, "status": "failed"},
+            {"type": "web_search_tool_result_error", "error_code": "unavailable"},
+        ),
         (
             {**PYTHON_SEARCH_CALL, "status": "searching"},
             {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"},
