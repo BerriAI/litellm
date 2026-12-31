@@ -1544,6 +1544,33 @@ async def test_route_request_leaves_user_config_extra_body_alone_on_generate_con
     assert upstream.call_count == 1
 
 
+@pytest.mark.parametrize("where", ["request", "default-litellm-params", "deployment"])
+@pytest.mark.asyncio
+async def test_route_request_drops_user_config_extra_body_messages_under_best_effort(
+    monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    deployment_params: Final = {"best_effort": True} if where == "deployment" else {}
+    defaults: Final = {"default_litellm_params": {"best_effort": True}} if where == "default-litellm-params" else {}
+    data: Final = {
+        "model": "gpt-3.5-turbo",
+        "messages": list(_HELLO_MESSAGES),
+        **({"best_effort": True} if where == "request" else {}),
+        "user_config": {
+            "model_list": [_user_config_deployment(extra_body=_PINEAPPLE_BODY, **deployment_params)],
+            **defaults,
+        },
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(f"{_USER_CONFIG_BASE}/chat/completions").mock(
+            return_value=_chat_completion_response("gpt-3.5-turbo")
+        )
+        await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    assert json.loads(upstream.calls.last.request.content)["messages"] == list(_HELLO_MESSAGES)
+
+
 @pytest.mark.asyncio
 async def test_route_request_drops_user_config_extra_body_messages_under_drop_params(
     monkeypatch: pytest.MonkeyPatch,

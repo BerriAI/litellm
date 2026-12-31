@@ -221,10 +221,7 @@ def _user_config_extra_body_checked(
     )
     if not found:
         return config
-    drops_everywhere: Final = (
-        drops_unsupported_params(request.get("drop_params"))
-        or normalize_drop_params(defaults.get("drop_params")) is True
-    )
+    drops_everywhere: Final = drops_unsupported_params(_drop_params_of(request)) or _drop_params_of(defaults) is True
     refused: Final = next((each for each in found if each.undropped and not (drops_everywhere or each.drops)), None)
     if refused is not None:
         raise UnsupportedParamsError(
@@ -252,8 +249,12 @@ def _caller_extra_body(node: _ConfigNode, scope: _UserConfigScope) -> _CallerExt
         custom_api,
         (*_strings(params.get("additional_drop_params")), *scope.shared_drop_lists),
     )
-    drops: Final = normalize_drop_params(params.get("drop_params")) is True
+    drops: Final = _drop_params_of(params) is True
     return _CallerExtraBody(path, params.get("model"), fields, undropped, drops) if fields else None
+
+
+def _drop_params_of(params: Mapping[str, object]) -> bool | None:
+    return normalize_drop_params(params.get("drop_params"), best_effort=params.get("best_effort"))
 
 
 def _holds_call_settings(path: _ConfigPath, params: Mapping[str, object]) -> bool:
