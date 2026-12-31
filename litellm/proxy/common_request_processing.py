@@ -1530,33 +1530,16 @@ def _fallback_requests(data: Mapping[str, object]) -> Iterator[Mapping[str, obje
     return chain.from_iterable(takewhile(bool, levels))
 
 
-def _requested_vector_store_ids(data: Mapping[str, object]) -> frozenset[str]:
-    vector_store_ids: Final = frozenset(
-        chain.from_iterable(map(_vector_store_ids_named_by, (data, *_fallback_requests(data))))
-    )
-    if any("\x00" in vector_store_id for vector_store_id in vector_store_ids):
-        raise HTTPException(status_code=400, detail={"error": "a vector store id must not contain a NUL character"})
-    return vector_store_ids
-
-
 async def _authorize_requested_vector_stores(
     data: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
 ) -> None:
-    vector_store_ids: Final = _requested_vector_store_ids(data)
-    if not vector_store_ids or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
-        return
+    from litellm.proxy.vector_store_endpoints.utils import assert_user_can_access_vector_stores
 
-    from litellm.proxy.vector_store_endpoints.utils import (
-        assert_user_can_access_vector_store,
-        get_litellm_managed_vector_stores,
+    await assert_user_can_access_vector_stores(
+        frozenset(chain.from_iterable(map(_vector_store_ids_named_by, (data, *_fallback_requests(data))))),
+        user_api_key_dict,
     )
-
-    for vector_store in await get_litellm_managed_vector_stores(sorted(vector_store_ids)):
-        await assert_user_can_access_vector_store(
-            vector_store=vector_store,
-            user_api_key_dict=user_api_key_dict,
-        )
 
 
 @runtime_checkable
@@ -4114,7 +4097,9 @@ class ProxyBaseLLMRequestProcessing:
                 }
         if not general_settings.get("expose_fallback_errors_to_caller"):
             self.data.pop("include_fallback_errors", None)
-        await _authorize_requested_vector_stores(data=self.data, user_api_key_dict=user_api_key_dict)
+        if rate_limited_model is None:
+            # A rate-limit fallback attempt adds only the admin's fallback params to a request this check already passed
+            await _authorize_requested_vector_stores(data=self.data, user_api_key_dict=user_api_key_dict)
         # Calculate request queue time after add_litellm_data_to_request
         # which sets arrival_time in proxy_server_request. Ends at start_time
         # (not a freshly captured time.time() here) so this window is exactly

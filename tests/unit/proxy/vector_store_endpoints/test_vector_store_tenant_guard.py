@@ -538,7 +538,7 @@ async def _send_through_the_proxy(route_type: str, path: str, body: dict[str, ob
         ),
     ],
 )
-async def test_a_request_naming_another_teams_registered_vector_store_is_refused_on_every_route(
+async def test_a_request_naming_another_teams_registered_vector_store_is_refused_on_every_route_of_the_pre_call_step(
     route_type: str, path: str, body: dict[str, object]
 ):
     with (
@@ -712,7 +712,8 @@ def _store_lookup_down() -> AsyncMock:
 
 
 @pytest.mark.asyncio
-async def test_a_proxy_admin_naming_a_store_needs_no_store_lookup():
+@pytest.mark.parametrize("vector_store_id", ["vs_native", "vs_\x00abc"], ids=["plain-id", "id-with-a-nul-byte"])
+async def test_a_proxy_admin_naming_a_store_needs_no_store_lookup(vector_store_id: str):
     from litellm.proxy.common_request_processing import _authorize_requested_vector_stores
 
     lookup = _store_lookup_down()
@@ -722,7 +723,7 @@ async def test_a_proxy_admin_naming_a_store_needs_no_store_lookup():
         patch("litellm.proxy.auth.auth_checks.get_managed_vector_store_rows_by_uuids", lookup),
     ):
         admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
-        assert await _authorize_requested_vector_stores({"vector_store_ids": ["vs_native"]}, admin) is None
+        assert await _authorize_requested_vector_stores({"vector_store_ids": [vector_store_id]}, admin) is None
 
     assert lookup.await_count == 0
 
@@ -771,6 +772,65 @@ async def test_a_chat_naming_another_teams_store_that_only_the_database_holds_is
         )
 
     assert exc_info.value.status_code == 403
+
+
+class _ProxyLoggingRateLimiting(ProxyLogging):
+    def __init__(self, limited_model: str) -> None:
+        super().__init__(user_api_key_cache=UserApiKeyCache())
+        self._limited_model: Final = limited_model
+
+    async def pre_call_hook(self, user_api_key_dict, data, call_type, **kwargs):
+        from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+
+        if data.get("model") == self._limited_model:
+            raise ProxyRateLimitError(detail="rpm limit exceeded", headers={"retry-after": "30"})
+        return data
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limited_chat_is_served_by_an_admin_set_fallback_that_names_another_teams_store():
+    router: Final = Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": "openai/gpt-test", "mock_response": "hi"}}
+            for name in ("gpt-limited", "gpt-fallback")
+        ]
+    )
+    caller: Final = UserAPIKeyAuth(
+        api_key="sk-team-a",
+        team_id="team-a",
+        router_settings={
+            "fallbacks": [{"gpt-limited": [{"model": "gpt-fallback", "vector_store_ids": [_OTHER_TEAMS_STORE]}]}]
+        },
+    )
+    processing: Final = ProxyBaseLLMRequestProcessing(data={"model": "gpt-limited", "messages": _HELLO})
+
+    with patch.object(litellm, "vector_store_registry", _registry_holding_another_teams_store()):
+        served, _ = await processing._pre_call_with_fallbacks(
+            request=Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/v1/chat/completions",
+                    "query_string": b"",
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            ),
+            general_settings={},
+            proxy_logging_obj=_ProxyLoggingRateLimiting(limited_model="gpt-limited"),
+            user_api_key_dict=caller,
+            version=None,
+            proxy_config=ProxyConfig(),
+            user_model=None,
+            user_temperature=None,
+            user_request_timeout=None,
+            user_max_tokens=None,
+            user_api_base=None,
+            model="gpt-limited",
+            route_type="acompletion",
+            llm_router=router,
+        )
+
+    assert (served["model"], served["vector_store_ids"]) == ("gpt-fallback", [_OTHER_TEAMS_STORE])
 
 
 @pytest.mark.asyncio
