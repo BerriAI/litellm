@@ -5447,7 +5447,7 @@ class TestHandleLLMApiExceptionReportsWhatAFailedAgenticFollowUpBills:
                     messages=[{"role": "user", "content": "find row 317"}],
                     tools=[{"type": "function", "function": {"name": "retrieve", "parameters": {"type": "object"}}}],
                     max_agentic_loops=1,
-                    api_key="sk-test",
+                    api_key="<API_KEY>",
                     litellm_logging_obj=logging_obj,
                 )
         with pytest.raises(ProxyException) as raised:

@@ -28,6 +28,7 @@ from openai.types.responses.response_reasoning_item import (
 )
 
 import litellm
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.completion_extras.litellm_responses_transformation.transformation import (
     LiteLLMResponsesTransformationHandler,
 )
@@ -10073,7 +10074,7 @@ _LOOKUP_REQUEST: Final = MappingProxyType(
         ],
         "reasoning_effort": "high",
         "max_agentic_loops": 1,
-        "api_key": "sk-test",
+        "api_key": "<API_KEY>",
     }
 )
 
@@ -10128,7 +10129,7 @@ def _looping_router(fallbacks: list[dict[str, list[str]]]) -> litellm.Router:
                 "model_name": "looping",
                 "litellm_params": {
                     "model": "openai/responses/gpt-6.3-astra",
-                    "api_key": "sk-test",
+                    "api_key": "<API_KEY>",
                     "api_base": "https://looping.test/v1",
                     "max_agentic_loops": 1,
                 },
@@ -10137,7 +10138,7 @@ def _looping_router(fallbacks: list[dict[str, list[str]]]) -> litellm.Router:
                 "model_name": "backup",
                 "litellm_params": {
                     "model": "openai/responses/gpt-6.3-astra",
-                    "api_key": "sk-test",
+                    "api_key": "<API_KEY>",
                     "api_base": "https://backup.test/v1",
                 },
             },
@@ -10287,7 +10288,7 @@ async def test_a_refused_agentic_turn_is_never_served_from_the_response_cache(mo
         for _ in range(2):
             with pytest.raises(litellm.AgenticLoopRefusedError):
                 await litellm.acompletion(model="openai/responses/gpt-6.3-astra", caching=True, **_LOOKUP_REQUEST)
-            await asyncio.sleep(0.2)
+            await asyncio.gather(*_PENDING_CACHE_WRITES)
 
     assert upstream.call_count == 4
 
@@ -10305,7 +10306,7 @@ async def test_a_refused_responses_turn_that_still_holds_text_is_served_from_the
         "input": [{"role": "user", "content": "What is the code of rec-0317?"}],
         "tools": [{"type": "function", "name": "lookup_rows", "parameters": {"type": "object", "properties": {}}}],
         "max_agentic_loops": 1,
-        "api_key": "sk-test",
+        "api_key": "<API_KEY>",
     }
     with respx.mock(assert_all_called=True) as router:
         upstream: Final = router.post("https://api.openai.com/v1/responses").mock(
@@ -10315,7 +10316,7 @@ async def test_a_refused_responses_turn_that_still_holds_text_is_served_from_the
             ]
         )
         first: Final = await litellm.aresponses(model="openai/gpt-6.3-astra", caching=True, **request)
-        await asyncio.sleep(0.2)
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
         repeat: Final = await litellm.aresponses(model="openai/gpt-6.3-astra", caching=True, **request)
 
     assert upstream.call_count == 2
