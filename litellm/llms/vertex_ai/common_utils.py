@@ -24,6 +24,7 @@ from litellm.cost.row_configs import with_row_configs
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.fallback_generalizations import match_fill_missing_generalizations
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 from litellm.litellm_core_utils.prompt_templates.common_utils import unpack_defs
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
@@ -202,6 +203,21 @@ class GeminiOutputSupport:
     needs_image_modality: bool
 
 
+def _several_candidates(model: str, provider: str | None) -> bool:
+    flag: Final = _gemini_catalog_flag(model, "supports_multiple_candidates", provider)
+    if flag is not None:
+        return flag
+    return provider != "gemini" or _listed_in_cost_map(model, provider)
+
+
+def _listed_in_cost_map(model: str, custom_llm_provider: str) -> bool:
+    name: Final = model.rsplit("/", 1)[-1]
+    return any(
+        GetModelCostMap.loaded_model_cost_map_key(candidate) is not None
+        for candidate in (f"{custom_llm_provider}/{name}", name)
+    )
+
+
 def gemini_output_support(model: str, custom_llm_provider: str | None) -> GeminiOutputSupport:
     provider: Final = _gemini_row_provider(custom_llm_provider)
     rows: Final = tuple(
@@ -212,7 +228,7 @@ def gemini_output_support(model: str, custom_llm_provider: str | None) -> Gemini
     generates_images: Final = bool(rows) and rows[0].get("mode") == "image_generation"
     outputs_images: Final = next(("image" in value for value in output_modalities if isinstance(value, list)), None)
     return GeminiOutputSupport(
-        several_candidates=_gemini_catalog_flag(model, "supports_multiple_candidates", provider) is not False,
+        several_candidates=_several_candidates(model, provider),
         several_candidates_only_without_modalities=generates_images,
         rejects_image_modality=outputs_images is False and provider == "vertex_ai",
         needs_image_modality=generates_images and provider == "vertex_ai",

@@ -350,12 +350,17 @@ def candidate_rows(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setitem(
             litellm.model_cost,
             f"{route}/{_IMAGE_OUTPUT_MODEL}",
-            {"litellm_provider": provider, "mode": "image_generation"},
+            {"litellm_provider": provider, "mode": "image_generation", "supports_multiple_candidates": True},
         )
         monkeypatch.setitem(
             litellm.model_cost,
             f"{route}/{_TEXT_OUTPUT_MODEL}",
-            {"litellm_provider": provider, "mode": "chat", "supported_output_modalities": ["text"]},
+            {
+                "litellm_provider": provider,
+                "mode": "chat",
+                "supported_output_modalities": ["text"],
+                "supports_multiple_candidates": True,
+            },
         )
 
 

@@ -3160,8 +3160,16 @@ def candidate_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     for route, provider in (("gemini", "gemini"), ("vertex_ai", "vertex_ai-language-models")):
         rows: Mapping[str, Mapping[str, object]] = {
             ONE_CANDIDATE_MODEL: {"mode": "chat", "supports_multiple_candidates": False},
-            IMAGE_OUTPUT_MODEL: {"mode": "image_generation", "supported_output_modalities": ["text", "image"]},
-            TEXT_OUTPUT_MODEL: {"mode": "chat", "supported_output_modalities": ["text"]},
+            IMAGE_OUTPUT_MODEL: {
+                "mode": "image_generation",
+                "supported_output_modalities": ["text", "image"],
+                "supports_multiple_candidates": True,
+            },
+            TEXT_OUTPUT_MODEL: {
+                "mode": "chat",
+                "supported_output_modalities": ["text"],
+                "supports_multiple_candidates": True,
+            },
             SEVERAL_CANDIDATES_MODEL: {"mode": "chat", "supports_multiple_candidates": True},
         }
         for model, row in rows.items():
@@ -3408,39 +3416,49 @@ def test_drop_params_leaves_modalities_without_image_out_on_a_vertex_image_model
     assert optional_params.get("candidate_count") == candidate_count
 
 
-UNLISTED_NEW_GEMINI_MODEL: Final = "gemini-9-litellm-test-unlisted"
+UNLISTED_GEMINI_MODEL: Final = "gemini-9-litellm-test-unlisted"
 
 
 @pytest.mark.usefixtures("candidate_rows")
 @pytest.mark.parametrize("deployed", [False, True], ids=["sdk", "router_deployment"])
-def test_n_above_one_on_a_new_ai_studio_gemini_model_the_cost_map_lacks_answers_a_400(deployed: bool) -> None:
+@pytest.mark.parametrize(
+    "model", [UNLISTED_GEMINI_MODEL, "gemini-9-flash-image-litellm-test-unlisted", "gemini-2.5-litellm-test-unlisted"]
+)
+def test_n_above_one_on_an_ai_studio_model_the_cost_map_lacks_answers_a_400(model: str, deployed: bool) -> None:
     from litellm.utils import get_optional_params
 
     if deployed:
-        Router(model_list=[{"model_name": "new", "litellm_params": {"model": f"gemini/{UNLISTED_NEW_GEMINI_MODEL}"}}])
+        Router(model_list=[{"model_name": "new", "litellm_params": {"model": f"gemini/{model}"}}])
 
     with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
-        get_optional_params(model=UNLISTED_NEW_GEMINI_MODEL, custom_llm_provider="gemini", n=2)
+        get_optional_params(model=model, custom_llm_provider="gemini", n=2)
 
     assert "one candidate per request" in excinfo.value.message
 
 
 @pytest.mark.usefixtures("candidate_rows")
-@pytest.mark.parametrize(
-    ("model", "custom_llm_provider"),
-    [
-        pytest.param(UNLISTED_NEW_GEMINI_MODEL, "vertex_ai", id="vertex"),
-        pytest.param("gemini-2.5-litellm-test-unlisted", "gemini", id="older_ai_studio_name"),
-    ],
-)
-def test_n_above_one_on_a_model_the_cost_map_lacks_reaches_gemini_outside_new_ai_studio_models(
-    model: str, custom_llm_provider: Literal["vertex_ai", "gemini"]
+def test_n_above_one_on_a_vertex_model_the_cost_map_lacks_reaches_vertex() -> None:
+    from litellm.utils import get_optional_params
+
+    optional_params: Final = get_optional_params(model=UNLISTED_GEMINI_MODEL, custom_llm_provider="vertex_ai", n=2)
+
+    assert optional_params["candidate_count"] == 2
+
+
+@pytest.mark.usefixtures("candidate_rows")
+def test_drop_params_on_text_only_modalities_for_a_vertex_image_model_logs_one_warning(
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     from litellm.utils import get_optional_params
 
-    optional_params: Final = get_optional_params(model=model, custom_llm_provider=custom_llm_provider, n=2)
+    with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+        get_optional_params(
+            model=IMAGE_OUTPUT_MODEL, custom_llm_provider="vertex_ai", n=2, modalities=["text"], drop_params=True
+        )
 
-    assert optional_params["candidate_count"] == 2
+    drop_warnings: Final = [record.getMessage() for record in caplog.records if "Dropping" in record.getMessage()]
+    assert len(drop_warnings) == 1
+    assert drop_warnings[0].startswith(f"Dropping unsupported modalities and n=2 for {IMAGE_OUTPUT_MODEL}.")
 
 
 @pytest.mark.usefixtures("candidate_rows")

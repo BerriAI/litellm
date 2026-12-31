@@ -1042,10 +1042,18 @@ def without_image_modality(modalities: Sequence[object]) -> tuple[object, ...]:
     return tuple(item for item in modalities if not _is_image_modality(item))
 
 
-def _with_supported_modalities(
-    generation_config: Mapping[str, object], model: str, drop: DropModalities
-) -> Mapping[str, object]:
-    verbose_logger.warning("Dropping unsupported responseModalities for %s. %s", model, drop.reason)
+def warn_dropped_output(model: str, drops: Sequence[tuple[str, str] | None]) -> None:
+    dropped: Final = tuple(drop for drop in drops if drop is not None)
+    if dropped:
+        verbose_logger.warning(
+            "Dropping %s for %s. %s",
+            " and ".join(name for name, _ in dropped),
+            model,
+            ". ".join(reason for _, reason in dropped),
+        )
+
+
+def _with_supported_modalities(generation_config: Mapping[str, object], drop: DropModalities) -> Mapping[str, object]:
     return {
         key: drop.kept if key in ("responseModalities", "response_modalities") else value
         for key, value in generation_config.items()
@@ -1078,18 +1086,26 @@ def gemini_with_supported_output(
     config: Final = (
         generation_config
         if modality_check == "forward"
-        else _with_supported_modalities(generation_config, model, modality_check)
+        else _with_supported_modalities(generation_config, modality_check)
     )
     found: Final = native_candidate_request(config)
     request: Final = replace(found, param=count_param or found.param, sets_modalities=requested.sets_modalities)
     candidate_count: Final = gemini_candidate_count(model, request, drop_params, forwards_count, llm_provider)
     if isinstance(candidate_count, UnsupportedParamsError):
         raise candidate_count
+    warn_dropped_output(
+        model,
+        (
+            ("unsupported responseModalities", modality_check.reason)
+            if isinstance(modality_check, DropModalities)
+            else None,
+            (f"{request.param}={config[found.param]}", candidate_count.reason)
+            if isinstance(candidate_count, DropParam)
+            else None,
+        ),
+    )
     if candidate_count == "forward":
         return config
-    verbose_logger.warning(
-        "Dropping %s=%s for %s. %s", request.param, config[found.param], model, candidate_count.reason
-    )
     return {key: value for key, value in config.items() if key != found.param}
 
 
@@ -2788,8 +2804,17 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         )
         if isinstance(candidate_count, UnsupportedParamsError) and not forwards_unsupported_output:
             raise candidate_count
-        if isinstance(modality_check, DropModalities):
-            verbose_logger.warning("Dropping unsupported modalities for %s. %s", model, modality_check.reason)
+        warn_dropped_output(
+            model,
+            (
+                ("unsupported modalities", modality_check.reason)
+                if isinstance(modality_check, DropModalities)
+                else None,
+                (f"n={candidate_params.get('n')}", candidate_count.reason)
+                if isinstance(candidate_count, DropParam)
+                else None,
+            ),
+        )
         response_modalities: Final = None if sent_modalities is None else self.map_response_modalities(sent_modalities)
         pins_fit: Final = self._schema_pins_fit(
             typed_request_params,
@@ -2825,7 +2850,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             ):  # sending stream = False, can cause it to get passed unchecked and raise issues
                 optional_params["stream"] = value
             elif param == "n" and isinstance(candidate_count, DropParam):
-                verbose_logger.warning("Dropping n=%s for %s. %s", value, model, candidate_count.reason)
+                continue
             elif param == "n":
                 optional_params["candidate_count"] = value
             elif param == "audio" and isinstance(value, dict):
