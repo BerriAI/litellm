@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import weakref
 from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
@@ -277,6 +278,8 @@ async def test_star_inside_a_plain_string_does_not_publish_the_served_groups(
 
 @pytest.fixture(autouse=True)
 def cold_hub() -> Iterator[None]:
+    model_hub_rows._EVERY_NAME.clear()
+    model_hub_rows._ROWS.clear()
     yield
     model_hub_rows._EVERY_NAME.clear()
     model_hub_rows._ROWS.clear()
@@ -415,23 +418,36 @@ async def test_a_replaced_router_at_the_same_version_shows_on_the_next_read(monk
 
 
 def test_a_dead_router_never_matches_a_new_one_at_the_same_address():
-    first, second = (litellm.Router(model_list=[]) for _ in range(2))
-    held: Final = model_hub_rows._served_state(first, ()).router
-    same_address: Final = type(held)(router=weakref.ref(second), address=held.address)
+    first = litellm.Router(model_list=[])
+    dead: Final = weakref.ref(first)
+    del first
+    gc.collect()
+    assert dead() is None
 
-    assert held == model_hub_rows._served_state(first, ()).router
-    assert hash(held) == hash(same_address) and held != same_address
+    second = litellm.Router(model_list=[])
+    live: Final = model_hub_rows._served_state(second, ()).router
+    stale: Final = model_hub_rows._RouterIdentity(router=dead, address=live.address)
+
+    assert hash(stale) == hash(live) and stale != live
+    assert live == model_hub_rows._served_state(second, ()).router
 
 
-def _publish_one_more(published: list[str], router: litellm.Router) -> Callable[[], None]:
+def _publish_one_more(
+    published: list[str], router: litellm.Router
+) -> Callable[[], None]:  # mutable-ok: the test edits this list in place
     published.append(HIDDEN)
     return lambda: published.remove(HIDDEN)
 
 
 def _alias_one_more(published: list[str], router: litellm.Router) -> Callable[[], None]:
     aliases: Final = router.registry().aliases()
-    aliases["hub-alias-added-mid-build"] = NAMED
-    return lambda: aliases.pop("hub-alias-added-mid-build", None) and None
+    original: Final = aliases[ALIAS_TO_NAMED]
+    aliases[ALIAS_TO_NAMED] = HIDDEN
+
+    def undo() -> None:
+        aliases[ALIAS_TO_NAMED] = original
+
+    return undo
 
 
 @pytest.mark.asyncio
@@ -440,7 +456,9 @@ def _alias_one_more(published: list[str], router: litellm.Router) -> Callable[[]
 async def test_a_change_made_during_a_build_and_undone_after_it_is_not_kept(
     monkeypatch: pytest.MonkeyPatch,
     router: litellm.Router,
-    change: Callable[[list[str], litellm.Router], Callable[[], None]],
+    change: Callable[
+        [list[str], litellm.Router], Callable[[], None]
+    ],  # mutable-ok: the change edits the published list in place
 ):
     published: Final = ["*"]
     every_name: Final = await _hub_names(monkeypatch, published)
@@ -462,8 +480,48 @@ async def test_a_change_made_during_a_build_and_undone_after_it_is_not_kept(
     changed.set()
     mid_build: Final = await reading
     assert isinstance(mid_build, tuple), mid_build
-    assert {row.info.model_group for row in mid_build} - set(every_name)
+    assert {row.info.model_group for row in mid_build} != set(every_name)
     undo()
+
+    assert await _hub_names(monkeypatch, published) == every_name
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("clock")
+@pytest.mark.parametrize("change", [_publish_one_more, _alias_one_more], ids=["published-list", "alias"])
+async def test_a_change_undone_after_a_build_reads_but_before_it_completes_is_not_kept(
+    monkeypatch: pytest.MonkeyPatch,
+    router: litellm.Router,
+    change: Callable[
+        [list[str], litellm.Router], Callable[[], None]
+    ],  # mutable-ok: the change edits the published list in place
+):
+    published: Final = ["*"]
+    every_name: Final = await _hub_names(monkeypatch, published)
+    model_hub_rows._EVERY_NAME.clear()
+    model_hub_rows._ROWS.clear()
+    name_every_group: Final = proxy_server.every_model_group_name
+    started: Final = asyncio.Event()
+    changed: Final = asyncio.Event()
+
+    async def held_after_read(serving: litellm.Router) -> tuple[str, ...]:
+        names: Final = await name_every_group(serving)
+        started.set()
+        await changed.wait()
+        return names
+
+    monkeypatch.setattr(proxy_server, "every_model_group_name", held_after_read)
+    reading: Final = asyncio.create_task(published_hub_rows())
+    await started.wait()
+    undo: Final = change(published, router)
+    changed.set()
+    # The build resumes, reads the changed state and finishes. This yield lets the caller undo the change
+    # before the build's done callbacks run.
+    await asyncio.sleep(0)
+    undo()
+    mid_build: Final = await reading
+    assert isinstance(mid_build, tuple), mid_build
+    assert {row.info.model_group for row in mid_build} != set(every_name)
 
     assert await _hub_names(monkeypatch, published) == every_name
 
