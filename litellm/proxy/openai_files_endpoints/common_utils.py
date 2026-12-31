@@ -1100,8 +1100,9 @@ def explicit_request_credentials(data: Mapping[str, object]) -> Mapping[str, str
 
 
 def with_request_credentials(credentials: Mapping[str, object], data: Mapping[str, object]) -> Mapping[str, object]:
-    refuse_overrides_on_provider_oauth(credentials, data)
-    return MappingProxyType({**credentials, **explicit_request_credentials(data)})
+    request_credentials: Final = explicit_request_credentials(data)
+    refuse_overrides_on_provider_oauth(credentials, request_credentials)
+    return MappingProxyType({**credentials, **request_credentials})
 
 
 async def apply_team_provider_credentials(

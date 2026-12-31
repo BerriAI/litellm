@@ -7,16 +7,43 @@ so this implementation skips the embedding step and directly uploads files.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
+
+from pydantic import ConfigDict, TypeAdapter, with_config
+from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm.rag.ingestion.base_ingestion import BaseRAGIngestion, RAGIngestBadRequestError
+from litellm.types.utils import provider_oauth_litellm_params
 from litellm.vector_store_files.main import acreate as vector_store_file_acreate
 from litellm.vector_stores.main import acreate as vector_store_acreate
 
 if TYPE_CHECKING:
     from litellm import Router
     from litellm.types.rag import RAGIngestOptions
+
+
+@with_config(ConfigDict(strict=True, hide_input_in_errors=True))
+class _OAuthSettings(TypedDict, total=False):
+    oauth_client_credentials: ReadOnly[bool]
+    oauth_token_url: ReadOnly[str]
+    oauth_client_id: ReadOnly[str]
+    oauth_client_secret: ReadOnly[str]
+    oauth_scope: ReadOnly[str]
+
+
+_OAUTH_SETTINGS: Final = TypeAdapter(_OAuthSettings)
+
+
+def _oauth_settings(vector_store_config: Mapping[str, object]) -> _OAuthSettings:
+    return _OAUTH_SETTINGS.validate_python(
+        {
+            key: vector_store_config[key]
+            for key in provider_oauth_litellm_params
+            if vector_store_config.get(key) is not None
+        }
+    )
 
 
 class OpenAIRAGIngestion(BaseRAGIngestion):
@@ -85,6 +112,7 @@ class OpenAIRAGIngestion(BaseRAGIngestion):
         # Get credentials from vector_store_config (loaded from litellm_credential_name if provided)
         api_key: Final = self.vector_store_config.get("api_key")
         api_base: Final = self.vector_store_config.get("api_base")
+        oauth_settings: Final = _oauth_settings(self.vector_store_config)
 
         if existing_file_id and not vector_store_id:
             raise RAGIngestBadRequestError("vector_store_id is required when ingesting an existing file_id")
@@ -98,6 +126,7 @@ class OpenAIRAGIngestion(BaseRAGIngestion):
                 expires_after=expires_after,
                 api_key=api_key,
                 api_base=api_base,
+                **oauth_settings,
             )
             vector_store_id = create_response.get("id")
 
@@ -109,6 +138,7 @@ class OpenAIRAGIngestion(BaseRAGIngestion):
                 chunking_strategy=self.chunking_strategy,
                 api_key=api_key,
                 api_base=api_base,
+                **oauth_settings,
             )
             return vector_store_id, existing_file_id
 
@@ -126,6 +156,7 @@ class OpenAIRAGIngestion(BaseRAGIngestion):
                 custom_llm_provider="openai",
                 api_key=api_key,
                 api_base=api_base,
+                **oauth_settings,
             )
             result_file_id = file_response.id
 
@@ -137,6 +168,7 @@ class OpenAIRAGIngestion(BaseRAGIngestion):
                 chunking_strategy=self.chunking_strategy,
                 api_key=api_key,
                 api_base=api_base,
+                **oauth_settings,
             )
 
         return vector_store_id, result_file_id

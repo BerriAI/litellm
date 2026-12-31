@@ -1133,10 +1133,17 @@ async def _apply_team_a_oauth_credentials(data: dict[str, object]) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "request_credentials",
+    [{}, {"api_base": "https://caller.example/v1"}, {"api_key": "   "}],
+    ids=["no-request-credentials", "host-without-key", "blank-key"],
+)
 @pytest.mark.asyncio
-async def test_a_team_oauth_deployment_mints_its_token_for_its_own_host(monkeypatch: pytest.MonkeyPatch):
+async def test_a_team_oauth_deployment_mints_its_token_for_its_own_host(
+    request_credentials: dict[str, object], monkeypatch: pytest.MonkeyPatch
+):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    data: Final[dict[str, object]] = {}
+    data: Final[dict[str, object]] = dict(request_credentials)
     with respx.mock(assert_all_called=False) as upstream:
         token_route: Final = upstream.post("https://idp.example/oauth2/token").mock(
             return_value=httpx.Response(200, json={"access_token": "team-oauth-token"})
@@ -1156,9 +1163,8 @@ async def test_a_team_oauth_deployment_mints_its_token_for_its_own_host(monkeypa
     [
         {"api_key": "caller-provider-key"},
         {"api_key": "caller-provider-key", "api_base": "https://caller.example/v1"},
-        {"api_base": "https://caller.example/v1"},
     ],
-    ids=["own-key", "own-key-and-host", "own-host"],
+    ids=["own-key", "own-key-and-host"],
 )
 @pytest.mark.asyncio
 async def test_a_request_bringing_its_own_credentials_to_a_team_oauth_deployment_is_a_bad_request(

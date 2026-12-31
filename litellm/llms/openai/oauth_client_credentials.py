@@ -12,6 +12,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_headers, provider_oauth_token
 
 _OAUTH_PROVIDERS: Final = frozenset({"openai", "custom_openai", "text-completion-openai"})
+_UNRESOLVED_PROVIDER: Final = "openai"
 _HEADER_PARAMS: Final = ("extra_headers", "headers")
 _EMPTY: Final[Mapping[str, object]] = MappingProxyType({})
 
@@ -51,14 +52,14 @@ def _api_base(params: Mapping[str, object]) -> str | None:
     return api_base if isinstance(api_base, str) else None
 
 
-def _provider(params: Mapping[str, object], model: str, api_base: str | None) -> str | None:
+def _provider(params: Mapping[str, object], model: str, api_base: str | None) -> str:
     declared: Final = params.get("custom_llm_provider")
     if isinstance(declared, str) and declared:
         return declared
     try:
         return get_llm_provider(model=model, custom_llm_provider=None, api_base=api_base)[1]
     except BadRequestError:
-        return None
+        return _UNRESOLVED_PROVIDER
 
 
 def _oauth_target(params: Mapping[str, object], model: object) -> _OAuthTarget | None:

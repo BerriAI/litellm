@@ -1,9 +1,10 @@
+import asyncio
 import base64
 import copy
 import datetime
 import json
 import pickle
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from typing import Final
 
 import httpx
@@ -16,6 +17,7 @@ from litellm.caching.caching import Cache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.base_llm.auth import provider_oauth
+from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.utils import load_credentials_from_list
 from tests.unit.llms.base_llm.auth.test_token_exchange import FakeClock
@@ -99,6 +101,28 @@ _VIDEO_BODY: Final = {
     "created_at": 1761600000,
 }
 _LIST_BODY: Final = {"object": "list", "data": [], "has_more": False}
+_CONTAINER_BODY: Final = {
+    "id": "cntr_oauth",
+    "object": "container",
+    "name": "oauth-container",
+    "status": "running",
+    "created_at": 1761600000,
+}
+_EVAL_BODY: Final = {
+    "id": "eval_oauth",
+    "object": "eval",
+    "created_at": 1761600000,
+    "name": "oauth-eval",
+    "data_source_config": {"type": "custom", "item_schema": {"type": "object"}},
+    "testing_criteria": [],
+}
+_VECTOR_STORE_BODY: Final = {
+    "id": "vs_oauth",
+    "object": "vector_store",
+    "created_at": 1761600000,
+    "name": "oauth-store",
+}
+_INPUT_ITEMS_BODY: Final = {"object": "list", "data": [], "first_id": None, "last_id": None, "has_more": False}
 _FINE_TUNING_BODY: Final = {
     "id": "ftjob-oauth",
     "object": "fine_tuning.job",
@@ -373,9 +397,8 @@ async def test_a_failed_token_exchange_raises_and_sends_nothing_upstream(upstrea
         {"model": "azure/gpt-6.3-astra"},
         {"model": "anthropic/claude-sonnet-5"},
         {"model": "gpt-6.3-astra", "custom_llm_provider": "azure"},
-        {"model": "unknown-model"},
     ),
-    ids=("azure-model", "anthropic-model", "declared-azure", "unresolvable-model"),
+    ids=("azure-model", "anthropic-model", "declared-azure"),
 )
 def test_oauth_on_a_call_that_is_not_openai_is_left_unchanged(
     target: dict[str, object], upstream: respx.MockRouter
@@ -388,8 +411,33 @@ def test_oauth_on_a_call_that_is_not_openai_is_left_unchanged(
     assert _token_requests(upstream) == 0
 
 
-def test_a_declared_openai_call_without_a_model_gets_the_minted_token(upstream: respx.MockRouter) -> None:
-    kwargs: Final[dict[str, object]] = {**_OAUTH, "custom_llm_provider": "openai"}
+@pytest.mark.asyncio
+async def test_an_azure_model_with_the_oauth_settings_keeps_its_own_key_and_asks_no_token(
+    upstream: respx.MockRouter,
+) -> None:
+    route: Final = upstream.post(url__startswith=_API_BASE).mock(return_value=httpx.Response(200, json=_EMBEDDING_BODY))
+
+    await litellm.aembedding(
+        model="azure/text-embedding-3-large",
+        input=["Hello"],
+        api_key="provider-key",
+        api_version="2025-04-01-preview",
+        **_OAUTH,
+    )
+
+    assert route.calls.last.request.headers.get("api-key") == "provider-key"
+    assert _token_requests(upstream) == 0
+
+
+@pytest.mark.parametrize(
+    "target",
+    ({"custom_llm_provider": "openai"}, {}, {"model": "unknown-model"}),
+    ids=("declared-openai", "no-provider-or-model", "unresolvable-model"),
+)
+def test_an_openai_or_unresolvable_call_without_a_known_model_gets_the_minted_token(
+    target: dict[str, object], upstream: respx.MockRouter
+) -> None:
+    kwargs: Final[dict[str, object]] = {**_OAUTH, **target}
 
     load_credentials_from_list(kwargs)
 
@@ -755,18 +803,37 @@ _PROVIDERLESS_CALLS: Final[tuple[tuple[str, str, Callable[[], Awaitable[object]]
     ("GET", "/batches", lambda: litellm.alist_batches(**_OAUTH), _LIST_BODY),
     ("GET", "/files/file-oauth", lambda: litellm.afile_retrieve(file_id="file-oauth", **_OAUTH), _FILE_BODY),
     (
-        "POST",
-        "/containers",
-        lambda: litellm.acreate_container(name="oauth-container", **_OAUTH),
-        {
-            "id": "cntr_oauth",
-            "object": "container",
-            "name": "oauth-container",
-            "status": "running",
-            "created_at": 1761600000,
-        },
+        "GET",
+        "/files/file-oauth/content",
+        lambda: litellm.afile_content(file_id="file-oauth", **_OAUTH),
+        {"custom_id": "1"},
     ),
+    (
+        "DELETE",
+        "/files/file-oauth",
+        lambda: litellm.afile_delete(file_id="file-oauth", **_OAUTH),
+        {"id": "file-oauth", "object": "file", "deleted": True},
+    ),
+    ("POST", "/containers", lambda: litellm.acreate_container(name="oauth-container", **_OAUTH), _CONTAINER_BODY),
     ("GET", "/containers", lambda: litellm.alist_containers(**_OAUTH), _LIST_BODY),
+    (
+        "GET",
+        "/containers/cntr_oauth",
+        lambda: litellm.aretrieve_container(container_id="cntr_oauth", **_OAUTH),
+        _CONTAINER_BODY,
+    ),
+    (
+        "DELETE",
+        "/containers/cntr_oauth",
+        lambda: litellm.adelete_container(container_id="cntr_oauth", **_OAUTH),
+        {"id": "cntr_oauth", "object": "container.deleted", "deleted": True},
+    ),
+    (
+        "GET",
+        "/containers/cntr_oauth/files",
+        lambda: litellm.alist_container_files(container_id="cntr_oauth", **_OAUTH),
+        _LIST_BODY,
+    ),
     (
         "GET",
         "/fine_tuning/jobs/ftjob-oauth",
@@ -790,8 +857,13 @@ _PROVIDERLESS_CALLS: Final[tuple[tuple[str, str, Callable[[], Awaitable[object]]
         "batch-retrieve",
         "batch-list",
         "file-retrieve",
+        "file-content",
+        "file-delete",
         "container-create",
         "container-list",
+        "container-retrieve",
+        "container-delete",
+        "container-file-list",
         "fine-tuning-retrieve",
         "fine-tuning-cancel",
     ),
@@ -846,9 +918,24 @@ _NAMED_PROVIDER_CALLS: Final[tuple[tuple[str, str, Callable[[], Awaitable[object
     ),
     (
         "POST",
+        "/videos/video_oauth/remix",
+        lambda: litellm.avideo_remix(
+            video_id="video_oauth", prompt="A blue square", custom_llm_provider="openai", **_OAUTH
+        ),
+        _VIDEO_BODY,
+    ),
+    ("GET", "/videos", lambda: litellm.avideo_list(custom_llm_provider="openai", **_OAUTH), _LIST_BODY),
+    (
+        "GET",
+        "/videos/video_oauth/content",
+        lambda: litellm.avideo_content(video_id="video_oauth", custom_llm_provider="openai", **_OAUTH),
+        {"bytes": "video"},
+    ),
+    (
+        "POST",
         "/vector_stores",
         lambda: litellm.vector_stores.acreate(name="oauth-store", custom_llm_provider="openai", **_OAUTH),
-        {"id": "vs_oauth", "object": "vector_store", "created_at": 1761600000, "name": "oauth-store"},
+        _VECTOR_STORE_BODY,
     ),
     (
         "POST",
@@ -885,6 +972,9 @@ _NAMED_PROVIDER_CALLS: Final[tuple[tuple[str, str, Callable[[], Awaitable[object
         "realtime-client-secret",
         "video-generation",
         "video-status",
+        "video-remix",
+        "video-list",
+        "video-content",
         "vector-store-create",
         "vector-store-search",
         "text-completion-openai",
@@ -905,6 +995,139 @@ async def test_more_openai_routes_send_the_minted_token(
     await call()
 
     assert _sent_authorization(route) == (_MINTED_BEARER,)
+
+
+_OPENAI_RESPONSE_ID: Final = ResponsesAPIRequestUtils._build_responses_api_response_id(
+    "openai", _DEPLOYMENT_ID, "resp_oauth"
+)
+_UNRESOLVED_PROVIDER_CALLS: Final[tuple[tuple[str, str, Callable[[], Awaitable[object]], dict[str, object]], ...]] = (
+    ("POST", "/vector_stores", lambda: litellm.vector_stores.acreate(name="oauth-store", **_OAUTH), _VECTOR_STORE_BODY),
+    (
+        "GET",
+        "/vector_stores/vs_oauth/files",
+        lambda: litellm.avector_store_file_list(vector_store_id="vs_oauth", **_OAUTH),
+        _LIST_BODY,
+    ),
+    (
+        "GET",
+        "/responses/resp_oauth",
+        lambda: litellm.aget_responses(response_id=_OPENAI_RESPONSE_ID, **_OAUTH),
+        _RESPONSE_BODY,
+    ),
+    (
+        "DELETE",
+        "/responses/resp_oauth",
+        lambda: litellm.adelete_responses(response_id=_OPENAI_RESPONSE_ID, **_OAUTH),
+        {"id": "resp_oauth", "object": "response", "deleted": True},
+    ),
+    (
+        "POST",
+        "/responses/resp_oauth/cancel",
+        lambda: litellm.acancel_responses(response_id=_OPENAI_RESPONSE_ID, **_OAUTH),
+        _RESPONSE_BODY,
+    ),
+    (
+        "GET",
+        "/responses/resp_oauth/input_items",
+        lambda: litellm.alist_input_items(response_id=_OPENAI_RESPONSE_ID, **_OAUTH),
+        _INPUT_ITEMS_BODY,
+    ),
+    ("GET", "/videos/video_oauth", lambda: litellm.avideo_status(video_id="video_oauth", **_OAUTH), _VIDEO_BODY),
+)
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "call", "body"),
+    _UNRESOLVED_PROVIDER_CALLS,
+    ids=(
+        "vector-store-create",
+        "vector-store-file-list",
+        "responses-retrieve",
+        "responses-delete",
+        "responses-cancel",
+        "responses-input-items",
+        "video-status",
+    ),
+)
+@pytest.mark.asyncio
+async def test_a_call_naming_no_provider_or_model_sends_the_minted_token(
+    method: str,
+    path: str,
+    call: Callable[[], Awaitable[object]],
+    body: dict[str, object],
+    upstream: respx.MockRouter,
+) -> None:
+    route: Final = upstream.route(method=method, url__regex=rf"^{_API_BASE}{path}(\?.*)?$").mock(
+        return_value=httpx.Response(200, json=body)
+    )
+
+    await call()
+
+    assert _sent_authorization(route) == (_MINTED_BEARER,)
+    assert _token_requests(upstream) == 1
+
+
+_EVALS_API_BASE: Final = "https://provider.example.com"
+_EVAL_CALLS: Final[tuple[tuple[str, Callable[[Mapping[str, object]], Awaitable[object]], dict[str, object]], ...]] = (
+    ("/v1/evals", lambda provider: litellm.alist_evals(**provider), _LIST_BODY),
+    ("/v1/evals/eval_oauth", lambda provider: litellm.aget_eval(eval_id="eval_oauth", **provider), _EVAL_BODY),
+)
+
+
+@pytest.mark.parametrize(("path", "call", "body"), _EVAL_CALLS, ids=("list", "get"))
+@pytest.mark.parametrize("provider", ({"custom_llm_provider": "openai"}, {}), ids=("declared-openai", "no-provider"))
+@pytest.mark.asyncio
+async def test_eval_calls_send_the_minted_token(
+    path: str,
+    call: Callable[[Mapping[str, object]], Awaitable[object]],
+    body: dict[str, object],
+    provider: dict[str, object],
+    upstream: respx.MockRouter,
+) -> None:
+    route: Final = upstream.get(url__regex=rf"^{_EVALS_API_BASE}{path}(\?.*)?$").mock(
+        return_value=httpx.Response(200, json=body)
+    )
+
+    await call({**_OAUTH, "api_base": _EVALS_API_BASE, **provider})
+
+    assert _sent_authorization(route) == (_MINTED_BEARER,)
+
+
+class _RealtimeClient:
+    def __init__(self) -> None:
+        self.scope: Final = {"type": "websocket", "headers": []}
+        self.sent: tuple[str, ...] = ()
+
+    async def receive_text(self) -> str:
+        return await asyncio.get_running_loop().create_future()
+
+    async def send_text(self, data: str) -> None:
+        self.sent = (*self.sent, data)
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_a_realtime_session_sends_the_minted_token_in_its_handshake(upstream: respx.MockRouter) -> None:
+    import websockets
+
+    authorizations: Final[list[str | None]] = []  # mutable-ok: collects what the loopback realtime peer receives
+
+    async def realtime_peer(connection: websockets.ServerConnection) -> None:
+        authorizations.append(None if connection.request is None else connection.request.headers.get("Authorization"))
+        await connection.send(json.dumps({"type": "session.created", "event_id": "event_1", "session": {}}))
+
+    async with websockets.serve(realtime_peer, "127.0.0.1", 0) as server:
+        port: Final = next(iter(server.sockets)).getsockname()[1]
+        await litellm._arealtime(
+            model="openai/gpt-realtime",
+            websocket=_RealtimeClient(),
+            **{**_OAUTH, "api_base": f"http://127.0.0.1:{port}/v1"},
+        )
+
+    assert authorizations == [_MINTED_BEARER]
+    assert _token_requests(upstream) == 1
 
 
 @pytest.fixture
