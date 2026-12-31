@@ -675,9 +675,9 @@ def _profile_running(model_id: str) -> ResponseSpec:
 async def test_bedrock_invoke_profile_arn_without_base_model_costs_what_its_model_costs(
     server: RecordingServer, stream: bool
 ) -> None:
-    server.default_response = ResponseSpec(
-        body=b"".join(_aws_frame(event) for event in _EVENTS) if stream else MESSAGES_RESPONSE
-    )
+    looked_up: Final = threading.Event()
+    server.default_response = _answered(stream)
+    server.enqueue(replace(_answered(stream), hold=Hold(looked_up, _HANG_GUARD_SECONDS)))
     arn: Final = _fresh_profile_arn()
     billing: Final = _Billing()
 
@@ -688,7 +688,12 @@ async def test_bedrock_invoke_profile_arn_without_base_model_costs_what_its_mode
             "model": f"bedrock/invoke/anthropic/{arn}",
             "aws_bedrock_control_plane_endpoint": control_plane.base_url,
         }
-        await _answer(server, stream, **by_arn)
+        profile: Final = request_profile_pricing(str(by_arn["model"]), "bedrock", {**AWS, **by_arn})
+        assert profile is not None
+        first_call: Final = asyncio.create_task(_answer(server, stream, **by_arn))
+        await _until(lambda: profile.settled_model_id() is not None)
+        looked_up.set()
+        await first_call
         await _answer(server, stream, **by_arn)
         await _answer(server, stream, model=f"bedrock/invoke/{_PROFILE_MODEL}")
         await billing.wait_for(3)
