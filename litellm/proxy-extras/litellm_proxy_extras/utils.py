@@ -35,7 +35,7 @@ from litellm_proxy_extras.request_log_indexes import (
     REQUEST_LOG_INDEXES,
     ensure_request_log_indexes,
     filter_request_log_index_diff,
-    request_log_index_names,
+    request_log_index_locations,
 )
 
 if TYPE_CHECKING:
@@ -879,13 +879,13 @@ class ProxyExtrasDBManager:
     ) -> tuple[_InvalidIndex, ...]:
         from psycopg.rows import class_row
 
-        builder_owned: Final = request_log_index_names(conn, schema)
+        builder_owned: Final = request_log_index_locations(conn, schema)
         with conn.cursor(row_factory=class_row(_InvalidIndex)) as cursor:
             invalid: Final = cursor.execute(_INVALID_LITELLM_INDEXES_SQL, (schema, "LiteLLM\\_%")).fetchall()
         return tuple(
             index
             for index in invalid
-            if index.name not in builder_owned and not index.left_to_the_request_log_index_build
+            if (index.table, index.name) not in builder_owned and not index.left_to_the_request_log_index_build
         )
 
     @staticmethod

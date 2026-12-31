@@ -20,7 +20,6 @@ from typing import TYPE_CHECKING, Final, Literal
 
 from litellm_proxy_extras._logging import logger
 from litellm_proxy_extras.migration_data_checks import (
-    CouldNotVerify,
     checks_for_index,
     find_blockers,
     migration_data_check_timeout_seconds,
@@ -240,21 +239,23 @@ def _without_comments(statement: str) -> str:
     return "\n".join(line for line in statement.splitlines() if not line.lstrip().startswith("--"))
 
 
-def request_log_index_names(
+def request_log_index_locations(
     connection: "psycopg.Connection[tuple[object, ...]]",
     schema: str,
     indexes: tuple[RequestLogIndex, ...] = REQUEST_LOG_INDEXES,
-) -> frozenset[str]:
-    """Every index name `ensure_request_log_indexes` owns in `schema`: each listed index and its
-    copy on every partition of its table, at any depth."""
+) -> frozenset[tuple[str, str]]:
+    """Every (table, index name) pair `ensure_request_log_indexes` owns in `schema`: each listed
+    index on its own table and its copy on every partition of that table, at any depth."""
     from psycopg.rows import class_row
 
     with connection.cursor(row_factory=class_row(_TreeTable)) as cursor:
         tables: Final = cursor.execute(
             _TABLE_TREES_SQL, (schema, sorted({index.table for index in indexes}))
         ).fetchall()
-    return frozenset(index.name for index in indexes) | frozenset(
-        index.partition_index_name(table.name) for index, table in product(indexes, tables) if index.table == table.root
+    return frozenset((index.table, index.name) for index in indexes) | frozenset(
+        (table.name, index.partition_index_name(table.name))
+        for index, table in product(indexes, tables)
+        if index.table == table.root
     )
 
 
@@ -612,7 +613,7 @@ def _reindex_in_place(connection: "psycopg.Connection[tuple[object, ...]]", sche
         connection.execute(sql.SQL("REINDEX INDEX CONCURRENTLY {}").format(sql.Identifier(schema, name)))
     except psycopg.Error as exc:
         logger.warning(
-            "Could not rebuild the invalid index %s on %s in place, leaving it for the next index build: %s",
+            "Could not rebuild the invalid index %s on %s in place: %s",
             name,
             table,
             exc,
@@ -632,11 +633,10 @@ def _build_leaf_index(
     """Build one plain table's or partition's index with CONCURRENTLY so writes keep
     flowing. The catalog is read under the migration lock, so a replica that saw an
     invalid index before the lock finds the valid one another replica just built and
-    leaves it. An invalid index left by an interrupted build is dropped and rebuilt, or
-    rebuilt in place when its entry sizes cannot be checked in time, since dropping it
-    would leave the table with no index until the check can finish; a valid index of the
-    same definition under another name is renamed rather than duplicated; an index of
-    that name on another table is a collision this code will not touch."""
+    leaves it. An invalid index left by an interrupted build is rebuilt in place, and
+    dropped and built again only when that fails; a valid index of the same definition
+    under another name is renamed rather than duplicated; an index of that name on
+    another table is a collision this code will not touch."""
     from psycopg import sql
 
     def build() -> bool:
@@ -648,20 +648,16 @@ def _build_leaf_index(
             return False
         if existing is not None and existing.valid:
             return True
-        if existing is None and _adopt_equivalent_index(connection, schema, table, name, index):
+        if existing is not None and _reindex_in_place(connection, schema, table, name):
+            return True
+        if existing is not None:
+            logger.info("Dropping the invalid index %s left by an interrupted build on %s", name, table)
+            connection.execute(sql.SQL("DROP INDEX CONCURRENTLY {}").format(sql.Identifier(schema, name)))
+        elif _adopt_equivalent_index(connection, schema, table, name, index):
             return True
         blockers: Final = find_blockers(
             connection, schema, checks_for_index(table, name, index.columns), migration_data_check_timeout_seconds()
         )
-        unverified: Final = bool(blockers) and all(isinstance(blocker, CouldNotVerify) for blocker in blockers)
-        if existing is not None and unverified:
-            logger.warning(
-                "Could not check the entries of the invalid index %s on %s in time, rebuilding it in place", name, table
-            )
-            return _reindex_in_place(connection, schema, table, name)
-        if existing is not None:
-            logger.info("Dropping the invalid index %s left by an interrupted build on %s", name, table)
-            connection.execute(sql.SQL("DROP INDEX CONCURRENTLY {}").format(sql.Identifier(schema, name)))
         if blockers:
             logger.warning("Not building index %s on %s. %s", name, table, report(blockers))
             return False

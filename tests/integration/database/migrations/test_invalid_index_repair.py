@@ -188,8 +188,8 @@ def test_the_background_build_rebuilds_an_invalid_index_in_place_when_its_entrie
 
 
 @requires_db
-def test_a_failed_in_place_rebuild_leaves_the_rest_of_the_index_build_to_run(
-    scratch_schema: str, monkeypatch: pytest.MonkeyPatch
+def test_an_index_too_long_to_rebuild_is_tried_once_and_the_rest_of_the_index_build_still_runs(
+    scratch_schema: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     with psycopg.connect(_base_url(), autocommit=True) as conn:
         conn.execute(f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" ({SPEND_LOGS_COLUMNS})')
@@ -210,10 +210,21 @@ def test_a_failed_in_place_rebuild_leaves_the_rest_of_the_index_build_to_run(
     monkeypatch.setenv(MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR, "0.01")
 
     assert ProxyExtrasDBManager.build_request_log_indexes() is False
+    assert _index_validity(scratch_schema).get(DAILY_SPEND_INDEX.name) is True, (
+        "an index after the failed rebuild must still be built"
+    )
 
-    validity: Final = _index_validity(scratch_schema)
-    assert validity[CALL_ID_INDEX.name] is False
-    assert validity.get(DAILY_SPEND_INDEX.name) is True, "an index after the failed rebuild must still be built"
+    assert ProxyExtrasDBManager.repair_invalid_indexes() is True
+    with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+        assert ProxyExtrasDBManager.build_request_log_indexes() is False
+
+    assert not any(name.endswith("_ccnew") for name in _index_validity(scratch_schema)), (
+        "the next boot must not run the failing rebuild again"
+    )
+    assert any(
+        CALL_ID_INDEX.name in record.getMessage() and MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR in record.getMessage()
+        for record in caplog.records
+    ), "the operator must be told how to let the check finish"
 
 
 @requires_db
@@ -238,6 +249,23 @@ def test_repair_leaves_a_size_capped_index_to_the_operator_on_the_legacy_spend_l
     assert ProxyExtrasDBManager.repair_invalid_indexes() is True
 
     assert _index_validity(scratch_schema) == {capped: False, call_id: True}
+
+
+@requires_db
+def test_repair_rebuilds_an_invalid_index_named_like_a_request_log_index_on_another_table(
+    scratch_schema: str,
+) -> None:
+    legacy: Final = "LiteLLM_SpendLogs_legacy"
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(
+            f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" ({SPEND_LOGS_COLUMNS}) PARTITION BY RANGE ("startTime")'
+        )
+        conn.execute(f'CREATE TABLE "{scratch_schema}"."{legacy}" ({SPEND_LOGS_COLUMNS})')
+    _leave_invalid_index(scratch_schema, legacy, CALL_ID_INDEX.name, "litellm_call_id")
+
+    assert ProxyExtrasDBManager.repair_invalid_indexes() is True
+
+    assert _index_validity(scratch_schema) == {CALL_ID_INDEX.name: True}
 
 
 @requires_db
