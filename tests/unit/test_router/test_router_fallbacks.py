@@ -1681,8 +1681,13 @@ _CALLER_SAP_SERVICE_KEY: Final = json.dumps({"clientid": "caller-client", "clien
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "caller_key",
-    (_CALLER_SAP_SERVICE_KEY, json.loads(_CALLER_SAP_SERVICE_KEY), json.dumps({"clientsecret": "caller-secret"})),
-    ids=("json", "mapping", "incomplete"),
+    (
+        _CALLER_SAP_SERVICE_KEY,
+        json.loads(_CALLER_SAP_SERVICE_KEY),
+        json.dumps({"clientsecret": "caller-secret"}),
+        json.dumps(_CALLER_SAP_SERVICE_KEY),
+    ),
+    ids=("json", "mapping", "incomplete", "double-encoded"),
 )
 async def test_sap_embedding_fallback_onto_another_provider_does_not_send_the_caller_sap_service_key(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, caller_key: str | dict[str, str]

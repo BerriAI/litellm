@@ -618,10 +618,12 @@ def leaves_caller_key_behind(
 
 
 def _is_sap_service_key(caller_key: object) -> bool:
-    """Whether the caller's key is a credential document, the shape of a SAP AI Core service key: a mapping or a
-    JSON object string, complete or not. Only a SAP deployment reads one; any other provider would get it whole as
-    its bearer."""
-    return isinstance(caller_key, Mapping) or (isinstance(caller_key, str) and caller_key.lstrip().startswith("{"))
+    """Whether the caller's key is a credential document, the shape of a SAP AI Core service key: a mapping, a JSON
+    object string or one JSON-encoded again, complete or not, as SAP's own credential reader takes them. Only a SAP
+    deployment reads one; any other provider would get it whole as its bearer."""
+    return isinstance(caller_key, Mapping) or (
+        isinstance(caller_key, str) and caller_key.lstrip().startswith(("{", '"'))
+    )
 
 
 def _resolves_its_own_openai_key(deployment: Mapping[str, object]) -> bool:
