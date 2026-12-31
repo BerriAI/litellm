@@ -721,7 +721,11 @@ async def test_test_model_connection_probe_pair_replaces_a_named_stored_api_key(
     traffic: Final = await _databricks_probe_traffic(
         {},
         {"api_key": "configured-pat", "api_base": _DBX_BASE},
-        {"litellm_credential_name": "dbx-stored", "databricks_client_id": "probe-id", "databricks_client_secret": "probe-secret"},
+        {
+            "litellm_credential_name": "dbx-stored",
+            "databricks_client_id": "probe-id",
+            "databricks_client_secret": "probe-secret",
+        },
         monkeypatch,
     )
 
@@ -734,7 +738,10 @@ async def test_test_model_connection_probe_pair_replaces_a_named_stored_api_key(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "sent_pair",
-    [{"databricks_client_id": "probe-id", "databricks_client_secret": "probe-secret"}, {"databricks_client_id": "probe-id"}],
+    [
+        {"databricks_client_id": "probe-id", "databricks_client_secret": "probe-secret"},
+        {"databricks_client_id": "probe-id"},
+    ],
     ids=["full_pair", "client_id_alone"],
 )
 async def test_test_model_connection_keeps_the_configured_key_when_the_probe_switches_to_another_provider(
@@ -746,7 +753,11 @@ async def test_test_model_connection_keeps_the_configured_key_when_the_probe_swi
         model_list=[
             {
                 "model_name": "dbx",
-                "litellm_params": {"model": "databricks/dbrx-instruct", "api_base": _DBX_BASE, "api_key": "configured-pat"},
+                "litellm_params": {
+                    "model": "databricks/dbrx-instruct",
+                    "api_base": _DBX_BASE,
+                    "api_key": "configured-pat",
+                },
                 "model_info": {"id": "dbx-pat"},
             }
         ]

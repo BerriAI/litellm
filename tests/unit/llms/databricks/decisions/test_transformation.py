@@ -241,14 +241,20 @@ def test_deployment_oauth_token_cache_isolation() -> None:
     )
     config: Final = DatabricksDecisionsConfig()
 
-    t1: Final = config.resolve_credential(None, _BASE, {"databricks_client_id": "dec-client-1", "databricks_client_secret": "dec-secret-1"})
+    t1: Final = config.resolve_credential(
+        None, _BASE, {"databricks_client_id": "dec-client-1", "databricks_client_secret": "dec-secret-1"}
+    )
     assert t1 == "cached-dec-token"
     assert token.call_count == 1
 
-    t2: Final = config.resolve_credential(None, _BASE, {"databricks_client_id": "dec-client-1", "databricks_client_secret": "dec-secret-1"})
+    t2: Final = config.resolve_credential(
+        None, _BASE, {"databricks_client_id": "dec-client-1", "databricks_client_secret": "dec-secret-1"}
+    )
     assert t2 == "cached-dec-token"
     assert token.call_count == 1
 
-    t3: Final = config.resolve_credential(None, _BASE, {"databricks_client_id": "dec-client-2", "databricks_client_secret": "dec-secret-1"})
+    t3: Final = config.resolve_credential(
+        None, _BASE, {"databricks_client_id": "dec-client-2", "databricks_client_secret": "dec-secret-1"}
+    )
     assert t3 == "cached-dec-token"
     assert token.call_count == 2

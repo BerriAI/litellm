@@ -945,7 +945,8 @@ def test_router_chat_completions_keep_the_deployment_api_key_over_a_router_defau
     chat: Final = respx_mock.post(_CHAT_URL_A).respond(json=_CHAT_RESPONSE_A)
     router: Final = Router(model_list=[_pat_deployment()], default_litellm_params=dict(_CONFIGURED_PAIR))
 
-    response: Final = router.chat.completions.create(  # pyright: ignore[reportAttributeAccessIssue]  # served by Router.__getattr__
+    router_chat: Final = router.chat  # pyright: ignore[reportAttributeAccessIssue]  # served by Router.__getattr__
+    response: Final = router_chat.completions.create(
         model="pat-model", messages=[{"role": "user", "content": "hi"}]
     )
 
@@ -1130,7 +1131,8 @@ def test_router_chat_completions_use_a_caller_pair_over_a_router_default_api_key
         default_litellm_params={"api_key": "router-default-pat"},
     )
 
-    response: Final = router.chat.completions.create(  # pyright: ignore[reportAttributeAccessIssue]  # served by Router.__getattr__
+    router_chat: Final = router.chat  # pyright: ignore[reportAttributeAccessIssue]  # served by Router.__getattr__
+    response: Final = router_chat.completions.create(
         model="oauth-model",
         messages=[{"role": "user", "content": "hi"}],
         databricks_client_id="caller-id",

@@ -311,7 +311,9 @@ def test_chat_validate_environment_rejects_half_deployment_pair_instead_of_mixin
     assert len(responses.calls) == 0
 
 
-_DEPLOYMENT_PAIR: Final = MappingProxyType({"databricks_client_id": "deployment-id", "databricks_client_secret": "deployment-secret"})
+_DEPLOYMENT_PAIR: Final = MappingProxyType(
+    {"databricks_client_id": "deployment-id", "databricks_client_secret": "deployment-secret"}
+)
 
 
 @pytest.mark.parametrize(
