@@ -432,6 +432,32 @@ class TestModelRoutesReloadForQuotaChecks:
         assert kept is not None and kept.litellm_params.model == _OLD_ROUTE
 
     @pytest.mark.asyncio
+    async def test_a_moved_model_whose_secret_could_not_load_moves_once_its_secret_loads(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.delenv("QA_UNSET_OIDC_TOKEN", raising=False)
+        proxy_config: Final = ProxyConfig()
+        router: Final = _router_with(("clip-token", _OLD_ROUTE, True))
+        monkeypatch.setattr("litellm.proxy.proxy_server.DB_RECONCILE_LOCK", asyncio.Lock())
+        monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+        monkeypatch.setattr("litellm.proxy.proxy_server.master_key", MASTER_KEY)
+        monkeypatch.setattr("litellm.proxy.proxy_server.llm_model_list", [])
+        monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+        monkeypatch.setattr(proxy_config, "_upsert_db_credentials", AsyncMock(return_value=True))
+        moved: Final = [_db_row("clip-token", _NEW_ROUTE, api_key="os.environ/oidc/env/QA_UNSET_OIDC_TOKEN")]
+        await proxy_config.reconcile_db_models(
+            prisma_client=_prisma_client(db_models=moved), proxy_logging_obj=MagicMock(), requested_at=time.monotonic()
+        )
+        monkeypatch.setenv("QA_UNSET_OIDC_TOKEN", "token-readable-now")
+
+        await proxy_config.reconcile_db_models(
+            prisma_client=_prisma_client(db_models=moved), proxy_logging_obj=MagicMock(), requested_at=time.monotonic()
+        )
+
+        served: Final = router.registry().deployment("clip-token")
+        assert served is not None and served.litellm_params.model == _NEW_ROUTE
+
+    @pytest.mark.asyncio
     async def test_a_worker_building_its_first_router_routes_names_by_the_aliases_the_db_writer_holds(
         self, monkeypatch: pytest.MonkeyPatch
     ):

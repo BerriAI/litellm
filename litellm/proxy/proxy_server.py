@@ -10545,14 +10545,16 @@ class ProxyConfig:
             changed: Final = tuple(self._load_db_model(router, row) for row in read.changed)
         if any(changed):
             self._schedule_model_info_refresh()
-        fetched_ids: Final = frozenset(row.model_id for row in read.changed)
+        loaded_now: Final = frozenset(
+            row.model_id for row, applied in zip(read.changed, changed, strict=True) if applied
+        )
         self._db_rows_loaded = _LoadedDbRows(
             router=weakref.ref(router),
             versions=MappingProxyType(
                 {
                     model_id: version
                     for model_id, version in read.versions.items()
-                    if model_id in fetched_ids or loaded.get(model_id) == version
+                    if model_id in loaded_now or loaded.get(model_id) == version
                 }
             ),
         )

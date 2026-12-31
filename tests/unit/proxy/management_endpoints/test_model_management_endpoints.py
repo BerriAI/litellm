@@ -10320,18 +10320,18 @@ async def test_team_model_patch_judges_a_project_alias_another_pod_just_pointed_
     prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(
         return_value=_team_model_row("jev-latest", _TEAM_RUNWAY_BY_PREFIX)
     )
-    prisma.writer_db.litellm_config.find_first = AsyncMock(
-        return_value=SimpleNamespace(
-            param_name="router_settings", param_value={"model_group_alias": {"jev-alias": "jev-latest"}}
-        )
-    )
     router: Final = _quota_router("jev-latest", {"model": "openai/jev-latest"}, _TEAM_RUNWAY_BY_PREFIX)
     router.apply(ChangeSet(settings={"model_group_alias": {"jev-alias": "openai-elsewhere"}}))
     _use_quota_proxy(monkeypatch, prisma, router)
     monkeypatch.setattr(proxy_server, "store_model_in_db", True)
-    monkeypatch.setattr(
-        proxy_server.proxy_config, "reconcile_db_models", AsyncMock(return_value=ModelRoutesReload(routes_current=True))
-    )
+
+    async def reload_applies_the_alias_the_db_writer_holds(
+        prisma_client: object, proxy_logging_obj: object, requested_at: float
+    ) -> ModelRoutesReload:
+        router.apply(ChangeSet(settings={"model_group_alias": {"jev-alias": "jev-latest"}}))
+        return ModelRoutesReload(routes_current=True)
+
+    monkeypatch.setattr(proxy_server.proxy_config, "reconcile_db_models", reload_applies_the_alias_the_db_writer_holds)
 
     with pytest.raises(ProxyException) as error:
         await patch_model(
@@ -10342,6 +10342,52 @@ async def test_team_model_patch_judges_a_project_alias_another_pod_just_pointed_
 
     assert error.value.code == "400"
     assert error.value.message.startswith("projects video-gen list 'jev-alias' without a positive rpm and tpm quota")
+
+
+@pytest.mark.asyncio
+async def test_team_wildcard_move_judges_a_name_whose_named_model_another_pod_just_deleted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    prisma: Final = _media_team_db("video-hd", {})
+    prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(
+        return_value=_team_model_row("video-*", {"model": "runwayml/*"})
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "model_name_media-team_team-row",
+                "litellm_params": {"model": "runwayml/*"},
+                "model_info": {"id": "team-row", "team_id": "media-team", "team_public_model_name": "video-*"},
+            },
+            {
+                "model_name": "model_name_media-team_video-hd-row",
+                "litellm_params": dict(_TEAM_RUNWAY),
+                "model_info": {"id": "video-hd-row", "team_id": "media-team", "team_public_model_name": "video-hd"},
+            },
+        ]
+    )
+    _use_quota_proxy(monkeypatch, prisma, router)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+
+    async def reload_drops_the_model_another_pod_deleted(
+        prisma_client: object, proxy_logging_obj: object, requested_at: float
+    ) -> ModelRoutesReload:
+        router.apply(ChangeSet(delete=("video-hd-row",)))
+        return ModelRoutesReload(routes_current=True)
+
+    monkeypatch.setattr(proxy_server.proxy_config, "reconcile_db_models", reload_drops_the_model_another_pod_deleted)
+
+    with pytest.raises(ProxyException) as error:
+        await patch_model(
+            model_id="team-row",
+            patch_data=updateDeployment(litellm_params=updateLiteLLMParams(**dict(_TEAM_VERTEX, model="vertex_ai/*"))),
+            user_api_key_dict=_ADMIN,
+        )
+
+    assert error.value.code == "400"
+    assert error.value.message.startswith("projects video-gen list 'video-hd' without a positive rpm and tpm quota")
 
 
 @pytest.mark.asyncio
