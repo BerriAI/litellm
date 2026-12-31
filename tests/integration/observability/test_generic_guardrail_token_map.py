@@ -39,6 +39,7 @@ TOKEN_MAP_QUOTED_TRUE: Final = "token-map-quoted-true"
 TOKEN_MAP_CHECKS_REPLY: Final = "token-map-checks-reply"
 TOKEN_MAP_BLOCKS_REPLY: Final = "token-map-blocks-reply"
 TOKEN_MAP_TURNED_OFF: Final = "token-map-turned-off"
+TOKEN_MAP_IGNORED: Final = "token-map-ignored"
 NO_TOKEN_MAP: Final = "no-token-map"
 TOKEN_MAP_EMPTY: Final = "token-map-empty"
 TOKEN_MAP_MALFORMED: Final = "token-map-malformed"
@@ -487,7 +488,11 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         }
                     },
                     "policy_attachments": [{"policy": "permissive", "models": [PERMISSIVE_POLICY_MODEL]}],
-                    "general_settings": {**config["general_settings"], "store_prompts_in_spend_logs": True},
+                    "general_settings": {
+                        **config["general_settings"],
+                        "store_prompts_in_spend_logs": True,
+                        "enable_claude_code_gateway": True,
+                    },
                     "litellm_settings": {
                         **config["litellm_settings"],
                         "callbacks": ["integration._support.redaction_probe.probe"],
@@ -496,6 +501,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         _moderation(REPLY_MODERATION, moderation.url),
                         _reply_masker(REPLY_MASKER, pii.url),
                         _guardrail(TOKEN_MAP, pii.url),
+                        _guardrail(TOKEN_MAP_IGNORED, pii.url, settings={"supports_token_map": False}),
                         _guardrail(TOKEN_MAP_QUOTED_TRUE, pii.url, settings={"supports_token_map": "true"}),
                         _guardrail(TOKEN_MAP_NAMES, pii.url, kind="names"),
                         _guardrail(TOKEN_MAP_PARTLY_MASKED, pii.url, kind="partly_masked"),
@@ -743,6 +749,16 @@ def test_messages_restores_text_and_tool_inputs_and_keeps_provider_and_logs_mask
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_messages_without_restoration_opt_in_return_the_masked_tool_input(rig: Rig, stream: bool) -> None:
+    _ = rig.pii.drain()
+    answer: Final = _messages(
+        rig, MESSAGES_MODEL, _marker(), EMAIL, stream=stream, call_id=str(uuid.uuid4()), guardrails=(TOKEN_MAP_IGNORED,)
+    )
+    assert [part.input for part in answer.content if part.type == "tool_use"] == [{"who": [EMAIL_PLACEHOLDER]}]
+    assert _guardrail_calls(rig) == ["request"]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
 def test_messages_checks_the_masked_reply_before_the_client_receives_the_value(rig: Rig, stream: bool) -> None:
     _ = rig.moderation.drain()
     _ = rig.pii.drain()
@@ -760,6 +776,22 @@ def test_messages_checks_the_masked_reply_before_the_client_receives_the_value(r
     checks: Final = [item.body.decode() for item in rig.moderation.drain()]
     assert checks and any(EMAIL_PLACEHOLDER in checked for checked in checks)
     assert all(EMAIL not in checked for checked in checks)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_cached_messages_use_the_readers_token_map(rig: Rig, stream: bool) -> None:
+    marker: Final = _marker()
+
+    def lookup(email: str) -> list[object]:
+        result: Final = _messages(rig, MESSAGES_MODEL, marker, email, stream=stream, call_id=str(uuid.uuid4()))
+        return [part.input for part in result.content if part.type == "tool_use"]
+
+    _ = rig.provider.drain()
+    assert lookup(EMAIL) == [{"who": [EMAIL, NAME]}]
+    assert _provider_bodies(rig)
+    _ = eventually(lambda: lookup(EMAIL), lambda _: not _provider_bodies(rig))
+    assert lookup(OTHER_EMAIL) == [{"who": [OTHER_EMAIL, NAME]}]
+    assert not _provider_bodies(rig)
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
@@ -996,6 +1028,11 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
     ("path", "body", "guardrail"),
     [
         (
+            "/claude_code_gateway/v1/messages",
+            {"model": MESSAGES_MODEL, "messages": [{"role": "user", "content": f"Email {EMAIL}"}], "max_tokens": 64},
+            TOKEN_MAP,
+        ),
+        (
             "/v1/chat/completions",
             {
                 "messages": [{"role": "user", "content": f"Email {EMAIL}"}],
@@ -1047,6 +1084,7 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
         ("/v1/responses", {"input": f"Email {EMAIL}"}, TOKEN_MAP),
     ],
     ids=[
+        "claude_code_gateway",
         "legacy_functions",
         "custom_tool",
         "mcp_tool_the_proxy_runs_itself",
