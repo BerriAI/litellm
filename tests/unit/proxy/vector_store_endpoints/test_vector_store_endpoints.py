@@ -4816,3 +4816,35 @@ async def test_an_agent_whose_access_group_cannot_be_read_is_capped_to_nothing_l
 
     assert response.status_code == 403, response.text
     assert upstream_requests == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_models", "expected_status", "expected_tokens"),
+    [
+        pytest.param(["openai/gpt-5.5"], 200, [_GRANTED_OPENAI_DEPLOYMENT_KEY], id="upstream_model_name"),
+        pytest.param(["gpt-qa-deployment-id"], 200, [_GRANTED_OPENAI_DEPLOYMENT_KEY], id="deployment_id"),
+        pytest.param(["litellm-*"], 403, [], id="pattern_matching_no_openai_deployment"),
+    ],
+)
+async def test_a_key_list_naming_a_deployment_another_way_matches_what_chat_allows(
+    monkeypatch: pytest.MonkeyPatch, key_models: list[str], expected_status: int, expected_tokens: list[str]
+) -> None:
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="hashed-other-name-key", models=key_models),
+        "GET",
+        "/v1/vector_stores",
+        None,
+        model_list=(
+            {
+                "model_name": "gpt-qa",
+                "litellm_params": {"model": "openai/gpt-5.5", "api_key": _GRANTED_OPENAI_DEPLOYMENT_KEY},
+                "model_info": {"id": "gpt-qa-deployment-id"},
+            },
+            *(deployment for deployment in _QA_MODEL_LIST if deployment["model_name"] != "gpt-qa"),
+        ),
+    )
+
+    assert response.status_code == expected_status, response.text
+    assert _bearer_tokens(upstream_requests) == expected_tokens

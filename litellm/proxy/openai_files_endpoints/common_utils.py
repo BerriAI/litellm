@@ -17,6 +17,7 @@ from typing import (
     Literal,
     Optional,
     Protocol,
+    TypeAlias,
     cast,  # noqa: TID251  # prisma types Json columns as fields.Json but de-serializes them to plain python on read
     get_args,
     runtime_checkable,
@@ -615,7 +616,7 @@ async def model_less_provider_credentials(
     return None if team_deployment is None else team_deployment.credentials
 
 
-_A_MODEL_NO_LIST_NAMES: Final = "litellm-model-access-probe-0c6e4b1d"
+_A_MODEL_NO_LIST_NAMES: Final = "~~~~"
 
 
 async def caller_has_a_model_limit(llm_router: Optional["Router"], user_api_key_dict: "UserAPIKeyAuth") -> bool:
@@ -685,6 +686,27 @@ async def _key_access_group_models(user_api_key_dict: "UserAPIKeyAuth") -> tuple
 
     groups: Final = await get_access_group_tables(
         user_api_key_dict.access_group_ids or (), prisma_client, user_api_key_cache, proxy_logging_obj
+    )
+    return tuple(itertools.chain.from_iterable(group.access_model_names for group in groups))
+
+
+async def _team_access_group_models(user_api_key_dict: "UserAPIKeyAuth") -> tuple[str, ...]:
+    from litellm.proxy.auth.auth_checks import get_access_group_tables, get_team_object
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    if user_api_key_dict.team_id is None:
+        return ()
+    try:
+        team: Final = await get_team_object(
+            team_id=user_api_key_dict.team_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    except Exception:  # noqa: BLE001  # an unreadable team adds no grant, the full check still runs on what is left
+        return ()
+    groups: Final = await get_access_group_tables(
+        team.access_group_ids or (), prisma_client, user_api_key_cache, proxy_logging_obj
     )
     return tuple(itertools.chain.from_iterable(group.access_model_names for group in groups))
 
@@ -777,7 +799,7 @@ async def _list_the_caller_is_held_to(
         return await _personal_key_teams_models(llm_router, user_api_key_dict)
     agent_models: Final = await _agent_ceiling_models(user_api_key_dict)
     if agent_models is not None:
-        return agent_models
+        return _expanded(llm_router, user_api_key_dict.team_id, agent_models) or (None if agent_models else ())
     held: Final = (
         _key_model_allowlist(llm_router, user_api_key_dict)
         or _expanded(llm_router, user_api_key_dict.team_id, tuple(user_api_key_dict.team_models or ()))
@@ -785,25 +807,102 @@ async def _list_the_caller_is_held_to(
         or _expanded(llm_router, user_api_key_dict.team_id, await _project_models(user_api_key_dict))
         or _expanded(llm_router, user_api_key_dict.team_id, await _team_member_models(user_api_key_dict))
     )
-    if held:
-        return (*held, *await _key_access_group_models(user_api_key_dict))
-    return await _personal_key_teams_models(llm_router, user_api_key_dict)
+    if not held:
+        return await _personal_key_teams_models(llm_router, user_api_key_dict)
+    granted_by_groups: Final = (
+        *await _key_access_group_models(user_api_key_dict),
+        *await _team_access_group_models(user_api_key_dict),
+    )
+    expanded_group_grants: Final = _expanded(llm_router, user_api_key_dict.team_id, granted_by_groups)
+    if granted_by_groups and not expanded_group_grants:
+        return None
+    return (*held, *expanded_group_grants)
+
+
+class _DeploymentParams(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    model: str = ""
+
+
+class _DeploymentInfo(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    id: str | None = None
+    team_public_model_name: str | None = None
+
+
+class _DeploymentNames(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    model_name: str
+    litellm_params: _DeploymentParams = _DeploymentParams()
+    model_info: _DeploymentInfo = _DeploymentInfo()
+
+
+_DEPLOYMENTS: Final = TypeAdapter(tuple[_DeploymentNames, ...])
+
+
+def _names_of(deployment: _DeploymentNames) -> tuple[str, ...]:
+    return tuple(
+        name
+        for name in (
+            deployment.model_name,
+            deployment.model_info.team_public_model_name,
+            deployment.litellm_params.model,
+            deployment.model_info.id,
+        )
+        if name
+    )
+
+
+def _group_identifier_pairs(deployments: Sequence[_DeploymentNames]) -> Iterator[tuple[str, str]]:
+    for deployment in deployments:
+        names = _names_of(deployment)
+        for group in {deployment.model_name, deployment.model_info.team_public_model_name or deployment.model_name}:
+            yield from ((group, name) for name in names)
+
+
+_RegistryVersion: TypeAlias = tuple[int, int]
+_identifiers_by_registry_version: Final[dict[_RegistryVersion, Mapping[str, frozenset[str]]]] = {}  # mutable-ok: cache
+
+
+def _identifiers_by_group(llm_router: "Router") -> Mapping[str, frozenset[str]]:
+    version: Final = (id(llm_router), llm_router.registry().version)
+    cached: Final = _identifiers_by_registry_version.get(version)
+    if cached is not None:
+        return cached
+    pairs: Final = sorted(_group_identifier_pairs(_DEPLOYMENTS.validate_python(llm_router.registry().all() or ())))
+    identifiers: Final = MappingProxyType(
+        {
+            group: frozenset(name for _, name in grouped)
+            for group, grouped in itertools.groupby(pairs, key=lambda pair: pair[0])
+        }
+    )
+    _identifiers_by_registry_version.clear()
+    _identifiers_by_registry_version[version] = identifiers
+    return identifiers
 
 
 def _names_the_caller_may_reach(
-    names: Sequence[str], allowlist: Sequence[str] | None, aliases: Mapping[str, str]
+    names: Sequence[str],
+    allowlist: Sequence[str] | None,
+    aliases: Mapping[str, str],
+    identifiers_by_group: Mapping[str, frozenset[str]],
 ) -> tuple[str, ...]:
     if allowlist is None:
         return tuple(names)
-    aliases_of: Final = {
-        target: tuple(alias for alias, aliased in aliases.items() if aliased == target) for target in names
+    reachable_by: Final = {
+        name: (
+            *identifiers_by_group.get(name, (name,)),
+            *(alias for alias, aliased in aliases.items() if aliased == name),
+        )
+        for name in names
     }
     return tuple(
         name
         for name in names
-        if "*" in name
-        or _key_reaches(name, allowlist)
-        or any(_key_reaches(alias, allowlist) for alias in aliases_of[name])
+        if "*" in name or any(_key_reaches(identifier, allowlist) for identifier in reachable_by[name])
     )
 
 
@@ -826,8 +925,17 @@ async def provider_credentials_the_caller_may_use(
         )
         return model is not None and await is_model_allowed_for_key(model, user_api_key_dict, llm_router)
 
+    identifiers_by_group: Final = _identifiers_by_group(llm_router)
+
     async def caller_may_use(model_name: str) -> bool:
-        for name in (model_name, *(alias for alias, target in aliases.items() if target == model_name)):
+        names: Final = dict.fromkeys(
+            (
+                model_name,
+                *(alias for alias, target in aliases.items() if target == model_name),
+                *identifiers_by_group.get(model_name, ()),
+            )
+        )
+        for name in names:
             if await caller_may_use_by(name):
                 return True
         return False
@@ -837,7 +945,10 @@ async def provider_credentials_the_caller_may_use(
 
     async def first_usable(allowlist: Sequence[str] | None) -> Mapping[str, object] | None:
         candidate_names: Final = _names_the_caller_may_reach(
-            tuple(dict.fromkeys(registry.names(team_id=team_id))), allowlist, aliases
+            tuple(dict.fromkeys(registry.names(team_id=team_id))),
+            allowlist,
+            aliases,
+            identifiers_by_group,
         )
         provider_deployments: Final = tuple(
             (model_name, deployment_credentials)
