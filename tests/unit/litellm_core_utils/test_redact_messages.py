@@ -735,9 +735,29 @@ def test_redaction_hides_mcp_call_arguments_output_and_error_in_responses_api_ou
         object="response",
         status="completed",
         output=[
-            {"id": "mcp_1", "type": "mcp_call", "server_label": "wiki", "name": "lookup", "arguments": SECRET, "output": SECRET},
-            {"id": "mcp_2", "type": "mcp_call", "server_label": "wiki", "name": "lookup", "arguments": SECRET, "error": SECRET},
-            {"id": "mcpr_1", "type": "mcp_approval_request", "server_label": "wiki", "name": "lookup", "arguments": SECRET},
+            {
+                "id": "mcp_1",
+                "type": "mcp_call",
+                "server_label": "wiki",
+                "name": "lookup",
+                "arguments": SECRET,
+                "output": SECRET,
+            },
+            {
+                "id": "mcp_2",
+                "type": "mcp_call",
+                "server_label": "wiki",
+                "name": "lookup",
+                "arguments": SECRET,
+                "error": SECRET,
+            },
+            {
+                "id": "mcpr_1",
+                "type": "mcp_approval_request",
+                "server_label": "wiki",
+                "name": "lookup",
+                "arguments": SECRET,
+            },
         ],
     )
 
@@ -764,7 +784,9 @@ def test_redaction_hides_mcp_call_arguments_output_and_error_in_responses_api_ou
 @pytest.mark.parametrize("shape", ["object", "dict"])
 def test_redaction_keeps_the_gateway_mcp_tools_that_ran_for_tool_usage_but_hides_their_results(shape: str) -> None:
     response: Final = LiteLLM_Proxy_MCP_Handler.add_mcp_output_elements_to_response(
-        ResponsesAPIResponse(id="resp_1", created_at=1, model="gpt-5.6", object="response", status="completed", output=[]),
+        ResponsesAPIResponse(
+            id="resp_1", created_at=1, model="gpt-5.6", object="response", status="completed", output=[]
+        ),
         mcp_tools_fetched=[],
         tool_results=[
             {"tool_call_id": "call_1", "result": SECRET, "name": "city_facts-get_city_fact"},
