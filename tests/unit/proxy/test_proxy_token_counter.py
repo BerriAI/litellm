@@ -12107,13 +12107,14 @@ _RESPONSES_REPLY: Final = {
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("set_on_deployment", [False, True])
+@pytest.mark.parametrize("format_source", ["request", "deployment", "router_default"])
 @pytest.mark.parametrize("model", ["openai/o3-deep-research", "openai/gpt-4", "openai/gpt-4.1"])
 async def test_utils_count_sends_a_json_schema_only_when_drop_params_inference_sends_it(
-    monkeypatch: pytest.MonkeyPatch, model: str, set_on_deployment: bool
+    monkeypatch: pytest.MonkeyPatch, model: str, format_source: str
 ) -> None:
-    deployment_format: Final = {"response_format": _STRICT_WEATHER_FORMAT} if set_on_deployment else {}
-    request_format: Final = {} if set_on_deployment else {"response_format": _STRICT_WEATHER_FORMAT}
+    schema_format: Final = {"response_format": _STRICT_WEATHER_FORMAT}
+    deployment_format: Final = schema_format if format_source == "deployment" else {}
+    request_format: Final = schema_format if format_source == "request" else {}
     router: Final = Router(
         model_list=[
             {
@@ -12121,6 +12122,7 @@ async def test_utils_count_sends_a_json_schema_only_when_drop_params_inference_s
                 "litellm_params": {"model": model, "api_key": "<API_KEY>", "drop_params": True, **deployment_format},
             }
         ],
+        default_litellm_params=schema_format if format_source == "router_default" else None,
         num_retries=0,
     )
     monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)

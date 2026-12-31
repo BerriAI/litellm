@@ -17879,6 +17879,7 @@ def _dropping_completion_target(
     messages_format: TokenCountMessagesFormat,
     count_deployment: Mapping[str, object] | None,
     request_params: Mapping[str, object],
+    deployment_defaults: Mapping[str, object],
 ) -> DroppingCompletionTarget | None:
     if not deployment_drops_params(count_deployment) or not _reaches_completion(
         deployment, request_model, responses_request, messages_format, request_params
@@ -17893,7 +17894,7 @@ def _dropping_completion_target(
         custom_llm_provider=custom_llm_provider,
         model_info=deployment.get("model_info"),
         base_model=_inference_base_model(deployment, responses_request or {}),
-        litellm_params=_DEPLOYMENT_LITELLM_PARAMS.validate_python((count_deployment or {}).get("litellm_params") or {}),
+        litellm_params=deployment_defaults,
         api_base=_deployment_api_base(deployment, responses_request),
     )
 
@@ -18020,7 +18021,13 @@ async def _count_request_tokens(
         prompt_only and custom_llm_provider in _PROVIDERS_COUNTING_WITHOUT_MESSAGES
     )
     completion_target: Final = _dropping_completion_target(
-        deployment_view, request.model, responses_request, messages_format, count_deployment, count_litellm_params
+        deployment_view,
+        request.model,
+        responses_request,
+        messages_format,
+        count_deployment,
+        count_litellm_params,
+        deployment_defaults,
     )
     sent_messages: Final = _counted_request_messages(messages, messages_format, count_deployment)
     continues_conversation: Final = bool(_responses_routing_kwargs(responses_request).get("previous_response_id"))
