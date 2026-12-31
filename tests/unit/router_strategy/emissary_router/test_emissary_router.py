@@ -39,6 +39,17 @@ CONFIG: Final = EmissaryRouterConfig(
     ),
     default="opus",
 )
+LOGGING_SETTINGS: Final = pytest.mark.parametrize(
+    ("globally_off", "request_params", "text_kept"),
+    [
+        pytest.param(False, {}, True, id="logging-on"),
+        pytest.param(True, {}, False, id="global-off"),
+        pytest.param(False, {"turn_off_message_logging": True}, False, id="request-off"),
+        pytest.param(False, {"turn_off_message_logging": "True"}, False, id="key-or-team-off"),
+        pytest.param(False, {"metadata": {"turn_off_message_logging": True}}, False, id="request-metadata-off"),
+        pytest.param(True, {"turn_off_message_logging": False}, True, id="request-on-over-global-off"),
+    ],
+)
 Result = EmissaryRouteResponse | EmissaryCallFailure
 
 
@@ -265,9 +276,9 @@ async def test_invalid_router_config_logs_detail_at_error(caplog: pytest.LogCapt
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("message_logging_off", [False, True])
+@LOGGING_SETTINGS
 @pytest.mark.parametrize(
-    ("result", "service_text", "kept"),
+    ("result", "service_text", "always_logged"),
     [
         (EmissaryCallFailure("invalid_router_config", 400, "quoted-text"), "quoted-text", "status 400"),
         (answer(SONNET), "no session found", "no_session"),
@@ -276,19 +287,24 @@ async def test_invalid_router_config_logs_detail_at_error(caplog: pytest.LogCapt
     ids=["failure-detail", "warning-message", "unmapped-group"],
 )
 async def test_service_text_is_logged_only_with_message_logging_on(
-    result: Result, service_text: str, kept: str, message_logging_off: bool, caplog: pytest.LogCaptureFixture
+    result: Result,
+    service_text: str,
+    always_logged: str,
+    globally_off: bool,
+    request_params: Mapping[str, object],
+    text_kept: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    kwargs: Final = {
-        **request(),
-        "standard_callback_dynamic_params": {"turn_off_message_logging": message_logging_off},
-    }
+    monkeypatch.setattr(litellm, "turn_off_message_logging", globally_off)
+    kwargs: Final = {**request(), **request_params}
 
     with caplog.at_level("DEBUG", logger=verbose_router_logger.name):
         await hook(emissary(FakeClient(result)), kwargs)
     logged: Final = "\n".join(record.getMessage() for record in caplog.records)
 
-    assert kept in logged
-    assert (service_text in logged) is not message_logging_off
+    assert always_logged in logged
+    assert (service_text in logged) is text_kept
 
 
 @pytest.mark.asyncio
@@ -309,22 +325,26 @@ async def test_service_text_is_not_logged_for_a_no_log_request_that_redact_mode_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("message_logging_off", [False, True])
+@LOGGING_SETTINGS
 @pytest.mark.parametrize(
     "result", [answer(SONNET), answer(("gpt", "gpt-group", None))], ids=["decided", "no-mapped-candidate"]
 )
-async def test_reason_is_stored_only_with_message_logging_on(result: Result, message_logging_off: bool) -> None:
-    kwargs: Final = {
-        **request(),
-        "standard_callback_dynamic_params": {"turn_off_message_logging": message_logging_off},
-    }
+async def test_reason_is_stored_only_with_message_logging_on(
+    result: Result,
+    globally_off: bool,
+    request_params: Mapping[str, object],
+    text_kept: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", globally_off)
+    kwargs: Final = {**request(), **request_params}
 
     _ = await hook(emissary(FakeClient(result)), kwargs)
     stored: Final = read_route_state(kwargs)
 
     assert stored is not None
     assert stored.decision_id == "d1"
-    assert stored.reason == (None if message_logging_off else "cheapest capable")
+    assert stored.reason == ("cheapest capable" if text_kept else None)
 
 
 @pytest.mark.asyncio

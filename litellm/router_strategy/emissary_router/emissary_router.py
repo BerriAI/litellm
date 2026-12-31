@@ -8,6 +8,7 @@ from typing import Final, Protocol
 
 from litellm._logging import verbose_router_logger
 from litellm.caching.redis_cache import RedisTimeoutLogThrottle
+from litellm.litellm_core_utils.initialize_dynamic_callback_params import initialize_standard_callback_dynamic_params
 from litellm.litellm_core_utils.redact_messages import (
     is_redacted_no_log_call,
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped dict
@@ -66,7 +67,7 @@ def _message_logging_off(request_kwargs: Mapping[str, object]) -> bool:
     return is_redacted_no_log_call(request_kwargs) or should_redact_message_logging(
         {
             "litellm_params": request_kwargs,
-            "standard_callback_dynamic_params": request_kwargs.get("standard_callback_dynamic_params"),
+            "standard_callback_dynamic_params": initialize_standard_callback_dynamic_params(dict(request_kwargs)),
         }
     )
 
