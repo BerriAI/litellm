@@ -1,5 +1,6 @@
 suite: test monolith mode
 templates:
+  - NOTES.txt
   - monolith/deployment.yaml
   - monolith/service.yaml
   - monolith/hpa.yaml
@@ -28,6 +29,50 @@ templates:
 values:
   - ./values/required.yaml
 tests:
+  - it: install notes suggest a port-forward only for the gateway when backend and ui are disabled
+    template: NOTES.txt
+    set:
+      backend.enabled: false
+      ui.enabled: false
+      gateway.service.port: 4100
+    asserts:
+      - matchRegexRaw:
+          pattern: '(?m)port-forward svc/\S+-gateway 4100$'
+      - notMatchRegexRaw:
+          pattern: 'port-forward svc/\S+-(backend|ui) '
+
+  - it: install notes suggest a port-forward only for the backend when gateway and ui are disabled
+    template: NOTES.txt
+    set:
+      gateway.enabled: false
+      ui.enabled: false
+    asserts:
+      - matchRegexRaw:
+          pattern: 'port-forward svc/\S+-backend '
+      - notMatchRegexRaw:
+          pattern: 'port-forward svc/\S+-(gateway|ui) '
+
+  - it: install notes suggest a port-forward only for the ui when gateway and backend are disabled
+    template: NOTES.txt
+    set:
+      gateway.enabled: false
+      backend.enabled: false
+    asserts:
+      - matchRegexRaw:
+          pattern: 'port-forward svc/\S+-ui '
+      - notMatchRegexRaw:
+          pattern: 'port-forward svc/\S+-(gateway|backend) '
+
+  - it: install notes drop the component and port-forward headings when no component is enabled
+    template: NOTES.txt
+    set:
+      gateway.enabled: false
+      backend.enabled: false
+      ui.enabled: false
+    asserts:
+      - notMatchRegexRaw:
+          pattern: 'Components:|Port-forward examples:|port-forward svc/'
+
   - it: monolith ignores a leftover invalid UI public URL
     set:
       monolith.enabled: true
@@ -426,6 +471,26 @@ tests:
           path: spec.template.spec.containers[1].args[0]
           value: metrics
         template: monolith/deployment.yaml
+
+  - it: keeps the monolith metrics service name within 63 characters on a long release name and points the KEDA job selector at it
+    release:
+      name: customer-facing-inference-east-deployment-canary
+    set:
+      monolith.enabled: true
+      gateway.metricsServer.enabled: true
+      gateway.hpa.enabled: false
+      gateway.keda.enabled: true
+      gateway.keda.prometheus.serverAddress: http://prometheus:9090
+      gateway.keda.prometheus.targetRequestsPerSecond: 50
+    asserts:
+      - equal:
+          path: metadata.name
+          value: customer-facing-inference-east-deployment-cana-f6b14159-metrics
+        template: monolith/service-metrics.yaml
+      - equal:
+          path: spec.triggers[0].metadata.query
+          value: sum(rate(litellm_proxy_total_requests_metric_total{namespace="NAMESPACE",job="customer-facing-inference-east-deployment-cana-f6b14159-metrics"}[1m]))
+        template: monolith/keda.yaml
 
   - it: monolith collector sidecar runs the collector dispatcher from the same image
     set:

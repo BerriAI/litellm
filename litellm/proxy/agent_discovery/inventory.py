@@ -2,6 +2,7 @@ import base64
 import hashlib
 import json
 from datetime import datetime
+from types import MappingProxyType
 from typing import Final
 from uuid import UUID
 
@@ -9,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .health import DiscoverySourceHealth, health, stale
 from .records import Conflict, Transaction
-from .registration import Registration, Targets, registration, registrations
+from .registration import Models, Registration, Targets, registration, registrations
 
 
 class DiscoveredAgent(BaseModel):
@@ -43,7 +44,9 @@ class Cursor(BaseModel):
     external_id: str = Field(pattern=r"^[^\x00]*$")
 
 
-async def inventory(tx: Transaction, source_id: UUID | None, missing: bool, cursor: str | None) -> DiscoveryInventory:
+async def inventory(
+    tx: Transaction, source_id: UUID | None, missing: bool, cursor: str | None, models: Models = MappingProxyType({})
+) -> DiscoveryInventory:
     selected: Final = (tx.get(source_id),) if source_id else tuple(r for r in tx.records if r.state != "retired")
     records: Final = {r.source_id: r for r in selected}
     versions: Final = [(str(r.source_id), r.inventory_revision) for r in selected]
@@ -60,7 +63,7 @@ async def inventory(tx: Transaction, source_id: UUID | None, missing: bool, curs
             """SELECT * FROM "LiteLLM_ResourceDiscoveryInventory"
         WHERE source_id=ANY(%s::uuid[]) AND resource_type='agent' AND (missing_since IS NOT NULL)=%s
         AND (%s::uuid IS NULL OR (source_id,external_id)>(%s::uuid,%s::text))
-        ORDER BY source_id,external_id LIMIT 26""",
+        ORDER BY source_id,external_id LIMIT 101""",
             (
                 ids,
                 missing,
@@ -89,14 +92,15 @@ async def inventory(tx: Transaction, source_id: UUID | None, missing: bool, curs
                     str(row["external_id"]),
                     targets,
                     row["source_id"] in fresh,
+                    models,
                 ),
             }
         )
-        for row in rows[:25]
+        for row in rows[:100]
     )
     token: Final = (
-        Cursor(snapshot=snapshot, source_id=UUID(str(rows[24]["source_id"])), external_id=str(rows[24]["external_id"]))
-        if len(rows) > 25
+        Cursor(snapshot=snapshot, source_id=UUID(str(rows[99]["source_id"])), external_id=str(rows[99]["external_id"]))
+        if len(rows) > 100
         else None
     )
     status: Final = health(tx)

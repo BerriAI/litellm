@@ -31,6 +31,7 @@ def _otel_runtime() -> (
         Callable[[str, PhaseEventAttributes | None], None],
         Callable[[PhaseAttributes], None],
         Callable[[str, float | None, Span | None, bool], AbstractContextManager[None]],
+        Callable[[object], None],
     ]
     | None
 ):
@@ -50,6 +51,7 @@ def _otel_runtime() -> (
         logger.phase_event,
         logger.phase_attributes,
         logger.background_job_span,
+        logger.stamp_server_span_metadata,
     )
 
 
@@ -113,3 +115,10 @@ def phase_attributes(attributes: PhaseAttributes) -> None:
     if runtime is None:
         return
     runtime[3](attributes)
+
+
+def stamp_server_span_metadata(request_data: object) -> None:
+    runtime: Final = _otel_runtime()
+    if runtime is None:
+        return
+    runtime[5](request_data)

@@ -207,6 +207,21 @@ describe("switching between Spend Insights and old mode", () => {
     await waitFor(() => expect(screen.getByLabelText("Sidebar mode")).toHaveTextContent("insights"));
   });
 
+  it("follows a mode chosen in another tab after switching back to Spend Insights", async () => {
+    const { url } = await open("", <SidebarMode />);
+    fireEvent.click(oldMode());
+    await waitFor(() => expect(url()).toBe("section=traces"));
+    fireEvent.click(screen.getByRole("button", { name: /Try Spend Insights/ }));
+    await waitFor(() => expect(url()).toBe(""));
+    expect(insightsHeading()).toBeVisible();
+    act(() => {
+      window.localStorage.setItem("litellm-lens-view", '"traces"');
+      window.dispatchEvent(new StorageEvent("storage", { key: "litellm-lens-view", newValue: '"traces"' }));
+    });
+    expect(await oldLens()).toBeVisible();
+    expect(screen.getByLabelText("Sidebar mode")).toHaveTextContent("traces");
+  });
+
   it("marks Spend Insights as beta even when new badges are turned off", async () => {
     window.localStorage.setItem("disableShowNewBadge", "true");
     await open();

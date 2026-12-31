@@ -165,6 +165,7 @@ class SupportedGuardrailIntegrations(Enum):
     DECISION_MODEL = "decision_model"
     COLLIEAI = "collieai"
     REALMLABS = "realmlabs"
+    TRENDAI = "trendai"
 
 
 class Role(Enum):
@@ -675,7 +676,9 @@ class BedrockGuardrailConfigModel(LiteLLMBaseModel):
         gt=0,
         description="ApplyGuardrail: batch size, in characters, used to re-send content after AWS "
         "has rejected a request as too large. Requests AWS accepts are always sent in a single "
-        "call, so this has no effect until a rejection happens. Defaults to 25,000; a batch AWS "
+        "call, so this has no effect until a rejection happens. A text-units-per-second throttle "
+        "on content longer than this is split the same way, and shorter content is retried whole, "
+        "so raise it when the account's per-second quota is above 25 text units. Defaults to 25,000; a batch AWS "
         "still rejects is bisected automatically, so this value only trades round trips against "
         "batch size and cannot fail a request on its own.",
     )
@@ -1257,7 +1260,7 @@ class BaseLitellmParams(ContentFilterConfigModel):  # works for new and patch up
         default="fail_closed",
         description=(
             "Behavior when a guardrail endpoint is unreachable due to network errors. "
-            "Implemented by guardrail='generic_guardrail_api', 'agent_365', 'akto', 'vigil_guard', 'repelloai', 'headroom', 'compresr', and 'typesafe'. "
+            "Implemented by guardrail='generic_guardrail_api', 'agent_365', 'akto', 'vigil_guard', 'repelloai', 'headroom', 'compresr', 'typesafe', and 'trendai'. "
             "'fail_closed' raises an error (default). 'fail_open' logs a critical error and allows the request to proceed. "
             "Also implemented by guardrail='decision_model'."
         ),

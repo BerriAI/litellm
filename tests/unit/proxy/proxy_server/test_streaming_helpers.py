@@ -36,6 +36,7 @@ import litellm.proxy.proxy_server as ps
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RETURN_RAW_MODEL_NAME_METADATA_KEY
 from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.lago import LagoLogger
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import create_response
@@ -51,7 +52,6 @@ from litellm.proxy.proxy_server import (
     _restamp_streaming_chunk_model,
     _serialize_streaming_chunk,
     async_data_generator,
-    data_generator,
     select_data_generator,
 )
 from litellm.types.llms.openai import (
@@ -513,39 +513,8 @@ class _FakeStream:
 # ---------------------------------------------------------------------------
 
 
-def test_data_generator_yields_sse_lines_for_dict_chunks():
-    class DictChunk:
-        def __init__(self, payload):
-            self._payload = payload
-
-        def dict(self):
-            return self._payload
-
-    chunks = [
-        DictChunk({"id": "1", "object": "chat.completion.chunk", "model": "gpt-4"}),
-        DictChunk({"id": "2", "object": "chat.completion.chunk", "model": "gpt-4"}),
-    ]
-    out = list(data_generator(chunks))
-
-    assert len(out) == 2
-    payloads = [json.loads(line.removeprefix("data: ").rstrip("\n\n")) for line in out]
-    assert normalize(payloads[0]) == {
-        "id": "<VOLATILE>",
-        "object": "chat.completion.chunk",
-        "model": "gpt-4",
-    }
-    assert payloads[1]["model"] == "gpt-4"
 
 
-def test_data_generator_fallback_when_dict_raises_exception():
-    class BadChunk:
-        def dict(self):
-            raise RuntimeError("cannot serialize")
-
-    # When .dict() raises, the inner json.dumps(chunk) on a non-JSON-serializable
-    # instance also raises — the generator does not catch the second failure.
-    with pytest.raises((TypeError, RuntimeError)):
-        list(data_generator([BadChunk()]))
 
 
 # ---------------------------------------------------------------------------
@@ -1281,6 +1250,113 @@ async def test_async_data_generator_runs_a_per_chunk_hook_assigned_mid_stream_on
     ps.ProxyLogging._callback_capabilities_cache.clear()
 
     assert (seen, len(sent)) == (["onetwo", "onetwothree"], 4)
+
+
+async def _frames_of_text_stream(chunks: AsyncIterator[ModelResponseStream]) -> list[str]:
+    ps.ProxyLogging._callback_capabilities_cache.clear()
+    frames = [
+        frame
+        async for frame in async_data_generator(
+            response=chunks, user_api_key_dict=_user_auth(), request_data={"model": "gpt-4"}
+        )
+    ]
+    ps.ProxyLogging._callback_capabilities_cache.clear()
+    return frames
+
+
+async def _two_chunk_stream() -> AsyncIterator[ModelResponseStream]:
+    yield _simple_chunk(content="one")
+    yield _simple_chunk(content="two")
+
+
+class _GuardrailWithFailingHookLookup(CustomGuardrail):
+    def __getattribute__(self, name: str) -> object:
+        if name == "async_post_call_streaming_hook":
+            raise RuntimeError("per-chunk hook lookup failed")
+        return super().__getattribute__(name)
+
+
+@pytest.mark.asyncio
+async def test_unselected_guardrail_whose_per_chunk_hook_lookup_fails_does_not_break_the_stream(monkeypatch):
+    unselected = _GuardrailWithFailingHookLookup(
+        guardrail_name="not-requested", default_on=False, event_hook="post_call"
+    )
+    monkeypatch.setattr(litellm, "callbacks", [unselected])
+
+    frames = await _frames_of_text_stream(_two_chunk_stream())
+
+    assert [json.loads(frame[len("data: ") :])["choices"][0]["delta"]["content"] for frame in frames[:-1]] == [
+        "one",
+        "two",
+    ]
+    assert frames[-1] == "data: [DONE]\n\n"
+
+
+@pytest.mark.asyncio
+async def test_per_chunk_hook_patched_onto_custom_logger_runs_beside_a_guardrail(monkeypatch):
+    seen: list[str] = []
+
+    async def record_text_so_far(self: CustomLogger, user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
+        seen.append(response)
+
+    monkeypatch.setattr(CustomLogger, "async_post_call_streaming_hook", record_text_so_far)
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [CustomGuardrail(guardrail_name="scans-whole-stream", default_on=True, event_hook="post_call")],
+    )
+
+    await _frames_of_text_stream(_two_chunk_stream())
+
+    assert seen == ["one", "onetwo"]
+
+
+@pytest.mark.asyncio
+async def test_string_callback_whose_instance_appears_mid_stream_checks_the_rest_of_that_stream(monkeypatch):
+    seen: list[str] = []
+
+    class _RecordsEachChunk(LagoLogger):
+        def __init__(self) -> None:
+            CustomLogger.__init__(self)
+
+        async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
+            seen.append(response)
+
+    loggers: list[CustomLogger] = []
+    monkeypatch.setattr(litellm.litellm_core_utils.litellm_logging, "_in_memory_loggers", loggers)
+    monkeypatch.setattr(litellm, "callbacks", ["lago", CustomGuardrail(guardrail_name="scans-whole-stream")])
+
+    async def provider_stream() -> AsyncIterator[ModelResponseStream]:
+        yield _simple_chunk(content="one")
+        loggers.append(_RecordsEachChunk())
+        yield _simple_chunk(content="two")
+
+    await _frames_of_text_stream(provider_stream())
+
+    assert seen == ["onetwo"]
+
+
+@pytest.mark.asyncio
+async def test_per_chunk_hook_assigned_mid_stream_gets_the_sent_text_when_the_source_reuses_its_chunk(monkeypatch):
+    guardrail = CustomGuardrail(guardrail_name="starts-checking-late", default_on=True, event_hook="post_call")
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    seen: list[str] = []
+
+    async def record_text_so_far(user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
+        seen.append(response)
+
+    async def provider_stream() -> AsyncIterator[ModelResponseStream]:
+        reused = _simple_chunk(content="one ")
+        yield reused
+        reused.choices[0].delta.content = "two "
+        yield reused
+        setattr(guardrail, "async_post_call_streaming_hook", record_text_so_far)
+        reused.choices[0].delta.content = "three"
+        yield reused
+
+    await _frames_of_text_stream(provider_stream())
+
+    assert seen == ["one two three"]
 
 
 @pytest.mark.asyncio
@@ -2650,13 +2726,14 @@ def test_select_data_generator_missing_required_kwarg_raises_type_error():
 # ---------------------------------------------------------------------------
 
 
-from litellm.proxy.proxy_server import (  # noqa: E402
+from litellm.proxy.proxy_server import (  # noqa: E402  # noqa: E402
+    _KEEPALIVE_MAX_SECONDS,
+    _KEEPALIVE_MIN_SECONDS,
     _iter_with_keepalive,
     _keepalive_from_deployment_config,
     _make_keepalive_resolver,
     _resolve_keepalive_seconds,
 )
-from litellm.proxy.proxy_server import _KEEPALIVE_MAX_SECONDS, _KEEPALIVE_MIN_SECONDS  # noqa: E402
 
 
 @pytest.mark.asyncio
@@ -3598,6 +3675,102 @@ async def test_a_passthrough_block_raised_before_a_responses_stream_sends_a_fram
     assert [event["delta"] for event in events if event["type"] == "response.output_text.delta"] == [
         "blocked by policy"
     ]
+
+
+class _ReadsReplies(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.per_chunk: Final[list[str]] = []  # mutable-ok: collects what the hook reads while the stream runs
+        self.per_stream: Final[list[str]] = []  # mutable-ok: collects what the hook reads while the stream runs
+
+    async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
+        self.per_chunk.append(response)
+
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterator[object], request_data: dict[str, object]
+    ) -> AsyncIterator[object]:
+        async for chunk in response:
+            self.per_stream.append(litellm.get_response_string(chunk))
+            yield chunk
+
+
+@pytest.mark.asyncio
+async def test_callbacks_read_the_placeholders_of_a_streamed_reply_the_client_gets_with_the_real_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader: Final = _ReadsReplies()
+    monkeypatch.setattr(litellm, "callbacks", [reader])
+    provider_stream: Final = await litellm.acompletion(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "My email is <EMAIL_1>"}],
+        mock_response="I will write to <EMAIL_1> today and to nobody else",
+        stream=True,
+        api_key="test-key",
+    )
+    token_maps: Final = provider_stream.logging_obj.guardrail_token_maps
+    token_maps.open_slot("pii")
+    token_maps.keep("pii", {"<EMAIL_1>": "jane.doe@example.com"})
+
+    frames: Final = [
+        _sse_text(frame)
+        async for frame in async_data_generator(
+            response=provider_stream,
+            user_api_key_dict=_user_auth(),
+            request_data={"model": "gpt-4o-mini", "litellm_logging_obj": provider_stream.logging_obj},
+        )
+    ]
+
+    payloads: Final = [json.loads(frame.removeprefix("data: ")) for frame in frames if frame.startswith("data: {")]
+    served: Final = "".join(payload["choices"][0]["delta"].get("content") or "" for payload in payloads)
+    assert served == "I will write to jane.doe@example.com today and to nobody else"
+    assert "".join(reader.per_stream) == "I will write to <EMAIL_1> today and to nobody else"
+    assert reader.per_chunk[-1] == "I will write to <EMAIL_1> today and to nobody else"
+    assert not token_maps.restores_reply()
+
+
+class _ClosesWithItsStream(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.closed: Final = asyncio.Event()
+
+    async def async_post_call_streaming_iterator_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, response: AsyncIterator[object], request_data: dict[str, object]
+    ) -> AsyncIterator[object]:
+        try:
+            async for chunk in response:
+                yield chunk
+        finally:
+            self.closed.set()
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_leaves_a_restored_stream_closes_the_stream_of_the_other_callbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    callback: Final = _ClosesWithItsStream()
+    monkeypatch.setattr(litellm, "callbacks", [callback])
+    provider_stream: Final = await litellm.acompletion(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "My email is <EMAIL_1>"}],
+        mock_response="I will write to <EMAIL_1> today and to nobody else",
+        stream=True,
+        api_key="test-key",
+    )
+    token_maps: Final = provider_stream.logging_obj.guardrail_token_maps
+    token_maps.open_slot("pii")
+    token_maps.keep("pii", {"<EMAIL_1>": "jane.doe@example.com"})
+    client: Final = async_data_generator(
+        response=provider_stream,
+        user_api_key_dict=_user_auth(),
+        request_data={"model": "gpt-4o-mini", "litellm_logging_obj": provider_stream.logging_obj},
+    )
+
+    _ = await client.__anext__()
+    open_while_reading: Final = not callback.closed.is_set()
+    await client.aclose()
+
+    assert open_while_reading and callback.closed.is_set()
+    assert not token_maps.restores_reply()
 
 
 @pytest.mark.asyncio

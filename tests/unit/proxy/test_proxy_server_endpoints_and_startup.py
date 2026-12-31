@@ -79,6 +79,7 @@ from litellm.redis.stores.rate_limits import RateLimitScope, RateLimitStore
 from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.rust_bridge import _rust
 from litellm.rust_bridge._rust import RedisStoreError
+from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.conftest import start_as_fips_build
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
@@ -3076,6 +3077,38 @@ async def test_non_admin_all_models_returns_user_models_when_user_row_missing():
     )
 
     assert result == [user_added_model]
+
+
+@pytest.mark.asyncio
+async def test_non_admin_all_models_returns_copies_of_the_routers_team_rows():
+    """
+    The listing enriches the rows it gets in place. A team row handed out as the
+    router's own dict let that enrichment rewrite the registry's model_info, which
+    changed later pricing and reordered the registry on the next DB refresh.
+    """
+    from litellm.proxy.proxy_server import non_admin_all_models
+
+    team_row = {
+        "model_name": "team-model",
+        "litellm_params": {"model": "openai/gpt-4o"},
+        "model_info": {"id": "team-model-1", "team_id": "team-a"},
+    }
+    prisma_client = MagicMock()
+    prisma_client.db.litellm_usertable.find_unique = AsyncMock(return_value=MagicMock(teams=["team-a"]))
+
+    llm_router = route_entry_points_to_stubs(MagicMock())
+    llm_router.get_model_list.return_value = [team_row]
+
+    result = await non_admin_all_models(
+        all_models=[],
+        llm_router=llm_router,
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", user_id="alice"),
+        prisma_client=prisma_client,
+    )
+
+    assert result == [team_row]
+    assert result[0] is not team_row
+    assert result[0]["model_info"] is not team_row["model_info"]
 
 
 @pytest.mark.asyncio
@@ -9095,6 +9128,13 @@ async def test_update_general_settings_apply_user_budget_to_team_keys_yaml_wins(
         assert ps.general_settings["apply_user_budget_to_team_keys"] is True
 
 
+def _configured_pass_through_handler() -> None:
+    return None
+
+
+setattr(_configured_pass_through_handler, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
+
+
 @pytest.mark.asyncio
 async def test_update_general_settings_keeps_yaml_pass_through_endpoints_next_to_db_ones():
     """user_api_key_auth honours ``auth: false`` only for entries it finds in
@@ -9112,6 +9152,7 @@ async def test_update_general_settings_keeps_yaml_pass_through_endpoints_next_to
         request.url.path = path
         request.headers = {}
         request.query_params = {}
+        request.scope = {"type": "http", "endpoint": _configured_pass_through_handler}
         return request
 
     settings: Final = patch(
@@ -9168,6 +9209,7 @@ async def test_update_general_settings_db_pass_through_endpoint_overrides_yaml_e
     request.method = "POST"
     request.headers = {}
     request.query_params = {}
+    request.scope = {"type": "http", "method": "POST", "endpoint": _configured_pass_through_handler}
 
     settings: Final = patch(
         "litellm.proxy.proxy_server.general_settings", {"pass_through_endpoints": [yaml_endpoint]}

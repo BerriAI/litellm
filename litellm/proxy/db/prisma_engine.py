@@ -176,3 +176,13 @@ def initialize_query_engine(
             client._http_config,  # pyright: ignore[reportPrivateUsage]  # Preserve the generated client's HTTP options
         ),
     )
+
+
+def _indent_on_newlines_only(text: str, prefix: str) -> str:
+    return "\n".join(f"{prefix}{line}" if line.strip() else line for line in text.split("\n"))
+
+
+def keep_unicode_line_breaks_in_query_values() -> None:
+    from prisma.client import QueryBuilder
+
+    vars(sys.modules[QueryBuilder.__module__])["indent"] = _indent_on_newlines_only

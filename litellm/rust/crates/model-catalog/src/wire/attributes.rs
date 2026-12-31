@@ -54,18 +54,31 @@ attributes! {
     aliases: Vec<String>,
     /// What a Claude model does on every API that serves it.
     anthropic_chat_model_config: AnthropicChatModelCostMapConfig,
+    anthropic_computer_use_tool_type: ComputerToolVersion,
     /// What depends on the Anthropic API serving the model.
     anthropic_provider_config: AnthropicProviderCostMapConfig,
     audio_transcription_config: String,
+    bedrock_converse_min_max_tokens: u64 as NumericCount,
     bedrock_converse_reasoning_signer: String,
+    bedrock_converse_supports_sampling_params: bool,
     bedrock_converse_supports_strict_tools: bool,
     bedrock_invoke_takes_openai_chat_body: bool,
     /// Highest reasoning effort the Bedrock output_config accepts for this model.
     bedrock_output_config_effort_ceiling: EffortLevel,
     /// What depends on Amazon Bedrock serving the model.
     bedrock_provider_config: BedrockProviderCostMapConfig,
+    /// Whether Bedrock Converse takes a cachePoint right after a non-PDF document with no earlier cachePoint in its message.
+    bedrock_supports_converse_cache_point_after_non_pdf_document: bool,
+    /// Whether Bedrock Converse takes a tool schema `maxItems` above 10000 for this model.
+    bedrock_supports_converse_tool_max_items_above_10000: bool,
     /// Whether Bedrock Converse serves the ultrafast service tier for this model.
     bedrock_supports_converse_ultrafast_service_tier: bool,
+    /// Whether Bedrock Converse takes the model's unsigned reasoning back as reasoningContent in history.
+    bedrock_supports_converse_unsigned_reasoning_replay: bool,
+    /// Native structured output by default when the row has no `supports_bedrock_native_structured_output_by_default`.
+    bedrock_supports_native_structured_output_by_default_v2: bool,
+    /// Whether Bedrock takes a ttl on prompt cache_control for this model. Without it, a 1h cache write price means it does.
+    bedrock_supports_prompt_cache_ttl: bool,
     bedrock_supports_tool_call_streaming: bool,
     comment: String,
     /// Reasoning effort the provider applies when the request omits reasoning_effort. Gates whether a non-default temperature or the top_p/logprobs sampling params are accepted, which hold only when the effort resolves to 'none'.
@@ -87,7 +100,9 @@ attributes! {
     gemini_realtime_model_config: GeminiRealtimeModelCostMapConfig,
     gemini_requires_thought_signature: bool,
     gemini_supports_function_call_id: bool,
+    gemini_supports_global_media_resolution: bool,
     gemini_supports_integer_enums: bool,
+    gemini_supports_media_resolution: bool,
     gemini_supports_penalty_parameters: bool,
     gemini_supports_response_json_schema: bool,
     gemini_uses_thinking_level: bool,
@@ -117,6 +132,8 @@ attributes! {
     openai_chat_model_config: OpenaiChatModelCostMapConfig,
     /// What depends on the OpenAI API serving the model.
     openai_provider_config: OpenaiProviderCostMapConfig,
+    /// Whether OpenCode takes a replayed reasoning turn as thinking content parts for this model.
+    opencode_supports_thinking_content_parts: bool,
     /// Databricks units, not USD.
     output_dbu_cost_per_token: Dbu,
     /// Embedding dimension for embedding models.
@@ -157,6 +174,8 @@ attributes! {
     /// Whether the model thinks when the request carries no thinking param.
     thinking_on_by_default: bool,
     token_count_framing: u64 as NumericCount,
+    token_count_host_rendered_tool_framing: u64 as NumericCount,
+    token_count_host_tool_template: TokenCountHostToolTemplate,
     token_count_model: TokenCountModel,
     token_count_non_thinking_framing: u64 as NumericCount,
     token_count_responses_framing: u64 as NumericCount,
@@ -169,8 +188,10 @@ attributes! {
     /// The request fields this host reads to turn thinking on or off.
     token_count_thinking_switches: Vec<TokenCountThinkingSwitch>,
     token_count_tokenizer: TokenCountTokenizer,
+    token_count_tool_call_framing: u64 as NumericCount,
     token_count_tool_framing: u64 as NumericCount,
     token_count_tool_template: TokenCountToolTemplate,
+    token_count_user_turn_framing: u64 as NumericCount,
     /// Provider default tokens-per-minute limit.
     tpm: u64 as Count,
     use_openai_responses_path: bool,
@@ -317,6 +338,7 @@ provider_config! {
 chat_model_config! {
     /// A row's `anthropic_chat_model_config`. An absent key leaves that behavior to the row's flat field.
     AnthropicChatModelCostMapConfig {
+        computer_use_tool_type: ComputerToolVersion,
         supports_adaptive_thinking: bool,
         supports_between_tools_thinking: bool,
         supports_forced_tool_use: bool,
@@ -360,9 +382,12 @@ provider_config! {
         supports_chat_completions_minimal_reasoning_effort: bool,
         supports_compaction: bool,
         supports_converse_cache_point: bool,
+        supports_converse_cache_point_after_non_pdf_document: bool,
         supports_converse_reasoning_effort_block: bool,
+        supports_converse_tool_max_items_above_10000: bool,
         supports_converse_tool_result_images: bool,
         supports_converse_ultrafast_service_tier: bool,
+        supports_converse_unsigned_reasoning_replay: bool,
         supports_embedding_image_input: bool,
         supports_image_input: bool,
         supports_invoke_messages: bool,
@@ -487,6 +512,10 @@ pub enum TokenCountThinkingSwitch {
     ChatTemplateThinking,
     #[serde(rename = "chat_template_kwargs.enable_thinking")]
     ChatTemplateEnableThinking,
+    #[serde(rename = "chat_template_args.thinking")]
+    ChatTemplateArgsThinking,
+    #[serde(rename = "chat_template_args.enable_thinking")]
+    ChatTemplateArgsEnableThinking,
 }
 
 /// Grok chat template whose tool rendering counts this entry's tools.
@@ -497,6 +526,14 @@ pub enum TokenCountToolTemplate {
     Grok41,
     #[serde(rename = "grok-4.3")]
     Grok43,
+}
+
+/// The chat template a host renders this entry's tools with, when it differs from the model's own.
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Copy, Eq, Hash, strum::VariantArray)]
+pub enum TokenCountHostToolTemplate {
+    #[serde(rename = "grok-4.3-mantle")]
+    Grok43Mantle,
 }
 
 /// A Gemini `imageConfig.imageSize` tier.
@@ -547,6 +584,27 @@ impl<'de> Deserialize<'de> for Dbu {
                 &"a non-negative number of Databricks units",
             )
         })
+    }
+}
+
+/// A Claude computer tool version, written `computer_` and a YYYYMMDD date.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct ComputerToolVersion(String);
+
+impl<'de> Deserialize<'de> for ComputerToolVersion {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let version = String::deserialize(deserializer)?;
+        let dated = version
+            .strip_prefix("computer_")
+            .is_some_and(|date| date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit()));
+        if dated {
+            return Ok(Self(version));
+        }
+        Err(de::Error::invalid_value(
+            de::Unexpected::Str(&version),
+            &"a Claude computer tool version written computer_YYYYMMDD",
+        ))
     }
 }
 
@@ -605,7 +663,7 @@ mod schema {
 
     use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 
-    use super::{Dbu, IsoDate};
+    use super::{ComputerToolVersion, Dbu, IsoDate};
 
     impl JsonSchema for IsoDate {
         fn inline_schema() -> bool {
@@ -620,6 +678,18 @@ mod schema {
                 "format": "date",
                 "pattern": r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$"
             })
+        }
+    }
+
+    impl JsonSchema for ComputerToolVersion {
+        fn inline_schema() -> bool {
+            true
+        }
+        fn schema_name() -> Cow<'static, str> {
+            "ComputerToolVersion".into()
+        }
+        fn json_schema(_: &mut SchemaGenerator) -> Schema {
+            json_schema!({"type": "string", "pattern": r"^computer_[0-9]{8}$"})
         }
     }
 
@@ -665,20 +735,41 @@ mod tests {
     #[case::routes_to_successor_not_a_flag("routes_to_successor", json!("yes"), false)]
     #[case::web_search_tool_cost_per_query("web_search_tool_cost_per_query", json!({"search_context_size_medium": 0.01}), true)]
     #[case::web_search_tool_cost_per_query_unknown_size("web_search_tool_cost_per_query", json!({"search_context_size_huge": 0.01}), false)]
+    #[case::converse_min_max_tokens("bedrock_converse_min_max_tokens", json!(16), true)]
+    #[case::converse_min_max_tokens_not_a_count("bedrock_converse_min_max_tokens", json!("16"), false)]
     #[case::reasoning_signer("bedrock_converse_reasoning_signer", json!("oai"), true)]
     #[case::reasoning_signer_not_a_name("bedrock_converse_reasoning_signer", json!(["oai"]), false)]
     #[case::invoke_chat_body("bedrock_invoke_takes_openai_chat_body", json!(true), true)]
     #[case::invoke_chat_body_not_a_flag("bedrock_invoke_takes_openai_chat_body", json!("yes"), false)]
+    #[case::bedrock_native_output_default_v2("bedrock_supports_native_structured_output_by_default_v2", json!(true), true)]
+    #[case::bedrock_native_output_default_v2_not_a_flag("bedrock_supports_native_structured_output_by_default_v2", json!("false"), false)]
+    #[case::prompt_cache_ttl("bedrock_supports_prompt_cache_ttl", json!(false), true)]
+    #[case::prompt_cache_ttl_not_a_flag("bedrock_supports_prompt_cache_ttl", json!("yes"), false)]
+    #[case::bedrock_tool_max_items("bedrock_supports_converse_tool_max_items_above_10000", json!(true), true)]
+    #[case::bedrock_tool_max_items_not_a_flag("bedrock_supports_converse_tool_max_items_above_10000", json!("yes"), false)]
+    #[case::bedrock_tool_max_items_in_provider_config("bedrock_provider_config", json!({"supports_converse_tool_max_items_above_10000": true}), true)]
+    #[case::bedrock_unsigned_reasoning_replay("bedrock_supports_converse_unsigned_reasoning_replay", json!(true), true)]
+    #[case::bedrock_unsigned_reasoning_replay_not_a_flag("bedrock_supports_converse_unsigned_reasoning_replay", json!("yes"), false)]
+    #[case::bedrock_unsigned_reasoning_replay_in_provider_config("bedrock_provider_config", json!({"supports_converse_unsigned_reasoning_replay": true}), true)]
     #[case::gemini_thinking_level("gemini_uses_thinking_level", json!(false), true)]
     #[case::gemini_thinking_level_not_a_flag("gemini_uses_thinking_level", json!("yes"), false)]
+    #[case::gemini_media_resolution("gemini_supports_media_resolution", json!(false), true)]
+    #[case::gemini_media_resolution_not_a_flag("gemini_supports_media_resolution", json!("yes"), false)]
+    #[case::gemini_global_media_resolution("gemini_supports_global_media_resolution", json!(true), true)]
     #[case::elevenlabs_realtime_dialogue("elevenlabs_supports_realtime_dialogue", json!(true), true)]
     #[case::elevenlabs_realtime_dialogue_not_a_flag("elevenlabs_supports_realtime_dialogue", json!("yes"), false)]
+    #[case::opencode_thinking_content_parts("opencode_supports_thinking_content_parts", json!(true), true)]
+    #[case::opencode_thinking_content_parts_not_a_flag("opencode_supports_thinking_content_parts", json!("yes"), false)]
     #[case::mistral_expressiveness("mistral_supports_expressiveness", json!(false), true)]
     #[case::mistral_phoneme_hints_not_a_flag("mistral_supports_phoneme_hints", json!("yes"), false)]
     #[case::gemini_max_image_size("gemini_max_image_size", json!("8K"), true)]
     #[case::gemini_max_image_size_unknown_tier("gemini_max_image_size", json!("16K"), false)]
     #[case::anthropic_chat_model_config("anthropic_chat_model_config", json!({"supports_adaptive_thinking": true, "thinking_always_on": false}), true)]
     #[case::anthropic_chat_model_config_empty("anthropic_chat_model_config", json!({}), true)]
+    #[case::anthropic_chat_model_config_computer_use_tool_type("anthropic_chat_model_config", json!({"computer_use_tool_type": "computer_20250124"}), true)]
+    #[case::anthropic_chat_model_config_later_computer_use_tool_type("anthropic_chat_model_config", json!({"computer_use_tool_type": "computer_20260801"}), true)]
+    #[case::anthropic_chat_model_config_computer_use_tool_type_not_text("anthropic_chat_model_config", json!({"computer_use_tool_type": 20250124}), false)]
+    #[case::anthropic_chat_model_config_misspelled_computer_use_tool_type("anthropic_chat_model_config", json!({"computer_use_tool_type": "computer_2025124"}), false)]
     #[case::anthropic_chat_model_config_provider_key("anthropic_chat_model_config", json!({"supports_mid_conversation_system": true}), false)]
     #[case::anthropic_chat_model_config_openai_key("anthropic_chat_model_config", json!({"reasoning_modes": ["pro"]}), false)]
     #[case::anthropic_chat_model_config_not_a_flag("anthropic_chat_model_config", json!({"supports_output_config": "yes"}), false)]
@@ -825,6 +916,12 @@ mod tests {
     #[case::deprecation_source_not_a_url_string("deprecation_source", json!(7), false)]
     #[case::thinking_on_by_default("thinking_on_by_default", json!(true), true)]
     #[case::thinking_on_by_default_not_a_flag("thinking_on_by_default", json!("yes"), false)]
+    #[case::anthropic_computer_use_tool_type("anthropic_computer_use_tool_type", json!("computer_20251124"), true)]
+    #[case::later_anthropic_computer_use_tool_type("anthropic_computer_use_tool_type", json!("computer_20260801"), true)]
+    #[case::anthropic_computer_use_tool_type_not_text("anthropic_computer_use_tool_type", json!(20250124), false)]
+    #[case::misspelled_anthropic_computer_use_tool_type("anthropic_computer_use_tool_type", json!("computer_2025124"), false)]
+    #[case::empty_anthropic_computer_use_tool_type("anthropic_computer_use_tool_type", json!(""), false)]
+    #[case::other_tool_as_anthropic_computer_use_tool_type("anthropic_computer_use_tool_type", json!("bash_20250124"), false)]
     #[case::reasoning_contexts("reasoning_contexts", json!(["reasoning", "non_reasoning"]), true)]
     #[case::reasoning_modes("reasoning_modes", json!(["none", "adaptive"]), true)]
     #[case::reasoning_context_not_a_list("reasoning_contexts", json!("reasoning"), false)]
@@ -841,6 +938,12 @@ mod tests {
     #[case::responses_framing_as_a_flag("token_count_responses_framing", json!(false), false)]
     #[case::responses_tool_framing("token_count_responses_tool_framing", json!(267), true)]
     #[case::responses_tool_framing_written_as_text("token_count_responses_tool_framing", json!("267"), false)]
+    #[case::user_turn_framing("token_count_user_turn_framing", json!(19), true)]
+    #[case::negative_user_turn_framing("token_count_user_turn_framing", json!(-1), false)]
+    #[case::tool_call_framing("token_count_tool_call_framing", json!(21), true)]
+    #[case::tool_call_framing_written_as_text("token_count_tool_call_framing", json!("21"), false)]
+    #[case::host_rendered_tool_framing("token_count_host_rendered_tool_framing", json!(236), true)]
+    #[case::host_rendered_tool_framing_written_as_text("token_count_host_rendered_tool_framing", json!("236"), false)]
     #[case::thinking_framing("token_count_thinking_framing", json!(24), true)]
     #[case::thinking_framing_as_a_flag("token_count_thinking_framing", json!(true), false)]
     #[case::non_thinking_framing("token_count_non_thinking_framing", json!(23), true)]
@@ -872,6 +975,8 @@ mod tests {
     #[case::grok_4_1_tool_template("token_count_tool_template", json!("grok-4.1"), true)]
     #[case::tool_template("token_count_tool_template", json!("grok-4.3"), true)]
     #[case::unknown_tool_template("token_count_tool_template", json!("grok-9"), false)]
+    #[case::host_tool_template("token_count_host_tool_template", json!("grok-4.3-mantle"), true)]
+    #[case::host_tool_template_as_a_model_template("token_count_host_tool_template", json!("grok-4.3"), false)]
     fn each_attribute_reads_its_own_type(
         #[case] key: &str,
         #[case] value: Value,
@@ -903,6 +1008,14 @@ mod tests {
     #[case::chat_template_enable_thinking(
         "chat_template_kwargs.enable_thinking",
         TokenCountThinkingSwitch::ChatTemplateEnableThinking
+    )]
+    #[case::chat_template_args_thinking(
+        "chat_template_args.thinking",
+        TokenCountThinkingSwitch::ChatTemplateArgsThinking
+    )]
+    #[case::chat_template_args_enable_thinking(
+        "chat_template_args.enable_thinking",
+        TokenCountThinkingSwitch::ChatTemplateArgsEnableThinking
     )]
     fn each_thinking_switch_reads_and_writes_its_field_name(
         #[case] name: &str,

@@ -187,10 +187,10 @@ fn queued(operation: &ReservationOp) -> bool {
     !matches!(operation, ReservationOp::Guarded { backend, .. } if backend == "local")
 }
 
-fn guarded_failure(counter: &StoreCounter) -> String {
+fn python_counter(counter: &StoreCounter) -> String {
     let kind: &'static str = counter.kind.into();
     format!(
-        "Window-guarded token adjustment failed for RateLimitCounter(scope=RateLimitScope(descriptor_key={}, descriptor_value={}), kind={})",
+        "RateLimitCounter(scope=RateLimitScope(descriptor_key={}, descriptor_value={}), kind={})",
         str_repr(&counter.scope.descriptor),
         str_repr(&counter.scope.value),
         str_repr(kind)
@@ -232,7 +232,7 @@ impl StoreLimiter {
                     amount: increment.amount,
                     ttl: increment.ttl,
                 },
-                guarded_failure(&increment.counter),
+                python_counter(&increment.counter),
             );
         }
         if !local.is_empty() {
