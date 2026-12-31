@@ -14551,6 +14551,35 @@ async def test_config_and_db_pass_throughs_both_serve_and_list_after_a_db_sync(t
 
 
 @pytest.mark.asyncio
+async def test_a_config_pass_through_with_no_id_lists_the_same_id_on_every_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import get_pass_through_endpoints
+
+    async def ids_listed_by_a_fresh_worker(worker: str) -> list[object]:
+        worker_dir: Final = tmp_path / worker
+        worker_dir.mkdir()
+        proxy: Final = await _boot_db_backed_proxy(
+            worker_dir,
+            monkeypatch,
+            config_pass_through_endpoints=[{"path": "/cfg-no-id", "target": "http://config-upstream.test/api"}],
+            db_pass_through_endpoints=[],
+        )
+        await _run_db_sync_cycle(proxy)
+        listed: Final = await get_pass_through_endpoints(
+            endpoint_id=None,
+            team_id=None,
+            user_api_key_dict=UserAPIKeyAuth(user_role="proxy_admin"),
+        )
+        return [endpoint.id for endpoint in listed.endpoints]
+
+    first_worker: Final = await ids_listed_by_a_fresh_worker("first")
+    second_worker: Final = await ids_listed_by_a_fresh_worker("second")
+
+    assert (len(first_worker), first_worker) == (1, second_worker)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "stored_after_delete",
     [{"pass_through_endpoints": []}, {}],

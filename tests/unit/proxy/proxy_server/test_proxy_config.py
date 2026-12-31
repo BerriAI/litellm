@@ -5342,7 +5342,7 @@ async def test_an_admin_save_writes_only_the_config_files_own_pass_throughs_back
         Path(config_file).write_text(yaml.safe_dump({"include": ["included.yaml"]}))
     else:
         Path(config_file).write_text(declared)
-    monkeypatch.setenv("PT_FILE_ROUTE_KEY", "sk-file-route")
+    monkeypatch.setenv("PT_FILE_ROUTE_KEY", "file-route-value")
     monkeypatch.setattr(proxy_server, "user_config_file_path", config_file)
 
     await proxy_config.reload_pass_through_endpoints_from_db()

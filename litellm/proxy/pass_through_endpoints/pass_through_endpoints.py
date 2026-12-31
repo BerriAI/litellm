@@ -5268,6 +5268,14 @@ def _saved_route_key(endpoint: object) -> tuple[str, str, frozenset[str], bool] 
     return (validated.id, validated.path, methods, validated.include_subpath)
 
 
+_DECLARED_ROUTE_ID_NAMESPACE: Final = uuid.UUID("6ba7b811-9dad-11d1-80b4-00c04fd430c8")
+
+
+def _declared_route_id(endpoint_data: Mapping[str, object]) -> str:
+    declared: Final = json.dumps(endpoint_data, sort_keys=True, default=str)
+    return str(uuid.uuid5(_DECLARED_ROUTE_ID_NAMESPACE, declared.encode()))
+
+
 async def _register_pass_through_endpoint(
     endpoint: dict[str, object] | PassThroughGenericEndpoint,
     app: FastAPI,
@@ -5282,7 +5290,7 @@ async def _register_pass_through_endpoint(
         endpoint_data = endpoint
 
     if endpoint_data.get("id") is None:
-        endpoint_data["id"] = str(uuid.uuid4())
+        endpoint_data["id"] = _declared_route_id(endpoint_data)
     endpoint_id: Final = cast(str, endpoint_data["id"])
 
     target: Final[str | None] = endpoint_data.get("target")

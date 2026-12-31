@@ -1344,10 +1344,8 @@ async def test_pass_throughs_saved_through_another_worker_are_served_without_sto
     mock_proxy_logging.slack_alerting_instance = MagicMock()
     mock_proxy_logging.db_spend_update_writer = MagicMock()
     serving_config: Final = proxy_server_module.ProxyConfig()
-    scheduled_config: Final = _mock_scheduled_proxy_config()
-    scheduled_config.reload_pass_through_endpoints_from_db = serving_config.reload_pass_through_endpoints_from_db
     worker_app: Final = FastAPI()
-    worker_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key="sk-virtual")
+    worker_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key="virtual-key")
     saved_registry: Final = dict(_registered_pass_through_routes)
     scheduler: Final = AsyncIOScheduler()
 
@@ -1359,9 +1357,8 @@ async def test_pass_throughs_saved_through_another_worker_are_served_without_sto
 
     try:
         with (
-            patch("litellm.proxy.proxy_server.proxy_config", scheduled_config),
+            patch("litellm.proxy.proxy_server.proxy_config", serving_config),
             patch("litellm.proxy.proxy_server.store_model_in_db", False),
-            patch("litellm.proxy.proxy_server.get_secret_bool", return_value=False),
             patch("litellm.proxy.proxy_server.general_settings", {}),
             patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client),
             patch("litellm.proxy.proxy_server.app", worker_app),
@@ -1432,7 +1429,7 @@ async def test_a_reload_takes_a_rotated_config_header_secret_and_restores_a_drop
 
     monkeypatch.delenv("DISABLE_PRISMA_SCHEMA_UPDATE", raising=False)
     monkeypatch.delenv("STORE_MODEL_IN_DB", raising=False)
-    monkeypatch.setenv("PT_CONFIG_UPSTREAM_KEY", "sk-config-upstream")
+    monkeypatch.setenv("PT_CONFIG_UPSTREAM_KEY", "config-upstream-value")
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
 
@@ -1453,18 +1450,15 @@ async def test_a_reload_takes_a_rotated_config_header_secret_and_restores_a_drop
     mock_proxy_logging.slack_alerting_instance = MagicMock()
     mock_proxy_logging.db_spend_update_writer = MagicMock()
     serving_config: Final = proxy_server_module.ProxyConfig()
-    scheduled_config: Final = _mock_scheduled_proxy_config()
-    scheduled_config.reload_pass_through_endpoints_from_db = serving_config.reload_pass_through_endpoints_from_db
     worker_app: Final = FastAPI()
-    worker_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key="sk-virtual")
+    worker_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key="virtual-key")
     saved_registry: Final = dict(_registered_pass_through_routes)
     scheduler: Final = AsyncIOScheduler()
 
     try:
         with (
-            patch("litellm.proxy.proxy_server.proxy_config", scheduled_config),
+            patch("litellm.proxy.proxy_server.proxy_config", serving_config),
             patch("litellm.proxy.proxy_server.store_model_in_db", False),
-            patch("litellm.proxy.proxy_server.get_secret_bool", return_value=False),
             patch("litellm.proxy.proxy_server.general_settings", {}),
             patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client),
             patch("litellm.proxy.proxy_server.app", worker_app),
@@ -1486,7 +1480,7 @@ async def test_a_reload_takes_a_rotated_config_header_secret_and_restores_a_drop
             reload_job: Final = scheduler.get_job("reload_pass_through_endpoints_job")
             assert client.post("/config-route/decide", json={}).status_code == 200
 
-            monkeypatch.setenv("PT_CONFIG_UPSTREAM_KEY", "sk-config-upstream-rotated")
+            monkeypatch.setenv("PT_CONFIG_UPSTREAM_KEY", "config-upstream-rotated-value")
             await reload_job.func(*reload_job.args, **reload_job.kwargs)
             after_the_secret_rotated: Final = client.post("/config-route/decide", json={}).status_code
             sent_authorization: Final = [sent.request.headers.get("authorization") for sent in config_route.calls]
@@ -1498,7 +1492,7 @@ async def test_a_reload_takes_a_rotated_config_header_secret_and_restores_a_drop
             after_the_next_reload: Final = client.post("/team-a/decide", json={}).status_code
 
         assert after_the_secret_rotated == 200
-        assert sent_authorization == ["Bearer sk-config-upstream", "Bearer sk-config-upstream-rotated"]
+        assert sent_authorization == ["Bearer config-upstream-value", "Bearer config-upstream-rotated-value"]
         assert (dropped, after_the_next_reload) == (404, 200)
     finally:
         scheduler.shutdown(wait=False)
@@ -1583,7 +1577,7 @@ async def test_a_saved_pass_through_overrides_only_a_config_file_copy_of_itself(
     )
     worker_config: Final = proxy_server_module.ProxyConfig()
     worker_app: Final = FastAPI()
-    worker_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key="sk-virtual")
+    worker_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key="virtual-key")
     monkeypatch.setattr(proxy_server_module, "prisma_client", prisma)
     monkeypatch.setattr(proxy_server_module, "app", worker_app)
     monkeypatch.setattr(proxy_server_module, "config_passthrough_endpoints", [config_entry])
@@ -1636,7 +1630,7 @@ async def test_paths_under_a_config_subpath_parent_keep_its_target_through_a_sav
     prisma.writer_db.litellm_config.find_first = AsyncMock(side_effect=the_saved_row)
     prisma.db.litellm_config.find_first = AsyncMock(side_effect=the_saved_row)
     prisma.db.litellm_config.upsert = AsyncMock()
-    admin: Final = UserAPIKeyAuth(api_key="sk-virtual", user_role=LitellmUserRoles.PROXY_ADMIN)
+    admin: Final = UserAPIKeyAuth(api_key="virtual-key", user_role=LitellmUserRoles.PROXY_ADMIN)
     worker_config: Final = proxy_server_module.ProxyConfig()
     worker_app: Final = FastAPI()
     worker_app.dependency_overrides[user_api_key_auth] = lambda: admin
@@ -1719,7 +1713,7 @@ async def test_an_edited_saved_route_keeps_each_request_on_one_route_target_and_
     )
     worker_config: Final = proxy_server_module.ProxyConfig()
     worker_app: Final = FastAPI()
-    worker_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key="sk-virtual")
+    worker_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key="virtual-key")
     monkeypatch.setattr(proxy_server_module, "prisma_client", prisma)
     monkeypatch.setattr(proxy_server_module, "app", worker_app)
     monkeypatch.setattr(proxy_server_module, "config_passthrough_endpoints", None)
@@ -1769,7 +1763,7 @@ async def test_a_config_route_back_from_under_a_deleted_saved_route_answers_as_o
     saved_registry: Final = dict(_registered_pass_through_routes)
 
     def saved_rows(*saved_lists: list[dict[str, object]]) -> MagicMock:
-        prisma = MagicMock()
+        prisma: Final = MagicMock()
         prisma.writer_db.litellm_config.find_first = AsyncMock(
             side_effect=[
                 types.SimpleNamespace(param_name="general_settings", param_value={"pass_through_endpoints": saved})
@@ -1780,11 +1774,11 @@ async def test_a_config_route_back_from_under_a_deleted_saved_route_answers_as_o
 
     async def answer_after_reloads(*saved_lists: list[dict[str, object]]) -> object:
         _registered_pass_through_routes.clear()
-        worker_app = FastAPI()
-        worker_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key="sk-virtual")
+        worker_app: Final = FastAPI()
+        worker_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key="virtual-key")
         monkeypatch.setattr(proxy_server_module, "app", worker_app)
         monkeypatch.setattr(proxy_server_module, "prisma_client", saved_rows(*saved_lists))
-        worker_config = proxy_server_module.ProxyConfig()
+        worker_config: Final = proxy_server_module.ProxyConfig()
         with respx.mock(assert_all_called=False) as upstream, TestClient(worker_app) as client:
             upstream.route(host="config.example").respond(200, json={"from": "config"})
             upstream.route(host="saved.example").respond(200, json={"from": "saved"})
@@ -1794,8 +1788,8 @@ async def test_a_config_route_back_from_under_a_deleted_saved_route_answers_as_o
             return client.get("/team-a/decide").json()
 
     try:
-        running_worker = await answer_after_reloads([saved_for_get, saved_over_config], [saved_for_get])
-        started_worker = await answer_after_reloads([saved_for_get])
+        running_worker: Final = await answer_after_reloads([saved_for_get, saved_over_config], [saved_for_get])
+        started_worker: Final = await answer_after_reloads([saved_for_get])
     finally:
         _registered_pass_through_routes.clear()
         _registered_pass_through_routes.update(saved_registry)
