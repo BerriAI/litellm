@@ -92,7 +92,7 @@ from litellm.types.utils import LlmProviders
 from ..common_utils import (
     SpeechMetadataRejected,
     check_text_in_content,
-    gemini_constrained_declarations_view,
+    gemini_enum_budget_view,
     gemini_fetches_url_itself,
     gemini_rejects_part_media_resolution,
     gemini_row_flag,
@@ -1805,12 +1805,23 @@ def _picks_functions(tool_config: JsonValue) -> bool:
 
 _RESPONSE_SCHEMA_KEYS: Final = frozenset(("response_schema", "response_json_schema"))
 _RESPONSE_MIME_TYPE_KEYS: Final = frozenset(("response_mime_type",))
+_RESPONSE_FORMAT_KEYS: Final = frozenset(("response_format",))
+
+
+def _response_format_asks_for_json(response_format: object) -> bool:
+    text: Final = as_str_mapping((as_str_mapping(response_format) or {}).get("text"))
+    mime_type: Final = None if text is None else text.get("mimeType", text.get("mime_type"))
+    return text is not None and (
+        text.get("schema") is not None
+        or (isinstance(mime_type, str) and mime_type.upper().replace("/", "_") == "APPLICATION_JSON")
+    )
 
 
 def asks_for_json(params: Mapping[str, object]) -> bool:
     return any(
         (value is not None and _get_equivalent_key(key, _RESPONSE_SCHEMA_KEYS) is not None)
         or (value == "application/json" and _get_equivalent_key(key, _RESPONSE_MIME_TYPE_KEYS) is not None)
+        or (_get_equivalent_key(key, _RESPONSE_FORMAT_KEYS) is not None and _response_format_asks_for_json(value))
         for key, value in params.items()
     )
 
@@ -1837,7 +1848,7 @@ def tools_fit_for_the_sent_request(
     if not caller_picks_functions and not json_output:
         return tools
     tool_config: Final = caller_tool_config if caller_picks_functions else built_tool_config
-    budgeted_part: Final = gemini_constrained_declarations_view(tool_config, json_output)
+    budgeted_part: Final = gemini_enum_budget_view(tool_config, json_output)
     return with_integer_enums_that_fit(
         lambda send_integer_enums: with_forced_bare_root_unions_on_parameters(
             tools if send_integer_enums else without_integer_enums_in_parameters(tools),

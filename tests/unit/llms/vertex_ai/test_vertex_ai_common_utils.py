@@ -29,7 +29,7 @@ from litellm.llms.vertex_ai.common_utils import (
     build_vertex_schema,
     convert_anyof_null_to_nullable,
     convert_vertex_datetime_to_openai_datetime,
-    gemini_constrained_declarations,
+    gemini_enum_budget_part,
     gemini_row_flag,
     get_vertex_location_from_url,
     get_vertex_project_id_from_url,
@@ -3670,7 +3670,7 @@ _WEATHER_DECLARATION: Final[JsonValue] = {
         "unknown-mode",
     ],
 )
-def test_gemini_constrained_declarations_are_the_ones_the_call_mode_compiles(
+def test_gemini_enum_budget_counts_the_compiled_declarations_and_the_integer_enums_added_to_the_rest(
     tool_config: JsonValue, asks_for_json: bool, constrained_names: tuple[str, ...]
 ) -> None:
     tools: Final[JsonValue] = [
@@ -3679,10 +3679,11 @@ def test_gemini_constrained_declarations_are_the_ones_the_call_mode_compiles(
         {"functionDeclarations": [_WEATHER_DECLARATION]},
     ]
 
-    constrained: Final = gemini_constrained_declarations(tools, tool_config, asks_for_json)
+    budget_part: Final = gemini_enum_budget_part(tools, tool_config, asks_for_json)
 
     by_name: Final = {"lookup": _LOOKUP_DECLARATION, "weather": _WEATHER_DECLARATION}
-    assert constrained == [by_name[name] for name in constrained_names]
+    added_zone_enum: Final = [] if "lookup" in constrained_names else [{"type": "integer", "enum": ["1", "2"]}]
+    assert budget_part == [*(by_name[name] for name in constrained_names), *added_zone_enum]
 
 
 def test_map_function_types_each_const_it_sends_unpinned_by_its_value():

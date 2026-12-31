@@ -198,6 +198,10 @@ def test_anthropic_tools_count_the_same_declarations_inference_sends(tool: dict[
 
 
 _ANSWER_FORMAT: Final[JsonValue] = {"type": "json_schema", "schema": {"type": "object", "properties": {}}}
+_REGION_PAST_THE_BUDGET: Final[JsonValue] = {
+    "type": "string",
+    "enum": [f"region_{n:03d}".ljust(32, "x") for n in range(70)],
+}
 
 
 def _nested_schema(depth: int) -> JsonValue:
@@ -215,20 +219,28 @@ _DEEP_SCHEMA: Final = _nested_schema(400)
         ({"toolConfig": {"functionCallingConfig": {"mode": "ANY"}}}, True),
         ({"generationConfig": {"responseMimeType": "application/json"}}, True),
         ({"generation_config": {"response_schema": {"type": "object"}}}, True),
+        ({"generationConfig": {"responseFormat": {"text": {"mimeType": "APPLICATION_JSON"}}}}, True),
     ),
-    ids=("no-extra-body", "extra-body-auto", "extra-body-forces-a-call", "extra-body-json-mime", "extra-body-schema"),
+    ids=(
+        "no-extra-body",
+        "extra-body-auto",
+        "extra-body-forces-a-call",
+        "extra-body-json-mime",
+        "extra-body-schema",
+        "extra-body-gemini-json-response-format",
+    ),
 )
 def test_a_count_counts_the_integer_enums_its_extra_body_call_sends(
     extra_body: JsonValue, budget_counts_the_tool: bool
 ) -> None:
-    ids: Final = range(10**12, 10**12 + 200)
+    ids: Final = range(1, 3)
     tool: Final = {
         "type": "function",
         "function": {
             "name": "open_record",
             "parameters": {
                 "type": "object",
-                "properties": {"record_id": {"type": "integer", "enum": list(ids)}},
+                "properties": {"record_id": {"type": "integer", "enum": list(ids)}, "region": _REGION_PAST_THE_BUDGET},
                 "required": ["record_id"],
             },
         },
@@ -275,12 +287,12 @@ def test_a_count_counts_the_integer_enums_its_extra_body_call_sends(
 def test_an_anthropic_count_counts_the_integer_enums_its_messages_call_sends(
     count_options: dict[str, JsonValue], output_format: JsonValue, budget_counts_the_tool: bool
 ) -> None:
-    ids: Final = range(10**12, 10**12 + 200)
+    ids: Final = range(1, 3)
     tool: Final = {
         "name": "open_record",
         "input_schema": {
             "type": "object",
-            "properties": {"record_id": {"type": "integer", "enum": list(ids)}},
+            "properties": {"record_id": {"type": "integer", "enum": list(ids)}, "region": _REGION_PAST_THE_BUDGET},
             "required": ["record_id"],
         },
     }
@@ -302,20 +314,20 @@ def test_an_anthropic_count_counts_the_integer_enums_its_messages_call_sends(
 
 
 @pytest.mark.parametrize(
-    ("chat_params", "budget_counts_the_tool"),
+    "chat_params",
     (
-        ({}, False),
-        ({"tool_choice": "required"}, True),
-        ({"tool_choice": {"type": "function", "function": {"name": "open_record"}}}, True),
-        ({"response_format": {"type": "json_schema", "json_schema": {"name": "a", "schema": {"type": "object"}}}}, True),
-        ({"response_format": {"type": "json_object"}}, True),
+        {},
+        {"tool_choice": "required"},
+        {"tool_choice": {"type": "function", "function": {"name": "open_record"}}},
+        {"response_format": {"type": "json_schema", "json_schema": {"name": "a", "schema": {"type": "object"}}}},
+        {"response_format": {"type": "json_object"}},
     ),
     ids=("no-tool-choice", "required", "named", "json-schema-response", "json-object-response"),
 )
 @pytest.mark.parametrize(("model", "sends_integer_enums"), (("gemini-3.8-flash", True), ("gemini-2.5-flash", False)))
 @pytest.mark.parametrize("ids", (range(3), range(10**12, 10**12 + 200)), ids=("small-enum", "past-enum-budget"))
 def test_count_context_counts_the_integer_enums_inference_sends(
-    model: str, sends_integer_enums: bool, ids: range, chat_params: dict[str, JsonValue], budget_counts_the_tool: bool
+    model: str, sends_integer_enums: bool, ids: range, chat_params: dict[str, JsonValue]
 ) -> None:
     tool: Final = {
         "type": "function",
@@ -342,7 +354,7 @@ def test_count_context_counts_the_integer_enums_inference_sends(
     past_the_budget: Final = len(ids) > 3
     assert context.tools[0]["functionDeclarations"][0]["parameters"]["properties"]["record_id"] == (
         {"type": "integer", "enum": [str(record_id) for record_id in ids]}
-        if sends_integer_enums and not (budget_counts_the_tool and past_the_budget)
+        if sends_integer_enums and not past_the_budget
         else {"type": "integer"}
     )
 

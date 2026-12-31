@@ -1014,26 +1014,31 @@ def _allowed_function_names(function_calling_config: Mapping[str, JsonValue]) ->
             return frozenset()
 
 
-def gemini_constrained_declarations(tools: JsonValue, tool_config: JsonValue, asks_for_json: bool) -> JsonValue:
-    declarations: Final = list(chain.from_iterable(map(_tool_declarations, tools if isinstance(tools, list) else ())))
-    function_calling_config: Final = _function_calling_config(tool_config)
+def _constrains_declaration(
+    function_calling_config: Mapping[str, JsonValue], asks_for_json: bool
+) -> Callable[[JsonValue], bool]:
     mode: Final = function_calling_config.get("mode")
     match mode.upper() if isinstance(mode, str) else mode:
         case "ANY":
             allowed: Final = _allowed_function_names(function_calling_config)
-            return [
-                declaration
-                for declaration in declarations
-                if not allowed or declared_function_name(declaration) in allowed
-            ]
+            return lambda declaration: not allowed or declared_function_name(declaration) in allowed
         case None | "AUTO" | "VALIDATED":
-            return declarations if asks_for_json else []
+            return lambda _declaration: asks_for_json
         case _:
-            return declarations
+            return lambda _declaration: True
 
 
-def gemini_constrained_declarations_view(tool_config: JsonValue, asks_for_json: bool) -> Callable[[object], JsonValue]:
-    return lambda tools: gemini_constrained_declarations(whole_part(tools), tool_config, asks_for_json)
+def gemini_enum_budget_part(tools: JsonValue, tool_config: JsonValue, asks_for_json: bool) -> JsonValue:
+    declarations: Final = list(chain.from_iterable(map(_tool_declarations, tools if isinstance(tools, list) else ())))
+    constrains: Final = _constrains_declaration(_function_calling_config(tool_config), asks_for_json)
+    constrained: Final = [declaration for declaration in declarations if constrains(declaration)]
+    unconstrained: Final[JsonValue] = [declaration for declaration in declarations if not constrains(declaration)]
+    added_integer_enums: Final = [node for node in _json_nodes(unconstrained) if _is_integer_enum(node)]
+    return [*constrained, *added_integer_enums]
+
+
+def gemini_enum_budget_view(tool_config: JsonValue, asks_for_json: bool) -> Callable[[object], JsonValue]:
+    return lambda tools: gemini_enum_budget_part(whole_part(tools), tool_config, asks_for_json)
 
 
 def _without_integer_enums(schema: JsonValue, depth: int = 0) -> JsonValue:

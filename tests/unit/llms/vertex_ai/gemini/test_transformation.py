@@ -1435,7 +1435,10 @@ def test_an_extra_body_function_calling_config_keeps_the_tool_choice_it_does_not
 
 _RECORD_SCHEMA_PAST_THE_ENUM_BUDGET: Final = {
     "type": "object",
-    "properties": {"record_id": {"type": "integer", "enum": list(range(10**12, 10**12 + 200))}},
+    "properties": {
+        "record_id": {"type": "integer", "enum": [1, 2]},
+        "region": {"type": "string", "enum": [f"region_{n:03d}".ljust(32, "x") for n in range(70)]},
+    },
     "required": ["record_id"],
 }
 _RECORD_PARAMETERS: Final[Mapping[str, Mapping[str, object]]] = {
@@ -1529,6 +1532,9 @@ _ANSWER_SCHEMA: Final = {"type": "object", "properties": {"answer": {"type": "st
         ({"response_mime_type": "application/json"}, False),
         ({"response_mime_type": "text/plain"}, True),
         ({"extra_body": {"generationConfig": {"responseMimeType": "application/json"}}}, False),
+        ({"extra_body": {"generationConfig": {"responseFormat": {"text": {"mimeType": "APPLICATION_JSON"}}}}}, False),
+        ({"responseFormat": {"text": {"mimeType": "TEXT_PLAIN", "schema": _ANSWER_SCHEMA}}}, False),
+        ({"extra_body": {"generationConfig": {"responseFormat": {"text": {"mimeType": "TEXT_PLAIN"}}}}}, True),
         ({"response_schema": _ANSWER_SCHEMA, "response_mime_type": "application/json"}, False),
         ({"extra_body": {"generationConfig": {"responseSchema": _ANSWER_SCHEMA}}}, False),
         ({"extra_body": {"generation_config": {"response_json_schema": _ANSWER_SCHEMA}}}, False),
@@ -1547,6 +1553,9 @@ _ANSWER_SCHEMA: Final = {"type": "object", "properties": {"answer": {"type": "st
         "json-mime-type-only",
         "text-mime-type",
         "extra-body-json-mime-type",
+        "extra-body-gemini-json-response-format",
+        "top-level-gemini-response-format-schema",
+        "extra-body-gemini-text-response-format",
         "top-level-response-schema",
         "extra-body-response-schema",
         "extra-body-snake-case-response-json-schema",

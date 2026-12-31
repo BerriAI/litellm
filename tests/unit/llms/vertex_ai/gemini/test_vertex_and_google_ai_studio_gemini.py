@@ -5273,7 +5273,7 @@ def test_gemini_named_tool_choice_measures_only_the_named_tool_against_the_enum_
         non_default_params={
             "tools": [
                 _tool("record", {"source": {"type": "string", "const": const}}),
-                _tool("pick_region", _REGION_PROPERTIES_PAST_THE_ENUM_BUDGET),
+                _tool("pick_region", {"region": _REGION_PROPERTIES_PAST_THE_ENUM_BUDGET["region"]}),
             ],
             "tool_choice": {"type": "function", "function": {"name": "record"}},
         },
@@ -5285,6 +5285,30 @@ def test_gemini_named_tool_choice_measures_only_the_named_tool_against_the_enum_
     assert request_params["tools"][0]["function_declarations"][0]["parameters"]["properties"]["source"] == (
         {"type": "string", "enum": [const]} if pinned else {"type": "string"}
     )
+
+
+@pytest.mark.parametrize(
+    "call_params",
+    [{}, {"tool_choice": "auto"}, {"tool_choice": {"type": "function", "function": {"name": "set_level"}}}],
+    ids=["no-tool-choice", "auto", "named-small-tool"],
+)
+def test_gemini_tools_drop_integer_enums_whose_own_values_pass_the_enum_budget_on_any_call(
+    call_params: dict[str, object],
+) -> None:
+    codes: Final = list(range(300000, 309000))
+
+    request_params: Final = VertexGeminiConfig().map_openai_params(
+        non_default_params={
+            "tools": [_tool("lookup", {"code": {"type": "integer", "enum": codes}}), _SMALL_TOOL],
+            **call_params,
+        },
+        optional_params={},
+        model="gemini-3.8-flash",
+        drop_params=False,
+    )
+
+    declarations: Final = request_params["tools"][0]["function_declarations"]
+    assert declarations[0]["parameters"]["properties"]["code"] == {"type": "integer"}
 
 
 def test_vertex_ai_transform_parts():

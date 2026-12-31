@@ -132,7 +132,7 @@ from ..common_utils import (
     build_vertex_schema,
     build_vertex_schema_within,
     enums_fit,
-    gemini_constrained_declarations_view,
+    gemini_enum_budget_view,
     gemini_media_capability,
     gemini_row_flag,
     has_bare_root_union,
@@ -1139,7 +1139,7 @@ def gemini_tools_budget_view(request_params: Mapping[str, object]) -> Callable[[
         *_listed(cast(JsonValue, request_params.get("tools"))),  # cast-ok: tools are JSON request data
         *_listed(cast(JsonValue, request_params.get("functions"))),  # cast-ok: functions are JSON request data
     ]
-    return gemini_constrained_declarations_view(
+    return gemini_enum_budget_view(
         gemini_tool_config_for(_TOOL_CHOICE_PARAM.validate_python(request_params).get("tool_choice"), tools),
         _asks_for_json(request_params.get("response_format")),
     )

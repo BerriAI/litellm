@@ -1069,7 +1069,10 @@ def test_messages_route_sends_a_system_kwarg_unless_a_system_message_sets_the_pr
 
 _PAST_THE_ENUM_BUDGET: Final = {
     "type": "object",
-    "properties": {"record_id": {"type": "integer", "enum": list(range(10**12, 10**12 + 200))}},
+    "properties": {
+        "record_id": {"type": "integer", "enum": [1, 2]},
+        "region": {"type": "string", "enum": [f"region_{n:03d}".ljust(32, "x") for n in range(70)]},
+    },
     "required": ["record_id"],
 }
 _LEVEL_PARAMETERS: Final = {"type": "object", "properties": {"level": {"type": "integer", "enum": [1, 2, 5]}}}
@@ -1082,8 +1085,9 @@ _LEVEL_PARAMETERS: Final = {"type": "object", "properties": {"level": {"type": "
         ({}, True),
         ({"toolConfig": {"functionCallingConfig": {"mode": "ANY"}}}, False),
         ({"generationConfig": {"responseSchema": {"type": "object", "properties": {"a": {"type": "string"}}}}}, False),
+        ({"generationConfig": {"responseFormat": {"text": {"mimeType": "APPLICATION_JSON"}}}}, False),
     ],
-    ids=["no-extra-body", "extra-body-forces-a-call", "extra-body-response-schema"],
+    ids=["no-extra-body", "extra-body-forces-a-call", "extra-body-response-schema", "extra-body-gemini-response-format"],
 )
 async def test_gemini_drops_integer_enums_an_extra_body_mode_cannot_take(
     go_catalog: None, monkeypatch: pytest.MonkeyPatch, extra_body: dict[str, object], kept: bool
