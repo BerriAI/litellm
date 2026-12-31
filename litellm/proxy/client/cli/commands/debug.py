@@ -55,12 +55,24 @@ class ErrorInformation(LiteLLMBaseModel):
     error_message: str | None = None
     llm_provider: str | None = None
 
+    @field_validator("error_code", "error_class", "error_message", "llm_provider", mode="before")
+    @classmethod
+    def _as_text(cls, value: object) -> object:
+        return value if value is None or isinstance(value, str) else json.dumps(value)
+
 
 class SpendLogMetadata(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     status: str | None = None
     error_information: ErrorInformation | None = None
+
+    @field_validator("error_information", mode="before")
+    @classmethod
+    def _error_information_object(cls, value: object) -> object:
+        if isinstance(value, str):
+            return {"error_message": value}
+        return None if isinstance(value, (list, int, float)) else value
 
 
 class SpendLogRow(LiteLLMBaseModel):

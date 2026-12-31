@@ -2495,6 +2495,30 @@ def test_get_logging_payload_replaces_rejected_or_prompt_shaped_models_with_the_
     assert payload["model"] == expected_model
 
 
+@pytest.mark.parametrize("error_information", ["the model was rejected", 7, ["rejected"]])
+def test_get_logging_payload_writes_a_placeholdered_failure_row_whose_error_information_is_not_an_object(
+    error_information: object,
+):
+    kwargs: Final = {
+        "model": _RAW_MODEL_WITH_PROMPT,
+        "messages": [{"role": "user", "content": "hi"}],
+        "call_type": "acompletion",
+        "litellm_params": {
+            "metadata": {"user_api_key": "sk-test", "status": "failure", "error_information": error_information}
+        },
+    }
+
+    payload: Final = get_logging_payload(
+        kwargs=kwargs,
+        response_obj=ValueError("Invalid value for 'model'"),
+        start_time=datetime.datetime.now(timezone.utc),
+        end_time=datetime.datetime.now(timezone.utc),
+    )
+
+    assert payload["status"] == "failure"
+    assert _RAW_MODEL_WITH_PROMPT not in payload["model"]
+
+
 @pytest.mark.parametrize("requested_model", [{"bad": "value"}, ["gpt-5.2"], 1])
 def test_get_logging_payload_replaces_a_non_string_model_with_the_placeholder(
     requested_model: dict[str, str] | list[str] | int,

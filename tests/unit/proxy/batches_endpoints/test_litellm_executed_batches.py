@@ -1207,6 +1207,7 @@ async def run_responses_row_through_a_router(
         ),
         ({"metadata": {"order": "row-1", "model_info": {"base_model": "other-model"}}}, {"order": "row-1"}),
         ({"metadata": {"order": "row-1", "original_model_group": "other-group"}}, {"order": "row-1"}),
+        ({"metadata": {"order": "row-1", "status": "draft"}}, {"order": "row-1", "status": "draft"}),
     ],
     ids=[
         "row-sets-metadata",
@@ -1216,6 +1217,7 @@ async def run_responses_row_through_a_router(
         "row-metadata-sets-internal-rate-limit-keys",
         "row-metadata-sets-its-own-pricing-model",
         "row-metadata-sets-router-bookkeeping",
+        "row-metadata-keeps-its-own-status",
     ],
 )
 async def test_responses_rows_send_the_provider_only_the_rows_own_metadata(

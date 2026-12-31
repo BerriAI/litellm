@@ -749,12 +749,11 @@ def _is_proxy_owned_logged_metadata_key(key: str) -> bool:
     return _is_proxy_owned_metadata_key(key) or key in _PROXY_OWNED_LOGGED_METADATA_FIELDS
 
 
-def _is_proxy_owned_request_metadata_key(key: str, bucket: str, logged_bucket: str) -> bool:
-    return (
-        _is_proxy_owned_logged_metadata_key(key)
-        if bucket in ("litellm_metadata", logged_bucket)
-        else _is_proxy_owned_metadata_key(key)
-    )
+def _drop_proxy_owned_logged_metadata(request_body: Mapping[str, object], logged_bucket: str) -> None:
+    for metadata_key in ("litellm_metadata", logged_bucket):
+        if isinstance(metadata := request_body.get(metadata_key), dict):
+            for key in _PROXY_OWNED_LOGGED_METADATA_FIELDS:
+                cast(dict[str, object], metadata).pop(key, None)  # cast-ok: request metadata is a str-keyed JSON object
 
 
 UNTRUSTED_REQUEST_HEADER_CONTROL_FIELDS: Final = frozenset(
@@ -1308,7 +1307,7 @@ _CALLER_UNSETTABLE_METADATA_FIELDS: Final = ROUTER_RESERVED_METADATA_FIELDS | fr
 
 
 def _is_proxy_or_router_owned_metadata_key(key: str) -> bool:
-    return _is_proxy_owned_metadata_key(key) or key in _CALLER_UNSETTABLE_METADATA_FIELDS
+    return _is_proxy_owned_logged_metadata_key(key) or key in _CALLER_UNSETTABLE_METADATA_FIELDS
 
 
 def _without_system_tags(tags: object) -> object:
@@ -3193,7 +3192,15 @@ class LiteLLMProxyRequestSetup:
         return {
             key: field
             for key, field in _REQUEST_FIELDS.validate_python(value).items()
-            if not _is_proxy_owned_logged_metadata_key(key)
+            if not _is_proxy_owned_metadata_key(key)
+        }
+
+    @staticmethod
+    def logged_caller_metadata(value: object) -> Mapping[str, object]:
+        return {
+            key: field
+            for key, field in LiteLLMProxyRequestSetup.caller_metadata(value).items()
+            if key not in _PROXY_OWNED_LOGGED_METADATA_FIELDS
         }
 
     @staticmethod
@@ -4250,11 +4257,7 @@ async def add_litellm_data_to_request(
                 _user_meta.get("headers"),
                 allow_client_message_redaction_opt_out=(_allow_client_message_redaction_opt_out),
             )
-            for _k in [
-                k
-                for k in _user_meta
-                if isinstance(k, str) and _is_proxy_owned_request_metadata_key(k, _meta_key, _metadata_variable_name)
-            ]:
+            for _k in [k for k in _user_meta if isinstance(k, str) and _is_proxy_owned_metadata_key(k)]:
                 _user_meta.pop(_k, None)
 
     data[_metadata_variable_name]["used_client_oauth_token"] = used_client_oauth_token
@@ -4319,6 +4322,8 @@ async def add_litellm_data_to_request(
                     litellm_metadata=data[_metadata_variable_name],
                 )
             )
+
+    _drop_proxy_owned_logged_metadata(_body, _metadata_variable_name)
 
     # Merge litellm_metadata into the metadata variable (preserving existing
     # values). Runs after the user_api_key_* / _pipeline_managed_guardrails

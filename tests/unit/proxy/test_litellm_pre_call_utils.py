@@ -2039,17 +2039,18 @@ async def test_add_litellm_data_to_request_strips_user_control_fields():
         "_pipeline_managed_guardrails",
         "_failover_excluded_ids",
         "litellm_previous_response_ids",
-        "status",
         "error_information",
     }
     assert "litellm_metadata" not in updated
     for stripped_key in stripped_keys:
         assert stripped_key not in updated["metadata"]
+    assert "status" not in updated["metadata"]
     assert updated["metadata"]["safe_user_metadata"] == "kept"
 
     requester_metadata = updated["metadata"]["requester_metadata"]
     for stripped_key in stripped_keys:
         assert stripped_key not in requester_metadata
+    assert requester_metadata["status"] == "failure"
 
     snapshot_body = updated["proxy_server_request"]["body"]
     assert "mock_response" not in snapshot_body
@@ -16103,6 +16104,7 @@ _OTHER_PRINCIPAL_METADATA: Final = MappingProxyType(
         "user_api_end_user_max_budget": 0.000000001,
         "headers": {"litellm-disable-message-redaction": "true"},
         "requester_metadata": {"forged_requester_key": "other"},
+        "status": "failure",
     }
 )
 
@@ -16188,6 +16190,7 @@ async def test_user_config_metadata_cannot_change_who_the_request_is_attributed_
     assert metadata.get("user_api_end_user_max_budget") is None
     assert "litellm-disable-message-redaction" not in (as_str_mapping(metadata.get("headers")) or {})
     assert "forged_requester_key" not in (as_str_mapping(metadata.get("requester_metadata")) or {})
+    assert metadata.get("status") is None
 
 
 async def _pre_call_user_config(user_config: object) -> object:
