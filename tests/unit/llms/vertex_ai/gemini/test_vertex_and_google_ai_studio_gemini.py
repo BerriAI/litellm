@@ -5397,12 +5397,12 @@ def test_gemini_anyof_merges_count_every_tool_since_a_late_or_named_force_cannot
 
 
 @pytest.mark.parametrize(
-    "call_params",
-    [{}, {"tool_choice": {"type": "function", "function": {"name": "assign_owner"}}}],
+    ("call_params", "keeps_tier_codes"),
+    [({}, False), ({"tool_choice": {"type": "function", "function": {"name": "assign_owner"}}}, True)],
     ids=["no-tool-choice", "named-merged-tool"],
 )
 def test_gemini_integer_codes_never_push_out_an_anyof_merge_the_whole_request_count_keeps(
-    call_params: dict[str, object],
+    call_params: dict[str, object], keeps_tier_codes: bool
 ) -> None:
     handles: Final = [f"u{n:04d}x" for n in range(150)]
     tools: Final = [
@@ -5425,7 +5425,47 @@ def test_gemini_integer_codes_never_push_out_an_anyof_merge_the_whole_request_co
 
     declarations: Final = request_params["tools"][0]["function_declarations"]
     assert handles[-1] in json.dumps(declarations[2]["parameters"]["properties"]["owner"])
-    assert declarations[0]["parameters"]["properties"]["tier"] == {"type": "integer"}
+    assert ("enum" in declarations[0]["parameters"]["properties"]["tier"]) is keeps_tier_codes
+
+
+def test_gemini_forced_tool_keeps_its_pins_beside_integer_codes_on_a_tool_the_call_cannot_pick() -> None:
+    entry: Final = {
+        "type": "object",
+        "properties": {
+            "code": {"type": "string", "enum": [f"c{n:06d}" for n in range(30)]},
+            "kind": {"type": "string"},
+        },
+        "required": ["code", "kind"],
+        "anyOf": [{"properties": {"kind": {"const": "a"}}}, {"properties": {"kind": {"const": "b"}}}],
+    }
+    tools: Final = [
+        _tool("pick_region", {"region": {"type": "string", "enum": [f"region-{n:03d}-zone-abcd" for n in range(30)]}}),
+        _tool(
+            "record_entry",
+            {"mode": {"type": "string", "const": "fast"}, "count": {"type": "integer", "const": 5}, "entry": entry},
+        ),
+        _tool("set_tier", {"tier": {"type": "integer", "enum": list(range(500000, 500250))}}),
+        _tool(
+            "assign_owner",
+            {
+                "owner": {
+                    "type": ["string", "null"],
+                    "anyOf": [{"enum": [f"h{n:05d}" for n in range(20)]}, {"pattern": "^user-[0-9]{4}$"}],
+                }
+            },
+        ),
+    ]
+
+    request_params: Final = VertexGeminiConfig().map_openai_params(
+        non_default_params={"tools": tools, "tool_choice": {"type": "function", "function": {"name": "record_entry"}}},
+        optional_params={},
+        model="gemini-3.8-flash",
+        drop_params=False,
+    )
+
+    record_entry: Final = request_params["tools"][0]["function_declarations"][1]["parameters"]["properties"]
+    assert record_entry["mode"] == {"type": "string", "enum": ["fast"]}
+    assert "c000029" in json.dumps(record_entry["entry"])
 
 
 def test_vertex_ai_transform_parts():

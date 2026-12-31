@@ -1049,30 +1049,34 @@ def _added_enum_nodes(declarations: JsonValue, bare_declarations: JsonValue) -> 
     return [nodes_by_key[key] for key in added.elements()]
 
 
-def gemini_enum_budget_part(
+def whole_request_parts(part: object) -> Sequence[JsonValue]:
+    return (whole_part(part),)
+
+
+def gemini_enum_budget_parts(
     tools: JsonValue, tool_config: JsonValue, asks_for_json: bool, bare_tools: Callable[[], JsonValue]
-) -> JsonValue:
+) -> Sequence[JsonValue]:
     declarations: Final = _declarations_of(tools)
     constrains: Final = _constrains_declaration(_function_calling_config(tool_config), asks_for_json)
-    constrained: Final = [declaration for declaration in declarations if constrains(declaration)]
+    constrained: Final[JsonValue] = [declaration for declaration in declarations if constrains(declaration)]
     unconstrained: Final = [declaration for declaration in declarations if not constrains(declaration)]
-    counted_whole: Final[JsonValue] = [*constrained, *_enum_nodes(unconstrained)]
-    if enums_fit(counted_whole):
-        return counted_whole
+    unconstrained_enums: Final[JsonValue] = [*_enum_nodes(unconstrained)]
+    if enums_fit(unconstrained_enums):
+        return constrained, unconstrained_enums
     unconstrained_names: Final = frozenset(map(declared_function_name, unconstrained))
     bare_unconstrained: Final[JsonValue] = [
         declaration
         for declaration in _declarations_of(bare_tools())
         if declared_function_name(declaration) in unconstrained_names
     ]
-    return [*constrained, *_added_enum_nodes(unconstrained, bare_unconstrained)]
+    return constrained, [*_added_enum_nodes(unconstrained, bare_unconstrained)]
 
 
 def gemini_enum_budget_view(
     tool_config: JsonValue, asks_for_json: bool, bare_tools: Callable[[], object]
-) -> Callable[[object], JsonValue]:
+) -> Callable[[object], Sequence[JsonValue]]:
     bare_once: Final = lru_cache(maxsize=1)(lambda: whole_part(bare_tools()))
-    return lambda tools: gemini_enum_budget_part(whole_part(tools), tool_config, asks_for_json, bare_once)
+    return lambda tools: gemini_enum_budget_parts(whole_part(tools), tool_config, asks_for_json, bare_once)
 
 
 def _without_integer_enums(schema: JsonValue, depth: int = 0) -> JsonValue:
@@ -1117,12 +1121,12 @@ def without_integer_enums_in_parameters(tools: JsonValue) -> JsonValue:
 def with_integer_enums_that_fit(
     build: Callable[[bool], _GeminiRequestPart],
     send_integer_enums: bool,
-    budgeted_part: Callable[[_GeminiRequestPart], JsonValue] = whole_part,
+    budget_parts: Callable[[_GeminiRequestPart], Sequence[JsonValue]] = whole_request_parts,
 ) -> _GeminiRequestPart:
     if not send_integer_enums:
         return build(False)
     with_integer_enums: Final = build(True)
-    if _integer_enums_fit(budgeted_part(with_integer_enums)):
+    if all(map(_integer_enums_fit, budget_parts(with_integer_enums))):
         return with_integer_enums
     verbose_logger.debug(
         "Gemini integer enums dropped: the request's enum values exceed %s bytes", GEMINI_MAX_ENUM_BYTES
@@ -1133,12 +1137,12 @@ def with_integer_enums_that_fit(
 def with_pins_that_fit(
     build: Callable[[bool], _GeminiRequestPart],
     pin_consts: bool,
-    budgeted_part: Callable[[_GeminiRequestPart], JsonValue] = whole_part,
+    budget_parts: Callable[[_GeminiRequestPart], Sequence[JsonValue]] = whole_request_parts,
 ) -> _GeminiRequestPart:
     if not pin_consts:
         return build(False)
     pinned: Final = build(True)
-    if enums_fit(budgeted_part(pinned)):
+    if all(map(enums_fit, budget_parts(pinned))):
         return pinned
     verbose_logger.debug(
         "Gemini consts sent unpinned: the request's enum values exceed %s bytes", GEMINI_MAX_ENUM_BYTES
@@ -1163,12 +1167,12 @@ def with_enums_that_fit(
     build: Callable[[bool, bool], _GeminiRequestPart],
     send_integer_enums: bool,
     pin_consts: bool,
-    budgeted_part: Callable[[_GeminiRequestPart], JsonValue] = whole_part,
+    budget_parts: Callable[[_GeminiRequestPart], Sequence[JsonValue]] = whole_request_parts,
 ) -> _GeminiRequestPart:
     return with_integer_enums_that_fit(
-        lambda integer_enums: with_pins_that_fit(partial(build, integer_enums), pin_consts, budgeted_part),
+        lambda integer_enums: with_pins_that_fit(partial(build, integer_enums), pin_consts, budget_parts),
         send_integer_enums,
-        budgeted_part,
+        budget_parts,
     )
 
 
@@ -1185,21 +1189,24 @@ def _whole_request_merge_choice(
 
     if not build(send_integer_enums, pin_consts, True)[1].copied_enums:
         return True
-    return with_enums_that_fit(merged_if_it_fits, send_integer_enums, pin_consts, lambda built: whole_part(built[0]))[1]
+    return with_enums_that_fit(
+        merged_if_it_fits, send_integer_enums, pin_consts, lambda built: whole_request_parts(built[0])
+    )[1]
 
 
 def with_enums_and_merges_that_fit(
     build: Callable[[bool, bool, bool], tuple[_GeminiRequestPart, AnyOfMergeBudget]],
     send_integer_enums: bool,
     pin_consts: bool,
-    budgeted_part: Callable[[_GeminiRequestPart], JsonValue],
+    budget_parts: Callable[[_GeminiRequestPart], Sequence[JsonValue]],
 ) -> _GeminiRequestPart:
-    copies_enums: Final = _whole_request_merge_choice(build, send_integer_enums, pin_consts)
+    built_once: Final = lru_cache(maxsize=None)(build)
+    copies_enums: Final = _whole_request_merge_choice(built_once, send_integer_enums, pin_consts)
     return with_enums_that_fit(
-        lambda integer_enums, pins: build(integer_enums, pins, copies_enums)[0],
+        lambda integer_enums, pins: built_once(integer_enums, pins, copies_enums)[0],
         send_integer_enums,
         pin_consts,
-        budgeted_part,
+        budget_parts,
     )
 
 

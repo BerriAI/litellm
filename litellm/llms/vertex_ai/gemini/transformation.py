@@ -1848,7 +1848,7 @@ def tools_fit_for_the_sent_request(
     if not caller_picks_functions and not json_output:
         return tools
     tool_config: Final = caller_tool_config if caller_picks_functions else built_tool_config
-    budgeted_part: Final = gemini_enum_budget_view(
+    budget_parts: Final = gemini_enum_budget_view(
         tool_config, json_output, lambda: without_integer_enums_in_parameters(tools)
     )
     return with_integer_enums_that_fit(
@@ -1858,7 +1858,7 @@ def tools_fit_for_the_sent_request(
             send_integer_enums,
         ),
         gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider),
-        budgeted_part,
+        budget_parts,
     )
 
 

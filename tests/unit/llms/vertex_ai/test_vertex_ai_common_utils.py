@@ -30,7 +30,7 @@ from litellm.llms.vertex_ai.common_utils import (
     build_vertex_schema,
     convert_anyof_null_to_nullable,
     convert_vertex_datetime_to_openai_datetime,
-    gemini_enum_budget_part,
+    gemini_enum_budget_parts,
     gemini_row_flag,
     get_vertex_location_from_url,
     get_vertex_project_id_from_url,
@@ -3692,9 +3692,9 @@ def test_gemini_enum_budget_counts_the_compiled_declarations_whole_and_only_adde
         {"functionDeclarations": [_WEATHER_DECLARATION]},
     ]
 
-    budget_part: Final = gemini_enum_budget_part(tools, tool_config, asks_for_json, lambda: bare_tools)
+    budget_parts: Final = gemini_enum_budget_parts(tools, tool_config, asks_for_json, lambda: bare_tools)
 
-    assert enums_fit(budget_part) is ("weather" not in constrained_names)
+    assert all(map(enums_fit, budget_parts)) is ("weather" not in constrained_names)
 
 
 def test_map_function_types_each_const_it_sends_unpinned_by_its_value():

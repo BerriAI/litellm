@@ -1137,7 +1137,7 @@ def _asks_for_json(response_format: object) -> bool:
 
 def gemini_tools_budget_view(
     request_params: Mapping[str, object], bare_tools: Callable[[], object]
-) -> Callable[[object], JsonValue]:
+) -> Callable[[object], Sequence[JsonValue]]:
     tools: Final[JsonValue] = [
         *_listed(cast(JsonValue, request_params.get("tools"))),  # cast-ok: tools are JSON request data
         *_listed(cast(JsonValue, request_params.get("functions"))),  # cast-ok: functions are JSON request data
@@ -1836,7 +1836,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         value: Sequence[Mapping[str, object]],
         send_integer_enums: bool,
         allow_parameters_json_schema: bool,
-        budgeted_part: Callable[[object], JsonValue],
+        budget_parts: Callable[[object], Sequence[JsonValue]],
     ) -> Sequence[Tools]:
         return with_enums_and_merges_that_fit(
             partial(
@@ -1850,7 +1850,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             ),
             send_integer_enums,
             has_const(cast(JsonValue, value)),  # cast-ok: tools are JSON request data
-            budgeted_part,
+            budget_parts,
         )
 
     def _build_function_tools(
@@ -2608,7 +2608,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         allow_integer_enums: bool,
         allow_parameters_json_schema: bool,
         keep_search_tools_with_functions: bool,
-        budgeted_part: Callable[[object], JsonValue],
+        budget_parts: Callable[[object], Sequence[JsonValue]],
     ) -> bool:
         tool_params: Final = tuple(
             param
@@ -2635,11 +2635,14 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 allow_integer_enums
                 and gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=self._route),
                 has_const(cast(JsonValue, request_params[param])),  # cast-ok: tools are JSON request data
-                budgeted_part,
+                budget_parts,
             )
             for param in tool_params
         ]
-        return enums_fit([whole_part(response_params), *map(budgeted_part, tools)])
+        tool_parts: Final = [budget_parts(tool) for tool in tools]
+        return enums_fit([whole_part(response_params), *(parts[0] for parts in tool_parts)]) and all(
+            map(enums_fit, chain.from_iterable(parts[1:] for parts in tool_parts))
+        )
 
     def map_openai_params(
         self,

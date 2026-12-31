@@ -113,7 +113,7 @@ def _map_function_tools(
         chat_tool for tool in function_tools for chat_tool in chat_completion_tools_for(tool)
     )  # comprehension-ok: flattens each tool's translation
     config: Final = VertexGeminiConfig()
-    budgeted_part: Final = gemini_tools_budget_view(
+    budget_parts: Final = gemini_tools_budget_view(
         {
             "tools": list(chat_tools),
             "tool_choice": chat_params.get("tool_choice"),
@@ -126,7 +126,7 @@ def _map_function_tools(
             [dict(tool) for tool in chat_tools],
             gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider),
             allow_parameters_json_schema,
-            budgeted_part,
+            budget_parts,
         )
     except (AttributeError, TypeError, ValueError):
         return _INVALID_TOOLS
