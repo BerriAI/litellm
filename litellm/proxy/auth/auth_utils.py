@@ -142,19 +142,27 @@ def pass_through_serving_entries(
     return tuple(endpoint for endpoint in entries if pass_through_entry_serves(endpoint, route, as_get))
 
 
+def _registered_auth_enabled(forwarding: Mapping[str, object], *, default_auth: bool) -> bool:
+    return forwarding.get("auth") is True or (default_auth and forwarding.get("auth_opt_out") is not True)
+
+
 def _forwarded_by_a_closed_entry(
     endpoints: Sequence[object], route: str, request: Request, *, default_auth: bool
 ) -> bool:
     """The handler forwards with the first registered entry for the path. When that is a broader include_subpath
-    entry, its own auth setting decides, since the registry stores a missing auth and auth: false alike."""
+    entry, its own auth setting decides as well."""
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
 
     method: Final[object] = request.scope.get("method")
     forwarding: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(
         route=route, method=method if isinstance(method, str) else None
     )
-    if forwarding is None or forwarding.get("type") == "exact":
-        return forwarding is not None and forwarding.get("auth") is True
+    if forwarding is None:
+        return False
+    if _registered_auth_enabled(forwarding, default_auth=default_auth):
+        return True
+    if forwarding.get("type") == "exact":
+        return False
     parent_path: Final = forwarding.get("path")
     parents: Final = tuple(
         entry

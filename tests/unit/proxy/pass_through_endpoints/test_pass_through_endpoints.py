@@ -14551,7 +14551,7 @@ async def test_config_and_db_pass_throughs_both_serve_and_list_after_a_db_sync(t
 
 
 @pytest.mark.asyncio
-async def test_a_config_pass_through_with_no_id_lists_the_same_id_on_every_worker(
+async def test_a_config_pass_through_with_no_id_lists_the_same_id_on_every_worker_after_its_secret_rotates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import get_pass_through_endpoints
@@ -14559,10 +14559,17 @@ async def test_a_config_pass_through_with_no_id_lists_the_same_id_on_every_worke
     async def ids_listed_by_a_fresh_worker(worker: str) -> list[object]:
         worker_dir: Final = tmp_path / worker
         worker_dir.mkdir()
+        monkeypatch.setenv("CFG_NO_ID_UPSTREAM_KEY", f"{worker}-upstream-value")
         proxy: Final = await _boot_db_backed_proxy(
             worker_dir,
             monkeypatch,
-            config_pass_through_endpoints=[{"path": "/cfg-no-id", "target": "http://config-upstream.test/api"}],
+            config_pass_through_endpoints=[
+                {
+                    "path": "/cfg-no-id",
+                    "target": "http://config-upstream.test/api",
+                    "headers": {"x-api-key": "os.environ/CFG_NO_ID_UPSTREAM_KEY"},
+                }
+            ],
             db_pass_through_endpoints=[],
         )
         await _run_db_sync_cycle(proxy)

@@ -5232,22 +5232,10 @@ def _get_combined_pass_through_endpoints(
     config_pass_through_endpoints: list[dict[str, object]],
 ):
     """Get combined pass-through endpoints from db + config"""
-    return [
-        *pass_through_endpoints,
-        *config_pass_through_endpoints_beside_saved(pass_through_endpoints, config_pass_through_endpoints),
-    ]
-
-
-_ConfigEndpointT = TypeVar("_ConfigEndpointT")
-
-
-def config_pass_through_endpoints_beside_saved(
-    saved: Sequence[object], config_pass_through_endpoints: Sequence[_ConfigEndpointT]
-) -> tuple[_ConfigEndpointT, ...]:
-    saved_copies: Final = frozenset(map(_saved_route_key, saved)) - {None}
-    return tuple(
+    saved_copies: Final = frozenset(map(_saved_route_key, pass_through_endpoints)) - {None}
+    return pass_through_endpoints + [
         endpoint for endpoint in config_pass_through_endpoints if _saved_route_key(endpoint) not in saved_copies
-    )
+    ]
 
 
 _ALL_PASS_THROUGH_METHODS: Final = ("GET", "POST", "PUT", "DELETE", "PATCH")
@@ -5268,12 +5256,29 @@ def _saved_route_key(endpoint: object) -> tuple[str, str, frozenset[str], bool] 
     return (validated.id, validated.path, methods, validated.include_subpath)
 
 
-_DECLARED_ROUTE_ID_NAMESPACE: Final = uuid.UUID("6ba7b811-9dad-11d1-80b4-00c04fd430c8")
+_CONFIG_PASS_THROUGH_ID_NAMESPACE: Final = uuid.UUID("74603332-83e9-4053-a63b-68e1a23d4c24")
 
 
-def _declared_route_id(endpoint_data: Mapping[str, object]) -> str:
-    declared: Final = json.dumps(endpoint_data, sort_keys=True, default=str)
-    return str(uuid.uuid5(_DECLARED_ROUTE_ID_NAMESPACE, declared.encode()))
+def _config_pass_through_id(position: int, endpoint: Mapping[str, object]) -> str:
+    methods: Final = as_object_list(endpoint.get("methods")) or ()
+    method_names: Final = sorted(str(method).upper() for method in methods)
+    identity: Final = f"{position}:{endpoint.get('path')}:{','.join(method_names)}:{endpoint.get('include_subpath')}"
+    return str(uuid.uuid5(_CONFIG_PASS_THROUGH_ID_NAMESPACE, identity.encode()))
+
+
+_ConfigEndpoint: TypeAlias = dict[str, object]
+_ConfigEndpoints: TypeAlias = list[_ConfigEndpoint]
+
+
+def _with_config_pass_through_id(position: int, endpoint: _ConfigEndpoint) -> _ConfigEndpoint:
+    declared: Final = as_str_mapping(endpoint)
+    if declared is None or declared.get("id") is not None:
+        return endpoint
+    return {**declared, "id": _config_pass_through_id(position, declared)}
+
+
+def with_config_pass_through_ids(endpoints: _ConfigEndpoints) -> _ConfigEndpoints:
+    return [_with_config_pass_through_id(position, endpoint) for position, endpoint in enumerate(endpoints)]
 
 
 async def _register_pass_through_endpoint(
@@ -5290,7 +5295,7 @@ async def _register_pass_through_endpoint(
         endpoint_data = endpoint
 
     if endpoint_data.get("id") is None:
-        endpoint_data["id"] = _declared_route_id(endpoint_data)
+        endpoint_data["id"] = str(uuid.uuid4())
     endpoint_id: Final = cast(str, endpoint_data["id"])
 
     target: Final[str | None] = endpoint_data.get("target")

@@ -1145,8 +1145,8 @@ from litellm.proxy.pass_through_endpoints.openai_passthrough_endpoints import (
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     InitPassThroughEndpointHelpers,
     PassThroughRouteFailure,
-    config_pass_through_endpoints_beside_saved,
     initialize_pass_through_endpoints,
+    with_config_pass_through_ids,
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     router as pass_through_router,
@@ -6346,9 +6346,13 @@ def _get_field_default(field_info: _FieldWithDefault) -> JsonValue:
 
 
 def _pass_through_endpoints_beside_db(db_endpoints: object, config_endpoints: object) -> list[SettingsJsonValue]:
-    stored: Final = as_object_list(db_endpoints) or ()
-    declared: Final = as_object_list(config_endpoints) or ()
-    return _SETTINGS_LIST.validate_python((*stored, *config_pass_through_endpoints_beside_saved(stored, declared)))
+    stored: Final = db_endpoints if isinstance(db_endpoints, list) else ()
+    declared: Final = config_endpoints if isinstance(config_endpoints, list) else ()
+    db_paths: Final = frozenset(endpoint.get("path") for endpoint in stored if isinstance(endpoint, dict))
+    beside_db: Final = (
+        endpoint for endpoint in declared if not isinstance(endpoint, dict) or endpoint.get("path") not in db_paths
+    )
+    return _SETTINGS_LIST.validate_python((*stored, *beside_db))
 
 
 def _with_config_file_pass_through_endpoints(
@@ -8302,9 +8306,9 @@ class ProxyConfig:
 
             ## pass through endpoints
             if general_settings.get("pass_through_endpoints", None) is not None:
-                config_passthrough_endpoints = general_settings["pass_through_endpoints"]
+                config_passthrough_endpoints = with_config_pass_through_ids(general_settings["pass_through_endpoints"])
                 config_route_failures: Final = await initialize_pass_through_endpoints(
-                    pass_through_endpoints=general_settings["pass_through_endpoints"],
+                    pass_through_endpoints=config_passthrough_endpoints,
                     config_file_path=config_file_path,
                 )
                 if config_route_failures:
