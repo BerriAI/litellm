@@ -299,6 +299,13 @@ impl RequestSigner for SigV4Signer {
             Error::ExpiredCredentials
             | Error::Credentials { .. }
             | Error::ProfileNotFound { .. }
+            | Error::SsoLoginRequired { .. }
+            | Error::PartialProfileKeys { .. }
+            | Error::PartialCallKeys { .. }
+            | Error::PartialEnvironmentKeys { .. }
+            | Error::NoCredentialsFound { .. }
+            | Error::SelectedProfileNotFound { .. }
+            | Error::ProfileWithoutCredentials { .. }
             | Error::WebIdentityTokenReference
             | Error::MissingWebIdentityToken
             | Error::WebIdentityToken(_)

@@ -362,6 +362,7 @@ from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrai
     UnifiedLLMGuardrails,
     resolve_endpoint_translation,
 )
+from litellm.proxy.guardrails.latency_added import GuardrailRun
 from litellm.proxy.hooks import PROXY_HOOKS, get_proxy_hook
 from litellm.proxy.hooks.cache_control_check import (  # noqa: F401, RUF100  # legacy module exports
     PROXY_CacheControlCheck,
@@ -4955,8 +4956,9 @@ class ProxyLogging:
         error_type: str | None = None
         caught_exc: BaseException | None = None  # rebind-ok: captured across try/except for finally metrics
         completed = False  # rebind-ok: distinguishes normal completion from CancelledError/GeneratorExit
+        beside_a_call: Final = GuardrailRun.beside_a_call(callback) if hook_type == "during_call" else None
         try:
-            result: Final = await coro
+            result: Final = await (coro if beside_a_call is None else beside_a_call.timed(coro))
         except SensitiveDataRouteException as e:
             status = "intervened"
             caught_exc = e  # rebind-ok: captured across try/except for finally metrics
@@ -11948,6 +11950,31 @@ def get_proxy_base_url() -> str | None:
     Get the proxy base url from the environment variables.
     """
     return os.getenv("PROXY_BASE_URL")
+
+
+def get_gateway_base_url() -> str | None:
+    """The gateway's public URL, which a backend component is given as LITELLM_GATEWAY_URL."""
+    gateway_url: Final = os.getenv("LITELLM_GATEWAY_URL", "").strip().rstrip("/")
+    return gateway_url or None
+
+
+def get_gateway_custom_url(request_base_url: str, route: str | None = None) -> str:
+    """
+    Public URL of a route only the gateway serves, such as /a2a/{agent_id}.
+
+    A backend component that knows its gateway's address links there, since the
+    backend itself answers 404 for the route. Any other proxy links to itself.
+    """
+    gateway_url: Final = get_gateway_base_url()
+    if gateway_url is None:
+        return get_custom_url(request_base_url, route=route)
+
+    from litellm.proxy.middleware.per_request_root_path_middleware import (  # noqa: PLC0415  # lazy: middleware imports utils
+        get_request_root_path,
+    )
+
+    base_url: Final = join_paths(gateway_url, get_request_root_path())
+    return base_url if route is None else join_paths(base_url, route)
 
 
 def get_server_root_path() -> str:
