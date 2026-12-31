@@ -361,6 +361,67 @@ def test_backup_price_map_matches_main(model: str) -> None:
     assert backup_cost[model] == main_cost[model]
 
 
+MODEL_SERVICE_PREFIX: Final = "databricks/system.ai."
+
+
+def _is_billing_field(field: str) -> bool:
+    return "_cost_per_" in field or field.endswith("_token_cost") or field == "scheduled_pricing"
+
+
+def _endpoint_row_name(model_service_row: str) -> str:
+    name: Final = model_service_row.removeprefix(MODEL_SERVICE_PREFIX)
+    return f"databricks/{name}" if name.startswith("databricks-") else f"databricks/databricks-{name}"
+
+
+def _priced_model_service_rows_with_an_endpoint_row(cost_map: dict[str, dict[str, object]]) -> dict[str, str]:
+    return {
+        row: _endpoint_row_name(row)
+        for row, info in cost_map.items()
+        if row.startswith(MODEL_SERVICE_PREFIX)
+        and info.get("input_cost_per_token") is not None
+        and _endpoint_row_name(row) in cost_map
+    }
+
+
+@pytest.mark.parametrize("prices", (MAIN_PRICES, BACKUP_PRICES), ids=("main", "backup"))
+def test_every_priced_model_service_row_carries_the_billing_fields_of_its_endpoint_row(prices: Path) -> None:
+    cost_map: Final = json.loads(prices.read_text())
+    pairs: Final = _priced_model_service_rows_with_an_endpoint_row(cost_map)
+
+    assert pairs
+    for model_service_row, endpoint_row in pairs.items():
+        service, endpoint = cost_map[model_service_row], cost_map[endpoint_row]
+        differing = sorted(
+            field
+            for field in service.keys() | endpoint.keys()
+            if _is_billing_field(field) and service.get(field) != endpoint.get(field)
+        )
+        assert not differing, f"{model_service_row} and {endpoint_row} disagree on {differing}"
+
+
+def test_every_priced_chat_model_service_row_bills_a_cached_request_like_its_endpoint_row(
+    local_model_cost_map: None,
+) -> None:
+    pairs: Final = {
+        row: endpoint
+        for row, endpoint in _priced_model_service_rows_with_an_endpoint_row(litellm.model_cost).items()
+        if litellm.model_cost[row].get("mode") == "chat"
+    }
+    usage: Final = Usage(
+        prompt_tokens=11000,
+        completion_tokens=500,
+        total_tokens=11500,
+        cache_creation_input_tokens=2000,
+        cache_read_input_tokens=8000,
+    )
+
+    assert pairs
+    for model_service_row, endpoint_row in pairs.items():
+        billed = cost_per_token(model=model_service_row, usage=usage)
+        assert sum(billed) > 0, model_service_row
+        assert billed == cost_per_token(model=endpoint_row, usage=usage), model_service_row
+
+
 def test_cost_per_token_bills_the_served_priority_tier(
     local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
