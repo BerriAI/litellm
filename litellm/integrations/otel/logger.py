@@ -1,6 +1,7 @@
 """``CustomLogger`` adapter on the OpenTelemetry span engine."""
 
 import json
+import re
 import sys
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
@@ -31,6 +32,9 @@ import litellm
 from litellm._internal_context import nested_failure_spares_request_span, without_request_parent_otel_span
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.opentelemetry import (
+    _request_model,  # pyright: ignore[reportPrivateUsage]  # the v2 value has to match the v1 span's
+)
 from litellm.integrations.otel.emitter import SpanEmitter, stamp_error
 from litellm.integrations.otel.mappers import resolve_mappers
 from litellm.integrations.otel.model.baggage import promoted_baggage
@@ -64,7 +68,7 @@ from litellm.integrations.otel.model.payloads import (
 )
 from litellm.integrations.otel.model.semconv import Error, LiteLLMError
 from litellm.integrations.otel.model.spans import SpanRole, span_role_for_service
-from litellm.integrations.otel.model.utils import as_str_mapping, to_ns
+from litellm.integrations.otel.model.utils import as_str, as_str_mapping, to_ns
 from litellm.integrations.otel.plumbing.context import (
     active_phase,
     active_phase_span,
@@ -122,6 +126,26 @@ if TYPE_CHECKING:
     )
 
 _published_v2_provider: ApiTracerProvider | None = None
+_MODEL_IN_URL: Final = re.compile(r"(?<=/openai/deployments/)[^/]+|(?<=/models/)(?!count-tokens:)[^/:]+(?=:\w+/?$)")
+
+
+def _pass_through_request_model(kwargs: Mapping[str, object]) -> str | None:
+    """The model a pass-through call sent. ``kwargs["model"]`` can be the served one.
+
+    Azure and Google pick the model by the URL whatever the body says, except Vertex's ``count-tokens``.
+    """
+    sent: Final = as_str_mapping(kwargs.get("passthrough_logging_payload")) or MappingProxyType({})
+    if in_url := _MODEL_IN_URL.search((as_str(sent.get("url")) or "").partition("?")[0]):
+        return in_url.group()
+    body: Final = as_str_mapping(sent.get("request_body")) or MappingProxyType({})
+    prefix: Final = "models/" if kwargs.get("custom_llm_provider") == "gemini" else ""
+    return (as_str(body.get("model")) or "").removeprefix(prefix)
+
+
+def _provider_request_model(kwargs: Mapping[str, object]) -> str | None:
+    """The model sent to the provider, or None for a pass-through call logged as ``unknown``."""
+    model: Final = _pass_through_request_model(kwargs) or _request_model(kwargs)
+    return None if model == "unknown" else model
 
 
 def _span_error_from_exception(
@@ -683,6 +707,7 @@ class OpenTelemetryV2(CustomLogger):
                 start_time,
                 end_time,
                 sdk_named_trace_id(as_str_mapping(kwargs.get("litellm_params")) or MappingProxyType({})),
+                _provider_request_model(kwargs) if self.config.provider_model_as_request_model else None,
             )
         finally:
             # After the span has ended, so a release-triggered provider shutdown
@@ -720,6 +745,7 @@ class OpenTelemetryV2(CustomLogger):
         start_time: datetime | float | None,
         end_time: datetime | float | None,
         named_trace_id: int | None,
+        provider_request_model: str | None,
     ) -> Span | None:
         payload: Final = call.payload
         call_id: Final = _llm_attempt_key(call)
@@ -735,6 +761,7 @@ class OpenTelemetryV2(CustomLogger):
         data: Final = LLMCallSpanData.from_standard_logging_payload(
             payload,
             capture_content=self._capture_span_content(carrier.span if carrier is not None else None),
+            provider_request_model=provider_request_model,
             time_to_first_chunk_seconds=call.time_to_first_chunk_seconds,
             completion_start_seconds=call.completion_start_seconds,
             request_route=request_root_http_route(),

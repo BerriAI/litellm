@@ -69,6 +69,15 @@ def background_service_spans_from_yaml(settings: object) -> bool | None:
     )
 
 
+def provider_model_as_request_model_from_yaml(settings: object) -> bool | None:
+    otel_settings: Final = otel_v2_yaml_settings(settings)
+    return parse_background_service_spans_setting(
+        otel_settings.get(
+            "provider_model_as_request_model", otel_settings.get("LITELLM_OTEL_PROVIDER_MODEL_AS_REQUEST_MODEL")
+        )
+    )
+
+
 def server_span_metadata_keys_from_yaml(settings: object) -> tuple[str, ...] | None:
     """The YAML ``server_span_metadata_keys``, or ``None`` when the YAML does not set it."""
     otel_settings: Final = otel_v2_yaml_settings(settings)
@@ -279,6 +288,16 @@ class OpenTelemetryV2Config(BaseSettings):
         validation_alias=AliasChoices("emit_background_service_spans", EMIT_BACKGROUND_SERVICE_SPANS_ENV),
         description=(
             "Export service spans that start their own trace, such as background jobs and post-response cache writes"
+        ),
+    )
+    provider_model_as_request_model: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "provider_model_as_request_model", "LITELLM_OTEL_PROVIDER_MODEL_AS_REQUEST_MODEL"
+        ),
+        description=(
+            "Set ``gen_ai.request.model`` on LLM call spans to the model sent to the provider, without the "
+            "provider prefix, and add the model group as ``litellm.model_group``"
         ),
     )
     langfuse_span_scope: OtelSpanScope = Field(
