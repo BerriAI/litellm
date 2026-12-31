@@ -99,3 +99,25 @@ async def test_schema_text_releases_settled_fields_and_restores_a_nested_json_st
     strings: Final = TypeAdapter(dict[str, str])
     restored: Final = strings.validate_json(opening + "".join(str(piece) for piece in pieces))
     assert strings.validate_json(restored["body"])["contact"] == 'A "B"\\C\n'
+
+
+@pytest.mark.asyncio
+async def test_a_native_error_preserves_the_partial_text_and_releases_the_request_map() -> None:
+    maps: Final = GuardrailTokenMaps()
+    maps.open_slot("privacy")
+    maps.keep("privacy", {"<V>": "restored"})
+    error: Final = 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"busy"}}\n\n'
+
+    async def source() -> AsyncGenerator[str, None]:
+        yield _frame("content_block_start", 0, "content_block", {"type": "text", "text": ""})
+        yield _frame("content_block_delta", 0, "delta", {"type": "text_delta", "text": "<V> then <"})
+        yield error
+
+    received: Final = [frame async for frame in restored_messages_stream(source(), maps, {})]
+    events: Final = anthropic_sse_frames(received)
+    assert tuple(event.event.get("delta") for event in events[1:-1]) == (
+        {"type": "text_delta", "text": "restored then "},
+        {"type": "text_delta", "text": "<"},
+    )
+    assert received[-1].endswith(error)
+    assert not maps.restores_reply()

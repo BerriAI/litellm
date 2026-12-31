@@ -168,6 +168,20 @@ class _MessageStream:
         self._json_text: Final = json_text
         self._blocks: Final[dict[int, _Block]] = {}  # mutable-ok: one cursor per open content block
 
+    def _close_block(self, index: int) -> str:
+        closed: Final = self._blocks.pop(index, None)
+        if closed is None or not (last := closed.finish()):
+            return ""
+        ending: Final = (
+            {"type": "text_delta", "text": last}
+            if closed.kind == "text"
+            else {"type": "input_json_delta", "partial_json": last}
+        )
+        return _event_frame({"type": "content_block_delta", "index": index, "delta": ending})
+
+    def finish(self) -> str:
+        return "".join(self._close_block(index) for index in tuple(self._blocks))
+
     def frame(self, raw: str) -> str:
         frames: Final = anthropic_sse_frames((raw,))
         if not frames:
@@ -205,15 +219,9 @@ class _MessageStream:
                 visible: Final = block_state.append(piece)
                 return raw if visible == piece else _event_frame({**event, "delta": {**fields, field: visible}}, raw)
             case {"type": "content_block_stop", "index": int() as index}:
-                closed: Final = self._blocks.pop(index, None)
-                if closed is None or not (last := closed.finish()):
-                    return raw
-                ending: Final = (
-                    {"type": "text_delta", "text": last}
-                    if closed.kind == "text"
-                    else {"type": "input_json_delta", "partial_json": last}
-                )
-                return _event_frame({"type": "content_block_delta", "index": index, "delta": ending}) + raw
+                return self._close_block(index) + raw
+            case {"type": "error" | "message_stop"}:
+                return self.finish() + raw
             case _:
                 return raw
 
@@ -226,6 +234,8 @@ async def restored_messages_stream(
         async with aclosing(stream):
             async for frame in _frames(stream):
                 yield state.frame(frame)
+            if tail := state.finish():
+                yield tail
     finally:
         token_maps.drop()
 
