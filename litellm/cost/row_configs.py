@@ -77,6 +77,7 @@ ROW_CONFIG_TYPES: Final[Mapping[str, RowConfigType]] = MappingProxyType(
                 _prefixed(
                     "gemini",
                     "audio_only_live",
+                    "compression_caps_target_at_trigger",
                     "compression_default_trigger_tokens",
                     "compression_max_trigger_tokens",
                     "compression_min_trigger_tokens",

@@ -4215,6 +4215,19 @@ def test_session_update_forwards_the_token_counts_google_accepts(
 
 
 @pytest.mark.parametrize(
+    ("trigger", "sent"), [(5000.0, '"triggerTokens": 5000.0'), ("0005000", '"triggerTokens": "0005000"')]
+)
+def test_a_whole_token_count_reaches_google_spelled_as_the_client_sent_it(trigger: object, sent: str) -> None:
+    messages: Final = GeminiRealtimeConfig().transform_realtime_request(
+        json.dumps({"type": "session.update", "session": {"context_window_compression": {"trigger_tokens": trigger}}}),
+        _NATIVE_AUDIO_MODEL,
+        session_configuration_request=None,
+    )
+
+    assert sent in messages[0]
+
+
+@pytest.mark.parametrize(
     ("compression", "expected"),
     [
         ({"trigger_tokens": 0, "sliding_window": {"target_tokens": 512}}, {"slidingWindow": {"targetTokens": 512}}),
@@ -4304,6 +4317,36 @@ def test_a_model_whose_cost_map_row_limits_compression_refuses_counts_outside_th
 
     assert rejection is not None
     assert (rejection.code, rejection.param) == ("invalid_value", param)
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {
+            "mode": "realtime",
+            "gemini_realtime_model_config": {
+                "compression_min_trigger_tokens": 5000,
+                "compression_max_trigger_tokens": 128000,
+                "compression_default_trigger_tokens": 32000,
+            },
+        },
+        {
+            "mode": "realtime",
+            "gemini_compression_min_trigger_tokens": 1000,
+            "gemini_realtime_model_config": {"compression_min_trigger_tokens": 5000},
+        },
+    ],
+)
+def test_compression_limits_written_in_a_rows_realtime_config_object_are_applied(
+    monkeypatch: pytest.MonkeyPatch, row: dict[str, object]
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, _LIMITED_COMPRESSION_MODEL, row)
+    rejection: Final = GeminiRealtimeConfig().setup_session_update_rejection(
+        _LIMITED_COMPRESSION_MODEL, {"context_window_compression": {"trigger_tokens": 4999}}, setup_sent=False
+    )
+
+    assert rejection is not None
+    assert (rejection.code, rejection.param) == ("invalid_value", "session.context_window_compression.trigger_tokens")
 
 
 @pytest.mark.parametrize(

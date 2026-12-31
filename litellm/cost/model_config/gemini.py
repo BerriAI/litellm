@@ -49,6 +49,7 @@ class GeminiRealtimeModelCostMapConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     audio_only_live: StrictBool | None = None
+    compression_caps_target_at_trigger: StrictBool | None = None
     compression_default_trigger_tokens: StrictInt | None = None
     compression_max_trigger_tokens: StrictInt | None = None
     compression_min_trigger_tokens: StrictInt | None = None

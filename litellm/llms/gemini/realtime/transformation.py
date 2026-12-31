@@ -19,9 +19,10 @@ import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import OPENAI_STOCK_REALTIME_VOICES
+from litellm.cost.row_configs import with_row_configs
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.model_cost_table import published
+from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry, published
 from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_map_key
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeClientEventRefusedError, new_event_id
@@ -235,9 +236,10 @@ _TRIGGER_TOKENS_KEYS: Final = ("trigger_tokens", "triggerTokens")
 _SLIDING_WINDOW_KEYS: Final = ("sliding_window", "slidingWindow")
 _TARGET_TOKENS_KEYS: Final = ("target_tokens", "targetTokens")
 _COMPRESSION_KEYS: Final = frozenset((*_TRIGGER_TOKENS_KEYS, *_SLIDING_WINDOW_KEYS))
-_TOKEN_COUNT: Final = re.compile(r"[0-9]+")
+_TOKEN_COUNT: Final = re.compile(r"-?[0-9]+")
+_INT64_MIN: Final = -(2**63)
 _INT64_MAX: Final = 2**63 - 1
-_MIN_TARGET_TOKENS: Final = 0
+_INT64_DIGITS: Final = len(str(_INT64_MAX))
 _DURATION_SECONDS: Final = re.compile(r"([0-9]+(?:\.[0-9]+)?)s")
 _LITELLM_EVENTS_KEY: Final = "litellm_events"
 _GO_AWAY_EVENT: Final = "litellm.session.go_away"
@@ -246,11 +248,11 @@ _LITELLM_EVENTS: Final = frozenset((_GO_AWAY_EVENT, _FUNCTION_CALL_CANCELLED_EVE
 
 
 class _SlidingWindow(TypedDict, total=False):
-    targetTokens: ReadOnly[int | str]
+    targetTokens: ReadOnly[int | float | str]
 
 
 class _ContextWindowCompression(TypedDict, total=False):
-    triggerTokens: ReadOnly[int | str]
+    triggerTokens: ReadOnly[int | float | str]
     slidingWindow: ReadOnly[_SlidingWindow]
 
 
@@ -260,9 +262,17 @@ class _ContextWindowCompressionSetup(TypedDict, total=False):
 
 @dataclass(frozen=True, slots=True)
 class _CompressionLimits:
-    min_trigger: int = 1
+    min_trigger: int
+    min_target: int
+    target_capped_at_trigger: bool
     max_trigger: int = _INT64_MAX
     default_trigger: int | None = None
+
+
+_AI_STUDIO_COMPRESSION_LIMITS: Final = _CompressionLimits(min_trigger=1, min_target=0, target_capped_at_trigger=True)
+_UNCHECKED_COMPRESSION_LIMITS: Final = _CompressionLimits(
+    min_trigger=_INT64_MIN, min_target=_INT64_MIN, target_capped_at_trigger=False
+)
 
 
 def _present_key(settings: Mapping[str, object], keys: tuple[str, str]) -> str | None:
@@ -274,17 +284,16 @@ def _present_value(settings: Mapping[str, object], keys: tuple[str, str]) -> obj
     return None if key is None else settings[key]
 
 
-def _token_count(value: object, minimum: int, maximum: int) -> int | str | None:
+def _token_count(value: object, minimum: int, maximum: int) -> int | float | str | None:
     if isinstance(value, bool):
         return None
-    if isinstance(value, float):
-        return int(value) if value.is_integer() and minimum <= value <= maximum else None
-    if isinstance(value, int):
-        return value if minimum <= value <= maximum else None
+    if isinstance(value, (int, float)):
+        whole: Final = isinstance(value, int) or value.is_integer()
+        return value if whole and minimum <= value <= maximum else None
     if not isinstance(value, str) or not _TOKEN_COUNT.fullmatch(value):
         return None
-    digits: Final = value.lstrip("0") or "0"
-    in_range: Final = len(digits) <= len(str(maximum)) and minimum <= int(digits) <= maximum
+    digits: Final = value.lstrip("-").lstrip("0") or "0"
+    in_range: Final = len(digits) <= _INT64_DIGITS and minimum <= int(value) <= maximum
     return value if in_range else None
 
 
@@ -292,18 +301,20 @@ def _cost_map_count(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _requested_trigger(settings: Mapping[str, object], limits: _CompressionLimits) -> int | str | None:
+def _requested_trigger(settings: Mapping[str, object], limits: _CompressionLimits) -> int | float | str | None:
     return _token_count(_present_value(settings, _TRIGGER_TOKENS_KEYS), limits.min_trigger, limits.max_trigger)
 
 
 def _count_expectation(minimum: int, maximum: int) -> str:
     if maximum < _INT64_MAX:
         return f"a whole token count from {minimum} to {maximum}"
-    return "a whole token count" if minimum == 0 else f"a whole token count of at least {minimum}"
+    if minimum > _INT64_MIN:
+        return f"a whole token count of at least {minimum} that fits in 64 bits"
+    return "a whole token count that fits in 64 bits"
 
 
-def _token_number(count: int | str) -> int:
-    return int(count.lstrip("0") or "0") if isinstance(count, str) else count
+def _token_number(count: float | str) -> int:
+    return int(count)
 
 
 def _malformed_token_count(
@@ -315,28 +326,34 @@ def _malformed_token_count(
     return f"{path}.{key}", _count_expectation(minimum, maximum)
 
 
-def _malformed_sliding_window(path: str, value: object) -> tuple[str, str] | None:
+def _malformed_sliding_window(path: str, value: object, limits: _CompressionLimits) -> tuple[str, str] | None:
     window: Final = as_str_mapping(value)
     if window is None:
         return path, "an object"
     unknown_key: Final = next((key for key in window if key not in _TARGET_TOKENS_KEYS), None)
     if unknown_key is not None:
         return path, f"only target_tokens, not '{unknown_key}'"
-    return _malformed_token_count(path, window, _TARGET_TOKENS_KEYS, _MIN_TARGET_TOKENS, _INT64_MAX)
+    return _malformed_token_count(path, window, _TARGET_TOKENS_KEYS, limits.min_target, _INT64_MAX)
 
 
-def _requested_target(settings: Mapping[str, object]) -> int | str | None:
+def _requested_target(settings: Mapping[str, object], limits: _CompressionLimits) -> int | float | str | None:
     window: Final = as_str_mapping(_present_value(settings, _SLIDING_WINDOW_KEYS)) or {}
-    return _token_count(_present_value(window, _TARGET_TOKENS_KEYS), _MIN_TARGET_TOKENS, _INT64_MAX)
+    return _token_count(_present_value(window, _TARGET_TOKENS_KEYS), limits.min_target, _INT64_MAX)
 
 
-def _kept_target(target: int | str | None, trigger: int | str | None, limits: _CompressionLimits) -> bool:
-    cap: Final = limits.default_trigger if trigger is None else _token_number(trigger)
+def _target_cap(trigger: float | str | None, limits: _CompressionLimits) -> int | None:
+    if not limits.target_capped_at_trigger:
+        return None
+    return limits.default_trigger if trigger is None else _token_number(trigger)
+
+
+def _kept_target(target: float | str | None, trigger: float | str | None, limits: _CompressionLimits) -> bool:
+    cap: Final = _target_cap(trigger, limits)
     return target is not None and (cap is None or _token_number(target) <= cap)
 
 
 def _malformed_target(path: str, settings: Mapping[str, object], limits: _CompressionLimits) -> tuple[str, str] | None:
-    target: Final = _requested_target(settings)
+    target: Final = _requested_target(settings, limits)
     trigger: Final = _requested_trigger(settings, limits)
     if target is None or _kept_target(target, trigger, limits):
         return None
@@ -363,7 +380,7 @@ def _malformed_compression_param(path: str, value: object, limits: _CompressionL
     window_value: Final = None if window_key is None else settings[window_key]
     return (
         _malformed_token_count(path, settings, _TRIGGER_TOKENS_KEYS, limits.min_trigger, limits.max_trigger)
-        or (None if window_value is None else _malformed_sliding_window(f"{path}.{window_key}", window_value))
+        or (None if window_value is None else _malformed_sliding_window(f"{path}.{window_key}", window_value, limits))
         or _malformed_target(path, settings, limits)
     )
 
@@ -376,7 +393,7 @@ def _context_window_compression_setup(
         empty: Final[_ContextWindowCompressionSetup] = {}
         return empty
     trigger: Final = _requested_trigger(settings, limits)
-    target: Final = _requested_target(settings)
+    target: Final = _requested_target(settings, limits)
     trigger_part: Final[_ContextWindowCompression] = {"triggerTokens": trigger} if trigger is not None else {}
     window: Final[_SlidingWindow] = (
         {"targetTokens": target} if target is not None and _kept_target(target, trigger, limits) else {}
@@ -973,21 +990,36 @@ class GeminiRealtimeConfig(BaseRealtimeConfig):
         stripped: Final = model.split("/", 1)[-1]
         prefixed: Final = tuple(f"{prefix}/{stripped}" for prefix in cls._cost_map_provider_prefixes())
         model_cost: Final = published()
-        rows: Final = (
+        written_rows: Final = (
             as_str_mapping(model_cost.get(key)) or _NO_COST_MAP_ROW for key in reversed((model, stripped, *prefixed))
+        )
+        rows: Final = (
+            with_row_configs(
+                row, registered=row.registered_fields if isinstance(row, AliasedCostEntry) else frozenset()
+            )
+            for row in written_rows
         )
         fields: Final = chain.from_iterable(row.items() for row in rows)
         return MappingProxyType({name: value for name, value in fields if value is not None})
 
     @classmethod
+    def _checks_compression_token_counts(cls) -> bool:
+        return True
+
+    @classmethod
     def _compression_limits(cls, model: str) -> _CompressionLimits:
         entry: Final = cls._model_cost_entry(model)
-        any_model: Final = _CompressionLimits()
+        provider: Final = (
+            _AI_STUDIO_COMPRESSION_LIMITS if cls._checks_compression_token_counts() else _UNCHECKED_COMPRESSION_LIMITS
+        )
         min_trigger: Final = _cost_map_count(entry.get("gemini_compression_min_trigger_tokens"))
         max_trigger: Final = _cost_map_count(entry.get("gemini_compression_max_trigger_tokens"))
+        capped: Final = entry.get("gemini_compression_caps_target_at_trigger")
         return _CompressionLimits(
-            min_trigger=any_model.min_trigger if min_trigger is None else min_trigger,
-            max_trigger=any_model.max_trigger if max_trigger is None else max_trigger,
+            min_trigger=provider.min_trigger if min_trigger is None else min_trigger,
+            min_target=provider.min_target,
+            target_capped_at_trigger=capped if isinstance(capped, bool) else provider.target_capped_at_trigger,
+            max_trigger=provider.max_trigger if max_trigger is None else max_trigger,
             default_trigger=_cost_map_count(entry.get("gemini_compression_default_trigger_tokens")),
         )
 

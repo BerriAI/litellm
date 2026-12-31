@@ -1400,6 +1400,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_audio_output": {"type": "boolean"},
             "gemini_native_audio": {"type": "boolean"},
             "gemini_audio_only_live": {"type": "boolean"},
+            "gemini_compression_caps_target_at_trigger": {"type": "boolean"},
             "gemini_compression_default_trigger_tokens": {"type": "integer", "minimum": 0},
             "gemini_compression_max_trigger_tokens": {"type": "integer", "minimum": 0},
             "gemini_compression_min_trigger_tokens": {"type": "integer", "minimum": 0},
