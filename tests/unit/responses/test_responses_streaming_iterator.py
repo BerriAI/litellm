@@ -631,6 +631,33 @@ def test_partial_response_on_disconnect_bills_the_relayed_text_at_the_served_ser
     assert partial.usage.total_tokens == partial.usage.input_tokens + partial.usage.output_tokens
 
 
+def test_disconnect_counts_interleaved_tool_arguments_but_returns_only_relayed_text() -> None:
+    iterator: Final = _live_iterator(_make_logging_obj())
+    iterator._process_chunk(json.dumps(_CREATED_WITH_PRIORITY_TIER))
+    iterator._process_chunk(json.dumps(_text_delta("Looking up ", 1)))
+    iterator._process_chunk(
+        json.dumps(
+            {
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_1",
+                "output_index": 1,
+                "sequence_number": 2,
+                "delta": '{"city":',
+            }
+        )
+    )
+    iterator._process_chunk(json.dumps(_text_delta("東京 🌏", 3)))
+    iterator.record_relayed_tool_arguments('"東京"}')
+
+    incomplete: Final = iterator.partial_response_on_disconnect()
+
+    assert incomplete is not None
+    assert incomplete.response.output[0].content[0].text == "Looking up 東京 🌏"
+    assert incomplete.response.usage.output_tokens == litellm.token_counter(
+        model="gpt-5.4-nano", text='Looking up 東京 🌏{"city":"東京"}'
+    )
+
+
 def _input_tokens_billed_on_disconnect(
     config: OpenAIResponsesAPIConfig, input_items: list[Mapping[str, object]]
 ) -> int:
