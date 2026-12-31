@@ -601,8 +601,9 @@ def test_an_opted_out_callback_gets_a_routing_decision_that_does_not_quote_the_p
 ) -> None:
     explanation: Final = {"router_model_name": "smart", "routed_model": "large", "cause": "literal_keyword_match"}
     decision: Final = {**explanation, **dict.fromkeys(PROMPT_QUOTING_ROUTING_DECISION_FIELDS, SECRET)}
+    request_metadata: Final = {"session_id": "session", "routing_decision": decision}
     details: Final[dict[str, object]] = {
-        "litellm_params": {slot: {"session_id": "session", "routing_decision": decision}},
+        "litellm_params": {slot: request_metadata, "proxy_server_request": {"body": {slot: request_metadata}}},
         "standard_logging_object": {"metadata": {"session_id": "session", "routing_decision": decision}},
     }
     shared: Final = copy.deepcopy(details)
@@ -614,6 +615,7 @@ def test_an_opted_out_callback_gets_a_routing_decision_that_does_not_quote_the_p
 
     without_quotes: Final = {"session_id": "session", "routing_decision": explanation}
     assert redacted["litellm_params"][slot] == without_quotes
+    assert redacted["litellm_params"]["proxy_server_request"]["body"][slot] == without_quotes
     assert redacted["standard_logging_object"]["metadata"] == without_quotes
     assert details == shared, "the spend log and the other callbacks read the shared details"
 
@@ -633,10 +635,11 @@ class _RoutingDecisionRecorder(CustomLogger):
     ) -> None:
         self._events.put_nowait(kwargs)
 
-    async def logged_decisions(self) -> tuple[Mapping[str, object], Mapping[str, object]]:
+    async def logged_decisions(self) -> tuple[Mapping[str, object], Mapping[str, object], Mapping[str, object]]:
         kwargs: Final = await asyncio.wait_for(self._events.get(), timeout=LOGGING_WORKER_DRAIN_TIMEOUT_SECONDS)
         return (
             kwargs["litellm_params"]["metadata"]["routing_decision"],
+            kwargs["litellm_params"]["proxy_server_request"]["body"]["metadata"]["routing_decision"],
             kwargs["standard_logging_object"]["metadata"]["routing_decision"],
         )
 
@@ -678,14 +681,20 @@ async def test_only_the_opted_out_callback_loses_the_prompt_quoted_by_an_auto_ro
         num_retries=0,
     )
 
+    request_metadata: Final[dict[str, object]] = {}  # mutable-ok: the router stamps it in place
     with outcome:
-        await router.acompletion(model="smart", messages=[{"role": "user", "content": f"explain {SECRET}"}])
+        await router.acompletion(
+            model="smart",
+            messages=[{"role": "user", "content": f"explain {SECRET}"}],
+            metadata=request_metadata,
+            proxy_server_request={"body": {"metadata": request_metadata}},
+        )
     redacted: Final = await opted_out.logged_decisions()
     as_recorded: Final = await next_logger.logged_decisions()
 
-    assert [decision["cause"] for decision in redacted] == ["literal_keyword_match"] * 2
+    assert [decision["cause"] for decision in redacted] == ["literal_keyword_match"] * 3
     assert SECRET not in str(redacted)
-    assert [decision["matched_keyword"] for decision in as_recorded] == [SECRET] * 2
+    assert [decision["matched_keyword"] for decision in as_recorded] == [SECRET] * 3
 
 
 def test_logger_level_redaction_redacts_its_copy_of_the_request_body() -> None:

@@ -1391,14 +1391,23 @@ def _without_quoted_prompt(metadata: Mapping[str, object]) -> Mapping[str, objec
     return {**metadata, "routing_decision": without(decision, *PROMPT_QUOTING_ROUTING_DECISION_FIELDS)}
 
 
+def _metadata_buckets_without_quoted_prompt(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        key: _without_quoted_prompt(bucket)
+        for key in ("metadata", "litellm_metadata")
+        if (bucket := _as_mapping(fields.get(key))) is not None
+    }
+
+
 def _redacted_proxy_server_request(
     request: Mapping[str, object], *, redact_body: bool, call_type: object = None
 ) -> Mapping[str, object]:
-    """Copy of proxy_server_request; redact_body redacts its body the same way as the top-level request."""
+    """Copy of proxy_server_request; redact_body redacts its body the same way as the top-level request,
+    including the prompt text quoted by the routing decision in its metadata."""
     body: Final = _as_mapping(request.get("body"))
     if not redact_body or body is None:
         return without_classifier_audit(request)
-    redacted_body: Final = {**body}
+    redacted_body: Final = {**body, **_metadata_buckets_without_quoted_prompt(body)}
     perform_redaction(redacted_body, result=None, call_type=call_type)
     return {**without_classifier_audit(request), "body": redacted_body}
 
