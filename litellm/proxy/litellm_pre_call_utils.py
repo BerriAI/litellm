@@ -3799,7 +3799,9 @@ def _logged_body_value(key: str, value: object) -> object:
 
 
 def _logged_user_config_form_field(key: str, value: object) -> object:
-    field_name: Final = next((name for name in reversed(key.replace("]", "").split("[")[1:]) if name), "")
+    field_name: Final = next(
+        (name for name in reversed(key.replace("]", "").split("[")[1:]) if name and not name.isdigit()), ""
+    )
     masked: Final = as_str_mapping(_masked_user_config_value({field_name: value}))
     return value if masked is None else masked.get(field_name, value)
 
