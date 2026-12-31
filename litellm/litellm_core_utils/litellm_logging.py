@@ -1083,6 +1083,21 @@ def try_deepcopy_for_retry(value: _Isolated) -> _Isolated | None:
         return None
 
 
+def _logged_request_copies(call_details: Mapping[str, object]) -> Mapping[str, object]:
+    request_args: Final = as_str_mapping(call_details.get("additional_args"))
+    raw_request: Final = as_str_mapping(call_details.get("raw_request_typed_dict"))
+    raw_body: Final = None if raw_request is None else as_str_mapping(raw_request.get("raw_request_body"))
+    logged_body: Final = None if raw_body is None else logged_provider_request(raw_body)
+    return {
+        **({} if request_args is None else {"additional_args": logged_request_args(request_args)}),
+        **(
+            {}
+            if raw_request is None or logged_body is None or logged_body is raw_body
+            else {"raw_request_typed_dict": {**raw_request, "raw_request_body": logged_body}}
+        ),
+    }
+
+
 def _copy_mapping_for_retry(request_data: Mapping[str, _Isolated]) -> Mapping[str, _Isolated]:
     copied: Final = try_deepcopy_for_retry(request_data)
     if copied is not None:
@@ -2843,16 +2858,8 @@ class Logging(LiteLLMLoggingBaseClass):
             raise RawRequestCaptured()
 
     def _store_logged_request_args(self) -> None:
-        request_args: Final = as_str_mapping(self.model_call_details.get("additional_args"))
-        if request_args is not None:
-            self.model_call_details["additional_args"] = logged_request_args(request_args)
-        raw_request: Final = as_str_mapping(self.model_call_details.get("raw_request_typed_dict"))
-        raw_body: Final = None if raw_request is None else as_str_mapping(raw_request.get("raw_request_body"))
-        if raw_request is None or raw_body is None:
-            return
-        logged_body: Final = logged_provider_request(raw_body)
-        if logged_body is not raw_body:
-            self.model_call_details["raw_request_typed_dict"] = {**raw_request, "raw_request_body": logged_body}
+        for key, value in _logged_request_copies(self.model_call_details).items():
+            self.model_call_details[key] = value
 
     def _input_callbacks(self) -> tuple[str | Callable[..., object] | CustomLogger, ...]:
         return (
@@ -2862,12 +2869,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def _breadcrumb_details(self) -> dict[str, object]:  # mutable-ok: the breadcrumb pops message keys from it
         call_details: Final = call_details_for_callbacks(self.model_call_details)
-        request_args: Final = as_str_mapping(call_details.get("additional_args"))
-        details: Final = (
-            call_details
-            if request_args is None
-            else {**call_details, "additional_args": logged_request_args(request_args)}
-        )
+        details: Final = {**call_details, **_logged_request_copies(call_details)}
         try:
             return logged_call_details(copy.deepcopy(details))
         except Exception:

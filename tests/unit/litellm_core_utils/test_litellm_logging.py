@@ -22153,6 +22153,26 @@ def test_sentry_breadcrumb_masks_forwarded_credential_headers(
     assert headers["x-amz-security-token"] not in message
     assert "x-team-tag" in message
 
+
+def test_sentry_pre_call_breadcrumb_masks_the_raw_request_body(
+    logging_obj: LitellmLogging, proxy_logged_header_redactor: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    breadcrumb: Final = MagicMock()
+    monkeypatch.setattr(litellm_logging, "add_breadcrumb", breadcrumb)
+    monkeypatch.setattr(litellm, "log_raw_request_response", True)
+    monkeypatch.setattr(litellm, "input_callback", ["sentry"])
+    headers: Final = _forwarded_headers()
+    body: Final = _provider_body(headers)
+
+    logging_obj.pre_call(input=body["messages"], api_key="", additional_args={"complete_input_dict": body})
+
+    message: Final = breadcrumb.call_args.kwargs["message"]
+    assert "raw_request_body" in message
+    assert headers["x-api-key"] not in message
+    assert headers["x-amz-security-token"] not in message
+    assert "x-team-tag" in message
+    assert body["extra_headers"] == headers
+
 def test_logged_provider_request_is_the_request_itself_without_an_installed_redactor(
     logging_obj: LitellmLogging,
 ) -> None:
