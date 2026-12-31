@@ -85,7 +85,7 @@ class AnthropicCountTokensHandler(AnthropicCountTokensConfig):
 
             # Get required headers
             headers: Final = self.get_count_tokens_headers(
-                auth_header, messages, context_management, request_body.get("thinking")
+                auth_header, messages, context_management, request_body.get("thinking"), request_body.get("tools")
             )
 
             # Use LiteLLM's async httpx client

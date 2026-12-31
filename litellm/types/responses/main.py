@@ -1,7 +1,9 @@
 import builtins
+import itertools
 import json
+import shlex
 from collections.abc import Mapping, Sequence
-from typing import Final, Literal, Optional, Union
+from typing import Annotated, Final, Literal, Optional, TypeAlias, Union
 
 from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
 from openai.types.responses.response_function_web_search import (
@@ -12,10 +14,10 @@ from openai.types.responses.response_function_web_search import (
     ResponseFunctionWebSearch,
 )
 from openai.types.responses.response_output_refusal import ResponseOutputRefusal
-from pydantic import ConfigDict, PrivateAttr, TypeAdapter, ValidationError
+from pydantic import ConfigDict, Field, PrivateAttr, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
-from litellm.types.llms.base import BaseLiteLLMOpenAIResponseObject
+from litellm.types.llms.base import BaseLiteLLMOpenAIResponseObject, LiteLLMBaseModel
 
 Phase = Literal["commentary", "final_answer"] | None
 
@@ -224,22 +226,155 @@ class OutputCodeInterpreterCall(BaseLiteLLMOpenAIResponseObject):
     outputs: list[OutputCodeInterpreterCallLog] | None
 
 
+CLAUDE_CODE_EXECUTION_RESULT_TYPES: Final = frozenset(
+    {"bash_code_execution_tool_result", "text_editor_code_execution_tool_result"}
+)
+
+
+class _ClaudeFileView(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    command: Literal["view"]
+    path: str
+    view_range: tuple[int, int] | None = None
+
+
+class _ClaudeFileCreate(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    command: Literal["create"]
+    path: str
+    file_text: str
+
+
+class _ClaudeFileStrReplace(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    command: Literal["str_replace"]
+    path: str
+    old_str: str
+    new_str: str = ""
+
+
+class _ClaudeShellCommand(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    command: str
+
+
+_CLAUDE_FILE_EDIT: Final[TypeAdapter[_ClaudeFileView | _ClaudeFileCreate | _ClaudeFileStrReplace]] = TypeAdapter(
+    Annotated[_ClaudeFileView | _ClaudeFileCreate | _ClaudeFileStrReplace, Field(discriminator="command")]
+)
+
+
+class _ClaudeFileViewResult(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    type: Literal["text_editor_code_execution_view_result"]
+    content: str
+
+
+class _ClaudeFileStrReplaceResult(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    type: Literal["text_editor_code_execution_str_replace_result"]
+    lines: tuple[str, ...] = ()
+
+
+class _ClaudeFileEditError(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    type: Literal["text_editor_code_execution_tool_result_error"]
+    error_code: str
+    error_message: str | None = None
+
+
+class _ClaudeShellResult(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    stdout: str | None = None
+    stderr: str | None = None
+
+
+_ClaudeCodeExecutionResult: TypeAlias = (
+    _ClaudeFileViewResult | _ClaudeFileStrReplaceResult | _ClaudeFileEditError | _ClaudeShellResult
+)
+_CLAUDE_CODE_EXECUTION_RESULT: Final[TypeAdapter[_ClaudeCodeExecutionResult]] = TypeAdapter(
+    Annotated[_ClaudeCodeExecutionResult, Field(union_mode="left_to_right")]
+)
+
+
+def claude_code_execution_code(tool_input: object) -> str:
+    try:
+        file_edit: Final = _CLAUDE_FILE_EDIT.validate_python(tool_input)
+    except ValidationError:
+        return _claude_shell_command(tool_input)
+    path: Final = shlex.quote(file_edit.path)
+    match file_edit:
+        case _ClaudeFileView(view_range=view_range):
+            return _file_view_command(path, view_range)
+        case _ClaudeFileCreate(file_text=file_text) if not file_text.endswith("\n"):
+            return f"printf %s {shlex.quote(file_text)} > {path}"
+        case _ClaudeFileCreate(file_text=file_text):
+            delimiter: Final = _heredoc_delimiter(file_text)
+            return f"cat > {path} <<'{delimiter}'\n{file_text}{delimiter}"
+        case _ClaudeFileStrReplace(old_str=old_str, new_str=new_str):
+            return (
+                "python3 - <<'EOF'\n"
+                "from pathlib import Path\n"
+                f"path = Path({file_edit.path!r})\n"
+                f"path.write_text(path.read_text().replace({old_str!r}, {new_str!r}, 1))\n"
+                "EOF"
+            )
+
+
+def _file_view_command(path: str, view_range: tuple[int, int] | None) -> str:
+    if view_range is None:
+        return f"cat {path}"
+    start, end = view_range
+    return f"sed -n '{start},{'$' if end == -1 else end}p' {path}"
+
+
+def _claude_shell_command(tool_input: object) -> str:
+    try:
+        return _ClaudeShellCommand.model_validate(tool_input).command
+    except ValidationError:
+        return ""
+
+
+def _heredoc_delimiter(text: str) -> str:
+    lines: Final = frozenset(text.splitlines())
+    return next(delimiter for delimiter in (f"EOF{'_' * n}" for n in itertools.count()) if delimiter not in lines)
+
+
+CLAUDE_CODE_EXECUTION_STDERR_MARK: Final = "STDERR: "
+
+
 def build_code_interpreter_log_outputs(
     content: object,
 ) -> list[OutputCodeInterpreterCallLog] | None:
-    """Convert Anthropic bash_code_execution stdout/stderr to log outputs.
+    """Convert the result of one of Claude's code execution steps to log outputs.
 
     Shared by streaming (handler.py) and non-streaming (transformation.py) paths.
     """
-    if not isinstance(content, dict):
-        return None
-    parts: Final = []
-    if content.get("stdout"):
-        parts.append(content["stdout"])
-    if content.get("stderr"):
-        parts.append(f"STDERR: {content['stderr']}")
-    logs: Final = "".join(parts)
+    logs: Final = _claude_code_execution_logs(content)
     return [OutputCodeInterpreterCallLog(type="logs", logs=logs)] if logs else None
+
+
+def _claude_code_execution_logs(content: object) -> str:
+    try:
+        result: Final = _CLAUDE_CODE_EXECUTION_RESULT.validate_python(content)
+    except ValidationError:
+        return ""
+    match result:
+        case _ClaudeFileViewResult(content=file_content):
+            return file_content
+        case _ClaudeFileStrReplaceResult(lines=lines):
+            return "\n".join(lines)
+        case _ClaudeFileEditError(error_code=error_code, error_message=error_message):
+            return f"Error: {error_code}: {error_message}" if error_message else f"Error: {error_code}"
+        case _ClaudeShellResult(stdout=stdout, stderr=stderr):
+            return f"{stdout or ''}{f'{CLAUDE_CODE_EXECUTION_STDERR_MARK}{stderr}' if stderr else ''}"
 
 
 class CustomToolCallOutputItem(BaseLiteLLMOpenAIResponseObject):

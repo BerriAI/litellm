@@ -1,19 +1,39 @@
+import asyncio
 import json
 from collections.abc import Callable, Mapping, Sequence
-from itertools import chain
+from itertools import accumulate, chain
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+import openai
 import pytest
 import respx
+from openai import omit
+from openai.lib.streaming.responses import ResponseStreamState
+from openai.types.responses import (
+    ResponseCodeInterpreterToolCall,
+    ResponseCompletedEvent,
+    ResponseOutputItemAddedEvent,
+    ResponseOutputItemDoneEvent,
+    ResponseOutputMessage,
+    ResponseStreamEvent,
+)
+from openai.types.responses.parsed_response import ParsedResponse
 from openai.types.responses.response_compaction_item import ResponseCompactionItem
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm import CustomLLM
 from litellm.constants import REDACTED_BY_LITELLM
+from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.responses.litellm_completion_transformation.claude_hosted_tools import (
+    CLAUDE_CODE_EXECUTION_TOOL_TYPE,
+    CLAUDE_COMPUTER_TOOLSET_TYPE,
+    openai_computer_call,
+)
 from litellm.responses.litellm_completion_transformation.handler import (
     LiteLLMCompletionTransformationHandler,
 )
@@ -22,7 +42,8 @@ from litellm.responses.litellm_completion_transformation.tool_search import anth
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
 )
-from litellm.types.llms.openai import OutputItemDoneEvent, ResponsesAPIResponse, ResponsesAPIStreamEvents
+from litellm.responses.utils import ResponsesAPIRequestUtils
+from litellm.types.llms.openai import AllMessageValues, OutputItemDoneEvent, ResponsesAPIResponse, ResponsesAPIStreamEvents
 from litellm.types.utils import Message, ModelResponse
 from tests.unit.llms.anthropic.anthropic_docs_refusal import ANTHROPIC_DOCS_REFUSAL_MESSAGE
 from tests.unit.proxy.conftest import httpx_transport
@@ -60,6 +81,8 @@ async def test_async_response_api_handler_merges_trace_id_without_error():
         input_replaces_history: bool = False,
         stored_turns: StoredTurns | None = None,
         request_input: str | None = None,
+        reuses_claude_container: bool = False,
+        replays_claude_code_steps: bool = True,
     ) -> dict[str, object]:
         litellm_completion_request["litellm_trace_id"] = "session-trace"
         return litellm_completion_request
@@ -382,24 +405,36 @@ async def _follow_up_messages(
     return await _follow_up_messages_after(_search_turn(tool_calls), model, custom_llm_provider)
 
 
+async def _follow_up_request_after(
+    spend_log: Mapping[str, object],
+    model: str,
+    custom_llm_provider: str,
+    tools: Sequence[Mapping[str, object]] = (_ANTHROPIC_SEARCH_TOOL,),
+    messages: Sequence[Mapping[str, object]] = ({"role": "user", "content": "And in Osaka?"},),
+    reuses_claude_container: bool = False,
+) -> Mapping[str, object]:
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([spend_log])):
+        return await LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+            previous_response_id="chatcmpl-search-turn",
+            litellm_completion_request={
+                "model": model,
+                "custom_llm_provider": custom_llm_provider,
+                "messages": [dict(message) for message in messages],
+                **({"tools": [dict(tool) for tool in tools]} if tools else {}),
+            },
+            instructions=None,
+            reuses_claude_container=reuses_claude_container,
+        )
+
+
 async def _follow_up_messages_after(
     spend_log: Mapping[str, object],
     model: str,
     custom_llm_provider: str,
     tools: Sequence[Mapping[str, object]] = (_ANTHROPIC_SEARCH_TOOL,),
 ) -> Sequence[object]:
-    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([spend_log])):
-        request: Final = await LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
-            previous_response_id="chatcmpl-search-turn",
-            litellm_completion_request={
-                "model": model,
-                "custom_llm_provider": custom_llm_provider,
-                "messages": [{"role": "user", "content": "And in Osaka?"}],
-                **({"tools": [dict(tool) for tool in tools]} if tools else {}),
-            },
-            instructions=None,
-        )
-    return request["messages"]
+    request: Final = await _follow_up_request_after(spend_log, model, custom_llm_provider, tools)
+    return cast(Sequence[object], request["messages"])
 
 
 def _replayed_tool_call_ids(messages: Sequence[object]) -> list[str]:
@@ -1295,6 +1330,1508 @@ def test_responses_over_anthropic_send_a_compaction_item_as_summary_text_when_th
             ],
         }
     ]
+
+
+_COMPUTER_USE_PREVIEW: Final = {
+    "type": "computer_use_preview",
+    "display_width": 1024,
+    "display_height": 768,
+    "environment": "browser",
+}
+_WHITE_PIXEL_DATA_URL: Final = (
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+)
+_CTRL_CLICK_MEMBER_CALL: Final = {
+    "type": "tool_use",
+    "id": "toolu_click",
+    "name": "left_click",
+    "toolset_name": "computer",
+    "input": {"coordinate": [640, 400], "text": "ctrl"},
+}
+_CTRL_CLICK_ACTION: Final = {"type": "click", "button": "left", "x": 640, "y": 400, "keys": ["CTRL"]}
+
+
+def _assert_sends_a_toolset_whose_members_all_map_to_computer_call_actions(route: respx.Route) -> None:
+    sent_tool: Final = json.loads(route.calls[0].request.content)["tools"]
+    assert [tool["type"] for tool in sent_tool] == [CLAUDE_COMPUTER_TOOLSET_TYPE]
+    withheld: Final = sent_tool[0]["configs"]
+    assert {config["enabled"] for config in withheld.values()} == {False}
+    full_member_input: Final = json.dumps(
+        {"coordinate": [1, 2], "start_coordinate": [0, 0], "text": "a", "scroll_direction": "up", "scroll_amount": 1}
+    )
+    assert [
+        member for member in withheld if openai_computer_call("toolu_x", member, full_member_input, "completed")
+    ] == []
+
+
+def test_responses_computer_use_preview_loop_runs_over_anthropic(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[_anthropic_message(_CTRL_CLICK_MEMBER_CALL), _anthropic_message({"type": "text", "text": "Done."})]
+    )
+    user_turn: Final = {"role": "user", "content": "Click the search box while holding ctrl."}
+
+    first: Final = litellm.responses(
+        model=_MODEL, input=[user_turn], tools=[_COMPUTER_USE_PREVIEW], api_key="mock_api_key"
+    )
+
+    _assert_sends_a_toolset_whose_members_all_map_to_computer_call_actions(route)
+    assert [(item.type, item.call_id, item.action.model_dump(exclude_none=True)) for item in first.output] == [
+        ("computer_call", "toolu_click", _CTRL_CLICK_ACTION)
+    ]
+
+    litellm.responses(
+        model=_MODEL,
+        tools=[_COMPUTER_USE_PREVIEW],
+        api_key="mock_api_key",
+        input=[
+            user_turn,
+            *(item.model_dump(exclude_none=True) for item in first.output),
+            {
+                "type": "computer_call_output",
+                "call_id": "toolu_click",
+                "output": {"type": "computer_screenshot", "image_url": _WHITE_PIXEL_DATA_URL},
+            },
+        ],
+    )
+
+    replayed: Final = json.loads(route.calls[1].request.content)["messages"]
+    assert replayed[1]["content"] == [{**_CTRL_CLICK_MEMBER_CALL, "id": "toolu_click"}]
+    tool_result: Final = replayed[2]["content"][0]
+    assert (tool_result["type"], tool_result["tool_use_id"], tool_result["toolset_name"]) == (
+        "tool_result",
+        "toolu_click",
+        "computer",
+    )
+    assert [part["type"] for part in tool_result["content"]] == ["image"]
+
+
+def _anthropic_tool_use_stream(tool_use: Mapping[str, object]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content=_anthropic_sse(
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_tool_use",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-5-5",
+                    "content": [],
+                    "usage": {"input_tokens": 9, "output_tokens": 1},
+                },
+            },
+            {"type": "content_block_start", "index": 0, "content_block": {**tool_use, "input": {}}},
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": json.dumps(tool_use["input"])},
+            },
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 30}},
+            {"type": "message_stop"},
+        ),
+    )
+
+
+def test_streamed_responses_computer_use_preview_emit_a_computer_call_item(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_tool_use_stream(_CTRL_CLICK_MEMBER_CALL)
+    )
+
+    events: Final = tuple(
+        litellm.responses(
+            model=_MODEL,
+            input="Click the search box while holding ctrl.",
+            tools=[_COMPUTER_USE_PREVIEW],
+            stream=True,
+            api_key="mock_api_key",
+        )
+    )
+
+    _assert_sends_a_toolset_whose_members_all_map_to_computer_call_actions(route)
+    items: Final = [
+        event.model_dump(exclude_none=True)["item"]
+        for event in events
+        if event.type in (ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED, ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE)
+    ]
+    assert [(item["type"], item["status"], item["action"]) for item in items] == [
+        ("computer_call", "in_progress", _CTRL_CLICK_ACTION),
+        ("computer_call", "completed", _CTRL_CLICK_ACTION),
+    ]
+    assert ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA not in {event.type for event in events}
+    completed: Final = events[-1]
+    assert [(item.type, item.call_id) for item in completed.response.output] == [("computer_call", "toolu_click")]
+
+
+_NATIVE_COMPUTER_MODEL: Final = "claude-sonnet-4-6"
+_NATIVE_CTRL_CLICK_CALL: Final = {
+    "type": "tool_use",
+    "id": "toolu_click",
+    "name": "computer",
+    "input": {"action": "left_click", "coordinate": [640, 400], "text": "ctrl"},
+}
+
+
+def _assert_sends_the_native_computer_tool_the_cost_map_names(route: respx.Route) -> None:
+    tool_type: Final = AnthropicModelInfo.computer_use_tool_type(_NATIVE_COMPUTER_MODEL)
+    assert tool_type is not None
+    sent: Final = route.calls[0].request
+    assert json.loads(sent.content)["tools"] == [
+        {"type": tool_type, "name": "computer", "display_width_px": 1024, "display_height_px": 768}
+    ]
+    assert AnthropicModelInfo().get_computer_tool_beta_header(tool_type) in sent.headers["anthropic-beta"]
+
+
+def test_responses_computer_use_preview_runs_the_native_computer_tool_on_a_claude_model_without_the_toolset(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[_anthropic_message(_NATIVE_CTRL_CLICK_CALL), _anthropic_message({"type": "text", "text": "Done."})]
+    )
+    user_turn: Final = {"role": "user", "content": "Click the search box while holding ctrl."}
+
+    first: Final = litellm.responses(
+        model=f"anthropic/{_NATIVE_COMPUTER_MODEL}",
+        input=[user_turn],
+        tools=[_COMPUTER_USE_PREVIEW],
+        api_key="mock_api_key",
+    )
+
+    _assert_sends_the_native_computer_tool_the_cost_map_names(route)
+    assert [(item.type, item.call_id, item.action.model_dump(exclude_none=True)) for item in first.output] == [
+        ("computer_call", "toolu_click", _CTRL_CLICK_ACTION)
+    ]
+
+    litellm.responses(
+        model=f"anthropic/{_NATIVE_COMPUTER_MODEL}",
+        tools=[_COMPUTER_USE_PREVIEW],
+        api_key="mock_api_key",
+        input=[
+            user_turn,
+            *(item.model_dump(exclude_none=True) for item in first.output),
+            {
+                "type": "computer_call_output",
+                "call_id": "toolu_click",
+                "output": {"type": "computer_screenshot", "image_url": _WHITE_PIXEL_DATA_URL},
+            },
+        ],
+    )
+
+    replayed: Final = json.loads(route.calls[1].request.content)["messages"]
+    assert replayed[1]["content"] == [_NATIVE_CTRL_CLICK_CALL]
+    tool_result: Final = replayed[2]["content"][0]
+    assert (tool_result["type"], tool_result["tool_use_id"], "toolset_name" in tool_result) == (
+        "tool_result",
+        "toolu_click",
+        False,
+    )
+
+
+@pytest.mark.parametrize("base_model_from", ["model_info", "base_model"])
+def test_responses_computer_use_preview_on_a_custom_named_deployment_follows_its_base_model(
+    respx_mock: respx.MockRouter, base_model_from: str
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message(_NATIVE_CTRL_CLICK_CALL)
+    )
+
+    litellm.responses(
+        model="anthropic/team-computer-agent",
+        input="Click the search box while holding ctrl.",
+        tools=[_COMPUTER_USE_PREVIEW],
+        api_key="mock_api_key",
+        **(
+            {"model_info": {"base_model": _NATIVE_COMPUTER_MODEL}}
+            if base_model_from == "model_info"
+            else {"base_model": _NATIVE_COMPUTER_MODEL}
+        ),
+    )
+
+    _assert_sends_the_native_computer_tool_the_cost_map_names(route)
+
+
+def test_streamed_native_computer_tool_use_is_one_computer_call_item(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_tool_use_stream(_NATIVE_CTRL_CLICK_CALL)
+    )
+
+    events: Final = tuple(
+        litellm.responses(
+            model=f"anthropic/{_NATIVE_COMPUTER_MODEL}",
+            input="Click the search box while holding ctrl.",
+            tools=[_COMPUTER_USE_PREVIEW],
+            stream=True,
+            api_key="mock_api_key",
+        )
+    )
+
+    _assert_sends_the_native_computer_tool_the_cost_map_names(route)
+    items: Final = [
+        event.model_dump(exclude_none=True)["item"]
+        for event in events
+        if event.type in (ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED, ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE)
+    ]
+    assert [(item["type"], item["status"], item["action"]) for item in items] == [
+        ("computer_call", "in_progress", _CTRL_CLICK_ACTION),
+        ("computer_call", "completed", _CTRL_CLICK_ACTION),
+    ]
+    assert ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA not in {event.type for event in events}
+
+
+_LOOKUP_TOOL: Final = {
+    "type": "function",
+    "name": "lookup",
+    "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+}
+
+
+@pytest.mark.parametrize(
+    "tool_use",
+    [
+        {**_CTRL_CLICK_MEMBER_CALL, "id": "toolu_hold", "input": {"text": "ctrl"}},
+        {"type": "tool_use", "id": "toolu_lookup", "name": "lookup", "input": {"query": "weather"}},
+    ],
+    ids=["member_call_without_an_openai_action", "declared_function"],
+)
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_responses_tool_call_with_no_computer_action_stays_a_function_call(
+    respx_mock: respx.MockRouter, tool_use: Mapping[str, object], stream: bool
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_tool_use_stream(tool_use) if stream else _anthropic_message(tool_use)
+    )
+
+    response: Final = litellm.responses(
+        model=_MODEL,
+        input="Look up the weather or click.",
+        tools=[_COMPUTER_USE_PREVIEW, _LOOKUP_TOOL],
+        stream=stream,
+        api_key="mock_api_key",
+    )
+
+    sent_tools: Final = json.loads(route.calls.last.request.content)["tools"]
+    assert [tool.get("name", tool["type"]) for tool in sent_tools] == [CLAUDE_COMPUTER_TOOLSET_TYPE, "lookup"]
+    output: Final = tuple(response)[-1].response.output if stream else response.output
+    assert [(item.type, item.name, item.call_id) for item in output] == [
+        ("function_call", tool_use["name"], tool_use["id"])
+    ]
+
+
+@pytest.mark.parametrize(
+    "container_field",
+    [{"container": {"type": "auto", "file_ids": []}}, {}],
+    ids=["auto_container", "no_container"],
+)
+def test_responses_code_interpreter_runs_on_claude_code_execution(
+    respx_mock: respx.MockRouter, container_field: Mapping[str, object]
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "1267650600228229401496703205376"})
+    )
+
+    litellm.responses(
+        model=_MODEL,
+        input="Use code to compute 2**100.",
+        tools=[{"type": "code_interpreter", **container_field}],
+        api_key="mock_api_key",
+    )
+
+    assert json.loads(route.calls.last.request.content)["tools"] == [
+        {"type": CLAUDE_CODE_EXECUTION_TOOL_TYPE, "name": "code_execution"}
+    ]
+
+
+@pytest.mark.parametrize(
+    "container, named_setting",
+    [
+        ({"type": "auto", "file_ids": ["file_1"]}, "`container.file_ids`"),
+        ({"type": "auto", "memory_limit": "4g"}, "`container.memory_limit`"),
+    ],
+    ids=["file_ids", "memory_limit"],
+)
+def test_responses_code_interpreter_setting_claude_lacks_answers_400_or_drops_only_that_setting(
+    respx_mock: respx.MockRouter, container: object, named_setting: str
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "ok"})
+    )
+    request: Final = {
+        "model": _MODEL,
+        "input": "Use code to compute 2**100.",
+        "tools": [{"type": "code_interpreter", "container": container}],
+        "api_key": "mock_api_key",
+    }
+
+    with pytest.raises(litellm.BadRequestError) as rejected:
+        litellm.responses(**request)
+
+    assert rejected.value.status_code == 400
+    assert named_setting in str(rejected.value)
+    assert route.call_count == 0
+
+    litellm.responses(**request, drop_params=True)
+
+    assert [tool["type"] for tool in json.loads(route.calls.last.request.content)["tools"]] == [
+        CLAUDE_CODE_EXECUTION_TOOL_TYPE
+    ]
+
+
+_CODE_INTERPRETER: Final = {"type": "code_interpreter", "container": {"type": "auto"}}
+
+
+def test_responses_code_interpreter_with_a_container_id_runs_in_that_claude_container(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "ok"})
+    )
+
+    litellm.responses(
+        model=_MODEL,
+        input="List the files in your container.",
+        tools=[{"type": "code_interpreter", "container": "container_abc"}],
+        api_key="mock_api_key",
+    )
+
+    assert json.loads(route.calls.last.request.content)["container"] == "container_abc"
+
+
+@pytest.mark.parametrize(
+    "openai_container_id",
+    ["cntr_6b2725openai", ResponsesAPIRequestUtils.build_container_id("openai", None, "cntr_6b2725openai")],
+    ids=["provider_id", "litellm_encoded_id"],
+)
+def test_responses_code_interpreter_naming_an_openai_container_answers_400_or_runs_in_a_new_claude_container(
+    respx_mock: respx.MockRouter, openai_container_id: str
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "ok"})
+    )
+    request: Final = {
+        "model": _MODEL,
+        "input": "List the files in your container.",
+        "tools": [{"type": "code_interpreter", "container": openai_container_id}],
+        "api_key": "mock_api_key",
+    }
+
+    with pytest.raises(litellm.BadRequestError) as rejected:
+        litellm.responses(**request)
+
+    assert rejected.value.status_code == 400
+    assert "OpenAI container" in str(rejected.value)
+    assert route.call_count == 0
+
+    litellm.responses(**request, drop_params=True)
+
+    assert "container" not in json.loads(route.calls.last.request.content)
+
+
+@pytest.mark.parametrize(
+    "replayed_container_id",
+    ["container_abc", ResponsesAPIRequestUtils.build_container_id("anthropic", None, "container_abc")],
+    ids=["provider_id", "litellm_encoded_id"],
+)
+@pytest.mark.parametrize(
+    ("code_tool", "container"),
+    [
+        (_CODE_INTERPRETER, "container_abc"),
+        ({"type": CLAUDE_CODE_EXECUTION_TOOL_TYPE, "name": "code_execution"}, None),
+        ({"type": "code_execution_20250825", "name": "code_execution"}, None),
+    ],
+    ids=["code_interpreter", "claude_code_execution", "older_claude_code_execution"],
+)
+def test_replaying_a_claude_code_step_reuses_its_container_only_for_code_interpreter(
+    respx_mock: respx.MockRouter, replayed_container_id: str, code_tool: Mapping[str, object], container: str | None
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "hello-42"})
+    )
+
+    litellm.responses(
+        model=_MODEL,
+        tools=[code_tool],
+        api_key="mock_api_key",
+        input=[
+            {"role": "user", "content": "Write hello-42 to /tmp/state.txt."},
+            {
+                "type": "code_interpreter_call",
+                "id": "srvtoolu_write",
+                "code": "printf hello-42 > /tmp/state.txt",
+                "container_id": replayed_container_id,
+                "outputs": [],
+                "status": "completed",
+            },
+            {"role": "user", "content": "Now print /tmp/state.txt."},
+        ],
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent.get("container") == container
+    assert "printf hello-42 > /tmp/state.txt" in json.dumps(sent["messages"])
+    assert replayed_container_id not in json.dumps(sent["messages"])
+
+
+def test_a_conversation_that_ran_code_on_openai_keeps_claude_in_its_own_container(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "hello-42"})
+    )
+
+    litellm.responses(
+        model=_MODEL,
+        tools=[_CODE_INTERPRETER],
+        api_key="mock_api_key",
+        input=[
+            {"role": "user", "content": "Write hello-42 to /tmp/state.txt."},
+            {
+                "type": "code_interpreter_call",
+                "id": "srvtoolu_write",
+                "code": "printf hello-42 > /tmp/state.txt",
+                "container_id": "container_abc",
+                "outputs": [],
+                "status": "completed",
+            },
+            {"role": "user", "content": "Add 1 and 2."},
+            {
+                "type": "code_interpreter_call",
+                "id": "ci_openai_step",
+                "code": "print(1 + 2)",
+                "container_id": "cntr_openai",
+                "outputs": [{"type": "logs", "logs": "3\n"}],
+                "status": "completed",
+            },
+            {"role": "user", "content": "Now print /tmp/state.txt."},
+        ],
+    )
+
+    assert json.loads(route.calls.last.request.content)["container"] == "container_abc"
+
+
+_REPLAYED_HOSTED_TOOL_STEPS: Final = (
+    {"role": "user", "content": "Click the search box, then count the files."},
+    {
+        "type": "computer_call",
+        "call_id": "toolu_click",
+        "action": {"type": "click", "button": "left", "x": 640, "y": 400},
+        "pending_safety_checks": [],
+        "status": "completed",
+    },
+    {
+        "type": "computer_call_output",
+        "call_id": "toolu_click",
+        "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,c2NyZWVuc2hvdA=="},
+    },
+    {
+        "type": "code_interpreter_call",
+        "id": "srvtoolu_count",
+        "code": "ls | wc -l",
+        "container_id": "container_abc",
+        "outputs": [],
+        "status": "completed",
+    },
+)
+_HOSTED_TOOL_ROUTES: Final = pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "computer_use", "code_interpreter", "replays_click", "replays_code"),
+    [
+        ("gemini-3.8-flash", "gemini", False, False, False, False),
+        ("mistral/mistral-large-latest", "mistral", False, False, False, False),
+        (_MODEL, "anthropic", False, False, False, False),
+        (_MODEL, "anthropic", False, True, False, True),
+        (_MODEL, "anthropic", True, False, True, False),
+        (_MODEL, "anthropic", True, True, True, True),
+    ],
+    ids=[
+        "gemini",
+        "mistral",
+        "claude_without_hosted_tools",
+        "claude_with_code_interpreter",
+        "claude_with_computer_use",
+        "claude_with_both",
+    ],
+)
+
+
+def _claude_hosted_tools(computer_use: bool, code_interpreter: bool) -> tuple[Mapping[str, object], ...]:
+    return (
+        *(({"type": CLAUDE_COMPUTER_TOOLSET_TYPE},) if computer_use else ()),
+        *((_CLAUDE_CODE_EXECUTION_TOOL,) if code_interpreter else ()),
+    )
+
+
+def _openai_hosted_tools(computer_use: bool, code_interpreter: bool) -> list[Mapping[str, object]]:
+    return [
+        *([_COMPUTER_USE_PREVIEW] if computer_use else []),
+        *([_CODE_INTERPRETER] if code_interpreter else []),
+    ]
+
+
+def _claude_answers_a_computer_call(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_message(_CTRL_CLICK_MEMBER_CALL))
+    litellm.responses(
+        model=_MODEL, input="Click the search box.", tools=[_COMPUTER_USE_PREVIEW], api_key="mock_api_key"
+    )
+
+
+def _assert_replays_hosted_tool_steps(messages: Sequence[object], replays_click: bool, replays_code: bool) -> None:
+    called, _ = _history_tool_ids(messages)
+    sent: Final = json.dumps(messages, default=str)
+    assert called == (["toolu_click"] if replays_click else [])
+    assert ("ls | wc -l" in sent) is replays_code
+    assert "c2NyZWVuc2hvdA==" in sent
+    assert "container_abc" not in sent
+
+
+@_HOSTED_TOOL_ROUTES
+def test_replayed_computer_and_code_interpreter_steps_reach_only_claude(
+    respx_mock: respx.MockRouter,
+    model: str,
+    custom_llm_provider: str,
+    computer_use: bool,
+    code_interpreter: bool,
+    replays_click: bool,
+    replays_code: bool,
+) -> None:
+    _claude_answers_a_computer_call(respx_mock)
+    request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model=model,
+        input=[*_REPLAYED_HOSTED_TOOL_STEPS, {"role": "user", "content": "What did you find?"}],
+        responses_api_request={"tools": _openai_hosted_tools(computer_use, code_interpreter)},
+        custom_llm_provider=custom_llm_provider,
+    )
+
+    _assert_replays_hosted_tool_steps(request["messages"], replays_click, replays_code)
+
+
+@pytest.mark.asyncio
+@_HOSTED_TOOL_ROUTES
+async def test_previous_response_id_replays_computer_and_code_interpreter_steps_only_to_claude(
+    respx_mock: respx.MockRouter,
+    model: str,
+    custom_llm_provider: str,
+    computer_use: bool,
+    code_interpreter: bool,
+    replays_click: bool,
+    replays_code: bool,
+) -> None:
+    _claude_answers_a_computer_call(respx_mock)
+    hosted_tool_turn: Final = {
+        **_search_turn([]),
+        "proxy_server_request": {"model": _MODEL, "input": list(_REPLAYED_HOSTED_TOOL_STEPS)},
+    }
+
+    messages: Final = await _follow_up_messages_after(
+        hosted_tool_turn, model, custom_llm_provider, tools=_claude_hosted_tools(computer_use, code_interpreter)
+    )
+
+    _assert_replays_hosted_tool_steps(messages, replays_click, replays_code)
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize("hosted_tool", [_CODE_INTERPRETER, _COMPUTER_USE_PREVIEW], ids=lambda tool: tool["type"])
+def test_responses_tool_choice_forcing_a_hosted_tool_answers_400_naming_it_even_under_drop_params(
+    respx_mock: respx.MockRouter, hosted_tool: Mapping[str, object], drop_params: bool
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "ok"})
+    )
+
+    with pytest.raises(litellm.BadRequestError) as rejected:
+        litellm.responses(
+            model=_MODEL,
+            input="Use the tool.",
+            tools=[hosted_tool],
+            tool_choice={"type": hosted_tool["type"]},
+            drop_params=drop_params,
+            api_key="mock_api_key",
+        )
+
+    assert rejected.value.status_code == 400
+    assert f"tool_choice type '{hosted_tool['type']}'" in str(rejected.value)
+    assert route.call_count == 0
+
+
+_OPENAI_STREAM_EVENT: Final = TypeAdapter(ResponseStreamEvent)
+_CODE_EXECUTION_USE: Final = {
+    "type": "server_tool_use",
+    "id": "srvtoolu_run",
+    "name": "bash_code_execution",
+    "input": {"command": "python3 -c 'print(2**100)'"},
+}
+_CODE_EXECUTION_RESULT: Final = {
+    "type": "bash_code_execution_tool_result",
+    "tool_use_id": "srvtoolu_run",
+    "content": {
+        "type": "bash_code_execution_result",
+        "stdout": "1267650600228229401496703205376\n",
+        "stderr": "",
+        "return_code": 0,
+        "content": [],
+    },
+}
+_CODE_EXECUTION_ANSWER: Final = {"type": "text", "text": "2**100 is 1267650600228229401496703205376."}
+_CODE_EXECUTION_CONTAINER: Final = {"id": "cntr_run", "expires_at": "2026-10-29T18:00:00Z"}
+
+
+def _content_block_events(index: int, block: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    match block:
+        case {"input": block_input}:
+            return (
+                {"type": "content_block_start", "index": index, "content_block": {**block, "input": {}}},
+                {
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {"type": "input_json_delta", "partial_json": json.dumps(block_input)},
+                },
+                {"type": "content_block_stop", "index": index},
+            )
+        case {"type": "text", "text": str() as text}:
+            return (
+                {"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}},
+                {"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text}},
+                {"type": "content_block_stop", "index": index},
+            )
+        case {"type": "thinking", "thinking": str() as thinking, "signature": str() as signature}:
+            return (
+                {
+                    "type": "content_block_start",
+                    "index": index,
+                    "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+                },
+                {"type": "content_block_delta", "index": index, "delta": {"type": "thinking_delta", "thinking": thinking}},
+                {"type": "content_block_delta", "index": index, "delta": {"type": "signature_delta", "signature": signature}},
+                {"type": "content_block_stop", "index": index},
+            )
+        case _:
+            return (
+                {"type": "content_block_start", "index": index, "content_block": block},
+                {"type": "content_block_stop", "index": index},
+            )
+
+
+def _stop_reason_after(last_block: Mapping[str, object]) -> str:
+    match last_block["type"]:
+        case "text":
+            return "end_turn"
+        case "tool_use":
+            return "tool_use"
+        case _:
+            return "pause_turn"
+
+
+def _anthropic_turn(stream: bool, *content: Mapping[str, object], stop_reason: str | None = None) -> httpx.Response:
+    ended_by: Final = stop_reason or _stop_reason_after(content[-1])
+    if not stream:
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_code_execution",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": list(content),
+                "container": _CODE_EXECUTION_CONTAINER,
+                "stop_reason": ended_by,
+                "stop_sequence": None,
+                "usage": {"input_tokens": 9, "output_tokens": 30},
+            },
+        )
+    blocks: Final = chain.from_iterable(_content_block_events(index, block) for index, block in enumerate(content))
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content=_anthropic_sse(
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_code_execution",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-5-5",
+                    "content": [],
+                    "usage": {"input_tokens": 9, "output_tokens": 1},
+                },
+            },
+            *blocks,
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": ended_by, "container": _CODE_EXECUTION_CONTAINER},
+                "usage": {"output_tokens": 30},
+            },
+            {"type": "message_stop"},
+        ),
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_responses_code_interpreter_call_comes_before_the_answer_message(
+    respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_turn(stream, _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER)
+    )
+
+    response: Final = litellm.responses(
+        model=_MODEL,
+        input="Use code to compute 2**100.",
+        tools=[_CODE_INTERPRETER],
+        stream=stream,
+        api_key="mock_api_key",
+    )
+
+    output: Final = tuple(response)[-1].response.output if stream else response.output
+    assert [item.type for item in output] == ["code_interpreter_call", "message"]
+
+
+_EDITED_FILE: Final = "/workspace/fib.py"
+
+
+@pytest.mark.parametrize(
+    "editor_input, editor_result, code, logs",
+    [
+        (
+            {"command": "view", "view_range": [2, -1]},
+            {"type": "text_editor_code_execution_view_result", "file_type": "text", "content": "print(total)\n"},
+            "sed -n '2,$p' /workspace/fib.py",
+            "print(total)\n",
+        ),
+        (
+            {"command": "create", "file_text": "print(56)\nEOF\n"},
+            {"type": "text_editor_code_execution_create_result", "is_file_update": True},
+            "cat > /workspace/fib.py <<'EOF_'\nprint(56)\nEOF\nEOF_",
+            None,
+        ),
+        (
+            {"command": "str_replace", "old_str": "55", "new_str": "56"},
+            {"type": "text_editor_code_execution_str_replace_result", "lines": ["-total = 55", "+total = 56"]},
+            "python3 - <<'EOF'\n"
+            "from pathlib import Path\n"
+            "path = Path('/workspace/fib.py')\n"
+            "path.write_text(path.read_text().replace('55', '56', 1))\n"
+            "EOF",
+            "-total = 55\n+total = 56",
+        ),
+    ],
+    ids=["view_range", "create", "str_replace"],
+)
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_claude_file_editor_step_is_a_code_interpreter_call_whose_code_makes_the_same_edit(
+    respx_mock: respx.MockRouter,
+    stream: bool,
+    editor_input: Mapping[str, object],
+    editor_result: Mapping[str, object],
+    code: str,
+    logs: str | None,
+) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_turn(
+            stream,
+            {
+                "type": "server_tool_use",
+                "id": "srvtoolu_edit",
+                "name": "text_editor_code_execution",
+                "input": {**editor_input, "path": _EDITED_FILE},
+            },
+            {"type": "text_editor_code_execution_tool_result", "tool_use_id": "srvtoolu_edit", "content": editor_result},
+            _CODE_EXECUTION_ANSWER,
+        )
+    )
+
+    response: Final = litellm.responses(
+        model=_MODEL, input="Edit the file.", tools=[_CODE_INTERPRETER], stream=stream, api_key="mock_api_key"
+    )
+
+    call: Final = (tuple(response)[-1].response.output if stream else response.output)[0]
+    assert (call.type, call.id, call.code) == ("code_interpreter_call", "srvtoolu_edit", code)
+    assert [output.logs for output in call.outputs or ()] == ([logs] if logs else [])
+
+
+def test_streamed_responses_code_interpreter_emit_the_code_interpreter_call_the_response_completes_with(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_turn(True, _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER)
+    )
+
+    events: Final = tuple(
+        litellm.responses(
+            model=_MODEL,
+            input="Use code to compute 2**100.",
+            tools=[_CODE_INTERPRETER],
+            stream=True,
+            api_key="mock_api_key",
+        )
+    )
+
+    completed_call: Final = ResponseCodeInterpreterToolCall.model_validate_json(
+        events[-1].response.output[0].model_dump_json()
+    )
+    call_events: Final = [
+        json.loads(event.model_dump_json()) for event in events if getattr(event, "output_index", None) == 0
+    ]
+    assert [event["type"] for event in call_events] == [
+        "response.output_item.added",
+        "response.code_interpreter_call.in_progress",
+        "response.code_interpreter_call_code.delta",
+        "response.code_interpreter_call_code.done",
+        "response.code_interpreter_call.interpreting",
+        "response.code_interpreter_call.completed",
+        "response.output_item.done",
+    ]
+    progress_events: Final = [_OPENAI_STREAM_EVENT.validate_python(event) for event in call_events[1:-1]]
+    assert {event.item_id for event in progress_events} == {completed_call.id}
+    assert ResponseCodeInterpreterToolCall.model_validate(call_events[0]["item"]).status == "in_progress"
+    assert ResponseCodeInterpreterToolCall.model_validate(call_events[-1]["item"]) == completed_call
+    assert completed_call.code == _CODE_EXECUTION_USE["input"]["command"]
+    assert call_events[3]["code"] == completed_call.code
+    assert "function_call" not in {getattr(getattr(event, "item", None), "type", None) for event in events}
+    assert {
+        ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA,
+        ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DONE,
+    }.isdisjoint(event.type for event in events)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_code_execution_with_no_result_yet_is_an_incomplete_code_interpreter_call(
+    respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_turn(stream, _CODE_EXECUTION_USE))
+
+    response: Final = litellm.responses(
+        model=_MODEL,
+        input="Use code to compute 2**100.",
+        tools=[_CODE_INTERPRETER],
+        stream=stream,
+        api_key="mock_api_key",
+    )
+
+    output: Final = tuple(response)[-1].response.output if stream else response.output
+    assert [(item.type, item.status, item.code) for item in output] == [
+        ("code_interpreter_call", "incomplete", _CODE_EXECUTION_USE["input"]["command"])
+    ]
+
+
+_CALLED_DIRECTLY: Final = {"caller": {"type": "direct"}}
+_LOOKUP_USE: Final = {"type": "tool_use", "id": "toolu_lookup", "name": "lookup", "input": {"query": "weather"}}
+_CLAUDE_CODE_EXECUTION_TOOL: Final = {"type": CLAUDE_CODE_EXECUTION_TOOL_TYPE, "name": "code_execution"}
+_ANSWERS_AFTER_CLAUDE_TURN: Final = (
+    {"role": "tool", "tool_call_id": "toolu_lookup", "content": "sunny"},
+    {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,c2hvdA=="}}]},
+    {"role": "user", "content": "What did you find?"},
+)
+
+
+_CLAUDE_TURN_CONTENT: Final = (
+    _CODE_EXECUTION_USE,
+    _CODE_EXECUTION_RESULT,
+    {**_CTRL_CLICK_MEMBER_CALL, **_CALLED_DIRECTLY},
+    {**_LOOKUP_USE, **_CALLED_DIRECTLY},
+)
+
+
+def _stored_claude_turn(
+    respx_mock: respx.MockRouter,
+    tools: Sequence[Mapping[str, object]],
+    content: Sequence[Mapping[str, object]] = _CLAUDE_TURN_CONTENT,
+) -> Mapping[str, object]:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_turn(False, *content))
+    reply: Final = litellm.completion(
+        model=_MODEL, messages=[{"role": "user", "content": "Click the search box."}], api_key="mock_api_key"
+    )
+    return {
+        "request_id": "chatcmpl-search-turn",
+        "call_type": "aresponses",
+        "session_id": "session-search",
+        "proxy_server_request": {"model": _MODEL, "input": "Click the search box.", "tools": list(tools)},
+        "response": cast(ModelResponse, reply).model_dump(),
+    }
+
+
+def _as_sent(messages: object) -> str:
+    return json.dumps(
+        [message.model_dump() if isinstance(message, Message) else message for message in cast(list[object], messages)]
+    )
+
+
+@pytest.mark.asyncio
+@_HOSTED_TOOL_ROUTES
+async def test_previous_response_id_sends_claude_computer_calls_only_to_claude_with_its_computer_tool(
+    respx_mock: respx.MockRouter,
+    model: str,
+    custom_llm_provider: str,
+    computer_use: bool,
+    code_interpreter: bool,
+    replays_click: bool,
+    replays_code: bool,
+) -> None:
+    claude_turn: Final = _stored_claude_turn(respx_mock, [_COMPUTER_USE_PREVIEW, _CODE_INTERPRETER, _LOOKUP_TOOL])
+
+    request: Final = await _follow_up_request_after(
+        claude_turn,
+        model,
+        custom_llm_provider,
+        tools=_claude_hosted_tools(computer_use, code_interpreter),
+        messages=_ANSWERS_AFTER_CLAUDE_TURN,
+    )
+
+    called, _ = _history_tool_ids(cast(Sequence[object], request["messages"]))
+    assert called == (["toolu_click", "toolu_lookup"] if replays_click else ["toolu_lookup"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    [("gemini-3.8-flash", "gemini"), ("mistral/mistral-large-latest", "mistral")],
+)
+async def test_previous_response_id_keeps_claude_only_caller_off_other_models(
+    respx_mock: respx.MockRouter, model: str, custom_llm_provider: str
+) -> None:
+    claude_turn: Final = _stored_claude_turn(respx_mock, [_COMPUTER_USE_PREVIEW, _CODE_INTERPRETER, _LOOKUP_TOOL])
+
+    request: Final = await _follow_up_request_after(
+        claude_turn, model, custom_llm_provider, tools=(), messages=_ANSWERS_AFTER_CLAUDE_TURN
+    )
+
+    assert "toolu_lookup" in _as_sent(request["messages"])
+    assert "caller" not in _as_sent(request["messages"])
+
+
+@pytest.mark.asyncio
+async def test_previous_response_id_keeps_a_call_to_a_client_function_named_computer_for_other_models(
+    respx_mock: respx.MockRouter,
+) -> None:
+    computer_function: Final = {
+        "type": "function",
+        "name": "computer",
+        "parameters": {"type": "object", "properties": {"action": {"type": "string"}}},
+    }
+    function_call: Final = {"type": "tool_use", "id": "toolu_fn", "name": "computer", "input": {"action": "screenshot"}}
+    claude_turn: Final = _stored_claude_turn(respx_mock, [computer_function], [function_call])
+
+    request: Final = await _follow_up_request_after(
+        claude_turn,
+        "mistral/mistral-large-latest",
+        "mistral",
+        tools=(),
+        messages=({"role": "tool", "tool_call_id": "toolu_fn", "content": "done"},),
+    )
+
+    called, _ = _history_tool_ids(cast(Sequence[object], request["messages"]))
+    assert called == ["toolu_fn"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tools", "container"),
+    [
+        ((_CODE_INTERPRETER,), _CODE_EXECUTION_CONTAINER["id"]),
+        ((_CLAUDE_CODE_EXECUTION_TOOL,), None),
+        (({"type": "code_execution_20250825", "name": "code_execution"},), None),
+        ((_LOOKUP_TOOL,), None),
+    ],
+    ids=["code_interpreter", "claude_code_execution", "older_claude_code_execution", "no_code_execution"],
+)
+async def test_previous_response_id_back_to_claude_runs_code_in_the_stored_container_only_for_code_interpreter(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    tools: Sequence[Mapping[str, object]],
+    container: str | None,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    claude_turn: Final = _stored_claude_turn(
+        respx_mock, [_CODE_INTERPRETER], (_CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER)
+    )
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_turn(False, _CODE_EXECUTION_ANSWER)
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([claude_turn])):
+        await litellm.aresponses(
+            model=_MODEL,
+            previous_response_id="chatcmpl-search-turn",
+            input="Now print the file you wrote.",
+            tools=[dict(tool) for tool in tools],
+            api_key="mock_api_key",
+        )
+
+    assert json.loads(route.calls.last.request.content).get("container") == container
+
+
+@pytest.mark.asyncio
+async def test_previous_response_id_back_to_claude_keeps_a_reply_that_only_ran_code_and_a_computer_action(
+    respx_mock: respx.MockRouter,
+) -> None:
+    claude_turn: Final = _stored_claude_turn(
+        respx_mock,
+        [_COMPUTER_USE_PREVIEW, _CODE_INTERPRETER],
+        (_CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CTRL_CLICK_MEMBER_CALL),
+    )
+    request: Final = await _follow_up_request_after(
+        claude_turn,
+        _MODEL,
+        "anthropic",
+        tools=(_CLAUDE_CODE_EXECUTION_TOOL,),
+        messages=_ANSWERS_AFTER_CLAUDE_TURN[1:],
+        reuses_claude_container=True,
+    )
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_turn(False, _LOOKUP_USE))
+
+    litellm.completion(
+        model=_MODEL,
+        messages=cast(list[AllMessageValues], request["messages"]),
+        tools=[_CLAUDE_CODE_EXECUTION_TOOL],
+        container=request["container"],
+        api_key="mock_api_key",
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent["container"] == _CODE_EXECUTION_CONTAINER["id"]
+    assert [block["type"] for block in sent["messages"][1]["content"]] == [
+        "server_tool_use",
+        "bash_code_execution_tool_result",
+    ]
+
+
+_SCREENSHOT_MEMBER_CALL: Final = {
+    "type": "tool_use",
+    "id": "toolu_shot",
+    "name": "screenshot",
+    "toolset_name": "computer",
+    "input": {},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tools", [(_CODE_INTERPRETER,), (_CODE_INTERPRETER, _LOOKUP_TOOL)], ids=["code_interpreter", "with_a_function"]
+)
+async def test_previous_response_id_back_to_claude_without_computer_use_sends_the_screenshot_as_a_user_image(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tools: Sequence[Mapping[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    claude_turn: Final = _stored_claude_turn(
+        respx_mock,
+        [_COMPUTER_USE_PREVIEW, _CODE_INTERPRETER],
+        (_CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _SCREENSHOT_MEMBER_CALL),
+    )
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_turn(False, _CODE_EXECUTION_ANSWER)
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([claude_turn])):
+        await litellm.aresponses(
+            model=_MODEL,
+            previous_response_id="chatcmpl-search-turn",
+            input=[
+                {
+                    "type": "computer_call_output",
+                    "call_id": "toolu_shot",
+                    "output": {"type": "computer_screenshot", "image_url": _WHITE_PIXEL_DATA_URL},
+                },
+                {"role": "user", "content": "Now click the search bar."},
+            ],
+            tools=[dict(tool) for tool in tools],
+            api_key="mock_api_key",
+        )
+
+    sent: Final = json.loads(route.calls.last.request.content)["messages"]
+    assert "toolu_shot" not in json.dumps(sent)
+    assert [block["type"] for block in sent[-1]["content"]] == ["image", "text"]
+
+
+@pytest.mark.asyncio
+async def test_previous_response_id_after_a_toolset_turn_sends_its_click_as_a_native_computer_call(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    toolset_turn: Final = _stored_claude_turn(respx_mock, [_COMPUTER_USE_PREVIEW], (_CTRL_CLICK_MEMBER_CALL,))
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "Done."})
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([toolset_turn])):
+        await litellm.aresponses(
+            model=f"anthropic/{_NATIVE_COMPUTER_MODEL}",
+            previous_response_id="chatcmpl-search-turn",
+            input=[
+                {
+                    "type": "computer_call_output",
+                    "call_id": "toolu_click",
+                    "output": {"type": "computer_screenshot", "image_url": _WHITE_PIXEL_DATA_URL},
+                }
+            ],
+            tools=[_COMPUTER_USE_PREVIEW],
+            api_key="mock_api_key",
+        )
+
+    sent: Final = json.loads(route.calls.last.request.content)["messages"]
+    assert sent[1]["content"] == [_NATIVE_CTRL_CLICK_CALL]
+    assert (sent[2]["content"][0]["tool_use_id"], "toolset_name" in sent[2]["content"][0]) == ("toolu_click", False)
+
+
+@pytest.mark.asyncio
+async def test_previous_response_id_after_a_native_computer_turn_sends_its_click_as_a_toolset_member_call(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    native_turn: Final = _stored_claude_turn(respx_mock, [_COMPUTER_USE_PREVIEW], (_NATIVE_CTRL_CLICK_CALL,))
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "Done."})
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([native_turn])):
+        await litellm.aresponses(
+            model=_MODEL,
+            previous_response_id="chatcmpl-search-turn",
+            input=[
+                {
+                    "type": "computer_call_output",
+                    "call_id": "toolu_click",
+                    "output": {"type": "computer_screenshot", "image_url": _WHITE_PIXEL_DATA_URL},
+                }
+            ],
+            tools=[_COMPUTER_USE_PREVIEW],
+            api_key="mock_api_key",
+        )
+
+    sent: Final = json.loads(route.calls.last.request.content)["messages"]
+    assert sent[1]["content"] == [_CTRL_CLICK_MEMBER_CALL]
+    assert (sent[2]["content"][0]["tool_use_id"], sent[2]["content"][0].get("toolset_name")) == (
+        "toolu_click",
+        "computer",
+    )
+
+
+@pytest.mark.asyncio
+async def test_previous_response_id_after_a_reply_that_got_a_late_code_result_sends_that_result_back_to_claude(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    tools: Final = [_COMPUTER_USE_PREVIEW, _CODE_INTERPRETER]
+    waiting_turn: Final = _stored_claude_turn(respx_mock, tools, (_CODE_EXECUTION_USE, _SCREENSHOT_MEMBER_CALL))
+    late_turn: Final = {
+        **_stored_claude_turn(respx_mock, tools, (_CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER)),
+        "request_id": "chatcmpl-late-result-turn",
+        "proxy_server_request": {
+            "model": _MODEL,
+            "input": [
+                {
+                    "type": "computer_call_output",
+                    "call_id": "toolu_shot",
+                    "output": {"type": "computer_screenshot", "image_url": _WHITE_PIXEL_DATA_URL},
+                }
+            ],
+            "tools": tools,
+        },
+    }
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_turn(False, _CODE_EXECUTION_ANSWER)
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([waiting_turn, late_turn])):
+        await litellm.aresponses(
+            model=_MODEL,
+            previous_response_id="chatcmpl-late-result-turn",
+            input=[{"role": "user", "content": "What did the Python step print?"}],
+            tools=tools,
+            api_key="mock_api_key",
+        )
+
+    sent: Final = json.loads(route.calls.last.request.content)["messages"]
+    assert [message["role"] for message in sent] == ["user", "assistant", "user", "assistant", "user"]
+    assert sorted(block["type"] for block in sent[1]["content"]) == ["server_tool_use", "tool_use"]
+    assert [block["type"] for block in sent[3]["content"]] == ["bash_code_execution_tool_result", "text"]
+    assert sent[3]["content"][0]["tool_use_id"] == _CODE_EXECUTION_USE["id"]
+
+
+_OPENAI_SDK_BASE_URL: Final = "http://openai-sdk.test/v1"
+_CODE_EXECUTION_PREAMBLE: Final = {"type": "text", "text": "I will compute it with Python. "}
+_CLICK_NARRATION: Final = {"type": "text", "text": "Clicking the search box."}
+
+
+def _code_interpreter_timeline_entry(event: BaseModel) -> str | None:
+    match json.loads(event.model_dump_json()):
+        case {"type": "response.output_text.delta", "delta": str() as delta}:
+            return delta
+        case {"type": "response.output_item.added" | "response.output_item.done" as kind, "item": {"type": item_type}}:
+            return f"{kind} {item_type}"
+        case {"type": str() as kind} if kind.startswith("response.code_interpreter_call"):
+            return kind
+        case _:
+            return None
+
+
+def test_streamed_code_interpreter_call_runs_between_the_messages_written_around_it(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_turn(
+            True, _CODE_EXECUTION_PREAMBLE, _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER
+        )
+    )
+
+    events: Final = tuple(
+        litellm.responses(
+            model=_MODEL,
+            input="Use code to compute 2**100.",
+            tools=[_CODE_INTERPRETER],
+            stream=True,
+            api_key="mock_api_key",
+        )
+    )
+
+    assert [entry for entry in map(_code_interpreter_timeline_entry, events) if entry is not None] == [
+        "response.output_item.added message",
+        _CODE_EXECUTION_PREAMBLE["text"],
+        "response.output_item.done message",
+        "response.output_item.added code_interpreter_call",
+        "response.code_interpreter_call.in_progress",
+        "response.code_interpreter_call_code.delta",
+        "response.code_interpreter_call_code.done",
+        "response.code_interpreter_call.interpreting",
+        "response.code_interpreter_call.completed",
+        "response.output_item.added message",
+        _CODE_EXECUTION_ANSWER["text"],
+        "response.output_item.done code_interpreter_call",
+        "response.output_item.done message",
+    ]
+    assert [item.type for item in events[-1].response.output] == ["message", "code_interpreter_call", "message"]
+
+
+_EARLIER_STEP_LATE_RESULT: Final = {**_CODE_EXECUTION_RESULT, "tool_use_id": "srvtoolu_earlier"}
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_a_code_result_claude_returns_a_response_late_comes_back_as_a_completed_code_interpreter_call(
+    respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_turn(stream, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER)
+    )
+
+    response: Final = litellm.responses(
+        model=_MODEL, input="Go on.", tools=[_CODE_INTERPRETER], stream=stream, api_key="mock_api_key"
+    )
+
+    output: Final = tuple(response)[-1].response.output if stream else response.output
+    late_calls: Final = [item for item in output if item.type == "code_interpreter_call"]
+    assert [(call.id, call.status) for call in late_calls] == [(_CODE_EXECUTION_USE["id"], "completed")]
+    assert _CODE_EXECUTION_RESULT["content"]["stdout"] in late_calls[0].outputs[0].logs
+
+
+def _kinds_and_step_ids(output: Sequence[BaseModel]) -> list[tuple[str, str | None]]:
+    return [(item.type, item.id if item.type == "code_interpreter_call" else None) for item in output]
+
+
+def test_a_late_code_result_lands_at_the_same_output_position_streamed_or_not(respx_mock: respx.MockRouter) -> None:
+    content: Final = (_EARLIER_STEP_LATE_RESULT, _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER)
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[_anthropic_turn(False, *content), _anthropic_turn(True, *content)]
+    )
+
+    non_streamed: Final = litellm.responses(
+        model=_MODEL, input="Go on.", tools=[_CODE_INTERPRETER], api_key="mock_api_key"
+    )
+    streamed: Final = tuple(
+        litellm.responses(model=_MODEL, input="Go on.", tools=[_CODE_INTERPRETER], stream=True, api_key="mock_api_key")
+    )[-1].response
+
+    assert "srvtoolu_earlier" in {step_id for _, step_id in _kinds_and_step_ids(non_streamed.output)}
+    assert _kinds_and_step_ids(streamed.output) == _kinds_and_step_ids(non_streamed.output)
+
+
+def test_a_client_resending_every_output_item_sends_claude_its_own_code_step_blocks(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[
+            _anthropic_message(_CODE_EXECUTION_USE, _SCREENSHOT_MEMBER_CALL),
+            _anthropic_message(_CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER),
+            _anthropic_message({"type": "text", "text": "It printed 2**100."}),
+        ]
+    )
+    tools: Final = [_COMPUTER_USE_PREVIEW, _CODE_INTERPRETER]
+    asked: Final = {"role": "user", "content": "Compute 2**100 and take a screenshot at the same time."}
+
+    first: Final = litellm.responses(model=_MODEL, input=[asked], tools=tools, api_key="mock_api_key")
+    screenshot_call_id: Final = next(item.call_id for item in first.output if item.type == "computer_call")
+    turn_2_input: Final = [
+        asked,
+        *(item.model_dump(exclude_none=True) for item in first.output),
+        {
+            "type": "computer_call_output",
+            "call_id": screenshot_call_id,
+            "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,c2NyZWVuc2hvdA=="},
+        },
+    ]
+    second: Final = litellm.responses(model=_MODEL, input=turn_2_input, tools=tools, api_key="mock_api_key")
+    litellm.responses(
+        model=_MODEL,
+        input=[
+            *turn_2_input,
+            *(item.model_dump(exclude_none=True) for item in second.output),
+            {"role": "user", "content": "What did the Python step print?"},
+        ],
+        tools=tools,
+        api_key="mock_api_key",
+    )
+
+    turn_2_sent: Final = json.loads(route.calls[1].request.content)["messages"]
+    turn_3_sent: Final = json.loads(route.calls[2].request.content)["messages"]
+    assert turn_2_sent[1]["content"][0] == _CODE_EXECUTION_USE
+    assert turn_3_sent[1] == turn_2_sent[1]
+    assert turn_3_sent[3]["content"][0] == _CODE_EXECUTION_RESULT
+
+
+def test_a_resent_claude_code_step_reaches_claude_with_its_stdout_and_stderr_apart(
+    respx_mock: respx.MockRouter,
+) -> None:
+    failed_result: Final = {
+        "type": "bash_code_execution_tool_result",
+        "tool_use_id": "srvtoolu_run",
+        "content": {
+            "type": "bash_code_execution_result",
+            "stdout": "partial\n",
+            "stderr": "ZeroDivisionError: division by zero\n",
+            "return_code": 1,
+            "content": [],
+        },
+    }
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[
+            _anthropic_message(_CODE_EXECUTION_USE, failed_result, {"type": "text", "text": "It failed."}),
+            _anthropic_message({"type": "text", "text": "It divided by zero."}),
+        ]
+    )
+    asked: Final = {"role": "user", "content": "Run the script."}
+
+    first: Final = litellm.responses(model=_MODEL, input=[asked], tools=[_CODE_INTERPRETER], api_key="mock_api_key")
+    litellm.responses(
+        model=_MODEL,
+        input=[
+            asked,
+            *(item.model_dump(exclude_none=True) for item in first.output),
+            {"role": "user", "content": "Why did it fail?"},
+        ],
+        tools=[_CODE_INTERPRETER],
+        api_key="mock_api_key",
+    )
+
+    sent_messages: Final = json.loads(route.calls[1].request.content)["messages"]
+    sent_blocks: Final = tuple(
+        chain.from_iterable(message["content"] for message in sent_messages if isinstance(message["content"], list))
+    )
+    assert [
+        (block["content"]["stdout"], block["content"]["stderr"])
+        for block in sent_blocks
+        if block["type"] == "bash_code_execution_tool_result"
+    ] == [("partial\n", "ZeroDivisionError: division by zero\n")]
+
+
+def test_a_code_interpreter_call_claude_never_ran_reaches_it_as_text(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "It printed 3."})
+    )
+
+    litellm.responses(
+        model=_MODEL,
+        tools=[_CODE_INTERPRETER],
+        api_key="mock_api_key",
+        input=[
+            {"role": "user", "content": "Add 1 and 2."},
+            {
+                "type": "code_interpreter_call",
+                "id": "ci_openai_step",
+                "code": "print(1 + 2)",
+                "container_id": "cntr_openai",
+                "outputs": [{"type": "logs", "logs": "3\n"}],
+                "status": "completed",
+            },
+            {"role": "user", "content": "What did it print?"},
+        ],
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert "container" not in sent
+    assert [block["type"] for block in sent["messages"][1]["content"]] == ["text"]
+    assert "print(1 + 2)" in sent["messages"][1]["content"][0]["text"]
+
+
+class _SnapshotKeepingResponseStreamState(ResponseStreamState[None]):
+    snapshot: ParsedResponse[object] | None = None
+
+    def accumulate_event(self, event: ResponseStreamEvent) -> ParsedResponse[object]:
+        self.snapshot = super().accumulate_event(event)
+        return self.snapshot
+
+
+def _sse_body(events: Sequence[BaseModel]) -> bytes:
+    return b"".join(f"data: {event.model_dump_json()}\n\n".encode() for event in events)
+
+
+def _message_texts(items: Sequence[BaseModel]) -> list[list[str]]:
+    return [[part.text for part in item.content] for item in items if isinstance(item, ResponseOutputMessage)]
+
+
+@pytest.mark.parametrize(
+    ("tools", "content"),
+    [
+        pytest.param(
+            [_CODE_INTERPRETER],
+            (_CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER),
+            id="code_first",
+        ),
+        pytest.param(
+            [_CODE_INTERPRETER],
+            (_CODE_EXECUTION_PREAMBLE, _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER),
+            id="text_before_code",
+        ),
+        pytest.param([_CODE_INTERPRETER], (_CODE_EXECUTION_USE,), id="code_without_result"),
+        pytest.param([_CODE_INTERPRETER], (_CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER), id="late_code_result"),
+        pytest.param(
+            [_CODE_INTERPRETER],
+            (_EARLIER_STEP_LATE_RESULT, _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER),
+            id="late_code_result_then_code",
+        ),
+        pytest.param([_COMPUTER_USE_PREVIEW], (_CTRL_CLICK_MEMBER_CALL, _CLICK_NARRATION), id="computer_call_first"),
+        pytest.param([_COMPUTER_USE_PREVIEW], (_CLICK_NARRATION, _CTRL_CLICK_MEMBER_CALL), id="text_first"),
+    ],
+)
+def test_openai_sdk_accumulates_a_streamed_hosted_tool_turn_into_its_completed_response(
+    respx_mock: respx.MockRouter, tools: list[Mapping[str, object]], content: tuple[Mapping[str, object], ...]
+) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_turn(True, *content))
+    bridged: Final = tuple(
+        litellm.responses(model=_MODEL, input="Go.", tools=tools, stream=True, api_key="mock_api_key")
+    )
+    respx_mock.post(f"{_OPENAI_SDK_BASE_URL}/responses").mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_sse_body(bridged))
+    )
+
+    events: Final = tuple(
+        openai.OpenAI(api_key="mock_api_key", base_url=_OPENAI_SDK_BASE_URL, max_retries=0).responses.create(
+            model=_MODEL, input="Go.", stream=True
+        )
+    )
+    state: Final = _SnapshotKeepingResponseStreamState(input_tools=omit, text_format=omit)
+    sdk_events: Final = tuple(chain.from_iterable(state.handle_event(event) for event in events))
+
+    completed: Final = events[-1]
+    assert isinstance(completed, ResponseCompletedEvent) and state.snapshot is not None
+    assert sdk_events[-1].type == completed.type
+    added_indexes: Final = [event.output_index for event in events if isinstance(event, ResponseOutputItemAddedEvent)]
+    assert added_indexes == list(range(len(completed.response.output)))
+    items_added_so_far: Final = accumulate(isinstance(event, ResponseOutputItemAddedEvent) for event in events)
+    assert all(getattr(event, "output_index", -1) < added for event, added in zip(events, items_added_so_far))
+    done_items: Final = {
+        event.output_index: event.item for event in events if isinstance(event, ResponseOutputItemDoneEvent)
+    }
+    accumulated: Final = [done_items.get(index, item) for index, item in enumerate(state.snapshot.output)]
+    assert [item.to_dict(exclude_none=True) for item in accumulated] == [
+        item.to_dict(exclude_none=True) for item in completed.response.output
+    ]
+    assert _message_texts(state.snapshot.output) == _message_texts(completed.response.output)
 
 
 _CODEX_TOOL_SEARCH: Final = {
@@ -3043,3 +4580,639 @@ async def test_previous_response_id_finishes_a_stored_search_with_the_query_it_w
     assert [(item.id, *_search_calls([item])) for item in output if item.type == "web_search_call"] == [
         ("ws_srvtoolu_deferred", ("web_search_call", "completed", "usd to php"))
     ], "the stored turn holds the query of the search this result-only response finishes"
+
+
+_SECOND_CODE_EXECUTION_USE: Final = {**_CODE_EXECUTION_USE, "id": "srvtoolu_run_again"}
+_SECOND_CODE_EXECUTION_RESULT: Final = {**_CODE_EXECUTION_RESULT, "tool_use_id": "srvtoolu_run_again"}
+
+
+def _thinking(signature: str) -> dict[str, str]:
+    return {"type": "thinking", "thinking": f"thought {signature}", "signature": signature}
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        (
+            _thinking("sig-1"),
+            {"type": "text", "text": "Let me run it."},
+            _CODE_EXECUTION_USE,
+            _CODE_EXECUTION_RESULT,
+            _thinking("sig-2"),
+            _CODE_EXECUTION_ANSWER,
+        ),
+        (_thinking("sig-1"), _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _thinking("sig-2"), _CODE_EXECUTION_ANSWER),
+        (
+            _thinking("sig-1"),
+            {"type": "text", "text": "Running it. "},
+            _CODE_EXECUTION_USE,
+            _CODE_EXECUTION_RESULT,
+            {"type": "text", "text": "It ran."},
+            _thinking("sig-2"),
+            _CODE_EXECUTION_ANSWER,
+        ),
+        (_thinking("sig-1"), _thinking("sig-2"), _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER),
+        (
+            _thinking("sig-1"),
+            _thinking("sig-2"),
+            _CODE_EXECUTION_USE,
+            _CODE_EXECUTION_RESULT,
+            _thinking("sig-3"),
+            _CODE_EXECUTION_ANSWER,
+        ),
+        (_CODE_EXECUTION_PREAMBLE, _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER),
+        (_CODE_EXECUTION_PREAMBLE, _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT),
+    ],
+    ids=[
+        "text_before_the_step",
+        "step_between_thinking",
+        "text_on_both_sides_of_the_step",
+        "two_blocks_before_the_step",
+        "two_blocks_before_the_step_and_one_after",
+        "no_thinking_text_on_both_sides_of_the_step",
+        "no_thinking_text_before_the_step",
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_a_resent_reply_that_runs_code_reaches_claude_in_the_order_it_was_written(
+    respx_mock: respx.MockRouter, written: tuple[Mapping[str, object], ...], stream: bool
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[_anthropic_turn(stream, *written), _anthropic_message({"type": "text", "text": "Done."})]
+    )
+    asked: Final = {"role": "user", "content": "Compute 2**100 and check it."}
+    request: Final = {
+        "model": _MODEL,
+        "tools": [_CODE_INTERPRETER],
+        "reasoning": {"effort": "high"},
+        "include": ["reasoning.encrypted_content"],
+        "api_key": "mock_api_key",
+    }
+
+    first: Final = litellm.responses(input=[asked], stream=stream, **request)
+    first_output: Final = list(first)[-1].response.output if stream else first.output
+    litellm.responses(
+        input=[
+            asked,
+            *(item.model_dump(exclude_none=True) for item in first_output),
+            {"role": "user", "content": "Is that right?"},
+        ],
+        **request,
+    )
+
+    resent: Final = json.loads(route.calls[1].request.content)["messages"][1]["content"]
+    assert [(block["type"], block.get("signature"), block.get("text")) for block in resent] == [
+        (block["type"], block.get("signature"), block.get("text")) for block in written
+    ]
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        (_thinking("sig-1"), _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _thinking("sig-2"), _CODE_EXECUTION_ANSWER),
+        (
+            _thinking("sig-1"),
+            {"type": "text", "text": "Running it. "},
+            _CODE_EXECUTION_USE,
+            _CODE_EXECUTION_RESULT,
+            {"type": "text", "text": "It ran."},
+            _thinking("sig-2"),
+            _CODE_EXECUTION_ANSWER,
+        ),
+        (
+            _thinking("sig-1"),
+            {"type": "text", "text": "Running it. "},
+            _CODE_EXECUTION_USE,
+            _CODE_EXECUTION_RESULT,
+            _CODE_EXECUTION_ANSWER,
+        ),
+        (_thinking("sig-1"), _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER),
+        (
+            _thinking("sig-1"),
+            _CODE_EXECUTION_USE,
+            _CODE_EXECUTION_RESULT,
+            _SECOND_CODE_EXECUTION_USE,
+            _SECOND_CODE_EXECUTION_RESULT,
+            _thinking("sig-2"),
+            _CODE_EXECUTION_ANSWER,
+        ),
+        (
+            _CODE_EXECUTION_USE,
+            _CODE_EXECUTION_RESULT,
+            _SECOND_CODE_EXECUTION_USE,
+            _SECOND_CODE_EXECUTION_RESULT,
+            _thinking("sig-2"),
+            _CODE_EXECUTION_ANSWER,
+        ),
+    ],
+    ids=[
+        "step_between_thinking",
+        "text_on_both_sides_of_the_step",
+        "no_thinking_after_the_step",
+        "step_then_answer",
+        "two_steps_in_a_row_between_thinking",
+        "two_steps_in_a_row_then_thinking",
+    ],
+)
+def test_a_streamed_claude_reply_that_thinks_and_runs_code_streams_the_items_it_completes_with(
+    respx_mock: respx.MockRouter, written: tuple[Mapping[str, object], ...]
+) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_turn(True, *written))
+
+    events: Final = list(
+        litellm.responses(
+            model=_MODEL,
+            input="Compute 2**100 and check it.",
+            tools=[_CODE_INTERPRETER],
+            reasoning={"effort": "high"},
+            include=["reasoning.encrypted_content"],
+            stream=True,
+            api_key="mock_api_key",
+        )
+    )
+
+    streamed: Final = sorted(
+        (event for event in events if event.type == "response.output_item.done"), key=lambda event: event.output_index
+    )
+    assert [(event.item.type, event.item.id) for event in streamed] == [
+        (item.type, item.id) for item in events[-1].response.output
+    ], "a client that keeps the streamed items holds the same items as the completed response"
+
+
+def test_a_claude_reply_cut_off_after_a_code_step_marks_only_its_last_message_incomplete(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_cut",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [
+                    _thinking("sig-1"),
+                    {"type": "text", "text": "Running it. "},
+                    _CODE_EXECUTION_USE,
+                    _CODE_EXECUTION_RESULT,
+                    {"type": "text", "text": "It printed 2**100 and"},
+                ],
+                "container": _CODE_EXECUTION_CONTAINER,
+                "stop_reason": "max_tokens",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 9, "output_tokens": 30},
+            },
+        )
+    )
+
+    response: Final = litellm.responses(
+        model=_MODEL,
+        input="Compute 2**100 and check it.",
+        tools=[_CODE_INTERPRETER],
+        reasoning={"effort": "high"},
+        api_key="mock_api_key",
+    )
+
+    assert [(item.type, getattr(item, "status", None)) for item in response.output if item.type != "reasoning"] == [
+        ("message", "completed"),
+        ("code_interpreter_call", "completed"),
+        ("message", "incomplete"),
+    ], "only the text the cut stopped is incomplete"
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_a_resent_claude_reply_cut_off_while_thinking_after_a_code_step_keeps_every_thinking_block(
+    respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    written: Final = (
+        _thinking("sig-1"),
+        {"type": "text", "text": "Running it. "},
+        _CODE_EXECUTION_USE,
+        _CODE_EXECUTION_RESULT,
+        _thinking("sig-2"),
+        _thinking("sig-3"),
+    )
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[
+            _anthropic_turn(stream, *written, stop_reason="max_tokens"),
+            _anthropic_message({"type": "text", "text": "Done."}),
+        ]
+    )
+    asked: Final = {"role": "user", "content": "Compute 2**100 and check it."}
+    request: Final = {
+        "model": _MODEL,
+        "tools": [_CODE_INTERPRETER],
+        "reasoning": {"effort": "high"},
+        "include": ["reasoning.encrypted_content"],
+        "api_key": "mock_api_key",
+    }
+
+    first: Final = litellm.responses(input=[asked], stream=stream, **request)
+    first_output: Final = list(first)[-1].response.output if stream else first.output
+    litellm.responses(
+        input=[
+            asked,
+            *(item.model_dump(exclude_none=True) for item in first_output),
+            {"role": "user", "content": "Go on."},
+        ],
+        **request,
+    )
+
+    resent: Final = json.loads(route.calls[1].request.content)["messages"][1]["content"]
+    assert [(block["type"], block.get("signature")) for block in resent] == [
+        (block["type"], block.get("signature")) for block in written
+    ]
+
+
+def _stored_streamed_claude_turn(
+    respx_mock: respx.MockRouter, tools: Sequence[Mapping[str, object]], content: Sequence[Mapping[str, object]]
+) -> Mapping[str, object]:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_turn(True, *content))
+    chunks: Final = list(
+        cast(
+            "litellm.CustomStreamWrapper",
+            litellm.completion(
+                model=_MODEL,
+                messages=[{"role": "user", "content": "Click the search box."}],
+                stream=True,
+                api_key="mock_api_key",
+            ),
+        )
+    )
+    return {
+        "request_id": "chatcmpl-search-turn",
+        "call_type": "aresponses",
+        "session_id": "session-search",
+        "proxy_server_request": {"model": _MODEL, "input": "Click the search box.", "tools": list(tools)},
+        "response": cast(ModelResponse, litellm.stream_chunk_builder(chunks)).model_dump(),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_turn_streamed", [False, True], ids=["stored_reply", "stored_streamed_reply"])
+@pytest.mark.parametrize(
+    "written",
+    [
+        (
+            _thinking("sig-1"),
+            {"type": "text", "text": "Let me run it."},
+            _CODE_EXECUTION_USE,
+            _CODE_EXECUTION_RESULT,
+            _thinking("sig-2"),
+            _CODE_EXECUTION_ANSWER,
+        ),
+        (_thinking("sig-1"), _thinking("sig-2"), _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER),
+        (_CODE_EXECUTION_PREAMBLE, _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER),
+        (_CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER),
+    ],
+    ids=[
+        "thinking_around_the_step",
+        "two_blocks_before_the_step",
+        "no_thinking_text_on_both_sides_of_the_step",
+        "no_thinking_step_first",
+    ],
+)
+async def test_a_previous_response_id_turn_after_a_reply_that_runs_code_reaches_claude_in_written_order(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    first_turn_streamed: bool,
+    written: tuple[Mapping[str, object], ...],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stored_turn: Final = (
+        _stored_streamed_claude_turn(respx_mock, [_CODE_INTERPRETER], written)
+        if first_turn_streamed
+        else _stored_claude_turn(respx_mock, [_CODE_INTERPRETER], written)
+    )
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "Yes."})
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([stored_turn])):
+        await litellm.aresponses(
+            model=_MODEL,
+            previous_response_id="chatcmpl-search-turn",
+            input=[{"role": "user", "content": "Is that right?"}],
+            tools=[_CODE_INTERPRETER],
+            reasoning={"effort": "high"},
+            api_key="mock_api_key",
+        )
+
+    resent: Final = json.loads(route.calls.last.request.content)["messages"][1]["content"]
+    assert [(block["type"], block.get("signature"), block.get("text")) for block in resent] == [
+        (block["type"], block.get("signature"), block.get("text")) for block in written
+    ]
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_a_resent_reply_whose_thinking_was_signed_without_its_code_steps_is_sent_again_without_them(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    written: Final = (
+        _thinking("sig-1"),
+        {"type": "text", "text": "Let me run it."},
+        _CODE_EXECUTION_USE,
+        _CODE_EXECUTION_RESULT,
+        _thinking("sig-2"),
+        _CODE_EXECUTION_ANSWER,
+    )
+    signature_rejection: Final = httpx.Response(
+        400,
+        json={
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": "messages.1.content.4: Invalid `signature` in `thinking` block",
+            },
+        },
+    )
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[
+            _anthropic_message(*written),
+            signature_rejection,
+            _anthropic_message({"type": "text", "text": "Yes."}),
+        ]
+    )
+    asked: Final = {"role": "user", "content": "Compute 2**100 and check it."}
+    request: Final = {
+        "model": _MODEL,
+        "tools": [_CODE_INTERPRETER],
+        "reasoning": {"effort": "high"},
+        "include": ["reasoning.encrypted_content"],
+        "api_key": "mock_api_key",
+    }
+
+    first: Final = litellm.responses(input=[asked], **request)
+    resent_input: Final = [
+        asked,
+        *(item.model_dump(exclude_none=True) for item in first.output),
+        {"role": "user", "content": "Is that right?"},
+    ]
+    failure_log: Final = _FailureLog()
+    monkeypatch.setattr(litellm, "callbacks", [failure_log])
+    second: Final = (
+        asyncio.run(litellm.aresponses(input=resent_input, **request))
+        if is_async
+        else litellm.responses(input=resent_input, **request)
+    )
+
+    resent: Final = [json.loads(call.request.content)["messages"] for call in route.calls[1:]]
+    assert [_server_tool_use_count(messages) for messages in resent] == [1, 0]
+    assert second.output[-1].content[0].text == "Yes."
+    assert failure_log.failures == (), "the rejected first attempt is not the request's outcome"
+
+
+class _FailureLog(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: tuple[str, ...] = ()
+
+    def log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.failures = (*self.failures, str(kwargs.get("exception")))
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.failures = (*self.failures, str(kwargs.get("exception")))
+
+
+@pytest.mark.asyncio
+async def test_a_previous_response_id_turn_whose_resend_would_match_it_answers_a_thinking_signature_400_after_one_call(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stored_turn: Final = _stored_claude_turn(
+        respx_mock,
+        [_CODE_INTERPRETER],
+        (
+            _thinking("sig-1"),
+            {"type": "text", "text": "Running it. "},
+            _CODE_EXECUTION_USE,
+            _CODE_EXECUTION_RESULT,
+            _thinking("sig-2"),
+        ),
+    )
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=httpx.Response(
+            400,
+            json={
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "messages.1.content.4: Invalid `signature` in `thinking` block",
+                },
+            },
+        )
+    )
+    calls_before: Final = route.call_count
+    failure_log: Final = _FailureLog()
+    monkeypatch.setattr(litellm, "callbacks", [failure_log])
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([stored_turn])):
+        with pytest.raises(litellm.BadRequestError):
+            await litellm.aresponses(
+                model=_MODEL,
+                previous_response_id="chatcmpl-search-turn",
+                input=[{"role": "user", "content": "Finish in two sentences."}],
+                tools=[_CODE_INTERPRETER],
+                reasoning={"effort": "high"},
+                api_key="mock_api_key",
+            )
+
+    sent: Final = [json.loads(call.request.content)["messages"] for call in route.calls[calls_before:]]
+    assert [_server_tool_use_count(messages) for messages in sent] == [1], "an identical resend cannot change the 400"
+    assert len(failure_log.failures) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_previous_response_id_turn_that_replays_a_claude_code_step_reads_its_stored_turns_once(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    code_turn: Final = _stored_claude_turn(
+        respx_mock,
+        [_CODE_INTERPRETER],
+        (_thinking("sig-1"), _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER),
+    )
+    plain_turn: Final = _stored_claude_turn(
+        respx_mock, [_CODE_INTERPRETER], (_thinking("sig-1"), {"type": "text", "text": "2**100 is large."})
+    )
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_message({"type": "text", "text": "Yes."}))
+
+    async def spend_log_reads(stored_turn: Mapping[str, object]) -> int:
+        prisma_client: Final = _FakePrismaClient([stored_turn])
+        with patch("litellm.proxy.proxy_server.prisma_client", prisma_client):
+            await litellm.aresponses(
+                model=_MODEL,
+                previous_response_id="chatcmpl-search-turn",
+                input=[{"role": "user", "content": "Is that right?"}],
+                tools=[_CODE_INTERPRETER],
+                reasoning={"effort": "high"},
+                api_key="mock_api_key",
+            )
+        return prisma_client.db.queries
+
+    assert await spend_log_reads(code_turn) == await spend_log_reads(plain_turn)
+
+
+@pytest.mark.parametrize("step_listed_first", [False, True], ids=["function_call_first", "code_step_first"])
+def test_a_resent_reply_with_a_code_step_and_a_client_tool_call_ends_its_claude_turn_on_the_tool_call(
+    respx_mock: respx.MockRouter, step_listed_first: bool
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "Sunny, and 2**100 is large."})
+    )
+    code_step: Final = {
+        "type": "code_interpreter_call",
+        "id": "srvtoolu_run",
+        "code": "python3 -c 'print(2**100)'",
+        "container_id": "cntr_run",
+        "status": "completed",
+        "outputs": [{"type": "logs", "logs": "1267650600228229401496703205376\n"}],
+    }
+    function_call: Final = {
+        "type": "function_call",
+        "call_id": "toolu_weather",
+        "name": "get_weather",
+        "arguments": '{"city": "Tokyo"}',
+    }
+
+    litellm.responses(
+        model=_MODEL,
+        input=[
+            {"role": "user", "content": "Compute 2**100 and check the weather in Tokyo."},
+            *((code_step, function_call) if step_listed_first else (function_call, code_step)),
+            {"type": "function_call_output", "call_id": "toolu_weather", "output": "sunny"},
+        ],
+        tools=[
+            _CODE_INTERPRETER,
+            {"type": "function", "name": "get_weather", "parameters": {"type": "object", "properties": {}}},
+        ],
+        api_key="mock_api_key",
+    )
+
+    assistant_turn: Final = json.loads(route.calls.last.request.content)["messages"][1]["content"]
+    assert [block["type"] for block in assistant_turn] == [
+        "server_tool_use",
+        "bash_code_execution_tool_result",
+        "tool_use",
+    ], "Anthropic needs the client tool call last, with its result in the next user turn"
+
+
+def test_a_client_field_named_like_the_bridges_own_argument_reaches_claude_without_a_500(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(return_value=_anthropic_message({"type": "text", "text": "Hi."}))
+
+    response: Final = litellm.responses(
+        model=_MODEL, input="Say hi.", replays_claude_code_steps=False, api_key="mock_api_key"
+    )
+
+    assert response.output[-1].content[0].text == "Hi."
+
+
+def _server_tool_use_count(messages: Sequence[Mapping[str, object]]) -> int:
+    blocks: Final = chain.from_iterable(
+        message["content"] if isinstance(message["content"], list) else () for message in messages
+    )
+    return sum(1 for block in blocks if block.get("type") == "server_tool_use")
+
+
+@pytest.mark.asyncio
+async def test_a_previous_response_id_turn_with_no_code_steps_answers_a_thinking_signature_400_after_one_call(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stored_turn: Final = _stored_claude_turn(
+        respx_mock, [_CODE_INTERPRETER], (_thinking("sig-2"), {"type": "text", "text": "2**100 is large."})
+    )
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=httpx.Response(
+            400,
+            json={
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "messages.1.content.0: Invalid `signature` in `thinking` block",
+                },
+            },
+        )
+    )
+    calls_before: Final = route.call_count
+    failure_log: Final = _FailureLog()
+    monkeypatch.setattr(litellm, "callbacks", [failure_log])
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([stored_turn])):
+        with pytest.raises(litellm.BadRequestError):
+            await litellm.aresponses(
+                model=_MODEL,
+                previous_response_id="chatcmpl-search-turn",
+                input=[{"role": "user", "content": "Is that right?"}],
+                tools=[_CODE_INTERPRETER],
+                reasoning={"effort": "high"},
+                api_key="mock_api_key",
+            )
+
+    assert route.call_count - calls_before == 1, "a resend with no code step to leave out sends Claude the same request"
+    assert len(failure_log.failures) == 1, "a 400 no resend follows is the request's own failure"
+
+
+@pytest.mark.asyncio
+async def test_a_previous_response_id_turn_whose_stored_thinking_was_signed_without_code_steps_is_sent_again_without_them(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stored_reply: Final = _stored_claude_turn(
+        respx_mock, [_CODE_INTERPRETER], (_thinking("sig-2"), {"type": "text", "text": "It printed 2**100."})
+    )
+    earlier_step: Final = {
+        "type": "code_interpreter_call",
+        "id": "srvtoolu_run",
+        "code": "python3 -c 'print(2**100)'",
+        "container_id": "cntr_run",
+        "status": "completed",
+        "outputs": [{"type": "logs", "logs": "1267650600228229401496703205376\n"}],
+    }
+    stored_turn: Final = {
+        **stored_reply,
+        "proxy_server_request": {
+            "model": _MODEL,
+            "input": [
+                {"role": "user", "content": "Compute 2**100."},
+                earlier_step,
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done."}]},
+                {"role": "user", "content": "What did it print?"},
+            ],
+            "tools": [_CODE_INTERPRETER],
+        },
+    }
+    signature_rejection: Final = httpx.Response(
+        400,
+        json={
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": "messages.3.content.0: Invalid `signature` in `thinking` block",
+            },
+        },
+    )
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[signature_rejection, _anthropic_message({"type": "text", "text": "Yes."})]
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([stored_turn])):
+        reply: Final = await litellm.aresponses(
+            model=_MODEL,
+            previous_response_id="chatcmpl-search-turn",
+            input=[{"role": "user", "content": "Is that right?"}],
+            tools=[_CODE_INTERPRETER],
+            reasoning={"effort": "high"},
+            api_key="mock_api_key",
+        )
+
+    sent: Final = [json.loads(call.request.content)["messages"] for call in route.calls[-2:]]
+    assert [_server_tool_use_count(messages) for messages in sent] == [1, 0]
+    assert reply.output[-1].content[0].text == "Yes."

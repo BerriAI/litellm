@@ -41,6 +41,7 @@ from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     EMPTY_MAPPING,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
+    PRE_CALL_EXECUTED_GUARDRAILS_KEY,
     PROXY_BATCH_POLLING_ENABLED,
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
@@ -2462,6 +2463,8 @@ _MODEL_FILE_ID_MAPPING: Final = TypeAdapter(dict[str, dict[str, str]])
 _GUARDRAIL_INFORMATION: Final = TypeAdapter(list[dict[str, object]])
 _PII_TOKENS: Final = TypeAdapter(dict[str, str])
 _GUARDRAIL_INFORMATION_KEY: Final = "standard_logging_guardrail_information"
+_GUARDRAIL_PIPELINES_KEY: Final = "_guardrail_pipelines"
+_APPLIED_GUARDRAILS_KEY: Final = "applied_guardrails"
 _GUARDED_FRAME_FIELDS: Final = ("input", "instructions", "tools", "tool_choice", "extra_body")
 _CLIENT_METADATA_KEYS: Final = ("metadata", "litellm_metadata")
 _CLIENT_GUARDRAIL_SELECTORS: Final = ("guardrails", "guardrail_config", "policies")
@@ -2687,6 +2690,7 @@ def _responses_ws_frame_guard(
             pii_tokens=pii_tokens,
             bill_refusal=partial(bill_refusal, guarded_data, guardrail_information, started_at),
             model_file_id_mapping=model_file_id_mapping,
+            guardrail_state=_turn_guardrail_state(guarded_data),
         )
 
     return guard
@@ -3084,6 +3088,21 @@ class _RefusedTurns:
                 else {}
             ),
         }
+
+
+def _turn_guardrail_state(data: Mapping[str, object]) -> Mapping[str, object]:
+    buckets: Final = tuple(as_str_mapping(data.get(key)) or EMPTY_MAPPING for key in _CLIENT_METADATA_KEYS)
+    return MappingProxyType(
+        {
+            key: values
+            for key in (PRE_CALL_EXECUTED_GUARDRAILS_KEY, _GUARDRAIL_PIPELINES_KEY, _APPLIED_GUARDRAILS_KEY)
+            if (values := [*chain.from_iterable(_listed(bucket.get(key)) for bucket in buckets)])
+        }
+    )
+
+
+def _listed(value: object) -> Sequence[object]:
+    return _OBJECTS.validate_python(value) if isinstance(value, list) else ()
 
 
 def _recorded_guardrail_information(bucket: object) -> tuple[Mapping[str, object], ...]:

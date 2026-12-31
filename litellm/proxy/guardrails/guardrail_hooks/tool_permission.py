@@ -38,7 +38,7 @@ from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_calls,
     without_anthropic_server_tool_calls,
 )
-from litellm.llms.base_llm.guardrail_translation.utils import anthropic_tool_names
+from litellm.llms.base_llm.guardrail_translation.utils import anthropic_tool_names, client_toolset_name
 from litellm.llms.gemini.google_genai.guardrail_translation.handler import (
     generate_content_sse_function_calls,
     generate_content_sse_with_parts_replaced,
@@ -57,7 +57,17 @@ from litellm.proxy.guardrails.anthropic_sse import (
 )
 from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
 from litellm.responses.additional_tools import ADDITIONAL_TOOLS_INPUT_ITEM_TYPE
+from litellm.responses.litellm_completion_transformation.claude_hosted_tools import (
+    CLAUDE_CODE_EXECUTION_TOOL_TYPE,
+    CLAUDE_COMPUTER_TOOLSET_TYPE,
+    COMPUTER_TOOLSET_NAME,
+    claude_computer_use_tool_type,
+    requests_openai_code_interpreter,
+    requests_openai_computer_use,
+    routed_base_model,
+)
 from litellm.responses.litellm_completion_transformation.tool_search import provider_builds_anthropic_request
+from litellm.responses.main import dispatched_model_name
 from litellm.types.guardrails import GuardrailEventHooks, LitellmParams
 from litellm.types.llms.anthropic import (
     ANTHROPIC_HOSTED_TOOLS,
@@ -111,6 +121,8 @@ _SYSTEM_ROLES: Final = frozenset({"system", "developer"})
 _DEPLOYMENT_PARAM_NAMES: Final = frozenset(GenericLiteLLMParams.model_fields)
 _ALLOWED_CALLERS_KEY: Final = "allowed_callers"
 _DIRECT_CALLER: Final = "direct"
+_OPENAI_CODE_INTERPRETER_TYPE: Final = "code_interpreter"
+_OPENAI_COMPUTER_USE_TYPE: Final = "computer_use_preview"
 _WEB_TOOL_STEMS: Final = frozenset({ANTHROPIC_HOSTED_TOOLS.WEB_SEARCH.value, ANTHROPIC_HOSTED_TOOLS.WEB_FETCH.value})
 _CODE_CALLABLE_CLIENT_TYPES: Final = frozenset({"function", "custom"})
 _CODE_CALLED_WEB_TOOLS_SINCE: Final = "20260209"
@@ -233,6 +245,20 @@ def _as_the_caller_named_it(target: _ToolTarget, bridged: Mapping[str, BridgedTo
 class _ReturnedCalls:
     named: _JudgedCalls
     code_execution: _JudgedCalls
+    toolset_types: Mapping[str, tuple[str, ...]]
+
+
+def _toolset_name_of(tool_call: ChatCompletionMessageToolCall) -> str | None:
+    tags: Final = as_str_mapping(attribute_or_none(tool_call, "provider_specific_fields"))
+    return _non_empty_string(tags.get("toolset_name")) if tags is not None else None
+
+
+def _declared_toolset_types(sent_tools: Sequence[object]) -> Mapping[str, tuple[str, ...]]:
+    return _grouped_values(
+        (toolset_name, str(fields.get("type")))
+        for fields, toolset_name in ((_object_mapping(tool) or {}, client_toolset_name(tool)) for tool in sent_tools)
+        if toolset_name is not None
+    )
 
 
 def _is_server_tool_call(tool_call: ChatCompletionMessageToolCall) -> bool:
@@ -344,6 +370,74 @@ def _files_turn_on_code_execution(data: Mapping[str, object]) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
+class _ImplicitClaudeTool:
+    target: _ToolTarget
+    bare_names: Mapping[str, tuple[str, ...]]
+    reason: str
+    removable_tool: _ToolTarget | None
+
+
+def _implicit_code_execution(tool_type: str, reason: str, removable_tool: _ToolTarget | None) -> _ImplicitClaudeTool:
+    return _ImplicitClaudeTool(
+        (ANTHROPIC_HOSTED_TOOLS.CODE_EXECUTION.value, tool_type), _IMPLICIT_CODE_EXECUTION_NAMES, reason, removable_tool
+    )
+
+
+def _claude_computer_tool_type(data: Mapping[str, object]) -> str:
+    model: Final = data.get("model")
+    provider: Final = data.get("custom_llm_provider")
+    if not isinstance(model, str):
+        return CLAUDE_COMPUTER_TOOLSET_TYPE
+    provider_model: Final = dispatched_model_name(model, provider if isinstance(provider, str) else None)
+    return claude_computer_use_tool_type(provider_model, routed_base_model(data)) or CLAUDE_COMPUTER_TOOLSET_TYPE
+
+
+def _responses_tools_claude_runs(data: Mapping[str, object]) -> tuple[_ImplicitClaudeTool, ...]:
+    if not _builds_anthropic_request(data):
+        return ()
+    sent_tools: Final = _sent_tools(data)
+    return (
+        *(
+            (
+                _implicit_code_execution(
+                    CLAUDE_CODE_EXECUTION_TOOL_TYPE,
+                    "`code_interpreter` runs as Claude's code execution",
+                    (None, _OPENAI_CODE_INTERPRETER_TYPE),
+                ),
+            )
+            if requests_openai_code_interpreter(sent_tools)
+            else ()
+        ),
+        *(
+            (
+                _ImplicitClaudeTool(
+                    (COMPUTER_TOOLSET_NAME, _claude_computer_tool_type(data)),
+                    MappingProxyType({}),
+                    "`computer_use_preview` runs as Claude's computer tool",
+                    (None, _OPENAI_COMPUTER_USE_TYPE),
+                ),
+            )
+            if requests_openai_computer_use(sent_tools)
+            else ()
+        ),
+    )
+
+
+def _implicit_claude_tools(data: Mapping[str, object], call_type: CallTypes | None) -> tuple[_ImplicitClaudeTool, ...]:
+    match call_type:
+        case CallTypes.completion | CallTypes.acompletion if _files_turn_on_code_execution(data):
+            return (
+                _implicit_code_execution(
+                    CONTAINER_UPLOAD_CODE_EXECUTION_TYPE, "an attached file needs code execution", None
+                ),
+            )
+        case CallTypes.responses | CallTypes.aresponses:
+            return _responses_tools_claude_runs(data)
+        case _:
+            return ()
+
+
+@dataclass(frozen=True, slots=True)
 class _PolicyPipeline:
     policy_name: str
     pipeline: GuardrailPipeline
@@ -371,7 +465,13 @@ class _LetFileThrough:
     detection_message: str
 
 
-_FileDecision: TypeAlias = _RejectFile | _ReplaceResponse | _LetFileThrough | None
+@dataclass(frozen=True, slots=True)
+class _RemoveTool:
+    detection_message: str
+    targets: frozenset[_ToolTarget]
+
+
+_FileDecision: TypeAlias = _RejectFile | _ReplaceResponse | _LetFileThrough | _RemoveTool | None
 
 
 def _policy_pipeline(entry: object) -> _PolicyPipeline | None:
@@ -1371,10 +1471,12 @@ class ToolPermissionGuardrail(CustomGuardrail):
         if not isinstance(name, str) or not name:
             return None
         tool_input: Final[object] = block.get("input")
+        toolset_name: Final = _non_empty_string(block.get("toolset_name"))
         return ChatCompletionMessageToolCall(
             id=str(block.get("id") or ""),
             function=Function(name=name, arguments=json.dumps(tool_input) if isinstance(tool_input, dict) else "{}"),
             type="function",
+            **({"provider_specific_fields": {"toolset_name": toolset_name}} if toolset_name is not None else {}),
         )
 
     @staticmethod
@@ -1397,9 +1499,10 @@ class ToolPermissionGuardrail(CustomGuardrail):
         )
         sent_tools: Final = _sent_tools(_REQUEST_DATA.validate_python(data))
         code_execution_calls: Final = _code_execution_judged_calls(_with_implied_code_execution(sent_tools))
+        toolset_types: Final = _declared_toolset_types(sent_tools)
         member_names: Final = tuple(chain.from_iterable(map(self._bare_member_names, sent_tools)))
         if not member_names:
-            return _ReturnedCalls(named=bridged_calls, code_execution=code_execution_calls)
+            return _ReturnedCalls(named=bridged_calls, code_execution=code_execution_calls, toolset_types=toolset_types)
         top_level_tools: Final = (tool for tool in sent_tools if not _is_namespace(tool))
         top_level_names: Final = frozenset(name for name in map(declared_function_name, top_level_tools) if name)
         listed: Final = frozenset(name for name, _ in self._collect_request_tools(data) if name is not None)
@@ -1421,12 +1524,28 @@ class ToolPermissionGuardrail(CustomGuardrail):
                 }
             ),
             code_execution=code_execution_calls,
+            toolset_types=toolset_types,
         )
 
     def _judged_name(self, tool_call: ChatCompletionMessageToolCall, qualified: str, bare: str) -> str:
         return qualified if qualified == bare else self._deciding_member_name(qualified, bare, "function", tool_call)
 
     def _judge_tool_call(
+        self, tool_call: ChatCompletionMessageToolCall, returned_calls: _ReturnedCalls
+    ) -> tuple[bool, str | None, str | None]:
+        own_result: Final = self._judge_tool_call_by_name(tool_call, returned_calls)
+        toolset_types: Final = returned_calls.toolset_types.get(_toolset_name_of(tool_call) or "", ())
+        type_denials: Final = (
+            result
+            for result in (self._check_tool_permission(None, toolset_type) for toolset_type in toolset_types)
+            if not result[0] and self._rule_position(result[1]) < self._rule_position(own_result[1])
+        )
+        return next(type_denials, own_result) if own_result[0] else own_result
+
+    def _rule_position(self, rule_id: str | None) -> int:
+        return next((index for index, rule in enumerate(self.rules) if rule.id == rule_id), len(self.rules))
+
+    def _judge_tool_call_by_name(
         self, tool_call: ChatCompletionMessageToolCall, returned_calls: _ReturnedCalls
     ) -> tuple[bool, str | None, str | None]:
         returned_name: Final = tool_call.function.name if tool_call.function else None
@@ -1989,10 +2108,8 @@ class ToolPermissionGuardrail(CustomGuardrail):
     def _runs_on(self, data: Mapping[str, object], event_type: GuardrailEventHooks) -> bool:
         return self.should_run_guardrail(data=data, event_type=event_type) is True
 
-    def _implicit_code_execution_denial(self, tool_type: str) -> str | None:
-        is_allowed, _, message = self._check_target_permission(
-            (ANTHROPIC_HOSTED_TOOLS.CODE_EXECUTION.value, tool_type), _IMPLICIT_CODE_EXECUTION_NAMES
-        )
+    def _implicit_tool_denial(self, tool: _ImplicitClaudeTool) -> str | None:
+        is_allowed, _, message = self._check_target_permission(tool.target, tool.bare_names)
         return None if is_allowed else message
 
     def _own_pipeline_steps(self, data: Mapping[str, object]) -> tuple[_PipelineStepFor, ...]:
@@ -2010,29 +2127,29 @@ class ToolPermissionGuardrail(CustomGuardrail):
         return bool(self._own_pipeline_steps(data)) and self._event_hook_is_event_type(GuardrailEventHooks.pre_call)
 
     def _file_decision(self, data: Mapping[str, object], call_type: CallTypes | None) -> _FileDecision:
-        denial: Final = self._container_upload_denial(data, call_type)
-        if denial is None:
+        tools: Final = _implicit_claude_tools(data, call_type) if self._applies_before_the_call(data) else ()
+        denied: Final = tuple(
+            (tool, denial) for tool in tools if (denial := self._implicit_tool_denial(tool)) is not None
+        )
+        if not denied:
             return None
-        detection_message: Final = f"{denial} (an attached file needs code execution)"
+        detection_message: Final = " and ".join(f"{denial} ({tool.reason})" for tool, denial in denied)
+        removable: Final = frozenset(tool.removable_tool for tool, _ in denied if tool.removable_tool is not None)
         step_decisions: Final = tuple(
             _file_decision_for_step(found, detection_message) for found in self._own_pipeline_steps(data)
+        )
+        default: Final[_FileDecision] = (
+            _RemoveTool(detection_message, removable)
+            if len(removable) == len(denied) and self.on_disallowed_action == "rewrite"
+            else _RejectFile(detection_message)
         )
         return next(
             (decision for decision in step_decisions if isinstance(decision, _RejectFile)),
             next(
                 (decision for decision in step_decisions if isinstance(decision, _ReplaceResponse)),
-                next(iter(step_decisions), _RejectFile(detection_message)),
+                next(iter(step_decisions), default),
             ),
         )
-
-    def _container_upload_denial(self, data: Mapping[str, object], call_type: CallTypes | None) -> str | None:
-        if (
-            call_type not in (CallTypes.completion, CallTypes.acompletion)
-            or not self._applies_before_the_call(data)
-            or not _files_turn_on_code_execution(data)
-        ):
-            return None
-        return self._implicit_code_execution_denial(CONTAINER_UPLOAD_CODE_EXECUTION_TYPE)
 
     async def async_pre_call_deployment_hook(
         self,
@@ -2053,6 +2170,17 @@ class ToolPermissionGuardrail(CustomGuardrail):
                     event_type=GuardrailEventHooks.pre_call,
                 )
                 return checked
+            case _RemoveTool(detection_message=detection_message, targets=targets):
+                verbose_proxy_logger.info("Tool Permission Guardrail: %s", detection_message)
+                rewritten: Final = dict(request)
+                self._modify_request_with_permission_errors(rewritten, targets)
+                self.add_standard_logging_guardrail_information_to_request_data(
+                    guardrail_json_response=detection_message,
+                    request_data=rewritten,
+                    guardrail_status="guardrail_intervened",
+                    event_type=GuardrailEventHooks.pre_call,
+                )
+                return rewritten
             case _ReplaceResponse(message=message, policy_name=policy_name):
                 _mark_rejected_before_the_call(request)
                 requested_model: Final = _requested_model(request)

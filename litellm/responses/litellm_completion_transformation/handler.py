@@ -3,8 +3,11 @@ Handler for transforming responses api requests to litellm.completion requests
 """
 
 import sys
-from collections.abc import Coroutine, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
+from functools import partial
+from itertools import chain
 from types import MappingProxyType
 from typing import Final
 
@@ -12,6 +15,7 @@ from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
+from litellm._internal_context import resent_on
 from litellm.caching.caching import responses_input_message_count, with_caller_message_count
 from litellm.exceptions import (
     MalformedRequestFieldError,
@@ -23,8 +27,24 @@ from litellm.litellm_core_utils.core_helpers import attribute_or_none, drops_uns
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.model_param_helper import embeds_thought_signature_in_tool_call_id
 from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message, is_present_non_string
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
+from litellm.litellm_core_utils.recovered_provider_errors import (
+    build_recovered_provider_error_from_exception,
+    log_recovered_provider_error_retry,
+    record_recovered_provider_errors_safely,
+)
+from litellm.llms.anthropic.common_utils import (
+    anthropic_server_tool_calls,
+    is_anthropic_invalid_thinking_signature_error,
+)
+from litellm.llms.anthropic.messages.utils import litellm_logging_obj_from_kwargs
 from litellm.responses.additional_tools import HoistedAdditionalTools, hoist_additional_tools
 from litellm.responses.bridge_check import str_keyed_mapping
+from litellm.responses.litellm_completion_transformation.claude_hosted_tools import (
+    is_claude_code_execution_use,
+    requests_openai_code_interpreter,
+    with_computer_calls_as_declared,
+)
 from litellm.responses.litellm_completion_transformation.client_tool_search import bridge_client_tool_search
 from litellm.responses.litellm_completion_transformation.compaction_items import holds_compaction_summary
 from litellm.responses.litellm_completion_transformation.compaction_trigger import (
@@ -52,6 +72,7 @@ from litellm.responses.litellm_completion_transformation.transformation import (
     with_compaction_items_as_params,
 )
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
+from litellm.types.llms.anthropic import ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX
 from litellm.types.llms.openai import (
     ResponseInputParam,
     ResponsesAPIOptionalRequestParams,
@@ -61,6 +82,8 @@ from litellm.types.utils import ModelResponse
 
 _REQUEST_KWARGS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _NO_REQUEST_KWARGS: Final[Mapping[str, object]] = MappingProxyType({})
+_OWN_ARGS: Final = frozenset({"replays_claude_code_steps"})
+_CODE_STEP_RESEND_TRIGGER: Final = "thinking_signature_over_code_steps"
 
 
 def _chat_verbosity(responses_api_request: Mapping[str, object]) -> Mapping[str, object]:
@@ -83,14 +106,116 @@ class _ExplicitTransformArgs(TypedDict):
 
 
 def _chat_completion_request(
-    explicit: _ExplicitTransformArgs, request_kwargs: Mapping[str, object]
+    explicit: _ExplicitTransformArgs, request_kwargs: Mapping[str, object], replays_claude_code_steps: bool = True
 ) -> dict[str, object]:
     return {
         **LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
-            **explicit, **{key: value for key, value in request_kwargs.items() if key not in explicit}
+            **explicit,
+            replays_claude_code_steps=replays_claude_code_steps,
+            **{key: value for key, value in request_kwargs.items() if key not in explicit and key not in _OWN_ARGS},
         ),
         **_chat_verbosity(explicit["responses_api_request"]),
     }
+
+
+def _replays_claude_code_steps(request_input: str | ResponseInputParam) -> bool:
+    return not isinstance(request_input, str) and any(
+        message_field(item, "type") == "code_interpreter_call"
+        and str(message_field(item, "id") or "").startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX)
+        for item in request_input
+    )
+
+
+def _rejects_a_thinking_signature(error: Exception) -> bool:
+    return isinstance(error, litellm.BadRequestError) and is_anthropic_invalid_thinking_signature_error(str(error))
+
+
+def _replays_a_claude_code_step(completion_kwargs: Mapping[str, object]) -> bool:
+    messages: Final = completion_kwargs.get("messages")
+    server_calls: Final = chain.from_iterable(
+        map(anthropic_server_tool_calls, messages if isinstance(messages, list) else ())
+    )
+    return any(is_claude_code_execution_use(call.id, call.function.name or "") for call in server_calls)
+
+
+def _changes_the_request(completion_kwargs: Mapping[str, object], resent: Mapping[str, object]) -> bool:
+    return resent.get("messages") != completion_kwargs.get("messages")
+
+
+def _recorded_resend_without_code_steps(
+    completion_kwargs: Mapping[str, object], error: Exception, resent: Mapping[str, object]
+) -> AbstractContextManager[None]:
+    logging_obj: Final = litellm_logging_obj_from_kwargs(completion_kwargs)
+    if logging_obj is None:
+        return nullcontext()
+    earlier: Final = tuple(logging_obj.recovered_provider_errors or ())
+    recovered: Final = build_recovered_provider_error_from_exception(
+        error=error, attempt=len(earlier) + 1, trigger=_CODE_STEP_RESEND_TRIGGER
+    )
+    log_recovered_provider_error_retry(
+        handler_name="Responses API bridge",
+        status_code=recovered["status_code"],
+        trigger=_CODE_STEP_RESEND_TRIGGER,
+        model=str(completion_kwargs.get("model") or ""),
+        next_attempt=len(earlier) + 2,
+        max_attempts=len(earlier) + 2,
+    )
+    record_recovered_provider_errors_safely(
+        logging_obj,
+        (*earlier, recovered),
+        retried_request_body={key: resent[key] for key in ("model", "messages") if key in resent},
+    )
+    return logging_obj.preserving_original_request_for_replay()
+
+
+def _completion_resent_without_code_steps(
+    completion_kwargs: Mapping[str, object], without_code_steps: Callable[[], Mapping[str, object]] | None
+) -> ModelResponse | litellm.CustomStreamWrapper:
+    if without_code_steps is None or not _replays_a_claude_code_step(completion_kwargs):
+        return _sync_chat_result(litellm.completion(**completion_kwargs))
+    resent: Final = {**completion_kwargs, **with_computer_calls_as_declared(without_code_steps())}
+    if not _changes_the_request(completion_kwargs, resent):
+        return _sync_chat_result(litellm.completion(**completion_kwargs))
+    try:
+        with resent_on(_rejects_a_thinking_signature):
+            return _sync_chat_result(litellm.completion(**completion_kwargs))
+    except litellm.BadRequestError as error:
+        if not _rejects_a_thinking_signature(error):
+            raise
+        with _recorded_resend_without_code_steps(completion_kwargs, error, resent):
+            return _sync_chat_result(litellm.completion(**resent))
+
+
+def _sync_chat_result(result: object) -> ModelResponse | litellm.CustomStreamWrapper:
+    if isinstance(result, ModelResponse | litellm.CustomStreamWrapper):
+        return result
+    raise TypeError(f"litellm.completion returned {type(result).__name__} for a sync Responses call")
+
+
+async def _acompletion_resent_without_code_steps(
+    completion_kwargs: Mapping[str, object],
+    kwargs_without_code_steps: Callable[[], Awaitable[Mapping[str, object]]] | None,
+) -> ModelResponse | litellm.CustomStreamWrapper:
+    if kwargs_without_code_steps is None or not _replays_a_claude_code_step(completion_kwargs):
+        return await litellm.acompletion(**completion_kwargs)
+    resent: Final = await kwargs_without_code_steps()
+    if not _changes_the_request(completion_kwargs, resent):
+        return await litellm.acompletion(**completion_kwargs)
+    try:
+        with resent_on(_rejects_a_thinking_signature):
+            return await litellm.acompletion(**completion_kwargs)
+    except litellm.BadRequestError as error:
+        if not _rejects_a_thinking_signature(error):
+            raise
+        with _recorded_resend_without_code_steps(completion_kwargs, error, resent):
+            return await litellm.acompletion(**resent)
+
+
+async def _kwargs_without_code_steps(
+    completion_kwargs_for: Callable[[Mapping[str, object], bool], Awaitable[Mapping[str, object]]],
+    without_code_steps: Callable[[], Mapping[str, object]],
+) -> Mapping[str, object]:
+    return await completion_kwargs_for(without_code_steps(), False)
 
 
 def _proxy_database_connected() -> bool:
@@ -328,18 +453,21 @@ class LiteLLMCompletionTransformationHandler:
         bridged: Final = _bridged_request(hoisted, request, ())
         bridged_input: Final = bridged.input
         bridged_request: Final = bridged.responses_api_request
-        litellm_completion_request: Final = _chat_completion_request(
-            {
-                "model": model,
-                "input": bridged_input,
-                "caller_input": input,
-                "names_non_string_fields": True,
-                "responses_api_request": bridged_request,
-                "custom_llm_provider": custom_llm_provider,
-                "stream": stream,
-                "extra_headers": extra_headers,
-            },
-            request_kwargs,
+        explicit_args: Final[_ExplicitTransformArgs] = {
+            "model": model,
+            "input": bridged_input,
+            "caller_input": input,
+            "names_non_string_fields": True,
+            "responses_api_request": bridged_request,
+            "custom_llm_provider": custom_llm_provider,
+            "stream": stream,
+            "extra_headers": extra_headers,
+        }
+        litellm_completion_request: Final = _chat_completion_request(explicit_args, request_kwargs)
+        without_code_steps: Final = (
+            partial(_chat_completion_request, explicit_args, request_kwargs, False)
+            if previous_response_id or _replays_claude_code_steps(bridged_input)
+            else None
         )
         echoed_request: Final = _with_the_tool_choice_sent(bridged_request, custom_llm_provider, request_kwargs)
 
@@ -353,6 +481,7 @@ class LiteLLMCompletionTransformationHandler:
                 responses_api_request=echoed_request,
                 summarizes_into_compaction=summarizes,
                 request_kwargs=request_kwargs,
+                without_code_steps=without_code_steps,
             )
 
         if (
@@ -365,13 +494,14 @@ class LiteLLMCompletionTransformationHandler:
             )
         _log_full_tool_names(request_kwargs, echoed_request, bridged_input)
         with error_param_named_as_a_responses_field(request_kwargs, bridged_request):
-            litellm_completion_response: Final[ModelResponse | litellm.CustomStreamWrapper] = litellm.completion(
-                **{
+            litellm_completion_response: Final = _completion_resent_without_code_steps(
+                {
                     **request_kwargs,
-                    **litellm_completion_request,
+                    **with_computer_calls_as_declared(litellm_completion_request),
                     **with_caller_message_count(request_kwargs, responses_input_message_count(input)),
                     "_skip_responses_api_bridge": True,
                 },
+                without_code_steps,
             )
         return _bridged_reply(
             litellm_completion_response,
@@ -447,46 +577,66 @@ class LiteLLMCompletionTransformationHandler:
         responses_api_request: ResponsesAPIOptionalRequestParams,
         summarizes_into_compaction: bool = False,
         request_kwargs: Mapping[str, object] = _NO_REQUEST_KWARGS,
+        without_code_steps: Callable[[], Mapping[str, object]] | None = None,
     ) -> ResponsesAPIResponse | BaseResponsesAPIStreamingIterator:
         previous_response_id: Final[str | None] = responses_api_request.get("previous_response_id")
-        completion_request: Final[Mapping[str, object]] = (
-            await LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
-                previous_response_id=previous_response_id,
-                litellm_completion_request=dict(litellm_completion_request),
-                instructions=responses_api_request.get("instructions"),
-                request_kwargs=request_kwargs,
-                previous_response_client_ids=previous_response_client_ids,
-                stored_turns=stored_turns,
-                input_replaces_history=holds_compaction_summary(with_compaction_items_as_params(request_input)),
-                request_input=request_input,
+        turns: Final = (
+            await ResponsesSessionHandler.get_stored_turns_for_previous_response_id(
+                previous_response_id, previous_response_client_ids
             )
-            if previous_response_id
-            else {
-                **_REQUEST_KWARGS_ADAPTER.validate_python(litellm_completion_request),
-                **previous_response_ids_metadata((), request_kwargs),
-            }
+            if previous_response_id and stored_turns is None and without_code_steps is not None
+            else stored_turns
         )
 
-        completion_kwargs: Final[Mapping[str, object]] = {
-            **request_kwargs,
-            **completion_request,
-            **with_caller_message_count(request_kwargs, caller_message_count),
-            "_skip_responses_api_bridge": True,
-        }
+        async def completion_kwargs_for(
+            chat_request: Mapping[str, object], replays_claude_code_steps: bool
+        ) -> Mapping[str, object]:
+            completion_request: Final[Mapping[str, object]] = (
+                await LiteLLMCompletionResponsesConfig.async_responses_api_session_handler(
+                    previous_response_id=previous_response_id,
+                    litellm_completion_request=dict(chat_request),
+                    instructions=responses_api_request.get("instructions"),
+                    request_kwargs=request_kwargs,
+                    previous_response_client_ids=previous_response_client_ids,
+                    stored_turns=turns,
+                    input_replaces_history=holds_compaction_summary(with_compaction_items_as_params(request_input)),
+                    request_input=request_input,
+                    reuses_claude_container=requests_openai_code_interpreter(responses_api_request.get("tools")),
+                    replays_claude_code_steps=replays_claude_code_steps,
+                )
+                if previous_response_id
+                else {
+                    **_REQUEST_KWARGS_ADAPTER.validate_python(chat_request),
+                    **previous_response_ids_metadata((), request_kwargs),
+                }
+            )
+            return {
+                **request_kwargs,
+                **with_computer_calls_as_declared(completion_request),
+                **with_caller_message_count(request_kwargs, caller_message_count),
+                "_skip_responses_api_bridge": True,
+            }
+
+        completion_kwargs: Final = await completion_kwargs_for(litellm_completion_request, True)
+        kwargs_without_code_steps: Final = (
+            None
+            if without_code_steps is None
+            else partial(_kwargs_without_code_steps, completion_kwargs_for, without_code_steps)
+        )
         _log_full_tool_names(request_kwargs, responses_api_request, request_input)
         with error_param_named_as_a_responses_field(request_kwargs, responses_api_request):
-            litellm_completion_response: Final[ModelResponse | litellm.CustomStreamWrapper] = await litellm.acompletion(
-                **completion_kwargs
+            litellm_completion_response: Final = await _acompletion_resent_without_code_steps(
+                completion_kwargs, kwargs_without_code_steps
             )
-        provider: Final = completion_request.get("custom_llm_provider")
+        provider: Final = completion_kwargs.get("custom_llm_provider")
         return _bridged_reply(
             litellm_completion_response,
-            model=str(completion_request.get("model") or ""),
+            model=str(completion_kwargs.get("model") or ""),
             custom_llm_provider=provider if isinstance(provider, str) else None,
             request_input=request_input,
             responses_api_request=responses_api_request,
             litellm_metadata=request_kwargs.get("litellm_metadata"),
             tool_call_provider_fields=not embeds_thought_signature_in_tool_call_id(request_kwargs),
             summarizes_into_compaction=summarizes_into_compaction,
-            earlier_searches=hosted_searches_sent(completion_request.get("messages")) if previous_response_id else (),
+            earlier_searches=hosted_searches_sent(completion_kwargs.get("messages")) if previous_response_id else (),
         )

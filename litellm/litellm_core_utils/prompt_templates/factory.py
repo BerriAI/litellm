@@ -9,6 +9,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
+from functools import partial
 from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import (
@@ -2089,6 +2090,7 @@ def _is_anthropic_document_data_uri(url: str) -> bool:
 def convert_to_anthropic_tool_result(
     message: ChatCompletionToolMessage | ChatCompletionFunctionMessage,
     force_base64: bool = False,
+    toolset_name: str | None = None,
     rename_tool_use_id: Callable[[str], str] = sanitize_anthropic_tool_use_id,
 ) -> AnthropicMessagesToolResultParam:
     """
@@ -2228,7 +2230,9 @@ def convert_to_anthropic_tool_result(
         raise Exception(f"Unable to parse anthropic tool result for message: {message}")
     if cache_control is not None:
         anthropic_tool_result["cache_control"] = cache_control
-    return anthropic_tool_result
+    if toolset_name is None:
+        return anthropic_tool_result
+    return {**anthropic_tool_result, "toolset_name": toolset_name}
 
 
 def convert_function_to_anthropic_tool_invoke(
@@ -2332,6 +2336,42 @@ def server_tool_answers_replaced_by_their_result(messages: Sequence[object]) -> 
             if message_field(message, "role") == "assistant"
         )
     )
+
+
+def _toolset_name_the_tool_call_carries(tool_call: object) -> str | None:
+    match message_field(tool_call, "provider_specific_fields"):
+        case {"toolset_name": str() as toolset_name}:
+            return toolset_name
+        case _:
+            return None
+
+
+def _tool_call_id_and_toolset_name(tool_call: object) -> tuple[str, str] | None:
+    match message_field(tool_call, "id"), _toolset_name_the_tool_call_carries(tool_call):
+        case str() as tool_call_id, str() as toolset_name:
+            return tool_call_id, toolset_name
+        case _:
+            return None
+
+
+def toolset_names_by_tool_call_id(messages: Sequence[object]) -> Mapping[str, str]:
+    assistant_tool_calls: Final = itertools.chain.from_iterable(
+        parts_of(message_field(message, "tool_calls"))
+        for message in messages
+        if message_field(message, "role") == "assistant"
+    )
+    return MappingProxyType(
+        dict(
+            pair
+            for tool_call in assistant_tool_calls
+            if (pair := _tool_call_id_and_toolset_name(tool_call)) is not None
+        )
+    )
+
+
+def _toolset_name_answered(tool_message: object, toolset_names: Mapping[str, str]) -> str | None:
+    tool_call_id: Final = message_field(tool_message, "tool_call_id")
+    return toolset_names.get(tool_call_id) if isinstance(tool_call_id, str) else None
 
 
 def tool_call_ids_answered_by_client(
@@ -2467,18 +2507,36 @@ def _last_block_id_among(blocks: Sequence[Mapping[str, object]], ids: frozenset[
     return next(block_id for block in reversed(blocks) if (block_id := _block_id(block)) in ids)
 
 
+def _assistant_indexes_a_user_message_follows(messages: Sequence[AllMessageValues]) -> frozenset[int]:
+    runs: Final = tuple(
+        (is_assistant, tuple(indexes))
+        for is_assistant, indexes in itertools.groupby(
+            range(len(messages)), key=lambda index: message_field(messages[index], "role") == "assistant"
+        )
+    )
+    return frozenset(
+        itertools.chain.from_iterable(
+            indexes
+            for (is_assistant, indexes), (_, next_indexes) in itertools.pairwise(runs)
+            if is_assistant and any(message_field(messages[index], "role") == "user" for index in next_indexes)
+        )
+    )
+
+
 def _paused_turn_replay(
     tool_invokes: Sequence[_AnthropicToolInvokeItem],
     thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
     *,
     is_final_message: bool,
+    user_writes_next: bool,
 ) -> tuple[
     tuple[_AnthropicToolInvokeItem, ...],
     tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...],
 ]:
     unrun_ids: Final = _paused_server_tool_use_ids(tool_invokes)
     if not unrun_ids:
-        return tuple(tool_invokes), tuple(thinking_blocks)
+        left_unrun_ids: Final = _unrun_server_tool_use_ids(tool_invokes) if user_writes_next else frozenset()
+        return tuple(block for block in tool_invokes if _block_id(block) not in left_unrun_ids), tuple(thinking_blocks)
     dropped_ids: Final = (
         unrun_ids - frozenset((_last_block_id_among(tool_invokes, unrun_ids),)) if is_final_message else unrun_ids
     )
@@ -2493,9 +2551,12 @@ def _str_mappings_in(items: object) -> tuple[Mapping[str, object], ...]:
     return tuple(filter(None, map(as_str_mapping, validated)))
 
 
-def _web_search_results_of(message: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+def _server_tool_results_of(message: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
     provider_specific_fields: Final = as_str_mapping(message.get("provider_specific_fields")) or {}
-    return _str_mappings_in(provider_specific_fields.get("web_search_results"))
+    return (
+        *_str_mappings_in(provider_specific_fields.get("web_search_results")),
+        *_str_mappings_in(provider_specific_fields.get("tool_results")),
+    )
 
 
 def _results_of_earlier_server_tool_uses(
@@ -2512,6 +2573,155 @@ def _results_of_earlier_server_tool_uses(
         if _is_server_tool_result(result)
         and isinstance(tool_use_id := result.get("tool_use_id"), str)
         and tool_use_id in unanswered_ids
+    )
+
+
+def _split_results_of_earlier_turns(
+    assistant_content: Sequence[AnthropicMessagesAssistantMessageValues], unanswered_ids: Container[object]
+) -> tuple[tuple[AnthropicMessagesAssistantMessageValues, ...], tuple[AnthropicMessagesAssistantMessageValues, ...]]:
+    """
+    Anthropic starts a reply with the results of hosted steps it ran after an
+    earlier reply, so those results lead the turn wherever the history put them.
+    """
+    answers_earlier_turn: Final = tuple(map(partial(_answers_earlier_turn, unanswered_ids), assistant_content))
+    return (
+        tuple(block for block, answers in zip(assistant_content, answers_earlier_turn) if answers),
+        tuple(block for block, answers in zip(assistant_content, answers_earlier_turn) if not answers),
+    )
+
+
+def _answers_earlier_turn(unanswered_ids: Container[object], block: object) -> bool:
+    fields: Final = as_str_mapping(block)
+    tool_use_id: Final = fields.get("tool_use_id") if fields is not None else None
+    return (
+        fields is not None
+        and _is_server_tool_result(fields)
+        and isinstance(tool_use_id, str)
+        and tool_use_id in unanswered_ids
+    )
+
+
+_SERVER_STEP_POSITIONS: Final = TypeAdapter(dict[str, tuple[int, int]])
+
+
+def _server_step_positions(positions: object) -> Mapping[str, tuple[int, int]]:
+    try:
+        return _SERVER_STEP_POSITIONS.validate_python(positions or {})
+    except ValidationError:
+        return MappingProxyType({})
+
+
+def _is_client_tool_use(block: object) -> bool:
+    return message_field(block, "type") == "tool_use"
+
+
+def _belongs_to_one_of(block: object, step_ids: frozenset[str]) -> bool:
+    return any(
+        isinstance(ref, str) and ref in step_ids
+        for ref in (message_field(block, "id"), message_field(block, "tool_use_id"))
+    )
+
+
+def _with_client_tool_uses_after_run_steps(
+    blocks: Sequence[AnthropicMessagesAssistantMessageValues],
+) -> tuple[AnthropicMessagesAssistantMessageValues, ...]:
+    """
+    Claude's client tool calls end a turn after every hosted step that already
+    ran in it, so a call the history lists ahead of a step and its result goes
+    back after them. A hosted step that has not run yet keeps its place, since
+    Anthropic runs it only after the client answers.
+    """
+    run_step_ids: Final = frozenset(
+        tool_use_id
+        for block in blocks
+        if str(message_field(block, "type") or "").endswith("_tool_result")
+        and isinstance(tool_use_id := message_field(block, "tool_use_id"), str)
+    )
+    run_step_places: Final = tuple(
+        index for index, block in enumerate(blocks) if _belongs_to_one_of(block, run_step_ids)
+    )
+    if not run_step_places:
+        return tuple(blocks)
+    last_run_step: Final = run_step_places[-1]
+    moved: Final = tuple(block for block in blocks[:last_run_step] if _is_client_tool_use(block))
+    return (
+        *(block for block in blocks[: last_run_step + 1] if not _is_client_tool_use(block)),
+        *moved,
+        *blocks[last_run_step + 1 :],
+    )
+
+
+def _runs_claude_code(group: Sequence[_AnthropicToolInvokeItem]) -> bool:
+    from litellm.types.llms.anthropic import CLAUDE_CODE_EXECUTION_TOOL_NAMES
+
+    return bool(group) and message_field(group[0], "name") in CLAUDE_CODE_EXECUTION_TOOL_NAMES
+
+
+def _anthropic_turn_in_written_order(
+    text_element: AnthropicMessagesTextParam | None,
+    raw_thinking_blocks: Sequence[object],
+    thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
+    server_tool_groups: Sequence[Sequence[_AnthropicToolInvokeItem]],
+    positions: object,
+) -> tuple[
+    AnthropicMessagesAssistantMessageValues | ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...
+]:
+    """
+    Claude signs each thinking block over everything written before it, so a
+    turn that thinks or runs Claude's code goes back with its text, thinking,
+    and steps where the response put them. Empty when the history does not say
+    where each step sat, or the turn neither thinks nor runs code.
+    """
+    step_positions: Final = _server_step_positions(positions)
+    placed_groups: Final = tuple(
+        (position, group)
+        for group in server_tool_groups
+        if group and (position := step_positions.get(str(message_field(group[0], "id")))) is not None
+    )
+    if (
+        not (thinking_blocks or any(map(_runs_claude_code, server_tool_groups)))
+        or len(raw_thinking_blocks) != len(thinking_blocks)
+        or len(placed_groups) != len(server_tool_groups)
+    ):
+        return ()
+    text: Final = text_element["text"] if text_element is not None else ""
+    marks: Final = tuple(
+        sorted(
+            (
+                *(
+                    (min(_text_offset(raw), len(text)), index, 1, (block,))
+                    for index, (raw, block) in enumerate(zip(raw_thinking_blocks, thinking_blocks))
+                ),
+                *(
+                    (min(position[0], len(text)), position[1], 0, tuple(map(_as_assistant_block, group)))
+                    for position, group in placed_groups
+                ),
+            ),
+            key=lambda mark: mark[:3],
+        )
+    )
+    cuts: Final = tuple(mark[0] for mark in marks)
+    segments: Final = tuple(
+        (index, text[start:end])
+        for index, (start, end) in enumerate(zip((0, *cuts), (*cuts, len(text))))
+        if end > start
+    )
+    last_segment: Final = segments[-1][0] if segments else -1
+    text_blocks: Final[Mapping[int, AnthropicMessagesTextParam]] = MappingProxyType(
+        {
+            index: (
+                cast(AnthropicMessagesTextParam, {**text_element, "text": segment})  # cast-ok: the turn's text block
+                if index == last_segment and text_element is not None
+                else AnthropicMessagesTextParam(type="text", text=segment)
+            )
+            for index, segment in segments
+        }
+    )
+    return (
+        *itertools.chain.from_iterable(
+            (*((text_blocks[index],) if index in text_blocks else ()), *mark[3]) for index, mark in enumerate(marks)
+        ),
+        *((text_blocks[len(marks)],) if len(marks) in text_blocks else ()),
     )
 
 
@@ -2659,13 +2869,25 @@ def _programmatic_tool_caller(tool_call: object) -> CodeExecutionToolCaller | No
 
 
 def _anthropic_tool_use(
-    tool_use_id: str, tool_name: str, tool_input: object, caller: CodeExecutionToolCaller | None
+    tool_use_id: str,
+    tool_name: str,
+    tool_input: object,
+    caller: CodeExecutionToolCaller | None,
+    toolset_name: str | None,
 ) -> AnthropicMessagesToolUseParam:
-    if caller is None:
-        return AnthropicMessagesToolUseParam(type="tool_use", id=tool_use_id, name=tool_name, input=tool_input)
-    return AnthropicMessagesToolUseParam(
-        type="tool_use", id=tool_use_id, name=tool_name, input=tool_input, caller=caller
-    )
+    if caller is not None and toolset_name is not None:
+        return AnthropicMessagesToolUseParam(
+            type="tool_use", id=tool_use_id, name=tool_name, input=tool_input, caller=caller, toolset_name=toolset_name
+        )
+    if caller is not None:
+        return AnthropicMessagesToolUseParam(
+            type="tool_use", id=tool_use_id, name=tool_name, input=tool_input, caller=caller
+        )
+    if toolset_name is not None:
+        return AnthropicMessagesToolUseParam(
+            type="tool_use", id=tool_use_id, name=tool_name, input=tool_input, toolset_name=toolset_name
+        )
+    return AnthropicMessagesToolUseParam(type="tool_use", id=tool_use_id, name=tool_name, input=tool_input)
 
 
 _TOOL_USE_BLOCK: Final = TypeAdapter(AnthropicMessagesToolUseParam)
@@ -2800,6 +3022,7 @@ def convert_to_anthropic_tool_invoke(
     web_search_results: object = None,
     tool_results: object = None,
     answered_tool_ids: Container[str] = frozenset(),
+    toolset_names: Mapping[str, str] = MappingProxyType({}),
     server_tool_call_ids: Container[str] = frozenset(),
     split_tool_use_ids: Mapping[str, tuple[str, ...]] = _NO_SPLIT_TOOL_USE_IDS,
     rename_tool_use_id: Callable[[str], str] = sanitize_anthropic_tool_use_id,
@@ -2897,7 +3120,11 @@ def convert_to_anthropic_tool_invoke(
         else:
             _tool_use_params = [
                 _anthropic_tool_use(
-                    rename_tool_use_id(tool_use_id), tool_name, tool_input, _programmatic_tool_caller(tool)
+                    rename_tool_use_id(tool_use_id),
+                    tool_name,
+                    tool_input,
+                    _programmatic_tool_caller(tool),
+                    toolset_names.get(tool_id),
                 )
                 for tool_use_id, tool_input in tool_inputs
             ]
@@ -4041,6 +4268,7 @@ def anthropic_messages_pt(
     messages = [_sanitize_empty_text_content(m) for m in messages]
     replaced_server_tool_answers: Final = server_tool_answers_replaced_by_their_result(messages)
     client_answered_tool_ids: Final = _tool_call_ids_in_tool_messages(messages) - replaced_server_tool_answers
+    toolset_names: Final = toolset_names_by_tool_call_id(messages)
     rename_tool_use_id: Final = sanitize_anthropic_tool_use_id if rewrites_tool_use_ids else _callers_tool_use_id
     split_tool_use_ids_by_message: Final = split_tool_use_ids_per_message(
         messages, concatenated_argument_object_count, rename_tool_use_id, "__concat_"
@@ -4069,6 +4297,7 @@ def anthropic_messages_pt(
     force_base64 = is_bedrock_invoke or is_vertex_ai
 
     tool_result_later_in_turn: Final = _tool_result_later_in_turn(messages, replaced_server_tool_answers)
+    assistant_indexes_a_user_message_follows: Final = _assistant_indexes_a_user_message_follows(messages)
     msg_i = 0
     while msg_i < len(messages):
         user_content: list[AnthropicMessagesUserMessageValues] = []
@@ -4180,7 +4409,10 @@ def anthropic_messages_pt(
             ) and message_field(user_message_types_block, "tool_call_id") not in replaced_server_tool_answers:
                 # OpenAI's tool message content will always be a string
                 _tool_result = convert_to_anthropic_tool_result(
-                    user_message_types_block, force_base64=force_base64, rename_tool_use_id=rename_tool_use_id
+                    user_message_types_block,
+                    force_base64=force_base64,
+                    toolset_name=_toolset_name_answered(user_message_types_block, toolset_names),
+                    rename_tool_use_id=rename_tool_use_id,
                 )
                 user_content.append(_tool_result)
                 user_content.extend(
@@ -4254,6 +4486,7 @@ def anthropic_messages_pt(
                     tool_results=_provider_specific_fields.get("tool_results"),
                     answered_tool_ids=client_answered_tool_ids,
                     server_tool_call_ids=_server_tool_call_ids(assistant_content_block),
+                    toolset_names=toolset_names,
                     split_tool_use_ids=split_tool_use_ids_of_message(split_tool_use_ids_by_message, msg_i),
                     rename_tool_use_id=rename_tool_use_id,
                 )
@@ -4262,7 +4495,10 @@ def anthropic_messages_pt(
             )
             turn_paused = bool(_paused_server_tool_use_ids(tool_invoke_results))
             replayed_tool_invokes, replayed_thinking_blocks = _paused_turn_replay(
-                tool_invoke_results, thinking_blocks or (), is_final_message=msg_i == len(messages) - 1
+                tool_invoke_results,
+                thinking_blocks or (),
+                is_final_message=msg_i == len(messages) - 1,
+                user_writes_next=msg_i in assistant_indexes_a_user_message_follows,
             )
             assistant_content.extend(
                 _carried_server_tool_results(
@@ -4274,8 +4510,11 @@ def anthropic_messages_pt(
                 )
             )
 
+            keeps_written_order = (
+                thinking_blocks is not None or "server_tool_use_positions" in _provider_specific_fields
+            )
             if (
-                thinking_blocks is not None
+                keeps_written_order
                 and _has_server_tool_calls
                 and isinstance(assistant_content_block.get("content", None), (str, type(None)))
             ):
@@ -4325,14 +4564,29 @@ def anthropic_messages_pt(
                         _anthropic_text_content_element["cache_control"] = _content_element["cache_control"]
                     text_element = _anthropic_text_content_element
 
+                written_turn = _anthropic_turn_in_written_order(
+                    text_element,
+                    parts_of(_raw_thinking_blocks),
+                    replayed_thinking_blocks,
+                    completed_server_tool_groups,
+                    _provider_specific_fields.get("server_tool_use_positions"),
+                )
+                for written_block in written_turn:
+                    written_id = message_field(written_block, "id")
+                    if isinstance(written_id, str) and written_id in unique_tool_ids:
+                        continue
+                    if isinstance(written_id, str):
+                        unique_tool_ids.add(written_id)
+                    assistant_content.append(written_block)
+
                 # Interleave: each thinking block precedes its server tool group.
                 # Pattern: thinking[0], group[0], thinking[1], group[1], ...
                 # Any remaining thinking blocks (after all groups) go before text.
                 # Any remaining groups (after all thinking blocks) go after.
                 tb_idx = 0
                 grp_idx = 0
-                num_tb = len(replayed_thinking_blocks)
-                num_grp = len(completed_server_tool_groups)
+                num_tb = 0 if written_turn else len(replayed_thinking_blocks)
+                num_grp = 0 if written_turn else len(completed_server_tool_groups)
 
                 while tb_idx < num_tb or grp_idx < num_grp:
                     if tb_idx < num_tb and grp_idx < num_grp:
@@ -4363,7 +4617,7 @@ def anthropic_messages_pt(
                         grp_idx += 1
 
                 # Add text block (if any)
-                if text_element is not None:
+                if text_element is not None and not written_turn:
                     assistant_content.append(text_element)
 
                 for item in _unrun_server_tool_uses_around_tool_uses(
@@ -4480,9 +4734,12 @@ def anthropic_messages_pt(
         )
         late_server_tool_results = _results_of_earlier_server_tool_uses(
             unanswered_server_tool_use_ids - answered_in_turn,
-            tuple(itertools.chain.from_iterable(map(_web_search_results_of, messages[assistant_turn_start:msg_i]))),
+            tuple(itertools.chain.from_iterable(map(_server_tool_results_of, messages[assistant_turn_start:msg_i]))),
         )
         if assistant_content or late_server_tool_results:
+            carried_late_results, rest_of_turn = _split_results_of_earlier_turns(
+                assistant_content, unanswered_server_tool_use_ids
+            )
             new_messages.append(
                 {
                     "role": "assistant",
@@ -4490,7 +4747,10 @@ def anthropic_messages_pt(
                         *cast(  # cast-ok: Anthropic's own result blocks, replayed as it returned them
                             "tuple[AnthropicMessagesAssistantMessageValues, ...]", late_server_tool_results
                         ),
-                        *_without_repeated_thinking(assistant_content, _thinking_identity),
+                        *carried_late_results,
+                        *_with_client_tool_uses_after_run_steps(
+                            _without_repeated_thinking(rest_of_turn, _thinking_identity)
+                        ),
                     ],
                 }
             )

@@ -98,8 +98,10 @@ from litellm.llms.base_llm.chat.transformation import REQUEST_PARAMS, BaseConfig
 from litellm.types.llms.anthropic import (
     ANTHROPIC_ADVISOR_TOOL_TYPE,
     ANTHROPIC_BETA_HEADER_VALUES,
+    ANTHROPIC_CLIENT_TOOLSET_PREFIXES,
     ANTHROPIC_HOSTED_TOOLS,
     ANTHROPIC_TOOL_SEARCH_TOOL_TYPES,
+    CLAUDE_CODE_EXECUTION_TOOL_NAMES,
     CONTAINER_UPLOAD_CODE_EXECUTION_TYPE,
     FIRST_PARTY_ANTHROPIC_API_PROVIDERS,
     AllAnthropicPassThroughMessageValues,
@@ -133,10 +135,12 @@ from litellm.types.llms.openai import (
     OpenAIWebSearchOptions,
 )
 from litellm.types.responses.main import (
+    CLAUDE_CODE_EXECUTION_RESULT_TYPES,
     HOSTED_WEB_TOOL_NAMES,
     OutputCodeInterpreterCall,
     build_code_interpreter_log_outputs,
     build_web_search_call,
+    claude_code_execution_code,
 )
 from litellm.types.utils import (
     CacheCreationTokenDetails,
@@ -241,6 +245,34 @@ STRICT_TOOLS_MAX_PER_REQUEST: Final = 20
 def _text_length_through(written: int, block: Mapping[str, object]) -> int:
     text: Final = block.get("text")
     return written + len(text) if block.get("type") == "text" and isinstance(text, str) else written
+
+
+def _runs_claude_code(completion_response: Mapping[str, object]) -> bool:
+    content: Final = filter(None, map(as_str_mapping, as_object_list(completion_response.get("content")) or ()))
+    return any(
+        block.get("type") == "server_tool_use" and block.get("name") in CLAUDE_CODE_EXECUTION_TOOL_NAMES
+        for block in content
+    )
+
+
+def server_tool_use_positions(completion_response: Mapping[str, object]) -> Mapping[str, tuple[int, int]]:
+    """
+    Where each hosted step sat in the reply, as the length of the text and the
+    number of thinking blocks written before it, so a reply split back into
+    items can put the step where the model wrote it.
+    """
+    content: Final = tuple(filter(None, map(as_str_mapping, as_object_list(completion_response.get("content")) or ())))
+    text_before: Final = tuple(accumulate(content, _text_length_through, initial=0))
+    thinking_before: Final = tuple(
+        accumulate((block.get("type") in ("thinking", "redacted_thinking") for block in content), initial=0)
+    )
+    return MappingProxyType(
+        {
+            block_id: (written, thought)
+            for block, written, thought in zip(content, text_before, thinking_before)
+            if block.get("type") == "server_tool_use" and isinstance(block_id := block.get("id"), str)
+        }
+    )
 
 
 def _written_after_text(
@@ -638,6 +670,92 @@ def _is_anthropic_tool_search_tool(tool: object) -> bool:
     return _tool_type(tool) in ANTHROPIC_TOOL_SEARCH_TOOL_TYPES
 
 
+def is_anthropic_client_toolset(tool: object) -> bool:
+    tool_type: Final = _tool_type(tool)
+    return tool_type is not None and tool_type.startswith(ANTHROPIC_CLIENT_TOOLSET_PREFIXES)
+
+
+_TOOL_TYPES_ANTHROPIC_EXPRESSES: Final = frozenset(
+    {
+        "function",
+        "custom",
+        "namespace",
+        "url",
+        "mcp",
+        "tool_search_tool_regex_20251119",
+        "tool_search_tool_bm25_20251119",
+        ANTHROPIC_ADVISOR_TOOL_TYPE,
+    }
+)
+_TOOL_TYPE_PREFIXES_ANTHROPIC_EXPRESSES: Final = (
+    *ANTHROPIC_CLIENT_TOOLSET_PREFIXES,
+    *(hosted_tool.value for hosted_tool in ANTHROPIC_HOSTED_TOOLS),
+)
+
+
+_ANTHROPIC_COMPUTER_TOOL_TYPE: Final = re.compile(r"computer_\d{8}")
+_OPENAI_WEB_SEARCH_TOOL_TYPE: Final = re.compile(r"web_search(?:_preview)?(?:_\d{4}_\d{2}_\d{2})?")
+
+
+def _anthropic_expresses_tool_type(tool_type: str) -> bool:
+    return _OPENAI_WEB_SEARCH_TOOL_TYPE.fullmatch(tool_type) is None and (
+        tool_type in _TOOL_TYPES_ANTHROPIC_EXPRESSES
+        or tool_type.startswith(_TOOL_TYPE_PREFIXES_ANTHROPIC_EXPRESSES)
+        or _ANTHROPIC_COMPUTER_TOOL_TYPE.fullmatch(tool_type) is not None
+    )
+
+
+def _is_anthropic_computer_tool(tool: object) -> bool:
+    match as_str_mapping(tool):
+        case {"type": str() as tool_type} as fields if "function" not in fields:
+            return _ANTHROPIC_COMPUTER_TOOL_TYPE.fullmatch(tool_type) is not None
+        case _:
+            return False
+
+
+def _reaches_anthropic_as_sent(tool: object) -> bool:
+    return is_anthropic_client_toolset(tool) or _is_anthropic_computer_tool(tool)
+
+
+def _tool_type_anthropic_cannot_express(tool: object) -> str | None:
+    match as_str_mapping(tool):
+        case {"type": str() as tool_type, "function": _} if tool_type.startswith("computer_"):
+            return None
+        case {"type": str() as tool_type} if not _anthropic_expresses_tool_type(tool_type):
+            return tool_type
+        case _:
+            return None
+
+
+def _tool_type_databricks_claude_cannot_express(tool: object) -> str | None:
+    return _tool_type(tool) if _reaches_anthropic_as_sent(tool) else _tool_type_anthropic_cannot_express(tool)
+
+
+def _unexpressible_types(tool: object, cannot_express: Callable[[object], str | None]) -> tuple[str, ...]:
+    match as_str_mapping(tool):
+        case {"type": "namespace", "tools": list() as members}:
+            return tuple(
+                tool_type
+                for member in _TOOLS_ADAPTER.validate_python(members)
+                if (tool_type := cannot_express(member)) is not None
+            )
+        case _:
+            return tuple(tool_type for tool_type in (cannot_express(tool),) if tool_type is not None)
+
+
+def _expressible_part(tool: object, cannot_express: Callable[[object], str | None]) -> object | None:
+    match as_str_mapping(tool):
+        case {"type": "namespace", "tools": list() as members} as fields:
+            return {
+                **fields,
+                "tools": [
+                    member for member in _TOOLS_ADAPTER.validate_python(members) if cannot_express(member) is None
+                ],
+            }
+        case _:
+            return tool if cannot_express(tool) is None else None
+
+
 def _without_defer_loading(fields: object) -> object:
     match fields:
         case Mapping():
@@ -696,7 +814,7 @@ def _validated_defer_loading(value: object) -> bool:
     try:
         return _DEFER_LOADING_ADAPTER.validate_python(value, strict=True)
     except ValidationError as exc:
-        raise ValueError("defer_loading must be a boolean") from exc
+        raise litellm.utils.UnsupportedParamsError(message="defer_loading must be a boolean", status_code=400) from exc
 
 
 def _hosted_web_tool_use(block: object) -> tuple[str, str, object] | None:
@@ -994,6 +1112,63 @@ TOOL_SEARCH_MODEL_INFO_REMEDY: Final = (
 )
 
 
+DROP_UNEXPRESSIBLE_TOOLS_WARNING: Final = (
+    "Dropping the %s tool(s) for model=%s on %s (drop_params=True) because LiteLLM does not map them to a Claude "
+    "tool on this endpoint."
+)
+
+
+def tools_anthropic_can_express(tools: Sequence[object], model: str, route: str, drop_params: bool) -> Sequence[object]:
+    return _tools_expressible_by(_tool_type_anthropic_cannot_express, tools, model, route, drop_params)
+
+
+def tools_databricks_claude_can_express(tools: Sequence[object], model: str, drop_params: bool) -> Sequence[object]:
+    return _tools_expressible_by(_tool_type_databricks_claude_cannot_express, tools, model, "databricks", drop_params)
+
+
+def _tools_expressible_by(
+    cannot_express: Callable[[object], str | None],
+    tools: Sequence[object],
+    model: str,
+    route: str,
+    drop_params: bool,
+) -> Sequence[object]:
+    unexpressible_types: Final = tuple(
+        dict.fromkeys(chain.from_iterable(_unexpressible_types(tool, cannot_express) for tool in tools))
+    )
+    if not unexpressible_types:
+        return tools
+    named_types: Final = ", ".join(f"`{tool_type}`" for tool_type in unexpressible_types)
+    if not (litellm.drop_params or drop_params):
+        raise litellm.utils.UnsupportedParamsError(
+            message=(
+                f"{model} on {route} does not support the {named_types} tool type, since LiteLLM does not map it "
+                "to a Claude tool on this endpoint. To drop it, set `litellm.drop_params=True` or for proxy:\n\n"
+                "`litellm_settings:\n drop_params: true`\n"
+            ),
+            status_code=400,
+        )
+    litellm.verbose_logger.warning(DROP_UNEXPRESSIBLE_TOOLS_WARNING, named_types, model, route)
+    return [part for part in (_expressible_part(tool, cannot_express) for tool in tools) if part is not None]
+
+
+def openai_tool_call_chunk(
+    tool_id: str, name: str, arguments: str, index: int, content_block: Mapping[str, object]
+) -> ChatCompletionToolCallChunk:
+    function: Final = ChatCompletionToolCallFunctionChunk(name=name, arguments=arguments)
+    match content_block.get("toolset_name"):
+        case str() as toolset_name:
+            return ChatCompletionToolCallChunk(
+                id=tool_id,
+                type="function",
+                function=function,
+                index=index,
+                provider_specific_fields={"toolset_name": toolset_name},
+            )
+        case _:
+            return ChatCompletionToolCallChunk(id=tool_id, type="function", function=function, index=index)
+
+
 def tools_without_unsupported_tool_search(
     tools: Sequence[object], model: str, route: str, drop_params: bool, remedy: str
 ) -> Sequence[object]:
@@ -1249,14 +1424,12 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         Returns:
             ChatCompletionToolCallChunk in OpenAI format
         """
-        tool_call: Final = ChatCompletionToolCallChunk(
-            id=anthropic_tool_content["id"],
-            type="function",
-            function=ChatCompletionToolCallFunctionChunk(
-                name=anthropic_tool_content["name"],
-                arguments=json.dumps(anthropic_tool_content["input"]),
-            ),
+        tool_call: Final = openai_tool_call_chunk(
+            tool_id=anthropic_tool_content["id"],
+            name=anthropic_tool_content["name"],
+            arguments=json.dumps(anthropic_tool_content["input"]),
             index=index,
+            content_block=anthropic_tool_content,
         )
         # Include caller information if present (for programmatic tool calling)
         if "caller" in anthropic_tool_content:
@@ -1704,12 +1877,14 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         elif tool["type"].startswith("computer_"):
             ## check if all required 'display_' params are given
             if "parameters" not in tool["function"]:
-                raise ValueError("Missing required parameter: parameters")
+                raise AnthropicError(status_code=400, message="Missing required parameter: parameters")
 
             _display_width_px: Final[int | None] = tool["function"]["parameters"].get("display_width_px")
             _display_height_px: Final[int | None] = tool["function"]["parameters"].get("display_height_px")
             if _display_width_px is None or _display_height_px is None:
-                raise ValueError("Missing required parameter: display_width_px or display_height_px")
+                raise AnthropicError(
+                    status_code=400, message="Missing required parameter: display_width_px or display_height_px"
+                )
 
             _computer_tool: Final = AnthropicComputerTool(
                 type=tool["type"],
@@ -1726,7 +1901,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         elif any(tool["type"].startswith(t) for t in ANTHROPIC_HOSTED_TOOLS):
             function_name_obj: Final = tool.get("name", tool.get("function", {}).get("name"))
             if function_name_obj is None or not isinstance(function_name_obj, str):
-                raise ValueError("Missing required parameter: name")
+                raise AnthropicError(status_code=400, message="Missing required parameter: name")
             function_name: Final = function_name_obj
 
             additional_tool_params: Final = {}
@@ -1749,7 +1924,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
 
             tool_name_obj = tool.get("name", "tool_search_tool_regex")
             if not isinstance(tool_name_obj, str):
-                raise ValueError("Tool search tool must have a valid name")
+                raise litellm.utils.UnsupportedParamsError(
+                    message="Tool search tool must have a valid name", status_code=400
+                )
             tool_name = tool_name_obj
             returned_tool = AnthropicToolSearchToolRegex(
                 type="tool_search_tool_regex_20251119",
@@ -1761,7 +1938,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
 
             tool_name_obj = tool.get("name", "tool_search_tool_bm25")
             if not isinstance(tool_name_obj, str):
-                raise ValueError("Tool search tool must have a valid name")
+                raise litellm.utils.UnsupportedParamsError(
+                    message="Tool search tool must have a valid name", status_code=400
+                )
             tool_name = tool_name_obj
             returned_tool = AnthropicToolSearchToolBM25(
                 type="tool_search_tool_bm25_20251119",
@@ -1773,7 +1952,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             _tool_dict: Final = cast(dict, tool)
             advisor_model: Final = _tool_dict.get("model")
             if not isinstance(advisor_model, str):
-                raise ValueError("Advisor tool must have a valid model")
+                raise litellm.utils.UnsupportedParamsError(
+                    message="Advisor tool must have a valid model", status_code=400
+                )
             _advisor_tool: Final = AnthropicAdvisorTool(
                 type=ANTHROPIC_ADVISOR_TOOL_TYPE,
                 name="advisor",
@@ -1785,7 +1966,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 _advisor_tool["caching"] = _tool_dict["caching"]
             returned_tool = _advisor_tool
         if returned_tool is None and mcp_server is None:
-            raise ValueError(f"Unsupported tool type: {tool['type']}")
+            raise litellm.utils.UnsupportedParamsError(
+                message=f"LiteLLM does not map the `{tool['type']}` tool type to a Claude tool.", status_code=400
+            )
 
         ## check if cache_control is set in the tool
         _cache_control: Final = tool.get("cache_control", None)
@@ -1818,7 +2001,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                     returned_tool["defer_loading"] = _validated_defer_loading(_defer_loading)
                 elif _defer_loading_function is not None:
                     if not isinstance(_defer_loading_function, bool):
-                        raise ValueError("defer_loading must be a boolean")
+                        raise litellm.utils.UnsupportedParamsError(
+                            message="defer_loading must be a boolean", status_code=400
+                        )
                     returned_tool["defer_loading"] = _defer_loading_function
 
         ## check if allowed_callers is set in the tool
@@ -1837,13 +2022,17 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                     if not isinstance(_allowed_callers, list) or not all(
                         isinstance(item, str) for item in _allowed_callers
                     ):
-                        raise ValueError("allowed_callers must be a list of strings")
+                        raise litellm.utils.UnsupportedParamsError(
+                            message="allowed_callers must be a list of strings", status_code=400
+                        )
                     returned_tool["allowed_callers"] = _allowed_callers
                 elif _allowed_callers_function is not None:
                     if not isinstance(_allowed_callers_function, list) or not all(
                         isinstance(item, str) for item in _allowed_callers_function
                     ):
-                        raise ValueError("allowed_callers must be a list of strings")
+                        raise litellm.utils.UnsupportedParamsError(
+                            message="allowed_callers must be a list of strings", status_code=400
+                        )
                     returned_tool["allowed_callers"] = _allowed_callers_function
 
         ## check if input_examples is set in the tool
@@ -1964,7 +2153,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 # Namespace is a grouping container (e.g. codex's multi_agent_v1).
                 # Extract its nested tools and map them individually.
                 for nested in tool.get("tools") or []:
-                    if "input_schema" in nested:
+                    if "input_schema" in nested or _reaches_anthropic_as_sent(nested):
                         # Already in Anthropic format.
                         anthropic_tools.append(nested)
                     elif "function" not in nested and "name" in nested:
@@ -1988,7 +2177,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                             anthropic_tools.append(nested_tool)
                         if nested_mcp is not None:
                             mcp_servers.append(nested_mcp)
-            elif "input_schema" in tool:  # assume in anthropic format
+            elif "input_schema" in tool or _reaches_anthropic_as_sent(tool):
                 anthropic_tools.append(tool)
             else:  # assume openai tool call
                 new_tool, mcp_server_tool = self._map_tool_helper(tool)
@@ -2531,7 +2720,16 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 optional_params["max_tokens"] = value if isinstance(value, int) else max(1, int(round(value)))
             elif param == "tools":
                 anthropic_tools, mcp_servers = self._map_tools(
-                    list(self._tools_with_openai_tool_search_mapped(tools=value, model=model, drop_params=drop_params))
+                    list(
+                        tools_anthropic_can_express(
+                            tools=self._tools_with_openai_tool_search_mapped(
+                                tools=value, model=model, drop_params=drop_params
+                            ),
+                            model=model,
+                            route=self._resolved_provider,
+                            drop_params=drop_params,
+                        )
+                    )
                 )
                 optional_params = self._add_tools_to_optional_params(
                     optional_params=optional_params, tools=anthropic_tools
@@ -3897,9 +4095,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 if not isinstance(args, Mapping):
                     continue
                 call_id = tc.get("id")
-                command: object = args.get("command", "")
                 if isinstance(call_id, str):
-                    code_by_id[call_id] = command if isinstance(command, str) else ""
+                    code_by_id[call_id] = claude_code_execution_code(args)
             except Exception:
                 pass
         return code_by_id
@@ -3912,7 +4109,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
     ) -> list[OutputCodeInterpreterCall]:
         code_interpreter_results: Final[list[OutputCodeInterpreterCall]] = []
         for tr in tool_results:
-            if tr.get("type") != "bash_code_execution_tool_result":
+            if tr.get("type") not in CLAUDE_CODE_EXECUTION_RESULT_TYPES:
                 continue
             call_id = tr.get("tool_use_id", "")
             content = tr.get("content", {})
@@ -3998,6 +4195,11 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             code_by_id: Final = self._build_code_by_id_map(tool_calls)
             code_interpreter_results = self._build_code_interpreter_results(tool_results, code_by_id, container_id)
             provider_specific_fields["code_interpreter_results"] = code_interpreter_results
+            step_positions: Final = server_tool_use_positions(completion_response)
+            if step_positions and (thinking_blocks or _runs_claude_code(completion_response)):
+                provider_specific_fields["server_tool_use_positions"] = {
+                    step_id: list(position) for step_id, position in step_positions.items()
+                }
 
         if container is not None:
             provider_specific_fields["container"] = container

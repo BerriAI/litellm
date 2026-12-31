@@ -54,6 +54,7 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
 from litellm.types.llms.anthropic import (
+    CLAUDE_CODE_EXECUTION_TOOL_NAMES,
     ContentBlockDelta,
     ContentBlockStart,
     ContentBlockStop,
@@ -68,10 +69,12 @@ from litellm.types.llms.openai import (
     ChatCompletionToolCallFunctionChunk,
 )
 from litellm.types.responses.main import (
+    CLAUDE_CODE_EXECUTION_RESULT_TYPES,
     HOSTED_WEB_TOOL_NAMES,
     OutputCodeInterpreterCall,
     build_code_interpreter_log_outputs,
     build_web_search_call,
+    claude_code_execution_code,
 )
 from litellm.types.utils import (
     Delta,
@@ -106,6 +109,7 @@ from .transformation import (
     JsonModeRequest,
     anthropic_thinking_lacks_replayed_blocks,
     forwarded_strict_tool_names,
+    openai_tool_call_chunk,
     with_extra_body_fields,
 )
 
@@ -1216,7 +1220,9 @@ class ModelResponseIterator:
         self.tool_results: list[dict[str, object]] = []
         self._current_server_tool_id: str | None = None
         self._current_server_tool_name: str = ""
+        self._ran_claude_code: bool = False
         self._server_tool_calls: tuple[_StreamedServerToolCall, ...] = ()
+        self._server_tool_use_positions: Mapping[str, tuple[int, int]] = MappingProxyType({})
         self._container_id: object = None
 
     @property
@@ -1461,13 +1467,12 @@ class ModelResponseIterator:
         """
         results: Final[list[OutputCodeInterpreterCall]] = []
         for tr in self.tool_results:
-            if tr.get("type") != "bash_code_execution_tool_result":
+            if tr.get("type") not in CLAUDE_CODE_EXECUTION_RESULT_TYPES:
                 continue
             call_id = tr.get("tool_use_id", "")
             content = tr.get("content", {})
             log_outputs = build_code_interpreter_log_outputs(content)
-            tool_input = self._server_tool_inputs.get(call_id, {})
-            code = tool_input.get("command", "") if is_str_keyed_dict(tool_input) else ""
+            code = claude_code_execution_code(self._server_tool_inputs.get(call_id, {}))
             results.append(
                 OutputCodeInterpreterCall.model_validate(
                     {
@@ -1538,14 +1543,12 @@ class ModelResponseIterator:
                     # Using str(input) here would prepend '{}' causing invalid JSON accumulation.
                     if content_block_start["content_block"]["type"] == "tool_use":
                         self.tool_index += 1
-                        tool_use = ChatCompletionToolCallChunk(
-                            id=content_block_start["content_block"]["id"],
-                            type="function",
-                            function=ChatCompletionToolCallFunctionChunk(
-                                name=_stream_tool_name,
-                                arguments="",
-                            ),
+                        tool_use = openai_tool_call_chunk(
+                            tool_id=content_block_start["content_block"]["id"],
+                            name=_stream_tool_name,
+                            arguments="",
                             index=self.tool_index,
+                            content_block=content_block_start["content_block"],
                         )
                     # Track server tool use inputs for code_interpreter_results.
                     # The initial input in content_block_start is typically {}
@@ -1667,6 +1670,18 @@ class ModelResponseIterator:
                             ),
                         )
                         provider_specific_fields["server_tool_calls"] = list(self._server_tool_calls)
+                        self._server_tool_use_positions = MappingProxyType(
+                            {
+                                **self._server_tool_use_positions,
+                                self._current_server_tool_id: (
+                                    self._streamed_text_length,
+                                    self.thinking_block_index + 1,
+                                ),
+                            }
+                        )
+                        self._ran_claude_code = (
+                            self._ran_claude_code or self._current_server_tool_name in CLAUDE_CODE_EXECUTION_TOOL_NAMES
+                        )
                         self._current_server_tool_id = None
                 if self.is_response_format_tool:
                     text = self._flush_response_format_buffer()
@@ -1684,6 +1699,10 @@ class ModelResponseIterator:
                 text = self._release_answer_close() + self._drain_split_answer_blocks() + self._release_held_prose()
                 provider_specific_fields.update(self._released_text_offsets())
                 self._released_offsets_sent = True
+                if self._server_tool_use_positions and (self.thinking_block_index >= 0 or self._ran_claude_code):
+                    provider_specific_fields["server_tool_use_positions"] = {
+                        step_id: list(position) for step_id, position in self._server_tool_use_positions.items()
+                    }
                 if container:
                     provider_specific_fields["container"] = container
                     # Store container_id and re-emit code_interpreter_results

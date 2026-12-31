@@ -47,6 +47,7 @@ from litellm.cost.shared.response_usage import served_service_tier
 from litellm.exceptions import (
     MidStreamFallbackError,
     MissingResponsesMessageRoleError,
+    ModifyResponseException,
     RateLimitError,
 )
 from litellm.litellm_core_utils.asyncify import run_async_function
@@ -258,7 +259,7 @@ def _load_json_value(payload: str | bytes) -> object:
     return _DECODED_JSON.validate_python(json.loads(payload))
 
 
-def _model_id_from_metadata(litellm_metadata: Mapping[str, object] | None) -> str | None:
+def model_id_from_metadata(litellm_metadata: Mapping[str, object] | None) -> str | None:
     model_info: Final = litellm_metadata.get("model_info") if litellm_metadata else None
     model_id: Final = model_info.get("id") if _is_json_object(model_info) else None
     return model_id if isinstance(model_id, str) else None
@@ -561,7 +562,7 @@ class BaseResponsesAPIStreamingIterator:
             optional_params=_typed_gets_litellm_params(self.logging_obj.model_call_details.get)("litellm_params", {}),
         )
         self._hidden_params: dict[str, object] = {
-            "model_id": _model_id_from_metadata(litellm_metadata),
+            "model_id": model_id_from_metadata(litellm_metadata),
             "api_base": _api_base,
             "custom_llm_provider": custom_llm_provider,
         }
@@ -654,7 +655,7 @@ class BaseResponsesAPIStreamingIterator:
                 self._record_generated_output(openai_responses_api_chunk)
                 if _event_type in _CLIENT_RUN_TOOL_ARGUMENTS_DELTA_EVENTS:
                     self._started_tool_call = True
-                _stream_model_id: Final = _model_id_from_metadata(self.litellm_metadata)
+                _stream_model_id: Final = model_id_from_metadata(self.litellm_metadata)
                 if _event_type in (
                     ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED,
                     ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
@@ -3044,7 +3045,7 @@ def _as_the_client_sent(failure: Exception, client_input: object) -> Exception:
 
 
 def _turn_failure_frame(failure: Exception) -> str:
-    status: Final = error_status_code(failure, 500)
+    status: Final = 400 if isinstance(failure, ModifyResponseException) else error_status_code(failure, 500)
     return responses_ws_error_frame(
         status, responses_ws_error_type(status), str(failure), openai_fields=_openai_error_fields(failure)
     )
@@ -3150,13 +3151,16 @@ class GuardedResponsesWsFrame:
     may rewrite ``input`` and ``instructions``), the guardrail records that bill against this turn only, the
     Presidio ``pii_tokens`` the walk masked with, which the handler needs to unmask the provider's reply, how
     to bill the turn as its own failed request when the deployment then refuses it, and each managed file the
-    frame names that the key may read, mapped to its provider file id per deployment as on HTTP."""
+    frame names that the key may read, mapped to its provider file id per deployment as on HTTP, and the guardrail
+    run markers, policy pipelines, and applied guardrails of the frame's walk, which the turn's deployment-level
+    guardrail hooks and its spend row read, as an HTTP request carries them."""
 
     frame: str
     guardrail_information: tuple[Mapping[str, object], ...] = ()
     pii_tokens: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     bill_refusal: Callable[[Exception], Awaitable[None]] | None = None
     model_file_id_mapping: Mapping[str, Mapping[str, str]] = field(default_factory=lambda: MappingProxyType({}))
+    guardrail_state: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))
 
 
 ResponsesWsFrameGuard: TypeAlias = Callable[[str], Awaitable[GuardedResponsesWsFrame]]
@@ -4947,6 +4951,12 @@ class ManagedResponsesWebSocketHandler:
             call_kwargs["litellm_metadata"] = self._metadata_with_turn_guardrails(
                 call_kwargs.get("litellm_metadata"), guarded.guardrail_information
             )
+        if guarded.guardrail_state:
+            existing_metadata: Final = call_kwargs.get("litellm_metadata")
+            call_kwargs["litellm_metadata"] = {
+                **(existing_metadata if _is_json_object(existing_metadata) else {}),
+                **guarded.guardrail_state,
+            }
         self._update_proxy_request(call_kwargs, requested_model or self.model_group or model)
         call_kwargs.update(
             {key: value for key, value in self.extra_kwargs.items() if key != "drop_params" or key not in call_kwargs}

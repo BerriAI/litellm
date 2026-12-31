@@ -7,7 +7,7 @@ import copy
 import json
 import logging
 import re
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from itertools import chain
 from types import SimpleNamespace
 from typing import Final, Literal
@@ -2612,6 +2612,185 @@ class TestToolPermissionGuardrailContainerUploads:
         request: Final = self._request(tools=tools)
 
         assert await self._deployment_call(guardrail, request) == request
+
+    def _code_interpreter_request(self, model: str, *other_tools: dict[str, object]) -> dict[str, object]:
+        return {
+            "model": model,
+            "input": "Add up 1 through 100 with python.",
+            "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}, *other_tools],
+        }
+
+    def _code_guardrail(self, tool_name: str, on_disallowed_action: Literal["block", "rewrite"]) -> ToolPermissionGuardrail:
+        return ToolPermissionGuardrail(
+            guardrail_name="container-uploads",
+            rules=[{"id": "deny_code", "tool_name": tool_name, "decision": "deny"}],
+            default_action="allow",
+            on_disallowed_action=on_disallowed_action,
+            event_hook=GuardrailEventHooks.pre_call,
+            default_on=True,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "tool_name", [r"^code_execution$", r"^bash_code_execution$", r"^text_editor_code_execution$"]
+    )
+    @pytest.mark.parametrize("model", ["anthropic/claude-opus-5-6", "vertex_ai/claude-opus-5-6"])
+    @pytest.mark.parametrize("call_type", [CallTypes.aresponses, CallTypes.responses])
+    async def test_block_mode_rejects_a_code_interpreter_tool_that_runs_as_denied_claude_code_execution(
+        self, tool_name: str, model: str, call_type: CallTypes
+    ) -> None:
+        with pytest.raises(HTTPException) as excinfo:
+            await self._deployment_call(
+                self._code_guardrail(tool_name, "block"), self._code_interpreter_request(model), call_type
+            )
+
+        assert excinfo.value.status_code == 400
+        assert "'deny_code'" in excinfo.value.detail["detection_message"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "tool_name", [r"^code_execution$", r"^bash_code_execution$", r"^text_editor_code_execution$"]
+    )
+    @pytest.mark.parametrize("call_type", [CallTypes.aresponses, CallTypes.responses])
+    async def test_rewrite_mode_sends_claude_the_request_without_a_code_interpreter_tool_it_denies(
+        self, tool_name: str, call_type: CallTypes
+    ) -> None:
+        weather: Final = {"type": "function", "name": "get_weather", "parameters": {"type": "object"}}
+        request: Final = {
+            **self._code_interpreter_request("anthropic/claude-opus-5-6", weather),
+            "tool_choice": {"type": "code_interpreter"},
+        }
+
+        sent: Final = await self._deployment_call(self._code_guardrail(tool_name, "rewrite"), request, call_type)
+
+        assert sent is not None
+        assert sent["tools"] == [weather]
+        assert sent["tool_choice"] != {"type": "code_interpreter"}
+
+    def _computer_use_request(self, model: str, *other_tools: dict[str, object]) -> dict[str, object]:
+        return {
+            "model": model,
+            "input": "Open the settings page.",
+            "tools": [
+                {"type": "computer_use_preview", "display_width": 1280, "display_height": 800, "environment": "linux"},
+                *other_tools,
+            ],
+        }
+
+    def _rule_guardrail(
+        self, rule: dict[str, str], on_disallowed_action: Literal["block", "rewrite"]
+    ) -> ToolPermissionGuardrail:
+        return ToolPermissionGuardrail(
+            guardrail_name="container-uploads",
+            rules=[{"id": "deny_computer", "decision": "deny", **rule}],
+            default_action="allow",
+            on_disallowed_action=on_disallowed_action,
+            event_hook=GuardrailEventHooks.pre_call,
+            default_on=True,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("model", "rule"),
+        [
+            ("anthropic/claude-opus-5-6", {"tool_type": r"^computer_toolset_.*$"}),
+            ("anthropic/claude-opus-5-6", {"tool_name": r"^computer$"}),
+            ("anthropic/claude-sonnet-4-6", {"tool_type": r"^computer_2\d+$"}),
+            ("anthropic/claude-sonnet-4-6", {"tool_name": r"^computer$"}),
+            ("anthropic/responses/claude-sonnet-4-6", {"tool_type": r"^computer_2\d+$"}),
+        ],
+        ids=["toolset-type", "toolset-name", "native-type", "native-name", "native-type-responses-route"],
+    )
+    @pytest.mark.parametrize("call_type", [CallTypes.aresponses, CallTypes.responses])
+    async def test_block_mode_rejects_computer_use_preview_by_the_rule_on_the_computer_tool_claude_gets(
+        self, model: str, rule: dict[str, str], call_type: CallTypes
+    ) -> None:
+        with pytest.raises(HTTPException) as excinfo:
+            await self._deployment_call(
+                self._rule_guardrail(rule, "block"), self._computer_use_request(model), call_type
+            )
+
+        assert excinfo.value.status_code == 400
+        assert "'deny_computer'" in excinfo.value.detail["detection_message"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", ["anthropic/claude-sonnet-4-6", "anthropic/responses/claude-sonnet-4-6"])
+    async def test_a_rule_on_the_toolset_type_lets_through_the_native_computer_tool_claude_4_gets(
+        self, model: str
+    ) -> None:
+        request: Final = self._computer_use_request(model)
+
+        sent: Final = await self._deployment_call(
+            self._rule_guardrail({"tool_type": r"^computer_toolset_.*$"}, "block"), request, CallTypes.aresponses
+        )
+
+        assert sent == request
+
+    @pytest.mark.asyncio
+    async def test_rewrite_mode_removes_only_the_denied_hosted_tool_when_claude_gets_both(self) -> None:
+        code_interpreter: Final = {"type": "code_interpreter", "container": {"type": "auto"}}
+        request: Final = self._computer_use_request("anthropic/claude-opus-5-6", code_interpreter)
+
+        sent: Final = await self._deployment_call(
+            self._rule_guardrail({"tool_name": r"^computer$"}, "rewrite"), request, CallTypes.aresponses
+        )
+
+        assert sent is not None
+        assert sent["tools"] == [code_interpreter]
+
+    @pytest.mark.asyncio
+    async def test_rewrite_mode_removes_both_hosted_tools_when_rules_deny_both(self) -> None:
+        guardrail: Final = ToolPermissionGuardrail(
+            guardrail_name="container-uploads",
+            rules=[
+                {"id": "deny_computer", "tool_name": r"^computer$", "decision": "deny"},
+                {"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"},
+            ],
+            default_action="allow",
+            on_disallowed_action="rewrite",
+            event_hook=GuardrailEventHooks.pre_call,
+            default_on=True,
+        )
+        weather: Final = {"type": "function", "name": "get_weather", "parameters": {"type": "object"}}
+        request: Final = self._computer_use_request(
+            "anthropic/claude-opus-5-6", {"type": "code_interpreter", "container": {"type": "auto"}}, weather
+        )
+
+        sent: Final = await self._deployment_call(guardrail, request, CallTypes.aresponses)
+
+        assert sent is not None
+        assert sent["tools"] == [weather]
+
+    @pytest.mark.asyncio
+    async def test_computer_use_preview_stays_openais_own_tool_under_a_rule_on_claudes_computer_tool(self) -> None:
+        request: Final = self._computer_use_request("openai/gpt-6.3-astra")
+
+        sent: Final = await self._deployment_call(
+            self._rule_guardrail({"tool_name": r"^computer$"}, "block"), request, CallTypes.aresponses
+        )
+
+        assert sent == request
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("rules", "model"),
+        [
+            ([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], "openai/gpt-6.3-astra"),
+            ([{"id": "deny_weather", "tool_name": r"^get_weather$", "decision": "deny"}], "anthropic/claude-opus-5-6"),
+            (
+                [{"id": "allow_code_execution", "tool_name": r"^code_execution$", "decision": "allow"}],
+                "anthropic/claude-opus-5-6",
+            ),
+        ],
+        ids=["code_interpreter_stays_openais_own_tool", "rule_on_another_tool", "code_execution_allowed"],
+    )
+    async def test_lets_a_code_interpreter_tool_through_when_claude_code_execution_is_not_denied_or_not_reached(
+        self, rules: list[dict[str, str]], model: str
+    ) -> None:
+        guardrail: Final = self._guardrail(rules, default_action="allow")
+        request: Final = self._code_interpreter_request(model)
+
+        assert await self._deployment_call(guardrail, request, CallTypes.aresponses) == request
 
 
 class TestToolPermissionGuardrailAnthropicMessages:
@@ -7501,3 +7680,144 @@ async def test_a_deferred_top_level_tool_is_judged_by_its_own_name_not_as_a_name
     message: Final = response.choices[0].message
     assert message.tool_calls in (None, [])
     assert "Tool 'read'" in (message.content or "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", ["completion", "anthropic_messages"])
+async def test_a_rule_naming_a_claude_toolset_by_type_keeps_allowing_it_under_default_deny(call_type: str) -> None:
+    guardrail: Final = ToolPermissionGuardrail(
+        guardrail_name="toolset-by-type",
+        rules=[{"id": "allow_computer_toolset", "tool_name": r"computer_toolset_.*", "decision": "allow"}],
+        default_action="deny",
+        on_disallowed_action="block",
+    )
+    data: Final = {
+        "model": "claude-sonnet-5-5",
+        "messages": [{"role": "user", "content": "Take a screenshot."}],
+        "tools": [{"type": "computer_toolset_20260801"}],
+    }
+
+    with patch.object(guardrail, "should_run_guardrail", return_value=True):
+        result: Final = await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            cache=DualCache(default_in_memory_ttl=1),
+            data=data,
+            call_type=call_type,
+        )
+
+    assert result is not None
+    assert result.get("tools") == [{"type": "computer_toolset_20260801"}]
+
+
+def _returns_a_computer_toolset_click() -> ModelResponse:
+    return ModelResponse(
+        choices=[
+            Choices(
+                finish_reason="tool_calls",
+                message={
+                    "tool_calls": [
+                        {
+                            "id": "toolu_click",
+                            "type": "function",
+                            "function": Function(name="left_click", arguments='{"coordinate": [10, 20]}'),
+                            "provider_specific_fields": {"toolset_name": "computer"},
+                        }
+                    ]
+                },
+            )
+        ]
+    )
+
+
+_TOOLSET_REQUEST: Final = {
+    "model": "claude-sonnet-5-5",
+    "messages": [{"role": "user", "content": "Click the search box."}],
+    "tools": [{"type": "computer_toolset_20260801"}],
+}
+
+
+def _anthropic_computer_toolset_click() -> dict[str, object]:
+    return {
+        "id": "msg_click",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-5-5",
+        "content": [
+            {
+                "type": "tool_use",
+                "id": "toolu_click",
+                "name": "left_click",
+                "input": {"coordinate": [10, 20]},
+                "toolset_name": "computer",
+            }
+        ],
+        "stop_reason": "tool_use",
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rule",
+    [
+        [{"id": "deny_computer_toolset", "tool_name": r"computer_toolset_.*", "decision": "deny"}],
+        [{"id": "deny_computer_toolset", "tool_type": r"computer_toolset_.*", "decision": "deny"}],
+        [
+            {"id": "deny_computer_toolset", "tool_name": r"computer_toolset_.*", "decision": "deny"},
+            {"id": "allow_everything", "tool_name": r".*", "decision": "allow"},
+        ],
+    ],
+    ids=["by_name", "by_type", "before_a_catch_all_allow"],
+)
+@pytest.mark.parametrize(
+    "response",
+    [_returns_a_computer_toolset_click, _anthropic_computer_toolset_click],
+    ids=["chat_completions", "anthropic_messages"],
+)
+async def test_a_deny_rule_naming_a_claude_toolset_by_type_stops_its_calls_after_the_call(
+    rule: list[dict[str, str]], response: Callable[[], object]
+) -> None:
+    guardrail: Final = ToolPermissionGuardrail(
+        guardrail_name="toolset-deny", rules=rule, default_action="allow", on_disallowed_action="block"
+    )
+
+    with patch.object(guardrail, "should_run_guardrail", return_value=True):
+        with pytest.raises(GuardrailRaisedException, match="computer_toolset_20260801"):
+            await guardrail.async_post_call_success_hook(
+                data={**_TOOLSET_REQUEST, "guardrails": ["toolset-deny"]},
+                user_api_key_dict=UserAPIKeyAuth(),
+                response=response(),
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rules,default_action",
+    [
+        ([{"id": "allow_click", "tool_name": r"^left_click$", "decision": "allow"}], "deny"),
+        (
+            [
+                {"id": "allow_click", "tool_name": r"^left_click$", "decision": "allow"},
+                {"id": "deny_everything_else", "tool_name": r".*", "decision": "deny"},
+            ],
+            "allow",
+        ),
+    ],
+    ids=["default_deny", "catch_all_deny_after_it"],
+)
+async def test_a_toolset_call_allowed_by_its_own_name_stays_allowed_after_the_call(
+    rules: list[dict[str, str]], default_action: Literal["allow", "deny"]
+) -> None:
+    guardrail: Final = ToolPermissionGuardrail(
+        guardrail_name="toolset-member", rules=rules, default_action=default_action, on_disallowed_action="block"
+    )
+    response: Final = _returns_a_computer_toolset_click()
+
+    with patch.object(guardrail, "should_run_guardrail", return_value=True):
+        await guardrail.async_post_call_success_hook(
+            data={**_TOOLSET_REQUEST, "guardrails": ["toolset-member"]},
+            user_api_key_dict=UserAPIKeyAuth(),
+            response=response,
+        )
+
+    assert [call.function.name for call in response.choices[0].message.tool_calls or ()] == ["left_click"]

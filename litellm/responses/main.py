@@ -1168,7 +1168,7 @@ def _api_base_kwarg(kwargs: Mapping[str, object]) -> str | None:
     return api_base if isinstance(api_base, str) else None
 
 
-def _dispatched_model_name(model: str, custom_llm_provider: str) -> str:
+def dispatched_model_name(model: str, custom_llm_provider: str | None) -> str:
     from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 
     provider_model, _ = resolve_model_and_provider_for_metadata(model=model, custom_llm_provider=custom_llm_provider)
@@ -1197,7 +1197,7 @@ def will_bridge_to_chat_completions(
         return True
     return _bridges_to_chat_completions(
         _resolve_responses_api_provider_config(
-            _dispatched_model_name(normalized_model[0], custom_llm_provider),
+            dispatched_model_name(normalized_model[0], custom_llm_provider),
             custom_llm_provider,
             model_info,
             api_base,
@@ -1226,7 +1226,7 @@ def native_responses_dispatch(
     model: str, custom_llm_provider: str, model_info: object, api_base: str | None
 ) -> NativeResponsesDispatch | None:
     normalized_model, use_chat_completions_api = _normalize_openai_chat_completions_responses_model(model)
-    dispatched_model: Final = _dispatched_model_name(normalized_model, custom_llm_provider)
+    dispatched_model: Final = dispatched_model_name(normalized_model, custom_llm_provider)
     provider_config: Final = _resolve_responses_api_provider_config(
         dispatched_model, custom_llm_provider, model_info, api_base
     )

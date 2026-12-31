@@ -297,6 +297,7 @@ class AnthropicMessagesToolUseParam(TypedDict, total=False):
     input: ReadOnly[object]
     cache_control: dict | ChatCompletionCachedContent | None
     caller: ReadOnly[NotRequired[ToolCaller]]
+    toolset_name: ReadOnly[str]
 
 
 class CompactionBlock(TypedDict, total=False):
@@ -443,6 +444,7 @@ class AnthropicMessagesToolResultParam(TypedDict, total=False):
         ]
     )
     cache_control: dict | ChatCompletionCachedContent | None
+    toolset_name: ReadOnly[str]
 
 
 AnthropicMessagesUserMessageValues = (
@@ -909,6 +911,7 @@ class AnthropicThinkingParam(TypedDict, total=False):
     block_binding: ReadOnly[AnthropicThinkingBlockBinding]
 
 
+ANTHROPIC_CLIENT_TOOLSET_PREFIXES: Final = ("computer_toolset_", "browser_toolset_")
 FIRST_PARTY_ANTHROPIC_API_PROVIDERS: Final = frozenset({"anthropic", "anthropic_google_cloud"})
 
 LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS: Final = FIRST_PARTY_ANTHROPIC_API_PROVIDERS | {"azure_ai", "vertex_ai"}
@@ -962,6 +965,7 @@ ANTHROPIC_TOOL_SEARCH_TOOL_TYPES: Final = frozenset(
 )
 ANTHROPIC_TOOL_SEARCH_TOOL_NAMES: Final = frozenset({"tool_search_tool_regex", "tool_search_tool_bm25"})
 ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX: Final = "srvtoolu_"
+CLAUDE_CODE_EXECUTION_TOOL_NAMES: Final = frozenset({"bash_code_execution", "text_editor_code_execution"})
 ANTHROPIC_TOOL_SEARCH_RESULT_CONTENT_TYPE: Final = "tool_search_tool_search_result"
 
 
