@@ -1779,13 +1779,23 @@ def _record_provider(model_call_details: Mapping[str, object], record: Mapping[s
     return inferred_provider(model) if isinstance(model, str) else None
 
 
+def _bills_nothing_for_a_stream_closed_before_output(provider: str | None, model: object) -> bool:
+    """OpenAI and Bedrock's own runtime bill nothing for a stream closed before its first output, while
+    Anthropic's API bills the prompt and the tokens generated so far, Claude Platform on AWS included."""
+    if provider not in _PROVIDERS_UNBILLED_FOR_A_STREAM_CLOSED_BEFORE_OUTPUT:
+        return False
+    if provider != "bedrock" or not isinstance(model, str):
+        return True
+    from litellm.llms.bedrock.common_utils import BedrockModelInfo
+
+    return BedrockModelInfo.get_bedrock_route(model) != "claude_platform"
+
+
 def _record_is_billed_timeout(record: Mapping[str, object], provider: str | None) -> bool:
-    """A ``stream_ttft_timeout`` expiry is the router closing a stream before its first output, which
-    OpenAI and Bedrock bill nothing for while Anthropic bills the prompt and the tokens generated so far."""
     if record.get("exception_type") != litellm.Timeout.__name__:
         return False
     if record.get("stream_ttft_expired") is True:
-        return provider not in _PROVIDERS_UNBILLED_FOR_A_STREAM_CLOSED_BEFORE_OUTPUT
+        return not _bills_nothing_for_a_stream_closed_before_output(provider, record.get("model"))
     return record.get("exception_cause_type") not in _TIMEOUT_CAUSES_THAT_NEVER_REACHED_THE_PROVIDER
 
 

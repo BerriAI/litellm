@@ -4625,16 +4625,27 @@ def test_an_earlier_timeout_is_billed_unless_it_never_reached_the_provider(
 
 
 @pytest.mark.parametrize(
-    ("provider", "expected_attempts"),
+    ("provider", "deployment_model", "expected_attempts"),
     (
-        pytest.param("openai", 0, id="openai-does-not-bill-a-stream-closed-before-output"),
-        pytest.param("bedrock", 0, id="bedrock-does-not-bill-a-stream-closed-before-output"),
-        pytest.param("anthropic", 1, id="anthropic-bills-a-stream-closed-before-output"),
-        pytest.param("vertex_ai", 1, id="an-unmeasured-provider-keeps-the-charge"),
+        pytest.param("openai", "openai/gpt-6.2-sol", 0, id="openai-does-not-bill-a-stream-closed-before-output"),
+        pytest.param(
+            "bedrock",
+            "bedrock/global.anthropic.claude-opus-5-6",
+            0,
+            id="bedrock-does-not-bill-a-stream-closed-before-output",
+        ),
+        pytest.param(
+            "bedrock",
+            "bedrock/claude_platform/claude-opus-5-6",
+            1,
+            id="claude-platform-on-aws-bills-it-like-anthropic",
+        ),
+        pytest.param("anthropic", "anthropic/claude-opus-5-6", 1, id="anthropic-bills-a-stream-closed-before-output"),
+        pytest.param("vertex_ai", "vertex_ai/claude-opus-5-6", 1, id="an-unmeasured-provider-keeps-the-charge"),
     ),
 )
 def test_an_earlier_stream_ttft_timeout_expiry_is_billed_only_where_the_provider_bills_it(
-    monkeypatch, provider: str, expected_attempts: int
+    monkeypatch, provider: str, deployment_model: str, expected_attempts: int
 ) -> None:
     from litellm.exceptions import MidStreamFallbackError
     from litellm.proxy.utils import _billed_earlier_attempts
@@ -4652,7 +4663,7 @@ def test_an_earlier_stream_ttft_timeout_expiry_is_billed_only_where_the_provider
     expiry.stream_ttft_expired = True  # pyright: ignore[reportAttributeAccessIssue]  # the router's own expiry marker
     retry_kwargs: dict[str, object] = {
         "model": "primary",
-        "metadata": {"model_info": {"id": deployment_id}, "attempted_retries": 0},
+        "metadata": {"model_info": {"id": deployment_id}, "attempted_retries": 0, "deployment": deployment_model},
     }
     log_retry_into(
         retry_kwargs,
