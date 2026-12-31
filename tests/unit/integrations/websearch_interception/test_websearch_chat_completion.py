@@ -5,8 +5,10 @@ Tests the end-to-end flow of websearch_interception callback with
 litellm.acompletion() for transparent server-side web search execution.
 """
 
+import asyncio
 import datetime
 import json
+import threading
 from collections.abc import Mapping
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -17,18 +19,20 @@ import respx
 
 import litellm
 from litellm.caching.dual_cache import DualCache
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.websearch_interception.handler import (
     WebSearchInterceptionLogger,
 )
 from litellm.integrations.websearch_interception.tools import get_litellm_web_search_tool_openai
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.tool_permission import ToolPermissionGuardrail
 from litellm.router_api import RouterSettings
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import CallTypes, LlmProviders, ModelResponse
 
-from .conftest import FINAL_ANSWER, offered_tool_names, request_bodies
+from .conftest import FINAL_ANSWER, OPENAI_CHAT_URL, offered_tool_names, request_bodies
 
 
 @pytest.fixture
@@ -1239,3 +1243,78 @@ async def test_bedrock_routes_that_search_on_their_own_keep_web_search_options(m
     )
 
     assert converted is None
+
+class _SuccessRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.litellm_params_by_call_type: Final[dict[object, Mapping[str, object]]] = {}  # mutable-ok: collects logged calls
+        self.completion_logged: Final = threading.Event()
+
+    async def async_log_success_event(
+        self,
+        kwargs: dict[str, object],  # mutable-ok: CustomLogger signature
+        response_obj: object,
+        start_time: datetime.datetime,
+        end_time: datetime.datetime,
+    ) -> None:
+        params: Final = kwargs.get("litellm_params")
+        if isinstance(params, Mapping):
+            self.litellm_params_by_call_type[kwargs.get("call_type")] = params
+        if kwargs.get("call_type") == "acompletion":
+            self.completion_logged.set()
+
+
+@pytest.mark.asyncio
+async def test_the_chat_follow_up_logs_under_its_own_record_id_beside_the_request(
+    perplexity_search: respx.Route,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The follow-up logs as its own record, so it keeps the request's trace and identity but none of the log
+    record ids or names the request was sent with, in either metadata bucket or in a Langfuse request header."""
+    monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post(OPENAI_CHAT_URL).respond(
+        json={
+            "id": "followup",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "gpt-4o",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": FINAL_ANSWER}, "finish_reason": "stop"}],
+        }
+    )
+    recorder: Final = _SuccessRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+
+    await WebSearchInterceptionLogger(enabled_providers=[LlmProviders.OPENAI])._execute_chat_completion_agentic_loop(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "What is Bitcoin price?"}],
+        tool_calls=[{"id": "call_1", "name": "litellm_web_search", "input": {"query": "bitcoin price"}}],
+        optional_params={"tools": [{"type": "function", "function": {"name": "litellm_web_search"}}]},
+        logging_obj=None,
+        stream=False,
+        kwargs={
+            "metadata": {
+                "generation_id": "gen-1",
+                "generation_name": "caller-generation",
+                "trace_id": "trace-1",
+                "user_api_key_team_id": "team-a",
+            },
+            "proxy_server_request": {
+                "headers": {"langfuse_generation_id": "gen-header", "langfuse_trace_id": "trace-header"}
+            },
+        },
+    )
+    await GLOBAL_LOGGING_WORKER.flush()
+    assert await asyncio.to_thread(recorder.completion_logged.wait, 30)
+
+    assert perplexity_search.call_count == 1
+    followup: Final = recorder.litellm_params_by_call_type["acompletion"]
+    followup_metadata: Final = followup["metadata"]
+    assert isinstance(followup_metadata, Mapping)
+    assert {key: followup_metadata.get(key) for key in ("generation_id", "generation_name", "trace_id")} == {
+        "generation_id": None,
+        "generation_name": None,
+        "trace_id": "trace-1",
+    }
+    assert followup["proxy_server_request"] == {"headers": {"langfuse_trace_id": "trace-header"}}

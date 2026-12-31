@@ -594,10 +594,13 @@ async def test_a_chunk_whose_choices_cannot_be_iterated_is_logged_and_passed_thr
 
 
 @pytest.mark.asyncio
-async def test_the_search_receives_the_requests_own_metadata_object(registry_with: RegisterStores) -> None:
+async def test_the_search_logs_under_its_own_record_id_beside_the_request(registry_with: RegisterStores) -> None:
+    """The search and the query embedding it runs log as their own records, so they keep the request's identity and
+    trace but never the log record ids the request was sent with."""
     registry_with("vs-router")
     router = RecordingRouter()
-    metadata = {"user_api_key_team_id": "team-a"}
+    kept = {"user_api_key_team_id": "team-a", "trace_id": "trace-1", "parent_run_id": "parent-1"}
+    metadata = {**kept, "generation_id": "gen-1", "run_id": "run-1", "dotted_order": "20261224T000000000000Zrun-1"}
 
     await _run_hook(
         VectorStorePreCallHook(proxy_runtime=FakeProxyRuntime(router=router)),
@@ -605,7 +608,8 @@ async def test_the_search_receives_the_requests_own_metadata_object(registry_wit
         FakeLoggingObj(metadata),
     )
 
-    assert [call["metadata"] is metadata for call in router.calls] == [True]
+    assert [call["metadata"] for call in router.calls] == [kept]
+    assert metadata["generation_id"] == "gen-1"
 
 
 @pytest.mark.asyncio
