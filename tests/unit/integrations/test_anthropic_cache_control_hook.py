@@ -19,14 +19,15 @@ from pydantic import BaseModel, ConfigDict
 import litellm
 from litellm import Router
 from litellm._logging import verbose_logger
-from litellm.integrations.custom_secret_manager import CustomSecretManager
 from litellm.integrations.anthropic_cache_control_hook import (
     CARRY_UNMATCHED_MESSAGE_POINTS,
     EXTERNAL_BREAKPOINTS_STAMP,
     AnthropicCacheControlHook,
     configured_injection_points,
+    deployment_prompt_cache_breakpoint_support,
     supports_openai_prompt_cache_breakpoint,
 )
+from litellm.integrations.custom_secret_manager import CustomSecretManager
 from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.litellm_core_utils.prompt_templates.factory import (
     _convert_to_bedrock_tool_call_invoke,
@@ -3696,6 +3697,16 @@ class TestOpenAIPromptCacheBreakpoint:
             ("gpt-5-06", False),
             ("gpt-5-2026-03-01", False),
             ("gpt-4-1106-preview", False),
+            ("o3", False),
+            ("claude-sonnet-4-5", False),
+        ],
+    )
+    def test_model_support_truth_table(self, model, expected):
+        assert supports_openai_prompt_cache_breakpoint(model) is expected
+
+    @pytest.mark.parametrize(
+        "deployment,expected",
+        [
             ("gpt-35-turbo", False),
             ("gpt-35-turbo-16k", False),
             ("gpt-41-mini", False),
@@ -3704,16 +3715,17 @@ class TestOpenAIPromptCacheBreakpoint:
             ("gpt-55", False),
             ("gpt-56", True),
             ("gpt-61-sol", True),
+            ("gpt-6.1-sol", True),
+            ("gpt-5-6-sol", True),
+            ("gpt-5-4-mini", False),
             ("gpt-5-10", False),
             ("gpt-5-12", False),
             ("gpt-5-50-ptu", False),
-            ("gpt-432k", False),
-            ("o3", False),
-            ("claude-sonnet-4-5", False),
+            ("gpt-432k", None),
         ],
     )
-    def test_model_support_truth_table(self, model, expected):
-        assert supports_openai_prompt_cache_breakpoint(model) is expected
+    def test_azure_deployment_name_support_truth_table(self, deployment, expected):
+        assert deployment_prompt_cache_breakpoint_support(deployment, "azure", {}) is expected
 
     @pytest.mark.parametrize(
         "model,provider,expected",
