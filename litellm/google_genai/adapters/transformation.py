@@ -466,6 +466,9 @@ class GoogleGenAISyncSSEStream(Iterator[bytes], PricedAtStreamEnd):
     def __next__(self) -> bytes:
         return next(self._byte_stream)
 
+    def __aiter__(self) -> AsyncGenerator[bytes, None]:
+        return GoogleGenAIStreamWrapper(completion_stream=self._completion_stream).async_google_genai_sse_wrapper()
+
     def close(self) -> None:
         close_if_supported(self._completion_stream)
         if inspect.getgeneratorstate(self._byte_stream) != inspect.GEN_RUNNING:
