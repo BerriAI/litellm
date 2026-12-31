@@ -4788,6 +4788,20 @@ async def test_retrieve_follow_up_keeps_the_retrieve_tool_so_the_model_can_look_
 
 
 @pytest.mark.asyncio
+async def test_a_second_retrieve_round_drops_the_retrieve_tool_so_the_model_answers(guardrail: HeadroomGuardrail):
+    plan: Final = await _plan_after_a_resolved_retrieve(
+        guardrail, _AUTO_CHOICE_WITH_RETRIEVE, {"_agentic_loop_depth": 1}
+    )
+
+    assert plan.request_patch is not None
+    assert plan.request_patch.optional_params["tool_choice"] == {
+        "type": "allowed_tools",
+        "mode": "auto",
+        "tools": [{"type": "function", "name": "issue_refund"}],
+    }
+
+
+@pytest.mark.asyncio
 async def test_required_follow_up_drops_the_retrieve_tool_so_the_model_calls_a_caller_tool(
     guardrail: HeadroomGuardrail,
 ):

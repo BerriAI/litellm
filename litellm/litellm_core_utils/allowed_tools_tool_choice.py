@@ -496,11 +496,12 @@ def retrieve_follow_up_tool_choice(
     own_tool_names: frozenset[str],
     server_fulfilled_tool_names: frozenset[str],
     resolved_any: bool,
+    first_round: bool,
     last_follow_up: bool,
 ) -> object:
     if last_follow_up:
         return allowed_tools_tool_choice_without_functions(tool_choice, server_fulfilled_tool_names | own_tool_names)
-    if resolved_any and _lets_the_model_answer(tool_choice):
+    if resolved_any and first_round and _lets_the_model_answer(tool_choice):
         return tool_choice
     return allowed_tools_tool_choice_without_functions(tool_choice, own_tool_names)
 

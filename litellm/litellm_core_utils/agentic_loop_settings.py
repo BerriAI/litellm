@@ -71,6 +71,10 @@ def _max_agentic_loops(kwargs: Mapping[str, object]) -> int:
     return DEFAULT_MAX_AGENTIC_LOOPS if configured is None else configured
 
 
+def is_first_agentic_round(kwargs: Mapping[str, object]) -> bool:
+    return _agentic_loop_depth(kwargs) == 0
+
+
 def is_last_agentic_follow_up(kwargs: Mapping[str, object]) -> bool:
     return _agentic_loop_depth(kwargs) + 1 >= _max_agentic_loops(kwargs)
 
