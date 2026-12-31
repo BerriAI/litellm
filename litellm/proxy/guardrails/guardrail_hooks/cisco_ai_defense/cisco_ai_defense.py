@@ -1016,12 +1016,14 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
 
     @classmethod
     def _with_masked_field(cls, value: object, field: str, masked: Sequence[tuple[_InspectEntry, object]]) -> object:
-        masked_by_index: Final = MappingProxyType({entry.index: text for entry, text in masked if entry.field == field})
+        masked_by_index: Final = MappingProxyType(
+            {entry.index: (entry.content, text) for entry, text in masked if entry.field == field}
+        )
         if None in masked_by_index:
-            whole_text: Final = masked_by_index[None]
+            whole_text: Final = masked_by_index[None][1]
             return whole_text if isinstance(value, str) and isinstance(whole_text, str) else None
         rewritten: Final = tuple(
-            cls._with_masked_text(item, masked_by_index[index]) if index in masked_by_index else item
+            cls._with_masked_text(item, *masked_by_index[index]) if index in masked_by_index else item
             for index, item in enumerate(object_items(value))
         )
         if any(item is None and index in masked_by_index for index, item in enumerate(rewritten)):
@@ -1029,14 +1031,12 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         return list(rewritten)
 
     @classmethod
-    def _with_masked_text(cls, original: object, masked_text: object) -> Mapping[str, object] | None:
-        if (
-            not is_str_keyed_dict(original)
-            or not isinstance(masked_text, str)
-            or cls._extract_message_tool_argument_parts(original)
-        ):
+    def _with_masked_text(cls, original: object, scanned_text: str, masked_text: object) -> Mapping[str, object] | None:
+        if not is_str_keyed_dict(original) or not isinstance(masked_text, str):
             return None
         content: Final = original.get("content")
+        if cls._normalize_message_content(content) != scanned_text:
+            return None
         if isinstance(content, str):
             return {**original, "content": masked_text}
         parts: Final = object_items(content)

@@ -4132,6 +4132,15 @@ class TestCiscoAIDefenseTrailingAssistantTurn:
                 },
                 id="non_string_instructions",
             ),
+            pytest.param(
+                {
+                    "input": [
+                        {"role": "user", "content": "Here is the lookup result.", "output": f"Card {_CARD}"},
+                        {"role": "assistant", "content": [{"type": "output_text", "text": "Sure"}]},
+                    ],
+                },
+                id="responses_item_text_outside_content",
+            ),
         ],
     )
     @pytest.mark.asyncio
