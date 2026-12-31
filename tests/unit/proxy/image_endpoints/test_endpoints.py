@@ -1235,7 +1235,10 @@ def test_image_edit_prompt_text_outside_prompt_never_reaches_the_provider(
     assert upstream.calls.call_count == 0
 
 
-@pytest.mark.parametrize(("request_fields", "misplaced"), _MISPLACED_PROMPT_EDITS)
+_DROPPABLE_PROMPT_EDITS: Final = [case for case in _MISPLACED_PROMPT_EDITS if case.id != "form_prompt_array"]
+
+
+@pytest.mark.parametrize(("request_fields", "misplaced"), _DROPPABLE_PROMPT_EDITS)
 def test_image_edit_drop_params_drops_prompt_text_outside_prompt_and_serves_the_edit(
     monkeypatch: pytest.MonkeyPatch, request_fields: Mapping[str, object], misplaced: str
 ) -> None:
@@ -1269,6 +1272,41 @@ def test_a_refused_image_edit_is_reported_as_a_failed_call(monkeypatch: pytest.M
     assert response.status_code == 400, response.text
     assert "x-litellm-call-id" in response.headers
     assert [getattr(failure, "param", None) for failure in recorder.failures] == ["prompt[]"]
+
+
+def test_image_edit_with_only_a_bracketed_prompt_answers_400_even_with_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, upstream = _edit_through_openai(
+        monkeypatch, deployments=({"drop_params": True},), **_form_edit(**{"prompt[]": _EMAIL_REQUEST})
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "prompt[]"
+    assert upstream.calls.call_count == 0
+
+
+def test_image_edit_additional_drop_params_naming_messages_drops_its_bracketed_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, upstream = _edit_through_openai(
+        monkeypatch,
+        deployments=({"additional_drop_params": ["messages"]},),
+        **_form_edit(**{"prompt": "add a hat", "messages[][role]": "user", "messages[][content]": _EMAIL_REQUEST}),
+    )
+
+    assert response.status_code == 200, response.text
+    assert b"jane@example.com" not in upstream.calls.last.request.content
+
+
+def test_image_edit_extra_body_nested_in_extra_body_never_reaches_the_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    response, upstream = _edit_through_openai(
+        monkeypatch, **_json_edit(extra_body={"extra_body": {"messages": _EMAIL_REQUEST}})
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "extra_body.extra_body"
+    assert upstream.calls.call_count == 0
 
 
 def test_image_edit_answers_400_when_any_deployment_of_the_model_keeps_the_field(monkeypatch: pytest.MonkeyPatch) -> None:

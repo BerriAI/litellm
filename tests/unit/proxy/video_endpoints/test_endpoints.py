@@ -1093,3 +1093,13 @@ def test_video_drop_params_on_a_wildcard_deployment_drops_prompt_text_outside_pr
     assert response.status_code == 200, response.text
     assert upstream.calls.call_count == 1
     assert b"jane@example.com" not in upstream.calls.last.request.content
+
+
+def test_video_drop_params_drops_an_extra_body_that_is_not_an_object(monkeypatch: pytest.MonkeyPatch) -> None:
+    response, upstream = _video_through_openai(
+        monkeypatch, "remix", {"extra_body": [["prompt", _PROMPT_TEXT]]}, deployments=({"drop_params": True},)
+    )
+
+    assert response.status_code == 200, response.text
+    sent: Final = upstream.calls.last.request.content
+    assert b"jane@example.com" not in sent and b"a sunset" in sent
