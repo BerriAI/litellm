@@ -216,6 +216,40 @@ class TestValidateUrl:
         with pytest.raises(SSRFError):
             validate_url("http://localhost/")
 
+    @pytest.mark.parametrize(
+        ("family", "sockaddr"),
+        [
+            (socket.AF_INET, ("10.0.0.25", 443)),
+            (socket.AF_INET, ("169.254.169.254", 443)),
+            (socket.AF_INET6, ("fd00::25", 443, 0, 0)),
+        ],
+    )
+    @pytest.mark.parametrize("validate", [validate_url, url_utils.validate_outbound_url])
+    def test_blocked_hostname_error_keeps_the_resolved_address_server_side(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        validate: Callable[[str], tuple[str, ...]],
+        family: socket.AddressFamily,
+        sockaddr: tuple[str, int] | tuple[str, int, int, int],
+    ) -> None:
+        monkeypatch.setattr(litellm, "user_url_validation", True)
+        monkeypatch.setattr(litellm, "user_url_allowed_hosts", [])
+        monkeypatch.setattr(
+            url_utils.socket,
+            "getaddrinfo",
+            lambda host, port, *a, **kw: [(family, socket.SOCK_STREAM, 6, "", sockaddr)],
+        )
+
+        with caplog.at_level("DEBUG", logger="LiteLLM"), pytest.raises(SSRFError) as blocked:
+            validate("https://private-name.example.invalid/document.txt")
+
+        assert str(blocked.value) == (
+            "URL targets a blocked address. If this is a legitimate internal service, "
+            "add the host to `user_url_allowed_hosts` in general_settings."
+        )
+        assert f"URL validation blocked resolved address {sockaddr[0]}" in caplog.messages
+
     def test_blocks_ipv6_loopback(self):
         with pytest.raises(SSRFError):
             validate_url("http://[::1]/")

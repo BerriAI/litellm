@@ -47,7 +47,6 @@ from litellm.cost.transcription.calculator import calculate_transcription_cost, 
 from litellm.cost.vector_store_search.calculator import vector_store_search_cost
 from litellm.litellm_core_utils.core_helpers import claude_subscription_covers_cost, claude_subscription_usage
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
-from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.types.llms.anthropic import FIRST_PARTY_ANTHROPIC_API_PROVIDERS
 from litellm.types.rerank import RerankBilledUnits
 from litellm.types.utils import CallTypesLiteral, ModelInfo, PromptTokensDetailsWrapper, Usage
@@ -394,7 +393,9 @@ def _override_row_cost(
             vertex_location=vertex_location,
         )
         if provider_priced is not None:
-            return provider_priced
+            return provider_priced[0], provider_priced[1] + (
+                gemini_pricing.cost_per_generated_song(response, row) if custom_llm_provider == "vertex_ai" else 0.0
+            )
     if custom_llm_provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
         return anthropic_pricing.cost_per_token(
             model=model,
@@ -413,7 +414,7 @@ def _override_row_cost(
         model_info=row,
         completion_window=completion_window,
     )
-    if custom_llm_provider == "gemini":
+    if custom_llm_provider in ("gemini", "vertex_ai"):
         return prompt_cost, completion_cost + gemini_pricing.cost_per_generated_song(response, row)
     return prompt_cost, completion_cost
 
@@ -585,7 +586,7 @@ def _call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
                 custom_llm_provider=call.custom_llm_provider,
                 number_of_queries=call.number_of_queries or 1,
                 optional_params=(getattr(call.response, "_hidden_params", None) if call.response else None),
-                search_response=call.response if isinstance(call.response, SearchResponse) else None,
+                search_response=call.response,
             )
         case _:
             return None
@@ -598,7 +599,10 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
     service_tier: Final = call.service_tier
     match call.custom_llm_provider:
         case "vertex_ai":
-            return _vertex_ai_cost(call)
+            prompt_cost, completion_cost = _vertex_ai_cost(call)
+            return prompt_cost, completion_cost + gemini_pricing.cost_per_generated_song(
+                call.response, _cost_map_row(call.model)
+            )
         case provider if provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
             return anthropic_pricing.cost_per_token(
                 model=model, usage=usage, service_tier=service_tier, custom_llm_provider=provider
@@ -616,7 +620,7 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
         case "databricks":
             return databricks_pricing.cost_per_token(model=model, usage=usage, service_tier=service_tier)
         case "fireworks_ai":
-            return fireworks_ai_pricing.cost_per_token(model=model, usage=usage)
+            return fireworks_ai_pricing.cost_per_token(model=model, usage=usage, service_tier=service_tier)
         case "azure":
             return azure_pricing.cost_per_token(
                 model=model, usage=usage, response_time_ms=call.response_time_ms, service_tier=service_tier
@@ -649,6 +653,13 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
             )
         case _:
             return _cost_map_row_cost(call)
+
+
+def _cost_map_row(key: str) -> ModelInfo:
+    return cast(  # cast-ok: a cost map row carries the ModelInfo fields a song is priced from
+        ModelInfo,
+        litellm.model_cost.get(key, {}),  # pyright: ignore[reportUnknownMemberType]  # model cost map is dynamically loaded
+    )
 
 
 def _vertex_ai_cost(call: _PricedCall) -> tuple[float, float]:

@@ -1,12 +1,13 @@
 "use client";
 
 import { useState } from "react";
+import { Controller } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { $api } from "@/lib/http/api";
 import { ErrorState } from "@/components/shared/ErrorState";
 import { CustomerBudgetDialog, CustomerBudgetForm } from "./CustomerBudgetDialog";
 import CustomerHierarchyBudgetFields from "./CustomerHierarchyBudgetFields";
-import { useCustomerHierarchyForm } from "./useCustomerHierarchyForm";
+import { useHierarchySettingsForm } from "./customer-hierarchy-edit/useHierarchySettingsForm";
 import type { CustomerHierarchyEntity, Organization } from "./customerHierarchyForms";
 
 function BudgetForm({
@@ -20,22 +21,28 @@ function BudgetForm({
   onPendingChange: (pending: boolean) => void;
   onClose: () => void;
 }) {
-  const form = useCustomerHierarchyForm(entity, organization, onClose, onPendingChange);
+  const form = useHierarchySettingsForm(entity, organization, onClose, onPendingChange);
   return (
     <CustomerBudgetForm
       pending={form.pending}
       error={form.error}
       dirty={form.dirty}
-      onSubmit={form.save}
+      onSubmit={(event) => void form.save(event)}
       onClose={onClose}
     >
-      <CustomerHierarchyBudgetFields
-        kind={entity.kind}
-        organization={organization}
-        fields={form.fields}
-        onChange={form.update}
-        idPrefix="edit-customer-budget"
-        compact
+      <Controller
+        control={form.control}
+        name="budget"
+        render={({ field }) => (
+          <CustomerHierarchyBudgetFields
+            kind={entity.kind}
+            organization={organization}
+            fields={{ alias: form.alias, ...field.value }}
+            onChange={form.updateBudget}
+            idPrefix="edit-customer-budget"
+            compact
+          />
+        )}
       />
     </CustomerBudgetForm>
   );

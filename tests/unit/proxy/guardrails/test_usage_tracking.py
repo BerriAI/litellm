@@ -34,6 +34,8 @@ def _payload(
     cost_by_unit: dict[str, Any] | None = None,
     cost_in_spend: bool | None = None,
     duration: float | None = None,
+    latency_added: float | None = None,
+    unstamped: bool = False,
 ) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "guardrail_id": "bedrock-guard",
@@ -47,6 +49,8 @@ def _payload(
         entry["guardrail_cost_in_spend"] = cost_in_spend
     if duration is not None:
         entry["duration"] = duration
+    if latency_added is not None or unstamped:
+        entry["latency_added"] = latency_added
     return {
         "request_id": request_id,
         "startTime": datetime(2026, 8, 17, 12, 0, tzinfo=timezone.utc),
@@ -271,6 +275,62 @@ async def test_latency_rolls_up_from_timed_evaluations_and_survives_a_requeue() 
     assert data["create"]["total_latency_ms"] == pytest.approx(251.5)
     assert data["update"]["total_latency_ms"] == {"increment": data["create"]["total_latency_ms"]}
     assert data["update"]["latency_count"] == {"increment": 2}
+
+
+@pytest.mark.asyncio
+async def test_latency_counts_only_the_wait_a_run_added_when_it_ran_beside_the_call() -> None:
+    prisma: Final = _prisma()
+    await process_spend_logs_guardrail_usage(
+        prisma,
+        [
+            _payload("r1", duration=1.6, latency_added=0.6),
+            _payload("r2", duration=0.3, latency_added=0.0),
+            _payload("r3", duration=0.2),
+            _payload("r4", duration=0.4, unstamped=True),
+        ],
+        pending=PendingRollups(),
+    )
+
+    data: Final = prisma.db.litellm_dailyguardrailmetrics.upsert.call_args.kwargs["data"]
+    assert (data["create"]["latency_count"], data["create"]["total_latency_ms"]) == (4, pytest.approx(1200.0))
+
+
+@pytest.mark.asyncio
+async def test_a_huge_finite_duration_is_left_out_of_the_latency_total_and_the_runs_still_count() -> None:
+    prisma: Final = _prisma()
+    sleep, _ = _fake_sleep()
+    await process_spend_logs_guardrail_usage(
+        prisma,
+        [_payload("r1", duration=0.25), _payload("r2", duration=1e306), _payload("r3", duration=86_400.0)],
+        sleep=sleep,
+        pending=PendingRollups(),
+    )
+
+    create: Final = prisma.db.litellm_dailyguardrailmetrics.upsert.call_args.kwargs["data"]["create"]
+    assert (create["requests_evaluated"], create["latency_count"]) == (3, 2)
+    assert create["total_latency_ms"] == 86_400_250.0
+
+
+@pytest.mark.asyncio
+async def test_run_counts_are_written_when_the_database_has_no_latency_columns_yet() -> None:
+    prisma: Final = _prisma()
+    prisma.db.litellm_dailyguardrailmetrics.upsert.side_effect = RuntimeError(
+        "The column `total_latency_ms` does not exist in the current database."
+    )
+    prisma.db.execute_raw = AsyncMock()
+    pending: Final = PendingRollups()
+    sleep, _ = _fake_sleep()
+    await process_spend_logs_guardrail_usage(
+        prisma,
+        [_payload("r1", duration=0.25), _payload("r2", guardrail_status="guardrail_intervened")],
+        sleep=sleep,
+        pending=pending,
+    )
+
+    query, *written = prisma.db.execute_raw.call_args.args
+    assert written == ["bedrock-guard", "2026-08-17", 2, 1, 1, 0]
+    assert "latency" not in query
+    assert not pending.metrics
 
 
 @pytest.mark.asyncio

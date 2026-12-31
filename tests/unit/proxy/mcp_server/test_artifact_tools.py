@@ -614,6 +614,30 @@ async def test_publish_returns_the_link_and_the_owner_comes_from_the_key(prisma)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("base_url", "root_path", "expected_base"),
+    [
+        ("https://gateway.example", "/platform/litellm", "https://gateway.example/platform/litellm"),
+        ("https://gateway.example/", "/platform/litellm/", "https://gateway.example/platform/litellm"),
+        ("https://gateway.example/platform/litellm", "/platform/litellm", "https://gateway.example/platform/litellm"),
+        ("https://gateway.example", "/", "https://gateway.example"),
+    ],
+)
+async def test_every_artifact_link_opens_under_the_dashboard_path_prefix(
+    prisma: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, base_url: str, root_path: str, expected_base: str
+) -> None:
+    monkeypatch.setenv("PROXY_BASE_URL", base_url)
+    monkeypatch.setenv("SERVER_ROOT_PATH", root_path)
+
+    published: Final = await _publish()
+    listed: Final = json.loads(_text(await _call_gateway_tool("litellm_list_artifacts", {}, OWNER_KEY)))
+
+    expected: Final = f"{expected_base}/ui/artifact?id={published['artifact_id']}"
+    assert published["url"] == expected
+    assert [artifact["url"] for artifact in listed["artifacts"]] == [expected]
+
+
+@pytest.mark.asyncio
 async def test_publish_with_an_artifact_id_keeps_the_link(prisma):
     first = await _publish()
     second = await _publish(artifact_id=first["artifact_id"], content="<p>v2</p>")
@@ -1129,6 +1153,72 @@ async def test_builtin_artifacts_server_is_discoverable_with_a_database_regardle
     monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", True)
     monkeypatch.setattr(proxy_server, "prisma_client", None)
     assert global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID) is None
+
+
+@pytest.mark.asyncio
+async def test_artifacts_turned_off_in_config_are_not_listed_to_any_caller(prisma, monkeypatch):
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", False)
+    server = global_mcp_server_manager.get_mcp_server_by_id(ARTIFACTS_MCP_ID)
+    assert server is not None
+
+    assert await artifact_tool_definitions(OWNER_KEY) == ()
+    for caller in (OWNER_KEY, None):
+        page = await global_mcp_server_manager.get_tools_page(server=server, user_api_key_auth=caller)
+        assert page.tools == []
+
+    refused = await _call_gateway_tool("litellm_list_artifacts", {}, OWNER_KEY)
+    assert refused.is_error and "not enabled" in _text(refused)
+
+
+@pytest.mark.asyncio
+async def test_artifacts_turned_off_in_config_still_let_a_granted_key_open_a_session(prisma, monkeypatch):
+    from litellm.proxy.mcp_server import operations
+
+    monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", False)
+    key = UserAPIKeyAuth(api_key="hashed-owner-key", user_id="owner")
+
+    await operations._raise_if_initialize_grants_no_mcp_servers([], key, None, None)
+
+    assert await artifact_tool_definitions(key) == ()
+    with pytest.raises(HTTPException) as denied:
+        await operations._raise_if_initialize_grants_no_mcp_servers([], UserAPIKeyAuth(api_key="no-user"), None, None)
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_artifacts_turned_off_in_config_still_skip_the_upstream_listener_for_an_artifact_only_caller(
+    prisma, monkeypatch
+):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    from litellm.proxy.mcp_server import server
+
+    monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", False)
+    key = UserAPIKeyAuth(api_key="hashed-owner-key", user_id="owner")
+
+    async def authorization() -> SimpleNamespace:
+        return SimpleNamespace(user_api_key_auth=key)
+
+    @asynccontextmanager
+    async def starting(_ctx: object):
+        yield True
+
+    @asynccontextmanager
+    async def authorized(_ctx: object):
+        yield authorization
+
+    listen_upstream = AsyncMock(side_effect=AssertionError("No authorized MCP subscription targets"))
+    monkeypatch.setattr(server.subscriptions, "initializing", starting)
+    monkeypatch.setattr(server.subscriptions, "has_targets", AsyncMock(return_value=False))
+    monkeypatch.setattr(server.subscriptions, "legacy_session", listen_upstream)
+    monkeypatch.setattr(server, "_subscription_authorization", authorized)
+
+    await server.legacy_notifications(SimpleNamespace(), SimpleNamespace())
+
+    listen_upstream.assert_not_awaited()
 
 
 @pytest.mark.asyncio

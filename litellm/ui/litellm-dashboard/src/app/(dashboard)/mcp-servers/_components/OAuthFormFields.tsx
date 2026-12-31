@@ -11,6 +11,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { OAUTH_FLOW } from "@/components/mcp_tools/types";
 import { McpFormField as MountedFormField } from "./McpFormField";
+import { useCanEdit } from "./LockableSection";
 import { requiredRule } from "@/components/common_components/formRules";
 import TokenEndpointAuthMethodField from "./TokenEndpointAuthMethodField";
 import UpstreamTokenHeaderField from "./UpstreamTokenHeaderField";
@@ -88,6 +89,7 @@ const OAuthFormFields: React.FC<OAuthFormFieldsProps> = ({
   initialFlowType,
   docsUrl,
 }) => {
+  const canManageSecrets = useCanEdit("proxy_admin");
   const { t } = useTranslation();
   const oauthFlowItems = OAUTH_FLOW_ITEMS.map((item) => ({ value: item.value, label: t(item.labelKey) }));
   const unavailableReason = useControlPlane() ? t("controlPlane.actionUnavailable") : undefined;
@@ -112,7 +114,7 @@ const OAuthFormFields: React.FC<OAuthFormFieldsProps> = ({
               <SelectValue placeholder={t("mcpServers.oauthFormFields.flowType.placeholder")} />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value={OAUTH_FLOW.M2M}>
+              <SelectItem value={OAUTH_FLOW.M2M} disabled={!canManageSecrets}>
                 <div>
                   <span className="font-medium">{t("mcpServers.oauthFormFields.flowType.m2m.label")}</span>
                   <span className="ml-2 text-xs text-muted-foreground">

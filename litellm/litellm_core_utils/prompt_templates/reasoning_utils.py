@@ -156,6 +156,7 @@ def reasoning_content_from_thinking_blocks(
 
 
 ENCRYPTED_REASONING_SIGNATURE_PREFIX: Final = "litellm_encrypted_reasoning:"
+REASONING_ORIGIN_PREFIX: Final = "litellm_reasoning_origin:"
 TURN_SETTINGS_MARKER: Final = "litellm_turn_settings:"
 TURN_SETTINGS_END: Final = ";"
 
@@ -423,6 +424,87 @@ def native_redacted_thinking_data(data: str) -> str:
     return _converse_wrapped_payload(data) or data
 
 
+_SIGNED_REASONING_TAG: Final = "rsn_"
+_COMPACT_JWS: Final = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+
+
+class _SignedReasoningHeader(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    certificate: str
+
+
+class _SignerCertificateClaims(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    providers: tuple[str, ...]
+
+
+def is_converse_signed_redacted_reasoning(data: str) -> bool:
+    """Whether a redacted_thinking block's `data` is the signed `redactedContent` a non-Claude model returned on Converse."""
+    return _signed_reasoning_token(data) is not None
+
+
+def converse_redacted_reasoning_signers(data: str) -> frozenset[str]:
+    """Who signed the `redactedContent` a non-Claude model returned on Converse.
+
+    It is base64 of `rsn_` and a compact JWS whose header carries the signer's certificate, itself a compact JWS whose
+    payload lists `providers`: `oai` on OpenAI GPT, `amazon` on Ergo and `xai` on Grok (us-east-1, 2026-12-03 and
+    2026-12-04). Anything that does not parse that way has no signer.
+    """
+    token: Final = _signed_reasoning_token(data)
+    return frozenset() if token is None else _signers(token)
+
+
+def is_converse_reasoning_signature(signature: str) -> bool:
+    """Whether a `reasoningText.signature` is the `rsn_`-signed kind a non-Claude model returned on Converse."""
+    return signature.startswith(_SIGNED_REASONING_TAG)
+
+
+def converse_reasoning_signature_signers(signature: str) -> frozenset[str] | None:
+    """Who signed a `reasoningText.signature` a non-Claude model returned on Converse, or None for any other signature.
+
+    Grok 4.6 signs its reasoning text with `rsn_` and the same JWS its `redactedContent` carries, unwrapped
+    (us-east-1, 2026-12-04). Claude's signatures never start with `rsn_`.
+    """
+    if not is_converse_reasoning_signature(signature):
+        return None
+    return _signers(signature.removeprefix(_SIGNED_REASONING_TAG))
+
+
+def _signers(token: str) -> frozenset[str]:
+    providers: Final = _certificate_providers(token) if _COMPACT_JWS.fullmatch(token) else None
+    if providers is None:
+        verbose_logger.warning(
+            "Dropped Bedrock Converse signed reasoning whose signer could not be read. A signature cut short, like one"
+            " stored past MAX_STRING_LENGTH_PROMPT_IN_DB, reads this way"
+        )
+        return frozenset()
+    return providers
+
+
+def _certificate_providers(token: str) -> frozenset[str] | None:
+    try:
+        header: Final = _SignedReasoningHeader.model_validate_json(_jws_segment(token, 0))
+        claims: Final = _SignerCertificateClaims.model_validate_json(_jws_segment(header.certificate, 1))
+    except (ValueError, IndexError):
+        return None
+    return frozenset(claims.providers)
+
+
+def _signed_reasoning_token(data: str) -> str | None:
+    try:
+        raw: Final = base64.b64decode(data, validate=True).decode("ascii")
+    except ValueError:
+        return None
+    return raw.removeprefix(_SIGNED_REASONING_TAG) if raw.startswith(_SIGNED_REASONING_TAG) else None
+
+
+def _jws_segment(token: str, index: int) -> bytes:
+    segment: Final = token.split(".")[index]
+    return base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
+
+
 def converse_redacted_content(data: str) -> str:
     """The `redactedContent` Bedrock Converse expects for a redacted_thinking block's `data`."""
     return base64.b64encode(native_redacted_thinking_data(data).encode()).decode()
@@ -524,9 +606,16 @@ def responses_reasoning_items_from_thinking_blocks(
 def responses_input_items_from_thinking_blocks(
     thinking_blocks: Iterable[Mapping[str, object]],
 ) -> tuple[Mapping[str, object], ...]:
+    """Reasoning tagged with an origin was minted on the chat bridge by one provider and model, and no
+    other backend can decrypt it, so this path, which never serves that origin, leaves it out."""
+    replayable: Final = (
+        block
+        for block in thinking_blocks
+        if not (encrypted_content_of_block(block) or "").startswith(REASONING_ORIGIN_PREFIX)
+    )
     groups: Final = (
         tuple(block for _, block in group)
-        for _, group in groupby(enumerate(thinking_blocks), key=_reasoning_replay_group_key)
+        for _, group in groupby(enumerate(replayable), key=_reasoning_replay_group_key)
     )
     return tuple(chain.from_iterable(_input_items_of_block_group(group) for group in groups))
 
