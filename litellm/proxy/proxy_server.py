@@ -10542,11 +10542,11 @@ class ProxyConfig:
             return ModelRoutesReload(routes_current=False)
         self._evict_db_models_missing_from(router, frozenset(read.versions))
         with model_cost_registration_batch():
-            changed: Final = tuple(self._load_db_model(router, row) for row in read.changed)
-        if any(changed):
+            loads: Final = tuple(self._load_db_model(router, row) for row in read.changed)
+        if "changed" in loads:
             self._schedule_model_info_refresh()
         loaded_now: Final = frozenset(
-            row.model_id for row, applied in zip(read.changed, changed, strict=True) if applied
+            row.model_id for row, load in zip(read.changed, loads, strict=True) if load != "failed"
         )
         self._db_rows_loaded = _LoadedDbRows(
             router=weakref.ref(router),
@@ -10661,13 +10661,15 @@ class ProxyConfig:
         if missing:
             router.apply(ChangeSet(delete=missing))
 
-    def _load_db_model(self, router: Router, row: _ProxyModelRow) -> bool:
+    def _load_db_model(self, router: Router, row: _ProxyModelRow) -> Literal["changed", "unchanged", "failed"]:
         try:
             applied: Final = self._add_db_model(router, row)
         except Exception as e:
             verbose_proxy_logger.exception("Could not load model %s from the database: %s", row.model_name, e)
-            return False
-        return applied is not None and applied.upserted[0] is not None
+            return "failed"
+        if applied is None:
+            return "failed"
+        return "changed" if applied.upserted[0] is not None else "unchanged"
 
     async def reload_db_router_settings(self, router: Router, prisma_client: PrismaClient) -> bool:
         from prisma.errors import PrismaError

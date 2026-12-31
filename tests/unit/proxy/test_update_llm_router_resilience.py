@@ -284,9 +284,6 @@ class TestModelRoutesReloadForQuotaChecks:
         monkeypatch.delenv("QA_UNSET_OIDC_TOKEN", raising=False)
         reloading: Final = proxy_config or ProxyConfig(schedule_model_info_refresh=schedule_model_info_refresh)
         monkeypatch.setattr("litellm.proxy.proxy_server.DB_RECONCILE_LOCK", asyncio.Lock())
-        monkeypatch.setattr(reloading, "get_config", AsyncMock(return_value={}))
-        monkeypatch.setattr(reloading, "get_models_from_db", AsyncMock(return_value=list(db_models)))
-        monkeypatch.setattr(reloading, "_upsert_db_credentials", AsyncMock(return_value=True))
         monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
         monkeypatch.setattr("litellm.proxy.proxy_server.master_key", MASTER_KEY)
         monkeypatch.setattr("litellm.proxy.proxy_server.llm_model_list", [])
@@ -304,7 +301,6 @@ class TestModelRoutesReloadForQuotaChecks:
         monkeypatch.setattr("litellm.proxy.proxy_server.master_key", MASTER_KEY)
         monkeypatch.setattr("litellm.proxy.proxy_server.llm_model_list", [])
         monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
-        monkeypatch.setattr(proxy_config, "_upsert_db_credentials", AsyncMock(return_value=True))
         before_the_move: Final = _prisma_client(
             db_models=[_db_row("db-kept", _OLD_ROUTE), _db_row("db-moved", _OLD_ROUTE)]
         )
@@ -323,6 +319,33 @@ class TestModelRoutesReloadForQuotaChecks:
         assert fetched is not None and list(fetched.kwargs["where"]["model_id"]["in"]) == ["db-moved"]
         moved: Final = router.registry().deployment("db-moved")
         assert moved is not None and moved.litellm_params.model == _NEW_ROUTE
+
+    @pytest.mark.asyncio
+    async def test_a_reload_that_finds_a_model_already_served_unchanged_skips_it_next_time(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        router: Final = _router_with(("db-kept", _OLD_ROUTE, True))
+        monkeypatch.setattr("litellm.proxy.proxy_server.DB_RECONCILE_LOCK", asyncio.Lock())
+        monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+        monkeypatch.setattr("litellm.proxy.proxy_server.master_key", MASTER_KEY)
+        monkeypatch.setattr("litellm.proxy.proxy_server.llm_model_list", [])
+        monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+        stored: Final = [_db_row("db-kept", _OLD_ROUTE)]
+        await ProxyConfig().reconcile_db_models(
+            prisma_client=_prisma_client(db_models=stored), proxy_logging_obj=MagicMock(), requested_at=time.monotonic()
+        )
+        other_worker: Final = ProxyConfig()
+        await other_worker.reconcile_db_models(
+            prisma_client=_prisma_client(db_models=stored), proxy_logging_obj=MagicMock(), requested_at=time.monotonic()
+        )
+        next_read: Final = _prisma_client(db_models=stored)
+
+        await other_worker.reconcile_db_models(
+            prisma_client=next_read, proxy_logging_obj=MagicMock(), requested_at=time.monotonic()
+        )
+
+        fetched: Final = next_read.db.litellm_proxymodeltable.find_many.await_args
+        assert fetched is None or list(fetched.kwargs["where"]["model_id"]["in"]) == []
 
     @pytest.mark.asyncio
     async def test_a_reload_after_a_model_moves_in_the_database_serves_its_new_route(
@@ -443,7 +466,6 @@ class TestModelRoutesReloadForQuotaChecks:
         monkeypatch.setattr("litellm.proxy.proxy_server.master_key", MASTER_KEY)
         monkeypatch.setattr("litellm.proxy.proxy_server.llm_model_list", [])
         monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
-        monkeypatch.setattr(proxy_config, "_upsert_db_credentials", AsyncMock(return_value=True))
         moved: Final = [_db_row("clip-token", _NEW_ROUTE, api_key="os.environ/oidc/env/QA_UNSET_OIDC_TOKEN")]
         await proxy_config.reconcile_db_models(
             prisma_client=_prisma_client(db_models=moved), proxy_logging_obj=MagicMock(), requested_at=time.monotonic()
@@ -889,7 +911,6 @@ def _count_model_reads(
     read_models_mock: Final = AsyncMock(side_effect=read_model_versions)
     monkeypatch.setattr("litellm.proxy.proxy_server.DB_RECONCILE_LOCK", asyncio.Lock())
     monkeypatch.setattr("litellm.proxy.proxy_server.query_raw_rows", read_models_mock)
-    monkeypatch.setattr(proxy_config, "_upsert_db_credentials", AsyncMock(return_value=True))
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", litellm.Router(model_list=[]))
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_model_list", [])
     return read_models_mock
@@ -904,8 +925,11 @@ def _prisma_client(
 ) -> MagicMock:
     stored: Final = tuple(row.model_copy(deep=True) for row in db_models)
 
-    async def find_models(where: Mapping[str, Mapping[str, Sequence[str]]]) -> list[LiteLLM_ProxyModelTable]:
-        return [row.model_copy(deep=True) for row in stored if row.model_id in where["model_id"]["in"]]
+    async def find_models(
+        where: Mapping[str, Mapping[str, Sequence[str]]] | None = None, **_: object
+    ) -> list[LiteLLM_ProxyModelTable]:
+        wanted: Final = None if where is None else frozenset(where["model_id"]["in"])
+        return [row.model_copy(deep=True) for row in stored if wanted is None or row.model_id in wanted]
 
     prisma_client: Final = MagicMock()
     prisma_client.writer_db.litellm_config.find_first = read_router_settings or AsyncMock(return_value=None)
@@ -1104,7 +1128,6 @@ async def test_quota_reload_cannot_confirm_routes_while_the_model_rows_cannot_be
     router: Final = litellm.Router(model_list=[])
     monkeypatch.setattr("litellm.proxy.proxy_server.DB_RECONCILE_LOCK", asyncio.Lock())
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
-    monkeypatch.setattr(proxy_config, "_upsert_db_credentials", AsyncMock(return_value=True))
 
     outcome: Final = await proxy_config.reconcile_db_models(
         prisma_client=prisma_client, proxy_logging_obj=MagicMock(), requested_at=time.monotonic()
