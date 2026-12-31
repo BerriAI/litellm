@@ -986,6 +986,22 @@ def test_stored_audit_rows_are_shown_without_secret_manager_credentials(stored_r
     )
 
 
+def test_stored_audit_text_too_deep_to_parse_is_shown_without_secret_manager_credentials() -> None:
+    from litellm._uuid import uuid
+    from litellm.proxy._types import masked_audit_log_value
+    from litellm.proxy.common_utils.callback_config_validation import CALLBACK_VARS_REDACTED
+
+    def nested(levels: int) -> object:
+        return {"leaf": "kept"} if levels == 0 else {"level": nested(levels - 1)}
+
+    vault_token: Final = f"vault-{uuid.uuid4().hex}"
+    metadata_text: Final = json.dumps({"secret_manager_settings": {"vault_token": vault_token}, "notes": nested(250)})
+
+    shown: Final = masked_audit_log_value(json.dumps({"team_id": "team-1", "metadata": metadata_text}))
+
+    assert shown == {"team_id": "team-1", "metadata": CALLBACK_VARS_REDACTED}
+
+
 def test_a_proxy_exception_keeps_the_aws_signing_details_out_of_what_it_reports() -> None:
     session_token: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
     canonical_request: Final = (

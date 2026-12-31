@@ -1950,11 +1950,16 @@ async def test_management_otel_span_masks_team_secret_manager_settings_in_the_re
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "leaf",
+    [{"leaf": "kept"}, {"description": "rotate the secret_manager_settings keys monthly"}],
+    ids=["no-mention", "text-naming-the-settings"],
+)
 async def test_management_otel_span_keeps_deep_request_bodies_without_secret_manager_settings(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, leaf: Mapping[str, object]
 ) -> None:
     def nested(levels: int) -> object:
-        return {"leaf": "kept"} if levels == 0 else {f"level_{levels}": nested(levels - 1)}
+        return leaf if levels == 0 else {f"level_{levels}": nested(levels - 1)}
 
     body: Final = {"key_alias": "qa-key", "metadata": nested(14)}
 

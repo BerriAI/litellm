@@ -7,6 +7,7 @@ value at the same spot, and one with nothing stored there is refused.
 """
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from typing import Final, TypeVar
 
@@ -18,6 +19,7 @@ from litellm.proxy.common_utils.callback_config_validation import CALLBACK_VARS_
 from litellm.proxy.common_utils.callback_utils import is_sensitive_callback_key
 
 SECRET_MANAGER_SETTINGS: Final = "secret_manager_settings"
+_SETTINGS_KEY: Final = re.compile(rf"{SECRET_MANAGER_SETTINGS}\\*['\"]\s*:")
 
 _RowT = TypeVar("_RowT", bound=BaseModel)
 _NOTHING_STORED: Final = object()
@@ -77,7 +79,7 @@ def _json_text_without_secrets(text: str, depth: int) -> str:
     try:
         decoded: Final = _JSON_VALUE.validate_json(text)
     except ValidationError:
-        return text
+        return CALLBACK_VARS_REDACTED if _SETTINGS_KEY.search(text) else text
     masked: Final = without_secret_manager_secrets(decoded, depth + 1)
     return text if masked == decoded else json.dumps(masked)
 
@@ -90,7 +92,7 @@ def without_secret_manager_secrets(value: object, depth: int = 0) -> object:
     if fields is None and items is None:
         return value
     if depth >= DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER:
-        return CALLBACK_VARS_REDACTED if SECRET_MANAGER_SETTINGS in str(value) else value
+        return CALLBACK_VARS_REDACTED if _SETTINGS_KEY.search(str(value)) else value
     if fields is None:
         return [without_secret_manager_secrets(item, depth + 1) for item in items or ()]
     return {
