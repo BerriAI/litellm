@@ -3727,6 +3727,10 @@ class TestOpenAIPromptCacheBreakpoint:
     def test_azure_deployment_name_support_truth_table(self, deployment, expected):
         assert deployment_prompt_cache_breakpoint_support(deployment, "azure", {}) is expected
 
+    @pytest.mark.parametrize("model", ["gpt-5-10", "gpt-12", "gpt-41"])
+    def test_azure_deployment_name_rule_does_not_apply_to_openai(self, model):
+        assert deployment_prompt_cache_breakpoint_support(model, "openai", {}) is True
+
     @pytest.mark.parametrize(
         "model,provider,expected",
         [
