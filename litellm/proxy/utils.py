@@ -281,7 +281,12 @@ from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.token_counter import offload_token_count, usage_tokenizer_model
 from litellm.litellm_core_utils.total_deadline import TotalTimeoutExpired
 from litellm.llms import load_guardrail_translation_mappings
-from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
+from litellm.llms.base_llm.guardrail_translation.utils import (
+    as_ordinary_cut_off_answer,
+    has_cut_off_content,
+    stream_item_field,
+    stream_item_items,
+)
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.custom_httpx.stream_close import aclose_if_supported
 from litellm.proxy._types import (
@@ -2710,6 +2715,29 @@ class LateStreamChunkHookWatch:
 def routes_through_apply_guardrail(callback: CustomGuardrail) -> bool:
     return subclass_overrides_hook(type(callback), "apply_guardrail", CustomGuardrail) and not getattr(
         callback, "use_native_lifecycle_hooks", False
+    )
+
+
+_GUARDRAIL_DATA: Final = TypeAdapter(dict[str, object])
+
+
+def _a_post_call_guardrail_reads_only_finished_content(data: Mapping[str, object], llm_router: Router | None) -> bool:
+    guardrail_callbacks, _ = _partition_post_call_callbacks()
+    pipeline_managed: Final = pipeline_managed_guardrail_names(data, "post_call")
+    guardrail_data: Final = _GUARDRAIL_DATA.validate_python(
+        check_and_merge_model_level_guardrails(data=dict(data), llm_router=llm_router)
+    )
+    return any(
+        _overrides_hook(callback, "async_post_call_success_hook")
+        and not routes_through_apply_guardrail(callback)
+        and (
+            callback.guardrail_name in pipeline_managed
+            or callback.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # its data parameter is untyped
+                data=guardrail_data, event_type=GuardrailEventHooks.post_call
+            )
+            is True
+        )
+        for callback in guardrail_callbacks
     )
 
 
@@ -5968,11 +5996,16 @@ class ProxyLogging:
     ) -> LLMResponseTypes:
         from litellm.proxy.proxy_server import llm_router
 
-        run: Final[HookRun[LLMResponseTypes]] = HookRun(response=response)
+        checked: Final = (
+            as_ordinary_cut_off_answer(response)
+            if has_cut_off_content(response) and _a_post_call_guardrail_reads_only_finished_content(data, llm_router)
+            else response
+        )
+        run: Final[HookRun[LLMResponseTypes]] = HookRun(response=checked)
         pipeline_response: Final = await self._run_post_call_pipelines(
             data=data,
             user_api_key_dict=user_api_key_dict,
-            response=response,
+            response=checked,
         )
         run.adopt(pipeline_response)
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -281,26 +282,89 @@ def stream_item_items(item: object, field: str) -> tuple[object, ...]:
     return tuple(value) if isinstance(value, (list, tuple)) else ()
 
 
+_INCOMPLETE_BLOCK_TEXT_FIELDS: Final = ("text", "thinking", "partial_json")
+
+
 @dataclass(frozen=True, slots=True)
 class IncompleteTextPosition:
     block_index: int
+    field: str
+
+
+def _incomplete_block_texts(block_index: int, block: object) -> Iterator[tuple[IncompleteTextPosition, str]]:
+    fields: Final = _dict_or_none(block)
+    if fields is None:
+        return
+    for field in _INCOMPLETE_BLOCK_TEXT_FIELDS:
+        if isinstance(text := fields.get(field), str) and text:
+            yield IncompleteTextPosition(block_index, field), text
 
 
 def incomplete_texts(holder: object) -> tuple[tuple[IncompleteTextPosition, str], ...]:
-    return tuple(
-        (IncompleteTextPosition(block_index), text)
-        for block_index, block in enumerate(stream_item_items(holder, "incomplete_content"))
-        if (fields := _dict_or_none(block)) is not None
-        and fields.get("type") == "incomplete_text"
-        and isinstance(text := fields.get("text"), str)
-        and text
-    )
+    blocks: Final = enumerate(stream_item_items(holder, "incomplete_content"))
+    return tuple(chain.from_iterable(_incomplete_block_texts(block_index, block) for block_index, block in blocks))
 
 
 def write_incomplete_text(holder: object, position: IncompleteTextPosition, text: str) -> None:
     block: Final = stream_item_items(holder, "incomplete_content")[position.block_index]
     if isinstance(block, dict):
-        block["text"] = text
+        block[position.field] = text
+
+
+def _cut_off_fields(holder: object) -> Mapping[object, object] | None:
+    fields: Final = _dict_or_none(stream_item_field(holder, "provider_specific_fields"))
+    return fields if fields is not None and fields.get("incomplete_content") else None
+
+
+def _chat_messages(response: object) -> tuple[object, ...]:
+    return tuple(stream_item_field(choice, "message") for choice in stream_item_items(response, "choices"))
+
+
+def has_cut_off_content(response: object) -> bool:
+    return any(_cut_off_fields(holder) is not None for holder in (*_chat_messages(response), response))
+
+
+def _fields_without_cut_off_content(fields: Mapping[object, object]) -> Mapping[object, object]:
+    stop_details: Final = _dict_or_none(fields.get("stop_details"))
+    unresumable: Final = (
+        {"stop_details": {**stop_details, "resumption": {"type": "unavailable"}}}
+        if stop_details is not None and "resumption" in stop_details
+        else {}
+    )
+    return {**{key: value for key, value in fields.items() if key != "incomplete_content"}, **unresumable}
+
+
+def _content_with_cut_off_text(holder: object, fields: Mapping[object, object]) -> Mapping[str, object]:
+    cut_off_text: Final = "".join(text for position, text in incomplete_texts(fields) if position.field == "text")
+    content: Final = stream_item_field(holder, "content")
+    if not cut_off_text or not (content is None or isinstance(content, str)):
+        return {}
+    return {"content": (content or "") + cut_off_text}
+
+
+def _ordinary_cut_off_fields(holder: object, folds_text: bool) -> Mapping[str, object]:
+    fields: Final = _cut_off_fields(holder)
+    if fields is None:
+        return {}
+    return {
+        **(_content_with_cut_off_text(holder, fields) if folds_text else {}),
+        "provider_specific_fields": dict(_fields_without_cut_off_content(fields)),
+    }
+
+
+_T = TypeVar("_T")
+
+
+def as_ordinary_cut_off_answer(response: _T) -> _T:
+    converted: Final = copy.deepcopy(response)
+    holders: Final = (*((message, True) for message in _chat_messages(converted)), (converted, False))
+    for holder, folds_text in holders:
+        for field, value in _ordinary_cut_off_fields(holder, folds_text).items():
+            if isinstance(holder, dict):
+                holder[field] = value
+            else:
+                setattr(holder, field, value)
+    return converted
 
 
 def blocked_chat_stream_usage(original_response: object) -> tuple[int, int]:

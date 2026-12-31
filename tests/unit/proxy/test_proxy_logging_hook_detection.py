@@ -1853,6 +1853,83 @@ async def test_post_call_success_hook_keeps_native_hook_when_opted_out(monkeypat
     assert routed.native_hooks_ran == []
 
 
+class _ReadsMessageContent(CustomGuardrail):
+    def __init__(self, **kwargs):
+        super().__init__(guardrail_name="reads_message_content", **kwargs)
+        self.seen_contents = []
+
+    async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+        self.seen_contents.extend(choice.message.content for choice in response.choices)
+        return response
+
+
+def _paused_chat_answer():
+    from litellm.types.utils import Choices, Message, ModelResponse
+
+    return ModelResponse(
+        choices=[
+            Choices(
+                finish_reason="length",
+                message=Message(
+                    role="assistant",
+                    content="Step one.",
+                    provider_specific_fields={
+                        "stop_reason": "max_tokens",
+                        "stop_details": {"type": "max_tokens", "resumption": {"type": "available", "token": "state"}},
+                        "incomplete_content": [{"type": "incomplete_text", "text": " Then mail alice@example.com"}],
+                    },
+                ),
+            )
+        ]
+    )
+
+
+async def _guarded_paused_chat_answer(monkeypatch, guardrail):
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    return await ProxyLogging(user_api_key_cache=DualCache()).post_call_success_hook(
+        data={"messages": [{"role": "user", "content": "hi"}]},
+        response=_paused_chat_answer(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_reading_only_message_content_checks_a_paused_answer_as_an_ordinary_cut_off_answer(
+    monkeypatch,
+):
+    guardrail = _ReadsMessageContent(event_hook=GuardrailEventHooks.post_call, default_on=True)
+
+    guarded = await _guarded_paused_chat_answer(monkeypatch, guardrail)
+
+    assert guardrail.seen_contents == ["Step one. Then mail alice@example.com"]
+    assert guarded.choices[0].message.content == "Step one. Then mail alice@example.com"
+    assert guarded.choices[0].message.provider_specific_fields == {
+        "stop_reason": "max_tokens",
+        "stop_details": {"type": "max_tokens", "resumption": {"type": "unavailable"}},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "guardrail",
+    [
+        pytest.param(_AppliesGuardrail(event_hook=GuardrailEventHooks.post_call, default_on=True), id="unified"),
+        pytest.param(_ReadsMessageContent(event_hook=GuardrailEventHooks.post_call, default_on=False), id="not_run"),
+    ],
+)
+async def test_a_paused_answer_keeps_its_cut_off_text_and_token_when_no_content_only_guardrail_checks_it(
+    monkeypatch, guardrail
+):
+    guarded = await _guarded_paused_chat_answer(monkeypatch, guardrail)
+
+    message = guarded.choices[0].message
+    assert message.content == "Step one."
+    assert message.provider_specific_fields["incomplete_content"] == [
+        {"type": "incomplete_text", "text": " Then mail alice@example.com"}
+    ]
+    assert message.provider_specific_fields["stop_details"]["resumption"] == {"type": "available", "token": "state"}
+
+
 def test_callback_capabilities_excludes_opted_out_guardrail_from_iterator_overrides(monkeypatch):
     """An opted-out guardrail must not be registered as an apply_guardrail iterator
     override, or its streamed responses run through the unified pipeline instead of

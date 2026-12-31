@@ -5574,6 +5574,41 @@ def test_redaction_hides_a_paused_answers_resumption_token_and_keeps_its_stop_de
     assert "'type': 'server_timeout'" in logged, logged
 
 
+def _redacted_responses_api_answer(shape: str, response: ResponsesAPIResponse) -> object:
+    match shape:
+        case "object":
+            return perform_redaction({}, response)
+        case "dict":
+            return perform_redaction({}, response.model_dump())
+        case _:
+            return redacted_standard_logging_payload({"response": response.model_dump(), "messages": []})
+
+
+@pytest.mark.parametrize("shape", ["object", "dict", "logging_payload"])
+def test_redaction_hides_a_paused_responses_api_answers_cut_off_text_and_resumption_token(shape: str) -> None:
+    response: Final = ResponsesAPIResponse(
+        id="resp_1",
+        created_at=1,
+        model="claude-haiku-5-5",
+        object="response",
+        status="incomplete",
+        output=[],
+        provider_specific_fields={
+            "stop_reason": "server_timeout",
+            "stop_details": _paused_stop_details(),
+            "incomplete_content": [{"type": "incomplete_text", "text": SECRET}],
+        },
+    )
+
+    redacted: Final = _redacted_responses_api_answer(shape, response)
+    logged: Final = str(redacted.model_dump() if isinstance(redacted, ResponsesAPIResponse) else redacted)
+
+    assert SECRET not in logged, logged
+    assert _RESUMPTION_TOKEN not in logged, logged
+    assert "'type': 'server_timeout'" in logged, logged
+    assert SECRET in str(response.model_dump())
+
+
 def test_redaction_hides_a_resume_requests_resumption_token_and_keeps_its_type() -> None:
     resumption: Final = {"type": "enabled", "token": _RESUMPTION_TOKEN}
     details: Final[dict[str, object]] = {

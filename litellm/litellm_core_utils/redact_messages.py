@@ -1285,11 +1285,17 @@ def _redacted_responses_api_response(
     response: Mapping[str, object], *, redact_instructions: bool = True
 ) -> Mapping[str, object]:
     output: Final = response.get("output")
+    provider_fields: Final = _as_mapping(response.get("provider_specific_fields"))
     redacted: Final = {
         **response,
         "output": _redact_responses_api_output_dict(_RESPONSE_ITEMS.validate_python(output), REDACTED_BY_LITELLM)
         if isinstance(output, list)
         else output,
+        **(
+            {"provider_specific_fields": _redacted_provider_specific_fields(provider_fields)}
+            if provider_fields is not None
+            else {}
+        ),
     }
     return _with_redacted_request_fields(redacted) if redact_instructions else redacted
 
@@ -1447,6 +1453,12 @@ def _with_redacted_hidden_provider_specific_fields(params: Mapping[str, object])
             and (fields := _as_mapping(hidden_params.get("provider_specific_fields"))) is not None
         },
     }
+
+
+def _with_redacted_provider_specific_fields(response: "litellm.ResponsesAPIResponse") -> "litellm.ResponsesAPIResponse":
+    if (fields := _as_mapping(getattr(response, "provider_specific_fields", None))) is not None:
+        setattr(response, "provider_specific_fields", _redacted_provider_specific_fields(fields))  # noqa: B010  # extra attribute
+    return response
 
 
 def _redact_response_hidden_provider_specific_fields(response: object) -> None:
@@ -1668,10 +1680,13 @@ def perform_redaction(
             # Redact reasoning field in ResponsesAPIResponse
             if typed_result.reasoning is not None:
                 typed_result.reasoning = None
-            return typed_result.model_copy(
-                update={"instructions": REDACTED_BY_LITELLM}
-                if redact_streaming_responses and typed_result.instructions is not None
-                else {}
+            _redact_response_hidden_provider_specific_fields(typed_result)
+            return _with_redacted_provider_specific_fields(
+                typed_result.model_copy(
+                    update={"instructions": REDACTED_BY_LITELLM}
+                    if redact_streaming_responses and typed_result.instructions is not None
+                    else {}
+                )
             )
         elif isinstance(_result, litellm.EmbeddingResponse):
             if hasattr(_result, "data") and _result.data is not None:

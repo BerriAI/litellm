@@ -889,8 +889,9 @@ def _raise_untranslatable_responses_fields(
 
 
 def _bridges_to_claude_messages(model: str, custom_llm_provider: str | None) -> bool:
-    """A bridged call whose chat route speaks Anthropic Messages acts on ``resumption`` but cannot
-    return its token in a Responses reply. Other routes keep passing unknown fields on as before."""
+    """A bridged call whose chat route speaks Anthropic Messages acts on ``resumption``, but the Responses
+    API has no field for its token or cut-off text, and resuming through the bridge is unproven. Other
+    routes keep passing unknown fields on as before."""
     from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 
     provider: Final = next((member for member in litellm.LlmProviders if member.value == custom_llm_provider), None)

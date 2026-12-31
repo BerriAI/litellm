@@ -3229,7 +3229,12 @@ class _RecordingEmailMaskingGuardrail(_EmailMaskingGuardrail):
 
 class TestIncompleteContentText:
     @staticmethod
-    def _paused_response(content: str | None) -> ModelResponse:
+    def _paused_response(
+        content: str | None,
+        cut_off_blocks: tuple[dict[str, object], ...] = (
+            {"type": "incomplete_text", "text": "Mail alice@example.com and", "citations": None},
+        ),
+    ) -> ModelResponse:
         return ModelResponse(
             id="chatcmpl-paused",
             created=1,
@@ -3244,9 +3249,7 @@ class TestIncompleteContentText:
                         content=content,
                         provider_specific_fields={
                             "stop_reason": "max_tokens",
-                            "incomplete_content": [
-                                {"type": "incomplete_text", "text": "Mail alice@example.com and", "citations": None}
-                            ],
+                            "incomplete_content": [dict(block) for block in cut_off_blocks],
                         },
                     ),
                 )
@@ -3288,6 +3291,53 @@ class TestIncompleteContentText:
         with pytest.raises(HTTPException):
             await OpenAIChatCompletionsHandler().process_output_response(
                 response=self._paused_response(content=None),
+                guardrail_to_apply=_EmailBlockingGuardrail(guardrail_name="block"),
+            )
+
+    @pytest.mark.asyncio
+    async def test_a_masking_guardrail_masks_a_cut_off_tool_call_and_cut_off_thinking(self) -> None:
+        response: Final = self._paused_response(
+            content=None,
+            cut_off_blocks=(
+                {"type": "incomplete_thinking", "thinking": "Ask alice@example.com"},
+                {
+                    "type": "incomplete_tool_use",
+                    "tool_use_id": "toolu_1",
+                    "name": "send_mail",
+                    "partial_json": '{"to": "alice@example.com", "bo',
+                },
+            ),
+        )
+
+        await OpenAIChatCompletionsHandler().process_output_response(
+            response=response, guardrail_to_apply=_EmailMaskingGuardrail(guardrail_name="mask")
+        )
+
+        assert self._cut_off_blocks(response) == [
+            {"type": "incomplete_thinking", "thinking": "Ask <EMAIL>"},
+            {
+                "type": "incomplete_tool_use",
+                "tool_use_id": "toolu_1",
+                "name": "send_mail",
+                "partial_json": '{"to": "<EMAIL>", "bo',
+            },
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_blocking_guardrail_blocks_on_a_cut_off_tool_call(self) -> None:
+        with pytest.raises(HTTPException):
+            await OpenAIChatCompletionsHandler().process_output_response(
+                response=self._paused_response(
+                    content=None,
+                    cut_off_blocks=(
+                        {
+                            "type": "incomplete_tool_use",
+                            "tool_use_id": "toolu_1",
+                            "name": "send_mail",
+                            "partial_json": '{"to": "alice@example.com"',
+                        },
+                    ),
+                ),
                 guardrail_to_apply=_EmailBlockingGuardrail(guardrail_name="block"),
             )
 

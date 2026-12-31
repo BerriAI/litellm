@@ -5039,6 +5039,35 @@ class TestOutputIncompleteContent:
 
         assert blocked.value.status_code == 400
 
+    @pytest.mark.asyncio
+    async def test_a_masking_guardrail_masks_a_cut_off_server_tool_call(self) -> None:
+        response: Final = {
+            **_paused_response(finished_text=None),
+            "incomplete_content": [
+                {
+                    "type": "incomplete_server_tool_use",
+                    "tool_use_id": "srvtoolu_1",
+                    "name": "web_search",
+                    "partial_json": '{"query": "how to make POISON',
+                }
+            ],
+        }
+
+        await AnthropicMessagesHandler().process_output_response(
+            response=cast(Any, response),
+            guardrail_to_apply=MockCanaryMaskingGuardrail(),
+            litellm_logging_obj=MagicMock(),
+        )
+
+        assert response["incomplete_content"] == [
+            {
+                "type": "incomplete_server_tool_use",
+                "tool_use_id": "srvtoolu_1",
+                "name": "web_search",
+                "partial_json": '{"query": "how to make [BLOCKED]',
+            }
+        ]
+
 
 def _mcp_connector_response(mcp_result_content: object) -> dict[str, object]:
     return {
