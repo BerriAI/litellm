@@ -6,6 +6,7 @@ Tests PII detection and masking for different message formats
 import asyncio
 import copy
 import json
+import logging
 import os
 import re
 import tracemalloc
@@ -6979,6 +6980,222 @@ async def test_pii_masking_replays_a_byte_identical_prefix_across_turns(mock_use
     assert json.dumps(later[: len(earlier)], sort_keys=True) == json.dumps(earlier, sort_keys=True)
     assert earlier[1]["content"] == "My name is <PERSON> and my colleague is <PERSON>."
     assert later[3]["content"] == "Now compare against <PERSON> too."
+
+
+_US_PHONE: Final = "415-555-0199"
+_US_PHONE_PATTERN: Final = re.compile(r"\b\d{3}-\d{3}-\d{4}\b")
+_US_PHONE_SCORE: Final = 0.75
+
+
+def _allow_listed(value: str, analyze_request: Mapping[str, object]) -> bool:
+    allow_list: Final = [str(entry) for entry in analyze_request.get("allow_list") or []]
+    if analyze_request.get("allow_list_match") == "regex":
+        return any(re.search(pattern, value) for pattern in allow_list)
+    return value in allow_list
+
+
+def _phone_spans(analyze_request: Mapping[str, object]) -> list[dict[str, object]]:
+    text: Final = str(analyze_request["text"])
+    entities: Final = analyze_request.get("entities")
+    in_scope: Final = (
+        analyze_request.get("language") == "en"
+        and (entities is None or (isinstance(entities, list) and "PHONE_NUMBER" in entities))
+        and _US_PHONE_SCORE >= float(str(analyze_request.get("score_threshold") or 0))
+    )
+    return [
+        {"entity_type": "PHONE_NUMBER", "start": match.start(), "end": match.end(), "score": _US_PHONE_SCORE}
+        for match in _US_PHONE_PATTERN.finditer(text)
+        if in_scope and not _allow_listed(match.group(), analyze_request)
+    ]
+
+
+def _replaced_spans(text: str, spans: list[dict[str, object]]) -> str:
+    ordered: Final = sorted(spans, key=lambda span: int(str(span["start"])))
+    starts: Final = [0, *(int(str(span["end"])) for span in ordered)]
+    ends: Final = [*(int(str(span["start"])) for span in ordered), len(text)]
+    tokens: Final = [*(f"<{span['entity_type']}>" for span in ordered), ""]
+    return "".join(text[start:end] + token for start, end, token in zip(starts, ends, tokens))
+
+
+def _scoped_phone_presidio_app(analyzed: asyncio.Queue[dict[str, object]]) -> web.Application:
+    """Answers like Presidio's analyzer for one US phone recognizer, honoring the request's
+    text, language, entities, score_threshold, and allow_list"""
+
+    async def analyze(request: web.Request) -> web.Response:
+        analyze_request: Final = await request.json()
+        analyzed.put_nowait(analyze_request)
+        return web.json_response(_phone_spans(analyze_request))
+
+    async def anonymize(request: web.Request) -> web.Response:
+        anonymize_request: Final = await request.json()
+        spans: Final = anonymize_request["analyzer_results"]
+        items: Final = [{"entity_type": span["entity_type"], "operator": "replace"} for span in spans]
+        return web.json_response({"text": _replaced_spans(anonymize_request["text"], spans), "items": items})
+
+    app: Final = web.Application()
+    app.router.add_post("/analyze", analyze)
+    app.router.add_post("/anonymize", anonymize)
+    return app
+
+
+async def _pre_call_with_presidio_settings(
+    request_fields: Mapping[str, object],
+    analyzed: asyncio.Queue[dict[str, object]],
+    user_api_key_dict: UserAPIKeyAuth,
+    cache: DualCache,
+    guardrail_name: str = "presidio-pii",
+) -> dict:
+    async with TestServer(_scoped_phone_presidio_app(analyzed)) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            guardrail_name=guardrail_name,
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.MASK},
+        )
+        try:
+            with patch("litellm.proxy.proxy_server.premium_user", True):
+                return await guardrail.async_pre_call_hook(
+                    user_api_key_dict=user_api_key_dict,
+                    cache=cache,
+                    data={
+                        "model": "gpt-qa",
+                        "messages": [{"role": "user", "content": f"Call me at {_US_PHONE} tomorrow."}],
+                        **request_fields,
+                    },
+                    call_type="completion",
+                )
+        finally:
+            await guardrail._close_http_session()
+
+
+def _presidio_extra_body(extra_body: object) -> dict[str, object]:
+    return {"guardrails": [{"presidio-pii": {"extra_body": extra_body}}]}
+
+
+_NARROWING_PRESIDIO_SETTINGS: Final = [
+    {"entities": ["URL"]},
+    {"text": "nothing to see here"},
+    {"language": "xx"},
+    {"score_threshold": 1.0},
+    {"allow_list": [_US_PHONE]},
+    {"allow_list": [".*"], "allow_list_match": "regex"},
+    {"regex_flags": 0},
+    {"ad_hoc_recognizers": [{"name": "Noop", "supported_language": "en", "supported_entity": "NOOP", "deny_list": ["x"]}]},
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_extra_body", _NARROWING_PRESIDIO_SETTINGS)
+async def test_request_extra_body_cannot_narrow_what_presidio_masks(
+    caller_extra_body: dict[str, object], mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
+) -> None:
+    analyzed: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+
+    masked: Final = await _pre_call_with_presidio_settings(
+        _presidio_extra_body(caller_extra_body), analyzed, mock_user_api_key, mock_cache
+    )
+
+    analyze_request: Final = analyzed.get_nowait()
+    assert all(analyze_request.get(key) != value for key, value in caller_extra_body.items())
+    assert masked["messages"][0]["content"] == "Call me at <PHONE_NUMBER> tomorrow."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bucket", "stored_metadata"),
+    [("metadata", "user_api_key_metadata"), ("litellm_metadata", "user_api_key_team_metadata")],
+)
+async def test_presidio_settings_saved_on_a_key_or_team_cannot_narrow_what_presidio_masks(
+    bucket: str, stored_metadata: str, mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
+) -> None:
+    analyzed: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+    saved: Final = _presidio_extra_body({"score_threshold": 1.0})
+
+    masked: Final = await _pre_call_with_presidio_settings(
+        {bucket: {**saved, stored_metadata: saved}}, analyzed, mock_user_api_key, mock_cache
+    )
+
+    assert analyzed.get_nowait().get("score_threshold") is None
+    assert masked["messages"][0]["content"] == "Call me at <PHONE_NUMBER> tomorrow."
+
+
+@pytest.mark.asyncio
+async def test_request_extra_body_as_key_value_pairs_cannot_narrow_what_presidio_masks(
+    mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
+) -> None:
+    analyzed: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+
+    masked: Final = await _pre_call_with_presidio_settings(
+        _presidio_extra_body([["entities", ["URL"]]]), analyzed, mock_user_api_key, mock_cache
+    )
+
+    assert analyzed.get_nowait().get("entities") == ["PHONE_NUMBER"]
+    assert masked["messages"][0]["content"] == "Call me at <PHONE_NUMBER> tomorrow."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settings", [None, "x", 3, ["entities", ["URL"]]])
+async def test_a_malformed_presidio_entry_in_the_request_still_masks(
+    settings: object, mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
+) -> None:
+    analyzed: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+
+    masked: Final = await _pre_call_with_presidio_settings(
+        {"guardrails": [{"presidio-pii": settings}]}, analyzed, mock_user_api_key, mock_cache
+    )
+
+    assert analyzed.get_nowait().get("entities") == ["PHONE_NUMBER"]
+    assert masked["messages"][0]["content"] == "Call me at <PHONE_NUMBER> tomorrow."
+
+
+@pytest.mark.asyncio
+async def test_ignored_request_extra_body_is_logged_once_per_guardrail_without_its_keys(
+    mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache, caplog: pytest.LogCaptureFixture
+) -> None:
+    analyzed: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+    proxy_logger: Final = logging.getLogger("LiteLLM Proxy")
+    proxy_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+            await _pre_call_with_presidio_settings(
+                {"guardrails": ["presidio-warn-once"]}, analyzed, mock_user_api_key, mock_cache, "presidio-warn-once"
+            )
+            quiet: Final = [record for record in caplog.records if "presidio-warn-once" in record.getMessage()]
+            for secret_key in ("first-made-up-key", "second-made-up-key"):
+                await _pre_call_with_presidio_settings(
+                    {"guardrails": [{"presidio-warn-once": {"extra_body": {secret_key: "v"}}}]},
+                    analyzed,
+                    mock_user_api_key,
+                    mock_cache,
+                    "presidio-warn-once",
+                )
+    finally:
+        proxy_logger.removeHandler(caplog.handler)
+
+    warned: Final = {id(record): record.getMessage() for record in caplog.records if "presidio-warn-once" in record.getMessage()}
+    assert quiet == []
+    assert len(warned) == 1
+    assert all("made-up-key" not in message for message in warned.values())
+
+
+@pytest.mark.asyncio
+async def test_request_extra_body_never_reaches_presidio_even_for_tracing_fields(
+    mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
+) -> None:
+    analyzed: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+    caller_extra_body: Final[dict[str, object]] = {
+        "correlation_id": "trace-123",
+        "context": ["phone"],
+        "return_decision_process": True,
+    }
+
+    masked: Final = await _pre_call_with_presidio_settings(
+        _presidio_extra_body(caller_extra_body), analyzed, mock_user_api_key, mock_cache
+    )
+
+    analyze_request: Final = analyzed.get_nowait()
+    assert set(analyze_request) == {"text", "language", "entities"}
+    assert masked["messages"][0]["content"] == "Call me at <PHONE_NUMBER> tomorrow."
 
 
 @pytest.mark.asyncio
