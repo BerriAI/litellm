@@ -7,13 +7,14 @@ import re
 import time
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol, TypeGuard
 
 import httpx
 from fastapi import HTTPException
 from httpx import Response as HttpxResponse
-from pydantic import SecretStr, TypeAdapter
+from pydantic import BaseModel, ConfigDict, SecretStr, TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -646,16 +647,40 @@ def _model_adds_policies(request_data: Mapping[str, object], model: str, auth: U
         return False
     requested: Final = policy_match_context(request_data, get_metadata_variable_name_from_kwargs(request_data), auth)
     returned: Final = requested.model_copy(update={"model": model})
-    return not _policy_controls(returned) <= _policy_controls(requested)
+    named: Final = _metadata_policy_names(auth)
+    return not _policy_controls(returned, named) <= _policy_controls(requested, named)
 
 
-def _policy_controls(context: PolicyMatchContext) -> frozenset[tuple[str, str]]:
-    """The policies a request matches with the guardrails and pipelines they resolve to, since one policy matched
-    on two models can add a guardrail on only one of them."""
+class _CallerMetadata(BaseModel):
+    model_config = ConfigDict(frozen=True, from_attributes=True)
+
+    metadata: object = None
+    team_metadata: object = None
+    project_metadata: object = None
+
+
+def _metadata_policy_names(auth: UserAPIKeyAuth) -> tuple[str, ...]:
+    """The policies set on the caller's key, team, and project metadata, which the proxy resolved on the requested
+    model before this guardrail ran."""
+    caller: Final = _CallerMetadata.model_validate(auth)
+    listed: Final = (
+        (as_str_mapping(metadata) or {}).get("policies")
+        for metadata in (caller.metadata, caller.team_metadata, caller.project_metadata)
+    )
+    return tuple(dict.fromkeys(chain.from_iterable(map(_str_items, listed))))
+
+
+def _str_items(value: object) -> tuple[str, ...]:
+    return tuple(item for item in value if isinstance(item, str)) if _is_object_list(value) else ()
+
+
+def _policy_controls(context: PolicyMatchContext, named: Sequence[str]) -> frozenset[tuple[str, str]]:
+    """The policies a request matches, by attachment or by name, with the guardrails and pipelines they resolve to,
+    since one policy matched on two models can add a guardrail on only one of them."""
     from litellm.proxy.litellm_pre_call_utils import matched_policies
     from litellm.proxy.policy_engine.policy_resolver import PolicyResolver
 
-    names: Final = list(matched_policies(context)[0])
+    names: Final = list(matched_policies(context, list(named))[0])
     guardrails: Final = PolicyResolver.resolve_guardrails_for_context(context=context, policy_names=names)
     pipelines: Final = PolicyResolver.resolve_pipelines_for_context(context=context, policy_names=names)
     return frozenset(
