@@ -1150,7 +1150,9 @@ def _logged_texts(reply: object) -> tuple[str, ...]:
     )
     choices: Final = TypeAdapter(list[dict[str, object]]).validate_python(dumped["choices"])
     return tuple(
-        str(choice["text"]) if "text" in choice else str(TypeAdapter(dict[str, object]).validate_python(choice["message"])["content"])
+        str(choice["text"])
+        if "text" in choice
+        else str(TypeAdapter(dict[str, object]).validate_python(choice["message"])["content"])
         for choice in choices
     )
 
@@ -1242,6 +1244,19 @@ async def test_a_chat_stream_a_post_call_guardrail_masks_after_delivery_logs_its
     )
 
     masked: Final = ("The capital is [MASKED], not Berlin.",)
+    assert replies == ((masked, masked),)
+
+
+@pytest.mark.asyncio
+async def test_a_text_completion_stream_a_post_call_guardrail_masks_hands_success_callbacks_only_the_masked_text(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies: Final = await _logged_replies_of_a_guarded_stream(
+        "atext_completion", (_MaskingWhileStreaming("Paris"),), respx_mock, monkeypatch
+    )
+
+    masked: Final = ("The capital is [REDACTED], not Berlin.",)
+    assert len(respx_mock.calls) == 1
     assert replies == ((masked, masked),)
 
 
