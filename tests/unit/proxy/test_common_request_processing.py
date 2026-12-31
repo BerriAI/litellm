@@ -71,6 +71,7 @@ from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.messages.responses_adapters.streaming_iterator import AnthropicResponsesStreamWrapper
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, MaskedHTTPStatusError
 from litellm.llms.openai.common_utils import CreatedButUnreadable, read_create_answer
+from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.llms.vertex_ai.gemini.long_decode import AsyncStreamResume
 from litellm.proxy._types import Litellm_EntityType, LitellmUserRoles, ProxyErrorTypes, ProxyException
 from litellm.proxy._types import UserAPIKeyAuth as ProxyUserAPIKeyAuth
@@ -125,6 +126,10 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
 from litellm.proxy.litellm_pre_call_utils import reject_url_valued_destination
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.mcp.parked_stream_dispatch import IN_FLIGHT_ROUND
+from litellm.responses.streaming_iterator import (
+    ResponsesAPIStreamingIterator,
+    settle_responses_stream_after_consumer_left,
+)
 from litellm.router import Router
 from litellm.router_config import build_router_config
 from litellm.router_python_host import python_host
@@ -137,6 +142,7 @@ from litellm.router_rust.invoke.streaming import (
 from litellm.types.router import RouterRateLimitError, RouterRateLimitErrorBasic
 from litellm.types.utils import (
     CachingDetails,
+    CredentialItem,
     Delta,
     GenericStreamingChunk,
     ImageResponse,
@@ -8692,7 +8698,19 @@ class TestCancelOnDisconnect:
             skip_pre_call_logic=True,
         )
 
-    async def test_disconnect_ignored_when_flag_disabled(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "general_settings",
+        (
+            {},
+            {"cancel_on_disconnect": "false"},
+            {"cancel_on_disconnect": "0"},
+            {"cancel_on_disconnect": "no"},
+            {"cancel_on_disconnect": "off"},
+        ),
+    )
+    async def test_disconnect_ignored_when_flag_disabled(
+        self, monkeypatch: pytest.MonkeyPatch, general_settings: dict[str, object]
+    ) -> None:
         upstream_cancelled = asyncio.Event()
         model_response = litellm.ModelResponse()
 
@@ -8706,7 +8724,7 @@ class TestCancelOnDisconnect:
 
         result = await self._drive_base_process_llm_request(
             monkeypatch,
-            general_settings={},
+            general_settings=general_settings,
             llm_call=llm_call,
             request=self._request([{"type": "http.disconnect"}]),
         )
@@ -8714,7 +8732,10 @@ class TestCancelOnDisconnect:
         assert result is model_response
         assert not upstream_cancelled.is_set()
 
-    async def test_disconnect_cancels_upstream_when_flag_enabled(self, monkeypatch):
+    @pytest.mark.parametrize("cancel_on_disconnect", (True, 1, "true", "1", "yes"))
+    async def test_disconnect_cancels_upstream_when_flag_enabled(
+        self, monkeypatch: pytest.MonkeyPatch, cancel_on_disconnect: object
+    ) -> None:
         upstream_cancelled = asyncio.Event()
 
         async def llm_call():
@@ -8728,7 +8749,7 @@ class TestCancelOnDisconnect:
         with pytest.raises(HTTPException) as exc_info:
             await self._drive_base_process_llm_request(
                 monkeypatch,
-                general_settings={"cancel_on_disconnect": True},
+                general_settings={"cancel_on_disconnect": cancel_on_disconnect},
                 llm_call=llm_call,
                 request=self._request([{"type": "http.disconnect"}]),
             )
@@ -8765,6 +8786,117 @@ class TestCancelOnDisconnect:
             await processing
 
         assert cancelled.is_set()
+
+    async def _cut_a_responses_stream_mid_answer(
+        self, monkeypatch: pytest.MonkeyPatch, general_settings: dict[str, object]
+    ) -> tuple[ResponsesAPIStreamingIterator, asyncio.Event, asyncio.Event]:
+        provider_finishes: Final = asyncio.Event()
+        upstream_closed: Final = asyncio.Event()
+
+        def event(event_type: str, sequence_number: int, status: str) -> bytes:
+            body: Final = {
+                "type": event_type,
+                "sequence_number": sequence_number,
+                "response": {
+                    "id": "resp_cut_mid_answer",
+                    "object": "response",
+                    "created_at": 1700000000.0,
+                    "model": "gpt-5.4-nano",
+                    "status": status,
+                    "output": [],
+                    "parallel_tool_calls": True,
+                    "tool_choice": "auto",
+                    "tools": [],
+                },
+            }
+            return f"data: {json.dumps(body)}\n\n".encode()
+
+        class UpstreamStillGenerating:
+            headers: dict[str, str] = {}
+
+            async def aiter_bytes(self) -> AsyncGenerator[bytes, None]:
+                yield event("response.created", 0, "in_progress")
+                await provider_finishes.wait()
+                yield event("response.completed", 1, "completed")
+
+            async def aclose(self) -> None:
+                upstream_closed.set()
+
+        stream: Final = ResponsesAPIStreamingIterator(
+            response=UpstreamStillGenerating(),
+            model="gpt-5.4-nano",
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            logging_obj=LiteLLMLoggingObj(
+                model="gpt-5.4-nano",
+                messages=[{"role": "user", "content": "write a long story"}],
+                stream=True,
+                call_type="aresponses",
+                start_time=datetime.datetime(2026, 1, 1),
+                litellm_call_id="cut-mid-answer",
+                function_id="cut-mid-answer",
+            ),
+            request_data={"model": "gpt-5.4-nano", "input": "write a long story"},
+            custom_llm_provider="openai",
+        )
+
+        async def llm_call() -> ResponsesAPIStreamingIterator:
+            return stream
+
+        await self._drive_base_process_llm_request(
+            monkeypatch,
+            general_settings=general_settings,
+            llm_call=llm_call,
+            request=self._request([]),
+        )
+        assert (await stream.__anext__()).type == "response.created"
+        waiting_on_the_provider: Final = asyncio.ensure_future(stream.__anext__())
+        await asyncio.sleep(0)
+        waiting_on_the_provider.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting_on_the_provider
+        await stream.aclose()
+        return stream, provider_finishes, upstream_closed
+
+    @pytest.mark.parametrize("cancel_on_disconnect", (True, 1, "true", "1", "yes"))
+    async def test_cancel_mode_closes_a_cut_responses_stream_instead_of_reading_it_on(
+        self, monkeypatch: pytest.MonkeyPatch, cancel_on_disconnect: object
+    ) -> None:
+        stream, provider_finishes, upstream_closed = await self._cut_a_responses_stream_mid_answer(
+            monkeypatch, {"cancel_on_disconnect": cancel_on_disconnect}
+        )
+        provider_finishes.set()
+
+        drained: Final = await asyncio.wait_for(settle_responses_stream_after_consumer_left(stream, drain=True), 5)
+
+        assert drained is False
+        assert stream.completed_response is None
+        assert upstream_closed.is_set()
+
+    @pytest.mark.parametrize(
+        "general_settings",
+        (
+            {},
+            {"cancel_on_disconnect": False},
+            {"cancel_on_disconnect": "false"},
+            {"cancel_on_disconnect": "0"},
+            {"cancel_on_disconnect": "no"},
+            {"cancel_on_disconnect": "off"},
+        ),
+    )
+    async def test_without_cancel_mode_a_cut_responses_stream_is_read_on_to_its_final_response(
+        self, monkeypatch: pytest.MonkeyPatch, general_settings: dict[str, object]
+    ) -> None:
+        stream, provider_finishes, upstream_closed = await self._cut_a_responses_stream_mid_answer(
+            monkeypatch, general_settings
+        )
+        assert not upstream_closed.is_set()
+        provider_finishes.set()
+
+        await asyncio.wait_for(settle_responses_stream_after_consumer_left(stream, drain=True), 5)
+
+        assert stream.completed_response is not None
+        assert stream.completed_response.type == "response.completed"
+        assert upstream_closed.is_set()
 
     async def test_499_still_fires_post_call_failure_hook(self):
         """Regression guard: the 499 path must NOT bypass post_call_failure_hook,
@@ -12100,6 +12232,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
         fallback_budget_check: RouterFallbackBudgetCheck | None = None,
         free_models: frozenset[str] = frozenset(),
         extra_models: frozenset[str] = frozenset(),
+        extra_deployments: tuple[Mapping[str, object], ...] = (),
     ) -> tuple[ProxyLogging, litellm.Router, ProxyConfig, list[str]]:
         """Real v3 limiter (the default ``parallel_request_limiter``) wired in through the
         ``proxy_logging_obj`` seam, so ``common_processing_pre_call_logic`` runs for real:
@@ -12157,7 +12290,8 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
                 }
                 for chain in fallbacks
                 for group in (*chain.keys(), *(m for models in chain.values() for m in models), *sorted(extra_models))
-            ],
+            ]
+            + [dict(deployment) for deployment in extra_deployments],
             fallbacks=fallbacks,
             fallback_budget_check=fallback_budget_check,
         )
@@ -12204,10 +12338,11 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
         user_api_key_dict: ProxyUserAPIKeyAuth,
         rig: tuple[ProxyLogging, litellm.Router, ProxyConfig, list[str]],
         general_settings: Mapping[str, object] | None = None,
+        request: Request | None = None,
     ) -> tuple[dict[str, object], LiteLLMLoggingObj]:
         proxy_logging_obj, router, proxy_config, _ = rig
         return await processor._pre_call_with_fallbacks(
-            request=self._chat_request(),
+            request=request or self._chat_request(),
             general_settings=dict(general_settings or {}),
             proxy_logging_obj=proxy_logging_obj,
             user_api_key_dict=user_api_key_dict,
@@ -12402,6 +12537,608 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
         assert data["model"] == fallback
         assert data["service_tier"] == "default"
         assert rig[3] == [primary, fallback]
+
+    @pytest.mark.parametrize(
+        ("team_id", "served_host", "key_owner"),
+        [("team-1", "team-host.local", "team"), (None, "admin-backup.local", "admin")],
+        ids=["team-caller-on-its-team-model", "caller-without-a-team-on-the-admin-deployment"],
+    )
+    @pytest.mark.asyncio
+    async def test_a_dict_fallbacks_credential_is_sent_only_to_a_deployment_outside_the_callers_team(
+        self,
+        team_id: str | None,
+        served_host: str,
+        key_owner: str,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+    ):
+        from litellm.proxy.route_llm_request import route_request
+
+        def stored_api_key(owner: str) -> str:
+            return "-".join((owner, "stored", "credential"))
+
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        monkeypatch.setattr(
+            litellm,
+            "credential_list",
+            [
+                CredentialItem(
+                    credential_name=f"{owner}-credential",
+                    credential_values={"api_key": stored_api_key(owner)},
+                    credential_info={},
+                )
+                for owner in ("admin", "team")
+            ],
+        )
+        primary: Final = "chat-primary"
+        target: Final = {"model": "chat-backup", "litellm_credential_name": "admin-credential", "temperature": 0.3}
+        key: Final = self._otel_key().model_copy(
+            update={"user_role": LitellmUserRoles.PROXY_ADMIN, "team_id": team_id, "router_settings": {"fallbacks": [{primary: [target]}]}}
+        )
+        rig: Final = self._v3_limiter_rig(
+            monkeypatch,
+            key,
+            [{primary: []}],
+            untagged_rate_limited_models=frozenset({primary}),
+            extra_deployments=(
+                {
+                    "model_name": "chat-backup",
+                    "litellm_params": {"model": "openai/backup", "api_base": "https://admin-backup.local/v1"},
+                },
+                {
+                    "model_name": "team-1-chat-backup",
+                    "litellm_params": {
+                        "model": "openai/team-backup",
+                        "api_base": "https://team-host.local/v1",
+                        "litellm_credential_name": "team-credential",
+                    },
+                    "model_info": {"team_id": "team-1", "team_public_model_name": "chat-backup", "db_model": True},
+                },
+            ),
+        )
+        served: Final = respx_mock.post(host=served_host).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-walk",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "backup",
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": "served"}, "finish_reason": "stop"}
+                    ],
+                },
+            )
+        )
+
+        data, _ = await self._run(
+            ProxyBaseLLMRequestProcessing(data={"model": primary, "messages": [{"role": "user", "content": "hi"}]}),
+            key,
+            rig,
+        )
+        await (await route_request(data, rig[1], None, "acompletion", key))
+
+        sent: Final = served.calls[0].request
+        assert (sent.headers["authorization"], json.loads(sent.content)["temperature"]) == (
+            f"Bearer {stored_api_key(key_owner)}",
+            0.3,
+        ), sent.headers
+
+    @pytest.mark.asyncio
+    async def test_a_dict_fallbacks_credential_stays_off_a_name_only_a_team_model_serves_for_an_admin_without_a_team(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ):
+        from litellm.proxy.route_llm_request import route_request
+
+        def stored_api_key(owner: str) -> str:
+            return "-".join((owner, "stored", "credential"))
+
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        monkeypatch.setattr(
+            litellm,
+            "credential_list",
+            [
+                CredentialItem(
+                    credential_name=f"{owner}-credential",
+                    credential_values={"api_key": stored_api_key(owner)},
+                    credential_info={},
+                )
+                for owner in ("admin", "team")
+            ],
+        )
+        primary: Final = "chat-primary"
+        target: Final = {"model": "chat-backup", "litellm_credential_name": "admin-credential", "temperature": 0.3}
+        key: Final = self._otel_key().model_copy(
+            update={
+                "team_id": None,
+                "user_role": LitellmUserRoles.PROXY_ADMIN,
+                "router_settings": {"fallbacks": [{primary: [target]}]},
+            }
+        )
+        rig: Final = self._v3_limiter_rig(
+            monkeypatch,
+            key,
+            [{primary: []}],
+            untagged_rate_limited_models=frozenset({primary}),
+            extra_deployments=(
+                {
+                    "model_name": "team-1-chat-backup",
+                    "litellm_params": {
+                        "model": "openai/team-backup",
+                        "api_base": "https://team-host.local/v1",
+                        "litellm_credential_name": "team-credential",
+                    },
+                    "model_info": {"team_id": "team-1", "team_public_model_name": "chat-backup", "db_model": True},
+                },
+            ),
+        )
+        served: Final = respx_mock.post(host="team-host.local").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-walk",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "team-backup",
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": "served"}, "finish_reason": "stop"}
+                    ],
+                },
+            )
+        )
+
+        data, _ = await self._run(
+            ProxyBaseLLMRequestProcessing(data={"model": primary, "messages": [{"role": "user", "content": "hi"}]}),
+            key,
+            rig,
+        )
+        await (await route_request(data, rig[1], None, "acompletion", key))
+
+        sent: Final = served.calls[0].request
+        assert (sent.headers["authorization"], json.loads(sent.content)["temperature"]) == (
+            f"Bearer {stored_api_key('team')}",
+            0.3,
+        ), sent.headers
+
+    @staticmethod
+    def _stored_api_key(owner: str) -> str:
+        return "-".join((owner, "stored", "credential"))
+
+    def _store_admin_and_team_credentials(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        monkeypatch.setattr(
+            litellm,
+            "credential_list",
+            [
+                CredentialItem(
+                    credential_name=f"{owner}-credential",
+                    credential_values={"api_key": self._stored_api_key(owner)},
+                    credential_info={},
+                )
+                for owner in ("admin", "team")
+            ],
+        )
+
+    @staticmethod
+    def _chat_answer() -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-walk",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "backup",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "served"}, "finish_reason": "stop"}],
+            },
+        )
+
+    async def _walk_through_route_request(
+        self, key: ProxyUserAPIKeyAuth, rig: tuple[ProxyLogging, litellm.Router, ProxyConfig, list[str]], primary: str
+    ) -> None:
+        from litellm.proxy.route_llm_request import route_request
+
+        data, _ = await self._run(
+            ProxyBaseLLMRequestProcessing(data={"model": primary, "messages": [{"role": "user", "content": "hi"}]}),
+            key,
+            rig,
+        )
+        await (await route_request(data, rig[1], None, "acompletion", key))
+
+    @pytest.mark.asyncio
+    async def test_a_walk_credential_stays_off_a_team_model_a_later_router_fallback_reaches(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ):
+        self._store_admin_and_team_credentials(monkeypatch)
+        primary: Final = "chat-primary"
+        target: Final = {"model": "chat-backup", "litellm_credential_name": "admin-credential"}
+        key: Final = self._otel_key().model_copy(
+            update={"user_role": LitellmUserRoles.PROXY_ADMIN, 
+                "team_id": "team-1",
+                "router_settings": {"fallbacks": [{primary: [target]}, {"chat-backup": ["chat-team-only"]}]},
+            }
+        )
+        rig: Final = self._v3_limiter_rig(
+            monkeypatch,
+            key,
+            [{primary: []}],
+            untagged_rate_limited_models=frozenset({primary}),
+            extra_deployments=(
+                {
+                    "model_name": "chat-backup",
+                    "litellm_params": {"model": "openai/backup", "api_base": "https://admin-backup.local/v1"},
+                },
+                {
+                    "model_name": "team-1-chat-team-only",
+                    "litellm_params": {
+                        "model": "openai/team-backup",
+                        "api_base": "https://team-host.local/v1",
+                        "litellm_credential_name": "team-credential",
+                    },
+                    "model_info": {"team_id": "team-1", "team_public_model_name": "chat-team-only", "db_model": True},
+                },
+            ),
+        )
+        admin_host: Final = respx_mock.post(host="admin-backup.local").mock(
+            return_value=httpx.Response(500, json={"error": {"message": "admin backup down"}})
+        )
+        team_host: Final = respx_mock.post(host="team-host.local").mock(return_value=self._chat_answer())
+
+        await self._walk_through_route_request(key, rig, primary)
+
+        assert (
+            admin_host.calls[0].request.headers["authorization"],
+            team_host.calls[0].request.headers["authorization"],
+        ) == (f"Bearer {self._stored_api_key('admin')}", f"Bearer {self._stored_api_key('team')}")
+
+    @pytest.mark.parametrize(
+        ("caller_organization", "sent_organization"),
+        [("caller-org", "caller-org"), ("admin-org", "admin-org"), (None, None)],
+        ids=[
+            "the-callers-own-organization-reaches-the-team-model",
+            "the-callers-organization-equal-to-the-entrys-reaches-the-team-model",
+            "the-entrys-organization-stays-off-the-team-model",
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_walk_drops_only_the_entry_values_on_a_team_model_and_keeps_what_the_caller_sent(
+        self,
+        caller_organization: str | None,
+        sent_organization: str | None,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+    ):
+        from litellm.proxy.route_llm_request import route_request
+
+        self._store_admin_and_team_credentials(monkeypatch)
+        primary: Final = "chat-primary"
+        target: Final = {
+            "model": "chat-backup",
+            "litellm_credential_name": "admin-credential",
+            "organization": "admin-org",
+        }
+        key: Final = self._otel_key().model_copy(
+            update={"user_role": LitellmUserRoles.PROXY_ADMIN, "team_id": "team-1", "router_settings": {"fallbacks": [{primary: [target]}]}}
+        )
+        rig: Final = self._v3_limiter_rig(
+            monkeypatch,
+            key,
+            [{primary: []}],
+            untagged_rate_limited_models=frozenset({primary}),
+            extra_deployments=(
+                {
+                    "model_name": "team-1-chat-backup",
+                    "litellm_params": {
+                        "model": "openai/team-backup",
+                        "api_base": "https://team-host.local/v1",
+                        "litellm_credential_name": "team-credential",
+                    },
+                    "model_info": {"team_id": "team-1", "team_public_model_name": "chat-backup", "db_model": True},
+                },
+            ),
+        )
+        team_host: Final = respx_mock.post(host="team-host.local").mock(return_value=self._chat_answer())
+        headers: Final = [(b"openai-organization", caller_organization.encode())] if caller_organization else []
+        request: Final = Request(
+            {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": headers}
+        )
+
+        data, _ = await self._run(
+            ProxyBaseLLMRequestProcessing(data={"model": primary, "messages": [{"role": "user", "content": "hi"}]}),
+            key,
+            rig,
+            general_settings={"forward_openai_org_id": True},
+            request=request,
+        )
+        await (await route_request(data, rig[1], None, "acompletion", key))
+
+        sent: Final = team_host.calls[0].request
+        assert (sent.headers["authorization"], sent.headers.get("openai-organization")) == (
+            f"Bearer {self._stored_api_key('team')}",
+            sent_organization,
+        ), sent.headers
+
+    @pytest.mark.asyncio
+    async def test_a_walk_drops_the_entrys_headers_on_a_team_model_the_callers_forwarded_headers_do_not_reach(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ):
+        from litellm.proxy.route_llm_request import route_request
+        from litellm.types.router import ModelGroupSettings
+
+        self._store_admin_and_team_credentials(monkeypatch)
+        primary: Final = "chat-primary"
+        monkeypatch.setattr(litellm, "model_group_settings", ModelGroupSettings(forward_client_headers_to_llm_api=[primary]))
+        target: Final = {
+            "model": "chat-backup",
+            "litellm_credential_name": "admin-credential",
+            "headers": {"x-entry-header": "from-entry"},
+        }
+        key: Final = self._otel_key().model_copy(
+            update={"user_role": LitellmUserRoles.PROXY_ADMIN, "team_id": "team-1", "router_settings": {"fallbacks": [{primary: [target]}]}}
+        )
+        rig: Final = self._v3_limiter_rig(
+            monkeypatch,
+            key,
+            [{primary: []}],
+            untagged_rate_limited_models=frozenset({primary}),
+            extra_deployments=(
+                {
+                    "model_name": "team-1-chat-backup",
+                    "litellm_params": {
+                        "model": "openai/team-backup",
+                        "api_base": "https://team-host.local/v1",
+                        "litellm_credential_name": "team-credential",
+                    },
+                    "model_info": {"team_id": "team-1", "team_public_model_name": "chat-backup", "db_model": True},
+                },
+            ),
+        )
+        team_host: Final = respx_mock.post(host="team-host.local").mock(return_value=self._chat_answer())
+        request: Final = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/chat/completions",
+                "headers": [(b"x-caller-tag", b"caller-value")],
+            }
+        )
+
+        data, _ = await self._run(
+            ProxyBaseLLMRequestProcessing(data={"model": primary, "messages": [{"role": "user", "content": "hi"}]}),
+            key,
+            rig,
+            request=request,
+        )
+        await (await route_request(data, rig[1], None, "acompletion", key))
+
+        sent: Final = team_host.calls[0].request
+        assert (sent.headers["authorization"], sent.headers.get("x-entry-header")) == (
+            f"Bearer {self._stored_api_key('team')}",
+            None,
+        ), sent.headers
+
+    def _team_backup_rig(
+        self, monkeypatch: pytest.MonkeyPatch, key: ProxyUserAPIKeyAuth, primary: str
+    ) -> tuple[ProxyLogging, litellm.Router, ProxyConfig, list[str]]:
+        return self._v3_limiter_rig(
+            monkeypatch,
+            key,
+            [{primary: []}],
+            untagged_rate_limited_models=frozenset({primary}),
+            extra_deployments=(
+                {
+                    "model_name": "team-1-chat-backup",
+                    "litellm_params": {
+                        "model": "openai/team-backup",
+                        "api_base": "https://team-host.local/v1",
+                        "litellm_credential_name": "team-credential",
+                    },
+                    "model_info": {"team_id": "team-1", "team_public_model_name": "chat-backup", "db_model": True},
+                },
+            ),
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_logged_body_of_a_walk_onto_a_team_model_never_holds_the_entrys_credential(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ):
+        self._store_admin_and_team_credentials(monkeypatch)
+        primary: Final = "chat-primary"
+        target: Final = {"model": "chat-backup", "litellm_credential_name": "admin-credential"}
+        key: Final = self._otel_key().model_copy(
+            update={"user_role": LitellmUserRoles.PROXY_ADMIN, "team_id": "team-1", "router_settings": {"fallbacks": [{primary: [target]}]}}
+        )
+        rig: Final = self._team_backup_rig(monkeypatch, key, primary)
+
+        data, _ = await self._run(
+            ProxyBaseLLMRequestProcessing(data={"model": primary, "messages": [{"role": "user", "content": "hi"}]}),
+            key,
+            rig,
+        )
+
+        logged_body: Final = data["proxy_server_request"]["body"]
+        assert [field for field in logged_body if "fallback_entry" in field] == [], logged_body
+
+    @pytest.mark.asyncio
+    async def test_a_walk_onto_a_team_model_drops_the_entrys_organization_even_when_the_caller_body_set_one(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ):
+        from litellm.proxy.route_llm_request import route_request
+
+        self._store_admin_and_team_credentials(monkeypatch)
+        primary: Final = "chat-primary"
+        target: Final = {
+            "model": "chat-backup",
+            "litellm_credential_name": "admin-credential",
+            "organization": "admin-org",
+        }
+        key: Final = self._otel_key().model_copy(
+            update={"user_role": LitellmUserRoles.PROXY_ADMIN, "team_id": "team-1", "router_settings": {"fallbacks": [{primary: [target]}]}}
+        )
+        rig: Final = self._team_backup_rig(monkeypatch, key, primary)
+        team_host: Final = respx_mock.post(host="team-host.local").mock(return_value=self._chat_answer())
+
+        data, _ = await self._run(
+            ProxyBaseLLMRequestProcessing(
+                data={"model": primary, "messages": [{"role": "user", "content": "hi"}], "organization": "body-org"}
+            ),
+            key,
+            rig,
+        )
+        await (await route_request(data, rig[1], None, "acompletion", key))
+
+        sent: Final = team_host.calls[0].request
+        assert (sent.headers["authorization"], sent.headers.get("openai-organization")) == (
+            f"Bearer {self._stored_api_key('team')}",
+            None,
+        ), sent.headers
+
+    @pytest.mark.asyncio
+    async def test_a_walk_keeps_the_entrys_extra_headers_off_a_team_model_after_a_later_step_adds_to_them(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ):
+        from litellm.proxy import proxy_server
+        from litellm.proxy.route_llm_request import route_request
+
+        self._store_admin_and_team_credentials(monkeypatch)
+        monkeypatch.setattr(proxy_server, "open_telemetry_logger", object())
+        monkeypatch.setattr(litellm, "forward_traceparent_to_llm_provider", True)
+        primary: Final = "chat-primary"
+        target: Final = {
+            "model": "chat-backup",
+            "litellm_credential_name": "admin-credential",
+            "extra_headers": {"x-entry-extra": "from-entry"},
+        }
+        key: Final = self._otel_key().model_copy(
+            update={"user_role": LitellmUserRoles.PROXY_ADMIN, "team_id": "team-1", "router_settings": {"fallbacks": [{primary: [target]}]}}
+        )
+        rig: Final = self._team_backup_rig(monkeypatch, key, primary)
+        team_host: Final = respx_mock.post(host="team-host.local").mock(return_value=self._chat_answer())
+        traceparent: Final = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+        request: Final = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/chat/completions",
+                "headers": [(b"traceparent", traceparent.encode())],
+            }
+        )
+
+        data, _ = await self._run(
+            ProxyBaseLLMRequestProcessing(data={"model": primary, "messages": [{"role": "user", "content": "hi"}]}),
+            key,
+            rig,
+            request=request,
+        )
+        await (await route_request(data, rig[1], None, "acompletion", key))
+
+        sent: Final = team_host.calls[0].request
+        assert (sent.headers.get("x-entry-extra"), sent.headers.get("traceparent")) == (None, traceparent), sent.headers
+
+    @pytest.mark.asyncio
+    async def test_a_walk_onto_an_admin_model_keeps_the_callers_organization_and_traceparent_beside_the_entrys_fields(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ):
+        from litellm.proxy import proxy_server
+        from litellm.proxy.route_llm_request import route_request
+
+        self._store_admin_and_team_credentials(monkeypatch)
+        monkeypatch.setattr(proxy_server, "open_telemetry_logger", object())
+        monkeypatch.setattr(litellm, "forward_traceparent_to_llm_provider", True)
+        primary: Final = "chat-primary"
+        target: Final = {
+            "model": "chat-backup",
+            "litellm_credential_name": "admin-credential",
+            "organization": "admin-org",
+            "extra_headers": {"x-entry-extra": "from-entry"},
+        }
+        key: Final = self._otel_key().model_copy(update={"user_role": LitellmUserRoles.PROXY_ADMIN, "router_settings": {"fallbacks": [{primary: [target]}]}})
+        rig: Final = self._v3_limiter_rig(
+            monkeypatch,
+            key,
+            [{primary: []}],
+            untagged_rate_limited_models=frozenset({primary}),
+            extra_deployments=(
+                {
+                    "model_name": "chat-backup",
+                    "litellm_params": {"model": "openai/backup", "api_base": "https://admin-backup.local/v1"},
+                },
+            ),
+        )
+        admin_host: Final = respx_mock.post(host="admin-backup.local").mock(return_value=self._chat_answer())
+        traceparent: Final = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+        request: Final = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/chat/completions",
+                "headers": [(b"openai-organization", b"caller-org"), (b"traceparent", traceparent.encode())],
+            }
+        )
+
+        data, _ = await self._run(
+            ProxyBaseLLMRequestProcessing(data={"model": primary, "messages": [{"role": "user", "content": "hi"}]}),
+            key,
+            rig,
+            general_settings={"forward_openai_org_id": True},
+            request=request,
+        )
+        await (await route_request(data, rig[1], None, "acompletion", key))
+
+        sent: Final = admin_host.calls[0].request
+        assert (
+            sent.headers["authorization"],
+            sent.headers.get("openai-organization"),
+            sent.headers.get("x-entry-extra"),
+            sent.headers.get("traceparent"),
+        ) == (f"Bearer {self._stored_api_key('admin')}", "caller-org", "from-entry", traceparent), sent.headers
+
+    @pytest.mark.asyncio
+    async def test_a_walk_credential_reaches_only_the_admin_deployment_of_a_group_a_team_deployment_shares(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ):
+        self._store_admin_and_team_credentials(monkeypatch)
+        primary: Final = "chat-primary"
+        target: Final = {"model": "chat-backup", "litellm_credential_name": "admin-credential"}
+        key: Final = self._otel_key().model_copy(
+            update={"user_role": LitellmUserRoles.PROXY_ADMIN, "team_id": "team-1", "router_settings": {"fallbacks": [{primary: [target]}]}}
+        )
+        rig: Final = self._v3_limiter_rig(
+            monkeypatch,
+            key,
+            [{primary: []}],
+            untagged_rate_limited_models=frozenset({primary}),
+            extra_deployments=(
+                {
+                    "model_name": "chat-backup",
+                    "litellm_params": {
+                        "model": "openai/backup",
+                        "api_base": "https://admin-backup.local/v1",
+                        "order": 1,
+                    },
+                },
+                {
+                    "model_name": "chat-backup",
+                    "litellm_params": {
+                        "model": "openai/team-backup",
+                        "api_base": "https://team-host.local/v1",
+                        "litellm_credential_name": "team-credential",
+                        "order": 2,
+                    },
+                    "model_info": {"team_id": "team-1", "db_model": True},
+                },
+            ),
+        )
+        admin_host: Final = respx_mock.post(host="admin-backup.local").mock(
+            return_value=httpx.Response(500, json={"error": {"message": "admin backup down"}})
+        )
+        team_host: Final = respx_mock.post(host="team-host.local").mock(return_value=self._chat_answer())
+
+        await self._walk_through_route_request(key, rig, primary)
+
+        assert (
+            admin_host.calls[0].request.headers["authorization"],
+            team_host.calls[0].request.headers["authorization"],
+        ) == (f"Bearer {self._stored_api_key('admin')}", f"Bearer {self._stored_api_key('team')}")
 
     HARD_PER_MODEL_LIMITS: Final = MappingProxyType({"disable_fallbacks_on_per_model_rate_limits": True})
 

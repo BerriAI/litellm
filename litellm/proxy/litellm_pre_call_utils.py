@@ -3,6 +3,7 @@ import copy
 import hashlib
 import itertools
 import json
+import os
 import re
 import secrets
 import time
@@ -77,6 +78,7 @@ from litellm.integrations.custom_logger_v2.host import enter_request_scope
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
 from litellm.litellm_core_utils.clientside_credential_handler import (
+    FALLBACK_ENTRY_CREDENTIALS_KWARG,
     is_blank_configurable_credential,
     is_blank_credential,
     is_whitespace_only,
@@ -131,6 +133,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_utils import (
     caller_aws_field_paths,
+    coerce_user_id_to_str,
     get_request_route,
     get_request_route_template,
     reject_unopted_credential_document,
@@ -348,6 +351,19 @@ def _trace_id_from_otel_span(span: "OtelSpan | None") -> str | None:
     return format(trace_id, "032x")
 
 
+def _ignored_caller_trace_id(span: "OtelSpan | None") -> str | None:
+    """The caller's trace id the request's server span did not continue because the proxy ignores context
+    propagation, so LiteLLM's trace id still follows the caller."""
+    if str_to_bool(os.getenv("OTEL_IGNORE_CONTEXT_PROPAGATION")) is not True:
+        return None
+    try:
+        from litellm.integrations.otel.plumbing.named_trace import ignored_caller_trace_id
+    except ImportError:
+        return None
+    trace_id: Final = ignored_caller_trace_id(span)
+    return None if trace_id is None else format(trace_id, "032x")
+
+
 def add_otel_trace_id_to_request(
     data: dict[str, object], _metadata_variable_name: str, parent_otel_span: "OtelSpan | None"
 ) -> None:
@@ -357,7 +373,7 @@ def add_otel_trace_id_to_request(
     requester_metadata: Final = data.get("metadata")
     if any(isinstance(m, dict) and m.get("trace_id") for m in (metadata, requester_metadata)):
         return
-    trace_id: Final = _trace_id_from_otel_span(parent_otel_span)
+    trace_id: Final = _ignored_caller_trace_id(parent_otel_span) or _trace_id_from_otel_span(parent_otel_span)
     if trace_id is None:
         return
     data["litellm_trace_id"] = trace_id  # rebind-ok: data is an out-param
@@ -656,6 +672,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "pillar_response_headers",
     "_guardrail_pipelines",
     "_pipeline_managed_guardrails",
+    FALLBACK_ENTRY_CREDENTIALS_KWARG,
     # Callback-registration fields. ``callbacks``, ``service_callback``,
     # and ``logger_fn`` are read by ``litellm.utils.function_setup`` and
     # appended to process-wide ``litellm.{input,success,failure,_async_*,
@@ -1092,6 +1109,14 @@ def client_pricing_metadata_fields_stripped_for(user_api_key_dict: UserAPIKeyAut
         if _key_or_team_allows_client_pricing_override(user_api_key_dict)
         else _CLIENT_PRICING_METADATA_FIELDS
     )
+
+
+def without_client_callback_credentials(body: Mapping[str, object]) -> Mapping[str, object]:
+    cleaned: Final[dict[str, object]] = copy.deepcopy(  # mutable-ok: _strip_client_callback_credentials strips in place
+        dict(body)
+    )
+    _strip_client_callback_credentials(cleaned)
+    return MappingProxyType(cleaned)
 
 
 def _opts_out_of_message_redaction(fields: Mapping[str, object]) -> bool:
@@ -3813,6 +3838,7 @@ def refresh_proxy_server_request_body_snapshot(
                 "_litellm_strip_stream_usage",
                 "_headroom_request_context",
                 SENT_SESSION_ID_PARAM_KEY,
+                FALLBACK_ENTRY_CREDENTIALS_KWARG,
             }
         )
         | _TRANSPORT_ONLY_CREDENTIAL_KEYS
@@ -3935,6 +3961,25 @@ def guardrail_request_context(
         "method": request.method if isinstance(request, Request) else "GET",
         "headers": _logging_safe_headers_from(headers),
     }
+
+
+async def _validated_header_end_user_id(header_user: str, user_api_key_dict: UserAPIKeyAuth) -> str | None:
+    from litellm.proxy.auth.auth_checks import get_key_end_user_budget_id, resolve_and_validate_end_user_id
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    end_user_id: Final = coerce_user_id_to_str(header_user) if litellm.validate_end_user_id_in_db else header_user
+    if end_user_id is None:
+        return None
+    return await resolve_and_validate_end_user_id(
+        raw_end_user_id=end_user_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        parent_otel_span=user_api_key_dict.parent_otel_span,
+        proxy_logging_obj=proxy_logging_obj,
+        key_end_user_budget_id=get_key_end_user_budget_id(
+            user_api_key_dict.metadata  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # untyped base field
+        ),
+    )
 
 
 async def add_litellm_data_to_request(
@@ -4132,7 +4177,7 @@ async def add_litellm_data_to_request(
     user: Final = LiteLLMProxyRequestSetup.get_user_from_headers(_headers, general_settings)
     if user is not None:
         if user_api_key_dict.end_user_id is None:
-            user_api_key_dict.end_user_id = user
+            user_api_key_dict.end_user_id = await _validated_header_end_user_id(user, user_api_key_dict)
         if "user" not in data:
             data["user"] = user
 
