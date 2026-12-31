@@ -7572,6 +7572,33 @@ class TestCursorToolAllowlist:
         router.aresponses.assert_not_called()
 
     @pytest.mark.parametrize(
+        ("shape", "call_type"),
+        [("chat_nested_tool", "acompletion"), ("chat_flat_tool", "acompletion"), ("responses_flat_tool", "aresponses")],
+    )
+    def test_refused_request_reaches_the_failure_callbacks_like_an_auth_refusal(self, shape: str, call_type: str) -> None:
+        from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+
+        spend_logger: Final = MagicMock(spec=ProxyDBLogger)
+        spend_logger.async_post_call_failure_hook = AsyncMock()
+
+        with patch.object(litellm, "callbacks", [spend_logger]):
+            ProxyLogging._callback_capabilities_cache.clear()
+            try:
+                response: Final = _post_cursor_as_key_allowing_only_get_weather(
+                    _cursor_tool_body(shape, "run_sql"), _router_answering_both_pipelines()
+                )
+            finally:
+                ProxyLogging._callback_capabilities_cache.clear()
+
+        assert response.status_code == 403, response.text
+        spend_logger.async_post_call_failure_hook.assert_awaited_once()
+        failure: Final = spend_logger.async_post_call_failure_hook.await_args.kwargs
+        assert isinstance(failure["original_exception"], ProxyException)
+        assert failure["original_exception"].type == "tool_access_denied"
+        assert failure["user_api_key_dict"].request_route == "/cursor/chat/completions"
+        assert failure["request_data"]["call_type"] == call_type
+
+    @pytest.mark.parametrize(
         ("shape", "dispatch"),
         [("chat_nested_tool", "acompletion"), ("responses_flat_tool", "aresponses")],
     )
