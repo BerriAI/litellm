@@ -207,7 +207,7 @@ def restored_text(text: str, token_map: TokenMap, *, as_json: bool = False) -> R
     return reduce(_with_one_answer_undone, lookups, RestoredText(text, 0))
 
 
-def _is_json_document(text: str) -> bool:
+def is_json_document(text: str) -> bool:
     if not text.lstrip().startswith(("{", "[")):
         return False
     try:
@@ -222,7 +222,7 @@ def _json_held_in(json_string: str) -> str | None:
         held: Final = _JSON_STRING.validate_json(json_string)
     except ValidationError:
         return None
-    return held if _is_json_document(held) else None
+    return held if is_json_document(held) else None
 
 
 def _restored_string(json_string: str, token_map: TokenMap) -> str:
@@ -264,18 +264,23 @@ def restored_json(document: str, token_map: TokenMap) -> str:
     return "".join(_restored_parts(parts, token_map, are_escaped=are_escaped) for are_escaped, parts in runs)
 
 
-def restored_json_fields(document: str, token_map: TokenMap) -> str:
+def restored_json_fields(
+    document: str, token_map: TokenMap, *, on_change: Callable[[int, int, str], None] | None = None
+) -> str:
     def restore(field: re.Match[str]) -> str:
         if _MEMBER_SEPARATOR.match(document, field.end()):
             return field.group()
-        return _restored_part(field.group(), token_map, strings_only=True)
+        value: Final = _restored_part(field.group(), token_map, strings_only=True)
+        if on_change is not None and value != field.group():
+            on_change(field.start(), field.end(), value)
+        return value
 
     return _JSON_STRINGS.sub(restore, document)
 
 
 def restored_json_reply(text: str, token_map: TokenMap, *, strings_only: bool = False) -> str:
     """A model asked for JSON can still answer in prose, where quotes do not mark strings."""
-    if not _is_json_document(text):
+    if not is_json_document(text):
         return restored_text(text, token_map, as_json=True).text
     return restored_json_fields(text, token_map) if strings_only else restored_json(text, token_map)
 
