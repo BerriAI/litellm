@@ -4451,7 +4451,7 @@ class Logging(LiteLLMLoggingBaseClass):
             response=response,
             upstream_charge=charge,
             route_cost=self._route_priced_cost if charge is None else None,
-            breakdown=self.cost_breakdown,
+            breakdown=self.cost_breakdown if charge is None else None,
             bridged=None
             if self.bridged_model_response is self._failed_attempt_bridged
             else self.bridged_model_response,

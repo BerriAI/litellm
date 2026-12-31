@@ -12403,6 +12403,28 @@ def test_two_failed_attempts_are_both_owed_on_top_of_the_answer() -> None:
     assert payload["response_cost"] == pytest.approx(0.5 + 0.03 + alone)
 
 
+def test_a_free_refusal_the_route_priced_does_not_hide_the_stated_cost_of_the_next_one() -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
+    refused: Final = _upstream_messages_reply({"input_tokens": 11, "output_tokens": 2})
+    logging_obj: Final = _logging_obj_answered_by(refused, False, "anthropic")
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    logging_obj.cost_breakdown = {"original_cost": 0.001, "discount_percent": 1.0, "total_cost": 0.0}
+    logging_obj.record_route_cost(0.0)
+    _schedule_async_success_logging(logging_obj, refused, now, now, False)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    logging_obj.model_call_details["custom_llm_provider"] = "edenai"
+    logging_obj.model = "unpriced-model"
+    logging_obj.record_upstream_charge(0.03)
+    _schedule_async_success_logging(logging_obj, refused, now, now, False)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == [0.0, 0.03]
+
+
 def test_the_stated_cost_of_every_tool_round_is_owed_when_the_next_call_fails() -> None:
     from litellm.utils import _schedule_async_success_logging
 
