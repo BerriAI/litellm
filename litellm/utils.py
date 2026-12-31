@@ -8144,19 +8144,24 @@ def _first_registered_match(
     return next(matches, (None, None))
 
 
-_RESPONSES_ROUTING_PREFIX: Final = "responses/"
-_PROVIDERS_WITH_RESPONSES_ROUTING_PREFIX: Final = frozenset(("openai", "azure"))
+def _without_api_route(provider_local_model: str, provider: str) -> str:
+    if provider == "azure":
+        # TODO: move to Azure OpenAI's own code once it registers a BaseLLMModelInfo class
+        return provider_local_model.removeprefix("responses/")
+    provider_model_info: Final = (
+        ProviderConfigManager.get_provider_model_info(model=provider_local_model, provider=LlmProviders(provider))
+        if provider in LlmProvidersSet
+        else None
+    )
+    if provider_model_info is None:
+        return provider_local_model
+    return provider_model_info.get_model_without_api_route(provider_local_model)
 
 
 def _strip_api_routing_prefix(model: str, custom_llm_provider: str | None) -> str:
-    if _RESPONSES_ROUTING_PREFIX not in model:
-        return model
     provider: Final = custom_llm_provider or model.split("/", 1)[0]
-    if provider not in _PROVIDERS_WITH_RESPONSES_ROUTING_PREFIX:
-        return model
     provider_prefix: Final = f"{provider}/" if model.startswith(f"{provider}/") else ""
-    provider_local_model: Final = model[len(provider_prefix) :]
-    return provider_prefix + provider_local_model.removeprefix(_RESPONSES_ROUTING_PREFIX)
+    return provider_prefix + _without_api_route(model[len(provider_prefix) :], provider)
 
 
 def _has_registered_price(candidates: Sequence[str], custom_llm_provider: str | None) -> bool:

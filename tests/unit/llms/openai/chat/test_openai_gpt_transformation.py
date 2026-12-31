@@ -3763,3 +3763,28 @@ def test_gateway_tool_result_pdf_part_follows_the_cost_map_provider_before_the_m
     )
 
     assert sent["messages"][-1]["content"][-1]["type"] == expected_part_type
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        pytest.param("responses/gpt-4o", "gpt-4o", id="responses_api_route"),
+        pytest.param("responses/ft:gpt-4o:my-org::id", "ft:gpt-4o:my-org::id", id="route_before_a_fine_tune"),
+        pytest.param("gpt-4o", "gpt-4o", id="no_route"),
+        pytest.param("eu/gpt-4o", "eu/gpt-4o", id="first_segment_that_is_not_an_api_route"),
+        pytest.param("gpt-4o/responses/", "gpt-4o/responses/", id="route_word_after_the_model"),
+    ],
+)
+def test_openai_model_without_api_route_drops_only_a_leading_responses_route(model: str, expected: str) -> None:
+    assert OpenAIGPTConfig().get_model_without_api_route(model) == expected
+
+
+def test_openai_compatible_provider_does_not_inherit_the_openai_api_routes() -> None:
+    assert DeepSeekChatConfig().get_model_without_api_route("responses/deepseek-chat") == "responses/deepseek-chat"
+
+
+def test_openai_responses_route_model_reads_the_prices_the_openai_provider_names() -> None:
+    routed: Final = litellm.cost_per_token(model="openai/responses/gpt-4o", prompt_tokens=1000, completion_tokens=500)
+
+    assert routed == litellm.cost_per_token(model="openai/gpt-4o", prompt_tokens=1000, completion_tokens=500)
+    assert routed[0] > 0 and routed[1] > 0
