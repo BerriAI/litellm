@@ -18174,7 +18174,7 @@ async def _count_request_tokens(
             request.model_dump(
                 include={name for name in COUNTED_CHAT_PARAMS if name not in dropped_params}, exclude_none=True
             ),
-            deployment_defaults,
+            {name: value for name, value in deployment_defaults.items() if name not in dropped_params},
             (),
             drop_policy(count_litellm_params),
         )

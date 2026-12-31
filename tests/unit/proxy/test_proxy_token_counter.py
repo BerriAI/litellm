@@ -12107,13 +12107,19 @@ _RESPONSES_REPLY: Final = {
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("set_on_deployment", [False, True])
 @pytest.mark.parametrize("model", ["openai/o3-deep-research", "openai/gpt-4", "openai/gpt-4.1"])
 async def test_utils_count_sends_a_json_schema_only_when_drop_params_inference_sends_it(
-    monkeypatch: pytest.MonkeyPatch, model: str
+    monkeypatch: pytest.MonkeyPatch, model: str, set_on_deployment: bool
 ) -> None:
+    deployment_format: Final = {"response_format": _STRICT_WEATHER_FORMAT} if set_on_deployment else {}
+    request_format: Final = {} if set_on_deployment else {"response_format": _STRICT_WEATHER_FORMAT}
     router: Final = Router(
         model_list=[
-            {"model_name": "schema-model", "litellm_params": {"model": model, "api_key": "<API_KEY>", "drop_params": True}}
+            {
+                "model_name": "schema-model",
+                "litellm_params": {"model": model, "api_key": "<API_KEY>", "drop_params": True, **deployment_format},
+            }
         ],
         num_retries=0,
     )
@@ -12132,9 +12138,9 @@ async def test_utils_count_sends_a_json_schema_only_when_drop_params_inference_s
         count: Final = respx.post("https://api.openai.com/v1/responses/input_tokens").mock(
             return_value=httpx.Response(200, json={"input_tokens": 9})
         )
-        await router.acompletion(model="schema-model", messages=messages, response_format=_STRICT_WEATHER_FORMAT)
+        await router.acompletion(model="schema-model", messages=messages, **request_format)
         await count_request_tokens(
-            request=TokenCountRequest(model="schema-model", messages=messages, response_format=_STRICT_WEATHER_FORMAT),
+            request=TokenCountRequest(model="schema-model", messages=messages, **request_format),
             call_endpoint=True,
         )
 
