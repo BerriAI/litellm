@@ -381,7 +381,11 @@ class TestSkipMetricsValidation:
     def test_a_databricks_pair_the_caller_sent_counts_only_on_a_databricks_call(
         self, prometheus_logger, provider, expected
     ):
-        body: Final = {"model": "shared-deployment", "databricks_client_id": "caller-id", "databricks_client_secret": "x"}
+        body: Final = {
+            "model": "shared-deployment",
+            "databricks_client_id": "caller-id",
+            "databricks_client_secret": "x",
+        }
         kwargs: Final = {
             "exception": litellm.AuthenticationError(message="Unauthorized", llm_provider=provider, model="m"),
             "litellm_params": {"custom_llm_provider": provider, "proxy_server_request": {"body": body}},

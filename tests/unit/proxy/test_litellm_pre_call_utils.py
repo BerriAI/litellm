@@ -10498,7 +10498,11 @@ async def test_add_litellm_data_to_request_drops_blank_caller_oauth_pair_in_fall
             fallback_key: [
                 "plain-model",
                 {"model": "blank-pair-model", "databricks_client_id": "", "databricks_client_secret": None},
-                {"model": "caller-pair-model", "databricks_client_id": "caller-id", "databricks_client_secret": "caller-secret"},
+                {
+                    "model": "caller-pair-model",
+                    "databricks_client_id": "caller-id",
+                    "databricks_client_secret": "caller-secret",
+                },
             ]
         }
     )
@@ -10506,7 +10510,11 @@ async def test_add_litellm_data_to_request_drops_blank_caller_oauth_pair_in_fall
     assert updated[fallback_key] == [
         "plain-model",
         {"model": "blank-pair-model"},
-        {"model": "caller-pair-model", "databricks_client_id": "caller-id", "databricks_client_secret": "caller-secret"},
+        {
+            "model": "caller-pair-model",
+            "databricks_client_id": "caller-id",
+            "databricks_client_secret": "caller-secret",
+        },
     ]
 
 
@@ -10523,7 +10531,11 @@ async def test_add_litellm_data_to_request_drops_blank_caller_oauth_pair_in_grou
                     group: [
                         "plain-model",
                         {"model": "blank-pair-model", "databricks_client_id": "", "databricks_client_secret": None},
-                        {"model": "caller-pair-model", "databricks_client_id": "caller-id", "databricks_client_secret": "caller-secret"},
+                        {
+                            "model": "caller-pair-model",
+                            "databricks_client_id": "caller-id",
+                            "databricks_client_secret": "caller-secret",
+                        },
                     ]
                 }
             ]
@@ -10535,7 +10547,11 @@ async def test_add_litellm_data_to_request_drops_blank_caller_oauth_pair_in_grou
             group: [
                 "plain-model",
                 {"model": "blank-pair-model"},
-                {"model": "caller-pair-model", "databricks_client_id": "caller-id", "databricks_client_secret": "caller-secret"},
+                {
+                    "model": "caller-pair-model",
+                    "databricks_client_id": "caller-id",
+                    "databricks_client_secret": "caller-secret",
+                },
             ]
         }
     ]
@@ -10548,7 +10564,9 @@ async def test_add_litellm_data_to_request_drops_blank_caller_oauth_pair_in_nest
             "fallbacks": [
                 {
                     "model": "outer-model",
-                    "fallbacks": [{"model": "nested-blank-model", "databricks_client_id": "", "databricks_client_secret": ""}],
+                    "fallbacks": [
+                        {"model": "nested-blank-model", "databricks_client_id": "", "databricks_client_secret": ""}
+                    ],
                 }
             ],
             "router_settings_override": {
@@ -10558,7 +10576,9 @@ async def test_add_litellm_data_to_request_drops_blank_caller_oauth_pair_in_nest
     )
 
     assert updated["fallbacks"] == [{"model": "outer-model", "fallbacks": [{"model": "nested-blank-model"}]}]
-    assert updated["router_settings_override"] == {"fallbacks": [{"primary-model": [{"model": "override-blank-model"}]}]}
+    assert updated["router_settings_override"] == {
+        "fallbacks": [{"primary-model": [{"model": "override-blank-model"}]}]
+    }
 
 
 @pytest.mark.asyncio
