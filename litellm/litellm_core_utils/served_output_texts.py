@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import reduce
 from itertools import chain
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, NamedTuple, TypeAlias, TypeVar
@@ -13,6 +14,7 @@ from typing import Annotated, Final, Literal, NamedTuple, TypeAlias, TypeVar
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
+from litellm.responses.litellm_completion_transformation.reasoning_items import minted_thinking_blocks
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
     ResponseCompletedEvent,
@@ -106,10 +108,15 @@ class _ServedCall(NamedTuple):
     is_custom_input: bool
 
 
-class _CustomToolArguments(LiteLLMBaseModel):
-    model_config = ConfigDict(frozen=True, extra="allow")
+class _ServedMessageParts(NamedTuple):
+    arguments: Mapping[str, _ServedCall]
+    thinking_by_signature: Mapping[str, str]
 
-    content: str
+
+class _ThinkingRewrite(NamedTuple):
+    block: object
+    logged: str
+    served: str
 
 
 class _ChatChoices(LiteLLMBaseModel):
@@ -365,13 +372,30 @@ def _overlaid_chat_log(logged: Mapping[str, object], served: ServedResponsesOutp
     chat_texts: Final = _responses_chat_texts(served)
     with_texts: Final = _overlaid_choices(logged, chat_texts) if chat_texts is not None else None
     choices: Final = (with_texts or logged).get("choices")
-    with_arguments: Final = _choices_with_served_arguments(choices, _served_call_arguments(served))
-    return {"choices": with_arguments} if with_arguments is not None else with_texts
+    with_parts: Final = _choices_with_served_parts(choices, _served_message_parts(served))
+    return {"choices": with_parts} if with_parts is not None else with_texts
 
 
-def _served_call_arguments(served: ServedResponsesOutput) -> Mapping[str, _ServedCall]:
+def _served_message_parts(served: ServedResponsesOutput) -> _ServedMessageParts:
     calls: Final = tuple(_served_call_or_none(item) for item in served.items)
-    return MappingProxyType(dict(call for call in calls if call is not None))
+    return _ServedMessageParts(
+        arguments=MappingProxyType(dict(call for call in calls if call is not None)),
+        thinking_by_signature=_served_thinking_by_signature(served),
+    )
+
+
+def _served_thinking_by_signature(served: ServedResponsesOutput) -> Mapping[str, str]:
+    reasoning_items: Final = (item for item in served.items if _field(item, "type") == "reasoning")
+    blocks: Final = chain.from_iterable(
+        minted_thinking_blocks(_field(item, "encrypted_content")) for item in reasoning_items
+    )
+    return MappingProxyType(
+        {
+            signature: text
+            for signature, text in ((block.get("signature"), block.get("thinking")) for block in blocks)
+            if isinstance(signature, str) and isinstance(text, str)
+        }
+    )
 
 
 def _served_call_or_none(item: object) -> tuple[str, _ServedCall] | None:
@@ -386,30 +410,75 @@ def _served_call_or_none(item: object) -> tuple[str, _ServedCall] | None:
             return call.call_id, _ServedCall(call.input, is_custom_input=True)
 
 
-def _choices_with_served_arguments(choices: object, arguments: Mapping[str, _ServedCall]) -> list[object] | None:
-    if not arguments:
+def _choices_with_served_parts(choices: object, parts: _ServedMessageParts) -> list[object] | None:
+    if not parts.arguments and not parts.thinking_by_signature:
         return None
     try:
         logged_choices: Final = _JSON_LIST.validate_python(choices)
     except ValidationError:
         return None
-    served_choices: Final = [_choice_with_served_arguments(choice, arguments) for choice in logged_choices]
+    served_choices: Final = [_choice_with_served_parts(choice, parts) for choice in logged_choices]
     return None if served_choices == logged_choices else served_choices
 
 
-def _choice_with_served_arguments(choice: object, arguments: Mapping[str, _ServedCall]) -> object:
+def _choice_with_served_parts(choice: object, parts: _ServedMessageParts) -> object:
     choice_obj: Final = _as_json_object(choice)
     message: Final = _as_json_object(choice_obj.get("message")) if choice_obj is not None else None
     if choice_obj is None or message is None:
         return choice
+    served_message: Final = _message_with_served_thinking(
+        _message_with_served_arguments(message, parts.arguments), parts.thinking_by_signature
+    )
+    return choice if served_message == message else {**choice_obj, "message": served_message}
+
+
+def _message_with_served_arguments(
+    message: Mapping[str, object], arguments: Mapping[str, _ServedCall]
+) -> Mapping[str, object]:
     try:
         tool_calls: Final = _JSON_LIST.validate_python(message.get("tool_calls"))
     except ValidationError:
-        return choice
+        return message
     served_calls: Final = [_tool_call_with_served_arguments(call, arguments) for call in tool_calls]
-    if served_calls == tool_calls:
-        return choice
-    return {**choice_obj, "message": {**message, "tool_calls": served_calls}}
+    return message if served_calls == tool_calls else {**message, "tool_calls": served_calls}
+
+
+def _message_with_served_thinking(
+    message: Mapping[str, object], thinking_by_signature: Mapping[str, str]
+) -> Mapping[str, object]:
+    try:
+        blocks: Final = _JSON_LIST.validate_python(message.get("thinking_blocks"))
+    except ValidationError:
+        return message
+    rewrites: Final = tuple(_thinking_rewrite(block, thinking_by_signature) for block in blocks)
+    changed: Final = tuple(rewrite for rewrite in rewrites if rewrite is not None)
+    if not changed:
+        return message
+    served_blocks: Final = [
+        rewrite.block if rewrite is not None else block for block, rewrite in zip(blocks, rewrites, strict=True)
+    ]
+    reasoning: Final = message.get("reasoning_content")
+    return {
+        **message,
+        "thinking_blocks": served_blocks,
+        **({"reasoning_content": _served_reasoning(reasoning, changed)} if isinstance(reasoning, str) else {}),
+    }
+
+
+def _thinking_rewrite(block: object, thinking_by_signature: Mapping[str, str]) -> _ThinkingRewrite | None:
+    fields: Final = _as_json_object(block)
+    if fields is None:
+        return None
+    signature: Final = fields.get("signature")
+    logged: Final = fields.get("thinking")
+    served: Final = thinking_by_signature.get(signature) if isinstance(signature, str) else None
+    if not isinstance(logged, str) or served is None or served == logged:
+        return None
+    return _ThinkingRewrite({**fields, "thinking": served}, logged, served)
+
+
+def _served_reasoning(reasoning: str, rewrites: Sequence[_ThinkingRewrite]) -> str:
+    return reduce(lambda text, rewrite: text.replace(rewrite.logged, rewrite.served), rewrites, reasoning)
 
 
 def _tool_call_with_served_arguments(tool_call: object, arguments: Mapping[str, _ServedCall]) -> object:
@@ -431,13 +500,18 @@ def _tool_call_with_served_arguments(tool_call: object, arguments: Mapping[str, 
 def _custom_tool_arguments(logged_arguments: object, served_input: str) -> str:
     """The chat bridge sends a custom tool as a function whose arguments wrap its input in ``content``, and serves the
     unwrapped input, so the served input goes back inside the same wrapper."""
+    if not isinstance(logged_arguments, str):
+        return served_input
     try:
-        wrapped: Final = _CustomToolArguments.model_validate_json(
-            logged_arguments if isinstance(logged_arguments, str) else ""
-        )
+        wrapped: Final = _JSON_OBJECT.validate_json(logged_arguments)
     except ValidationError:
         return served_input
-    return json.dumps({**wrapped.model_dump(), "content": served_input})
+    logged_input: Final = wrapped.get("content")
+    if not isinstance(logged_input, str):
+        return served_input
+    if logged_input == served_input:
+        return logged_arguments
+    return json.dumps({**wrapped, "content": served_input}, ensure_ascii=False)
 
 
 def _overlaid_choices(logged: Mapping[str, object], served_texts: object) -> Mapping[str, object] | None:

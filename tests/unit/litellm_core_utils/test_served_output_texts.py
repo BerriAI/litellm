@@ -646,3 +646,89 @@ def test_a_served_custom_tool_input_overwrites_the_bridged_chat_tool_call_in_its
 
     assert _logged_call_arguments(with_served_output_texts(logged, served)) == (expected,)
     assert _logged_call_arguments(overlay_served_output_texts(logged.model_dump(), served)) == (expected,)
+
+
+@pytest.mark.parametrize(
+    "logged_arguments, served_input, expected",
+    [
+        ('{"note": "x", "content": "Zürich"}', "Zürich", '{"note": "x", "content": "Zürich"}'),
+        ('{"note": "Zürich", "content": "move to Paris"}', "move to <CITY>", '{"note": "Zürich", "content": "move to <CITY>"}'),
+    ],
+)
+def test_a_bridged_custom_tool_call_keeps_the_logged_key_order_and_characters(
+    logged_arguments: str, served_input: str, expected: str
+) -> None:
+    served: Final = served_stream_output_texts(_served_reply_stream(_served_custom_tool_reply(served_input)))
+    logged: Final = _bridged_custom_tool_log(logged_arguments)
+
+    assert _logged_call_arguments(with_served_output_texts(logged, served)) == (expected,)
+    assert _logged_call_arguments(overlay_served_output_texts(logged.model_dump(), served)) == (expected,)
+
+
+def _served_thinking_reply(thinking: str, signature: str) -> ResponsesAPIResponse:
+    return ResponsesAPIResponse(
+        id="resp-1",
+        created_at=1,
+        object="response",
+        status="completed",
+        output=[
+            {
+                "type": "reasoning",
+                "id": "rs-1",
+                "summary": [],
+                "encrypted_content": json.dumps([{"type": "thinking", "thinking": thinking, "signature": signature}]),
+            },
+            {
+                "type": "message",
+                "id": "msg-1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": MASKED, "annotations": []}],
+            },
+        ],
+    )
+
+
+def _bridged_thinking_log(thinking: str) -> ModelResponse:
+    return ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="stop",
+                message=Message(
+                    content=RAW,
+                    role="assistant",
+                    reasoning_content=thinking,
+                    thinking_blocks=[{"type": "thinking", "thinking": thinking, "signature": "sig-1"}],
+                ),
+            )
+        ]
+    )
+
+
+def _logged_thinking(response: object) -> tuple[object, tuple[object, ...]]:
+    reply: Final = TypeAdapter(dict[str, object]).validate_python(
+        response.model_dump() if isinstance(response, ModelResponse) else response
+    )
+    choices: Final = TypeAdapter(list[dict[str, object]]).validate_python(reply["choices"])
+    message: Final = TypeAdapter(dict[str, object]).validate_python(choices[0]["message"])
+    blocks: Final = TypeAdapter(list[dict[str, object]]).validate_python(message["thinking_blocks"])
+    return message["reasoning_content"], tuple(block["thinking"] for block in blocks)
+
+
+def test_a_served_thinking_block_overwrites_the_bridged_chat_reasoning_with_its_signature():
+    served: Final = served_stream_output_texts(_served_reply_stream(_served_thinking_reply("They mean <CITY>.", "sig-1")))
+    logged: Final = _bridged_thinking_log("They mean Paris.")
+
+    expected: Final = ("They mean <CITY>.", ("They mean <CITY>.",))
+    assert _logged_thinking(with_served_output_texts(logged, served)) == expected
+    assert _logged_thinking(overlay_served_output_texts(logged.model_dump(), served)) == expected
+
+
+def test_a_served_thinking_block_with_another_signature_leaves_the_bridged_chat_reasoning_alone():
+    served: Final = served_stream_output_texts(_served_reply_stream(_served_thinking_reply("They mean <CITY>.", "sig-2")))
+    logged: Final = _bridged_thinking_log("They mean Paris.")
+
+    expected: Final = ("They mean Paris.", ("They mean Paris.",))
+    assert _logged_thinking(with_served_output_texts(logged, served)) == expected
+    assert _logged_thinking(overlay_served_output_texts(logged.model_dump(), served)) == expected
