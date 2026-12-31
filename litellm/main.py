@@ -8116,10 +8116,11 @@ def moderation(
         litellm_params=kwargs,
     )
 
+    timeout: Final = _moderation_timeout(kwargs)
     if model is not None:
-        response = openai_client.moderations.create(input=input, model=model)
+        response = openai_client.moderations.create(input=input, model=model, timeout=timeout)
     else:
-        response = openai_client.moderations.create(input=input)
+        response = openai_client.moderations.create(input=input, timeout=timeout)
 
     response_dict: Final[dict] = response.model_dump()
     return litellm.utils.LiteLLMResponseObjectHandler.convert_to_moderation_response(
@@ -8158,6 +8159,12 @@ def _moderation_api_key(key_provider: str | None, api_key: str | None, dynamic_a
     if accepts_openai_key(key_provider):
         return api_key or litellm.api_key or _openai_key_fallback(key_provider)
     return api_key or litellm.api_key or dynamic_api_key or _openai_key_fallback(key_provider)
+
+
+def _moderation_timeout(kwargs: Mapping[str, object]) -> float | httpx.Timeout | openai.NotGiven:
+    configured: Final = (kwargs.get("timeout"), kwargs.get("request_timeout"), get_configured_request_timeout())
+    timeout: Final = next((value for value in configured if value is not None), None)
+    return openai.NOT_GIVEN if timeout is None else CompletionTimeout.as_limit(timeout)
 
 
 @client
@@ -8225,10 +8232,11 @@ async def amoderation(
             },
         )
 
+    timeout: Final = _moderation_timeout(kwargs)
     if model is not None:
-        response = await _openai_client.moderations.create(input=input, model=model)
+        response = await _openai_client.moderations.create(input=input, model=model, timeout=timeout)
     else:
-        response = await _openai_client.moderations.create(input=input)
+        response = await _openai_client.moderations.create(input=input, timeout=timeout)
     response_dict: Final[dict] = response.model_dump()
     return litellm.utils.LiteLLMResponseObjectHandler.convert_to_moderation_response(
         response_object=response_dict,
