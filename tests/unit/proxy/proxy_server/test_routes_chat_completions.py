@@ -348,7 +348,6 @@ def test_chat_completion_pipeline_error(client, auth_as, patched_chat_error, pat
     assert "error" in response.json() or response.text != ""
 
 
-
 _STREAM_BODY: Final = (
     'data: {"id":"c1","object":"chat.completion.chunk","created":0,"model":"m",'
     '"choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}],'

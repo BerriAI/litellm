@@ -28,7 +28,7 @@ import httpx
 import pytest
 import respx
 import time_machine
-from openai import APIError, APITimeoutError, AsyncOpenAI, OpenAI
+from openai import NOT_GIVEN, APIError, APITimeoutError, AsyncOpenAI, OpenAI, omit
 from openai._legacy_response import LegacyAPIResponse
 from openai.types.chat.chat_completion import ChatCompletion
 from pydantic import BaseModel, ConfigDict, TypeAdapter
@@ -691,7 +691,9 @@ _MISTRAL_STREAM: Final = (
 )
 
 
-def _mistral_stream_router(respx_mock: respx.MockRouter, **litellm_params: object) -> tuple[litellm.Router, respx.Route]:
+def _mistral_stream_router(
+    respx_mock: respx.MockRouter, **litellm_params: object
+) -> tuple[litellm.Router, respx.Route]:
     provider: Final = respx_mock.post("https://api.mistral.ai/v1/chat/completions").mock(
         return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_MISTRAL_STREAM)
     )
@@ -780,6 +782,44 @@ async def test_a_dropping_deployment_streams_a_non_object_stream_options_text_co
     assert provider.call_count == 1
 
 
+_MISTRAL_ANSWER: Final = {
+    "id": "c1",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "mistral-small-latest",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+}
+
+
+@pytest.mark.parametrize("placeholder", [NOT_GIVEN, omit], ids=["not_given", "omit"])
+@pytest.mark.parametrize("stream", [False, True], ids=["plain", "streamed"])
+def test_an_openai_not_given_stream_options_is_treated_as_absent(
+    respx_mock: respx.MockRouter, placeholder: object, stream: bool
+):
+    provider: Final = respx_mock.post("https://api.mistral.ai/v1/chat/completions").mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_MISTRAL_STREAM)
+        if stream
+        else httpx.Response(200, json=_MISTRAL_ANSWER)
+    )
+
+    response: Final = litellm.completion(
+        model="mistral/mistral-small-latest",
+        messages=[{"role": "user", "content": "Hi"}],
+        api_key="fake-mistral-key",
+        stream=stream,
+        stream_options=placeholder,
+    )
+    text: Final = (
+        "".join(chunk.choices[0].delta.content or "" for chunk in response)
+        if stream
+        else response.choices[0].message.content
+    )
+
+    assert text == "Hi"
+    assert provider.call_count == 1
+
+
 async def _cache_written(cache: Cache) -> None:
     async with asyncio.timeout(10):
         while not cache.cache.cache_dict:  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # local cache store
@@ -796,9 +836,7 @@ async def test_a_dropping_deployment_replays_a_cached_stream_for_a_non_object_st
     cache: Final = Cache(type="local")
     monkeypatch.setattr(litellm, "cache", cache)
     router, provider = _mistral_stream_router(respx_mock, drop_params=True)
-    request: Final = (
-        {"messages": [{"role": "user", "content": "Hi"}]} if route == "acompletion" else {"prompt": "Hi"}
-    )
+    request: Final = {"messages": [{"role": "user", "content": "Hi"}]} if route == "acompletion" else {"prompt": "Hi"}
 
     async def streamed_text() -> str:
         stream: Final = await getattr(router, route)(

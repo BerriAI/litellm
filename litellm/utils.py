@@ -11461,6 +11461,8 @@ class RefusedStreamOptions:
 def resolve_stream_options(
     stream_options: object, call_kwargs: Mapping[str, object]
 ) -> Mapping[str, object] | RefusedStreamOptions | None:
+    if isinstance(stream_options, (openai.NotGiven, openai.Omit)):
+        return None
     try:
         return _STREAM_OPTIONS.validate_python(stream_options)
     except ValidationError as e:
