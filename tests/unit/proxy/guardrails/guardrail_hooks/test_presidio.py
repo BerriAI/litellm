@@ -7898,7 +7898,6 @@ async def test_logging_hook_masks_pii_in_speech_metadata_style_but_keeps_the_spe
 
 
 _CARD_NUMBER: Final = "4111 1111 1111 1111"
-_ENTITY_PATTERNS: Final = ((PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN), (PiiEntityType.CREDIT_CARD, _CARD_PATTERN))
 _TextGate: TypeAlias = Callable[[str], Awaitable[None]]
 
 
@@ -7906,7 +7905,7 @@ async def _no_gate(text: str) -> None:
     return None
 
 
-def _phone_and_card_findings(text: str) -> list[PresidioAnalyzeResponseItem]:
+def _findings_of(entity_type: PiiEntityType, pattern: re.Pattern[str], text: str) -> list[PresidioAnalyzeResponseItem]:
     return [
         PresidioAnalyzeResponseItem(
             entity_type=entity_type.value,
@@ -7915,8 +7914,14 @@ def _phone_and_card_findings(text: str) -> list[PresidioAnalyzeResponseItem]:
             score=0.75,
             analysis_explanation=None,
         )
-        for entity_type, pattern in _ENTITY_PATTERNS
         for match in pattern.finditer(text)
+    ]
+
+
+def _phone_and_card_findings(text: str) -> list[PresidioAnalyzeResponseItem]:
+    return [
+        *_findings_of(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, text),
+        *_findings_of(PiiEntityType.CREDIT_CARD, _CARD_PATTERN, text),
     ]
 
 
