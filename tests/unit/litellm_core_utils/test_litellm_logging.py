@@ -12251,6 +12251,7 @@ def test_a_discarded_reply_on_a_deployment_with_its_own_price_pays_that_price_an
         ("listed-model", 0.0, 0.0, {}, 0.0),
         ("listed-model", 0.001, 1.0, {}, 0.0),
         ("listed-model", 0.001, 0.2, {}, 0.0104),
+        ("anthropic/claude-haiku-5-5", 0.001, 1.0, {}, 0.0),
         ("unlisted-model", 0.001, 0.0, {}, 0.03),
         (None, 0.001, 0.0, {}, 0.03),
         (None, 0.001, 0.0, {"input_cost_per_token": 0.0005, "output_cost_per_token": 0.0007}, 0.03),

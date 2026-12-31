@@ -88,6 +88,7 @@ from litellm.cost.shared.guardrail_cost import (
     with_guardrail_entry,
 )
 from litellm.cost.shared.model_resolution import (
+    base_model_declares_rates,
     base_model_for_pricing,
     base_model_pricing_provider,
     bedrock_arn_without_rates,
@@ -4511,9 +4512,11 @@ class Logging(LiteLLMLoggingBaseClass):
         priced_by_breakdown: Final = breakdown is not None and math.isclose(breakdown.get("total_cost", 0.0), cost)
         fee: Final = min(_fixed_margin(breakdown), cost) if priced_by_breakdown else 0.0
         base_model: Final = get_base_model_from_metadata(model_call_details=self.model_call_details)
-        listed_as: Final = f"{self._model_call_details_view.get('custom_llm_provider')}/{self.model}"
-        has_own_price: Final = cost > fee or any(
-            map(_lists_a_price, (self.get_router_model_id(), base_model, listed_as))
+        provider: Final = str(self._model_call_details_view.get("custom_llm_provider"))
+        has_own_price: Final = (
+            cost > fee
+            or any(map(_lists_a_price, (self.get_router_model_id(), f"{provider}/{self.model}")))
+            or (base_model is not None and base_model_declares_rates(base_model, provider))
         )
         return _DiscardedRound(usage, cost if has_own_price else cost + (discarded.upstream_charge or 0.0), fee)
 
