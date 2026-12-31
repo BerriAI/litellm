@@ -275,13 +275,42 @@ def _item_id(item: object) -> str | None:
     return item_id if isinstance(item_id, str) else None
 
 
+def _field(source: object, name: str) -> object:
+    if isinstance(source, BaseModel):
+        return attribute_or_none(source, name)
+    fields: Final = _as_json_object(source)
+    return fields.get(name) if fields is not None else None
+
+
+def _with_field(source: object, name: str, value: object) -> object:
+    if isinstance(source, BaseModel):
+        return source.model_copy(update={name: value})
+    fields: Final = _as_json_object(source)
+    return source if fields is None else {**fields, name: value}
+
+
+def _without_logprobs(item: object) -> object:
+    try:
+        parts: Final = _JSON_LIST.validate_python(_field(item, "content"))
+    except ValidationError:
+        return item
+    cleared: Final = [_with_field(part, "logprobs", []) if _field(part, "logprobs") else part for part in parts]
+    return (
+        item
+        if all(new is old for new, old in zip(cleared, parts, strict=True))
+        else _with_field(item, "content", cleared)
+    )
+
+
 def _served_counterpart(
     logged_item: object, index: int, served: ServedResponsesOutput, served_by_id: Mapping[str, object]
 ) -> object:
     item_id: Final = _item_id(logged_item)
     by_position: Final = served.items[index] if index < len(served.items) else None
     candidate: Final = served_by_id.get(item_id) if item_id is not None else by_position
-    return candidate if candidate is not None and _corresponds(logged_item, candidate) else logged_item
+    if candidate is None or not _corresponds(logged_item, candidate):
+        return logged_item
+    return logged_item if _as_json_object(candidate) == _as_json_object(logged_item) else _without_logprobs(candidate)
 
 
 def _served_output_items(logged_items: Sequence[object], served: ServedResponsesOutput) -> tuple[object, ...]:

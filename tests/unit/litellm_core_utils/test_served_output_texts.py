@@ -331,7 +331,14 @@ _TEXT_ITEM_ID: Final = "msg-1"
 _CALL_ITEM_ID: Final = "fc-1"
 
 
-def _responses_reply(text: str, city: str, *, response_id: str = "resp-1", input_tokens: int = 12) -> ResponsesAPIResponse:
+def _responses_reply(
+    text: str,
+    city: str,
+    *,
+    response_id: str = "resp-1",
+    input_tokens: int = 12,
+    logprobs: tuple[dict[str, object], ...] = (),
+) -> ResponsesAPIResponse:
     return ResponsesAPIResponse(
         id=response_id,
         created_at=1,
@@ -344,7 +351,7 @@ def _responses_reply(text: str, city: str, *, response_id: str = "resp-1", input
                 "id": _TEXT_ITEM_ID,
                 "status": "completed",
                 "role": "assistant",
-                "content": [{"type": "output_text", "text": text, "annotations": []}],
+                "content": [{"type": "output_text", "text": text, "annotations": [], "logprobs": list(logprobs)}],
             },
             {
                 "type": "function_call",
@@ -484,3 +491,37 @@ def test_a_responses_terminal_event_takes_the_served_output():
 
     assert _output_texts(overlaid.response) == (MASKED, json.dumps({"city": "<CITY>"}))
     assert _output_texts(logged.response) == (RAW, json.dumps({"city": "Paris"}))
+
+
+def _text_logprobs(response: object) -> object:
+    reply: Final = TypeAdapter(dict[str, object]).validate_python(
+        response.model_dump() if isinstance(response, ResponsesAPIResponse) else response
+    )
+    items: Final = TypeAdapter(list[dict[str, object]]).validate_python(reply["output"])
+    parts: Final = TypeAdapter(list[dict[str, object]]).validate_python(items[0]["content"])
+    return parts[0].get("logprobs")
+
+
+RAW_TEXT_LOGPROBS: Final = ({"token": "Paris", "logprob": -0.1, "bytes": [80, 97, 114, 105, 115], "top_logprobs": []},)
+
+
+def test_a_served_responses_item_the_guardrail_rewrote_drops_the_logprobs_that_spell_the_provider_text():
+    served: Final = served_stream_output_texts(
+        _served_reply_stream(_responses_reply(MASKED, "<CITY>", logprobs=RAW_TEXT_LOGPROBS))
+    )
+    logged: Final = _responses_reply(RAW, "Paris", logprobs=RAW_TEXT_LOGPROBS)
+
+    overlaid: Final = with_served_output_texts(logged, served)
+    overlaid_dict: Final = overlay_served_output_texts(logged.model_dump(), served)
+
+    assert _output_texts(overlaid)[0] == MASKED and _text_logprobs(overlaid) == []
+    assert _output_texts(overlaid_dict)[0] == MASKED and _text_logprobs(overlaid_dict) == []
+
+
+def test_a_served_responses_item_the_guardrail_left_alone_keeps_its_logprobs():
+    unchanged: Final = _responses_reply(RAW, "Paris", logprobs=RAW_TEXT_LOGPROBS)
+    served: Final = served_stream_output_texts(_served_reply_stream(unchanged))
+    logged: Final = _responses_reply(RAW, "Paris", logprobs=RAW_TEXT_LOGPROBS)
+
+    assert _text_logprobs(with_served_output_texts(logged, served)) == list(RAW_TEXT_LOGPROBS)
+    assert _text_logprobs(overlay_served_output_texts(logged.model_dump(), served)) == list(RAW_TEXT_LOGPROBS)
