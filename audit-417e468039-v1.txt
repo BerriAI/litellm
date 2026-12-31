@@ -1,0 +1,84 @@
+## chat
+  base-v1: 200 client=['support-bot'] cost=6.75e-06 req=gpt-4o-mini resp=support-bot [litellm_request]
+  head-v1: 200 client=['support-bot'] cost=7.35e-06 req=gpt-4o-mini resp=support-bot [litellm_request]
+## responses
+  base-v1: 200 client=['support-bot'] cost=7.95e-06 req=gpt-4o-mini resp=support-bot [litellm_request]
+  head-v1: 200 client=['support-bot'] cost=7.95e-06 req=gpt-4o-mini resp=support-bot [litellm_request]
+## messages
+  base-v1: 200 client=['support-bot'] cost=7.95e-06 req=gpt-4o-mini resp=gpt-4o-mini [litellm_request]
+  head-v1: 200 client=['support-bot'] cost=7.95e-06 req=gpt-4o-mini resp=gpt-4o-mini [litellm_request]
+## chat-bridge
+  base-v1: 200 client=['support-bot-bridge'] cost=7.95e-06 req=gpt-4o-mini resp=gpt-4o-mini [litellm_request]
+  head-v1: 200 client=['support-bot-bridge'] cost=7.95e-06 req=gpt-4o-mini resp=gpt-4o-mini [litellm_request]
+## chat-fallback
+  base-v1: 200 client=['gpt-4o-mini-2024-07-18'] cost=7.35e-06 req=gpt-4o-mini resp=gpt-4o-mini-2024-07-18 [litellm_request] ; req=gpt-4o-mini resp=None [litellm_request]
+  head-v1: 200 client=['gpt-4o-mini-2024-07-18'] cost=7.35e-06 req=gpt-4o-mini resp=None [litellm_request] ; req=gpt-4o-mini resp=gpt-4o-mini-2024-07-18 [litellm_request]
+## chat-tools
+  base-v1: 200 client=['support-bot'] cost=1.185e-05 req=gpt-4o-mini resp=support-bot [litellm_request]
+  head-v1: 200 client=['support-bot'] cost=1.1249999999999999e-05 req=gpt-4o-mini resp=support-bot [litellm_request]
+## claude-chat
+  base-v1: 200 client=['claude-bot'] cost=8.900000000000001e-05 req=claude-haiku-4-5 resp=claude-bot [litellm_request]
+  head-v1: 200 client=['claude-bot'] cost=7.900000000000001e-05 req=claude-haiku-4-5 resp=claude-bot [litellm_request]
+## claude-responses
+  base-v1: 200 client=['claude-bot'] cost=8.900000000000001e-05 req=claude-haiku-4-5 resp=claude-haiku-4-5-20251001 [litellm_request]
+  head-v1: 200 client=['claude-bot'] cost=7.900000000000001e-05 req=claude-haiku-4-5 resp=claude-haiku-4-5-20251001 [litellm_request]
+## claude-messages
+  base-v1: 200 client=['claude-bot'] cost=8.900000000000001e-05 req=claude-haiku-4-5 resp=claude-haiku-4-5-20251001 [litellm_request]
+  head-v1: 200 client=['claude-bot'] cost=8.900000000000001e-05 req=claude-haiku-4-5 resp=claude-haiku-4-5-20251001 [litellm_request]
+## gemini-chat
+  base-v1: 200 client=['gemini-bot'] cost=0.00012975 req=gemini-flash-latest resp=gemini-bot [litellm_request]
+  head-v1: 200 client=['gemini-bot'] cost=0.000441 req=gemini-flash-latest resp=gemini-bot [litellm_request]
+## gemini-messages
+  base-v1: 200 client=['gemini-bot'] cost=0.00045975 req=gemini-flash-latest resp=gemini-3.8-flash [litellm_request]
+  head-v1: 200 client=['gemini-bot'] cost=0.00045599999999999997 req=gemini-flash-latest resp=gemini-3.8-flash [litellm_request]
+## completions
+  base-v1: 200 client=['support-bot'] cost=7.35e-06 req=gpt-4o-mini resp=support-bot [litellm_request]
+  head-v1: 200 client=['support-bot'] cost=6.75e-06 req=gpt-4o-mini resp=support-bot [litellm_request]
+## chat-stream
+  base-v1: 200 client=['support-bot'] cost=None req=gpt-4o-mini resp=support-bot [litellm_request]
+  head-v1: 200 client=['support-bot'] cost=None req=gpt-4o-mini resp=support-bot [litellm_request]
+## responses-stream
+  base-v1: 200 client=['support-bot'] cost=None req=gpt-4o-mini resp=support-bot [litellm_request]
+  head-v1: 200 client=['support-bot'] cost=None req=gpt-4o-mini resp=support-bot [litellm_request]
+## messages-stream
+  base-v1: 200 client=['support-bot'] cost=None req=gpt-4o-mini resp=gpt-4o-mini [litellm_request]
+  head-v1: 200 client=['support-bot'] cost=None req=gpt-4o-mini resp=gpt-4o-mini [litellm_request]
+## chat-bridge-stream
+  base-v1: 200 client=['support-bot-bridge'] cost=None req=gpt-4o-mini resp=support-bot-bridge [litellm_request]
+  head-v1: 200 client=['support-bot-bridge'] cost=None req=gpt-4o-mini resp=support-bot-bridge [litellm_request]
+## chat-fallback-stream
+  base-v1: 200 client=['support-bot'] cost=None req=gpt-4o-mini resp=support-bot [litellm_request] ; req=gpt-4o-mini resp=None [litellm_request]
+  head-v1: 200 client=['support-bot'] cost=None req=gpt-4o-mini resp=support-bot [litellm_request] ; req=gpt-4o-mini resp=None [litellm_request]
+## chat-tools-stream
+  base-v1: 200 client=['support-bot'] cost=None req=gpt-4o-mini resp=support-bot [litellm_request]
+  head-v1: 200 client=['support-bot'] cost=None req=gpt-4o-mini resp=support-bot [litellm_request]
+## claude-chat-stream
+  base-v1: 200 client=['claude-bot'] cost=None req=claude-haiku-4-5 resp=claude-bot [litellm_request]
+  head-v1: 200 client=['claude-bot'] cost=None req=claude-haiku-4-5 resp=claude-bot [litellm_request]
+## claude-responses-stream
+  base-v1: 200 client=['claude-bot'] cost=None req=claude-haiku-4-5 resp=claude-bot [litellm_request]
+  head-v1: 200 client=['claude-bot'] cost=None req=claude-haiku-4-5 resp=claude-bot [litellm_request]
+## claude-messages-stream
+  base-v1: 200 client=['claude-bot'] cost=None req=claude-haiku-4-5 resp=claude-haiku-4-5 [litellm_request]
+  head-v1: 200 client=['claude-bot'] cost=None req=claude-haiku-4-5 resp=claude-haiku-4-5 [litellm_request]
+## gemini-chat-stream
+  base-v1: 200 client=['gemini-bot'] cost=None req=gemini-flash-latest resp=gemini-bot [litellm_request]
+  head-v1: 200 client=['gemini-bot'] cost=None req=gemini-flash-latest resp=gemini-bot [litellm_request]
+## gemini-messages-stream
+  base-v1: 200 client=['gemini-bot'] cost=None req=gemini-flash-latest resp=gemini-flash-latest [litellm_request]
+  head-v1: 200 client=['gemini-bot'] cost=None req=gemini-flash-latest resp=gemini-flash-latest [litellm_request]
+## completions-stream
+  base-v1: 200 client=['support-bot'] cost=None req=gpt-4o-mini resp=support-bot [litellm_request]
+  head-v1: 200 client=['support-bot'] cost=None req=gpt-4o-mini resp=support-bot [litellm_request]
+## embeddings
+  base-v1: 200 client=['embed-bot'] cost=2e-08 req=text-embedding-3-small resp=embed-bot [litellm_request]
+  head-v1: 200 client=['embed-bot'] cost=2e-08 req=text-embedding-3-small resp=embed-bot [litellm_request]
+## forged-field
+  base-v1: 400 client=[] cost=0 req=gpt-4o-mini resp=None [litellm_request]
+  head-v1: 400 client=[] cost=0 req=gpt-4o-mini resp=None [litellm_request]
+## forged-field-failed
+  base-v1: 400 client=[] cost=0 req=gpt-4o-mini resp=None [litellm_request]
+  head-v1: 400 client=[] cost=0 req=gpt-4o-mini resp=None [litellm_request]
+## upstream-400
+  base-v1: 400 client=[] cost=0 req=gpt-4o-mini resp=None [litellm_request]
+  head-v1: 400 client=[] cost=0 req=gpt-4o-mini resp=None [litellm_request]

@@ -1,0 +1,129 @@
+      1 LOADED lit12388-live/base/litellm/__init__.py
+workers 2
+## base
+fill chat support-bot plain {(200, True, 'support-bot'): 3}
+fill chat support-bot stream {(200, True, 'support-bot'): 3}
+fill chat claude-bot plain {(200, True, 'claude-bot'): 3}
+fill chat claude-bot stream {(200, True, 'claude-bot'): 3}
+fill messages support-bot plain {(200, True, 'gpt-4o-mini'): 3}
+fill messages support-bot stream {(200, True, 'gpt-4o-mini'): 3}
+fill messages claude-bot plain {(200, True, 'served'): 3}
+fill messages claude-bot stream {(200, True, 'claude-haiku-4-5'): 3}
+fill responses support-bot plain {(200, True, 'support-bot'): 3}
+fill responses support-bot stream {(200, True, 'support-bot'): 3}
+fill responses claude-bot plain {(200, True, 'served'): 3}
+fill responses claude-bot stream {(200, True, 'claude-bot'): 3}
+collector paused chat support-bot plain {(200, True, 'support-bot hit'): 3, (200, True, 'support-bot'): 1}
+collector paused chat support-bot stream {(200, True, 'support-bot hit'): 3, (200, True, 'support-bot'): 1}
+collector paused chat claude-bot plain {(200, True, 'claude-bot hit'): 3, (200, True, 'claude-bot'): 1}
+collector paused chat claude-bot stream {(200, True, 'claude-bot hit'): 3, (200, True, 'claude-bot'): 1}
+collector paused messages support-bot plain {(200, True, 'support-bot hit'): 3, (200, True, 'gpt-4o-mini'): 1}
+collector paused messages support-bot stream {(200, True, 'openai/gpt-4o-mini hit'): 3, (200, True, 'gpt-4o-mini'): 1}
+collector paused messages claude-bot plain {(200, True, 'claude-bot hit'): 3, (200, True, 'served'): 1}
+collector paused messages claude-bot stream {(200, True, 'anthropic/claude-haiku-4-5 hit'): 3, (200, True, 'claude-haiku-4-5'): 1}
+collector paused responses support-bot plain {(200, True, 'support-bot hit'): 3, (200, True, 'support-bot'): 1}
+collector paused responses support-bot stream {(200, True, 'support-bot hit'): 3, (200, True, 'support-bot'): 1}
+collector paused responses claude-bot plain {(200, True, 'claude-bot hit'): 3, (200, True, 'served'): 1}
+collector paused responses claude-bot stream {(200, True, 'claude-bot hit'): 3, (200, True, 'claude-bot'): 1}
+redis stopped chat support-bot plain {(200, True, 'support-bot'): 3}
+redis stopped chat support-bot stream {(200, True, 'support-bot'): 3}
+redis stopped chat claude-bot plain {(200, True, 'claude-bot'): 3}
+redis stopped chat claude-bot stream {(200, True, 'claude-bot'): 3}
+redis stopped messages support-bot plain {(200, True, 'gpt-4o-mini'): 3}
+redis stopped messages support-bot stream {(200, True, 'gpt-4o-mini'): 3}
+redis stopped messages claude-bot plain {(200, True, 'served'): 3}
+redis stopped messages claude-bot stream {(200, True, 'claude-haiku-4-5'): 3}
+redis stopped responses support-bot plain {(200, True, 'support-bot'): 3}
+redis stopped responses support-bot stream {(200, True, 'support-bot'): 3}
+redis stopped responses claude-bot plain {(200, True, 'served'): 3}
+redis stopped responses claude-bot stream {(200, True, 'claude-bot'): 3}
+recovered chat support-bot plain {(200, True, 'support-bot'): 2}
+recovered chat support-bot stream {(200, True, 'support-bot'): 2}
+recovered chat claude-bot plain {(200, True, 'claude-bot'): 2}
+recovered chat claude-bot stream {(200, True, 'claude-bot'): 2}
+recovered messages support-bot plain {(200, True, 'gpt-4o-mini'): 2}
+recovered messages support-bot stream {(200, True, 'gpt-4o-mini'): 2}
+recovered messages claude-bot plain {(200, True, 'served'): 2}
+recovered messages claude-bot stream {(200, True, 'claude-haiku-4-5'): 2}
+recovered responses support-bot plain {(200, True, 'support-bot'): 2}
+recovered responses support-bot stream {(200, True, 'support-bot'): 2}
+recovered responses claude-bot plain {(200, True, 'served'): 2}
+recovered responses claude-bot stream {(200, True, 'claude-bot'): 2}
+recovered repeat chat support-bot plain {(200, True, 'support-bot hit'): 2}
+recovered repeat chat support-bot stream {(200, True, 'support-bot hit'): 2}
+recovered repeat chat claude-bot plain {(200, True, 'claude-bot hit'): 2}
+recovered repeat chat claude-bot stream {(200, True, 'claude-bot hit'): 2}
+recovered repeat messages support-bot plain {(200, True, 'gpt-4o-mini hit'): 2}
+recovered repeat messages support-bot stream {(200, True, 'openai/gpt-4o-mini hit'): 1, (200, True, 'gpt-4o-mini'): 1}
+recovered repeat messages claude-bot plain {(200, True, 'served'): 2}
+recovered repeat messages claude-bot stream {(200, True, 'anthropic/claude-haiku-4-5 hit'): 1, (200, True, 'claude-haiku-4-5'): 1}
+recovered repeat responses support-bot plain {(200, True, 'support-bot'): 1, (200, True, 'support-bot hit'): 1}
+recovered repeat responses support-bot stream {(200, True, 'support-bot'): 1, (200, True, 'support-bot hit'): 1}
+recovered repeat responses claude-bot plain {(200, True, 'claude-bot hit'): 1, (200, True, 'served'): 1}
+recovered repeat responses claude-bot stream {(200, True, 'claude-bot'): 2}
+TOTAL 168 Counter({200: 168}) request.model ok True
+      1 LOADED lit12388-live/head/litellm/__init__.py
+workers 2
+## head
+fill chat support-bot plain {(200, True, 'served'): 3}
+fill chat support-bot stream {(200, True, 'served'): 3}
+fill chat claude-bot plain {(200, True, 'served'): 3}
+fill chat claude-bot stream {(200, True, 'served'): 3}
+fill messages support-bot plain {(200, True, 'served'): 3}
+fill messages support-bot stream {(200, True, 'served'): 3}
+fill messages claude-bot plain {(200, True, 'served'): 3}
+fill messages claude-bot stream {(200, True, 'served'): 3}
+fill responses support-bot plain {(200, True, 'served'): 3}
+fill responses support-bot stream {(200, True, 'served'): 3}
+fill responses claude-bot plain {(200, True, 'served'): 3}
+fill responses claude-bot stream {(200, True, 'served'): 3}
+collector paused chat support-bot plain {(200, True, 'served hit'): 3, (200, True, 'served'): 1}
+collector paused chat support-bot stream {(200, True, 'served hit'): 3, (200, True, 'served'): 1}
+collector paused chat claude-bot plain {(200, True, 'served hit'): 3, (200, True, 'served'): 1}
+collector paused chat claude-bot stream {(200, True, 'served hit'): 3, (200, True, 'served'): 1}
+collector paused messages support-bot plain {(200, True, 'served hit'): 3, (200, True, 'served'): 1}
+collector paused messages support-bot stream {(200, True, 'gpt-4o-mini hit'): 3, (200, True, 'served'): 1}
+collector paused messages claude-bot plain {(200, True, 'served hit'): 3, (200, True, 'served'): 1}
+collector paused messages claude-bot stream {(200, True, 'served hit'): 3, (200, True, 'served'): 1}
+collector paused responses support-bot plain {(200, True, 'served hit'): 3, (200, True, 'served'): 1}
+collector paused responses support-bot stream {(200, True, 'served hit'): 3, (200, True, 'served'): 1}
+collector paused responses claude-bot plain {(200, True, 'served hit'): 3, (200, True, 'served'): 1}
+collector paused responses claude-bot stream {(200, True, 'served hit'): 3, (200, True, 'served'): 1}
+redis stopped chat support-bot plain {(200, True, 'served'): 3}
+redis stopped chat support-bot stream {(200, True, 'served'): 3}
+redis stopped chat claude-bot plain {(200, True, 'served'): 3}
+redis stopped chat claude-bot stream {(200, True, 'served'): 3}
+redis stopped messages support-bot plain {(200, True, 'served'): 3}
+redis stopped messages support-bot stream {(200, True, 'served'): 3}
+redis stopped messages claude-bot plain {(200, True, 'served'): 3}
+redis stopped messages claude-bot stream {(200, True, 'served'): 3}
+redis stopped responses support-bot plain {(200, True, 'served'): 3}
+redis stopped responses support-bot stream {(200, True, 'served'): 3}
+redis stopped responses claude-bot plain {(200, True, 'served'): 3}
+redis stopped responses claude-bot stream {(200, True, 'served'): 3}
+recovered chat support-bot plain {(200, True, 'served'): 2}
+recovered chat support-bot stream {(200, True, 'served'): 2}
+recovered chat claude-bot plain {(200, True, 'served'): 2}
+recovered chat claude-bot stream {(200, True, 'served'): 2}
+recovered messages support-bot plain {(200, True, 'served'): 2}
+recovered messages support-bot stream {(200, True, 'served'): 2}
+recovered messages claude-bot plain {(200, True, 'served'): 2}
+recovered messages claude-bot stream {(200, True, 'served'): 2}
+recovered responses support-bot plain {(200, True, 'served'): 2}
+recovered responses support-bot stream {(200, True, 'served'): 2}
+recovered responses claude-bot plain {(200, True, 'served'): 2}
+recovered responses claude-bot stream {(200, True, 'served'): 2}
+recovered repeat chat support-bot plain {(200, True, 'served hit'): 2}
+recovered repeat chat support-bot stream {(200, True, 'served hit'): 2}
+recovered repeat chat claude-bot plain {(200, True, 'served hit'): 2}
+recovered repeat chat claude-bot stream {(200, True, 'served hit'): 2}
+recovered repeat messages support-bot plain {(200, True, 'served hit'): 2}
+recovered repeat messages support-bot stream {(200, True, 'gpt-4o-mini hit'): 2}
+recovered repeat messages claude-bot plain {(200, True, 'served'): 2}
+recovered repeat messages claude-bot stream {(200, True, 'served hit'): 2}
+recovered repeat responses support-bot plain {(200, True, 'served hit'): 2}
+recovered repeat responses support-bot stream {(200, True, 'served hit'): 2}
+recovered repeat responses claude-bot plain {(200, True, 'served hit'): 2}
+recovered repeat responses claude-bot stream {(200, True, 'served hit'): 2}
+TOTAL 168 Counter({200: 168}) request.model ok True
+CHAOS_DONE

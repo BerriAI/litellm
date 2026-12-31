@@ -1,0 +1,138 @@
+===== out-cache.txt
+chat first                   200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+chat repeat                  200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+responses first              200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+responses repeat             200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+messages first               200 200 client=same cost=same [('support-bot', 'gpt-4o-mini')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+messages repeat              200 200 client=same cost=same [('support-bot', 'support-bot')] -> same
+chat-bridge first            200 200 client=same cost=same [('support-bot-bridge', 'gpt-4o-mini')] -> [('support-bot-bridge', 'gpt-4o-mini-2024-07-18')]
+chat-bridge repeat           200 200 client=same cost=same [('support-bot-bridge', 'support-bot-bridge')] -> [('support-bot-bridge', 'gpt-4o-mini-2024-07-18')]
+chat-fallback first          200 200 client=same cost=same [('support-bot', 'gpt-4o-mini-2024-07-18')] -> same
+chat-fallback repeat         200 200 client=same cost=same [] -> same
+chat-tools first             200 200 client=same cost=1.2149999999999999e-05/1.155e-05 [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+chat-tools repeat            200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+claude-chat first            200 200 client=same cost=same [('claude-bot', 'claude-bot')] -> [('claude-bot', 'claude-haiku-4-5-20251001')]
+claude-chat repeat           200 200 client=same cost=same [('claude-bot', 'claude-bot')] -> [('claude-bot', 'claude-haiku-4-5-20251001')]
+claude-responses first       200 200 client=same cost=same [('claude-bot', 'claude-haiku-4-5-20251001')] -> same
+claude-responses repeat      200 200 client=same cost=same [('claude-bot', 'claude-bot')] -> [('claude-bot', 'claude-haiku-4-5-20251001')]
+claude-messages first        200 200 client=same cost=same [('claude-bot', 'claude-haiku-4-5-20251001')] -> same
+claude-messages repeat       200 200 client=same cost=same [('claude-bot', 'claude-bot')] -> same
+gemini-chat first            200 200 client=same cost=0.0004365/0.0005490000000000001 [('gemini-bot', 'gemini-bot')] -> [('gemini-bot', 'gemini-3.8-flash')]
+gemini-chat repeat           200 200 client=same cost=same [('gemini-bot', 'gemini-bot')] -> [('gemini-bot', 'gemini-3.8-flash')]
+gemini-messages first        200 200 client=same cost=0.00039150000000000003/0.0005340000000000001 [('gemini-bot', 'gemini-3.8-flash')] -> same
+gemini-messages repeat       200 200 client=same cost=same [('gemini-bot', 'gemini-bot')] -> same
+completions first            200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+completions repeat           200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+chat-stream first            200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+chat-stream repeat           200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+responses-stream first       200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+responses-stream repeat      200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+messages-stream first        200 200 client=same cost=same [('support-bot', 'gpt-4o-mini')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+messages-stream repeat       200 200 client=same cost=same [('support-bot', 'openai/gpt-4o-mini')] -> [('support-bot', 'gpt-4o-mini')]
+chat-bridge-stream first     200 200 client=same cost=same [('support-bot-bridge', 'support-bot-bridge')] -> [('support-bot-bridge', 'gpt-4o-mini-2024-07-18')]
+chat-bridge-stream repeat    200 200 client=same cost=same [('gpt-4o-mini', 'support-bot-bridge')] -> [('gpt-4o-mini', 'gpt-4o-mini')]
+chat-fallback-stream first   200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+chat-fallback-stream repeat  200 200 client=same cost=same [] -> same
+chat-tools-stream first      200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+chat-tools-stream repeat     200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+claude-chat-stream first     200 200 client=same cost=same [('claude-bot', 'claude-bot')] -> [('claude-bot', 'claude-haiku-4-5-20251001')]
+claude-chat-stream repeat    200 200 client=same cost=same [('claude-bot', 'claude-bot')] -> [('claude-bot', 'claude-haiku-4-5-20251001')]
+claude-responses-stream first 200 200 client=same cost=same [('claude-bot', 'claude-bot')] -> [('claude-bot', 'claude-haiku-4-5-20251001')]
+claude-responses-stream repeat 200 200 client=same cost=same [('claude-bot', 'claude-bot')] -> [('claude-bot', 'claude-haiku-4-5-20251001')]
+claude-messages-stream first 200 200 client=same cost=same [('claude-bot', 'claude-haiku-4-5')] -> [('claude-bot', 'claude-haiku-4-5-20251001')]
+claude-messages-stream repeat 200 200 client=same cost=same [('claude-bot', 'anthropic/claude-haiku-4-5')] -> [('claude-bot', 'claude-haiku-4-5-20251001')]
+gemini-chat-stream first     200 200 client=same cost=same [('gemini-bot', 'gemini-bot')] -> [('gemini-bot', 'gemini-3.8-flash')]
+gemini-chat-stream repeat    200 200 client=same cost=same [('gemini-bot', 'gemini-bot')] -> [('gemini-bot', 'gemini-3.8-flash')]
+gemini-messages-stream first 200 200 client=same cost=same [('gemini-bot', 'gemini-flash-latest')] -> [('gemini-bot', 'gemini-3.8-flash')]
+gemini-messages-stream repeat 200 200 client=same cost=same [('gemini-bot', 'gemini/gemini-flash-latest')] -> [('gemini-bot', 'gemini-flash-latest')]
+completions-stream first     200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+completions-stream repeat    200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+embeddings first             200 200 client=same cost=same [('embed-bot', 'embed-bot')] -> [('embed-bot', 'text-embedding-3-small')]
+embeddings repeat            200 200 client=same cost=same [('embed-bot', 'embed-bot')] -> [('embed-bot', 'text-embedding-3-small')]
+===== out-guard.txt
+chat                         200 200 client=same cost=7.35e-06/6.75e-06 [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+responses                    200 200 client=same cost=7.95e-06/6.75e-06 [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+messages                     200 200 client=same cost=same [('support-bot', 'gpt-4o-mini')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+chat-bridge                  200 200 client=same cost=7.35e-06/7.95e-06 [('support-bot-bridge', 'gpt-4o-mini')] -> [('support-bot-bridge', 'gpt-4o-mini-2024-07-18')]
+chat-fallback                200 200 client=same cost=same [('support-bot', 'gpt-4o-mini-2024-07-18')] -> same
+chat-tools                   200 200 client=same cost=1.185e-05/1.1249999999999999e-05 [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+claude-chat                  200 200 client=same cost=8.900000000000001e-05/7.900000000000001e-05 [('claude-bot', 'claude-bot')] -> [('claude-bot', 'claude-haiku-4-5-20251001')]
+claude-responses             200 200 client=same cost=8.900000000000001e-05/7.900000000000001e-05 [('claude-bot', 'claude-haiku-4-5-20251001')] -> same
+claude-messages              200 200 client=same cost=same [('claude-bot', 'claude-haiku-4-5-20251001')] -> same
+gemini-chat                  200 200 client=same cost=0.00036225/0.00045224999999999996 [('gemini-bot', 'gemini-bot')] -> [('gemini-bot', 'gemini-3.8-flash')]
+gemini-messages              200 200 client=same cost=0.00044475/0.000396 [('gemini-bot', 'gemini-3.8-flash')] -> same
+completions                  200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+chat-stream                  200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+responses-stream             200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+messages-stream              200 200 client=same cost=same [('support-bot', 'gpt-4o-mini')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+chat-bridge-stream           200 200 client=same cost=same [('support-bot-bridge', 'support-bot-bridge')] -> [('support-bot-bridge', 'gpt-4o-mini-2024-07-18')]
+chat-fallback-stream         200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+chat-tools-stream            200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+claude-chat-stream           200 200 client=same cost=same [('claude-bot', 'claude-bot')] -> [('claude-bot', 'claude-haiku-4-5-20251001')]
+claude-responses-stream      200 200 client=same cost=same [('claude-bot', 'claude-bot')] -> [('claude-bot', 'claude-haiku-4-5-20251001')]
+claude-messages-stream       200 200 client=same cost=same [('claude-bot', 'claude-haiku-4-5')] -> [('claude-bot', 'claude-haiku-4-5-20251001')]
+gemini-chat-stream           200 200 client=same cost=same [('gemini-bot', 'gemini-bot')] -> [('gemini-bot', 'gemini-3.8-flash')]
+gemini-messages-stream       200 200 client=same cost=same [('gemini-bot', 'gemini-flash-latest')] -> [('gemini-bot', 'gemini-3.8-flash')]
+completions-stream           200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+embeddings                   200 200 client=same cost=same [('embed-bot', 'embed-bot')] -> [('embed-bot', 'text-embedding-3-small')]
+forged-field                 400 400 client=same cost=same [] -> same
+forged-field-failed          400 400 client=same cost=same [] -> same
+upstream-400                 400 400 client=same cost=same [] -> same
+===== out-live.txt
+chat                         200 200 client=same cost=6.75e-06/7.35e-06 [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+responses                    200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+messages                     200 200 client=same cost=same [('support-bot', 'gpt-4o-mini')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+chat-bridge                  200 200 client=same cost=7.35e-06/7.95e-06 [('support-bot-bridge', 'gpt-4o-mini')] -> [('support-bot-bridge', 'gpt-4o-mini-2024-07-18')]
+chat-fallback                200 200 client=same cost=7.35e-06/6.75e-06 [('support-bot', 'gpt-4o-mini-2024-07-18')] -> same
+chat-tools                   200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+claude-chat                  200 200 client=same cost=same [('claude-bot', 'claude-bot')] -> [('claude-bot', 'claude-haiku-4-5-20251001')]
+claude-responses             200 200 client=same cost=same [('claude-bot', 'claude-haiku-4-5-20251001')] -> same
+claude-messages              200 200 client=same cost=same [('claude-bot', 'claude-haiku-4-5-20251001')] -> same
+gemini-chat                  200 200 client=same cost=0.000516/0.0004785 [('gemini-bot', 'gemini-bot')] -> [('gemini-bot', 'gemini-3.8-flash')]
+gemini-messages              200 200 client=same cost=0.000651/0.0001485 [('gemini-bot', 'gemini-3.8-flash')] -> same
+completions                  200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+chat-stream                  200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+responses-stream             200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+messages-stream              200 200 client=same cost=same [('support-bot', 'gpt-4o-mini')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+chat-bridge-stream           200 200 client=same cost=same [('support-bot-bridge', 'support-bot-bridge')] -> [('support-bot-bridge', 'gpt-4o-mini-2024-07-18')]
+chat-fallback-stream         200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+chat-tools-stream            200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+claude-chat-stream           200 200 client=same cost=same [('claude-bot', 'claude-bot')] -> [('claude-bot', 'claude-haiku-4-5-20251001')]
+claude-responses-stream      200 200 client=same cost=same [('claude-bot', 'claude-bot')] -> [('claude-bot', 'claude-haiku-4-5-20251001')]
+claude-messages-stream       200 200 client=same cost=same [('claude-bot', 'claude-haiku-4-5')] -> [('claude-bot', 'claude-haiku-4-5-20251001')]
+gemini-chat-stream           200 200 client=same cost=same [('gemini-bot', 'gemini-bot')] -> [('gemini-bot', 'gemini-3.8-flash')]
+gemini-messages-stream       200 200 client=same cost=same [('gemini-bot', 'gemini-flash-latest')] -> [('gemini-bot', 'gemini-3.8-flash')]
+completions-stream           200 200 client=same cost=same [('support-bot', 'support-bot')] -> [('support-bot', 'gpt-4o-mini-2024-07-18')]
+embeddings                   200 200 client=same cost=same [('embed-bot', 'embed-bot')] -> [('embed-bot', 'text-embedding-3-small')]
+forged-field                 400 400 client=same cost=same [] -> same
+forged-field-failed          400 400 client=same cost=same [] -> same
+upstream-400                 400 400 client=same cost=same [] -> same
+===== out-v1.txt
+chat                         200 200 client=same cost=6.75e-06/7.35e-06 [('gpt-4o-mini', 'support-bot')] -> same
+responses                    200 200 client=same cost=same [('gpt-4o-mini', 'support-bot')] -> same
+messages                     200 200 client=same cost=same [('gpt-4o-mini', 'gpt-4o-mini')] -> same
+chat-bridge                  200 200 client=same cost=same [('gpt-4o-mini', 'gpt-4o-mini')] -> same
+chat-fallback                200 200 client=same cost=same [('gpt-4o-mini', 'gpt-4o-mini-2024-07-18')] -> same
+chat-tools                   200 200 client=same cost=1.185e-05/1.1249999999999999e-05 [('gpt-4o-mini', 'support-bot')] -> same
+claude-chat                  200 200 client=same cost=8.900000000000001e-05/7.900000000000001e-05 [('claude-haiku-4-5', 'claude-bot')] -> same
+claude-responses             200 200 client=same cost=8.900000000000001e-05/7.900000000000001e-05 [('claude-haiku-4-5', 'claude-haiku-4-5-20251001')] -> same
+claude-messages              200 200 client=same cost=same [('claude-haiku-4-5', 'claude-haiku-4-5-20251001')] -> same
+gemini-chat                  200 200 client=same cost=0.00012975/0.000441 [('gemini-flash-latest', 'gemini-bot')] -> same
+gemini-messages              200 200 client=same cost=0.00045975/0.00045599999999999997 [('gemini-flash-latest', 'gemini-3.8-flash')] -> same
+completions                  200 200 client=same cost=7.35e-06/6.75e-06 [('gpt-4o-mini', 'support-bot')] -> same
+chat-stream                  200 200 client=same cost=same [('gpt-4o-mini', 'support-bot')] -> same
+responses-stream             200 200 client=same cost=same [('gpt-4o-mini', 'support-bot')] -> same
+messages-stream              200 200 client=same cost=same [('gpt-4o-mini', 'gpt-4o-mini')] -> same
+chat-bridge-stream           200 200 client=same cost=same [('gpt-4o-mini', 'support-bot-bridge')] -> same
+chat-fallback-stream         200 200 client=same cost=same [('gpt-4o-mini', 'support-bot')] -> same
+chat-tools-stream            200 200 client=same cost=same [('gpt-4o-mini', 'support-bot')] -> same
+claude-chat-stream           200 200 client=same cost=same [('claude-haiku-4-5', 'claude-bot')] -> same
+claude-responses-stream      200 200 client=same cost=same [('claude-haiku-4-5', 'claude-bot')] -> same
+claude-messages-stream       200 200 client=same cost=same [('claude-haiku-4-5', 'claude-haiku-4-5')] -> same
+gemini-chat-stream           200 200 client=same cost=same [('gemini-flash-latest', 'gemini-bot')] -> same
+gemini-messages-stream       200 200 client=same cost=same [('gemini-flash-latest', 'gemini-flash-latest')] -> same
+completions-stream           200 200 client=same cost=same [('gpt-4o-mini', 'support-bot')] -> same
+embeddings                   200 200 client=same cost=same [('text-embedding-3-small', 'embed-bot')] -> same
+forged-field                 400 400 client=same cost=same [] -> same
+forged-field-failed          400 400 client=same cost=same [] -> same
+upstream-400                 400 400 client=same cost=same [] -> same

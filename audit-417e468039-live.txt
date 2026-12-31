@@ -1,0 +1,84 @@
+## chat
+  base-live: 200 client=['support-bot'] cost=6.75e-06 req=support-bot resp=support-bot [chat support-bot] ; req=support-bot resp=None [route support-bot] ; req=support-bot resp=None [POST /v1/chat/completions]
+  head-live: 200 client=['support-bot'] cost=7.35e-06 req=support-bot resp=None [route support-bot] ; req=support-bot resp=None [POST /v1/chat/completions] ; req=support-bot resp=gpt-4o-mini-2024-07-18 [chat support-bot]
+## responses
+  base-live: 200 client=['support-bot'] cost=7.95e-06 req=support-bot resp=None [route support-bot] ; req=support-bot resp=None [POST /v1/responses] ; req=support-bot resp=support-bot [chat support-bot]
+  head-live: 200 client=['support-bot'] cost=7.95e-06 req=support-bot resp=None [route support-bot] ; req=support-bot resp=None [POST /v1/responses] ; req=support-bot resp=gpt-4o-mini-2024-07-18 [chat support-bot]
+## messages
+  base-live: 200 client=['support-bot'] cost=7.95e-06 req=support-bot resp=None [route support-bot] ; req=support-bot resp=None [POST /v1/messages] ; req=support-bot resp=gpt-4o-mini [chat support-bot]
+  head-live: 200 client=['support-bot'] cost=7.95e-06 req=support-bot resp=None [route support-bot] ; req=support-bot resp=None [POST /v1/messages] ; req=support-bot resp=gpt-4o-mini-2024-07-18 [chat support-bot]
+## chat-bridge
+  base-live: 200 client=['support-bot-bridge'] cost=7.35e-06 req=support-bot-bridge resp=None [route support-bot-bridge] ; req=support-bot-bridge resp=gpt-4o-mini [chat support-bot-bridge] ; req=support-bot-bridge resp=None [POST /v1/chat/completions]
+  head-live: 200 client=['support-bot-bridge'] cost=7.95e-06 req=support-bot-bridge resp=gpt-4o-mini-2024-07-18 [chat support-bot-bridge] ; req=support-bot-bridge resp=None [route support-bot-bridge] ; req=support-bot-bridge resp=None [POST /v1/chat/completions]
+## chat-fallback
+  base-live: 200 client=['gpt-4o-mini-2024-07-18'] cost=7.35e-06 req=broken-bot resp=None [route broken-bot] ; req=broken-bot resp=None [chat broken-bot] ; req=broken-bot resp=None [route support-bot] ; req=support-bot resp=gpt-4o-mini-2024-07-18 [chat support-bot] ; req=broken-bot resp=None [POST /v1/chat/completions]
+  head-live: 200 client=['gpt-4o-mini-2024-07-18'] cost=6.75e-06 req=broken-bot resp=None [chat broken-bot] ; req=broken-bot resp=None [route support-bot] ; req=broken-bot resp=None [POST /v1/chat/completions] ; req=support-bot resp=gpt-4o-mini-2024-07-18 [chat support-bot] ; req=broken-bot resp=None [route broken-bot]
+## chat-tools
+  base-live: 200 client=['support-bot'] cost=1.185e-05 req=support-bot resp=None [route support-bot] ; req=support-bot resp=None [POST /v1/chat/completions] ; req=support-bot resp=support-bot [chat support-bot]
+  head-live: 200 client=['support-bot'] cost=1.185e-05 req=support-bot resp=None [route support-bot] ; req=support-bot resp=None [POST /v1/chat/completions] ; req=support-bot resp=gpt-4o-mini-2024-07-18 [chat support-bot]
+## claude-chat
+  base-live: 200 client=['claude-bot'] cost=7.900000000000001e-05 req=claude-bot resp=None [POST /v1/chat/completions] ; req=claude-bot resp=claude-bot [chat claude-bot] ; req=claude-bot resp=None [route claude-bot]
+  head-live: 200 client=['claude-bot'] cost=7.900000000000001e-05 req=claude-bot resp=None [route claude-bot] ; req=claude-bot resp=None [POST /v1/chat/completions] ; req=claude-bot resp=claude-haiku-4-5-20251001 [chat claude-bot]
+## claude-responses
+  base-live: 200 client=['claude-bot'] cost=7.900000000000001e-05 req=claude-bot resp=None [route claude-bot] ; req=claude-bot resp=None [POST /v1/responses] ; req=claude-bot resp=claude-haiku-4-5-20251001 [chat claude-bot]
+  head-live: 200 client=['claude-bot'] cost=7.900000000000001e-05 req=claude-bot resp=None [POST /v1/responses] ; req=claude-bot resp=claude-haiku-4-5-20251001 [chat claude-bot] ; req=claude-bot resp=None [route claude-bot]
+## claude-messages
+  base-live: 200 client=['claude-bot'] cost=7.900000000000001e-05 req=claude-bot resp=None [route claude-bot] ; req=claude-bot resp=claude-haiku-4-5-20251001 [chat claude-bot] ; req=claude-bot resp=None [POST /v1/messages]
+  head-live: 200 client=['claude-bot'] cost=7.900000000000001e-05 req=claude-bot resp=claude-haiku-4-5-20251001 [chat claude-bot] ; req=claude-bot resp=None [POST /v1/messages] ; req=claude-bot resp=None [route claude-bot]
+## gemini-chat
+  base-live: 200 client=['gemini-bot'] cost=0.000516 req=gemini-bot resp=None [route gemini-bot] ; req=gemini-bot resp=None [POST /v1/chat/completions] ; req=gemini-bot resp=gemini-bot [chat gemini-bot]
+  head-live: 200 client=['gemini-bot'] cost=0.0004785 req=gemini-bot resp=None [route gemini-bot] ; req=gemini-bot resp=None [POST /v1/chat/completions] ; req=gemini-bot resp=gemini-3.8-flash [chat gemini-bot]
+## gemini-messages
+  base-live: 200 client=['gemini-bot'] cost=0.000651 req=gemini-bot resp=None [route gemini-bot] ; req=gemini-bot resp=None [POST /v1/messages] ; req=gemini-bot resp=gemini-3.8-flash [chat gemini-bot]
+  head-live: 200 client=['gemini-bot'] cost=0.0001485 req=gemini-bot resp=gemini-3.8-flash [chat gemini-bot] ; req=gemini-bot resp=None [route gemini-bot] ; req=gemini-bot resp=None [POST /v1/messages]
+## completions
+  base-live: 200 client=['support-bot'] cost=7.35e-06 req=support-bot resp=None [POST /v1/completions] ; req=support-bot resp=support-bot [text_completion support-bot] ; req=support-bot resp=None [route support-bot]
+  head-live: 200 client=['support-bot'] cost=7.35e-06 req=support-bot resp=None [route support-bot] ; req=support-bot resp=None [POST /v1/completions] ; req=support-bot resp=gpt-4o-mini-2024-07-18 [text_completion support-bot]
+## chat-stream
+  base-live: 200 client=['support-bot'] cost=None req=support-bot resp=None [route support-bot] ; req=support-bot resp=None [POST /v1/chat/completions] ; req=support-bot resp=support-bot [chat support-bot]
+  head-live: 200 client=['support-bot'] cost=None req=support-bot resp=None [route support-bot] ; req=support-bot resp=None [POST /v1/chat/completions] ; req=support-bot resp=gpt-4o-mini-2024-07-18 [chat support-bot]
+## responses-stream
+  base-live: 200 client=['support-bot'] cost=None req=support-bot resp=None [route support-bot] ; req=support-bot resp=support-bot [chat support-bot] ; req=support-bot resp=None [POST /v1/responses]
+  head-live: 200 client=['support-bot'] cost=None req=support-bot resp=None [POST /v1/responses] ; req=support-bot resp=None [route support-bot] ; req=support-bot resp=gpt-4o-mini-2024-07-18 [chat support-bot]
+## messages-stream
+  base-live: 200 client=['support-bot'] cost=None req=support-bot resp=gpt-4o-mini [chat support-bot] ; req=support-bot resp=None [POST /v1/messages] ; req=support-bot resp=None [route support-bot]
+  head-live: 200 client=['support-bot'] cost=None req=support-bot resp=None [POST /v1/messages] ; req=support-bot resp=gpt-4o-mini-2024-07-18 [chat support-bot] ; req=support-bot resp=None [route support-bot]
+## chat-bridge-stream
+  base-live: 200 client=['support-bot-bridge'] cost=None req=support-bot-bridge resp=None [route support-bot-bridge] ; req=support-bot-bridge resp=None [POST /v1/chat/completions] ; req=support-bot-bridge resp=support-bot-bridge [chat support-bot-bridge]
+  head-live: 200 client=['support-bot-bridge'] cost=None req=support-bot-bridge resp=gpt-4o-mini-2024-07-18 [chat support-bot-bridge] ; req=support-bot-bridge resp=None [POST /v1/chat/completions] ; req=support-bot-bridge resp=None [route support-bot-bridge]
+## chat-fallback-stream
+  base-live: 200 client=['support-bot'] cost=None req=support-bot resp=support-bot [chat support-bot] ; req=broken-bot resp=None [route broken-bot] ; req=broken-bot resp=None [route support-bot] ; req=broken-bot resp=None [chat broken-bot] ; req=broken-bot resp=None [POST /v1/chat/completions]
+  head-live: 200 client=['support-bot'] cost=None req=broken-bot resp=None [route support-bot] ; req=broken-bot resp=None [chat broken-bot] ; req=broken-bot resp=None [POST /v1/chat/completions] ; req=support-bot resp=gpt-4o-mini-2024-07-18 [chat support-bot] ; req=broken-bot resp=None [route broken-bot]
+## chat-tools-stream
+  base-live: 200 client=['support-bot'] cost=None req=support-bot resp=None [route support-bot] ; req=support-bot resp=None [POST /v1/chat/completions] ; req=support-bot resp=support-bot [chat support-bot]
+  head-live: 200 client=['support-bot'] cost=None req=support-bot resp=gpt-4o-mini-2024-07-18 [chat support-bot] ; req=support-bot resp=None [route support-bot] ; req=support-bot resp=None [POST /v1/chat/completions]
+## claude-chat-stream
+  base-live: 200 client=['claude-bot'] cost=None req=claude-bot resp=None [route claude-bot] ; req=claude-bot resp=None [POST /v1/chat/completions] ; req=claude-bot resp=claude-bot [chat claude-bot]
+  head-live: 200 client=['claude-bot'] cost=None req=claude-bot resp=None [POST /v1/chat/completions] ; req=claude-bot resp=None [route claude-bot] ; req=claude-bot resp=claude-haiku-4-5-20251001 [chat claude-bot]
+## claude-responses-stream
+  base-live: 200 client=['claude-bot'] cost=None req=claude-bot resp=None [route claude-bot] ; req=claude-bot resp=claude-bot [chat claude-bot]
+  head-live: 200 client=['claude-bot'] cost=None req=claude-bot resp=None [route claude-bot] ; req=claude-bot resp=None [POST /v1/responses] ; req=claude-bot resp=claude-haiku-4-5-20251001 [chat claude-bot]
+## claude-messages-stream
+  base-live: 200 client=['claude-bot'] cost=None req=claude-bot resp=None [route claude-bot] ; req=claude-bot resp=None [POST /v1/messages] ; req=claude-bot resp=claude-haiku-4-5 [chat claude-bot]
+  head-live: 200 client=['claude-bot'] cost=None req=claude-bot resp=None [route claude-bot] ; req=claude-bot resp=None [POST /v1/messages] ; req=claude-bot resp=claude-haiku-4-5-20251001 [chat claude-bot]
+## gemini-chat-stream
+  base-live: 200 client=['gemini-bot'] cost=None req=gemini-bot resp=None [route gemini-bot] ; req=gemini-bot resp=None [POST /v1/chat/completions] ; req=gemini-bot resp=gemini-bot [chat gemini-bot]
+  head-live: 200 client=['gemini-bot'] cost=None req=gemini-bot resp=gemini-3.8-flash [chat gemini-bot] ; req=gemini-bot resp=None [POST /v1/chat/completions] ; req=gemini-bot resp=None [route gemini-bot]
+## gemini-messages-stream
+  base-live: 200 client=['gemini-bot'] cost=None req=gemini-bot resp=None [route gemini-bot] ; req=gemini-bot resp=gemini-flash-latest [chat gemini-bot] ; req=gemini-bot resp=None [POST /v1/messages]
+  head-live: 200 client=['gemini-bot'] cost=None req=gemini-bot resp=None [route gemini-bot] ; req=gemini-bot resp=gemini-3.8-flash [chat gemini-bot] ; req=gemini-bot resp=None [POST /v1/messages]
+## completions-stream
+  base-live: 200 client=['support-bot'] cost=None req=support-bot resp=None [route support-bot] ; req=support-bot resp=None [POST /v1/completions] ; req=support-bot resp=support-bot [text_completion support-bot]
+  head-live: 200 client=['support-bot'] cost=None req=support-bot resp=None [route support-bot] ; req=support-bot resp=None [POST /v1/completions] ; req=support-bot resp=gpt-4o-mini-2024-07-18 [text_completion support-bot]
+## embeddings
+  base-live: 200 client=['embed-bot'] cost=2e-08 req=embed-bot resp=None [route embed-bot] ; req=embed-bot resp=embed-bot [embeddings embed-bot] ; req=embed-bot resp=None [POST /v1/embeddings]
+  head-live: 200 client=['embed-bot'] cost=2e-08 req=embed-bot resp=None [route embed-bot] ; req=embed-bot resp=None [POST /v1/embeddings] ; req=embed-bot resp=text-embedding-3-small [embeddings embed-bot]
+## forged-field
+  base-live: 400 client=[] cost=0 req=support-bot resp=None [POST /v1/chat/completions] ; req=support-bot resp=None [chat support-bot] ; req=support-bot resp=None [route support-bot]
+  head-live: 400 client=[] cost=0 req=support-bot resp=None [chat support-bot] ; req=support-bot resp=None [POST /v1/chat/completions] ; req=support-bot resp=None [route support-bot]
+## forged-field-failed
+  base-live: 400 client=[] cost=0 req=support-bot resp=None [route support-bot] ; req=support-bot resp=None [chat support-bot] ; req=support-bot resp=None [POST /v1/chat/completions]
+  head-live: 400 client=[] cost=0 req=support-bot resp=None [route support-bot] ; req=support-bot resp=None [chat support-bot] ; req=support-bot resp=None [POST /v1/chat/completions]
+## upstream-400
+  base-live: 400 client=[] cost=0 req=support-bot resp=None [chat support-bot] ; req=support-bot resp=None [route support-bot]
+  head-live: 400 client=[] cost=0 req=support-bot resp=None [POST /v1/chat/completions] ; req=support-bot resp=None [route support-bot] ; req=support-bot resp=None [chat support-bot]
