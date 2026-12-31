@@ -4490,6 +4490,32 @@ async def test_a_long_escaped_text_full_of_phones_is_read_again_in_short_calls_a
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("spaces", range(35, 40))
+async def test_a_value_one_short_second_reading_call_sees_cut_off_at_its_end_is_masked_from_the_next_call(
+    spaces: int,
+):
+    whole_after_a_line_break: Final = re.compile(r"(?<=\n)GB82WEST12345698765432")
+    async with TestServer(_regex_presidio_app(PiiEntityType.IBAN_CODE, whole_after_a_line_break)) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.IBAN_CODE: PiiAction.MASK},
+            presidio_analyze_chunk_size_bytes=64,
+        )
+        try:
+            masked: Final = await guardrail.check_pii(
+                text="Notes" + " " * spaces + ":\\nGB82WEST12345698765432 and the rest of the note",
+                output_parse_pii=False,
+                presidio_config=None,
+                request_data={},
+            )
+        finally:
+            await guardrail._close_http_session()
+
+    assert masked == "Notes" + " " * spaces + ":\\n<IBAN_CODE> and the rest of the note"
+
+
+@pytest.mark.asyncio
 async def test_a_phone_the_second_reading_finds_as_two_overlapping_matches_is_masked_whole():
     after_a_line_break: Final = re.compile(r"(?<=\n)\d{3}-\d{3}")
     before_a_line_break: Final = re.compile(r"\d{3}-\d{4}(?=\n)")

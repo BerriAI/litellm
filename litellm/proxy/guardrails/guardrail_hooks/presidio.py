@@ -887,22 +887,30 @@ def _owned_from(pieces: Sequence[tuple[int, str]]) -> tuple[int, ...]:
 
 
 def _owned_detections(
-    offset: int, found: Sequence[PresidioAnalyzeResponseItem], owned_from: int, owned_to: int
+    offset: int, found: Sequence[PresidioAnalyzeResponseItem], owned_from: int, owned_to: int, previous_end: int
 ) -> Iterator[PresidioAnalyzeResponseItem]:
     placed: Final = (
         item | {"start": _detection_start(item) + offset, "end": _detection_end_offset(item) + offset}
         for item in filter(_has_a_span, _same_type_overlaps_joined(found))
     )
-    return (item for item in placed if owned_from <= _detection_start(item) < owned_to)
+    return (
+        item
+        for item in placed
+        if _detection_start(item) < owned_to
+        and (_detection_start(item) >= owned_from or _detection_end_offset(item) > previous_end)
+    )
 
 
 def _decoded_reading_merged(
     pieces: Sequence[tuple[int, str]], found: Sequence[Sequence[PresidioAnalyzeResponseItem]]
 ) -> tuple[PresidioAnalyzeResponseItem, ...]:
     bounds: Final = _owned_from(pieces)
+    previous_ends: Final = (0, *(offset + len(piece) for offset, piece in pieces[:-1]))
     owned: Final = chain.from_iterable(
-        _owned_detections(offset, piece_found, owned_from, owned_to)
-        for (offset, _), piece_found, owned_from, owned_to in zip(pieces, found, bounds[:-1], bounds[1:], strict=True)
+        _owned_detections(offset, piece_found, owned_from, owned_to, previous_end)
+        for (offset, _), piece_found, owned_from, owned_to, previous_end in zip(
+            pieces, found, bounds[:-1], bounds[1:], previous_ends, strict=True
+        )
     )
     return tuple(sorted(owned, key=_detection_position_best_first))
 
