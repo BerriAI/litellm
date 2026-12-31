@@ -526,11 +526,9 @@ async def body_check_served_models(
     general_settings: Final = proxy.general_settings_view()
     cli_model: Final = proxy.user_model_view()
     request_model: Final = request_data.get("model")
-    request_models: Final = (
-        batch_members((request_model,), runs_as_batch) if isinstance(request_model, str) else (request_model,)
-    )
+    batch: Final = batch_members((request_model,), runs_as_batch) if isinstance(request_model, str) else ()
     selected: Final = (
-        *request_models,
+        request_model,
         cli_model,
         general_settings.get("completion_model")
         if dispatch is None or dispatch.kind in _COMPLETION_MODEL_KINDS
@@ -544,18 +542,15 @@ async def body_check_served_models(
     served: Final = (request_served_model(name, valid_token, group_alias, llm_router) for name in selected_names)
     served_by_handler: Final = _handler_served_models(dispatch, general_settings, cli_model, valid_token, group_alias)
     models: Final = tuple(dict.fromkeys((*served, *served_by_handler)))
+    alias_of: Final = router_alias_of(llm_router)
+    members: Final = tuple(dict.fromkeys(member for member in batch if member and member != request_model))
+    key_fallbacks: Final = itertools.chain.from_iterable(
+        router_settings_fallback_model_names(router_settings, names, request_data, alias_of)
+        for names in ((*selected_names, *models), *((member,) for member in members))
+    )
     return BodyCheckServedModels(
         models=models,
-        fallback_models=tuple(
-            dict.fromkeys(
-                (
-                    *request_fallback_model_names(request_data),
-                    *router_settings_fallback_model_names(
-                        router_settings, (*selected_names, *models), request_data, router_alias_of(llm_router)
-                    ),
-                )
-            )
-        ),
+        fallback_models=tuple(dict.fromkeys((*request_fallback_model_names(request_data), *key_fallbacks))),
     )
 
 
