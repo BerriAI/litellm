@@ -135,7 +135,6 @@ from litellm.proxy.auth.auth_utils import (
     coerce_user_id_to_str,
     get_request_route,
     get_request_route_template,
-    iter_request_fallback_targets,
     reject_unopted_credential_document,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
@@ -1433,18 +1432,6 @@ def _sets_client_timeout(fields: Mapping[str, object]) -> bool:
     return any(fields.get(field) is not None for field in _CLIENT_TIMEOUT_FIELDS)
 
 
-def _fallback_entries(body: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
-    return (target for target in iter_request_fallback_targets(body) if isinstance(target, Mapping))
-
-
-def _fallback_entry_guardrails(body: Mapping[str, object]) -> tuple[object, ...]:
-    return tuple(
-        itertools.chain.from_iterable(
-            as_object_list(entry.get("guardrails")) or () for entry in _fallback_entries(body)
-        )
-    )
-
-
 @dataclass(frozen=True, slots=True)
 class _FallbackEntryRules:
     mock_response: bool
@@ -1509,14 +1496,17 @@ def _lists_targets(entries: Sequence[object]) -> bool:
 
 
 def _request_fallbacks_without(fallbacks: object, rules: _FallbackEntryRules, depth: int = 0) -> object:
+    """A target list can read as a group map once its only non-list router params are dropped, so the result is
+    stripped again under the reading the router will give it."""
     entries: Final = as_object_list(fallbacks)
     if entries is None:
         return fallbacks
     if depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
         return []
-    if _lists_targets(entries):
-        return _request_targets_without(entries, rules, depth)
-    return [_request_fallback_groups_without(entry, rules, depth) for entry in entries]
+    if not _lists_targets(entries):
+        return [_request_fallback_groups_without(entry, rules, depth) for entry in entries]
+    targets: Final = _request_targets_without(entries, rules, depth)
+    return targets if _lists_targets(targets) else _request_fallbacks_without(targets, rules, depth)
 
 
 def _request_targets_without(targets: Sequence[object], rules: _FallbackEntryRules, depth: int) -> Sequence[object]:
@@ -1545,6 +1535,49 @@ def _request_fallback_groups_without(entry: object, rules: _FallbackEntryRules, 
 def _request_group_targets_without(targets: object, rules: _FallbackEntryRules, depth: int) -> object:
     entries: Final = as_object_list(targets)
     return targets if entries is None else _request_targets_without(entries, rules, depth + 1)
+
+
+def _request_fallback_targets(
+    fallbacks: object, rules: _FallbackEntryRules, depth: int = 0
+) -> Iterator[Mapping[str, object]]:
+    entries: Final = as_object_list(fallbacks)
+    if entries is None or depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
+        return
+    if not _lists_targets(entries):
+        yield from _request_group_map_targets(entries, rules, depth)
+        return
+    yield from _request_targets_and_nested(entries, rules, depth)
+    stripped: Final = _request_targets_without(entries, rules, depth)
+    if not _lists_targets(stripped):
+        yield from _request_group_map_targets(stripped, rules, depth)
+
+
+def _request_targets_and_nested(
+    targets: Sequence[object], rules: _FallbackEntryRules, depth: int
+) -> Iterator[Mapping[str, object]]:
+    for target in (fields for fields in map(as_str_mapping, targets) if fields is not None):
+        yield target
+        for key in (key for key in _FALLBACK_LIST_KEYS if key in target):
+            yield from _request_fallback_targets(target[key], rules, depth + 1)
+
+
+def _request_group_map_targets(
+    entries: Sequence[object], rules: _FallbackEntryRules, depth: int
+) -> Iterator[Mapping[str, object]]:
+    for groups in (groups for groups in map(as_str_mapping, entries) if groups is not None):
+        for targets in (targets for targets in map(as_object_list, groups.values()) if targets is not None):
+            yield from _request_targets_and_nested(targets, rules, depth + 1)
+
+
+def _fallback_entry_guardrails(body: Mapping[str, object], rules: _FallbackEntryRules) -> tuple[object, ...]:
+    sources: Final = (
+        source for source in (body, as_str_mapping(body.get(_ROUTER_SETTINGS_OVERRIDE_FIELD))) if source is not None
+    )
+    targets: Final = itertools.chain.from_iterable(
+        _request_fallback_targets(source.get(field), rules)
+        for source, field in itertools.product(sources, _REQUEST_FALLBACK_KEYS)
+    )
+    return tuple(itertools.chain.from_iterable(as_object_list(target.get("guardrails")) or () for target in targets))
 
 
 def _fallback_fields_without_client_controls(
@@ -4330,28 +4363,24 @@ async def add_litellm_data_to_request(
     _metadata_variable_name: Final = get_metadata_variable_name(request, _REQUEST_FIELDS.validate_python(data))
     if data.get(_metadata_variable_name, None) is None:
         data[_metadata_variable_name] = {}
+    _entry_rules: Final = _FallbackEntryRules(
+        mock_response=_allow_client_mock_response,
+        pricing_override=_key_or_team_allows_client_pricing_override(user_api_key_dict),
+        message_redaction_opt_out=_allow_client_message_redaction_opt_out,
+        user_overwritten=litellm.overwrite_user_with_key_hash is True
+        and _stampable_key_hash(user_api_key_dict) is not None,
+        key_metadata=_request_fields(attribute_or_none(user_api_key_dict, "metadata")),
+        allowed_cache_controls=user_api_key_dict.allowed_cache_controls,
+        metadata_goes_to_provider=_metadata_variable_name == "litellm_metadata",
+    )
     _entry_guardrails: Final = (
-        _fallback_entry_guardrails(_body)
+        _fallback_entry_guardrails(_body, _entry_rules)
         if team_metadata_allows_guardrail_modification(
             _request_fields(attribute_or_none(user_api_key_dict, "team_metadata"))
         )
         else ()
     )
-    _body.update(
-        _client_fallbacks_without_controls(
-            _body,
-            _FallbackEntryRules(
-                mock_response=_allow_client_mock_response,
-                pricing_override=_key_or_team_allows_client_pricing_override(user_api_key_dict),
-                message_redaction_opt_out=_allow_client_message_redaction_opt_out,
-                user_overwritten=litellm.overwrite_user_with_key_hash is True
-                and _stampable_key_hash(user_api_key_dict) is not None,
-                key_metadata=_request_fields(attribute_or_none(user_api_key_dict, "metadata")),
-                allowed_cache_controls=user_api_key_dict.allowed_cache_controls,
-                metadata_goes_to_provider=_metadata_variable_name == "litellm_metadata",
-            ),
-        )
-    )
+    _body.update(_client_fallbacks_without_controls(_body, _entry_rules))
     if _entry_guardrails:
         _body["guardrails"] = merged_guardrail_entries(as_object_list(_body.get("guardrails")) or (), _entry_guardrails)
 

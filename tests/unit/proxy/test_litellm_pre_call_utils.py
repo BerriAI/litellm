@@ -2486,6 +2486,16 @@ _CLIENT_ENTRY: Final = _entry(**_FALLBACK_ENTRY_OPT_IN_FIELDS, **_FALLBACK_ENTRY
             {"fallbacks": ["fallback-a", {"model": "fallback-b"}]},
             id="entries-without-controls",
         ),
+        pytest.param(
+            {"fallbacks": [{"timeout": 5, "primary": [_CLIENT_ENTRY]}]},
+            {"fallbacks": [{"primary": [_FALLBACK_ENTRY_KEPT]}]},
+            id="targets-that-read-as-a-group-map-once-their-timeout-is-dropped",
+        ),
+        pytest.param(
+            {"fallbacks": [{"mock_response": "caller text", "primary": [_CLIENT_ENTRY]}]},
+            {"fallbacks": [{"primary": [_FALLBACK_ENTRY_KEPT]}]},
+            id="targets-that-read-as-a-group-map-once-their-mock-response-is-dropped",
+        ),
     ],
 )
 async def test_fallback_entries_lose_the_fields_the_top_level_strips(
@@ -2562,6 +2572,30 @@ async def test_fallback_entry_guardrails_join_the_requests_own_for_a_team_allowe
     )
 
     assert updated["fallbacks"] == [_entry()]
+    assert ("entry-pii-mask" in (as_object_list(updated["metadata"].get("guardrails")) or ())) is added
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fallbacks", "added"),
+    [
+        pytest.param([{"model": "fallback-b"}, {"guardrails": ["entry-pii-mask"]}], True, id="target-without-model"),
+        pytest.param(
+            [{"timeout": 5, "primary": [_entry(guardrails=["entry-pii-mask"])]}],
+            True,
+            id="target-the-router-reads-once-the-strip-drops-its-timeout",
+        ),
+        pytest.param([{"guardrails": ["entry-pii-mask"]}], False, id="group-named-guardrails"),
+    ],
+)
+async def test_fallback_entry_guardrails_come_from_the_targets_the_strip_reads(
+    fallbacks: list[object], added: bool
+) -> None:
+    updated: Final = await _pre_call_body(
+        {"fallbacks": copy.deepcopy(fallbacks)},
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", team_metadata={}),
+    )
+
     assert ("entry-pii-mask" in (as_object_list(updated["metadata"].get("guardrails")) or ())) is added
 
 
