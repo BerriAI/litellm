@@ -5271,3 +5271,92 @@ def test_the_proxy_answers_a_google_client_on_v1_agents_with_gemini_404_carrying
     assert response.json()["error"]["status"] == "NOT_FOUND"
     assert response.headers["x-frame-options"] == "DENY"
     assert "access-control-allow-origin" in response.headers
+
+
+@pytest.mark.asyncio
+async def test_queue_request_drops_the_callers_continue_message_when_a_guardrail_reads_the_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import respx
+    from starlette.requests import Request
+    from starlette.responses import Response
+
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.proxy import proxy_server
+    from litellm.proxy.proxy_server import async_queue_request
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    class DefaultOnInputGuardrail(CustomGuardrail):
+        async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+            return data
+
+    api_base: Final = "https://queue-prompt-text.example/v1"
+    body: Final = json.dumps(
+        {
+            "model": "gpt-5.4-mini",
+            "messages": [{"role": "user", "content": "hi"}, {"role": "user", "content": "again"}],
+            "ensure_alternating_roles": True,
+            "assistant_continue_message": {"role": "assistant", "content": "zebracorn"},
+            "priority": 0,
+        }
+    ).encode()
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/queue/chat/completions",
+            "headers": [(b"content-type", b"application/json")],
+            "query_string": b"",
+            "scheme": "http",
+            "server": ("testserver", 80),
+            "root_path": "",
+        },
+        receive,
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [DefaultOnInputGuardrail(guardrail_name="input-filter", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "gpt-5.4-mini",
+                    "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "<API_KEY>", "api_base": api_base},
+                }
+            ],
+            num_retries=0,
+        ),
+    )
+
+    with respx.mock(assert_all_called=True) as respx_mock:
+        upstream: Final = respx_mock.post(f"{api_base}/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "gpt-5.4-mini",
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                    ],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                },
+            )
+        )
+        await async_queue_request(
+            request=request,
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+
+    assert "zebracorn" not in upstream.calls.last.request.content.decode()

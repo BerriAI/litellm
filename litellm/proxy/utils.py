@@ -2669,7 +2669,10 @@ def _ships_with_litellm(cls: type) -> bool:
 def _is_custom_input_hook(callback: object) -> bool:
     if isinstance(callback, CustomGuardrail) or _ships_with_litellm(type(callback)):
         return False
-    return any(hook_subscribers(hook, (callback,)).entries for hook in (Hook.pre_call, Hook.during_call))
+    return any(
+        hook_subscribers(hook, (callback,)).entries
+        for hook in (Hook.pre_call, Hook.during_call, Hook.pre_deployment_call)
+    )
 
 
 def _deployment_guardrails(deployment: Mapping[str, object]) -> tuple[object, ...]:
@@ -4325,8 +4328,8 @@ class ProxyLogging:
         Whether a guardrail or hook may read this request's content before the provider call, on the model it names
         or on any model a fallback, alias, or auto router can send it to. A model-level input guardrail anywhere on
         the proxy counts, since any of those hops can reach it, and so does a moderation callback, which reads every
-        request's messages during the call, and a pre-call or during-call hook that does not ship with LiteLLM, since
-        what it reads is its own.
+        request's messages during the call, and a pre-call, during-call, or pre-deployment-call hook that does not
+        ship with LiteLLM, since what it reads is its own.
         """
         capabilities: Final = ProxyLogging.callback_capabilities()
         if capabilities.has_moderation_override or any(map(_is_custom_input_hook, capabilities.hook_callbacks)):

@@ -21300,3 +21300,22 @@ async def test_a_pre_call_hook_that_ships_with_litellm_does_not_count_as_reading
 
     assert "zebracorn" in primary
     assert "zebracorn" in fallback
+
+
+class _DeploymentStepHook(CustomLogger):
+    async def async_pre_call_deployment_hook(self, kwargs, call_type):
+        return kwargs
+
+
+@pytest.mark.asyncio
+async def test_a_custom_deployment_step_hook_counts_as_reading_the_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    primary, fallback = await _outbound_messages(
+        monkeypatch,
+        guarded=False,
+        caller=ProxyUserAPIKeyAuth(api_key="hashed-key"),
+        body=_CLIENT_CONTINUE_BODY,
+        callbacks=[_DeploymentStepHook()],
+    )
+
+    assert "zebracorn" not in primary
+    assert "zebracorn" not in fallback
