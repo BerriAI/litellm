@@ -79,9 +79,7 @@ class SpendLogMetadata(LiteLLMBaseModel):
     @field_validator("error_information", mode="before")
     @classmethod
     def _error_information_object(cls, value: object) -> object:
-        if isinstance(value, str):
-            return {"error_message": value}
-        return None if isinstance(value, (list, int, float)) else value
+        return value if value is None or isinstance(value, Mapping) else {"error_message": _json_text(value)}
 
 
 class SpendLogRow(LiteLLMBaseModel):

@@ -111,7 +111,9 @@ def test_report_includes_spend_error_and_bodies_for_failed_turn(tmp_path):
     [
         ("upstream said no", "upstream said no"),
         ({"error_code": 500, "error_class": "BadRequestError", "error_message": "bad"}, "`500` BadRequestError"),
-        (["not", "an", "object"], "### 2. FAILED claude-opus-4-1"),
+        (["not", "an", "object"], '```\n["not", "an", "object"]\n```'),
+        (7, "```\n7\n```"),
+        (True, "```\ntrue\n```"),
     ],
 )
 @responses.activate
