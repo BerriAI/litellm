@@ -345,7 +345,7 @@ def enforce_request_key_ip_allowlist(allowed_ips: Sequence[str] | None, request:
 
 
 def _check_valid_ip(
-    allowed_ips: Sequence[str] | None,
+    allowed_ips: tuple[str, ...] | None,
     request: Request,
     use_x_forwarded_for: bool | None = False,
 ) -> tuple[bool, str | None]:

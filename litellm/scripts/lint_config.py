@@ -490,6 +490,15 @@ def _fallback_findings(section: Mapping[str, object], path: PathKey, known: froz
             yield Finding("warning", (*path, "default_fallbacks"), f'model group "{name}" is not in model_list')
 
 
+def _allowed_ips_findings(general_settings: Mapping[str, object]) -> Iterator[Finding]:
+    configured: Final = general_settings.get("allowed_ips")
+    if configured is None:
+        return
+    entries: Final = _sequence(configured)
+    if entries is None or not all(isinstance(entry, str) for entry in entries):
+        yield Finding("warning", ("general_settings", "allowed_ips"), "must be a list of strings, or no client gets in")
+
+
 def _section_findings(config: Mapping[str, object], known_models: frozenset[str]) -> Iterator[Finding]:
     from litellm.proxy._types import ConfigGeneralSettings
     from litellm.types.router import UpdateRouterConfig
@@ -519,6 +528,7 @@ def _section_findings(config: Mapping[str, object], known_models: frozenset[str]
                     "warning", ("general_settings", key), f"unknown key{_suggestion(key, general_candidates)}"
                 )
         yield from _type_findings(ConfigGeneralSettings, general_settings, ("general_settings",))
+        yield from _allowed_ips_findings(general_settings)
 
     router_settings: Final = parsed.get("router_settings")
     if router_settings is not None:

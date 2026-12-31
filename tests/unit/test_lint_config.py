@@ -161,6 +161,19 @@ def test_litellm_setting_under_general_settings_is_reported(tmp_path: Path) -> N
     ]
 
 
+@pytest.mark.parametrize("allowed_ips", ['"10.0.0.15"', "os.environ/ALLOWED_IPS", '["10.0.0.15", null]'])
+def test_allowed_ips_that_admits_no_client_is_reported(tmp_path: Path, allowed_ips: str) -> None:
+    text: Final = VALID.replace("general_settings:\n", f"general_settings:\n  allowed_ips: {allowed_ips}\n")
+    assert _lint(tmp_path, text, {**ENVIRON, "ALLOWED_IPS": "10.0.0.15"}) == [
+        "config.yaml:17: warning: general_settings.allowed_ips: must be a list of strings, or no client gets in"
+    ]
+
+
+def test_allowed_ips_list_of_strings_is_accepted(tmp_path: Path) -> None:
+    text: Final = VALID.replace("general_settings:\n", 'general_settings:\n  allowed_ips: ["10.0.0.15", "10.0.1.0/24"]\n')
+    assert _lint(tmp_path, text) == []
+
+
 def test_fallback_targets_that_are_not_a_list_are_an_error(tmp_path: Path) -> None:
     assert _lint(tmp_path, VALID.replace('["backup"]', "backup")) == [
         'config.yaml:15: error: litellm_settings.fallbacks[0]: fallbacks for "chat" must be a list of model groups, '

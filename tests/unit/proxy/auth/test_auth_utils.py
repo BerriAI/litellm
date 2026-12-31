@@ -194,6 +194,8 @@ async def _client_ip_denial(general_settings: dict[str, object], client_ip: str)
         ("", "192.0.2.17", 403),
         (False, "192.0.2.17", 403),
         (0, "192.0.2.17", 403),
+        ([b"192.0.2.17"], "192.0.2.17", None),
+        ([bytearray(b"192.0.2.17")], "192.0.2.17", 403),
         (None, "198.51.100.1", None),
     ],
     ids=[
@@ -208,6 +210,8 @@ async def _client_ip_denial(general_settings: dict[str, object], client_ip: str)
         "empty_string",
         "false",
         "zero",
+        "yaml_binary_entry_reads_as_text_like_rust",
+        "bytearray_entry",
         "no_value",
     ],
 )
