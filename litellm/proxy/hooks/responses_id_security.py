@@ -20,7 +20,12 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, attribute_or_none
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    attribute_or_none,
+    loads_json_object,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.managed_resources.isolation import resolve_resource_owner_id
 from litellm.proxy._types import LitellmUserRoles
@@ -308,20 +313,32 @@ def _with_managed_output(container: object, manage: Callable[[str], str]) -> obj
     return {**fields, "output": _with_managed_item_ids(output, manage)}
 
 
-def _with_managed_stream_item_ids(event: _ResponseObjectT, manage: Callable[[str], str]) -> _ResponseObjectT:
-    item_id: Final = attribute_or_none(event, "item_id")
-    item: Final = attribute_or_none(event, "item")
-    nested: Final = attribute_or_none(event, "response")
-    output: Final = as_object_list(attribute_or_none(event, "output"))
+def _managed_stream_event_fields(read: Callable[[str], object], manage: Callable[[str], str]) -> Mapping[str, object]:
+    item_id: Final = read("item_id")
+    item: Final = read("item")
+    nested: Final = read("response")
+    output: Final = as_object_list(read("output"))
     managed_item: Final = None if item is None else _with_managed_item_id(item, manage)
     managed_nested: Final = None if nested is None else _with_managed_output(nested, manage)
-    updates: Final = {
+    return {
         **({"item_id": manage(item_id)} if isinstance(item_id, str) and item_id else {}),
         **({} if managed_item is item else {"item": managed_item}),
         **({} if managed_nested is nested else {"response": managed_nested}),
         **({"output": _with_managed_item_ids(output, manage)} if output else {}),
     }
+
+
+def _with_managed_stream_item_ids(event: _ResponseObjectT, manage: Callable[[str], str]) -> _ResponseObjectT:
+    updates: Final = _managed_stream_event_fields(lambda name: attribute_or_none(event, name), manage)
     return event.model_copy(update=updates) if updates else event
+
+
+def _with_managed_frame_item_ids(frame: str, manage: Callable[[str], str]) -> str:
+    event: Final = loads_json_object(frame)
+    updates: Final = None if event is None else _managed_stream_event_fields(event.get, manage)
+    if event is None or not updates:
+        return frame
+    return json.dumps({**event, **updates}, separators=(",", ":"))
 
 
 def _with_managed_page_ids(page: Mapping[str, object], manage: Callable[[str], str]) -> Mapping[str, object]:
@@ -764,6 +781,16 @@ class ResponsesIDSecurity(CustomLogger):
             return f"{raw_item_id}{_ITEM_ID_TAG_SEPARATOR}{flag}{_item_id_tag(signing_key, raw_item_id, owner)}"
 
         return tag
+
+    def websocket_frame_item_id_tagger(self, user_api_key_dict: "UserAPIKeyAuth") -> Callable[[str], str] | None:
+        manage: Final = self._item_id_tagger(user_api_key_dict)
+        if manage is None:
+            return None
+
+        def tag_frame(frame: str) -> str:
+            return _with_managed_frame_item_ids(frame, manage)
+
+        return tag_frame
 
     def _streamed_item_id_tagger(self, user_api_key_dict: "UserAPIKeyAuth") -> Callable[[str], str] | None:
         if not _streams_response_ids(user_api_key_dict.request_route):

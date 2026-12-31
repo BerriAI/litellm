@@ -5,6 +5,7 @@ Tests the security hook that prevents user B from seeing response from user A.
 """
 
 import datetime
+import json
 from collections.abc import Callable, Mapping
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -2704,3 +2705,70 @@ class TestWebSocketTurnItemIds:
             hook.held_input_item_ids({"input": [_item_reference(issued)]}, _auth(user_id="stranger-user"))
 
         assert exc_info.value.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_an_item_id_a_websocket_turn_returns_works_for_the_same_key_over_http(
+        self, salt_key_env: str
+    ) -> None:
+        hook: Final = _hook()
+        owner: Final = _auth()
+        tag_frame: Final = hook.websocket_frame_item_id_tagger(owner)
+        assert tag_frame is not None
+        frame: Final = json.dumps({"type": "response.output_item.done", "item": _message_item(_RAW_MESSAGE_ITEM_ID)})
+
+        returned_id: Final = json.loads(tag_frame(frame))["item"]["id"]
+        forwarded: Final = await _forwarded(hook, owner, {"input": [_item_reference(returned_id)]})
+        refusal: Final = await _refusal(
+            hook, _auth(user_id="stranger-user", team_id="stranger-team"), {"input": [_item_reference(returned_id)]}
+        )
+
+        assert forwarded["input"] == [_item_reference(_RAW_MESSAGE_ITEM_ID)]
+        assert refusal.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_every_websocket_event_names_an_item_by_the_id_http_hands_out(self, salt_key_env: str) -> None:
+        hook: Final = _hook()
+        owner: Final = _auth()
+        tag_frame: Final = hook.websocket_frame_item_id_tagger(owner)
+        assert tag_frame is not None
+        issued: Final = await _issued_item_id(hook, owner, _RAW_MESSAGE_ITEM_ID)
+        added: Final = {"type": "response.output_item.added", "item": _message_item(_RAW_MESSAGE_ITEM_ID)}
+        delta: Final = {"type": "response.output_text.delta", "item_id": _RAW_MESSAGE_ITEM_ID, "delta": "hi"}
+        completed: Final = {
+            "type": "response.completed",
+            "response": {"id": "resp_upstream", "output": [_message_item(_RAW_MESSAGE_ITEM_ID)]},
+        }
+
+        sent: Final = [json.loads(tag_frame(json.dumps(event))) for event in (added, delta, completed)]
+
+        assert [sent[0]["item"]["id"], sent[1]["item_id"], sent[2]["response"]["output"][0]["id"]] == [issued] * 3
+        assert (sent[1]["delta"], sent[2]["response"]["id"]) == ("hi", "resp_upstream")
+
+    @pytest.mark.parametrize(
+        "frame",
+        [
+            json.dumps({"type": "error", "status": 400, "error": {"message": "bad"}}),
+            json.dumps({"type": "response.created", "response": {"id": "resp_upstream", "output": []}}),
+            "not json",
+        ],
+        ids=["error", "no-output-yet", "not-json"],
+    )
+    def test_a_websocket_frame_naming_no_item_is_sent_unchanged(self, salt_key_env: str, frame: str) -> None:
+        tag_frame: Final = _hook().websocket_frame_item_id_tagger(_auth())
+        assert tag_frame is not None
+
+        assert tag_frame(frame) == frame
+
+    @pytest.mark.parametrize(
+        ("general_settings", "caller"),
+        [
+            ({"allow_unmanaged_response_ids": True}, _auth()),
+            ({"disable_responses_id_security": True}, _auth()),
+            ({}, _admin()),
+        ],
+        ids=["allow-unmanaged-response-ids", "disable-responses-id-security", "admin"],
+    )
+    def test_a_caller_on_raw_ids_gets_raw_websocket_item_ids(
+        self, salt_key_env: str, general_settings: Mapping[str, object], caller: UserAPIKeyAuth
+    ) -> None:
+        assert _hook(general_settings).websocket_frame_item_id_tagger(caller) is None

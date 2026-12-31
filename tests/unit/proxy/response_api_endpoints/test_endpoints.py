@@ -4149,6 +4149,64 @@ class TestResponsesWSFirstFrameModelAuth:
         assert refusal.value.status_code == 403
 
     @pytest.mark.asyncio
+    async def test_a_websocket_turn_hands_the_key_the_item_ids_http_hands_out(self, monkeypatch):
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.hooks.responses_id_security import ResponsesIDSecurity
+        from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
+        from litellm.types.llms.openai import ResponsesAPIResponse
+
+        signing_key = "websocket-unit-test-signing-key"
+        monkeypatch.setenv("LITELLM_SALT_KEY", signing_key)
+        raw_item = {"type": "message", "id": "msg_fabricatedwebsocketitemaaaaaaaaaaaaaa", "role": "assistant"}
+        security = ResponsesIDSecurity(general_settings_reader=lambda: {}, signing_key_reader=lambda: signing_key)
+        owner = UserAPIKeyAuth(user_id="owner-user", team_id="owner-team")
+        http_answer = await security.async_post_call_success_hook(
+            data={},
+            user_api_key_dict=owner,
+            response=ResponsesAPIResponse(
+                id="resp_fabricatedwebsocketturn", created_at=1234567890, status="completed", output=[raw_item]
+            ),
+        )
+        ws = MagicMock()
+        ws.headers = {}
+        ws.query_params = {}
+        ws.scope = {"headers": []}
+        ws.url = "ws://testserver/v1/responses"
+        ws.accept = AsyncMock()
+        ws.receive_text = AsyncMock(return_value=json.dumps({"type": "response.create", "model": "gpt-4o-mini"}))
+        ws.send_text = AsyncMock()
+        ws.close = AsyncMock()
+        processor = MagicMock()
+        processor.common_processing_pre_call_logic = AsyncMock(
+            return_value=({"model": "gpt-4o-mini", "litellm_metadata": {}}, MagicMock())
+        )
+
+        async def fake_llm_call():
+            return None
+
+        with (
+            patch(  # test-quality-ok: the pre-call processor needs a live proxy; the socket it hands to routing is what is under test
+                "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
+                return_value=processor,
+            ),
+            patch(  # test-quality-ok: the proxy registers its id security hook at startup, which this test has none of
+                "litellm.proxy.response_api_endpoints.endpoints._proxy_response_id_security",
+                return_value=security,
+            ),
+            patch(  # test-quality-ok: routing is the seam where the socket the provider relay writes to becomes observable
+                "litellm.proxy.route_llm_request.route_request",
+                new_callable=AsyncMock,
+                return_value=fake_llm_call(),
+            ) as mock_route_request,
+        ):
+            await responses_websocket_endpoint(websocket=ws, model="gpt-4o-mini", user_api_key_dict=owner)
+            relayed_socket = mock_route_request.await_args.kwargs["data"]["websocket"]
+            await relayed_socket.send_text(json.dumps({"type": "response.output_item.done", "item": raw_item}))
+
+        sent = json.loads(ws.send_text.await_args.args[0])
+        assert sent["item"]["id"] == http_answer.output[0]["id"] != raw_item["id"]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("outcome", ["blocked", "refused"])
     async def test_frame_guard_bills_a_blocked_or_refused_turn_as_its_own_failed_request(self, outcome: str):
         from datetime import datetime

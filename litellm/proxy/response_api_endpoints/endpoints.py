@@ -1785,6 +1785,29 @@ def _item_ids_the_key_holds(data: Mapping[str, object], user_api_key_dict: UserA
     return data if security is None else security.held_input_item_ids(data, user_api_key_dict)
 
 
+@dataclass(frozen=True, slots=True)
+class _ItemIdTaggingWebSocket:
+    websocket: WebSocket
+    tag_frame: Callable[[str], str]
+
+    async def send_text(self, data: str) -> None:
+        await self.websocket.send_text(self.tag_frame(data))
+
+    async def receive_text(self) -> str:
+        return await self.websocket.receive_text()
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        await self.websocket.close(code=code, reason=reason)
+
+
+def _socket_with_the_keys_item_ids(
+    websocket: WebSocket, user_api_key_dict: UserAPIKeyAuth
+) -> WebSocket | _ItemIdTaggingWebSocket:
+    security: Final = _proxy_response_id_security()
+    tag_frame: Final = None if security is None else security.websocket_frame_item_id_tagger(user_api_key_dict)
+    return websocket if tag_frame is None else _ItemIdTaggingWebSocket(websocket, tag_frame)
+
+
 def _with_authorized_response_and_item_ids(
     data: Mapping[str, object], security: ResponsesIDSecurity | None, user_api_key_dict: UserAPIKeyAuth
 ) -> Mapping[str, object]:
@@ -3203,6 +3226,7 @@ async def _responses_websocket_session(
     routed_data: Final = dict(
         data,
         **_socket_trace_id(data),
+        websocket=_socket_with_the_keys_item_ids(websocket, user_api_key_dict),
         user_api_key_dict=user_api_key_dict,
         responses_ws_frame_guard=_responses_ws_frame_guard(
             data, user_api_key_dict, proxy_logging_obj, refused_turns.add
