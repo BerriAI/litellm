@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
 
-use litellm_cost::money::{Multiplier, UnitPrice};
+use litellm_cost::money::{DiscountMultiplier, Multiplier, UnitPrice};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::error::{Error, Repr, pointer_for_key};
 use crate::wire::attributes::Attributes;
-use crate::wire::blocks::{FlatPrice, OffPeakBlock, Reader, SearchContextCostPerQuery, TierRow};
+use crate::wire::blocks::{
+    FlatPrice, OffPeakBlock, Reader, ScheduledChange, SearchContextCostPerQuery, TierRow,
+};
 use crate::wire::flat_key::FlatKey;
 
 pub type Fields = Map<String, Value>;
@@ -26,6 +29,9 @@ pub struct EntryWire {
     pub residency_uplift_eu: Option<Multiplier>,
     pub residency_uplift_us: Option<Multiplier>,
     pub fedramp_uplift: Option<Multiplier>,
+    pub completion_window_discount_2h: Option<DiscountMultiplier>,
+    pub completion_window_discount_8h: Option<DiscountMultiplier>,
+    pub scheduled: Option<Vec<ScheduledChange>>,
     pub unknown: Fields,
     pub problems: Vec<Error>,
 }
@@ -63,6 +69,13 @@ impl EntryWire {
                 self.residency_uplift_us = reader.value(path(), value)
             }
             "fedramp_uplift_multiplier" => self.fedramp_uplift = reader.value(path(), value),
+            "background_completion_window_discount_multiplier_2h" => {
+                self.completion_window_discount_2h = reader.value(path(), value)
+            }
+            "background_completion_window_discount_multiplier_8h" => {
+                self.completion_window_discount_8h = reader.value(path(), value)
+            }
+            "scheduled_pricing" => self.scheduled = reader.value(path(), value),
             _ => self.read_open_key(reader, key, value),
         }
     }
@@ -77,6 +90,10 @@ impl EntryWire {
             return;
         }
         if let Some(flat) = FlatKey::parse(key) {
+            if flat.is_latency_optimized() && UnitPrice::deserialize(value).is_err() {
+                self.unknown.insert(key.to_owned(), value.clone());
+                return;
+            }
             self.prices
                 .extend(reader.price(key.to_owned(), pointer_for_key(key), flat, value));
             return;
@@ -121,6 +138,44 @@ mod tests {
         assert!(wire.unknown.is_empty());
         assert_eq!(!wire.problems.is_empty(), invalid);
         assert_eq!(wire.output_cost_per_video_clip.is_some(), !invalid);
+    }
+
+    #[rstest]
+    #[case::a_dated_price(json!([{"effective_at": "2026-12-01T00:00:00Z", "source": "https://example.com", "input_cost_per_token": 2e-6}]), &[])]
+    #[case::not_a_list(json!({"effective_at": "2026-12-01T00:00:00Z"}), &["/scheduled_pricing"])]
+    #[case::no_date(json!([{"input_cost_per_token": 2e-6}]), &["/scheduled_pricing"])]
+    fn a_schedule_is_a_known_block_that_must_be_dated_entries(
+        #[case] scheduled: Value,
+        #[case] problems: &[&str],
+    ) {
+        let wire = read(json!({"scheduled_pricing": scheduled}));
+
+        assert!(wire.unknown.is_empty());
+        assert_eq!(problem_keys(&wire), problems);
+        assert_eq!(wire.scheduled.is_some(), problems.is_empty());
+    }
+
+    #[rstest]
+    #[case::text(json!("n/a"))]
+    #[case::negative(json!(-1))]
+    fn a_bad_latency_optimized_price_stays_unread_as_before_the_tier_existed(#[case] value: Value) {
+        let wire = read(json!({
+            "input_cost_per_token": 8e-7,
+            "input_cost_per_token_latency_optimized": value
+        }));
+
+        assert!(wire.problems.is_empty(), "{:?}", wire.problems);
+        assert_eq!(
+            wire.unknown.keys().collect::<Vec<_>>(),
+            ["input_cost_per_token_latency_optimized"]
+        );
+        assert_eq!(
+            wire.prices
+                .iter()
+                .map(|price| price.key.as_str())
+                .collect::<Vec<_>>(),
+            ["input_cost_per_token"]
+        );
     }
 
     #[rstest]

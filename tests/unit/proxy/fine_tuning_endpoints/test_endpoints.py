@@ -13,6 +13,7 @@ seam stayed untouched, so a guard that raises after the provider call would stil
 import base64
 from contextlib import ExitStack
 from dataclasses import dataclass
+from collections.abc import Callable
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -22,6 +23,7 @@ import respx
 
 
 from fastapi import Response
+from fastapi.testclient import TestClient
 
 import litellm
 import litellm.proxy.fine_tuning_endpoints.endpoints as endpoints
@@ -377,3 +379,180 @@ async def test_list__returns_the_jobs_the_configured_provider_lists(seams):
 
     assert [job.id for job in page.data] == [RAW_JOB_ID]
     assert page.has_more is False
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "payload", "call_type"),
+    [
+        (
+            "POST",
+            "/v1/fine_tuning/jobs",
+            {"model": "gpt-5.4-mini", "training_file": "file-1"},
+            "acreate_fine_tuning_job",
+        ),
+        ("GET", "/v1/fine_tuning/jobs", None, "alist_fine_tuning_jobs"),
+        ("POST", "/v1/fine_tuning/jobs/ftjob-1/cancel", None, "acancel_fine_tuning_job"),
+    ],
+)
+def test_a_rejected_fine_tuning_request_logs_the_fine_tuning_call_type(
+    monkeypatch: pytest.MonkeyPatch,
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+    method: str,
+    path: str,
+    payload: dict[str, str] | None,
+    call_type: str,
+) -> None:
+    monkeypatch.setattr(proxy_server, "premium_user", False)
+
+    response: Final = admin_proxy_client.request(method, path, json=payload)
+
+    assert response.is_error, response.text
+    assert failed_spend_row() == ("failure", call_type)
+
+
+AZURE_API_BASE: Final = "https://fine-tuning-azure.test"
+AZURE_FINE_TUNING_CONFIG: Final = {
+    "custom_llm_provider": "azure",
+    "api_base": AZURE_API_BASE,
+    "api_key": "azure-provider-key",
+    "api_version": "2025-04-01-preview",
+}
+OPENAI_FINE_TUNING_CONFIG: Final = {
+    "custom_llm_provider": "openai",
+    "api_base": FINE_TUNING_API_BASE,
+    "api_key": "openai-provider-key",
+}
+
+
+@dataclass(frozen=True)
+class FineTuningProviders:
+    azure: respx.Route
+    openai: respx.Route
+
+
+def _provider_answer(request: httpx.Request) -> httpx.Response:
+    if request.method == "GET" and request.url.path.endswith("/fine_tuning/jobs"):
+        return httpx.Response(200, json=PROVIDER_JOBS_PAGE)
+    return httpx.Response(200, json=PROVIDER_JOBS_PAGE["data"][0])
+
+
+@pytest.fixture
+def fine_tuning_providers(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter) -> FineTuningProviders:
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    cache: Final = UserApiKeyCache()
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(endpoints, "fine_tuning_config", [AZURE_FINE_TUNING_CONFIG, OPENAI_FINE_TUNING_CONFIG])
+    for name, value in (
+        ("premium_user", True),
+        ("llm_router", None),
+        ("prisma_client", None),
+        ("general_settings", {}),
+        ("proxy_config", ProxyConfig()),
+        ("proxy_logging_obj", ProxyLogging(user_api_key_cache=cache)),
+        ("user_api_key_cache", cache),
+        ("version", "test-version"),
+    ):
+        monkeypatch.setattr(proxy_server, name, value)
+    return FineTuningProviders(
+        azure=respx_mock.route(url__startswith=AZURE_API_BASE).mock(side_effect=_provider_answer),
+        openai=respx_mock.route(url__startswith=FINE_TUNING_API_BASE).mock(side_effect=_provider_answer),
+    )
+
+
+FINE_TUNING_ROUTES: Final = {
+    "create": ("POST", "/v1/fine_tuning/jobs", {"model": "gpt-4.1-2025-04-14", "training_file": RAW_FILE_ID}),
+    "retrieve": ("GET", f"/v1/fine_tuning/jobs/{RAW_JOB_ID}", {}),
+    "list": ("GET", "/v1/fine_tuning/jobs", {}),
+    "cancel": ("POST", f"/v1/fine_tuning/jobs/{RAW_JOB_ID}/cancel", {}),
+}
+PROVIDER_PATHS: Final = {
+    "create": ("POST", "/openai/fine_tuning/jobs"),
+    "retrieve": ("GET", f"/openai/fine_tuning/jobs/{RAW_JOB_ID}"),
+    "list": ("GET", "/openai/fine_tuning/jobs"),
+    "cancel": ("POST", f"/openai/fine_tuning/jobs/{RAW_JOB_ID}/cancel"),
+}
+
+
+def _send(
+    client: TestClient,
+    route: str,
+    headers: dict[str, str] | None = None,
+    params: dict[str, str] | None = None,
+    body: dict[str, str] | None = None,
+) -> httpx.Response:
+    method, path, route_body = FINE_TUNING_ROUTES[route]
+    payload: Final = {**route_body, **(body or {})}
+    return client.request(method, path, headers=headers, params=params, json=payload or None)
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("route", list(FINE_TUNING_ROUTES))
+@pytest.mark.parametrize(
+    ("headers", "params", "body"),
+    [
+        ({"custom-llm-provider": "azure"}, None, None),
+        (None, {"custom_llm_provider": "azure"}, None),
+        (None, None, {"custom_llm_provider": "azure"}),
+        ({"custom-llm-provider": "azure"}, {"custom_llm_provider": "openai"}, None),
+        (None, {"custom_llm_provider": "azure"}, {"custom_llm_provider": "openai"}),
+        ({"custom-llm-provider": "azure"}, None, {"custom_llm_provider": "openai"}),
+    ],
+    ids=["header", "query", "body", "header-over-query", "query-over-body", "header-over-body"],
+)
+def test_a_fine_tuning_route_sends_the_job_to_the_provider_the_caller_names(
+    admin_proxy_client: TestClient,
+    fine_tuning_providers: FineTuningProviders,
+    route: str,
+    headers: dict[str, str] | None,
+    params: dict[str, str] | None,
+    body: dict[str, str] | None,
+) -> None:
+    response: Final = _send(admin_proxy_client, route, headers=headers, params=params, body=body)
+
+    assert response.status_code == 200, response.text
+    assert fine_tuning_providers.openai.call_count == 0
+    assert [(call.request.method, call.request.url.path) for call in fine_tuning_providers.azure.calls] == [
+        PROVIDER_PATHS[route]
+    ]
+    assert fine_tuning_providers.azure.calls.last.request.headers["api-key"] == "azure-provider-key"
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_a_cancel_for_a_provider_with_no_fine_tuning_settings_never_reaches_openai(
+    admin_proxy_client: TestClient,
+    fine_tuning_providers: FineTuningProviders,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(endpoints, "fine_tuning_config", [OPENAI_FINE_TUNING_CONFIG])
+    monkeypatch.setenv("AZURE_API_BASE", AZURE_API_BASE)
+    monkeypatch.setenv("AZURE_API_KEY", "azure-env-key")
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+
+    response: Final = _send(admin_proxy_client, "cancel", headers={"custom-llm-provider": "azure"})
+
+    assert response.status_code == 200, response.text
+    assert fine_tuning_providers.openai.call_count == 0
+    assert [(call.request.method, call.request.url.path) for call in fine_tuning_providers.azure.calls] == [
+        PROVIDER_PATHS["cancel"]
+    ]
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("route", list(FINE_TUNING_ROUTES))
+def test_a_fine_tuning_route_rejects_a_provider_it_does_not_support_without_echoing_it(
+    admin_proxy_client: TestClient,
+    fine_tuning_providers: FineTuningProviders,
+    route: str,
+) -> None:
+    unsupported: Final = "not-a-fine-tuning-provider-" + "x" * 2000
+
+    response: Final = _send(admin_proxy_client, route, headers={"custom-llm-provider": unsupported})
+
+    assert response.status_code == 400, response.text
+    assert "openai, azure, vertex_ai" in response.text
+    assert unsupported not in response.text
+    assert fine_tuning_providers.azure.call_count == 0
+    assert fine_tuning_providers.openai.call_count == 0

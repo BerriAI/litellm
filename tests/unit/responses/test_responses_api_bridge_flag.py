@@ -148,7 +148,7 @@ class TestUseResponsesApiBridgeFlag:
         )
 
         call_kwargs = mock_bridge_handler.call_args
-        all_kwargs = call_kwargs.kwargs if call_kwargs.kwargs else {}
+        all_kwargs = call_kwargs.kwargs["request_kwargs"]
         assert "use_chat_completions_api" not in all_kwargs
 
     @patch.object(
@@ -536,8 +536,12 @@ class TestUseResponsesApiBridgeFlag:
         assert request_body["messages"] == [{"role": "user", "content": "Hello"}]
         assert response.output[0].content[0].text == "Answer"
 
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [("max_tool_calls", 5), ("background_options", {"completion_window": "2h", "continuation_id": "nightly"})],
+    )
     def test_allowed_openai_params_sends_a_responses_field_through_the_bridge(
-        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+        self, field: str, value: object, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
     ):
         monkeypatch.setattr(litellm, "drop_params", False)
         upstream: Final = _databricks_chat_upstream(respx_mock)
@@ -545,15 +549,15 @@ class TestUseResponsesApiBridgeFlag:
         litellm.responses(
             model="databricks/my-custom-model",
             input="Hello",
-            max_tool_calls=5,
-            allowed_openai_params=["max_tool_calls"],
+            allowed_openai_params=[field],
             api_base="https://example.databricks.test/serving-endpoints",
             api_key="fake-databricks-api-key",
             num_retries=0,
+            **{field: value},
         )
 
         assert upstream.call_count == 1
-        assert json.loads(upstream.calls[0].request.read())["max_tool_calls"] == 5
+        assert json.loads(upstream.calls[0].request.read())[field] == value
 
     def test_bridge_still_honors_additional_drop_params_for_a_responses_field_it_cannot_translate(
         self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
@@ -602,6 +606,35 @@ class TestUseResponsesApiBridgeFlag:
             "model": "my-custom-model",
             "messages": [{"role": "user", "content": "Hello"}],
         }
+
+    @pytest.mark.parametrize("background", [True, False, None])
+    @pytest.mark.parametrize("completion_window", ["soonest", "2h", "8h"])
+    def test_bridge_answers_a_request_with_background_options_like_one_without_them(
+        self,
+        background: bool | None,
+        completion_window: str,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+    ):
+        monkeypatch.setattr(litellm, "drop_params", False)
+        upstream: Final = _databricks_chat_upstream(respx_mock)
+
+        response: Final = litellm.responses(
+            model="databricks/my-custom-model",
+            input="Hello",
+            background_options={"completion_window": completion_window, "continuation_id": "nightly"},
+            api_base="https://example.databricks.test/serving-endpoints",
+            api_key="fake-databricks-api-key",
+            num_retries=0,
+            **({} if background is None else {"background": background}),
+        )
+
+        assert upstream.call_count == 1
+        assert json.loads(upstream.calls[0].request.read()) == {
+            "model": "my-custom-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+        }
+        assert response.output[0].content[0].text == "Answer"
 
     @patch.object(import_module("litellm.responses.file_search.emulated_handler"), "_call_aresponses")
     @patch.object(import_module("litellm.responses.main").ProviderConfigManager, "get_provider_responses_api_config")
@@ -699,8 +732,7 @@ class TestUseResponsesApiBridgeFlag:
             "Bridge handler should be called twice: initial function-tool call and follow-up with tool results"
         )
         for call in mock_bridge_handler.call_args_list:
-            all_kwargs = call.kwargs if call.kwargs else {}
-            assert "use_chat_completions_api" not in all_kwargs
+            assert "use_chat_completions_api" not in call.kwargs["request_kwargs"]
         assert result is not None
         assert result.id is not None
 
@@ -871,6 +903,57 @@ def test_function_tools_bridge_only_when_chat_rejects_the_effective_effort(
         api_base="https://api.openai.com/v1",
     )
     assert info.get("mode") == expected
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "effort", "api_base", "expected"),
+    (
+        ("openai", "gpt-6.2-sol", "max", None, "responses"),
+        ("openai", "gpt-6.2-sol", {"effort": "max"}, "https://api.openai.com/v1", "responses"),
+        ("azure", "gpt-6-luna", "max", "https://example.openai.azure.com", "responses"),
+        ("azure", "eu/gpt-6.1-sol", "max", "https://example.openai.azure.com", "responses"),
+        ("openai", "gpt-6.2-sol", "xhigh", None, "chat"),
+        ("azure", "gpt-6-luna", "xhigh", "https://example.openai.azure.com", "chat"),
+        ("openai", "gpt-6.2-sol", "max", "https://gateway.example.com/v1", "chat"),
+        ("azure", "gpt-6-astra", "max", "https://example.openai.azure.com", "chat"),
+        ("openai", "gpt-5.5", "max", None, "chat"),
+    ),
+)
+def test_max_effort_without_tools_bridges_only_where_the_row_says_responses_serves_it(
+    provider: str, model: str, effort: str | Mapping[str, object], api_base: str | None, expected: str
+) -> None:
+    info, routed_model = responses_api_bridge_check(
+        model=model, custom_llm_provider=provider, reasoning_effort=effort, api_base=api_base
+    )
+    assert (info.get("mode"), routed_model) == (expected, model)
+
+
+@pytest.mark.parametrize(
+    ("base_model", "expected"),
+    (("gpt-6-luna", "responses"), ("azure_ai/gpt-6-luna", "responses"), ("gpt-6-astra", None), (None, None)),
+)
+def test_max_effort_on_a_custom_named_foundry_deployment_follows_its_base_model_row(
+    base_model: str | None, expected: str | None
+) -> None:
+    info, routed_model = responses_api_bridge_check(
+        model="my-deployment",
+        custom_llm_provider="azure_ai",
+        reasoning_effort="max",
+        api_base="https://example.services.ai.azure.com",
+        base_model=base_model,
+    )
+    assert (info.get("mode"), routed_model) == (expected, "my-deployment")
+
+
+def test_max_effort_stays_on_chat_when_the_row_lists_no_responses_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    model: Final = "gpt-6-test-chat-only"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {**litellm.model_cost["gpt-6-sol"], "supported_endpoints": ["/v1/chat/completions"]},
+    )
+    info, _ = responses_api_bridge_check(model=model, custom_llm_provider="openai", reasoning_effort="max")
+    assert info.get("mode") == "chat"
 
 
 @pytest.mark.parametrize("region", ("us", "eu"))

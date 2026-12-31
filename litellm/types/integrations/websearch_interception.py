@@ -73,6 +73,14 @@ class SearchFailed:
 SearchOutcome: TypeAlias = SearchSucceeded | SearchFailed
 
 
+@dataclass(frozen=True, slots=True)
+class WebSearchDomainFilter:
+    """``allowed_domains`` / ``blocked_domains`` from the client's Anthropic ``web_search`` tool."""
+
+    allowed: tuple[str, ...]
+    blocked: tuple[str, ...]
+
+
 class WebSearchInterceptionConfig(TypedDict, total=False):
     """
     Configuration parameters for WebSearchInterceptionLogger.
@@ -83,6 +91,7 @@ class WebSearchInterceptionConfig(TypedDict, total=False):
             enabled_providers: ["bedrock"]
             search_tool_name: "my-perplexity-search"
             max_agentic_loops: 5
+            live_streaming: false
     """
 
     enabled_providers: list[str]
@@ -93,3 +102,6 @@ class WebSearchInterceptionConfig(TypedDict, total=False):
 
     max_agentic_loops: ReadOnly[int | None]
     """How many follow-up model calls one intercepted request may chain. If None, LiteLLM's default of 3 applies."""
+
+    live_streaming: ReadOnly[bool | None]
+    """Whether a streamed /v1/messages turn streams live on providers that serve Messages natively. False answers the turn in full first, so a model failure at any point still reaches the router's fallbacks. Defaults to True."""

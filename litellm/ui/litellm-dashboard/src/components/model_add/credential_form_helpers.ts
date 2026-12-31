@@ -42,6 +42,9 @@ export const buildCredential = (submission: CredentialSubmission, credentialValu
   },
 });
 
+export const buildNewCredential = (submission: CredentialSubmission) =>
+  buildCredential({ ...submission, credential_name: submission.credential_name.trim() }, submission.credential_values);
+
 export const displayNameChange = (
   value: unknown,
   existingCredential: CredentialItem | null | undefined,

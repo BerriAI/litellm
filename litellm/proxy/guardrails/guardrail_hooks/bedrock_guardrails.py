@@ -29,12 +29,16 @@ from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import redact_aws_sigv4_echoes, verbose_proxy_logger
 from litellm.caching import DualCache
 from litellm.constants import BEDROCK_APPLY_GUARDRAIL_CHUNK_BUDGET_CHARS
+from litellm.cost.shared.guardrail_cost import (
+    bedrock_guardrail_cost_by_unit,
+    guardrail_cost_total,
+)
 from litellm.exceptions import ModifyResponseException
 from litellm.integrations.custom_guardrail import CustomGuardrail
-from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
+from litellm.litellm_core_utils.api_route_to_call_types import is_responses_api_route
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     decoded_json_object,
@@ -44,16 +48,14 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.litellm_logging import (
     get_masked_values,
 )
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import (
-    bedrock_guardrail_cost_by_unit,
-    guardrail_cost_total,
-)
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.base_llm.guardrail_translation.utils import (
     choice_refusal,
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
+    message_speech_styles,
+    message_with_speech_styles_as_texts,
     scoped_structured_message_indices,
 )
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, bedrock_bearer_token, run_aws_signing
@@ -137,6 +139,8 @@ _BEDROCK_TOO_LARGE_ERROR_SUBSTRINGS: Final = (
     "too large",
     "exceeds the maximum",
 )
+_BEDROCK_RATE_LIMIT_ERROR_SUBSTRINGS: Final = ("per second", "too many requests")
+_BEDROCK_TEXT_UNITS_PER_SECOND_ERROR_SUBSTRING: Final = "text units per second"
 _BEDROCK_APPLY_GUARDRAIL_MAX_THROTTLE_RETRIES: Final = 3
 _BEDROCK_APPLY_GUARDRAIL_BASE_BACKOFF_SECONDS: Final = 0.5
 _BEDROCK_WHITESPACE: Final = re.compile(r"\s")
@@ -216,6 +220,12 @@ class BedrockContentChunkResult(NamedTuple):
     fragment_group_size: int
 
 
+@dataclass(frozen=True, slots=True)
+class _TextSpan:
+    start: int
+    end: int
+
+
 class ApplyGuardrailMessageSelection(NamedTuple):
     """Messages selected for an apply_guardrail scan + write-back metadata."""
 
@@ -227,6 +237,12 @@ class ApplyGuardrailMessageSelection(NamedTuple):
     scanned_role_subset: bool
     # True when there is nothing to scan (e.g. no user-role message).
     skip_scan: bool = False
+    scanned_span: _TextSpan | None = None
+
+
+def _joined_strings(texts: Sequence[object]) -> str | None:
+    strings: Final = tuple(text for text in texts if isinstance(text, str))
+    return "".join(strings) if len(strings) == len(texts) else None
 
 
 def _redact_pii_matches(response_json: dict[str, object]) -> dict[str, object]:
@@ -258,7 +274,7 @@ def _redacted_payload(payload: object) -> object:
     return payload
 
 
-_RESPONSES_API_CALL_TYPES: Final = frozenset({CallTypes.responses, CallTypes.aresponses})
+_EMBEDDING_CALL_TYPES: Final = frozenset({CallTypes.embedding.value, CallTypes.aembedding.value})
 
 
 def _without_image_bytes(content: Sequence[BedrockContentItem]) -> tuple[BedrockContentItem, ...]:
@@ -371,19 +387,32 @@ def overrides_bedrock_call(guardrail: object) -> bool:
     return _overridden(guardrail, "apply_guardrail") or _overridden(guardrail, "make_bedrock_api_request")
 
 
-def _is_responses_api_route(request_route: str | None) -> bool:
-    if request_route is None:
-        return False
-    call_types: Final = get_call_types_for_route(request_route)
-    return call_types is not None and any(call_type in _RESPONSES_API_CALL_TYPES for call_type in call_types)
-
-
 class _JsonResponse(Protocol):
     def json(self) -> object: ...
 
 
 def _json_body(response: _JsonResponse) -> object:
     return response.json()
+
+
+def _bedrock_guardrail_error_message(response: httpx.Response) -> str:
+    message: Final = "Bedrock guardrail request failed"
+    try:
+        body: Final = _json_body(response)
+    except Exception:
+        text: Final = getattr(response, "text", None) or ""
+        if isinstance(text, str) and text.strip():
+            return text.strip()
+        return message
+    if isinstance(body, dict):
+        if isinstance(body.get("message"), str):
+            return body["message"]
+        err: Final = body.get("error")
+        if isinstance(err, dict) and isinstance(err.get("message"), str):
+            return err["message"]
+        if isinstance(err, str):
+            return err
+    return message
 
 
 class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
@@ -804,20 +833,26 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         return None
 
     @staticmethod
-    def _count_message_texts(message: AllMessageValues) -> int:
+    def _count_message_texts(message: AllMessageValues, speech_styles_in_texts: bool = False) -> int:
         """Count the text segments the guardrail translation layer extracts from a message."""
         content: Final = message.get("content")
         if isinstance(content, str):
             return 1
         if isinstance(content, list):
-            return sum(1 for item in content if isinstance(item, dict) and item.get("text") is not None)
+            styles: Final = len(message_speech_styles(message)) if speech_styles_in_texts else 0
+            return styles + sum(1 for item in content if isinstance(item, dict) and item.get("text") is not None)
         return 0
+
+    def _speech_styles_in_texts(self, structured_messages: Sequence[AllMessageValues], texts: Sequence[str]) -> bool:
+        """The chat translation layer adds each speech style ahead of its message's texts, other layers do not."""
+        return sum(self._count_message_texts(message, True) for message in structured_messages) == len(texts)
 
     def _locate_message_texts_slice(
         self,
         structured_messages: Sequence[AllMessageValues],
         target_index: int,
         texts: Sequence[str],
+        speech_styles_in_texts: bool = False,
     ) -> tuple[int, int] | None:
         """
         Map one message's text segments to their (offset, length) slice in the
@@ -830,7 +865,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         total = 0
         target_count = 0
         for index, message in enumerate(structured_messages):
-            count = self._count_message_texts(message)
+            count = self._count_message_texts(message, speech_styles_in_texts)
             if index < target_index:
                 offset += count
             elif index == target_index:
@@ -839,6 +874,18 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         if total != len(texts) or target_count == 0:
             return None
         return offset, target_count
+
+    def _locate_message_text_span(
+        self, structured_messages: Sequence[AllMessageValues], target_index: int, texts: Sequence[str]
+    ) -> _TextSpan | None:
+        if len(texts) != 1:
+            return None
+        joined: Final = tuple(_joined_strings(self._message_texts((message,))) for message in structured_messages)
+        message_texts: Final = tuple(text for text in joined if text is not None)
+        if len(message_texts) != len(joined) or "".join(message_texts) != texts[0]:
+            return None
+        start: Final = sum(map(len, message_texts[:target_index]))
+        return _TextSpan(start=start, end=start + len(message_texts[target_index]))
 
     def _select_messages_for_apply_guardrail(
         self,
@@ -902,20 +949,30 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             return ApplyGuardrailMessageSelection(None, None, True, skip_scan=True)
 
         selected_message: Final = structured_messages[latest_user_index]
-        if self._count_message_texts(selected_message) == 0:
+        speech_styles_in_texts: Final = self._speech_styles_in_texts(structured_messages, texts)
+        if self._count_message_texts(selected_message, speech_styles_in_texts) == 0:
             verbose_proxy_logger.debug(
                 "Bedrock Guardrail: latest user message has no text content, skipping INPUT scan"
             )
             return ApplyGuardrailMessageSelection(None, None, True, skip_scan=True)
 
+        scanned_slice: Final = self._locate_message_texts_slice(
+            structured_messages=structured_messages,
+            target_index=latest_user_index,
+            texts=texts,
+            speech_styles_in_texts=speech_styles_in_texts,
+        )
         return ApplyGuardrailMessageSelection(
-            filtered_messages=[selected_message],
-            scanned_slice=self._locate_message_texts_slice(
-                structured_messages=structured_messages,
-                target_index=latest_user_index,
-                texts=texts,
-            ),
+            filtered_messages=[
+                message_with_speech_styles_as_texts(selected_message) if speech_styles_in_texts else selected_message
+            ],
+            scanned_slice=scanned_slice,
             scanned_role_subset=True,
+            scanned_span=(
+                self._locate_message_text_span(structured_messages, latest_user_index, texts)
+                if scanned_slice is None
+                else None
+            ),
         )
 
     def _merge_masked_texts(
@@ -924,6 +981,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         texts: list[str],
         scanned_slice: tuple[int, int] | None,
         scanned_role_subset: bool,
+        scanned_span: _TextSpan | None = None,
     ) -> list[str]:
         """
         Reconcile the guardrail's masked output with the flat `texts` list.
@@ -931,6 +989,9 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         - No masked output: keep the originals (guardrail allowed content as-is).
         - A slice was scanned: write masked content back to those positions only,
           keeping the list aligned with the caller's message↔text mappings.
+        - The scanned message is one part of the one text joined from every
+          message, as an image prompt is (scanned_span): write its masked text
+          over that part only.
         - A role-selected subset was scanned but could not be mapped back to
           flat-text positions (scanned_slice is None): keep the originals rather
           than misapply masked content to the wrong message. Guarding on
@@ -947,6 +1008,8 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             for masked_index, masked_text in enumerate(masked_texts[:length]):
                 merged_texts[offset + masked_index] = masked_text
             return merged_texts
+        if scanned_span is not None:
+            return [texts[0][: scanned_span.start] + "".join(masked_texts) + texts[0][scanned_span.end :]]
         if scanned_role_subset:
             verbose_proxy_logger.warning(
                 "Bedrock Guardrail: could not align masked texts with request texts, skipping masking write-back"
@@ -1309,6 +1372,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
                 event_type=event_type,
                 start_time=start_time,
                 completed_chunk_usages=completed_chunk_usages,
+                allow_chunking=allow_chunking,
             )
             return (
                 BedrockContentChunkResult(
@@ -1318,7 +1382,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
                 ),
             )
         except HTTPException as exc:
-            if allow_chunking and self._is_input_too_large_error(exc.detail):
+            if allow_chunking and self._needs_smaller_pieces(exc.detail, content, can_split=True):
                 batches: Final = self._bin_pack_bedrock_content(content, budget=self.chunk_budget_chars)
                 if len(batches) > 1:
                     verbose_proxy_logger.warning(
@@ -1399,6 +1463,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         event_type: GuardrailEventHooks,
         start_time: "datetime",
         completed_chunk_usages: list[BedrockGuardrailUsage],  # mutable-ok: passed through to the single-call layer
+        allow_chunking: bool,
     ) -> BedrockGuardrailResponse:
         """Post one ApplyGuardrail call for `content`, retrying with exponential
         backoff on AWS ThrottlingException (HTTP 429).
@@ -1414,6 +1479,10 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         oversized content can never succeed. Retrying it would burn every backoff
         sleep and every (billed) attempt before the caller's bisection gets a
         chance to split the content, at every level of the recursion.
+
+        A text-units-per-second throttle on content over the chunk budget skips
+        the retry the same way, but only when the caller may split it
+        (`allow_chunking`). Content that cannot be split keeps every retry.
         """
         for attempt in range(_BEDROCK_APPLY_GUARDRAIL_MAX_THROTTLE_RETRIES + 1):
             try:
@@ -1431,7 +1500,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             except HTTPException as exc:
                 if (
                     exc.status_code != 429
-                    or self._is_input_too_large_error(exc.detail)
+                    or self._needs_smaller_pieces(exc.detail, content, can_split=allow_chunking)
                     or attempt >= _BEDROCK_APPLY_GUARDRAIL_MAX_THROTTLE_RETRIES
                 ):
                     raise
@@ -1787,6 +1856,30 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         )
         return next((split for split in candidates if 0 < split < len(text)), midpoint)
 
+    def _needs_smaller_pieces(self, detail: object, content: Sequence[BedrockContentItem], can_split: bool) -> bool:
+        """True when re-posting `content` whole cannot succeed, so it must be split.
+
+        That is a too-large rejection, or a text-units-per-second throttle on
+        content longer than ``chunk_budget_chars``. AWS words that throttle the
+        same whether the account is busy or this one call alone is over the
+        per-second quota (25 text units by default, which the budget matches). A
+        call over the budget is taken as the second case: waiting never brings it
+        under the quota, while budget-sized pieces posted one after another pass.
+        Content within the budget keeps the backoff retry, so a busy account is
+        not sent extra calls, and so does content the caller cannot split
+        (`can_split` false), since the retry is then its only way through.
+        """
+        if self._is_input_too_large_error(detail):
+            return True
+        if not can_split:
+            return False
+        if not isinstance(detail, str) or _BEDROCK_TEXT_UNITS_PER_SECOND_ERROR_SUBSTRING not in detail.lower():
+            return False
+        return (
+            sum(len((item.get("text") or BedrockTextContent()).get("text") or "") for item in content)
+            > self.chunk_budget_chars
+        )
+
     @staticmethod
     def _is_input_too_large_error(detail: object) -> bool:
         """True if `detail` is an AWS error message for input exceeding the
@@ -1807,10 +1900,17 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         ``_parse_bedrock_guardrail_error_response``. Checking ``isinstance(detail,
         str)`` is therefore sufficient to never mistake a real block for a
         too-large error.
+
+        The per-second text-unit quota also mentions text units (``Too many
+        requests sent to ApplyGuardrail: ... text units per second limit
+        exceeded``) but is a transient throttle that smaller pieces cannot fix,
+        so it is never treated as too large.
         """
         if not isinstance(detail, str):
             return False
         lowered: Final = detail.lower()
+        if any(substring in lowered for substring in _BEDROCK_RATE_LIMIT_ERROR_SUBSTRINGS):
+            return False
         return any(substring in lowered for substring in _BEDROCK_TOO_LARGE_ERROR_SUBSTRINGS)
 
     @staticmethod
@@ -2403,24 +2503,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         AWS may return shapes like {"message": "..."} or {"error": {"message": "..."}}.
         Returns (status_code, message) for use in HTTPException.
         """
-        status_code: Final = response.status_code
-        message: Final = "Bedrock guardrail request failed"
-        try:
-            body: Final = _json_body(response)
-        except Exception:
-            text: Final = getattr(response, "text", None) or ""
-            if isinstance(text, str) and text.strip():
-                return (status_code, text.strip())
-            return (status_code, message)
-        if isinstance(body, dict):
-            if isinstance(body.get("message"), str):
-                return (status_code, body["message"])
-            err: Final = body.get("error")
-            if isinstance(err, dict) and isinstance(err.get("message"), str):
-                return (status_code, err["message"])
-            if isinstance(err, str):
-                return (status_code, err)
-        return (status_code, message)
+        return (response.status_code, redact_aws_sigv4_echoes(_bedrock_guardrail_error_message(response)))
 
     def _build_tracing_detail(
         self, response: BedrockGuardrailResponse, aws_region_name: str | None
@@ -2948,11 +3031,12 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             messages=filtered_messages,
             bedrock_guardrail_response=bedrock_guardrail_response,
         )
-        data["messages"] = self._merge_filtered_messages(
-            original_messages=filter_result.original_messages or new_messages,
-            updated_target_messages=updated_subset,
-            target_indices=filter_result.target_indices,
-        )
+        if call_type not in _EMBEDDING_CALL_TYPES:
+            data["messages"] = self._merge_filtered_messages(
+                original_messages=filter_result.original_messages or new_messages,
+                updated_target_messages=updated_subset,
+                target_indices=filter_result.target_indices,
+            )
 
         #########################################################
         ########## 3. Add the guardrail to the applied guardrails header ##########
@@ -3012,11 +3096,13 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             log_when_nothing_new=True,
         )
         if session_scan is True:
-            data["messages"] = self._merge_filtered_messages(  # rebind-ok: post_call reads the request messages back
-                original_messages=filter_result.original_messages or new_messages,
-                updated_target_messages=filtered_messages,
-                target_indices=filter_result.target_indices,
-            )
+            if call_type not in _EMBEDDING_CALL_TYPES:
+                unchanged_messages: Final = self._merge_filtered_messages(
+                    original_messages=filter_result.original_messages or new_messages,
+                    updated_target_messages=filtered_messages,
+                    target_indices=filter_result.target_indices,
+                )
+                data["messages"] = unchanged_messages  # rebind-ok: post_call reads the request messages back
             add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
             return data
 
@@ -3051,11 +3137,12 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
                 bedrock_guardrail_response=bedrock_guardrail_response,
             )
         )
-        data["messages"] = self._merge_filtered_messages(
-            original_messages=filter_result.original_messages or new_messages,
-            updated_target_messages=updated_subset,
-            target_indices=filter_result.target_indices,
-        )
+        if call_type not in _EMBEDDING_CALL_TYPES:
+            data["messages"] = self._merge_filtered_messages(
+                original_messages=filter_result.original_messages or new_messages,
+                updated_target_messages=updated_subset,
+                target_indices=filter_result.target_indices,
+            )
 
         #########################################################
         ########## 3. Add the guardrail to the applied guardrails header ##########
@@ -3206,7 +3293,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         # Responses-API events are neither chat-completions chunks nor raw
         # Anthropic SSE, so the assembly below cannot scan them; the unified
         # guardrail's translation layer can, with buffering semantics kept.
-        if _is_responses_api_route(user_api_key_dict.request_route):
+        if is_responses_api_route(user_api_key_dict.request_route):
             from litellm.llms.openai.responses.guardrail_translation.handler import (
                 rewrite_buffered_responses_stream,
             )
@@ -3914,6 +4001,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             texts=texts,
             scanned_slice=scanned_slice,
             scanned_role_subset=scanned_role_subset,
+            scanned_span=selection.scanned_span,
         )
 
         verbose_proxy_logger.debug("Bedrock Guardrail: Successfully applied guardrail")

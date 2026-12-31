@@ -6,9 +6,9 @@ import os
 from collections.abc import Awaitable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
-from litellm._logging import verbose_logger, verbose_proxy_logger
+from litellm._logging import verbose_logger
 from litellm.repositories.team_repository import TeamRepository
-from litellm.types.integrations.slack_alerting import WebhookEvent
+from litellm.types.integrations.slack_alerting import Litellm_EntityType, WebhookEvent
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -26,10 +26,10 @@ def _query_raw_rows(
     return query_raw_rows(client.db, query, *args)
 
 
-async def get_all_team_member_emails(team_id: str | None = None) -> list:
+async def get_all_team_member_emails(team_id: str | None = None) -> tuple[str, ...]:
     verbose_logger.debug("Email Alerting: Getting all team members for team_id=%s", team_id)
     if team_id is None:
-        return []
+        return ()
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
@@ -42,7 +42,7 @@ async def get_all_team_member_emails(team_id: str | None = None) -> list:
     )
 
     if team_row is None:
-        return []
+        return ()
 
     _team_members: Final = team_row.members_with_roles
     verbose_logger.debug(
@@ -68,53 +68,30 @@ async def get_all_team_member_emails(team_id: str | None = None) -> list:
     verbose_logger.debug("Email Alerting: Got all Emails for team, emails=%s", _result)
 
     if _result is None:
-        return []
+        return ()
 
-    emails: Final = [
-        user.get("user_email")
-        for user in _result
-        if user and isinstance(user, dict) and user.get("user_email", None) is not None
-    ]
-    return emails
+    return tuple(email for user in _result if isinstance(email := user.get("user_email"), str) and email)
 
 
-async def send_team_budget_alert(webhook_event: WebhookEvent) -> bool:
-    """
-    Send an Email Alert to All Team Members when the Team Budget is crossed
-    Returns -> True if sent, False if not.
-    """
-    from litellm.proxy.utils import send_email
+async def budget_email_recipients(webhook_event: WebhookEvent) -> tuple[str, ...]:
+    """Team budget alerts go to every team member with an email; every other budget alert goes to the owner."""
+    if webhook_event.event_group == Litellm_EntityType.TEAM:
+        return await get_all_team_member_emails(webhook_event.team_id)
+    return (webhook_event.user_email,) if webhook_event.user_email else ()
 
-    _team_id: Final = webhook_event.team_id
-    team_alias: Final = webhook_event.team_alias
-    verbose_logger.debug("Email Alerting: Sending Team Budget Alert for team=%s", team_alias)
 
-    email_logo_url = os.getenv("SMTP_SENDER_LOGO", os.getenv("EMAIL_LOGO_URL", None))
-    email_support_contact = os.getenv("EMAIL_SUPPORT_CONTACT", None)
-
-    # await self._check_if_using_premium_email_feature(
-    #     premium_user, email_logo_url, email_support_contact
-    # )
-
-    if email_logo_url is None:
-        email_logo_url = LITELLM_LOGO_URL
-    if email_support_contact is None:
-        email_support_contact = LITELLM_SUPPORT_CONTACT
-    recipient_emails: Final = await get_all_team_member_emails(_team_id)
-    recipient_emails_str: Final[str] = ",".join(recipient_emails)
-    verbose_logger.debug("Email Alerting: Sending team budget alert to %s", recipient_emails_str)
-
-    event_name: Final = webhook_event.event_message
+def render_budget_email(webhook_event: WebhookEvent) -> tuple[str, str]:
+    """Returns the (subject, html) of a budget alert email."""
+    configured_logo: Final = os.getenv("SMTP_SENDER_LOGO", os.getenv("EMAIL_LOGO_URL"))
+    configured_support: Final = os.getenv("EMAIL_SUPPORT_CONTACT")
+    email_logo_url: Final = LITELLM_LOGO_URL if configured_logo is None else configured_logo
+    email_support_contact: Final = LITELLM_SUPPORT_CONTACT if configured_support is None else configured_support
     max_budget: Final = webhook_event.max_budget
-    email_html_content = "Alert from LiteLLM Server"
-
-    if recipient_emails_str is None:
-        verbose_proxy_logger.warning(
-            "Email Alerting: Trying to send email alert to no recipient, got recipient_emails=%s",
-            recipient_emails_str,
-        )
-
-    email_html_content = f"""
+    if webhook_event.event_group == Litellm_EntityType.TEAM:
+        team_alias: Final = webhook_event.team_alias
+        return (
+            f"LiteLLM {webhook_event.event_message} for Team {team_alias}",
+            f"""
     <img src="{email_logo_url}" alt="LiteLLM Logo" width="150" height="50" /> <br/><br/><br/>
 
     Budget Crossed for Team <b> {team_alias} </b> <br/> <br/>
@@ -127,18 +104,24 @@ async def send_team_budget_alert(webhook_event: WebhookEvent) -> bool:
 
     Best, <br />
     The LiteLLM team <br />
-    """
+    """,
+        )
+    if webhook_event.event != "budget_crossed":
+        return f"LiteLLM: {webhook_event.event_message}", "Alert from LiteLLM Server"
+    return (
+        f"LiteLLM: {webhook_event.event_message}",
+        f"""
+            <img src="{email_logo_url}" alt="LiteLLM Logo" width="150" height="50" />
 
-    email_event: Final = {
-        "to": recipient_emails_str,
-        "subject": f"LiteLLM {event_name} for Team {team_alias}",
-        "html": email_html_content,
-    }
+            <p> Hi {webhook_event.user_id}, <br/>
 
-    await send_email(
-        receiver_email=email_event["to"],
-        subject=email_event["subject"],
-        html=email_event["html"],
+            Your LLM API usage this month has reached your account's <b> monthly budget of ${max_budget} </b> <br /> <br />
+
+            API requests will be rejected until either (a) you increase your monthly budget or (b) your monthly usage resets at the beginning of the next calendar month. <br /> <br />
+
+            If you have any questions, please send an email to {email_support_contact} <br /> <br />
+
+            Best, <br />
+            The LiteLLM team <br />
+            """,
     )
-
-    return False

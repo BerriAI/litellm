@@ -456,7 +456,8 @@ GPT_5_6_SOL_TEST_CASE: Final = TranslationTestCase(
             "output_tokens": 6,
             "output_tokens_details": {"audio_tokens": None, "reasoning_tokens": 0, "text_tokens": None},
             "total_tokens": 25,
-            "cost": 0.0002156,
+            # bedrock_mantle/openai.gpt-5.6-sol rates in the cost map, set by #55974 on 2026-12-03
+            "cost": 19 * 5.5e-06 + 6 * 3.3e-05,
         },
         "user": None,
         "store": True,
