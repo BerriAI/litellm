@@ -109,6 +109,7 @@ class ToolUseBlock(TypedDict):
     input: dict
     name: str
     toolUseId: str
+    type: ReadOnly[NotRequired[Literal["server_tool_use"]]]
 
 
 class BedrockConverseReasoningTextBlock(TypedDict, total=False):
@@ -119,6 +120,14 @@ class BedrockConverseReasoningTextBlock(TypedDict, total=False):
 class BedrockConverseReasoningContentBlock(TypedDict, total=False):
     reasoningText: BedrockConverseReasoningTextBlock
     redactedContent: str
+
+
+@dataclass(frozen=True, slots=True)
+class BedrockConverseReasoningSigner:
+    name: str
+
+
+BedrockConverseReasoningTarget: TypeAlias = Literal["claude", "other"] | BedrockConverseReasoningSigner
 
 
 class BedrockConverseReasoningContentBlockDelta(TypedDict, total=False):
@@ -145,8 +154,9 @@ class CitationWebLocationBlock(TypedDict, total=False):
 
 class CitationSearchResultLocationBlock(TypedDict, total=False):
     """
-    Character span of a Nova grounding citation within the cited content,
-    plus the index of the search result it refers to.
+    Which search result a citation points to (searchResultIndex) and the range of that
+    result's content array it cites (start inclusive, end exclusive). These are not
+    character offsets into the generated answer.
     """
 
     start: int
@@ -220,6 +230,7 @@ class ContentBlock(TypedDict, total=False):
     image: ImageBlock
     video: VideoBlock
     document: DocumentBlock
+    searchResult: ReadOnly[SearchResultBlock]
     toolResult: ToolResultBlock
     toolUse: ToolUseBlock
     cachePoint: CachePointBlock
@@ -390,6 +401,7 @@ class ToolBlockDeltaEvent(TypedDict):
 class ToolUseBlockStartEvent(TypedDict):
     name: str
     toolUseId: str
+    type: ReadOnly[NotRequired[Literal["server_tool_use"]]]
 
 
 class ContentBlockStartEvent(TypedDict, total=False):
@@ -400,13 +412,14 @@ class ContentBlockStartEvent(TypedDict, total=False):
 class ContentBlockDeltaEvent(TypedDict, total=False):
     """
     Either 'text' or 'toolUse' will be specified for Converse API streaming response.
-    May also include 'citationsContent' when Nova grounding is enabled.
+    A cited content block streams one 'citation' delta per citation alongside the block's 'text' deltas.
     """
 
     text: str
     toolUse: ToolBlockDeltaEvent
     reasoningContent: BedrockConverseReasoningContentBlockDelta
     citationsContent: CitationsContentBlock
+    citation: ReadOnly[CitationReferenceBlock]
 
 
 class PerformanceConfigBlock(TypedDict):
@@ -530,9 +543,28 @@ class ServerSentEvent:
 COHERE_EMBEDDING_INPUT_TYPES = Literal["search_document", "search_query", "classification", "clustering", "image"]
 
 
+class CohereEmbeddingTextContent(TypedDict):
+    type: ReadOnly[Literal["text"]]
+    text: ReadOnly[str]
+
+
+class CohereEmbeddingImageUrl(TypedDict):
+    url: ReadOnly[str]
+
+
+class CohereEmbeddingImageContent(TypedDict):
+    type: ReadOnly[Literal["image_url"]]
+    image_url: ReadOnly[CohereEmbeddingImageUrl]
+
+
+class CohereEmbeddingInput(TypedDict):
+    content: ReadOnly[Sequence[CohereEmbeddingTextContent | CohereEmbeddingImageContent]]
+
+
 class CohereEmbeddingRequest(TypedDict, total=False):
     texts: list[str]
     images: list[str]
+    inputs: ReadOnly[Sequence[CohereEmbeddingInput]]
     input_type: Required[COHERE_EMBEDDING_INPUT_TYPES]
     truncate: Literal["NONE", "START", "END"]
     embedding_types: Literal["float", "int8", "uint8", "binary", "ubinary"]
@@ -543,13 +575,6 @@ class CohereEmbeddingRequest(TypedDict, total=False):
 
 class CohereEmbeddingRequestWithModel(CohereEmbeddingRequest):
     model: Required[str]
-
-
-class CohereEmbeddingResponse(TypedDict):
-    embeddings: list[list[float]]
-    id: str
-    response_type: Literal["embedding_floats"]
-    texts: list[str]
 
 
 class AmazonTitanV2EmbeddingRequest(TypedDict, total=False):
@@ -619,13 +644,6 @@ class TwelveLabsMarengoEmbeddingRequest(TypedDict, total=False):
     useFixedLengthSec: float
     minClipSec: int
     embeddingOption: list[TWELVELABS_EMBEDDING_OPTIONS]
-
-
-class TwelveLabsMarengoEmbeddingResponse(TypedDict):
-    embedding: list[float]
-    embeddingOption: TWELVELABS_EMBEDDING_OPTIONS
-    startSec: float
-    endSec: float
 
 
 TWELVELABS_MARENGO_3_INPUT_TYPES: TypeAlias = Literal["text", "image", "video", "audio", "text_image", "multi_input"]
@@ -855,35 +873,8 @@ class NovaSegmentedEmbeddingParams(TypedDict, total=False):
     audio: NovaAudioParamsWithSegmentation
 
 
-class NovaEmbeddingRequest(TypedDict, total=False):
-    schemaVersion: str  # "nova-multimodal-embed-v1"
-    taskType: Literal["SINGLE_EMBEDDING", "SEGMENTED_EMBEDDING"]
-    singleEmbeddingParams: NovaSingleEmbeddingParams
-    segmentedEmbeddingParams: NovaSegmentedEmbeddingParams
-
-
-class NovaEmbeddingItem(TypedDict, total=False):
-    embeddingType: NOVA_EMBEDDING_TYPES
-    embedding: Required[list[float]]
-    truncatedCharLength: int  # Only for text
-
-
-class NovaEmbeddingResponse(TypedDict):
-    embeddings: list[NovaEmbeddingItem]
-
-
 class NovaS3OutputDataConfig(TypedDict):
     s3Uri: str
-
-
-class NovaOutputDataConfig(TypedDict):
-    s3OutputDataConfig: NovaS3OutputDataConfig
-
-
-class NovaAsyncInvokeRequest(TypedDict):
-    modelId: str
-    modelInput: NovaEmbeddingRequest
-    outputDataConfig: NovaOutputDataConfig
 
 
 AmazonEmbeddingRequest = (
@@ -1105,40 +1096,6 @@ class BedrockCreateBatchRequest(TypedDict, total=False):
 
 
 BedrockBatchJobStatus = Literal["Submitted", "InProgress", "Completed", "Failed", "Stopping", "Stopped"]
-
-
-class BedrockCreateBatchResponse(TypedDict):
-    """
-    Response structure from creating a Bedrock batch inference job.
-
-    Reference: https://docs.aws.amazon.com/bedrock/latest/APIReference/API_CreateModelInvocationJob.html
-    """
-
-    jobArn: str
-    jobName: str
-    status: BedrockBatchJobStatus
-
-
-class BedrockGetBatchResponse(TypedDict, total=False):
-    """
-    Response structure from getting a Bedrock batch inference job.
-
-    Reference: https://docs.aws.amazon.com/bedrock/latest/APIReference/API_GetModelInvocationJob.html
-    """
-
-    jobArn: str
-    jobName: str
-    modelId: str
-    roleArn: str
-    status: BedrockBatchJobStatus
-    message: str | None
-    submitTime: str | None
-    lastModifiedTime: str | None
-    endTime: str | None
-    inputDataConfig: BedrockInputDataConfig
-    outputDataConfig: BedrockOutputDataConfig
-    timeoutDurationInHours: int | None
-    clientRequestToken: str | None
 
 
 class BedrockToolBlock(TypedDict, total=False):

@@ -3,10 +3,16 @@ import logging
 import threading
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import redis
+import redis.asyncio
+from fakeredis import FakeRedis, FakeServer
+from fakeredis.aioredis import FakeConnection
+from redis.asyncio import BlockingConnectionPool
 
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
@@ -976,3 +982,151 @@ async def test_dual_cache_debug_output_still_includes_cached_values_when_verbose
     assert "async get cache: cache key: k; local_only: False" in out
     assert "in_memory_result: formatted-cached-value" in out
     assert out.count("get cache: cache result: formatted-cached-value") == 2
+
+
+class _Clock:
+    now: float = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+async def _write_sync(cache: DualCache, **kwargs: object) -> None:
+    cache.set_cache("key", "value", **kwargs)
+
+
+async def _write_async(cache: DualCache, **kwargs: object) -> None:
+    await cache.async_set_cache("key", "value", **kwargs)
+
+
+async def _write_pipeline(cache: DualCache, **kwargs: object) -> None:
+    await cache.async_set_cache_pipeline([("key", "value")], **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write", [_write_sync, _write_async, _write_pipeline])
+@pytest.mark.parametrize(
+    ("default_redis_ttl", "write_kwargs", "redis_ttl", "in_memory_ttl"),
+    [
+        pytest.param(3600, {}, 3600, 60, id="redis_default_differs_from_in_memory_default"),
+        pytest.param(None, {}, 60, 60, id="no_redis_default_keeps_in_memory_default"),
+        pytest.param(3600, {"ttl": 99}, 99, 99, id="explicit_ttl_reaches_both_tiers"),
+    ],
+)
+async def test_dual_cache_writes_each_tier_with_its_own_default_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+    write: Callable[..., Awaitable[None]],
+    default_redis_ttl: int | None,
+    write_kwargs: dict[str, int],
+    redis_ttl: int,
+    in_memory_ttl: int,
+) -> None:
+    clock: Final = _Clock()
+    server: Final = FakeServer()
+
+    class Pool(BlockingConnectionPool):
+        def __init__(self, **kwargs: object) -> None:
+            super().__init__(connection_class=FakeConnection, server=server, **kwargs)
+
+    class SyncRedis(FakeRedis):
+        def __init__(self, **kwargs: object) -> None:
+            super().__init__(server=server)
+
+    monkeypatch.setattr(time, "time", clock)
+    monkeypatch.setattr(redis, "Redis", SyncRedis)
+    monkeypatch.setattr(redis.asyncio, "BlockingConnectionPool", Pool)
+    in_memory: Final = InMemoryCache(clock=clock)
+    redis_cache: Final = RedisCache(host="dual-cache-ttl")
+    cache: Final = DualCache(
+        in_memory_cache=in_memory,
+        redis_cache=redis_cache,
+        default_in_memory_ttl=60,
+        default_redis_ttl=default_redis_ttl,
+    )
+
+    try:
+        await write(cache, **write_kwargs)
+    finally:
+        await redis_cache.disconnect()
+
+    assert FakeRedis(server=server).ttl("key") == redis_ttl
+    clock.now += in_memory_ttl - 1
+    assert in_memory.get_cache("key") == "value"
+    clock.now += 2
+    assert in_memory.get_cache("key") is None
+
+
+class _RedisWrites:
+    def __init__(self) -> None:
+        self.ttls: Final[dict[str, object]] = {}
+
+    def set_cache(self, key: str, value: object, **kwargs: object) -> None:
+        self.ttls[key] = kwargs.get("ttl")
+
+    async def async_set_cache(self, key: str, value: object, **kwargs: object) -> None:
+        self.ttls[key] = kwargs.get("ttl")
+
+
+_OVERSIZED_REPLY: Final = {"response": "x" * (2 * 1024 * 1024)}
+_SMALL_REPLY: Final = {"response": "x"}
+
+
+async def _redis_ttls_after_writes(dual_cache: DualCache, redis: _RedisWrites, **kwargs: object) -> dict[str, object]:
+    dual_cache.set_cache("sync_oversized", _OVERSIZED_REPLY, **kwargs)
+    await dual_cache.async_set_cache("async_oversized", _OVERSIZED_REPLY, **kwargs)
+    dual_cache.set_cache("sync_small", _SMALL_REPLY, **kwargs)
+    await dual_cache.async_set_cache("async_small", _SMALL_REPLY, **kwargs)
+    return redis.ttls
+
+
+@pytest.mark.asyncio
+async def test_a_reply_too_large_for_memory_stays_in_redis_as_long_as_memory_would_have_held_it():
+    redis_writes: Final = _RedisWrites()
+    memory: Final = InMemoryCache.for_responses()
+    dual_cache: Final = DualCache(in_memory_cache=memory, redis_cache=redis_writes)  # pyright: ignore[reportArgumentType]  # records the Redis writes
+
+    ttls: Final = await _redis_ttls_after_writes(dual_cache, redis_writes)
+
+    assert memory.get_cache("sync_oversized") is None and memory.get_cache("async_oversized") is None
+    assert ttls == {
+        "sync_oversized": memory.default_ttl,
+        "async_oversized": memory.default_ttl,
+        "sync_small": None,
+        "async_small": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_configured_ttl_still_decides_how_long_redis_keeps_a_reply_too_large_for_memory():
+    explicit_writes: Final = _RedisWrites()
+    explicit: Final = DualCache(in_memory_cache=InMemoryCache.for_responses(), redis_cache=explicit_writes)  # pyright: ignore[reportArgumentType]  # records the Redis writes
+    default_writes: Final = _RedisWrites()
+    with_default: Final = DualCache(
+        in_memory_cache=InMemoryCache.for_responses(),
+        redis_cache=default_writes,  # pyright: ignore[reportArgumentType]  # records the Redis writes
+        default_redis_ttl=45,
+    )
+
+    assert set((await _redis_ttls_after_writes(explicit, explicit_writes, ttl=30)).values()) == {30}
+    assert set((await _redis_ttls_after_writes(with_default, default_writes)).values()) == {45}
+
+
+@pytest.mark.asyncio
+async def test_a_large_value_in_a_cache_without_the_reply_size_limit_keeps_the_redis_default_ttl():
+    redis_writes: Final = _RedisWrites()
+    dual_cache: Final = DualCache(in_memory_cache=InMemoryCache(), redis_cache=redis_writes)  # pyright: ignore[reportArgumentType]  # records the Redis writes
+
+    assert set((await _redis_ttls_after_writes(dual_cache, redis_writes)).values()) == {None}
+
+
+@pytest.mark.asyncio
+async def test_a_small_reply_keeps_the_redis_default_ttl_when_the_in_memory_tier_stores_nothing():
+    redis_writes: Final = _RedisWrites()
+    memory: Final = InMemoryCache.for_responses()
+    memory.max_size_in_memory = 0
+    dual_cache: Final = DualCache(in_memory_cache=memory, redis_cache=redis_writes)  # pyright: ignore[reportArgumentType]  # records the Redis writes
+
+    dual_cache.set_cache("sync_small", _SMALL_REPLY)
+    await dual_cache.async_set_cache("async_small", _SMALL_REPLY)
+
+    assert redis_writes.ttls == {"sync_small": None, "async_small": None}

@@ -21,6 +21,7 @@ import { useModelAccessGroupNames } from "@/app/(dashboard)/hooks/models/useMode
 const editViewMocks = vi.hoisted(() => ({
   onSubmit: undefined as ((v: Record<string, any>) => Promise<void>) | undefined,
   editingMemberKeyAsTeamAdmin: undefined as boolean | undefined,
+  isViewOnly: undefined as boolean | undefined,
 }));
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn() }), usePathname: () => "/ui/alerts" }));
@@ -33,12 +34,15 @@ vi.mock("./key_edit_view", () => ({
   KeyEditView: ({
     onSubmit,
     editingMemberKeyAsTeamAdmin,
+    isViewOnly,
   }: {
     onSubmit: (v: Record<string, any>) => Promise<void>;
     editingMemberKeyAsTeamAdmin?: boolean;
+    isViewOnly?: boolean;
   }) => {
     editViewMocks.onSubmit = onSubmit;
     editViewMocks.editingMemberKeyAsTeamAdmin = editingMemberKeyAsTeamAdmin;
+    editViewMocks.isViewOnly = isViewOnly;
     return <div data-testid="key-edit-view-stub" />;
   },
 }));
@@ -1021,6 +1025,16 @@ describe("KeyInfoView", () => {
       expect(editViewMocks.editingMemberKeyAsTeamAdmin).toBe(false);
     });
 
+    it.each([true, false])("opens the edit form as view only %s for an admin session that is", async (isViewOnly) => {
+      vi.mocked(useAuthorized).mockReturnValue({ ...baseUseAuthorizedMock, userRole: "Admin", isViewOnly });
+
+      await renderAndOpenSettingsTab();
+
+      await userEvent.click(screen.getByRole("button", { name: /edit settings/i }));
+      expect(await screen.findByTestId("key-edit-view-stub")).toBeInTheDocument();
+      expect(editViewMocks.isViewOnly).toBe(isViewOnly);
+    });
+
     it("should show the Edit Settings button when the user is the key owner", async () => {
       vi.mocked(useAuthorized).mockReturnValue({
         ...baseUseAuthorizedMock,
@@ -1389,6 +1403,25 @@ describe("KeyInfoView", () => {
       vi.mocked(keyUpdateCall).mockClear();
       vi.mocked(keyUpdateCall).mockResolvedValue({});
     });
+
+    it.each([{ "067002ed-server": "build" }, "unreadable", "unavailable"] as const)(
+      "saves a key whose account map reads %o without sending it back",
+      async (stored) => {
+        const keyData: KeyResponse = {
+          ...MOCK_KEY_DATA,
+          user_id: "proxy-admin-user",
+          object_permission: { ...MOCK_KEY_DATA.object_permission, mcp_auth_profiles: stored },
+        };
+
+        await enterEditMode(keyData);
+        await editViewMocks.onSubmit!({ key: keyData.token, token: keyData.token, vector_stores: ["store-1"] });
+
+        expect(vi.mocked(keyUpdateCall).mock.calls.at(-1)?.[1].object_permission).toStrictEqual({
+          ...MOCK_KEY_DATA.object_permission,
+          vector_stores: ["store-1"],
+        });
+      },
+    );
 
     it("should drop an empty policies field when the key previously had no policies", async () => {
       // Reproduces the real bug: after a successful /key/update, the response echoes

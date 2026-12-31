@@ -346,6 +346,21 @@ def test_native_catalog_offers_the_declared_reasoning_efforts_the_requesting_cod
     assert [level["effort"] for level in added["supported_reasoning_levels"]] == expected_efforts
 
 
+def test_native_catalog_shows_the_configured_description_of_an_added_litellm_model(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    described: Final = {**_open_weights("open-weights"), "model_info": {"description": "Fast default for code review"}}
+    monkeypatch.setattr(proxy_server, "llm_router", Router(model_list=[described, _open_weights("undescribed")]))
+    respx_mock.get(f"{_BASE}/models").respond(json=_UPSTREAM_CATALOG, headers={"etag": '"upstream-v1"'})
+    response: Final = client.get("/backend-api/codex/models?client_version=0.166.0", headers=_HEADERS)
+    assert response.status_code == 200
+    added: Final = response.json()["models"][len(_UPSTREAM_CATALOG["models"]) :]
+    assert {model["slug"]: model["description"] for model in added} == {
+        "open-weights": "Fast default for code review",
+        "undescribed": None,
+    }
+
+
 @pytest.mark.parametrize(
     ("query", "cut"),
     [
@@ -989,7 +1004,6 @@ def test_native_responses_reach_litellm_models_only_for_a_key_that_may_call_v1_r
     assert chatgpt.called is not through_litellm
 
 
-
 @pytest.mark.parametrize(
     ("user_role", "through_litellm"),
     [
@@ -1608,7 +1622,9 @@ def xai_fireworks_and_openai_router(monkeypatch: pytest.MonkeyPatch) -> Router:
     ("model", "replayed", "expected"),
     [
         pytest.param("open-weights", _CHATGPT_REASONING, None, id="chatgpt reasoning to fireworks is dropped"),
-        pytest.param("open-weights", _LUNA_REASONING, None, id="another deployment's reasoning to fireworks is dropped"),
+        pytest.param(
+            "open-weights", _LUNA_REASONING, None, id="another deployment's reasoning to fireworks is dropped"
+        ),
         pytest.param("oai-luna", _LUNA_REASONING, _LUNA_BLOB, id="the minting deployment's reasoning is kept"),
     ],
 )
@@ -1652,7 +1668,11 @@ _OTHER_DEPLOYMENTS_BLOB: Final = ResponsesAPIRequestUtils.wrap_encrypted_content
     ("model", "replayed", "store", "expected"),
     [
         pytest.param(
-            "oai-luna", _WHOLE_FIREWORKS_REASONING, False, [_SUMMARY_ONLY_REASONING], id="whole fireworks item to openai"
+            "oai-luna",
+            _WHOLE_FIREWORKS_REASONING,
+            False,
+            [_SUMMARY_ONLY_REASONING],
+            id="whole fireworks item to openai",
         ),
         pytest.param(
             "oai-luna",
@@ -1901,6 +1921,8 @@ def test_codex_namespace_tool_called_through_the_chat_bridge_comes_back_with_its
 
 _CLOCK_NAMESPACE: Final = _namespace("clock", "sleep")
 _CLOCK_TOOLS: Final = {"type": "additional_tools", "role": "developer", "tools": [_CLOCK_NAMESPACE]}
+
+
 def test_codex_namespace_tool_reaches_fireworks_as_a_namespace(
     client: TestClient, respx_mock: respx.MockRouter, mixed_router: Router
 ) -> None:
@@ -1915,12 +1937,14 @@ def test_codex_namespace_tool_reaches_fireworks_as_a_namespace(
     assert json.loads(provider.calls.last.request.content)["tools"] == [_CLOCK_NAMESPACE]
 
 
-
 @pytest.mark.parametrize(
     ("drop_params", "expected_tools"),
     [
         pytest.param({}, [_CLOCK_NAMESPACE], id="codex's drop_params default merges the copies"),
         pytest.param({"drop_params": False}, [_CLOCK_NAMESPACE, _CLOCK_NAMESPACE], id="the caller's off sends each"),
+        pytest.param(
+            {"best_effort": False}, [_CLOCK_NAMESPACE, _CLOCK_NAMESPACE], id="the alias also disables merging"
+        ),
     ],
 )
 def test_codex_tool_list_repeated_on_every_turn_reaches_fireworks_merged_only_under_drop_params(
@@ -1946,7 +1970,13 @@ def test_codex_tool_list_repeated_on_every_turn_reaches_fireworks_merged_only_un
     assert response.status_code == 200, response.text
     assert json.loads(provider.calls.last.request.content)["tools"] == expected_tools
 
-_CUSTOM_EXEC_TOOL: Final = {"type": "custom", "name": "exec", "description": "Run a command", "format": {"type": "text"}}
+
+_CUSTOM_EXEC_TOOL: Final = {
+    "type": "custom",
+    "name": "exec",
+    "description": "Run a command",
+    "format": {"type": "text"},
+}
 _XAI_SEARCH_CALL: Final = {
     "id": "call_search",
     "type": "function",

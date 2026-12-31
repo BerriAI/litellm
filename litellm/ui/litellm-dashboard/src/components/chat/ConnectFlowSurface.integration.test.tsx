@@ -27,6 +27,7 @@ vi.mock("@/components/networking", async (importOriginal) => ({
   fetchConnectFlow: vi.fn(),
   fetchMCPServers: vi.fn(),
   listMCPTools: vi.fn(),
+  getUiSettings: vi.fn().mockResolvedValue({}),
   getMCPOAuthUserCredentialStatus: vi.fn(),
   registerMcpOAuthClient: vi.fn(),
   exchangeMcpOAuthToken: vi.fn(),

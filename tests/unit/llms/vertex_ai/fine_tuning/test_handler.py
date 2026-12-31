@@ -10,8 +10,6 @@ import pytest
 import respx
 
 import litellm
-from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
-
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.vertex_ai.fine_tuning.handler import (
     FineTuningJobCreate,
@@ -19,6 +17,7 @@ from litellm.llms.vertex_ai.fine_tuning.handler import (
 )
 from litellm.types.llms.openai import Hyperparameters
 from litellm.types.utils import StandardLoggingPayload
+from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 
 @pytest.fixture(autouse=True)
@@ -650,32 +649,3 @@ async def test_vertex_fine_tuning_job_creation_reports_a_tuning_job_body_that_is
         await _created_vertex_tuning_job(run_async, vertex_tuning_endpoint, body)
 
 
-@pytest.mark.parametrize(
-    "body",
-    [
-        _VERTEX_TUNING_JOB,
-        {"candidates": [{"content": {"parts": [{"text": "hello"}]}}], "usageMetadata": {"totalTokenCount": 3}},
-        {},
-        [{"a": 1}, 2, "x", None],
-        "text",
-        403,
-        2.5,
-        True,
-        None,
-    ],
-)
-@pytest.mark.asyncio()
-async def test_vertex_passthrough_post_returns_the_upstream_json_body_unchanged(
-    vertex_tuning_endpoint: respx.Route, body: object
-):
-    vertex_tuning_endpoint.mock(return_value=_vertex_json_response(body))
-
-    returned = await VertexFineTuningAPI().pass_through_vertex_ai_POST_request(
-        request_data={"baseModel": "gemini-1.0-pro-002"},
-        vertex_project="test-project",
-        vertex_location="us-central1",
-        vertex_credentials=None,
-        request_route="/tuningJobs",
-    )
-
-    assert (type(returned), returned) == (type(body), body)

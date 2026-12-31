@@ -55,6 +55,29 @@ class AnthropicResponseRedactedThinkingBlock(TypedDict, total=False):
     type: Literal["redacted_thinking"]
 
 
+class AnthropicResponseMCPToolUseBlock(TypedDict):
+    """
+    Anthropic MCP Tool Use Block: https://docs.anthropic.com/en/docs/agents-and-tools/mcp-connector
+    """
+
+    type: ReadOnly[Literal["mcp_tool_use"]]
+    id: ReadOnly[str]
+    name: ReadOnly[str]
+    server_name: ReadOnly[str]
+    input: ReadOnly[object]
+
+
+class AnthropicResponseMCPToolResultBlock(TypedDict):
+    """
+    Anthropic MCP Tool Result Block: https://docs.anthropic.com/en/docs/agents-and-tools/mcp-connector
+    """
+
+    type: ReadOnly[Literal["mcp_tool_result"]]
+    tool_use_id: ReadOnly[str]
+    is_error: ReadOnly[bool]
+    content: ReadOnly[Sequence[AnthropicResponseTextBlock]]
+
+
 AnthropicResponseContentBlock: TypeAlias = (
     AnthropicResponseTextBlock
     | AnthropicResponseToolUseBlock
@@ -91,14 +114,30 @@ class AnthropicMessagesResponse(TypedDict, total=False):
     """
 
     content: (
-        list[AnthropicResponseContentBlock | AnthropicResponseContentBlockText | AnthropicResponseContentBlockToolUse]
+        list[
+            AnthropicResponseContentBlock
+            | AnthropicResponseContentBlockText
+            | AnthropicResponseContentBlockToolUse
+            | AnthropicResponseMCPToolUseBlock
+            | AnthropicResponseMCPToolResultBlock
+        ]
         | None
     )
     id: str
     model: str | None  # This represents the Model type from Anthropic
     role: Literal["assistant"] | None
     stop_reason: ReadOnly[
-        Literal["end_turn", "max_tokens", "stop_sequence", "tool_use", "refusal", "compaction", "pause_turn"] | None
+        Literal[
+            "end_turn",
+            "max_tokens",
+            "stop_sequence",
+            "tool_use",
+            "refusal",
+            "compaction",
+            "pause_turn",
+            "schema_enforcement_failed",
+        ]
+        | None
     ]
     stop_details: NotRequired[ReadOnly[AnthropicStopDetails | None]]
     stop_sequence: str | None

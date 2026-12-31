@@ -192,14 +192,15 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::call::{InferenceGeo, Speed};
-    use crate::money::UnitPrice;
+    use crate::call::{CompletionWindow, InferenceGeo, Speed};
+    use crate::money::{DiscountMultiplier, UnitPrice};
     use crate::price::{
         Billing, CacheReadMode, CacheTtl, Channel, OffPeakRates, Residency, ServiceTier::Standard,
         Uplift,
     };
     use crate::testing::{
         AUDIO_INPUT, BASE, CACHE_WRITE_HOUR, call, off_peak_all_day, over, prices, prices_with,
+        tier_call,
     };
     use crate::usage::{Characters, Images, Search, Tokens};
 
@@ -547,6 +548,56 @@ mod tests {
             priced.lines.iter().map(|line| line.amount).sum::<Usd>(),
             priced.total()
         );
+    }
+
+    #[rstest]
+    #[case::two_hours(
+        CallContext { completion_window: Some(CompletionWindow::TwoHours), ..call() },
+        (70.0, 14.0)
+    )]
+    #[case::eight_hours(
+        CallContext { completion_window: Some(CompletionWindow::EightHours), ..call() },
+        (60.0, 12.0)
+    )]
+    #[case::window_and_residency_compound(
+        CallContext {
+            completion_window: Some(CompletionWindow::EightHours),
+            residency: Some(Residency::Eu),
+            ..call()
+        },
+        (90.0, 18.0)
+    )]
+    #[case::only_standard_processing_is_discounted(
+        CallContext {
+            completion_window: Some(CompletionWindow::TwoHours),
+            ..tier_call(crate::price::ServiceTier::Priority)
+        },
+        (100.0, 20.0)
+    )]
+    #[case::no_window(call(), (100.0, 20.0))]
+    fn a_completion_window_discount_applies_only_to_the_window_the_call_names(
+        #[case] call: CallContext,
+        #[case] expected: (f64, f64),
+    ) {
+        let prices = prices(&[(INPUT, Standard, BASE, 1.0), (OUTPUT, Standard, BASE, 2.0)]);
+        let discount = |factor: f64| Multiplier::from(DiscountMultiplier::new(factor).unwrap());
+        let adjustments = Adjustments::new([
+            (
+                Uplift::CompletionWindow(CompletionWindow::TwoHours),
+                discount(0.7),
+            ),
+            (
+                Uplift::CompletionWindow(CompletionWindow::EightHours),
+                discount(0.6),
+            ),
+            (
+                Uplift::Residency(Residency::Eu),
+                Multiplier::new(1.5).unwrap(),
+            ),
+        ]);
+        let priced = priced_with(&prices, &adjustments, &text(100, 100, 10), &call);
+
+        assert_eq!(sides(&priced), expected);
     }
 
     #[rstest]

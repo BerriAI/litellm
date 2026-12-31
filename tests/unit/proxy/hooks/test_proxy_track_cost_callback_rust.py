@@ -2,7 +2,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterable, AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Final
 
 import pytest
@@ -14,12 +14,15 @@ import litellm
 import litellm.proxy.proxy_server as ps
 from litellm._internal_context import nested_tool_call_failure
 from litellm.cost.shared.finalization import FinalizedCost, finalize_cost
+from litellm.cost.shared.guardrail_cost import proxy_recorded
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2.field_sources import HookArgs
 from litellm.integrations.custom_logger_v2.rust import RustLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.anthropic.messages.native.streaming_iterator import BaseAnthropicMessagesStreamingIterator
+from litellm.models.tag import LiteLLM_TagTable
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.auth import auth_checks
 from litellm.proxy.db.native_database import ServiceLoggingEvents
 from litellm.proxy.db.rust_spend_log_writer import install_rust_spend_log_writer, uninstall_rust_spend_log_writer
 from litellm.proxy.hooks.rust_spend_logger import (
@@ -39,6 +42,7 @@ from litellm.proxy.spend_tracking.rust_spend_log_inputs import SpendLogCall, spe
 from litellm.proxy.utils import BilledFailedAttempt, PrismaClient
 from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, RustSpendLogWriter, SpendCounters
 from litellm.types.integrations.custom_logger_v2 import Outcome
+from litellm.types.utils import StandardLoggingGuardrailInformation
 from tests.unit.proxy.db.test_db_spend_update_writer import _by_role, _SuccessLogGate, _with_only_these_callbacks
 from tests.unit.proxy.db.test_rust_spend_log_writer import FakePrismaClient
 from tests.unit.proxy.test_proxy_utils import _MaskingLoggedPromptsInPlace
@@ -154,6 +158,31 @@ async def test_a_priced_completion_queues_one_ledger_row_and_runs_the_post_write
     assert call["payload"]["request_id"] == rows[0]["request_id"]  # pyright: ignore[reportIndexIssue]  # the recorded payload dict
     assert call["payload"]["startTime"] == rows[0]["startTime"]  # pyright: ignore[reportIndexIssue]  # the recorded payload dict
     assert "T" in call["payload"]["startTime"]  # pyright: ignore[reportIndexIssue, reportOperatorIssue]  # the tool usage date takes the text before T
+
+
+@pytest.mark.asyncio
+async def test_a_tag_created_after_the_request_finished_is_not_charged_for_it(
+    proxy: Proxy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now: Final = datetime.now(timezone.utc)
+
+    async def rows(*_: object) -> Mapping[str, LiteLLM_TagTable]:
+        return {
+            "earlier": LiteLLM_TagTable(tag_name="earlier", created_at=now - timedelta(hours=1)),
+            "later": LiteLLM_TagTable(tag_name="later", created_at=now + timedelta(hours=1)),
+        }
+
+    monkeypatch.setattr(auth_checks, "read_tag_objects_batch", rows)
+
+    await _complete({**_KEYED, "tags": ["earlier", "later"]})
+
+    written: Final = await proxy.rows()
+    for _ in range(300):
+        if ps.spend_counter_store.handle.get_local("spend:tag:earlier") is not None:
+            break
+        await asyncio.sleep(0.01)
+    assert ps.spend_counter_store.handle.get_local("spend:tag:earlier") == written[0]["spend"]
+    assert ps.spend_counter_store.handle.get_local("spend:tag:later") is None
 
 
 @pytest.mark.asyncio
@@ -538,7 +567,11 @@ def _recovered_stream_failure() -> Mapping[str, object]:
 
 
 def _guardrail_only_failure(cost_in_spend: bool) -> Mapping[str, object]:
-    entry: Final = {"guardrail_name": "priced", "guardrail_cost": 0.3, "guardrail_cost_in_spend": cost_in_spend}
+    entry: Final = proxy_recorded(
+        StandardLoggingGuardrailInformation(
+            guardrail_name="priced", guardrail_cost=0.3, guardrail_cost_in_spend=cost_in_spend
+        )
+    )
     return {"litellm_metadata": {"standard_logging_guardrail_information": [entry]}}
 
 
@@ -562,6 +595,11 @@ def _retry_only_failure() -> Mapping[str, object]:
         pytest.param(_recovered_stream_failure(), (0.125,), id="recovered-stream"),
         pytest.param(_retry_only_failure(), (0.0, 0.25), id="retry-only"),
         pytest.param(_guardrail_only_failure(cost_in_spend=True), (0.3,), id="guardrail-only"),
+        pytest.param(
+            {**_guardrail_only_failure(cost_in_spend=True), "litellm_params": {"litellm_metadata": {}}},
+            (0.3,),
+            id="guardrail-only-empty",
+        ),
         pytest.param(_guardrail_only_failure(cost_in_spend=False), (0.0,), id="report-only-guardrail"),
         pytest.param({"combined_usage_object": _FAILED_ATTEMPT_USAGE, "response_cost": 0.0}, (0.0,), id="no-cost"),
     ],

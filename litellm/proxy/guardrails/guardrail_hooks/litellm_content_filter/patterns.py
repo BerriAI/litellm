@@ -117,16 +117,6 @@ def get_compiled_pattern(pattern_name: str) -> Pattern[str]:
     return re.compile(PREBUILT_PATTERNS[pattern_name], re.IGNORECASE)
 
 
-def get_all_pattern_names() -> list[str]:
-    """
-    Get a list of all available prebuilt pattern names.
-
-    Returns:
-        List of pattern names
-    """
-    return list(PREBUILT_PATTERNS.keys())
-
-
 # Build category mapping from JSON
 PATTERN_CATEGORIES: Final[dict[str, list[str]]] = {}
 for pattern_data in _PATTERNS_DATA["patterns"]:
