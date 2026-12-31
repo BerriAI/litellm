@@ -491,10 +491,10 @@ def _bodies_the_credential_override_can_see(
     from litellm.proxy.litellm_pre_call_utils import forwards_llm_provider_auth_headers
     from litellm.proxy.proxy_server import general_settings_view
 
-    header_api_key: Final = request.headers.get("x-api-key") if request is not None else None
-    if header_api_key is None or not forwards_llm_provider_auth_headers(general_settings_view()):
+    header_api_keys: Final = dict.fromkeys(request.headers.getlist("x-api-key")) if request is not None else {}
+    if not header_api_keys or not forwards_llm_provider_auth_headers(general_settings_view()):
         return (request_body,)
-    return (request_body, {**request_body, "api_key": header_api_key})
+    return (request_body, *({**request_body, "api_key": header_api_key} for header_api_key in header_api_keys))
 
 
 def _proxy_sets_the_endpoint(

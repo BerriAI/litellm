@@ -44,6 +44,7 @@ from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_prompt_management import CustomPromptManagement
+from litellm.integrations.generic_prompt_management.generic_prompt_manager import GenericPromptManager
 from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, Patch, on
 from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
 from litellm.llms.custom_llm import CustomLLM
@@ -60,7 +61,12 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
 )
 from litellm.proxy.utils import InternalUsageCache, hash_token
 from litellm.redis.stores.rate_limits import CounterIncrement, RateLimitScope
-from litellm.types.router import GenericLiteLLMParams, PreRoutingHookResponse, RouterGeneralSettings
+from litellm.types.router import (
+    CustomRoutingStrategyBase,
+    GenericLiteLLMParams,
+    PreRoutingHookResponse,
+    RouterGeneralSettings,
+)
 from litellm.types.integrations.custom_logger import AgenticLoopPlan, AgenticLoopRequestPatch
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.prompts.init_prompts import PromptSpec
@@ -2034,6 +2040,25 @@ class _PromptManagerModelSwap(CustomPromptManagement):
         return "openai-group", messages, non_default_params
 
 
+
+class _SubclassedPromptManager(GenericPromptManager):
+    def __init__(self) -> None:
+        super().__init__(api_base="http://prompts.invalid")
+
+    def should_run_prompt_management(
+        self,
+        prompt_id: str | None,
+        prompt_spec: PromptSpec | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+    ) -> bool:
+        return True
+
+
+def _logger_with_a_deployment_hook_on_the_object() -> CustomLogger:
+    logger: Final = _SpendLogger()
+    logger.async_pre_call_deployment_hook = _DeploymentModelSwap().async_pre_call_deployment_hook  # pyright: ignore[reportAttributeAccessIssue]  # the admin's code sets the hook on the object
+    return logger
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("make_callback", "returned_choices"),
@@ -2044,6 +2069,8 @@ class _PromptManagerModelSwap(CustomPromptManagement):
         pytest.param(_V2ModelSwap, 3, id="v2-pre-call"),
         pytest.param(partial(_GuardrailModelSwap, guardrail_name="model-swap"), 3, id="guardrail-apply"),
         pytest.param(_AgenticLoopModelSwap, 3, id="agentic-loop-plan"),
+        pytest.param(_SubclassedPromptManager, 3, id="subclass-of-a-shipped-prompt-manager"),
+        pytest.param(_logger_with_a_deployment_hook_on_the_object, 3, id="hook-set-on-the-object"),
         pytest.param(_V2Observer, 1, id="v2-read-only"),
         pytest.param(_SpendLogger, 1, id="logging-only"),
         pytest.param(partial(_GuardrailWithoutItsOwnHooks, guardrail_name="custom-check"), 1, id="shipped-hooks-only"),
@@ -2059,6 +2086,36 @@ async def test_chat_n_reserves_every_choice_when_a_custom_hook_can_change_the_mo
 
     assert await _reserved_chat_choices(router, "claude-group") == returned_choices
 
+
+
+class _PicksTheOpenAIDeployment(CustomRoutingStrategyBase):
+    def __init__(self, router: Router) -> None:
+        self._router = router
+
+    async def async_get_available_deployment(
+        self,
+        model: str,
+        messages: list[dict[str, str]] | None = None,
+        input: str | list[object] | None = None,
+        specific_deployment: bool | None = False,
+        request_kwargs: dict[str, object] | None = None,
+    ) -> object:
+        return self._router.registry().deployments("openai-group")[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("custom_strategy", "returned_choices"), [(True, 3), (False, 1)])
+async def test_chat_n_reserves_every_choice_when_a_custom_routing_strategy_picks_the_deployment(
+    monkeypatch: pytest.MonkeyPatch, custom_strategy: bool, returned_choices: int
+) -> None:
+    router: Final = Router(
+        model_list=[{"model_name": "claude-group", **_CLAUDE}, {"model_name": "openai-group", **_OPENAI}]
+    )
+    monkeypatch.setattr(litellm, "callbacks", [])
+    if custom_strategy:
+        router.register_plugin(_PicksTheOpenAIDeployment(router))
+
+    assert await _reserved_chat_choices(router, "claude-group") == returned_choices
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(

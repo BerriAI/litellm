@@ -558,7 +558,7 @@ def group_returns_every_output(
 ) -> bool:
     from litellm.router_api import RoutingContext
 
-    if router is None or _a_custom_hook_can_change_the_model():
+    if router is None or _custom_code_can_change_the_model(router):
         return True
     defaults: Final = RoutingContext(router).default_litellm_params()
     if keeps_every_output(defaults, outputs) or reroutes_at_call_time(defaults):
@@ -603,25 +603,39 @@ _MODEL_CHANGING_METHODS: Final = frozenset(
 )
 
 
-def _a_custom_hook_can_change_the_model() -> bool:
-    return any(
-        _hook_type_can_change_the_model(type(callback))
-        for callback in litellm.logging_callback_manager.get_all_callbacks()
+def _custom_code_can_change_the_model(router: "Router") -> bool:
+    return router.picks_through_custom_code() or any(
+        _callback_can_change_the_model(callback) for callback in litellm.logging_callback_manager.get_all_callbacks()
+    )
+
+
+def _callback_can_change_the_model(callback: object) -> bool:
+    own_methods: Final = getattr(callback, "__dict__", None) or {}
+    return _hook_type_can_change_the_model(type(callback)) or not _model_changing_methods(type(callback)).isdisjoint(
+        own_methods
     )
 
 
 @functools.lru_cache(maxsize=256)
 def _hook_type_can_change_the_model(callback_type: type) -> bool:
+    from litellm.integrations.prompt_management_base import PromptManagementBase
+
+    if issubclass(callback_type, PromptManagementBase) and not _ships_with_litellm(callback_type):
+        return True
     not_shipped: Final = (klass for klass in callback_type.__mro__ if not _ships_with_litellm(klass))
     defined: Final = frozenset(itertools.chain.from_iterable(map(vars, not_shipped)))
+    return not defined.isdisjoint(_model_changing_methods(callback_type))
+
+
+@functools.lru_cache(maxsize=256)
+def _model_changing_methods(callback_type: type) -> frozenset[str]:
     if issubclass(callback_type, CustomLoggerV2):
-        subscribed: Final = (
+        return frozenset(
             sub.handler
             for hook, sub in callback_type.subscriptions.items()
             if hook in _MODEL_CHANGING_HOOKS and sub.writes
         )
-        return not defined.isdisjoint(subscribed)
-    return issubclass(callback_type, CustomLogger) and not defined.isdisjoint(_MODEL_CHANGING_METHODS)
+    return _MODEL_CHANGING_METHODS if issubclass(callback_type, CustomLogger) else frozenset()
 
 
 def _ships_with_litellm(klass: type) -> bool:
@@ -644,7 +658,7 @@ def resolve_returned_outputs(
 
     if router is None or "," in model or request_keeps_every_output(request, outputs):
         return True
-    if _a_custom_hook_can_change_the_model() or fallback_targets_carry_params(router, request):
+    if _custom_code_can_change_the_model(router) or fallback_targets_carry_params(router, request):
         return True
     if get_session_id_from_request_data(request) is not None:
         return True

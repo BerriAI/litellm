@@ -1613,16 +1613,23 @@ async def test_a_budget_hold_keeps_every_choice_when_the_proxy_sets_the_endpoint
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("forwards_auth_headers", "returned_choices"),
+    ("forwards_auth_headers", "headers", "returned_choices"),
     [
-        pytest.param(True, 3, id="forwarded-empty-header-replaces-the-body-key"),
-        pytest.param(False, 1, id="unforwarded-header-leaves-the-body-key"),
+        pytest.param(True, ((b"x-api-key", b""),), 3, id="forwarded-empty-header-replaces-the-body-key"),
+        pytest.param(
+            True,
+            ((b"x-api-key", b"filler-key"), (b"x-api-key", b"")),
+            3,
+            id="forwarded-empty-header-after-a-filled-one-replaces-the-body-key",
+        ),
+        pytest.param(False, ((b"x-api-key", b""),), 1, id="unforwarded-header-leaves-the-body-key"),
     ],
 )
 async def test_a_budget_hold_keeps_every_choice_when_a_forwarded_header_key_lets_a_team_credential_apply(
     spend_counter_store: SpendCounterStore,
     monkeypatch: pytest.MonkeyPatch,
     forwards_auth_headers: bool,
+    headers: tuple[tuple[bytes, bytes], ...],
     returned_choices: int,
 ) -> None:
     prices: Final = {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002}
@@ -1664,7 +1671,7 @@ async def test_a_budget_hold_keeps_every_choice_when_a_forwarded_header_key_lets
             prisma_client=None,
             user_api_key_cache=UserApiKeyCache(),
             proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
-            request=Request({"type": "http", "path": route, "headers": [(b"x-api-key", b"")]}),
+            request=Request({"type": "http", "path": route, "headers": list(headers)}),
         )
         assert result is not None
         await reconcile_budget_reservation(result, actual_cost=0.0)
