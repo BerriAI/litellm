@@ -31,6 +31,7 @@ NAME_FRAGMENT: Final = "Acting"
 EMAIL_PLACEHOLDER: Final = "<EMAIL_1>"
 TOKEN_MAP: Final = "token-map"
 TOKEN_MAP_NAMES: Final = "token-map-names"
+TOKEN_MAP_NUMBER: Final = "token-map-number"
 TOKEN_MAP_PARTLY_MASKED: Final = "token-map-partly-masked"
 TOKEN_MAP_DOMAINS: Final = "token-map-domains"
 TOKEN_MAP_BRACKETED: Final = "token-map-bracketed"
@@ -140,8 +141,8 @@ def _unfinished(text: str, placeholder: str) -> int:
 
 def _found_by(kind: object, text: str) -> dict[str, str]:
     match kind:
-        case "numeric":
-            return {"42": "Alice"} if "Alice" in text else {}
+        case "numeric_alias":
+            return {"42": NAME} if NAME in text else {}
         case "names":
             return _numbered([NAME] if NAME in text else [], "NAME")
         case "partly_masked":
@@ -501,7 +502,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         _guardrail(TOKEN_MAP, pii.url),
                         _guardrail(TOKEN_MAP_QUOTED_TRUE, pii.url, settings={"supports_token_map": "true"}),
                         _guardrail(TOKEN_MAP_NAMES, pii.url, kind="names"),
-                        _guardrail("token-map-numeric", pii.url, kind="numeric"),
+                        _guardrail(TOKEN_MAP_NUMBER, pii.url, kind="numeric_alias"),
                         _guardrail(TOKEN_MAP_PARTLY_MASKED, pii.url, kind="partly_masked"),
                         _guardrail(TOKEN_MAP_DOMAINS, pii.url, kind="domains"),
                         _guardrail(TOKEN_MAP_BRACKETED, pii.url, kind="bracketed"),
@@ -1216,10 +1217,10 @@ def test_numeric_aliases_in_responses_json_preserve_numeric_values(rig: Rig, str
         "/v1/responses",
         {
             "model": MODEL,
-            "input": f"Alice {NUMERIC_ALIAS}",
+            "input": f"{NAME} {NUMERIC_ALIAS}",
             "stream": stream,
             "text": {"format": {"type": "json_object"}},
-            "guardrails": ["token-map-numeric"],
+            "guardrails": [TOKEN_MAP_NUMBER],
         },
     )
     assert response.status_code == 200, response.text
@@ -1228,7 +1229,7 @@ def test_numeric_aliases_in_responses_json_preserve_numeric_values(rig: Rig, str
     (message,) = list_value(terminal["output"])
     (part,) = list_value(object_value(message)["content"])
     text: Final = ResponseOutputText.model_validate(part)
-    assert json.loads(text.text) == {"name": "Alice", "count": 42, "source": "Report"}
+    assert json.loads(text.text) == {"name": NAME, "count": 42, "source": "Report"}
     (citation,) = text.annotations
     assert citation.type == "url_citation"
     assert text.text[citation.start_index : citation.end_index] == "Report"
