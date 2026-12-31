@@ -1481,19 +1481,27 @@ def _routed_provider(
     if requested and _leaves_provider_to_caller(deployment):
         return requested
     provider: Final = deployment_provider()
-    return requested if provider is None else provider
+    if requested and (provider is None or str(requested).partition("/")[0] == provider):
+        return requested
+    return provider
 
 
 def _leaves_provider_to_caller(deployment: Mapping[str, object]) -> bool:
-    import litellm
-
     params: Final = as_dict(deployment.get("litellm_params"))
     prefix, separator, _ = str(params.get("model")).partition("/")
     return (
         "*" in str(deployment.get("model_name"))
         and not params.get("custom_llm_provider")
-        and not (separator and prefix in litellm.provider_list)
+        and not (separator and _is_known_provider(prefix))
     )
+
+
+def _is_known_provider(prefix: str) -> bool:
+    from litellm.litellm_core_utils.get_llm_provider_logic import is_registered_custom_provider
+    from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+    from litellm.types.utils import LlmProvidersSet
+
+    return prefix in LlmProvidersSet or JSONProviderRegistry.exists(prefix) or is_registered_custom_provider(prefix)
 
 
 def _provider(core: EndpointCore, data: Mapping[str, object]) -> object:
@@ -2949,10 +2957,13 @@ class RustEndpoints:
                 return await self._direct(
                     "alist_batches", {**params, **without(kwargs, *blank), "custom_llm_provider": provider}
                 )
-            except Exception:  # noqa: BLE001  # a failing deployment is left out, as the Python router does
-                return None
+            except Exception as error:  # noqa: BLE001  # a failing deployment is left out unless every one fails
+                return error
 
         results: Final = await asyncio.gather(*(try_list(d) for d in deployments))
+        failures: Final = tuple(result for result in results if isinstance(result, Exception))
+        if failures and len(failures) == len(results):
+            raise failures[0]
         final: Final[dict[str, object]] = {  # mutable-ok: the request kwargs the Python router mutates in place
             "object": "list",
             "data": [],
@@ -2963,7 +2974,7 @@ class RustEndpoints:
         data: Final[list[object]] = []  # mutable-ok: the request kwargs the Python router mutates in place
         final["data"] = data
         for result in results:
-            if result is None:
+            if result is None or isinstance(result, Exception):
                 continue
             if final["first_id"] is None and hasattr(result, "first_id"):
                 final["first_id"] = getattr(result, "first_id")  # noqa: B009  # as the Python router

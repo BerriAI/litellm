@@ -1475,6 +1475,16 @@ def test_sync_generic_call_runs_on_the_deployments_provider_over_the_callers(mak
     assert (call.op, call.deployment_id, call.kwargs["custom_llm_provider"]) == ("vs.search", "d1", "azure")
 
 
+@pytest.mark.parametrize(("requested", "expected"), [("vertex_ai/search_api", "vertex_ai/search_api"), ("openai", "vertex_ai")])
+async def test_routed_vector_store_calls_keep_a_caller_value_that_names_the_deployments_own_provider(
+    make_core: MakeCore, host: EndpointHost, requested: str, expected: str
+):
+    core: Final = make_core(model_list=[deployment("g", "d1", model="vertex_ai/gemini-2.5-pro")])
+    await core.avector_store_create(model="g", name="n", custom_llm_provider=requested)
+    core.vector_store_search(model="g", vector_store_id="v", query="q", custom_llm_provider=requested)
+    assert [call.kwargs["custom_llm_provider"] for call in host.calls] == [expected, expected]
+
+
 def test_sync_generic_call_on_a_wildcard_keeps_the_callers_provider_for_a_known_model(
     make_core: MakeCore, host: EndpointHost
 ):

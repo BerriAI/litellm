@@ -420,17 +420,22 @@ async def test_routed_batch_and_file_calls_run_on_the_deployments_provider_over_
     assert (call.op, call.deployment_id, call.kwargs["custom_llm_provider"]) == (endpoint, "d1", "azure"), call.kwargs
 
 
-@pytest.mark.parametrize(
-    ("pattern", "model", "expected"),
-    [("*", "gpt-4o", "azure"), ("openai/*", "openai/gpt-4o", "openai")],
-    ids=["wildcard naming no provider", "wildcard naming its provider"],
-)
+WILDCARD_PROVIDER_CASES: Final = {
+    "wildcard naming no provider keeps the caller's": ({}, "*", "gpt-4o", "azure", "azure"),
+    "provider-prefixed wildcard keeps its own": ({}, "openai/*", "openai/gpt-4o", "azure", "openai"),
+    "json-registry wildcard keeps its own": ({}, "veniceai/*", "veniceai/llama-3.3-70b", "openai", "veniceai"),
+    "wildcard declaring a provider keeps its own": ({"custom_llm_provider": "azure"}, "*", "gpt-4o", "openai", "azure"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(WILDCARD_PROVIDER_CASES))
 @pytest.mark.parametrize("endpoint", sorted(ROUTED_BATCH_AND_FILE_REQUESTS))
 async def test_routed_batch_and_file_calls_on_a_wildcard_keep_the_callers_provider_only_when_it_names_none(
-    make_core: MakeCore, host: EndpointHost, endpoint: str, pattern: str, model: str, expected: str
+    make_core: MakeCore, host: EndpointHost, endpoint: str, case: str
 ):
-    core: Final = make_core(model_list=[deployment(pattern, "d1", model=pattern)])
-    await getattr(core, endpoint)(model=model, custom_llm_provider="azure", **ROUTED_BATCH_AND_FILE_REQUESTS[endpoint]())
+    params, pattern, model, requested, expected = WILDCARD_PROVIDER_CASES[case]
+    core: Final = make_core(model_list=[deployment(pattern, "d1", model=pattern, **params)])
+    await getattr(core, endpoint)(model=model, custom_llm_provider=requested, **ROUTED_BATCH_AND_FILE_REQUESTS[endpoint]())
     assert host.calls[0].kwargs["custom_llm_provider"] == expected, host.calls[0].kwargs
 
 
@@ -442,6 +447,14 @@ async def test_alist_batches_runs_each_deployment_on_its_own_provider(
     core: Final = make_core(model_list=[deployment("g", "d1", model="anthropic/claude-haiku-5-5")])
     await core.alist_batches(model="g", **requested)
     assert host.calls[0].kwargs["custom_llm_provider"] == "anthropic", host.calls[0].kwargs
+
+
+async def test_alist_batches_raises_when_no_deployment_of_the_group_can_list(make_core: MakeCore, host: EndpointHost):
+    host.answer("openai/d1", bad_request("d1", "d1 cannot list batches"))
+    host.answer("openai/d2", bad_request("d2", "d2 cannot list batches"))
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS)
+    with pytest.raises(litellm.BadRequestError, match="cannot list batches"):
+        await core.alist_batches(model="g")
 
 
 async def test_alist_batches_merges_the_lists_of_every_deployment(make_core: MakeCore, host: EndpointHost):
