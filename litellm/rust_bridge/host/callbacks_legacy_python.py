@@ -524,7 +524,11 @@ def submit_success(logger: LoggingSurface, response: object, start: datetime.dat
 def async_success_handler(
     logger: LoggingSurface, response: object, start: datetime.datetime, end: datetime.datetime
 ) -> Coroutine[object, object, None]:
-    return logger.async_success_handler(response, start, end, cache_hit=_cache_hit(logger))
+    from litellm._internal_context import record_agentic_subcall_cost
+
+    cache_hit: Final = _cache_hit(logger)
+    record_agentic_subcall_cost(logger, response, cache_hit=cache_hit)
+    return logger.async_success_handler(response, start, end, cache_hit=cache_hit)
 
 
 def cache_hit_success(logger: Logging, response: object, start: datetime.datetime, end: datetime.datetime) -> None:

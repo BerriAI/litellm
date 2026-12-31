@@ -145,7 +145,7 @@ from litellm.litellm_core_utils.get_supported_openai_params import (
 )
 from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
-from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
+from litellm.litellm_core_utils.litellm_logging import AgenticSubCallCost, BilledRoundsDispatch
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
     get_response_headers,
@@ -465,6 +465,7 @@ from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD
 from litellm.types.utils import (
     CallTypes,
     Choices,
+    CostBreakdown,
     ImageResponse,
     LLMResponseTypes,
     ModelResponse,
@@ -3080,6 +3081,126 @@ def _bridged_provider_headers(response: object, logging_obj: LiteLLMLoggingObj) 
     )
 
 
+_ADDITIVE_COST_BREAKDOWN_FIELDS: Final = (
+    "input_cost",
+    "output_cost",
+    "cache_read_cost",
+    "cache_creation_cost",
+    "reasoning_cost",
+    "tool_usage_cost",
+    "original_cost",
+    "discount_amount",
+    "margin_total_amount",
+    "guardrail_cost",
+    "total_cost",
+)
+_COST_BREAKDOWN_ADAPTER: Final = TypeAdapter(CostBreakdown)
+
+
+def _agentic_subcall_costs(litellm_logging_obj: LiteLLMLoggingObj | None) -> tuple[AgenticSubCallCost, ...]:
+    if not isinstance(litellm_logging_obj, LiteLLMLoggingObj):
+        return ()
+    return litellm_logging_obj.agentic_subcall_costs
+
+
+def _customer_margin_multiplier(litellm_logging_obj: LiteLLMLoggingObj | None) -> float:
+    if not isinstance(litellm_logging_obj, LiteLLMLoggingObj):
+        return 1.0
+    finalized: Final = litellm_logging_obj.finalized_cost
+    if finalized is None or finalized.breakdown is None:
+        return 1.0
+    raw_margin: Final[object] = finalized.breakdown.get("customer_margin_percent")
+    if (
+        isinstance(raw_margin, (int, float))
+        and not isinstance(raw_margin, bool)
+        and finite_cost(raw_margin) is not None
+    ):
+        return 1.0 + float(raw_margin)
+    return 1.0
+
+
+def _response_cost_with_agentic_subcalls(
+    response_cost: float | str | None,
+    litellm_logging_obj: LiteLLMLoggingObj | None,
+) -> float | str | None:
+    if isinstance(response_cost, bool) or not isinstance(response_cost, (int, float)):
+        return response_cost
+    subcalls: Final = _agentic_subcall_costs(litellm_logging_obj)
+    if not subcalls:
+        return response_cost
+    multiplier: Final = _customer_margin_multiplier(litellm_logging_obj)
+    return float(response_cost) + sum(entry.cost * multiplier for entry in subcalls)
+
+
+def _subcall_breakdown_entry(entry: AgenticSubCallCost) -> CostBreakdown | None:
+    if entry.cost_breakdown is not None:
+        return entry.cost_breakdown
+    if entry.is_search:
+        return CostBreakdown(
+            tool_usage_cost=entry.cost,
+            original_cost=entry.cost,
+            total_cost=entry.cost,
+        )
+    return None
+
+
+def _combine_agentic_subcall_breakdowns(
+    base_breakdown: CostBreakdown | None,
+    litellm_logging_obj: LiteLLMLoggingObj,
+) -> CostBreakdown | None:
+    subcalls: Final = _agentic_subcall_costs(litellm_logging_obj)
+    if not subcalls:
+        return base_breakdown
+
+    base_cost: Final[object] = (
+        litellm_logging_obj.finalized_cost.amount
+        if litellm_logging_obj.finalized_cost is not None
+        else litellm_logging_obj.model_call_details.get("response_cost")
+    )
+    if base_breakdown is None:
+        is_positive_base_cost: Final = (
+            isinstance(base_cost, (int, float)) and not isinstance(base_cost, bool) and base_cost > 0
+        )
+        if is_positive_base_cost:
+            return None
+
+    nonzero_subcalls: Final = tuple(entry for entry in subcalls if entry.cost > 0)
+    subcall_breakdowns: Final = tuple(_subcall_breakdown_entry(entry) for entry in nonzero_subcalls)
+    if any(item is None for item in subcall_breakdowns):
+        return None
+
+    breakdowns: Final[tuple[Mapping[str, object], ...]] = (
+        *((base_breakdown,) if base_breakdown is not None else ()),
+        *(item for item in subcall_breakdowns if item is not None),
+    )
+    if not breakdowns:
+        return None
+
+    additive_totals: Final[Mapping[str, float]] = {
+        field: sum(values)
+        for field in _ADDITIVE_COST_BREAKDOWN_FIELDS
+        if (
+            values := tuple(
+                float(field_value)
+                for breakdown in breakdowns
+                if isinstance((field_value := breakdown.get(field)), (int, float)) and not isinstance(field_value, bool)
+            )
+        )
+    }
+    margin_percents: Final = tuple(
+        float(margin_value)
+        for breakdown in breakdowns
+        if isinstance((margin_value := breakdown.get("margin_percent")), (int, float))
+        and not isinstance(margin_value, bool)
+    )
+    margin_entry: Final[Mapping[str, float]] = (
+        {"margin_percent": margin_percents[0]}
+        if len(margin_percents) == len(breakdowns) and len(set(margin_percents)) == 1
+        else {}
+    )
+    return _COST_BREAKDOWN_ADAPTER.validate_python({**additive_totals, **margin_entry})
+
+
 def _get_cost_breakdown_from_logging_obj(
     litellm_logging_obj: LiteLLMLoggingObj | None,
     response_cost: float | str | None = None,
@@ -3096,11 +3217,12 @@ def _get_cost_breakdown_from_logging_obj(
     if litellm_logging_obj.finalized_cost is None and _is_cache_hit(litellm_logging_obj):
         return _ZERO_COST_BREAKDOWN
 
-    cost_breakdown: Final = (
+    base_cost_breakdown: Final = (
         litellm_logging_obj.finalized_cost.logging_breakdown()
         if litellm_logging_obj.finalized_cost is not None
         else litellm_logging_obj.cost_breakdown
     )
+    cost_breakdown: Final = _combine_agentic_subcall_breakdowns(base_cost_breakdown, litellm_logging_obj)
     if not cost_breakdown:
         if litellm_logging_obj.call_type in NON_INFERENCE_CALL_TYPES and _totals_to_zero(response_cost):
             return _ZERO_COST_BREAKDOWN
@@ -3169,18 +3291,15 @@ def _failed_request_response_cost(
 def cost_headers(
     response_cost: float | str | None, litellm_logging_obj: LiteLLMLoggingObj | None
 ) -> Mapping[str, str | None]:
-    if (
-        response_cost == 0
-        and litellm_logging_obj is not None
-        and litellm_logging_obj.prepared_cost is not None
-        and not litellm_logging_obj.prepared_cost.price_known
-    ):
+    effective_response_cost: Final = _response_cost_with_agentic_subcalls(response_cost, litellm_logging_obj)
+    prepared_cost: Final = litellm_logging_obj.prepared_cost if litellm_logging_obj is not None else None
+    if effective_response_cost == 0 and prepared_cost is not None and not prepared_cost.price_known:
         return {}
     cost_breakdown: Final = _get_cost_breakdown_from_logging_obj(
-        litellm_logging_obj=litellm_logging_obj, response_cost=response_cost
+        litellm_logging_obj=litellm_logging_obj, response_cost=effective_response_cost
     )
     return {
-        "x-litellm-response-cost": str(response_cost),
+        "x-litellm-response-cost": str(effective_response_cost),
         "x-litellm-response-cost-original": _header_value(cost_breakdown.original_cost),
         "x-litellm-response-cost-discount-amount": _header_value(cost_breakdown.discount_amount),
         "x-litellm-response-cost-margin-amount": _header_value(cost_breakdown.margin_total_amount),
@@ -3841,12 +3960,17 @@ class ProxyBaseLLMRequestProcessing:
         )
 
         # Calculate updated spend for header (include current response_cost)
+        effective_response_cost: Final = _response_cost_with_agentic_subcalls(response_cost, litellm_logging_obj)
         current_spend: Final = user_api_key_dict.spend or 0.0
         updated_spend = current_spend
-        if response_cost is not None:
+        if effective_response_cost is not None:
             try:
                 # Convert response_cost to float if it's a string
-                cost_value: Final = float(response_cost) if isinstance(response_cost, str) else response_cost
+                cost_value: Final = (
+                    float(effective_response_cost)
+                    if isinstance(effective_response_cost, str)
+                    else effective_response_cost
+                )
                 if cost_value > 0:
                     updated_spend = current_spend + cost_value
             except (ValueError, TypeError):

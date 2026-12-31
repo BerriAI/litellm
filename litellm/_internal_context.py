@@ -53,6 +53,10 @@ _request_parent_otel_span: Final[ContextVar[Span | None]] = ContextVar("request_
 
 _service_call_requests: Final[ContextVar[tuple[Context, ...]]] = ContextVar("service_call_requests", default=())
 
+_agentic_subcall_collector: Final[ContextVar[tuple[object, Callable[[object, object, bool | None], None]] | None]] = (
+    ContextVar("_agentic_subcall_collector", default=None)
+)
+
 
 @contextmanager
 def retrying_call(*, retries_itself: bool) -> Generator[None]:
@@ -99,13 +103,43 @@ def billed_separately() -> Generator[None]:
 
 
 @contextmanager
-def post_response_phase() -> Generator[None]:
-    """Work the caller no longer waits for (success callbacks, response-cache writes), including tasks it spawns."""
-    token: Final = _post_response.set(True)
+def collect_agentic_subcall_costs(
+    root_logging_obj: object, recorder: Callable[[object, object, bool | None], None]
+) -> Generator[None]:
+    """Observe separately-billed sub-calls run inside a non-streaming agentic loop so response headers can sum them."""
+    if _agentic_subcall_collector.get() is not None:
+        yield
+        return
+    token: Final = _agentic_subcall_collector.set((root_logging_obj, recorder))
     try:
         yield
     finally:
-        _post_response.reset(token)
+        _restore(_agentic_subcall_collector, token)
+
+
+def record_agentic_subcall_cost(logging_obj: object, result: object, *, cache_hit: bool | None = None) -> None:
+    """Report a completed separately-billed sub-call to the active outer agentic loop collector, if any."""
+    if is_internal_call.get() or in_mirrored_call() or in_post_response_phase():
+        return
+    collector: Final = _agentic_subcall_collector.get()
+    if collector is None:
+        return
+    root_logging_obj, recorder = collector
+    if logging_obj is root_logging_obj:
+        return
+    recorder(logging_obj, result, cache_hit)
+
+
+@contextmanager
+def post_response_phase() -> Generator[None]:
+    """Work the caller no longer waits for (success callbacks, response-cache writes), including tasks it spawns."""
+    token: Final = _post_response.set(True)
+    collector_token: Final = _agentic_subcall_collector.set(None)
+    try:
+        yield
+    finally:
+        _restore(_agentic_subcall_collector, collector_token)
+        _restore(_post_response, token)
 
 
 def in_post_response_phase() -> bool:

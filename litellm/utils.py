@@ -55,7 +55,13 @@ import litellm
 
 # audio_utils.utils is lazy-loaded - only imported when needed for transcription calls
 import litellm.litellm_core_utils.json_validation_rule
-from litellm._internal_context import inside_retrying_call, is_internal_call, is_resent_failure, retrying_call
+from litellm._internal_context import (
+    inside_retrying_call,
+    is_internal_call,
+    is_resent_failure,
+    record_agentic_subcall_cost,
+    retrying_call,
+)
 from litellm._lazy_imports import (
     _get_modified_max_tokens,
     get_message_has_media,
@@ -2095,6 +2101,8 @@ def _schedule_async_success_logging(
     """
     if not logging_obj.claim_async_success_log():
         return
+    if not is_completion_with_fallbacks:
+        record_agentic_subcall_cost(logging_obj, result)
 
     def _enqueue_async_logging() -> None:
         from litellm.responses.streaming_iterator import spawn_logging_task
