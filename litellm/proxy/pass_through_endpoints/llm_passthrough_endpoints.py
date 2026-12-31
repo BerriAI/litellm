@@ -1970,7 +1970,7 @@ def _is_bedrock_count_tokens_deployment(deployment: Mapping[str, object], provid
 
 
 def _routing_refusal_status(error: Exception) -> int:
-    return error_status_code(error, int(proxy_exception_status_code(str(error), "400")))
+    return int(proxy_exception_status_code(str(error), str(error_status_code(error, 400))))
 
 
 def is_bedrock_native_count_tokens_body(request_body: Mapping[str, object]) -> bool:

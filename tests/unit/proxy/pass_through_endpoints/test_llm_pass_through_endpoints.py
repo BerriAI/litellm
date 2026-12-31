@@ -9785,8 +9785,23 @@ class _RaiseOnBedrockCandidates(CustomLogger):
             503,
         ),
         (ProxyException(message="not allowed", type="auth_error", param=None, code=403), 403),
+        (
+            litellm.BadRequestError(
+                message="No deployments available - the callback found none",
+                llm_provider="bedrock",
+                model=_BEDROCK_COUNT_MODEL,
+            ),
+            429,
+        ),
     ),
-    ids=("rate-limit-error", "budget-limiter", "unexpected-error", "service-unavailable", "proxy-exception"),
+    ids=(
+        "rate-limit-error",
+        "budget-limiter",
+        "unexpected-error",
+        "service-unavailable",
+        "proxy-exception",
+        "no-deployments-bad-request",
+    ),
 )
 async def test_bedrock_native_count_tokens_answers_a_routing_callback_refusal_with_its_status(
     monkeypatch: pytest.MonkeyPatch,
@@ -9836,8 +9851,16 @@ async def test_bedrock_native_count_tokens_answers_a_routing_callback_refusal_wi
         ),
         (ProxyException(message="not allowed", type="auth_error", param=None, code=403), 403),
         (RuntimeError("the routing callback failed"), 400),
+        (
+            litellm.BadRequestError(
+                message="No deployments available - the callback found none",
+                llm_provider="bedrock",
+                model=_BEDROCK_COUNT_MODEL,
+            ),
+            429,
+        ),
     ),
-    ids=("service-unavailable", "proxy-exception", "unexpected-error"),
+    ids=("service-unavailable", "proxy-exception", "unexpected-error", "no-deployments-bad-request"),
 )
 async def test_bedrock_native_count_tokens_answers_a_routing_callback_refusal_of_the_routers_own_pick_with_its_status(
     monkeypatch: pytest.MonkeyPatch,
