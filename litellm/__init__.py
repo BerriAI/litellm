@@ -157,6 +157,7 @@ _custom_logger_compatible_callbacks_literal = Literal[
     "clickhouse",
     "pointfive",
     "zerobus",
+    "ocsf",
     "aws_sqs",
     "vector_store_pre_call_hook",
     "dotprompt",

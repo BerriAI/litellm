@@ -1,296 +1,359 @@
-"""Tests for OCSFSecurityEventLogger.
-
-Each test validates behavior directly observable from outside: which OCSF
-class is emitted, which fields appear, and what is excluded.  No test
-inspects internal helper names or implementation structure.
-"""
-
 import json
-from collections.abc import Mapping
-from typing import Any
-from unittest.mock import patch
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Final
 
 import pytest
+from fastapi import HTTPException
 
-from litellm.integrations.ocsf_logger import (
-    OCSFSecurityEventLogger,
-    _OCSF_CLASS_API_ACTIVITY,
-    _OCSF_CLASS_AUTHENTICATION,
-    _OCSF_CLASS_DETECTION_FINDING,
-)
-from litellm.types.utils import PROMPT_CARRYING_GUARDRAIL_FIELDS
+import litellm
+from litellm.integrations.ocsf_logger import OCSFSecurityEventLogger
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy.utils import REJECTED_BEFORE_REQUEST_SETUP, REJECTED_BEFORE_REQUEST_SETUP_KEY
+
+AUTHENTICATION: Final = 3002
+DETECTION_FINDING: Final = 2004
+API_ACTIVITY: Final = 6003
+ROUTE: Final = "/v1/chat/completions"
+KEY_HASH: Final = "a" * 64
+PROMPT_TEXT: Final = "the launch code is swordfish"
+GATE: Final = {REJECTED_BEFORE_REQUEST_SETUP_KEY: REJECTED_BEFORE_REQUEST_SETUP}
+KEY: Final = UserAPIKeyAuth(api_key=KEY_HASH, user_id="alice", team_id="red", request_route=ROUTE)
+CLIENT: Final = {"requester_ip_address": "203.0.113.7", "user_agent": "soc-demo/1.0"}
 
 
-def _make_base_payload(**overrides: object) -> dict[str, Any]:
+def _payload(**fields: object) -> dict[str, object]:
     return {
-        "id": "req-abc123",
-        "trace_id": "trace-xyz",
-        "status": "failure",
-        "metadata": {
-            "user_api_key_hash": "hash-of-key",
-            "user_api_key_request_route": "/v1/chat/completions",
-            "user_api_key_user_id": "user-1",
-            "user_api_key_team_id": "team-a",
-        },
-        "requester_ip_address": "10.0.0.1",
-        "user_agent": "test-agent/1.0",
-        "endTime": 1700000000.0,
-        "error_information": None,
-        "guardrail_information": None,
-        **overrides,  # type: ignore[arg-type]
+        "id": "req-1",
+        "trace_id": "trace-1",
+        "endTime": 1700000000.5,
+        "messages": [{"role": "user", "content": PROMPT_TEXT}],
+        "response": PROMPT_TEXT,
+        **CLIENT,
+        **fields,
     }
 
 
-def _captured_events(logger: OCSFSecurityEventLogger, payload: dict[str, Any]) -> list[dict[str, Any]]:
-    written: list[str] = []
-    with patch("litellm.integrations.ocsf_logger.sys") as mock_sys:
-        mock_sys.stdout.write = lambda s: written.append(s)
-        mock_sys.stdout.flush = lambda: None
-        logger._emit_events_for_payload(payload)  # type: ignore[arg-type]
-    return [json.loads(line) for line in written if line.strip()]
+def _guardrail(status: str = "guardrail_intervened", **fields: object) -> dict[str, object]:
+    return {
+        "guardrail_name": "pii",
+        "guardrail_id": "gd-1",
+        "guardrail_provider": "presidio",
+        "guardrail_status": status,
+        "masked_entity_count": {},
+        **fields,
+    }
 
 
-class TestAuthFailure:
-    def test_emits_authentication_class_for_401(self) -> None:
-        logger = OCSFSecurityEventLogger()
-        payload = _make_base_payload(error_information={"error_code": "401", "error_class": "AuthenticationError"})
-        events = _captured_events(logger, payload)
-        assert len(events) == 1
-        assert events[0]["class_uid"] == _OCSF_CLASS_AUTHENTICATION
-
-    def test_actor_carries_key_hash(self) -> None:
-        logger = OCSFSecurityEventLogger()
-        payload = _make_base_payload(error_information={"error_code": "401"})
-        events = _captured_events(logger, payload)
-        assert events[0]["actor"]["session"]["credential_uid"] == "hash-of-key"
-
-    def test_http_request_carries_route_and_user_agent(self) -> None:
-        logger = OCSFSecurityEventLogger()
-        payload = _make_base_payload(error_information={"error_code": "401"})
-        events = _captured_events(logger, payload)
-        assert events[0]["http_request"]["url"]["path"] == "/v1/chat/completions"
-        assert events[0]["http_request"]["user_agent"] == "test-agent/1.0"
-
-    def test_src_endpoint_carries_ip(self) -> None:
-        logger = OCSFSecurityEventLogger()
-        payload = _make_base_payload(error_information={"error_code": "401"})
-        events = _captured_events(logger, payload)
-        assert events[0]["src_endpoint"]["ip"] == "10.0.0.1"
-
-    def test_metadata_carries_correlation_and_uid(self) -> None:
-        logger = OCSFSecurityEventLogger()
-        payload = _make_base_payload(error_information={"error_code": "401"})
-        events = _captured_events(logger, payload)
-        assert events[0]["metadata"]["uid"] == "req-abc123"
-        assert events[0]["metadata"]["correlation_uid"] == "trace-xyz"
-
-    def test_no_event_emitted_for_success_status(self) -> None:
-        logger = OCSFSecurityEventLogger()
-        payload = _make_base_payload(status="success", error_information={"error_code": "401"})
-        events = _captured_events(logger, payload)
-        assert events == []
-
-    def test_401_does_not_emit_detection_finding(self) -> None:
-        logger = OCSFSecurityEventLogger()
-        payload = _make_base_payload(error_information={"error_code": "401"})
-        events = _captured_events(logger, payload)
-        assert all(e["class_uid"] != _OCSF_CLASS_DETECTION_FINDING for e in events)
+def _bad_key(code: int = 401) -> ProxyException:
+    return ProxyException(message="Invalid key", type="auth_error", param="key", code=code)
 
 
-class TestDetectionFinding:
-    def _guardrail_info(self, status: str = "guardrail_intervened", **extra: object) -> dict[str, Any]:
-        return {
-            "guardrail_name": "pii-filter",
-            "guardrail_id": "gd-001",
-            "guardrail_provider": "presidio",
-            "guardrail_status": status,
-            "risk_score": 8.5,
-            "confidence_score": 0.97,
-            "violation_categories": ["CREDIT_CARD", "SSN"],
-            "masked_entity_count": {"CREDIT_CARD": 1, "SSN": 2},
-            **extra,
-        }
-
-    def test_emits_detection_finding_for_intervened_guardrail(self) -> None:
-        logger = OCSFSecurityEventLogger()
-        payload = _make_base_payload(guardrail_information=[self._guardrail_info("guardrail_intervened")])
-        events = _captured_events(logger, payload)
-        assert len(events) == 1
-        assert events[0]["class_uid"] == _OCSF_CLASS_DETECTION_FINDING
-
-    def test_emits_detection_finding_for_flagged_guardrail(self) -> None:
-        logger = OCSFSecurityEventLogger()
-        payload = _make_base_payload(guardrail_information=[self._guardrail_info("guardrail_flagged")])
-        events = _captured_events(logger, payload)
-        assert len(events) == 1
-        assert events[0]["class_uid"] == _OCSF_CLASS_DETECTION_FINDING
-
-    def test_no_event_for_success_guardrail(self) -> None:
-        logger = OCSFSecurityEventLogger()
-        payload = _make_base_payload(guardrail_information=[self._guardrail_info("success")])
-        events = _captured_events(logger, payload)
-        assert events == []
-
-    def test_one_event_per_flagged_guardrail(self) -> None:
-        logger = OCSFSecurityEventLogger()
-        payload = _make_base_payload(
-            guardrail_information=[
-                self._guardrail_info("guardrail_intervened"),
-                self._guardrail_info("guardrail_flagged"),
-            ]
-        )
-        events = _captured_events(logger, payload)
-        assert len(events) == 2
-        assert all(e["class_uid"] == _OCSF_CLASS_DETECTION_FINDING for e in events)
-
-    def test_finding_carries_guardrail_name_and_id(self) -> None:
-        logger = OCSFSecurityEventLogger()
-        payload = _make_base_payload(guardrail_information=[self._guardrail_info()])
-        events = _captured_events(logger, payload)
-        finding = events[0]["finding"]
-        assert finding["guardrail_name"] == "pii-filter"
-        assert finding["guardrail_id"] == "gd-001"
-
-    def test_finding_carries_risk_score_and_violation_categories(self) -> None:
-        logger = OCSFSecurityEventLogger()
-        payload = _make_base_payload(guardrail_information=[self._guardrail_info()])
-        events = _captured_events(logger, payload)
-        finding = events[0]["finding"]
-        assert finding["risk_score"] == 8.5
-        assert "CREDIT_CARD" in finding["violation_categories"]
-
-    def test_prompt_carrying_fields_are_excluded_from_finding(self) -> None:
-        """guardrail_request, guardrail_response, match_details, classification must not appear."""
-        logger = OCSFSecurityEventLogger()
-        info = self._guardrail_info()
-        for field in PROMPT_CARRYING_GUARDRAIL_FIELDS:
-            info[field] = "sensitive prompt content"  # type: ignore[literal-required]
-        payload = _make_base_payload(guardrail_information=[info])
-        events = _captured_events(logger, payload)
-        finding = events[0].get("finding", {})
-        for field in PROMPT_CARRYING_GUARDRAIL_FIELDS:
-            assert field not in finding, f"prompt-carrying field {field!r} must not appear in OCSF output"
-
-    def test_mixed_guardrail_list_only_emits_flagged_ones(self) -> None:
-        logger = OCSFSecurityEventLogger()
-        payload = _make_base_payload(
-            guardrail_information=[
-                self._guardrail_info("success"),
-                self._guardrail_info("guardrail_intervened"),
-                self._guardrail_info("not_run"),
-            ]
-        )
-        events = _captured_events(logger, payload)
-        assert len(events) == 1
-
-    def test_no_messages_or_response_text_in_output(self) -> None:
-        """The emitted JSON must not echo back any prompt or response text."""
-        logger = OCSFSecurityEventLogger()
-        payload = _make_base_payload(
-            messages=[{"role": "user", "content": "top secret prompt"}],
-            response="top secret response",
-            guardrail_information=[self._guardrail_info()],
-        )
-        events = _captured_events(logger, payload)
-        raw = json.dumps(events[0])
-        assert "top secret" not in raw
+async def _failed(
+    exception: Exception,
+    payload: Mapping[str, object] | None = None,
+    key: UserAPIKeyAuth = KEY,
+    **request_data: object,
+) -> tuple[dict[str, object], ...]:
+    written: Final[list[str]] = []
+    metadata: Final = CLIENT if payload is None or request_data else {"requester_ip_address": "198.51.100.1"}
+    data: Final = {"metadata": metadata, **request_data}
+    await OCSFSecurityEventLogger(sink=written.append).async_post_call_failure_hook(
+        request_data=data if payload is None else {**data, "standard_logging_object": payload},
+        original_exception=exception,
+        user_api_key_dict=key,
+    )
+    return tuple(json.loads(line) for line in "".join(written).splitlines())
 
 
-class TestAPIActivity:
-    def test_emits_api_activity_for_429(self) -> None:
-        logger = OCSFSecurityEventLogger()
-        payload = _make_base_payload(
+async def _succeeded(*guardrails: dict[str, object]) -> tuple[dict[str, object], ...]:
+    written: Final[list[str]] = []
+    payload: Final = _payload(
+        guardrail_information=list(guardrails),
+        metadata={
+            "user_api_key_hash": KEY_HASH,
+            "user_api_key_user_id": "alice",
+            "user_api_key_team_id": "red",
+            "user_api_key_request_route": ROUTE,
+        },
+    )
+    await OCSFSecurityEventLogger(sink=written.append).async_log_success_event(
+        {"standard_logging_object": payload}, None, None, None
+    )
+    return tuple(json.loads(line) for line in "".join(written).splitlines())
+
+
+def _ocsf_core(event: Mapping[str, object], class_uid: int, category_uid: int) -> None:
+    assert event["class_uid"] == class_uid
+    assert event["category_uid"] == category_uid
+    assert event["activity_id"] == 1
+    assert event["type_uid"] == class_uid * 100 + 1
+    assert event["severity_id"] in (2, 3)
+    assert event["metadata"]["version"] == "1.5.0"
+    assert event["metadata"]["product"]["vendor_name"] == "LiteLLM"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "payload", "marker"),
+    [(ROUTE, _payload(), GATE), ("/key/generate", None, {})],
+    ids=["inference_route", "admin_route_without_payload"],
+)
+async def test_rejected_key_is_one_authentication_failure_naming_the_caller(
+    route: str, payload: dict[str, object] | None, marker: dict[str, object]
+) -> None:
+    (event,) = await _failed(_bad_key(), payload, KEY.model_copy(update={"request_route": route}), **marker)
+
+    _ocsf_core(event, AUTHENTICATION, 3)
+    assert (event["status_id"], event["status_code"]) == (2, "401")
+    assert event["src_endpoint"] == {"ip": "203.0.113.7"}
+    assert event["http_request"] == {"url": {"path": route}, "user_agent": "soc-demo/1.0"}
+    assert event["actor"]["session"] == {"credential_uid": KEY_HASH}
+    assert event["user"] == {"uid": "alice", "groups": [{"uid": "red"}]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rejected_key", ["hunter2-not-sk-shaped", "A" * 64, "a" * 63])
+async def test_rejected_key_in_clear_text_is_never_written(rejected_key: str) -> None:
+    events: Final = await _failed(_bad_key(), key=UserAPIKeyAuth(api_key=rejected_key, request_route=ROUTE), **GATE)
+
+    assert rejected_key not in json.dumps(events)
+    assert len(events[0]["actor"]["session"]["credential_uid"]) == 64
+
+
+@pytest.mark.asyncio
+async def test_same_rejected_key_correlates_and_different_keys_do_not() -> None:
+    uids: Final = [
+        (await _failed(_bad_key(), key=UserAPIKeyAuth(api_key=key)))[0]["actor"]["session"]["credential_uid"]
+        for key in ("guess-1", "guess-1", "guess-2")
+    ]
+    assert uids[0] == uids[1] != uids[2]
+
+
+@pytest.mark.asyncio
+async def test_request_without_any_key_still_names_a_user_and_actor() -> None:
+    (event,) = await _failed(_bad_key(), key=UserAPIKeyAuth())
+
+    assert event["user"] == {"name": "unknown"}
+    assert event["actor"] == {"user": {"name": "unknown"}}
+
+
+@pytest.mark.asyncio
+async def test_bare_exception_from_custom_auth_is_an_authentication_failure_only_at_the_gate() -> None:
+    assert [event["class_uid"] for event in await _failed(Exception("no"), **GATE)] == [AUTHENTICATION]
+    assert await _failed(Exception("no"), **{REJECTED_BEFORE_REQUEST_SETUP_KEY: True}) == ()
+    assert await _failed(ValueError("bad body"), **GATE) == ()
+
+
+@pytest.mark.asyncio
+async def test_401_relayed_from_a_pass_through_upstream_is_not_a_rejected_key() -> None:
+    assert await _failed(HTTPException(status_code=401, detail="upstream said no")) == ()
+
+
+@pytest.mark.asyncio
+async def test_client_cannot_spoof_its_address() -> None:
+    (event,) = await _failed(
+        _bad_key(), metadata={"requester_ip_address": "198.51.100.1"}, litellm_metadata=CLIENT, **GATE
+    )
+    assert event["src_endpoint"] == {"ip": "203.0.113.7"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exception", "error"),
+    [
+        (
+            litellm.AuthenticationError(message="bad upstream key", llm_provider="openai", model="m"),
+            {"error_code": "401", "llm_provider": "openai"},
+        ),
+        (
+            litellm.RateLimitError(message="slow down", llm_provider="openai", model="m"),
+            {"error_code": "429", "llm_provider": "openai", "error_rate_limit_category": "vendor_rate_limit"},
+        ),
+        (
+            litellm.BadRequestError(message="invalid", llm_provider="openai", model="m"),
+            {"error_code": "422", "llm_provider": "openai"},
+        ),
+        (HTTPException(status_code=403), {"error_code": "403"}),
+    ],
+    ids=["provider_401", "provider_429", "provider_422", "proxy_403"],
+)
+async def test_provider_errors_are_not_security_events(exception: Exception, error: dict[str, object]) -> None:
+    assert await _failed(exception, _payload(error_information=error)) == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("category", ["litellm_rate_limit", "litellm_batch_rate_limit"])
+@pytest.mark.parametrize("status_code", ["422", "429", "402"])
+async def test_litellm_denial_is_api_activity_whatever_status_the_operator_configured(
+    category: str, status_code: str
+) -> None:
+    (event,) = await _failed(
+        litellm.BudgetExceededError(current_cost=2, max_budget=1),
+        _payload(
             error_information={
-                "error_code": "429",
-                "error_rate_limit_type": "tokens",
-                "error_rate_limit_category": "vendor_rate_limit",
-            }
-        )
-        events = _captured_events(logger, payload)
-        assert len(events) == 1
-        assert events[0]["class_uid"] == _OCSF_CLASS_API_ACTIVITY
-
-    def test_emits_api_activity_for_422(self) -> None:
-        logger = OCSFSecurityEventLogger()
-        payload = _make_base_payload(
-            error_information={
-                "error_code": "422",
+                "error_code": status_code,
+                "llm_provider": "openai",
+                "error_rate_limit_category": category,
+                "error_rate_limit_type": "budget",
                 "error_budget_entity_type": "team",
-                "error_budget_entity_id": "team-a",
+                "error_budget_entity_id": "red",
             }
-        )
-        events = _captured_events(logger, payload)
-        assert len(events) == 1
-        assert events[0]["class_uid"] == _OCSF_CLASS_API_ACTIVITY
+        ),
+    )
 
-    def test_rate_limit_fields_propagated(self) -> None:
-        logger = OCSFSecurityEventLogger()
-        payload = _make_base_payload(
-            error_information={
-                "error_code": "429",
-                "error_rate_limit_type": "requests",
-                "error_rate_limit_category": "litellm_rate_limit",
-            }
-        )
-        events = _captured_events(logger, payload)
-        assert events[0]["rate_limit_type"] == "requests"
-        assert events[0]["rate_limit_category"] == "litellm_rate_limit"
-
-    def test_budget_fields_propagated(self) -> None:
-        logger = OCSFSecurityEventLogger()
-        payload = _make_base_payload(
-            error_information={
-                "error_code": "422",
-                "error_budget_entity_type": "user",
-                "error_budget_entity_id": "user-99",
-            }
-        )
-        events = _captured_events(logger, payload)
-        assert events[0]["budget_entity_type"] == "user"
-        assert events[0]["budget_entity_id"] == "user-99"
-
-    def test_no_event_for_500_error(self) -> None:
-        logger = OCSFSecurityEventLogger()
-        payload = _make_base_payload(error_information={"error_code": "500"})
-        events = _captured_events(logger, payload)
-        assert events == []
+    _ocsf_core(event, API_ACTIVITY, 6)
+    assert (event["status_id"], event["status_code"], event["action_id"]) == (2, status_code, 2)
+    assert event["api"]["operation"] == ROUTE
+    assert event["src_endpoint"] == {"ip": "203.0.113.7"}
+    assert event["metadata"]["profiles"] == ["security_control"]
+    assert event["unmapped"]["litellm"] == {
+        "rate_limit_category": category,
+        "rate_limit_type": "budget",
+        "budget_entity_type": "team",
+        "budget_entity_id": "red",
+    }
 
 
-class TestFileOutput:
-    def test_writes_to_file_when_configured(self, tmp_path: Any) -> None:
-        log_file = str(tmp_path / "ocsf.jsonl")
-        logger = OCSFSecurityEventLogger()
-        logger._log_file = log_file  # type: ignore[misc]  # override Final for test injection
-        payload = _make_base_payload(error_information={"error_code": "401"})
-        logger._emit_events_for_payload(payload)  # type: ignore[arg-type]
-        with open(log_file, encoding="utf-8") as fh:
-            lines = [l for l in fh.readlines() if l.strip()]
-        assert len(lines) == 1
-        event = json.loads(lines[0])
-        assert event["class_uid"] == _OCSF_CLASS_AUTHENTICATION
+@pytest.mark.asyncio
+async def test_guardrail_block_is_a_denied_finding_without_prompt_text() -> None:
+    quoting: Final = {
+        field: PROMPT_TEXT for field in ("guardrail_request", "guardrail_response", "match_details", "classification")
+    }
+    (event,) = await _failed(
+        HTTPException(status_code=400, detail=PROMPT_TEXT),
+        _payload(
+            error_information={"error_code": "400", "error_message": PROMPT_TEXT},
+            guardrail_information=[
+                _guardrail(confidence_score=0.97, risk_score=8.5, violation_categories=["SSN"], **quoting)
+            ],
+        ),
+    )
+
+    _ocsf_core(event, DETECTION_FINDING, 2)
+    assert (event["action_id"], event["action"], event["severity_id"]) == (2, "Denied", 3)
+    assert event["confidence_score"] == 97
+    assert event["unmapped"]["litellm"]["risk_score"] == 8.5
+    assert event["finding_info"]["types"] == ["SSN"]
+    assert event["finding_info"]["analytic"]["uid"] == "gd-1"
+    assert event["evidences"][0]["actor"]["user"]["uid"] == "alice"
+    assert event["evidences"][0]["src_endpoint"] == {"ip": "203.0.113.7"}
+    assert PROMPT_TEXT not in json.dumps(event)
 
 
-class TestAsyncLogFailureEvent:
-    @pytest.mark.asyncio
-    async def test_async_hook_emits_event(self) -> None:
-        logger = OCSFSecurityEventLogger()
-        payload = _make_base_payload(error_information={"error_code": "401"})
-        kwargs: dict[str, Any] = {"standard_logging_object": payload}
-        written: list[str] = []
-        with patch("litellm.integrations.ocsf_logger.sys") as mock_sys:
-            mock_sys.stdout.write = lambda s: written.append(s)
-            mock_sys.stdout.flush = lambda: None
-            await logger.async_log_failure_event(kwargs, None, None, None)
-        events = [json.loads(line) for line in written if line.strip()]
-        assert len(events) == 1
-        assert events[0]["class_uid"] == _OCSF_CLASS_AUTHENTICATION
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guardrail", "action"),
+    [
+        (_guardrail("success", masked_entity_count={"SSN": 1}), (4, "Modified")),
+        (_guardrail("guardrail_intervened"), (4, "Modified")),
+        (_guardrail("guardrail_flagged"), (3, "Observed")),
+    ],
+    ids=["masked_but_reported_as_success", "intervened", "flagged"],
+)
+async def test_request_that_succeeds_after_a_guardrail_acted_is_reported(
+    guardrail: dict[str, object], action: tuple[int, str]
+) -> None:
+    (event,) = await _succeeded(guardrail)
 
-    @pytest.mark.asyncio
-    async def test_async_hook_ignores_missing_standard_logging_object(self) -> None:
-        logger = OCSFSecurityEventLogger()
-        written: list[str] = []
-        with patch("litellm.integrations.ocsf_logger.sys") as mock_sys:
-            mock_sys.stdout.write = lambda s: written.append(s)
-            mock_sys.stdout.flush = lambda: None
-            await logger.async_log_failure_event({}, None, None, None)
-        assert written == []
+    _ocsf_core(event, DETECTION_FINDING, 2)
+    assert (event["action_id"], event["action"]) == action
+    assert event["evidences"][0]["actor"] == {
+        "user": {"uid": "alice", "groups": [{"uid": "red"}]},
+        "session": {"credential_uid": KEY_HASH},
+    }
+
+
+@pytest.mark.asyncio
+async def test_guardrails_that_found_nothing_are_silent_and_the_rest_get_their_own_finding() -> None:
+    events: Final = await _succeeded(
+        _guardrail("success"),
+        _guardrail("success", masked_entity_count={"SSN": 0}),
+        _guardrail("not_run"),
+        _guardrail("guardrail_failed_to_respond"),
+        _guardrail("guardrail_flagged"),
+        _guardrail("guardrail_flagged"),
+    )
+
+    assert len({event["finding_info"]["uid"] for event in events}) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "classes_and_actions"),
+    [
+        ({"error_code": "500", "llm_provider": "openai"}, [(DETECTION_FINDING, 4)]),
+        (
+            {"error_code": "429", "error_rate_limit_category": "litellm_rate_limit"},
+            [(API_ACTIVITY, 2), (DETECTION_FINDING, 4)],
+        ),
+    ],
+    ids=["provider_failed", "rate_limited"],
+)
+async def test_guardrail_that_changed_a_request_which_failed_for_another_reason_did_not_deny_it(
+    error: dict[str, object], classes_and_actions: list[tuple[int, int]]
+) -> None:
+    events: Final = await _failed(
+        RuntimeError("failed"), _payload(error_information=error, guardrail_information=[_guardrail()])
+    )
+    assert [(event["class_uid"], event["action_id"]) for event in events] == classes_and_actions
+
+
+@pytest.mark.asyncio
+async def test_malformed_fields_do_not_hide_the_event() -> None:
+    (event,) = await _failed(
+        _bad_key(),
+        _payload(trace_id={"not": "text"}, endTime="soon", guardrail_information="none", error_information=[1]),
+        **GATE,
+    )
+
+    assert event["class_uid"] == AUTHENTICATION
+    assert "correlation_uid" not in event["metadata"]
+    assert event["metadata"]["uid"] == "req-1"
+
+
+@pytest.mark.asyncio
+async def test_event_time_is_the_request_end_in_milliseconds() -> None:
+    (event,) = await _failed(_bad_key(), _payload(), **GATE)
+    assert event["time"] == 1700000000500
+
+
+@pytest.fixture
+def ocsf_callback(monkeypatch: pytest.MonkeyPatch) -> Callable[[], object]:
+    from litellm.litellm_core_utils import litellm_logging
+
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    return lambda: litellm_logging._init_custom_logger_compatible_class("ocsf", None, None)
+
+
+@pytest.mark.asyncio
+async def test_ocsf_callback_name_appends_one_json_line_per_event_to_the_configured_file(
+    ocsf_callback: Callable[[], object], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    log_file: Final = tmp_path / "ocsf.jsonl"
+    monkeypatch.setenv("LITELLM_OCSF_LOG_FILE", str(log_file))
+    logger: Final = ocsf_callback()
+    assert isinstance(logger, OCSFSecurityEventLogger)
+    assert ocsf_callback() is logger
+
+    for _ in range(2):
+        await logger.async_post_call_failure_hook({"metadata": CLIENT, **GATE}, _bad_key(), KEY)
+
+    lines: Final = log_file.read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["class_uid"] for line in lines] == [AUTHENTICATION, AUTHENTICATION]
+
+
+@pytest.mark.asyncio
+async def test_events_go_to_stdout_without_a_configured_file(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("LITELLM_OCSF_LOG_FILE", raising=False)
+    await OCSFSecurityEventLogger().async_post_call_failure_hook({"metadata": CLIENT, **GATE}, _bad_key(), KEY)
+    assert json.loads(capsys.readouterr().out)["class_uid"] == AUTHENTICATION
+
+
+@pytest.mark.asyncio
+async def test_unwritable_log_file_does_not_break_the_request(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("LITELLM_OCSF_LOG_FILE", str(tmp_path / "missing" / "ocsf.jsonl"))
+    logger: Final = OCSFSecurityEventLogger()
+    assert await logger.async_post_call_failure_hook({"metadata": CLIENT, **GATE}, _bad_key(), KEY) is None

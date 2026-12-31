@@ -40,6 +40,7 @@ from litellm.integrations.literal_ai import LiteralAILogger
 from litellm.integrations.mavvrik_focus.mavvrik_focus_logger import MavvrikFocusLogger
 from litellm.integrations.mlflow import MlflowLogger
 from litellm.integrations.newrelic import NewRelicLogger
+from litellm.integrations.ocsf_logger import OCSFSecurityEventLogger
 from litellm.integrations.openmeter import OpenMeterLogger
 from litellm.integrations.opentelemetry import OpenTelemetry
 from litellm.integrations.opik.opik import OpikLogger
@@ -108,6 +109,7 @@ class CustomLoggerRegistry:
         "s3_v2": S3Logger,
         "pointfive": PointFiveLogger,
         "zerobus": ZerobusLogger,
+        "ocsf": OCSFSecurityEventLogger,
         "aws_sqs": SQSLogger,
         "dynamic_rate_limiter": PROXY_DynamicRateLimitHandler,
         "dynamic_rate_limiter_v3": PROXY_DynamicRateLimitHandlerV3,
