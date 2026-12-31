@@ -158,6 +158,18 @@ def _key_shown_in_email(key: str) -> str:
     return key
 
 
+def _masked_deployment_id(litellm_params: object, api_base: str | None) -> str | None:
+    if api_base is None or "://*****@" not in api_base:
+        return None
+    request_params: Final = as_str_mapping(litellm_params) or {}
+    request_metadata: Final = as_str_mapping(request_params.get("metadata")) or as_str_mapping(
+        request_params.get("litellm_metadata")
+    )
+    model_info: Final = as_str_mapping(request_metadata.get("model_info")) if request_metadata else None
+    deployment_id: Final = model_info.get("id") if model_info else None
+    return deployment_id if isinstance(deployment_id, str) else None
+
+
 def _proxy_llm_router() -> Router | None:
     from litellm.proxy.proxy_server import llm_router
 
@@ -345,21 +357,6 @@ class SlackAlerting(CustomBatchLogger):
         # return list of all values AlertType enum
         return list(AlertType)
 
-    def _configured_api_base(self, litellm_params: object) -> str | None:
-        request_params: Final = as_str_mapping(litellm_params) or {}
-        request_metadata: Final = as_str_mapping(request_params.get("metadata")) or as_str_mapping(
-            request_params.get("litellm_metadata")
-        )
-        model_info: Final = as_str_mapping(request_metadata.get("model_info")) if request_metadata else None
-        deployment_id: Final = model_info.get("id") if model_info else None
-        if self.llm_router is None or not isinstance(deployment_id, str):
-            return None
-        deployment: Final = self.llm_router.registry().deployment(deployment_id)
-        if deployment is None:
-            return None
-        base_url: Final = (as_str_mapping(deployment.litellm_params.model_extra) or {}).get("base_url")
-        return deployment.litellm_params.api_base or (base_url if isinstance(base_url, str) else None)
-
     def _response_taking_too_long_callback_helper(
         self,
         kwargs: Mapping[str, object],  # kwargs to completion
@@ -373,7 +370,7 @@ class SlackAlerting(CustomBatchLogger):
             litellm_params: Final = kwargs.get("litellm_params", {})
             model: Final = str(kwargs.get("model") or "")
             api_base: Final = litellm.get_api_base(model=model, optional_params=litellm_params)
-            digest_api_base: Final = self._configured_api_base(litellm_params) or api_base
+            digest_group: Final = _masked_deployment_id(litellm_params, api_base)
             messages = kwargs.get("messages", None)
             # if messages does not exist fallback to "input"
             if messages is None:
@@ -382,7 +379,7 @@ class SlackAlerting(CustomBatchLogger):
             # only use first 100 chars for alerting
             _messages: Final = str(messages)[:100]
 
-            return time_difference_float, model, api_base, digest_api_base, _messages
+            return time_difference_float, model, api_base, digest_group, _messages
         except Exception as e:
             raise e
 
@@ -432,7 +429,7 @@ class SlackAlerting(CustomBatchLogger):
             time_difference_float,
             model,
             api_base,
-            digest_api_base,
+            digest_group,
             messages,
         ) = self._response_taking_too_long_callback_helper(
             kwargs=kwargs,
@@ -462,7 +459,8 @@ class SlackAlerting(CustomBatchLogger):
                 alert_type=AlertType.llm_too_slow,
                 alerting_metadata=alerting_metadata,
                 request_model=model,
-                api_base=digest_api_base,
+                api_base=api_base,
+                digest_group=digest_group,
             )
 
     async def async_update_daily_reports(self, deployment_metrics: DeploymentMetrics) -> int:
@@ -1746,6 +1744,7 @@ Model Info:
         request_model: str | None = None,
         api_base: str | None = None,
         include_budget_email: bool = True,
+        digest_group: str | None = None,
         **kwargs: object,
     ) -> None:
         if self.alerting is None:
@@ -1772,7 +1771,9 @@ Model Info:
         if MS_TEAMS_ALERTING_DESTINATION in self.alerting:
             self._enqueue_ms_teams_alert(formatted_message=formatted, alert_type=alert_type)
         if "slack" in self.alerting:
-            await self._enqueue_slack_alert(formatted, message, level, alert_type, request_model, api_base)
+            await self._enqueue_slack_alert(
+                formatted, message, level, alert_type, request_model, api_base, digest_group
+            )
         if len(self.log_queue) >= self.batch_size:
             await self.flush_queue()
 
@@ -1815,6 +1816,7 @@ Model Info:
         alert_type: AlertType | AgentChangeAlertType,
         request_model: str | None,
         api_base: str | None,
+        digest_group: str | None = None,
     ) -> None:
         from datetime import datetime
 
@@ -1829,7 +1831,7 @@ Model Info:
         _atc: Final = self.alert_type_config.get(alert_type_name_str)
         if _atc is not None and _atc.digest:
             digest_api_base: Final = mask_api_base_credentials(api_base or "")
-            digest_key: Final = f"{alert_type_name_str}:{request_model or ''}:{api_base or ''}"
+            digest_key: Final = f"{alert_type_name_str}:{request_model or ''}:{api_base or ''}:{digest_group or ''}"
             async with self.digest_lock:
                 now: Final = datetime.now()
                 if digest_key in self.digest_buckets:

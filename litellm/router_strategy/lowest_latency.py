@@ -49,6 +49,11 @@ class RoutingArgs(LiteLLMPydanticObjectBase):
     ttft_percentile: float | None = Field(default=None, gt=0, le=1)
 
 
+def _latency_label(api_base: str, deployment_id: object) -> str:
+    masked: Final = mask_api_base_credentials(api_base)
+    return masked if masked == api_base else f"{masked} ({deployment_id})"
+
+
 def _average_latency(samples: Sequence[float]) -> float:
     if not samples:
         return 0.0
@@ -868,11 +873,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
             # this helps a user to debug why the router picked a specfic deployment      #
             _deployment_api_base = _deployment.get("litellm_params", {}).get("api_base", "")
             if isinstance(_deployment_api_base, str):
-                _latency_per_deployment[
-                    mask_api_base_credentials(_deployment_api_base)
-                    if mask_api_base_credentials(_deployment_api_base) == _deployment_api_base
-                    else f"{mask_api_base_credentials(_deployment_api_base)} ({item})"
-                ] = selected_latency
+                _latency_per_deployment[_latency_label(_deployment_api_base, item)] = selected_latency
             # -------------- #
             # End of Debugging Logic
             # -------------- #
