@@ -13,6 +13,7 @@ import threading
 import traceback
 import uuid
 from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
@@ -45,6 +46,7 @@ from starlette.types import Message
 import litellm
 from litellm import Router
 from litellm._logging import JsonFormatter, verbose_logger, verbose_proxy_logger
+from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
 from litellm.litellm_core_utils.get_model_cost_map import (
     GetModelCostMap,
     ModelCostMapReloaded,
@@ -74,6 +76,7 @@ from litellm.llms.bedrock.count_tokens.kimi_k3 import (
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.gemini.count_tokens import handler as gemini_count_tokens_handler
 from litellm.llms.mistral.count_tokens import handler as mistral_count_tokens_http
+from litellm.llms.mistral.count_tokens.token_counter import MistralTokenCounter
 from litellm.llms.openai.responses.count_tokens import handler as openai_count_tokens_http
 from litellm.llms.vertex_ai.vertex_ai_partner_models.count_tokens.handler import VertexAIPartnerModelsTokenCounter
 from litellm.proxy._types import LitellmUserRoles, ProxyException, TokenCountRequest, UserAPIKeyAuth
@@ -83,16 +86,24 @@ from litellm.proxy.anthropic_endpoints.endpoints import (
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.common_utils.token_count_capability_drops import DroppingCompletionTarget, pdf_free_messages
 from litellm.proxy.common_utils.token_count_settings import (
+    ALL_THINKING_SWITCHES,
+    CUSTOM_TOKENIZER_LOAD_MAX_RUNNING,
+    CUSTOM_TOKENIZER_RETRY_SECONDS,
+    DEFAULT_RESPONSES_THINKING_SWITCHES,
     ProviderCountFailure,
+    ThinkingFraming,
     TokenCountModel,
     TokenCountSettings,
     cost_map_entry,
     resolve_token_count_settings,
 )
+from litellm.proxy.common_utils.token_count_thinking import ChatCount, CountedDeployment
 from litellm.proxy.google_endpoints.endpoints import _google_count_tokens_request
 from litellm.proxy.proxy_server import (
+    _counter_with_sent_effort,
     _estimate_or_provider_error,
     _provider_token_count,
+    _thinks_when_counted,
     _try_provider_token_count,
     count_request_tokens,
     token_counter,
@@ -2242,6 +2253,26 @@ async def test_xai_deployment_counts_the_rendered_prompt_with_xai_plus_its_cost_
     assert route.calls.last.request.headers["Authorization"] == "Bearer xai-deployment-key"
 
 
+@pytest.mark.parametrize(("thinks_by_default", "framing"), [(True, 30), (False, 10)], ids=["thinking", "not_thinking"])
+@pytest.mark.asyncio
+async def test_an_xai_count_adds_the_framing_for_the_thinking_state_the_request_leaves_the_host_in(
+    monkeypatch: pytest.MonkeyPatch, thinks_by_default: bool, framing: int
+) -> None:
+    deployment: Final = {
+        "model_name": "grok",
+        "litellm_params": {"model": "xai/grok-4.7", "api_key": "k"},
+        "model_info": {
+            "token_count_non_thinking_framing": 10,
+            "token_count_thinking_framing": 30,
+            "token_count_thinking_on_by_default": thinks_by_default,
+        },
+    }
+
+    response, _ = await _count_with_xai_mocked(monkeypatch, deployment, token_ids=7)
+
+    assert response == {"input_tokens": 7 + REPLY_PRIMER_TOKENS + framing, "litellm_count_source": "provider"}
+
+
 @pytest.mark.parametrize(
     "count_model",
     [
@@ -2535,6 +2566,56 @@ async def test_an_xai_count_adds_the_framing_of_its_request_kind(
 
     assert (response.total_tokens, response.count_source) == (11 + REPLY_PRIMER_TOKENS + framing, "provider")
 
+
+
+@pytest.mark.asyncio
+async def test_an_xai_count_adds_the_turn_framing_for_each_later_user_turn_and_each_tool_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "grok",
+                    "litellm_params": {"model": "xai/grok-4.7", "api_key": "xai-deployment-key"},
+                    "model_info": {
+                        "token_count_framing": 7,
+                        "token_count_user_turn_framing": 5,
+                        "token_count_tool_call_framing": 9,
+                    },
+                }
+            ]
+        ),
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    conversation: Final = [
+        {"role": "user", "content": "Weather in Paris and Rome?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "call_0", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}},
+                {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_0", "content": "18C"},
+        {"role": "tool", "tool_call_id": "call_1", "content": "19C"},
+        {"role": "assistant", "content": None, "function_call": {"name": "get_weather", "arguments": "{}"}},
+        {"role": "function", "name": "get_weather", "content": "20C"},
+        {"role": "assistant", "content": "18C in Paris, 19C in Rome and 20C in Oslo."},
+        {"role": "user", "content": "And tomorrow?"},
+    ]
+    with respx.mock:
+        respx.post("https://api.x.ai/v1/tokenize-text").mock(return_value=_xai_token_ids(11))
+        response: Final = await count_request_tokens(
+            request=TokenCountRequest(model="grok", messages=conversation), call_endpoint=True
+        )
+
+    assert (response.total_tokens, response.count_source) == (11 + REPLY_PRIMER_TOKENS + 7 + 5 + 3 * 9, "provider")
 
 
 def test_responses_input_tokens_sends_a_json_schema_text_format_to_xai_with_the_prompt(
@@ -3874,6 +3955,11 @@ async def test_framed_deployment_whose_custom_tokenizer_cannot_load_answers_the_
         litellm.proxy.proxy_server, "_get_provider_token_counter", lambda deployment, model: (counter, model, "bedrock")
     )
 
+    def hub_unreachable(identifier: str, revision: str = "main", token: str | None = None) -> NoReturn:
+        raise OSError("hub unreachable")
+
+    monkeypatch.setattr(litellm.utils.tokenizer_dispatch, "from_pretrained", hub_unreachable)
+
     with pytest.raises(ProxyException) as raised:
         await count_request_tokens(
             request=TokenCountRequest(model="kimi", messages=[{"role": "user", "content": "What is new?"}]),
@@ -4162,6 +4248,32 @@ async def test_framed_count_answers_the_provider_error_when_the_tokenizer_panics
     assert await _count_status() == "400"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("custom_tokenizer", [42, {"revision": "main"}], ids=["number", "mapping without identifier"])
+async def test_framed_count_with_an_invalid_custom_tokenizer_answers_the_provider_error(
+    monkeypatch: pytest.MonkeyPatch, custom_tokenizer: object
+) -> None:
+    counter: Final = _ScriptedCounter({"us.moonshotai.kimi-k3": _provider_reply("kimi", status_code=400)})
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "kimi",
+                    "litellm_params": {"model": "bedrock/us.moonshotai.kimi-k3"},
+                    "model_info": {"custom_tokenizer": custom_tokenizer},
+                }
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "_get_provider_token_counter", lambda deployment, model: (counter, model, "bedrock")
+    )
+
+    assert await _count_status() == "400"
+
+
 def _framed_kimi(monkeypatch: pytest.MonkeyPatch) -> None:
     counter: Final = _ScriptedCounter({"us.moonshotai.kimi-k3": _provider_reply("kimi", status_code=400)})
     monkeypatch.setattr(
@@ -4172,29 +4284,6 @@ def _framed_kimi(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         litellm.proxy.proxy_server, "_get_provider_token_counter", lambda deployment, model: (counter, model, "bedrock")
     )
-
-
-@pytest.mark.asyncio
-async def test_local_count_loads_the_tokenizer_again_after_a_failed_load(monkeypatch: pytest.MonkeyPatch):
-    _framed_kimi_with_custom_tokenizer(monkeypatch, "lit-tests/local-route-tokenizer")
-    real_select_tokenizer: Final = litellm.utils.select_tokenizer
-    downloads: Final[list[str]] = []
-
-    def hub_down_once(model: str, custom_tokenizer: object = None):
-        downloads.append(model)
-        if len(downloads) == 1:
-            raise OSError("hub unreachable")
-        return real_select_tokenizer(model="gpt-5.4-mini")
-
-    monkeypatch.setattr(litellm.utils, "select_tokenizer", hub_down_once)
-    monkeypatch.setattr(litellm.proxy.proxy_server, "TOKENIZER_LOAD_REUSE_SECONDS", 1e9)
-    request: Final = TokenCountRequest(model="kimi", messages=[{"role": "user", "content": "What is new?"}])
-
-    with pytest.raises(OSError, match="hub unreachable"):
-        await count_request_tokens(request=request)
-    retried: Final = await count_request_tokens(request=request)
-
-    assert retried.count_source == "local_estimate" and retried.total_tokens > 0
 
 
 @pytest.mark.asyncio
@@ -4540,6 +4629,8 @@ _DEPLOYMENT_TOOLS: Final = (
 _WEATHER_SYSTEM: Final = "You are a helpful assistant that answers weather questions briefly."
 _AZURE_GROK_4_1: Final = "azure_ai/grok-4-1-fast-reasoning"
 _FIREWORKS_DEEPSEEK_V4_1: Final = "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash"
+_BASETEN_DEEPSEEK_V4_1: Final = "baseten/deepseek-ai/DeepSeek-V4.1-Flash"
+_TOGETHER_DEEPSEEK_V4_1: Final = "together_ai/deepseek-ai/DeepSeek-V4.1-Flash"
 _XAI_GROK_4_3: Final = "xai/grok-4.3"
 _AZURE_GROK_4_1_NON_REASONING: Final = "azure_ai/grok-4-1-fast-non-reasoning"
 _AZURE_GROK_4_3: Final = "azure_ai/grok-4.3"
@@ -4589,9 +4680,11 @@ def checked_in_cost_map() -> None:
 # xAI grok-4.3 on 2026-10-29, usage.prompt_tokens that POST /v1/chat/completions billed through DeepSeek's API on
 # 2026-10-30, and usage.input_tokens that POST /v1/messages billed through xAI grok-4.3-latest, Kyma grok-4.3, Azure AI
 # Foundry grok-4-1-fast-non-reasoning and grok-4.3, Vertex AI xai/grok-4.3 and Bedrock Mantle xai.grok-4.3 on 2026-11-17,
-# except the request with no tools through Azure AI Foundry grok-4.3, billed on 2026-11-21, and the same sum plus
-# cache_creation_input_tokens that POST /v1/messages billed through Bedrock us.xai.grok-4.6, moonshotai.kimi-k2.5 and
-# us.deepseek.r1-v1:0 on 2026-12-08
+# except the request with no tools through Azure AI Foundry grok-4.3, billed on 2026-11-21, usage.prompt_tokens that
+# POST /v1/chat/completions billed through Baseten and Together for each DeepSeek-V4.1-Flash name on 2026-12-04 and for
+# their -1214 names and Together's -1017-spot on 2026-12-24, and
+# usage.input_tokens plus cache_read_input_tokens and cache_creation_input_tokens that POST /v1/messages billed through
+# Bedrock us.xai.grok-4.6, moonshotai.kimi-k2.5 and us.deepseek.r1-v1:0 on 2026-12-08
 @pytest.mark.usefixtures("checked_in_cost_map")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -4607,6 +4700,29 @@ def checked_in_cost_map() -> None:
         (_FIREWORKS_DEEPSEEK_V4_1, None, _THREE_TOOLS, 430),
         (_FIREWORKS_DEEPSEEK_V4_1, None, (_FILL_FORM,), 550),
         (_FIREWORKS_DEEPSEEK_V4_1, _WEATHER_SYSTEM, (_GET_WEATHER,), 315),
+        (_BASETEN_DEEPSEEK_V4_1, None, (), 38),
+        (_BASETEN_DEEPSEEK_V4_1, None, (_GET_WEATHER,), 305),
+        (_BASETEN_DEEPSEEK_V4_1, None, _THREE_TOOLS, 431),
+        (_BASETEN_DEEPSEEK_V4_1, None, (_FILL_FORM,), 551),
+        (_BASETEN_DEEPSEEK_V4_1, _WEATHER_SYSTEM, (_GET_WEATHER,), 317),
+        ("baseten/deepseek-ai/DeepSeek-V4.1-Flash-Fast", None, (_GET_WEATHER,), 305),
+        ("baseten/deepseek-ai/DeepSeek-V4.1-Flash-1017", None, (_GET_WEATHER,), 305),
+        ("baseten/deepseek-ai/DeepSeek-V4.1-Flash-1017-Fast", None, (_GET_WEATHER,), 305),
+        (_TOGETHER_DEEPSEEK_V4_1, None, (), 37),
+        (_TOGETHER_DEEPSEEK_V4_1, None, (_GET_WEATHER,), 304),
+        (_TOGETHER_DEEPSEEK_V4_1, None, _THREE_TOOLS, 430),
+        (_TOGETHER_DEEPSEEK_V4_1, None, (_FILL_FORM,), 550),
+        (_TOGETHER_DEEPSEEK_V4_1, _WEATHER_SYSTEM, (_GET_WEATHER,), 315),
+        ("together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1017", None, (_GET_WEATHER,), 304),
+        ("together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1017-fast", None, (_GET_WEATHER,), 304),
+        ("together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1017-spot", None, (_GET_WEATHER,), 304),
+        ("baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214", None, (), 38),
+        ("baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214", None, (_GET_WEATHER,), 305),
+        ("baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214-Fast", None, (_GET_WEATHER,), 305),
+        ("together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1214", None, (), 37),
+        ("together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1214", None, (_GET_WEATHER,), 304),
+        ("together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1214-fast", None, (_GET_WEATHER,), 304),
+        ("together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1214-spot", None, (_GET_WEATHER,), 304),
         (_XAI_GROK_4_3, None, (), 199),
         (_XAI_GROK_4_3, None, (_GET_WEATHER,), 283),
         (_XAI_GROK_4_3, None, _THREE_TOOLS, 402),
@@ -4741,6 +4857,866 @@ async def test_responses_estimate_matches_the_billed_responses_prompt_with_the_s
     assert 0 <= counted.total_tokens - billed_prompt_tokens <= _MAX_TOKENS_OVER_A_FLAT_HOST_BILL
 
 
+_PARIS_QUESTION: Final = "What is the weather in Paris?"
+_TEMPLATE_THINKING_OFF: Final = {"chat_template_kwargs": {"thinking": False}}
+_THINKING_DISABLED: Final = {"thinking": {"type": "disabled"}}
+_THINKING_ENABLED: Final = {"thinking": {"type": "enabled", "budget_tokens": 1024}}
+_REASONING_EFFORT_NONE_IN_EXTRA_BODY: Final = {"extra_body": {"reasoning": {"effort": "none"}}}
+_REASONING_DISABLED_IN_EXTRA_BODY: Final = {"extra_body": {"reasoning": {"enabled": False}}}
+_FIREWORKS_DEEPSEEK_V4_1_1017: Final = "fireworks_ai/accounts/fireworks/models/deepseek-v4p1-flash-1017"
+_TOGETHER_DEEPSEEK_V4_1_1017: Final = "together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1017"
+_THINKING_DEPLOYMENTS: Final[Mapping[str, Mapping[str, JsonValue]]] = {
+    "baseten": {"model": _BASETEN_DEEPSEEK_V4_1},
+    "baseten-effort-none": {"model": _BASETEN_DEEPSEEK_V4_1, "reasoning_effort": "none"},
+    "together": {"model": _TOGETHER_DEEPSEEK_V4_1},
+    "together-template-off": {"model": _TOGETHER_DEEPSEEK_V4_1, "extra_body": _TEMPLATE_THINKING_OFF},
+    "together-1017": {"model": _TOGETHER_DEEPSEEK_V4_1_1017},
+    "fireworks": {"model": _FIREWORKS_DEEPSEEK_V4_1_1017},
+    "fireworks-effort-none": {"model": _FIREWORKS_DEEPSEEK_V4_1_1017, "reasoning_effort": "none"},
+    "fireworks-template-off": {"model": _FIREWORKS_DEEPSEEK_V4_1_1017, **_TEMPLATE_THINKING_OFF},
+    "fireworks-flat": {"model": _FIREWORKS_DEEPSEEK_V4_1},
+    "fireworks-serverless": {"model": "fireworks_ai/deepseek-v4p1-flash"},
+    "deepinfra": {"model": "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash"},
+    "nebius-1017": {"model": "nebius/deepseek-ai/DeepSeek-V4.1-Flash-1017"},
+    "together-allows-thinking": {"model": _TOGETHER_DEEPSEEK_V4_1, "allowed_openai_params": ["thinking"]},
+    "together-allows-effort": {"model": _TOGETHER_DEEPSEEK_V4_1, "allowed_openai_params": ["reasoning_effort"]},
+    "empiriolabs": {"model": "empiriolabs/deepseek-v4-1-flash-1017"},
+    "sail": {"model": "sail/deepseek-ai/DeepSeek-V4.1-Flash"},
+    "aiand": {"model": "aiand/deepseek-ai/deepseek-v4.1-flash-1017"},
+    "inferenceapis": {"model": "inferenceapis/deepseek-ai/DeepSeek-V4.1-Flash"},
+    "baseten-1214": {"model": "baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214"},
+    "together-1214": {"model": "together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1214"},
+    "refuseless-fast": {"model": "refuseless/deepseek-v4.1-flash-fast"},
+}
+
+
+def _thinking_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"api_key": "unused", "api_base": "https://unused.invalid", **params},
+            }
+            for name, params in _THINKING_DEPLOYMENTS.items()
+        ]
+    )
+
+
+async def _chat_route_thinking_count(
+    model: str, switches: Mapping[str, JsonValue], tools: tuple[dict[str, object], ...]
+) -> int:
+    response: Final = await token_counter(
+        request=TokenCountRequest.model_validate(
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": _PARIS_QUESTION}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": tool["name"],
+                            "description": tool["description"],
+                            "parameters": tool["input_schema"],
+                        },
+                    }
+                    for tool in tools
+                ]
+                or None,
+                **switches,
+            }
+        ),
+        http_request=_json_request({}, "python-httpx/0.28.1"),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(),
+    )
+    return response.total_tokens
+
+
+async def _messages_route_thinking_count(
+    model: str, switches: Mapping[str, JsonValue], tools: tuple[dict[str, object], ...]
+) -> int:
+    body: Final = {
+        "model": model,
+        "messages": [{"role": "user", "content": _PARIS_QUESTION}],
+        **({"tools": list(tools)} if tools else {}),
+        **switches,
+    }
+    response: Final = await anthropic_count_tokens(
+        _json_request(body, "python-httpx/0.28.1"), Response(), UserAPIKeyAuth()
+    )
+    assert isinstance(response, dict)
+    return response["input_tokens"]
+
+
+async def _responses_route_thinking_count(
+    model: str, switches: Mapping[str, JsonValue], tools: tuple[dict[str, object], ...]
+) -> int:
+    from litellm.proxy.response_api_endpoints.endpoints import responses_input_tokens
+
+    body: Final = {
+        "model": model,
+        "input": _PARIS_QUESTION,
+        **({"tools": [_responses_function(tool) for tool in tools]} if tools else {}),
+        **switches,
+    }
+    response: Final = await responses_input_tokens(
+        request=_json_request(body, "python-httpx/0.28.1"),
+        fastapi_response=Response(),
+        general_settings=MappingProxyType({}),
+        token_counter=count_request_tokens,
+        llm_router=litellm.proxy.proxy_server.llm_router,
+        user_api_key_dict=UserAPIKeyAuth(),
+        response_id_security=None,
+        managed_files=None,
+    )
+    assert isinstance(response, dict)
+    return response["input_tokens"]
+
+
+# usage.prompt_tokens each host billed on 2026-12-04 for the user turn "What is the weather in Paris?", with no tools or
+# with get_weather, for the request LiteLLM sent it from POST /v1/chat/completions, /v1/messages and /v1/responses
+# through a proxy carrying these deployments (Baseten, Together and Fireworks), or sent straight to the host
+# (Fireworks deepseek-v4p1-flash-1017 and DeepInfra). On /v1/messages it is usage.input_tokens plus
+# cache_read_input_tokens. A host that thinks by default bills its hidden prompt unless the request it is sent turns
+# thinking off, and DeepInfra bills it only when the request turns thinking on. Fireworks ignores the reasoning object
+# and DeepInfra ignores thinking and chat_template_kwargs.thinking (2026-12-05). InferenceAPIs serves /v1/messages
+# natively and billed no hidden prompt there unless the request turned thinking on (2026-12-07). Sail and aiand serve
+# /v1/responses natively and turned thinking off there for chat_template_kwargs in extra_body (2026-12-07). They serve
+# /v1/messages natively too, where reasoning_effort none and chat_template_kwargs left them thinking (2026-12-07).
+# Baseten and Together -1214 turned thinking off for reasoning_effort none and chat_template_kwargs, and Refuseless
+# deepseek-v4.1-flash-fast billed its hidden prompt only when the request turned thinking on (2026-12-24)
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_count", "model", "switches", "tools", "billed_prompt_tokens"),
+    [
+        (_chat_route_thinking_count, "baseten", {}, (), 38),
+        (_chat_route_thinking_count, "baseten", {"reasoning_effort": "none"}, (), 12),
+        (_chat_route_thinking_count, "baseten", {"reasoning_effort": "none"}, (_GET_WEATHER,), 281),
+        (_chat_route_thinking_count, "baseten", {"reasoning_effort": "high"}, (), 38),
+        (_chat_route_thinking_count, "baseten", _THINKING_DISABLED, (), 38),
+        (_chat_route_thinking_count, "baseten", _TEMPLATE_THINKING_OFF, (), 12),
+        (_chat_route_thinking_count, "baseten", {"extra_body": _TEMPLATE_THINKING_OFF}, (_GET_WEATHER,), 281),
+        (_chat_route_thinking_count, "baseten-effort-none", {}, (), 12),
+        (_chat_route_thinking_count, "baseten-effort-none", {"reasoning_effort": "high"}, (_GET_WEATHER,), 305),
+        (_chat_route_thinking_count, "together", {"reasoning_effort": "none"}, (), 37),
+        (_chat_route_thinking_count, "together", _TEMPLATE_THINKING_OFF, (_GET_WEATHER,), 280),
+        (_chat_route_thinking_count, "together-template-off", {"reasoning_effort": "high"}, (), 11),
+        (_chat_route_thinking_count, "together-1017", {"reasoning_effort": "none"}, (_GET_WEATHER,), 280),
+        (_chat_route_thinking_count, "fireworks", _THINKING_DISABLED, (), 11),
+        (_chat_route_thinking_count, "fireworks", {"extra_body": _TEMPLATE_THINKING_OFF}, (_GET_WEATHER,), 280),
+        (_chat_route_thinking_count, "fireworks-template-off", {}, (), 11),
+        (_chat_route_thinking_count, "fireworks-template-off", {"reasoning_effort": "high"}, (_GET_WEATHER,), 304),
+        (_chat_route_thinking_count, "fireworks", {}, (_GET_WEATHER,), 304),
+        (_chat_route_thinking_count, "fireworks", {"reasoning_effort": "none"}, (), 11),
+        (_chat_route_thinking_count, "fireworks", _REASONING_EFFORT_NONE_IN_EXTRA_BODY, (), 37),
+        (_chat_route_thinking_count, "fireworks", _REASONING_DISABLED_IN_EXTRA_BODY, (), 37),
+        (
+            _chat_route_thinking_count,
+            "fireworks-effort-none",
+            {"extra_body": {"reasoning": {"effort": "high"}}},
+            (),
+            11,
+        ),
+        (_chat_route_thinking_count, "baseten", {"reasoning": {"effort": "none"}}, (), 12),
+        (_chat_route_thinking_count, "together", {"reasoning": {"effort": "none"}}, (_GET_WEATHER,), 280),
+        (_chat_route_thinking_count, "fireworks", {"reasoning": {"effort": "none"}}, (), 37),
+        (_chat_route_thinking_count, "baseten", _REASONING_EFFORT_NONE_IN_EXTRA_BODY, (), 12),
+        (_chat_route_thinking_count, "baseten", _REASONING_DISABLED_IN_EXTRA_BODY, (), 12),
+        (
+            _chat_route_thinking_count,
+            "baseten",
+            {"reasoning_effort": "none", "extra_body": {"reasoning_effort": "high"}},
+            (),
+            38,
+        ),
+        (
+            _chat_route_thinking_count,
+            "baseten",
+            {"reasoning_effort": "high", "extra_body": {"reasoning_effort": "none"}},
+            (),
+            12,
+        ),
+        (_chat_route_thinking_count, "deepinfra", {}, (), 11),
+        (_chat_route_thinking_count, "deepinfra", {"reasoning_effort": "high"}, (_GET_WEATHER,), 304),
+        (_chat_route_thinking_count, "deepinfra", {"extra_body": {"chat_template_kwargs": {"thinking": True}}}, (), 11),
+        (
+            _chat_route_thinking_count,
+            "deepinfra",
+            {"extra_body": {"chat_template_kwargs": {"enable_thinking": True}}},
+            (),
+            37,
+        ),
+        (_chat_route_thinking_count, "deepinfra", {"extra_body": {"thinking": {"type": "enabled"}}}, (), 11),
+        (_chat_route_thinking_count, "baseten-1214", {"reasoning_effort": "none"}, (_GET_WEATHER,), 281),
+        (_chat_route_thinking_count, "together-1214", _TEMPLATE_THINKING_OFF, (_GET_WEATHER,), 280),
+        (_chat_route_thinking_count, "refuseless-fast", {}, (), 11),
+        (_chat_route_thinking_count, "refuseless-fast", {"reasoning_effort": "high"}, (), 37),
+        (_chat_route_thinking_count, "refuseless-fast", {"reasoning_effort": "low"}, (_GET_WEATHER,), 304),
+        (_messages_route_thinking_count, "baseten", _THINKING_DISABLED, (), 12),
+        (_messages_route_thinking_count, "baseten", _THINKING_DISABLED, (_GET_WEATHER,), 281),
+        (_messages_route_thinking_count, "baseten", _THINKING_ENABLED, (), 38),
+        (_messages_route_thinking_count, "baseten", {"output_config": {"effort": "low"}}, (), 38),
+        (_messages_route_thinking_count, "baseten", _TEMPLATE_THINKING_OFF, (), 12),
+        (_messages_route_thinking_count, "baseten-effort-none", {}, (_GET_WEATHER,), 281),
+        (_messages_route_thinking_count, "baseten-effort-none", _THINKING_ENABLED, (), 38),
+        (_messages_route_thinking_count, "together", _THINKING_DISABLED, (), 37),
+        (_messages_route_thinking_count, "together-1017", _THINKING_DISABLED, (_GET_WEATHER,), 280),
+        (_messages_route_thinking_count, "fireworks", _THINKING_DISABLED, (_GET_WEATHER,), 280),
+        (_messages_route_thinking_count, "fireworks-template-off", _THINKING_ENABLED, (), 37),
+        (_messages_route_thinking_count, "inferenceapis", {}, (), 11),
+        (_messages_route_thinking_count, "inferenceapis", {}, (_GET_WEATHER,), 280),
+        (_messages_route_thinking_count, "sail", {"reasoning_effort": "none"}, (_GET_WEATHER,), 304),
+        (_messages_route_thinking_count, "sail", _THINKING_DISABLED, (), 11),
+        (_messages_route_thinking_count, "aiand", _TEMPLATE_THINKING_OFF, (), 37),
+        (_messages_route_thinking_count, "aiand", {"reasoning_effort": "none"}, (), 37),
+        (_responses_route_thinking_count, "baseten", {}, (), 38),
+        (_responses_route_thinking_count, "baseten", {"reasoning": {"effort": "none"}}, (), 12),
+        (_responses_route_thinking_count, "baseten", {"reasoning": {"effort": "high"}}, (), 38),
+        (_responses_route_thinking_count, "together", {"reasoning": {"effort": "none"}}, (), 37),
+        (_responses_route_thinking_count, "together-1017", {"reasoning": {"effort": "none"}}, (), 11),
+        (_responses_route_thinking_count, "fireworks", {"reasoning": {"effort": "none"}}, (_GET_WEATHER,), 280),
+        (_responses_route_thinking_count, "fireworks", _TEMPLATE_THINKING_OFF, (_GET_WEATHER,), 304),
+        (_responses_route_thinking_count, "fireworks", _REASONING_DISABLED_IN_EXTRA_BODY, (), 37),
+        (_responses_route_thinking_count, "fireworks", {"extra_body": _TEMPLATE_THINKING_OFF}, (), 37),
+        (_responses_route_thinking_count, "baseten", _REASONING_DISABLED_IN_EXTRA_BODY, (), 12),
+        (_responses_route_thinking_count, "fireworks-effort-none", {}, (), 11),
+        (_responses_route_thinking_count, "fireworks-effort-none", {"reasoning": {"effort": "high"}}, (_GET_WEATHER,), 304),
+        (_responses_route_thinking_count, "sail", {"extra_body": _TEMPLATE_THINKING_OFF}, (), 11),
+        (
+            _responses_route_thinking_count,
+            "aiand",
+            {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}},
+            (_GET_WEATHER,),
+            280,
+        ),
+        (_responses_route_thinking_count, "aiand", {}, (), 37),
+    ],
+)
+async def test_estimate_adds_the_thinking_prompt_only_when_the_request_the_host_gets_leaves_thinking_on(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    model: str,
+    switches: Mapping[str, JsonValue],
+    tools: tuple[dict[str, object], ...],
+    billed_prompt_tokens: int,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _thinking_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    counted: Final = await route_count(model, switches, tools)
+
+    assert 0 <= counted - billed_prompt_tokens <= _MAX_TOKENS_OVER_A_FLAT_HOST_BILL
+
+
+_COUNT_KEYS_RELEASED_PROXIES_IGNORE: Final = frozenset(
+    {
+        "token_count_thinking_framing",
+        "token_count_non_thinking_framing",
+        "token_count_thinking_on_by_default",
+        "token_count_thinking_switches",
+        "token_count_responses_thinking_switches",
+    }
+)
+_COST_MAP_ROWS: Final = TypeAdapter(dict[str, dict[str, JsonValue]])
+
+
+@pytest.fixture
+def cost_map_as_a_released_proxy_reads_it() -> None:
+    rows: Final = _COST_MAP_ROWS.validate_json(GetModelCostMap.read_local_model_cost_map_bytes())
+    released_view: Final = {
+        name: {key: value for key, value in row.items() if key not in _COUNT_KEYS_RELEASED_PROXIES_IGNORE}
+        for name, row in rows.items()
+    }
+    assert isinstance(install_model_cost_map(json.dumps(released_view).encode()), ModelCostMapReloaded)
+
+
+# usage.prompt_tokens each host billed on 2026-12-04 for the user turn "What is the weather in Paris?" with thinking
+# left at its default, which is on
+@pytest.mark.usefixtures("cost_map_as_a_released_proxy_reads_it")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route_count", [_chat_route_thinking_count, _messages_route_thinking_count])
+@pytest.mark.parametrize(
+    ("model", "tools", "billed_prompt_tokens"),
+    [
+        ("fireworks-flat", (), 37),
+        ("fireworks-flat", (_GET_WEATHER,), 304),
+        ("fireworks-serverless", (), 37),
+        ("fireworks-serverless", (_GET_WEATHER,), 304),
+    ],
+)
+async def test_a_proxy_that_reads_only_the_released_count_keys_still_counts_a_default_request_at_the_bill(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    model: str,
+    tools: tuple[dict[str, object], ...],
+    billed_prompt_tokens: int,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _thinking_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    counted: Final = await route_count(model, {}, tools)
+
+    assert 0 <= counted - billed_prompt_tokens <= _MAX_TOKENS_OVER_A_FLAT_HOST_BILL
+
+
+# usage.prompt_tokens Baseten and Together billed on 2026-12-04 for the user turn "What is the weather in Paris?" with
+# thinking turned off. A released proxy cannot tell thinking on from off on these rows, so it counts every request there
+# at the thinking-off bill rather than a thinking-off request over its bill
+@pytest.mark.usefixtures("cost_map_as_a_released_proxy_reads_it")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route_count", [_chat_route_thinking_count, _messages_route_thinking_count])
+@pytest.mark.parametrize("switches", [{}, _TEMPLATE_THINKING_OFF])
+@pytest.mark.parametrize(
+    ("model", "tools", "billed_while_not_thinking"),
+    [
+        ("baseten", (), 12),
+        ("baseten", (_GET_WEATHER,), 281),
+        ("together", (), 11),
+        ("together", (_GET_WEATHER,), 280),
+    ],
+)
+async def test_a_proxy_that_reads_only_the_released_count_keys_counts_a_thinking_row_at_the_bill_without_thinking(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    switches: Mapping[str, JsonValue],
+    model: str,
+    tools: tuple[dict[str, object], ...],
+    billed_while_not_thinking: int,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _thinking_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    counted: Final = await route_count(model, switches, tools)
+
+    assert 0 <= counted - billed_while_not_thinking <= _MAX_TOKENS_OVER_A_FLAT_HOST_BILL
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_count", "allowing", "plain", "switches"),
+    [
+        (_chat_route_thinking_count, "together-allows-effort", "together", {"reasoning_effort": "none"}),
+        (_chat_route_thinking_count, "together-allows-thinking", "together", _THINKING_DISABLED),
+        (_messages_route_thinking_count, "together-allows-effort", "together", _THINKING_DISABLED),
+    ],
+)
+async def test_a_thinking_switch_the_deployment_allows_through_is_counted_as_the_host_gets_it(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    allowing: str,
+    plain: str,
+    switches: Mapping[str, JsonValue],
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _thinking_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    thinking_on: Final = await route_count(plain, {}, ())
+    thinking_off: Final = await route_count(plain, _TEMPLATE_THINKING_OFF, ())
+
+    assert thinking_off < thinking_on
+    assert await route_count(allowing, switches, ()) == thinking_off
+    assert await route_count(plain, switches, ()) == thinking_on
+
+
+_ALLOWS_EFFORT: Final = {"allowed_openai_params": ["reasoning_effort"]}
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_count", "model", "switches", "thinking"),
+    [
+        (_chat_route_thinking_count, "together", {"reasoning_effort": "none", **_ALLOWS_EFFORT}, False),
+        (_messages_route_thinking_count, "together", {**_THINKING_DISABLED, **_ALLOWS_EFFORT}, False),
+        (_responses_route_thinking_count, "together", {"reasoning": {"effort": "none"}, **_ALLOWS_EFFORT}, False),
+        (
+            _chat_route_thinking_count,
+            "together-allows-effort",
+            {"reasoning_effort": "none", "allowed_openai_params": ["thinking"]},
+            True,
+        ),
+    ],
+)
+async def test_a_thinking_switch_the_request_allows_through_is_counted_as_the_host_gets_it(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    model: str,
+    switches: Mapping[str, JsonValue],
+    thinking: bool,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _thinking_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    thinking_on: Final = await route_count("together", {}, ())
+    thinking_off: Final = await route_count("together", _TEMPLATE_THINKING_OFF, ())
+
+    assert thinking_off < thinking_on
+    assert await route_count(model, switches, ()) == (thinking_on if thinking else thinking_off)
+
+
+_KEEPS_PARAMS: Final = {"drop_params": False}
+_DROPS_PARAMS: Final = {"drop_params": True}
+_DECLARES_NONE: Final = {"reasoning_effort_levels": ["none", "low", "high"]}
+_DECLARES_LOW_AND_HIGH: Final = {"reasoning_effort_levels": ["low", "high"]}
+_DECLARES_LOW_AND_HIGH_NOT_THINKING_BY_DEFAULT: Final = {
+    **_DECLARES_LOW_AND_HIGH,
+    "token_count_thinking_on_by_default": False,
+}
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_count", "deployment_params", "model_info", "switches", "thinking"),
+    [
+        (_chat_route_thinking_count, _KEEPS_PARAMS, _DECLARES_NONE, {"reasoning_effort": "none"}, False),
+        (_messages_route_thinking_count, _KEEPS_PARAMS, _DECLARES_NONE, _THINKING_DISABLED, False),
+        (_chat_route_thinking_count, _KEEPS_PARAMS, _DECLARES_LOW_AND_HIGH, {"reasoning_effort": "none"}, False),
+        (_chat_route_thinking_count, _DROPS_PARAMS, _DECLARES_LOW_AND_HIGH, {"reasoning_effort": "none"}, True),
+        (
+            _chat_route_thinking_count,
+            {**_DROPS_PARAMS, "allowed_openai_params": ["reasoning_effort"]},
+            _DECLARES_LOW_AND_HIGH,
+            {"reasoning_effort": "none"},
+            True,
+        ),
+        (_chat_route_thinking_count, _DROPS_PARAMS, _DECLARES_LOW_AND_HIGH_NOT_THINKING_BY_DEFAULT, {}, False),
+        (
+            _chat_route_thinking_count,
+            _DROPS_PARAMS,
+            _DECLARES_LOW_AND_HIGH_NOT_THINKING_BY_DEFAULT,
+            {"reasoning_effort": "minimal"},
+            True,
+        ),
+        (_chat_route_thinking_count, _DROPS_PARAMS, {"mode": "responses"}, {"reasoning_effort": "none"}, False),
+    ],
+)
+async def test_a_reasoning_effort_the_deployment_declares_is_counted_as_inference_sends_it(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    deployment_params: Mapping[str, JsonValue],
+    model_info: Mapping[str, JsonValue],
+    switches: Mapping[str, JsonValue],
+    thinking: bool,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            *_thinking_router().model_list,
+            {
+                "model_name": "nebius-1017-declared",
+                "litellm_params": {
+                    "model": "nebius/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                    "api_key": "unused",
+                    "api_base": "https://unused.invalid",
+                    **deployment_params,
+                },
+                "model_info": dict(model_info),
+            },
+        ]
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    thinking_on: Final = await route_count("nebius-1017", {}, ())
+    thinking_off: Final = await route_count("nebius-1017", _TEMPLATE_THINKING_OFF, ())
+
+    assert thinking_off < thinking_on
+    assert await route_count("nebius-1017-declared", switches, ()) == (thinking_on if thinking else thinking_off)
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_count", "switches"),
+    [
+        (_chat_route_thinking_count, {"reasoning_effort": "none"}),
+        (_chat_route_thinking_count, {"reasoning_effort": "medium"}),
+        (_messages_route_thinking_count, _THINKING_DISABLED),
+    ],
+)
+async def test_a_count_leaves_logging_a_remapped_reasoning_level_to_the_inference_call(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    switches: Mapping[str, JsonValue],
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "nebius-1017-declared",
+                "litellm_params": {
+                    "model": "nebius/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                    "api_key": "unused",
+                    "api_base": "https://unused.invalid",
+                    **_DROPS_PARAMS,
+                },
+                "model_info": dict(_DECLARES_LOW_AND_HIGH),
+            },
+        ]
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+    caplog.set_level(logging.INFO, logger=verbose_logger.name)
+    verbose_logger.addHandler(caplog.handler)
+    try:
+        await route_count("nebius-1017-declared", switches, ())
+    finally:
+        verbose_logger.removeHandler(caplog.handler)
+
+    assert [record.getMessage() for record in caplog.records if "reasoning" in record.getMessage()] == []
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "reads_enabled"), [("empiriolabs", True), ("sail", False)])
+async def test_a_native_responses_count_reads_reasoning_enabled_only_on_a_host_that_reads_it_on_responses(
+    monkeypatch: pytest.MonkeyPatch, model: str, reads_enabled: bool
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _thinking_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    thinking_on: Final = await _responses_route_thinking_count(model, {}, ())
+    thinking_off: Final = await _responses_route_thinking_count(model, {"reasoning": {"effort": "none"}}, ())
+    enabled_false: Final = await _responses_route_thinking_count(model, {"reasoning": {"enabled": False}}, ())
+
+    assert thinking_off < thinking_on
+    assert enabled_false == (thinking_off if reads_enabled else thinking_on)
+
+
+# usage.prompt_tokens Baseten and Fireworks billed on 2026-12-04 for the user turn "What is the weather in Paris?", with
+# no tools and with get_weather, while the host thinks and when the request turns thinking off
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_count", "switches", "thinks"),
+    [
+        (_chat_route_thinking_count, {}, True),
+        (_chat_route_thinking_count, {"reasoning_effort": "high"}, True),
+        (_chat_route_thinking_count, {"reasoning_effort": "none"}, False),
+        (_messages_route_thinking_count, {}, True),
+        (_messages_route_thinking_count, _THINKING_ENABLED, True),
+        (_messages_route_thinking_count, _THINKING_DISABLED, False),
+    ],
+)
+@pytest.mark.parametrize(
+    ("model", "tools", "billed_while_thinking", "billed_while_not"),
+    [
+        ("baseten", (), 38, 12),
+        ("baseten", (_GET_WEATHER,), 305, 281),
+        ("fireworks", (), 37, 11),
+        ("fireworks", (_GET_WEATHER,), 304, 280),
+    ],
+)
+async def test_a_thinking_row_counts_the_thinking_prompt_once_while_the_host_thinks_and_not_at_all_otherwise(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    switches: Mapping[str, JsonValue],
+    thinks: bool,
+    tools: tuple[dict[str, object], ...],
+    billed_while_thinking: int,
+    billed_while_not: int,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _thinking_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    counted: Final = await route_count(model, switches, tools)
+
+    billed_prompt_tokens: Final = billed_while_thinking if thinks else billed_while_not
+    assert 0 <= counted - billed_prompt_tokens <= _MAX_TOKENS_OVER_A_FLAT_HOST_BILL
+
+
+# usage.prompt_tokens each host billed on 2026-12-26 for a one-line user turn: Baseten 33 by default and 7 with
+# chat_template_args off, Sail 32 and 6 with reasoning_effort minimal, Fireworks 32 and 6 with reasoning_effort false.
+# Sail billed 32 with chat_template_args off and Baseten billed 33 with reasoning_effort minimal
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "switches", "thinks"),
+    [
+        ("baseten", {"chat_template_args": {"enable_thinking": False}}, False),
+        ("baseten", {"chat_template_args": {"thinking": False}}, False),
+        ("baseten", {"extra_body": {"chat_template_args": {"enable_thinking": False}}}, False),
+        ("baseten", {"chat_template_args": {"enable_thinking": True}}, True),
+        ("baseten", {"reasoning_effort": "minimal"}, True),
+        ("sail", {"reasoning_effort": "minimal"}, False),
+        ("sail", {"reasoning_effort": "low"}, True),
+        ("sail", {"chat_template_args": {"enable_thinking": False}}, True),
+        ("fireworks", {"reasoning_effort": False}, False),
+        ("fireworks", {"reasoning_effort": True}, True),
+        ("fireworks", {"reasoning_effort": "minimal"}, True),
+    ],
+)
+async def test_a_chat_count_leaves_the_thinking_prompt_out_for_each_way_a_host_reads_thinking_as_off(
+    monkeypatch: pytest.MonkeyPatch, model: str, switches: Mapping[str, JsonValue], thinks: bool
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _thinking_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    thinking_on: Final = await _chat_route_thinking_count(model, {}, ())
+    thinking_off: Final = await _chat_route_thinking_count(model, {"reasoning_effort": "none"}, ())
+    counted: Final = await _chat_route_thinking_count(model, switches, ())
+
+    assert thinking_off < thinking_on
+    assert counted == (thinking_on if thinks else thinking_off)
+
+
+def _baseten_router_with_deployment_framing(model_info: Mapping[str, JsonValue]) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "baseten",
+                "litellm_params": {
+                    "model": _BASETEN_DEEPSEEK_V4_1,
+                    "api_key": "unused",
+                    "api_base": "https://unused.invalid",
+                },
+                "model_info": dict(model_info),
+            }
+        ]
+    )
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_count", "switches"),
+    [
+        (_chat_route_thinking_count, {}),
+        (_chat_route_thinking_count, {"reasoning_effort": "high"}),
+        (_chat_route_thinking_count, {"reasoning_effort": "none"}),
+        (_messages_route_thinking_count, {}),
+        (_messages_route_thinking_count, _THINKING_ENABLED),
+        (_messages_route_thinking_count, _THINKING_DISABLED),
+    ],
+)
+@pytest.mark.parametrize(
+    ("model_info", "tools", "added"),
+    [
+        ({"token_count_framing": 24}, (), 24),
+        ({"token_count_framing": 24}, (_GET_WEATHER,), 24),
+        ({"token_count_tool_framing": 50}, (), 0),
+        ({"token_count_tool_framing": 50}, (_GET_WEATHER,), 50),
+    ],
+)
+async def test_a_deployment_framing_is_counted_once_with_no_cost_map_thinking_prompt_on_top(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    switches: Mapping[str, JsonValue],
+    model_info: Mapping[str, JsonValue],
+    tools: tuple[dict[str, object], ...],
+    added: int,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "llm_router", _baseten_router_with_deployment_framing({"token_count_framing": 0})
+    )
+    unframed: Final = await route_count("baseten", switches, tools)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _baseten_router_with_deployment_framing(model_info))
+    framed: Final = await route_count("baseten", switches, tools)
+
+    assert framed - unframed == added
+
+
+_VERTEX_DEEPSEEK_V4_1: Final = "vertex_ai/deepseek-ai/deepseek-v4.1-flash-maas"
+
+
+async def _route_status(route: str, model: str) -> int:
+    from litellm.proxy.response_api_endpoints.endpoints import responses_input_tokens
+
+    try:
+        match route:
+            case "messages":
+                response: Final = await anthropic_count_tokens(
+                    _json_request(
+                        {"model": model, "messages": [{"role": "user", "content": _PARIS_QUESTION}]},
+                        "python-httpx/0.28.1",
+                    ),
+                    Response(),
+                    UserAPIKeyAuth(),
+                )
+                return response.status_code if isinstance(response, JSONResponse) else 200
+            case "responses":
+                responses_reply: Final = await responses_input_tokens(
+                    request=_json_request({"model": model, "input": _PARIS_QUESTION}, "python-httpx/0.28.1"),
+                    fastapi_response=Response(),
+                    general_settings=MappingProxyType({}),
+                    token_counter=count_request_tokens,
+                    llm_router=litellm.proxy.proxy_server.llm_router,
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    response_id_security=None,
+                    managed_files=None,
+                )
+                return responses_reply.status_code if isinstance(responses_reply, JSONResponse) else 200
+            case _:
+                _ = await token_counter(
+                    request=TokenCountRequest(model=model, messages=[{"role": "user", "content": _PARIS_QUESTION}]),
+                    http_request=_json_request({}, "python-httpx/0.28.1"),
+                    fastapi_response=Response(),
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    call_endpoint=True,
+                )
+                return 200
+    except ProxyException as error:
+        return int(error.code)
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["messages", "responses", "token_counter_with_call_endpoint"])
+async def test_a_row_framed_only_by_the_thinking_keys_answers_the_provider_400_in_place_of_a_local_estimate(
+    monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "vertex-deepseek",
+                    "litellm_params": {
+                        "model": _VERTEX_DEEPSEEK_V4_1,
+                        "vertex_project": "unused",
+                        "vertex_location": "global",
+                    },
+                }
+            ]
+        ),
+    )
+
+    assert await _route_status(route, "vertex-deepseek") == 400
+
+
+_OPERATOR_THINKING_DEPLOYMENTS: Final = MappingProxyType(
+    {
+        "anthropic-operator-thinking": "anthropic/claude-haiku-5-5",
+        "openai-operator-thinking": "openai/gpt-5.4-mini",
+        "ollama-operator-thinking": "ollama/qwen3",
+        "databricks-claude-operator-thinking": "databricks/databricks-claude-sonnet-4-5",
+    }
+)
+
+
+def _hostile_switch_router() -> Router:
+    return Router(
+        model_list=[
+            *(
+                {
+                    "model_name": name,
+                    "litellm_params": {"api_key": "unused", "api_base": "https://unused.invalid", **params},
+                }
+                for name, params in _THINKING_DEPLOYMENTS.items()
+            ),
+            *(
+                {
+                    "model_name": name,
+                    "litellm_params": {"model": model, "api_key": "unused", "api_base": "https://unused.invalid"},
+                    "model_info": {"token_count_thinking_framing": 10},
+                }
+                for name, model in _OPERATOR_THINKING_DEPLOYMENTS.items()
+            ),
+        ]
+    )
+
+
+_BIG_SWITCH: Final = "x" * 5000
+_NON_OBJECT_EXTRA_BODIES: Final = (5, [1, "a"], "", _BIG_SWITCH, "xhigh", True)
+_UNMAPPABLE_EFFORTS: Final = ("", _BIG_SWITCH, {"effort": "bogus"}, [1, "a"], ["high"], 5, True)
+
+
+def _hostile_switch_cells() -> Iterator[
+    tuple[
+        Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+        str,
+        Mapping[str, JsonValue],
+    ]
+]:
+    for extra_body in _NON_OBJECT_EXTRA_BODIES:
+        for model in ("baseten", "baseten-effort-none", "fireworks"):
+            for route_count in (_chat_route_thinking_count, _messages_route_thinking_count):
+                yield route_count, model, {"extra_body": extra_body}
+        yield _responses_route_thinking_count, "baseten", {"extra_body": extra_body}
+        yield _chat_route_thinking_count, "openai-operator-thinking", {"extra_body": extra_body}
+    for effort in _UNMAPPABLE_EFFORTS:
+        for model in (
+            "anthropic-operator-thinking",
+            "ollama-operator-thinking",
+            "databricks-claude-operator-thinking",
+            "baseten",
+        ):
+            yield _chat_route_thinking_count, model, {"reasoning_effort": effort}
+        yield _responses_route_thinking_count, "baseten", {"reasoning": {"effort": effort}}
+    for model in ("ollama-operator-thinking", "databricks-claude-operator-thinking"):
+        yield _chat_route_thinking_count, model, {"reasoning_effort": {"effort": "high"}}
+    for thinking in ({"type": "bogus"}, {"type": "enabled", "budget_tokens": "lots"}):
+        yield _chat_route_thinking_count, "baseten", {"thinking": thinking}
+    for option in ({"thinking": 5}, {"thinking": "xhigh"}, {"output_config": {"effort": 5}}, {"output_config": "high"}):
+        yield _messages_route_thinking_count, "baseten", option
+
+
+# The request shapes the hostile cells of a live /live-pr-risk run sent on 2026-12-05, which answered 500 on a row with a
+# thinking framing while the merge base answered 200
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route_count", "model", "switches"), list(_hostile_switch_cells()))
+async def test_a_malformed_thinking_switch_is_counted_as_if_it_was_not_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    model: str,
+    switches: Mapping[str, JsonValue],
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _hostile_switch_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    unsent: Final = await route_count(model, {}, (_GET_WEATHER,))
+    malformed: Final = await route_count(model, switches, (_GET_WEATHER,))
+
+    assert malformed == unsent
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("malformed", [{"output_config": {"effort": 5}}, {"output_config": "high"}])
+async def test_a_malformed_messages_option_leaves_a_well_formed_thinking_off_deciding_the_count(
+    monkeypatch: pytest.MonkeyPatch, malformed: Mapping[str, JsonValue]
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _hostile_switch_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+    thinking_off: Final = {"thinking": {"type": "disabled"}}
+
+    alone: Final = await _messages_route_thinking_count("baseten", thinking_off, (_GET_WEATHER,))
+    beside_malformed: Final = await _messages_route_thinking_count(
+        "baseten", {**thinking_off, **malformed}, (_GET_WEATHER,)
+    )
+
+    assert beside_malformed == alone
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+async def test_counting_an_anthropic_deployment_with_a_thinking_framing_never_fetches_the_beta_header_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm import anthropic_beta_headers_manager, anthropic_beta_headers_url
+
+    monkeypatch.delenv("LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS", raising=False)
+    monkeypatch.delenv("LITELLM_OFFLINE_MODE", raising=False)
+    monkeypatch.setattr(anthropic_beta_headers_manager, "_BETA_HEADERS_CONFIG", None)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _hostile_switch_router())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+
+    with respx.mock(assert_all_called=False) as upstream:
+        table: Final = upstream.get(anthropic_beta_headers_url).respond(
+            json=anthropic_beta_headers_manager.GetAnthropicBetaHeadersConfig.load_local_beta_headers_config()
+        )
+        _ = await _chat_route_thinking_count("anthropic-operator-thinking", {"reasoning_effort": "high"}, ())
+
+    assert table.call_count == 0
+
+
 def _single_deployment_router(litellm_params: dict[str, object], model_info: dict[str, object]) -> Router:
     return Router(
         model_list=[
@@ -4783,6 +5759,104 @@ async def test_a_custom_deployment_name_counts_like_the_base_model_it_names(
     assert await _count_with_router(monkeypatch, custom_name, tools, responses) == await _count_with_router(
         monkeypatch, row_name, tools, responses
     )
+
+
+# xAI answers its retired grok-3 and grok-4 names with grok-4.3
+# (https://docs.x.ai/developers/migration/may-15-retirement), and POST /v1/chat/completions billed 194 prompt tokens for
+# grok-4-1-fast-reasoning, grok-4-0709, grok-3-mini, grok-4-1-fast-reasoning-latest and grok-4.3 alike on 2026-12-23
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "retired_name",
+    [
+        {"model": "xai/grok-4-1-fast-reasoning"},
+        {"model": "xai/grok-4-fast-non-reasoning"},
+        {"model": "xai/grok-4-0709"},
+        {"model": "xai/grok-3-mini"},
+        {"model": "grok-4-1-fast-reasoning-latest", "custom_llm_provider": "xai"},
+        {"model": "openai/grok-4", "api_base": "https://api.x.ai/v1"},
+        {"model": "xai/grok-4-1-fast-reasoning", "base_model": "xai/grok-4-1-fast-reasoning"},
+        {"model": "openai/grok-4-1-fast-reasoning", "api_base": "https://api.x.ai/v1", "base_model": "xai/grok-3"},
+    ],
+    ids=[
+        "grok-4-1",
+        "grok-4-fast",
+        "grok-4-0709",
+        "grok-3-mini",
+        "custom-provider-alias",
+        "openai-compatible",
+        "retired-base-model",
+        "openai-compatible-retired-base-model",
+    ],
+)
+@pytest.mark.parametrize("tools", [(), (_GET_WEATHER,), _THREE_TOOLS, (_FILL_FORM,)])
+@pytest.mark.parametrize("tool_choice", [None, "required"])
+@pytest.mark.parametrize("responses", [False, True])
+async def test_an_xai_deployment_on_a_retired_name_counts_like_the_grok_4_3_xai_serves_for_it(
+    monkeypatch: pytest.MonkeyPatch,
+    retired_name: dict[str, object],
+    tools: tuple[dict[str, object], ...],
+    tool_choice: str | None,
+    responses: bool,
+):
+    async def count(litellm_params: dict[str, object]) -> int:
+        monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _single_deployment_router(litellm_params, {}))
+        counted: Final = await count_request_tokens(
+            request=TokenCountRequest(
+                model="counted",
+                messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+                tools=list(tools) or None,
+                tool_choice=tool_choice if tools else None,
+            ),
+            responses_request={"model": "counted", "input": "What is the weather in Paris?"} if responses else None,
+        )
+        return counted.total_tokens
+
+    api_base: Final = _NATIVE_RESPONSES_BASE[_XAI_GROK_4_3]
+
+    assert await count({"api_base": api_base, **retired_name}) == await count(
+        {"model": _XAI_GROK_4_3, "api_base": api_base}
+    )
+
+
+# xAI answers its retired grok-3 and grok-4 names with grok-4.3
+# (https://docs.x.ai/developers/migration/may-15-retirement), and POST /v1/tokenize-text returned the same token ids for
+# grok-4-1-fast-reasoning, grok-3 and grok-4.3 on 2026-12-23
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retired_name", ["xai/grok-4-1-fast-reasoning", "xai/grok-3"])
+@pytest.mark.parametrize("tools", [(), (_GET_WEATHER,), _THREE_TOOLS])
+async def test_an_xai_deployment_on_a_retired_name_has_xai_tokenize_the_grok_4_3_prompt_under_its_own_name(
+    monkeypatch: pytest.MonkeyPatch, retired_name: str, tools: tuple[dict[str, object], ...]
+) -> None:
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
+
+    async def count(model: str) -> tuple[JSONResponse | dict[str, JsonValue], bytes]:
+        deployment: Final = {"model_name": "grok", "litellm_params": {"model": model, "api_key": "k"}}
+        monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", Router(model_list=[deployment]))
+        monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        request: Final = _json_request(
+            {
+                "model": "grok",
+                "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
+                **({"tools": list(tools)} if tools else {}),
+            },
+            "python-httpx/0.28.1",
+        )
+        with respx.mock:
+            route: Final = respx.post("https://api.x.ai/v1/tokenize-text").mock(return_value=_xai_token_ids(7))
+            response: Final = await anthropic_count_tokens(request, Response(), UserAPIKeyAuth())
+        return response, route.calls.last.request.content
+
+    retired_response, retired_sent = await count(retired_name)
+    served_response, served_sent = await count(_XAI_GROK_4_3)
+
+    assert retired_response == served_response
+    assert json.loads(retired_sent) == {
+        "text": json.loads(served_sent)["text"],
+        "model": retired_name.removeprefix("xai/"),
+    }
 
 
 # usage.input_tokens that POST /v1/responses billed through Azure AI Foundry grok-4-1-fast-reasoning on 2026-10-29 for
@@ -4887,6 +5961,279 @@ async def test_a_host_whose_tool_prompt_grows_with_the_schema_counts_at_or_a_bou
     assert (
         billed_prompt_tokens <= counted <= billed_prompt_tokens + most_over
     ), f"{model} counted {counted} for a request billed {billed_prompt_tokens}"
+
+
+_EARLIER_TURN_TOPICS: Final = (
+    "the tallest mountain",
+    "how bees make honey",
+    "the speed of light",
+    "why the sky is blue",
+    "the largest ocean",
+    "how tides work",
+    "the boiling point of water",
+    "who wrote Hamlet",
+    "the capital of Japan",
+    "how rainbows form",
+    "the longest river",
+    "what a black hole is",
+)
+_WEATHER_CITIES: Final = ("Paris", "Rome", "Oslo", "Lima", "Cairo", "Tokyo")
+_WEATHER_TASK: Final = "What is the weather in Paris, Rome, Oslo, Lima, Cairo and Tokyo?"
+
+
+def _earlier_pairs(count: int) -> tuple[dict[str, object], ...]:
+    return (
+        *itertools.chain.from_iterable(
+            (
+                {"role": "user", "content": f"Tell me one short fact about {topic}."},
+                {"role": "assistant", "content": f"Here is a short fact about {topic}: it is well studied."},
+            )
+            for topic in _EARLIER_TURN_TOPICS[:count]
+        ),
+        {"role": "user", "content": "What is the weather in Paris?"},
+    )
+
+
+def _tool_use(index: int, city: str) -> dict[str, object]:
+    return {"type": "tool_use", "id": f"toolu_{index}", "name": "get_weather", "input": {"city": city}}
+
+
+def _tool_result(index: int, city: str) -> dict[str, object]:
+    return {"type": "tool_result", "tool_use_id": f"toolu_{index}", "content": f"18C and sunny in {city}"}
+
+
+def _anthropic_tool_round_trips(count: int, result_text: str | None = None) -> tuple[dict[str, object], ...]:
+    note: Final = () if result_text is None else ({"type": "text", "text": result_text},)
+    return (
+        {"role": "user", "content": _WEATHER_TASK},
+        *itertools.chain.from_iterable(
+            (
+                {"role": "assistant", "content": [_tool_use(index, city)]},
+                {"role": "user", "content": [_tool_result(index, city), *note]},
+            )
+            for index, city in enumerate(_WEATHER_CITIES[:count])
+        ),
+    )
+
+
+def _anthropic_parallel_tool_calls(count: int) -> tuple[dict[str, object], ...]:
+    cities: Final = tuple(enumerate(_WEATHER_CITIES[:count]))
+    return (
+        {"role": "user", "content": _WEATHER_TASK},
+        {"role": "assistant", "content": [_tool_use(index, city) for index, city in cities]},
+        {"role": "user", "content": [_tool_result(index, city) for index, city in cities]},
+    )
+
+
+def _openai_function(tool: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "type": "function",
+        "function": {"name": tool["name"], "description": tool["description"], "parameters": tool["input_schema"]},
+    }
+
+
+def _openai_tool_call(index: int, city: str) -> dict[str, object]:
+    return {
+        "id": f"call_{index}",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": json.dumps({"city": city})},
+    }
+
+
+def _openai_tool_round_trips(count: int) -> tuple[dict[str, object], ...]:
+    return (
+        {"role": "user", "content": _WEATHER_TASK},
+        *itertools.chain.from_iterable(
+            (
+                {"role": "assistant", "content": None, "tool_calls": [_openai_tool_call(index, city)]},
+                {"role": "tool", "tool_call_id": f"call_{index}", "content": f"18C and sunny in {city}"},
+            )
+            for index, city in enumerate(_WEATHER_CITIES[:count])
+        ),
+    )
+
+
+def _responses_tool_round_trips(count: int) -> tuple[dict[str, object], ...]:
+    return (
+        {"type": "message", "role": "user", "content": _WEATHER_TASK},
+        *itertools.chain.from_iterable(
+            (
+                {
+                    "type": "function_call",
+                    "call_id": f"call_{index}",
+                    "name": "get_weather",
+                    "arguments": json.dumps({"city": city}),
+                },
+                {"type": "function_call_output", "call_id": f"call_{index}", "output": f"18C and sunny in {city}"},
+            )
+            for index, city in enumerate(_WEATHER_CITIES[:count])
+        ),
+    )
+
+
+def _as_responses_input(messages: tuple[dict[str, object], ...]) -> tuple[dict[str, object], ...]:
+    return tuple({"type": "message", **message} for message in messages)
+
+
+async def _route_count(route: str, conversation: tuple[dict[str, object], ...], tools: bool) -> int:
+    from litellm.proxy.response_api_endpoints.endpoints import responses_input_tokens
+
+    match route:
+        case "messages":
+            body: Final = {"model": "counted", "messages": list(conversation), **({"tools": [_GET_WEATHER]} if tools else {})}
+            counted: Final = await anthropic_count_tokens(
+                _json_request(body, "python-httpx/0.28.1"), Response(), UserAPIKeyAuth()
+            )
+            assert isinstance(counted, dict)
+            return counted["input_tokens"]
+        case "utils":
+            utils_counted: Final = await token_counter(
+                request=TokenCountRequest(
+                    model="counted",
+                    messages=list(conversation),
+                    tools=[_openai_function(_GET_WEATHER)] if tools else None,
+                ),
+                http_request=_json_request({}, "python-httpx/0.28.1"),
+                fastapi_response=Response(),
+                user_api_key_dict=UserAPIKeyAuth(),
+            )
+            return utils_counted.total_tokens
+        case _:
+            responses_body: Final = {
+                "model": "counted",
+                "input": list(conversation),
+                **({"tools": [_responses_function(_GET_WEATHER)]} if tools else {}),
+            }
+            responses_counted: Final = await responses_input_tokens(
+                request=_json_request(responses_body, "python-httpx/0.28.1"),
+                fastapi_response=Response(),
+                general_settings=MappingProxyType({}),
+                token_counter=count_request_tokens,
+                llm_router=litellm.proxy.proxy_server.llm_router,
+                user_api_key_dict=UserAPIKeyAuth(),
+                response_id_security=None,
+                managed_files=None,
+            )
+            assert isinstance(responses_counted, dict)
+            return responses_counted["input_tokens"]
+
+
+# usage.input_tokens (plus cache_read_input_tokens on POST /v1/messages) that POST /v1/messages, POST
+# /v1/chat/completions and POST /v1/responses billed on 2026-12-25 through Perplexity xai/grok-4.3 and Azure AI Foundry
+# grok-4-1-fast-non-reasoning for these conversations, each with get_weather when it carries tool calls. Perplexity
+# bills about 19 tokens for each user message past the first and Azure about 3 per earlier pair and 22 per tool call,
+# which xAI's own grok-4.3 does not, so one flat framing per request falls further under the bill every turn. Azure's
+# Responses tool requests and Perplexity's tool requests already count over their bill by the growing tool preamble
+# the test above bounds
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "route", "conversation", "tools", "billed_prompt_tokens", "most_over"),
+    [
+        *(
+            pytest.param(_PERPLEXITY_GROK_4_3, route, conversation, False, billed, 4, id=f"perplexity-{route}-{pairs}")
+            for route, (pairs, conversation, billed) in itertools.product(
+                ("messages", "utils"),
+                ((1, _earlier_pairs(1), 270), (3, _earlier_pairs(3), 378), (6, _earlier_pairs(6), 538)),
+            )
+        ),
+        pytest.param(_PERPLEXITY_GROK_4_3, "messages", _earlier_pairs(12), False, 862, 4, id="perplexity-messages-12"),
+        pytest.param(
+            _PERPLEXITY_GROK_4_3, "responses", _as_responses_input(_earlier_pairs(12)), False, 862, 4,
+            id="perplexity-responses-12",
+        ),
+        pytest.param(
+            _PERPLEXITY_GROK_4_3, "messages", _anthropic_tool_round_trips(4), True, 404, 110,
+            id="perplexity-messages-tool-results-are-no-user-turn",
+        ),
+        pytest.param(
+            _PERPLEXITY_GROK_4_3, "messages", _anthropic_tool_round_trips(4, "Keep going."), True, 504, 110,
+            id="perplexity-messages-tool-results-with-text-are-user-turns",
+        ),
+        *(
+            pytest.param(
+                _AZURE_GROK_4_1_NON_REASONING, route, conversation, False, billed, 4, id=f"azure-{route}-{pairs}"
+            )
+            for route, (pairs, conversation, billed) in itertools.product(
+                ("messages", "utils"),
+                ((1, _earlier_pairs(1), 211), (3, _earlier_pairs(3), 287), (12, _earlier_pairs(12), 627)),
+            )
+        ),
+        pytest.param(
+            _AZURE_GROK_4_1_NON_REASONING, "responses", _as_responses_input(_earlier_pairs(6)), False, 405, 4,
+            id="azure-responses-6",
+        ),
+        pytest.param(
+            _AZURE_GROK_4_1_NON_REASONING, "messages", _anthropic_tool_round_trips(1), True, 422, 10,
+            id="azure-messages-1-tool-call",
+        ),
+        pytest.param(
+            _AZURE_GROK_4_1_NON_REASONING, "messages", _anthropic_tool_round_trips(6), True, 640, 10,
+            id="azure-messages-6-tool-calls",
+        ),
+        pytest.param(
+            _AZURE_GROK_4_1_NON_REASONING, "messages", _anthropic_parallel_tool_calls(3), True, 495, 10,
+            id="azure-messages-3-parallel-tool-calls",
+        ),
+        pytest.param(
+            _AZURE_GROK_4_1_NON_REASONING, "messages", _anthropic_tool_round_trips(4, "Keep going."), True, 581, 10,
+            id="azure-messages-tool-results-with-text",
+        ),
+        pytest.param(
+            _AZURE_GROK_4_1_NON_REASONING, "utils", _openai_tool_round_trips(6), True, 640, 20,
+            id="azure-utils-6-tool-calls",
+        ),
+        pytest.param(
+            _AZURE_GROK_4_1_NON_REASONING, "responses", _responses_tool_round_trips(6), True, 449, 90,
+            id="azure-responses-6-tool-calls",
+        ),
+    ],
+)
+async def test_a_multi_turn_conversation_counts_at_or_just_over_the_bill_on_a_host_that_frames_each_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    route: str,
+    conversation: tuple[dict[str, object], ...],
+    tools: bool,
+    billed_prompt_tokens: int,
+    most_over: int,
+):
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _single_deployment_router({"model": model, "api_base": _NATIVE_RESPONSES_BASE[model]}, {}),
+    )
+
+    counted: Final = await _route_count(route, conversation, tools)
+
+    assert (
+        billed_prompt_tokens <= counted <= billed_prompt_tokens + most_over
+    ), f"{model} counted {counted} on {route} for a conversation billed {billed_prompt_tokens}"
+
+
+async def _count_six_pairs_on_perplexity(monkeypatch: pytest.MonkeyPatch, model_info: dict[str, object]) -> int:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _single_deployment_router(
+            {"model": _PERPLEXITY_GROK_4_3, "api_base": _NATIVE_RESPONSES_BASE[_PERPLEXITY_GROK_4_3]}, model_info
+        ),
+    )
+    return await _route_count("utils", _earlier_pairs(6), False)
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+async def test_an_operator_flat_framing_turns_the_turn_framing_off_unless_the_operator_sets_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    flat_alone: Final = await _count_six_pairs_on_perplexity(monkeypatch, {"token_count_framing": 204})
+    with_turns: Final = await _count_six_pairs_on_perplexity(
+        monkeypatch, {"token_count_framing": 204, "token_count_user_turn_framing": 19}
+    )
+
+    assert with_turns - flat_alone == 6 * 19
+    assert 538 <= with_turns <= 538 + _MAX_TOKENS_OVER_A_FLAT_HOST_BILL
 
 
 @pytest.mark.usefixtures("checked_in_cost_map")
@@ -6421,6 +7768,75 @@ async def test_mistral_count_system_matches_the_generation_http_payload(
         )
         + [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hello"}]}],
     }
+
+
+_MISTRAL_THINKING_ROW: Final = "mistral/deepseek-v4-1-flash-1017"
+_MISTRAL_CHAT_REPLY: Final = {
+    "id": "chatcmpl-test",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "deepseek-v4-1-flash-1017",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "Sunny"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 57, "completion_tokens": 1, "total_tokens": 58},
+}
+
+
+async def _mistral_messages_generation(switches: Mapping[str, JsonValue]) -> None:
+    await litellm.anthropic.messages.acreate(
+        model=_MISTRAL_THINKING_ROW,
+        api_key="test-key",
+        messages=[{"role": "user", "content": _PARIS_QUESTION}],
+        max_tokens=4096,
+        **switches,
+    )
+
+
+async def _mistral_responses_generation(switches: Mapping[str, JsonValue]) -> None:
+    await litellm.aresponses(model=_MISTRAL_THINKING_ROW, api_key="test-key", input=_PARIS_QUESTION, **switches)
+
+
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_count", "generate", "switches", "sent_effort"),
+    [
+        (_messages_route_thinking_count, _mistral_messages_generation, {}, None),
+        (_messages_route_thinking_count, _mistral_messages_generation, _THINKING_ENABLED, "low"),
+        (_messages_route_thinking_count, _mistral_messages_generation, _THINKING_DISABLED, "none"),
+        (_messages_route_thinking_count, _mistral_messages_generation, {"output_config": {"effort": "low"}}, "low"),
+        (_responses_route_thinking_count, _mistral_responses_generation, {}, None),
+        (_responses_route_thinking_count, _mistral_responses_generation, {"reasoning": {"effort": "high"}}, "high"),
+        (_responses_route_thinking_count, _mistral_responses_generation, {"reasoning": {"effort": "none"}}, "none"),
+    ],
+)
+async def test_a_mistral_count_asks_with_the_reasoning_effort_the_generation_sends(
+    monkeypatch: pytest.MonkeyPatch,
+    route_count: Callable[[str, Mapping[str, JsonValue], tuple[dict[str, object], ...]], Coroutine[None, None, int]],
+    generate: Callable[[Mapping[str, JsonValue]], Coroutine[None, None, None]],
+    switches: Mapping[str, JsonValue],
+    sent_effort: str | None,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {"model_name": "mistral-thinking", "litellm_params": {"model": _MISTRAL_THINKING_ROW, "api_key": "test-key"}}
+        ]
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock:
+        counted: Final = respx.post("https://api.mistral.ai/v1/responses/input_tokens").mock(
+            return_value=httpx.Response(200, json={"input_tokens": 57})
+        )
+        generated: Final = respx.post("https://api.mistral.ai/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_MISTRAL_CHAT_REPLY)
+        )
+        assert await route_count("mistral-thinking", switches, ()) == 57
+        await generate(switches)
+
+    assert json.loads(generated.calls.last.request.content).get("reasoning_effort") == sent_effort
+    assert json.loads(counted.calls.last.request.content).get("reasoning") == (
+        None if sent_effort is None else {"effort": sent_effort}
+    )
 
 
 @pytest.mark.asyncio
@@ -8084,8 +9500,10 @@ async def test_token_counter_counts_a_custom_named_deployment_like_the_base_mode
 @pytest.fixture
 def no_huggingface_tokenizer_loaded() -> Iterator[None]:
     _HUGGINGFACE_TOKENIZER_LOAD_OUTCOMES.flush_cache()
+    litellm.utils._select_custom_tokenizer_helper.cache_clear()
     yield
     _HUGGINGFACE_TOKENIZER_LOAD_OUTCOMES.flush_cache()
+    litellm.utils._select_custom_tokenizer_helper.cache_clear()
 
 
 _LLAMA_3_HUB_TOKENIZER: Final = "Xenova/llama-3-tokenizer"
@@ -8561,6 +9979,626 @@ def test_framed_custom_named_deployment_counts_like_before_while_its_base_model_
             hub_released.set()
 
     assert _run_on_skippable_clock(count_past_the_wait) == ("local_estimate",)
+
+
+def _self_hosted_router(*deployments: tuple[str, str, object]) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": f"hosted_vllm/{model}", "api_base": "http://127.0.0.1:9/v1"},
+                "model_info": {} if custom_tokenizer is None else {"custom_tokenizer": custom_tokenizer},
+            }
+            for name, model, custom_tokenizer in deployments
+        ]
+    )
+
+
+async def _counted_by(model: str) -> str:
+    try:
+        response: Final = await _token_counter_route(
+            TokenCountRequest(model=model, messages=[{"role": "user", "content": "What is new?"}])
+        )
+    except ProxyException as e:
+        return f"{e.code} {e.message}"
+    return f"{response.tokenizer_type} {response.total_tokens}"
+
+
+@pytest.mark.usefixtures("no_huggingface_tokenizer_loaded")
+def test_count_with_a_custom_tokenizer_still_downloading_answers_503_until_the_download_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    identifier: Final = "lit-tests/hanging-custom-tokenizer"
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _self_hosted_router(("custom", "my-chat", {"identifier": identifier, "revision": "main", "auth_token": None})),
+    )
+    download_started: Final = threading.Event()
+    hub_released: Final = threading.Event()
+    downloads: Final[list[str]] = []
+
+    def hanging_download(identifier: str) -> None:
+        downloads.append(identifier)
+        download_started.set()
+        hub_released.wait(10)
+
+    _stub_hub_downloads(monkeypatch, hanging_download)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS", 30)
+
+    async def past_the_wait_then_after_the_download(loop: _SkippableClockLoop) -> tuple[str, ...]:
+        first: Final = asyncio.ensure_future(_counted_by("custom"))
+        try:
+            await asyncio.to_thread(download_started.wait, 10)
+            loop.skip(31)
+            past_the_wait: Final = await asyncio.wait_for(first, 8)
+            while_downloading: Final = await asyncio.wait_for(_counted_by("custom"), 8)
+        finally:
+            hub_released.set()
+        monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS", 1000)
+        downloaded: Final = await asyncio.wait_for(_counted_by("custom"), 8)
+        return past_the_wait, while_downloading, downloaded
+
+    past_the_wait, while_downloading, downloaded = _run_on_skippable_clock(past_the_wait_then_after_the_download)
+
+    assert past_the_wait == while_downloading
+    assert past_the_wait.startswith("503 ") and identifier in past_the_wait and "still loading" in past_the_wait
+    assert downloaded.startswith("huggingface_tokenizer ")
+    assert downloads == [identifier]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_huggingface_tokenizer_loaded")
+@pytest.mark.parametrize(
+    ("identifier", "reuse_seconds", "second_outcome", "attempts"),
+    [
+        ("lit-tests/failed-custom-tokenizer-reused", 1e9, "503", 1),
+        ("lit-tests/failed-custom-tokenizer-retried", 1e-9, "huggingface_tokenizer", 2),
+    ],
+    ids=["within_the_window", "after_the_window"],
+)
+async def test_count_with_a_custom_tokenizer_that_failed_to_load_answers_503_until_the_retry_window_passes(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    identifier: str,
+    reuse_seconds: float,
+    second_outcome: str,
+    attempts: int,
+) -> None:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _self_hosted_router(
+            ("custom", "my-chat", {"identifier": identifier, "revision": "main", "auth_token": "hf_secret_token"})
+        ),
+    )
+    downloaded: Final = litellm.utils._load_huggingface_tokenizer("deepseek")
+    downloads: Final[list[str]] = []
+
+    def hub_down_once(identifier: str, revision: str = "main", token: str | None = None) -> HuggingFace:
+        downloads.append(identifier)
+        if len(downloads) == 1:
+            raise OSError(f"401 Unauthorized for token {token}")
+        return downloaded
+
+    monkeypatch.setattr(litellm.utils.tokenizer_dispatch, "from_pretrained", hub_down_once)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_RETRY_SECONDS", reuse_seconds)
+    verbose_proxy_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.DEBUG, logger=verbose_proxy_logger.name):
+            first: Final = await _counted_by("custom")
+            second: Final = await _counted_by("custom")
+    finally:
+        verbose_proxy_logger.removeHandler(caplog.handler)
+    warnings: Final = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+
+    assert first.startswith("503 ") and identifier in first and "could not be loaded" in first
+    assert second.split()[0] == second_outcome
+    assert len(downloads) == attempts
+    assert any(identifier in message and "OSError" in message for message in warnings)
+    assert "hf_secret_token" not in first + second
+    assert not any("hf_secret_token" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_huggingface_tokenizer_loaded")
+async def test_deployments_sharing_a_custom_tokenizer_download_it_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    shared: Final = {"identifier": "lit-tests/shared-custom-tokenizer", "revision": "main", "auth_token": None}
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _self_hosted_router(("chat-a", "my-chat-a", shared), ("chat-b", "my-chat-b", shared)),
+    )
+    download_started: Final = threading.Event()
+    second_download: Final = threading.Event()
+    hub_released: Final = threading.Event()
+    downloads: Final[list[str]] = []
+
+    def hanging_download(identifier: str) -> None:
+        downloads.append(identifier)
+        (second_download if download_started.is_set() else download_started).set()
+        hub_released.wait(10)
+
+    _stub_hub_downloads(monkeypatch, hanging_download)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS", 30)
+
+    first: Final = asyncio.ensure_future(_counted_by("chat-a"))
+    try:
+        await asyncio.to_thread(download_started.wait, 10)
+        second: Final = asyncio.ensure_future(_counted_by("chat-b"))
+        await asyncio.to_thread(second_download.wait, 0.5)
+    finally:
+        hub_released.set()
+    counted: Final = await asyncio.wait_for(asyncio.gather(first, second), 8)
+
+    assert [tokenizer_type for tokenizer_type, _ in map(str.split, counted)] == ["huggingface_tokenizer"] * 2
+    assert downloads == [shared["identifier"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_huggingface_tokenizer_loaded")
+async def test_custom_tokenizer_past_the_load_cap_counts_once_a_slot_frees_within_the_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first_tokenizer: Final = "lit-tests/first-custom-tokenizer"
+    second_tokenizer: Final = "lit-tests/second-custom-tokenizer"
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _self_hosted_router(
+            ("chat-a", "my-chat-a", {"identifier": first_tokenizer, "revision": "main", "auth_token": None}),
+            ("chat-b", "my-chat-b", {"identifier": second_tokenizer, "revision": "main", "auth_token": None}),
+        ),
+    )
+    first_download_started: Final = threading.Event()
+    hub_released: Final = threading.Event()
+    downloads: Final[list[str]] = []
+
+    def slow_first_download(identifier: str) -> None:
+        downloads.append(identifier)
+        if identifier == first_tokenizer:
+            first_download_started.set()
+            hub_released.wait(10)
+
+    _stub_hub_downloads(monkeypatch, slow_first_download)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_MAX_RUNNING", 1)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS", 30)
+
+    first: Final = asyncio.ensure_future(_counted_by("chat-a"))
+    try:
+        await asyncio.to_thread(first_download_started.wait, 10)
+        second: Final = asyncio.ensure_future(_counted_by("chat-b"))
+        await asyncio.wait((second,), timeout=0.5)
+    finally:
+        hub_released.set()
+    counted: Final = await asyncio.wait_for(asyncio.gather(first, second), 8)
+
+    assert [answer.split()[0] for answer in counted] == ["huggingface_tokenizer"] * 2
+    assert downloads == [first_tokenizer, second_tokenizer]
+
+
+@pytest.mark.usefixtures("no_huggingface_tokenizer_loaded")
+def test_loaded_custom_tokenizer_keeps_counting_after_the_retry_window_while_other_downloads_fill_every_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loaded: Final = "lit-tests/loaded-custom-tokenizer"
+    stuck: Final = "lit-tests/stuck-custom-tokenizer"
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _self_hosted_router(
+            ("loaded", "my-chat-a", {"identifier": loaded, "revision": "main", "auth_token": None}),
+            ("stuck", "my-chat-b", {"identifier": stuck, "revision": "main", "auth_token": None}),
+        ),
+    )
+    stuck_download_started: Final = threading.Event()
+    hub_released: Final = threading.Event()
+
+    def stuck_download(identifier: str) -> None:
+        if identifier == stuck:
+            stuck_download_started.set()
+            hub_released.wait(10)
+
+    _stub_hub_downloads(monkeypatch, stuck_download)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_MAX_RUNNING", 1)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS", 30)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_RETRY_SECONDS", 60)
+
+    async def count_past_the_window_while_the_slot_is_held(loop: _SkippableClockLoop) -> tuple[str, ...]:
+        first: Final = await _counted_by("loaded")
+        holding_the_slot: Final = asyncio.ensure_future(_counted_by("stuck"))
+        try:
+            await asyncio.to_thread(stuck_download_started.wait, 10)
+            loop.skip(61)
+            past_the_window: Final = await asyncio.wait_for(_counted_by("loaded"), 8)
+        finally:
+            hub_released.set()
+        await asyncio.wait_for(holding_the_slot, 8)
+        return first, past_the_window
+
+    first, past_the_window = _run_on_skippable_clock(count_past_the_window_while_the_slot_is_held)
+
+    assert first.startswith("huggingface_tokenizer ")
+    assert past_the_window == first
+
+
+
+def _pinned_custom_tokenizer(identifier: str) -> dict[str, str | None]:
+    return {"identifier": identifier, "revision": "main", "auth_token": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_huggingface_tokenizer_loaded")
+async def test_custom_tokenizer_download_slower_than_the_fall_back_wait_still_counts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    identifier: Final = "lit-tests/slow-custom-tokenizer"
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _self_hosted_router(("custom", "my-chat", _pinned_custom_tokenizer(identifier))),
+    )
+    download_finished: Final = threading.Event()
+
+    def slow_download(_identifier: str) -> None:
+        download_finished.wait(0.5)
+
+    _stub_hub_downloads(monkeypatch, slow_download)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "TOKENIZER_LOAD_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS", 30)
+
+    counted: Final = await asyncio.wait_for(_counted_by("custom"), 8)
+
+    assert counted.startswith("huggingface_tokenizer ")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_huggingface_tokenizer_loaded")
+async def test_custom_tokenizer_queued_behind_another_download_gets_the_full_wait_once_its_download_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ahead: Final = "lit-tests/ahead-in-line-custom-tokenizer"
+    behind: Final = "lit-tests/behind-in-line-custom-tokenizer"
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _self_hosted_router(
+            ("ahead", "my-chat-a", _pinned_custom_tokenizer(ahead)),
+            ("behind", "my-chat-b", _pinned_custom_tokenizer(behind)),
+        ),
+    )
+    ahead_started: Final = threading.Event()
+    ahead_released: Final = threading.Event()
+    behind_released: Final = threading.Event()
+
+    def downloads_in_line(identifier: str) -> None:
+        if identifier == ahead:
+            ahead_started.set()
+            ahead_released.wait(10)
+        if identifier == behind:
+            behind_released.wait(10)
+
+    _stub_hub_downloads(monkeypatch, downloads_in_line)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_MAX_RUNNING", 1)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS", 2)
+
+    first: Final = asyncio.ensure_future(_counted_by("ahead"))
+    try:
+        await asyncio.to_thread(ahead_started.wait, 10)
+        second: Final = asyncio.ensure_future(_counted_by("behind"))
+        await asyncio.sleep(1)
+        ahead_released.set()
+        await asyncio.wait((second,), timeout=1.5)
+    finally:
+        ahead_released.set()
+        behind_released.set()
+    counted: Final = await asyncio.wait_for(asyncio.gather(first, second), 8)
+
+    assert [answer.split()[0] for answer in counted] == ["huggingface_tokenizer"] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_huggingface_tokenizer_loaded")
+@pytest.mark.parametrize(
+    "framed_model_info",
+    [{}, {"custom_tokenizer": _pinned_custom_tokenizer("lit-tests/framed-deployment-custom-tokenizer")}],
+    ids=["model name tokenizer", "own custom tokenizer"],
+)
+async def test_framed_count_still_estimates_while_custom_tokenizer_downloads_fill_every_slot(
+    monkeypatch: pytest.MonkeyPatch, framed_model_info: dict[str, dict[str, str | None]]
+) -> None:
+    stuck: Final = "lit-tests/stuck-custom-tokenizer"
+    counter: Final = _ScriptedCounter({"us.moonshotai.kimi-k3": _provider_reply("kimi", status_code=400)})
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "stuck",
+                    "litellm_params": {"model": "hosted_vllm/my-chat", "api_base": "http://127.0.0.1:9/v1"},
+                    "model_info": {"custom_tokenizer": _pinned_custom_tokenizer(stuck)},
+                },
+                {
+                    "model_name": "kimi",
+                    "litellm_params": {"model": "bedrock/us.moonshotai.kimi-k3"},
+                    "model_info": framed_model_info,
+                },
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "_get_provider_token_counter", lambda deployment, model: (counter, model, "bedrock")
+    )
+    download_started: Final = threading.Event()
+    hub_released: Final = threading.Event()
+
+    def stuck_download(identifier: str) -> None:
+        if identifier == stuck:
+            download_started.set()
+            hub_released.wait(10)
+
+    _stub_hub_downloads(monkeypatch, stuck_download)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_MAX_RUNNING", 1)
+    holding_the_slot: Final = asyncio.ensure_future(_counted_by("stuck"))
+    try:
+        await asyncio.to_thread(download_started.wait, 10)
+        framed: Final = await asyncio.wait_for(_count_status("kimi"), 5)
+    finally:
+        hub_released.set()
+        await asyncio.wait_for(holding_the_slot, 8)
+
+    assert framed == "local_estimate"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_huggingface_tokenizer_loaded")
+async def test_framed_count_estimates_with_a_custom_tokenizer_another_count_is_queued_for_behind_full_download_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stuck: Final = "lit-tests/stuck-custom-tokenizer"
+    shared: Final = "lit-tests/shared-custom-tokenizer"
+    counter: Final = _ScriptedCounter({"us.moonshotai.kimi-k3": _provider_reply("kimi", status_code=400)})
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "stuck",
+                    "litellm_params": {"model": "hosted_vllm/my-chat-a", "api_base": "http://127.0.0.1:9/v1"},
+                    "model_info": {"custom_tokenizer": _pinned_custom_tokenizer(stuck)},
+                },
+                {
+                    "model_name": "queued",
+                    "litellm_params": {"model": "hosted_vllm/my-chat-b", "api_base": "http://127.0.0.1:9/v1"},
+                    "model_info": {"custom_tokenizer": _pinned_custom_tokenizer(shared)},
+                },
+                {
+                    "model_name": "kimi",
+                    "litellm_params": {"model": "bedrock/us.moonshotai.kimi-k3"},
+                    "model_info": {"custom_tokenizer": _pinned_custom_tokenizer(shared)},
+                },
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "_get_provider_token_counter", lambda deployment, model: (counter, model, "bedrock")
+    )
+    download_started: Final = threading.Event()
+    hub_released: Final = threading.Event()
+
+    def stuck_download(identifier: str) -> None:
+        if identifier == stuck:
+            download_started.set()
+            hub_released.wait(10)
+
+    _stub_hub_downloads(monkeypatch, stuck_download)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_MAX_RUNNING", 1)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "TOKENIZER_LOAD_WAIT_SECONDS", 1)
+    holding_the_slot: Final = asyncio.ensure_future(_counted_by("stuck"))
+    try:
+        await asyncio.to_thread(download_started.wait, 10)
+        queued: Final = asyncio.ensure_future(_counted_by("queued"))
+        await asyncio.wait((queued,), timeout=0.5)
+        framed: Final = await asyncio.wait_for(_count_status("kimi"), 5)
+    finally:
+        hub_released.set()
+    await asyncio.wait_for(asyncio.gather(holding_the_slot, queued), 8)
+
+    assert framed == "local_estimate"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_huggingface_tokenizer_loaded")
+async def test_custom_tokenizer_past_the_waiting_loads_answers_503_at_once_without_queueing_a_download(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stuck: Final = "lit-tests/stuck-custom-tokenizer"
+    waiting: Final = "lit-tests/waiting-custom-tokenizer"
+    turned_away: Final = "lit-tests/turned-away-custom-tokenizer"
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _self_hosted_router(
+            ("stuck", "my-chat-a", _pinned_custom_tokenizer(stuck)),
+            ("waiting", "my-chat-b", _pinned_custom_tokenizer(waiting)),
+            ("turned-away", "my-chat-c", _pinned_custom_tokenizer(turned_away)),
+        ),
+    )
+    stuck_download_started: Final = threading.Event()
+    hub_released: Final = threading.Event()
+    downloads: Final[list[str]] = []
+
+    def stuck_download(identifier: str) -> None:
+        downloads.append(identifier)
+        if identifier == stuck:
+            stuck_download_started.set()
+            hub_released.wait(10)
+
+    _stub_hub_downloads(monkeypatch, stuck_download)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_MAX_RUNNING", 1)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "TOKENIZER_LOAD_MAX_WAITING", 1)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS", 30)
+
+    holding_the_slot: Final = asyncio.ensure_future(_counted_by("stuck"))
+    try:
+        await asyncio.to_thread(stuck_download_started.wait, 10)
+        queued: Final = asyncio.ensure_future(_counted_by("waiting"))
+        await asyncio.wait((queued,), timeout=0.5)
+        turned_away_answer: Final = await asyncio.wait_for(_counted_by("turned-away"), 5)
+    finally:
+        hub_released.set()
+    counted: Final = await asyncio.wait_for(asyncio.gather(holding_the_slot, queued), 8)
+
+    assert turned_away_answer.startswith("503 ") and turned_away in turned_away_answer
+    assert "still loading" in turned_away_answer
+    assert [answer.split()[0] for answer in counted] == ["huggingface_tokenizer"] * 2
+    assert downloads == [stuck, waiting]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_huggingface_tokenizer_loaded")
+async def test_custom_tokenizer_count_joins_its_running_download_after_many_other_tokenizers_were_counted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stuck: Final = "lit-tests/long-running-custom-tokenizer"
+    others: Final = tuple(f"lit-tests/other-custom-tokenizer-{i}" for i in range(DEFAULT_MAX_LRU_CACHE_SIZE))
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _self_hosted_router(
+            ("stuck", "my-chat", _pinned_custom_tokenizer(stuck)),
+            *((f"other-{i}", f"my-chat-{i}", _pinned_custom_tokenizer(other)) for i, other in enumerate(others)),
+        ),
+    )
+    stuck_download_started: Final = threading.Event()
+    hub_released: Final = threading.Event()
+
+    def stuck_download(identifier: str) -> None:
+        if identifier == stuck:
+            stuck_download_started.set()
+            hub_released.wait(10)
+
+    _stub_hub_downloads(monkeypatch, stuck_download)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_MAX_RUNNING", 1)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "TOKENIZER_LOAD_MAX_WAITING", len(others))
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS", 30)
+
+    first: Final = asyncio.ensure_future(_counted_by("stuck"))
+    try:
+        await asyncio.to_thread(stuck_download_started.wait, 10)
+        queued: Final = tuple(asyncio.ensure_future(_counted_by(f"other-{i}")) for i in range(len(others)))
+        await asyncio.wait(queued, timeout=2)
+        again: Final = asyncio.ensure_future(_counted_by("stuck"))
+        await asyncio.wait((again,), timeout=0.5)
+    finally:
+        hub_released.set()
+    counted: Final = await asyncio.wait_for(asyncio.gather(first, again, *queued), 20)
+
+    assert [answer.split()[0] for answer in counted] == ["huggingface_tokenizer"] * len(counted)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_huggingface_tokenizer_loaded")
+async def test_custom_tokenizer_download_starts_at_once_while_every_other_custom_tokenizer_download_hangs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hung: Final = tuple(f"lit-tests/hung-custom-tokenizer-{i}" for i in range(CUSTOM_TOKENIZER_LOAD_MAX_RUNNING - 1))
+    quick: Final = "lit-tests/quick-custom-tokenizer"
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _self_hosted_router(
+            ("quick", "my-chat", _pinned_custom_tokenizer(quick)),
+            *((f"hung-{i}", f"my-chat-{i}", _pinned_custom_tokenizer(name)) for i, name in enumerate(hung)),
+        ),
+    )
+    started: Final[list[str]] = []
+    every_hung_download_started: Final = threading.Event()
+    hub_released: Final = threading.Event()
+
+    def hung_downloads(identifier: str) -> None:
+        if identifier in hung:
+            started.append(identifier)
+            if len(started) == len(hung):
+                every_hung_download_started.set()
+            hub_released.wait(10)
+
+    _stub_hub_downloads(monkeypatch, hung_downloads)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "CUSTOM_TOKENIZER_LOAD_WAIT_SECONDS", 2)
+
+    holding_the_threads: Final = tuple(asyncio.ensure_future(_counted_by(f"hung-{i}")) for i in range(len(hung)))
+    try:
+        await asyncio.to_thread(every_hung_download_started.wait, 10)
+        quick_count: Final = await asyncio.wait_for(_counted_by("quick"), 8)
+    finally:
+        hub_released.set()
+    await asyncio.wait_for(asyncio.gather(*holding_the_threads), 20)
+
+    assert quick_count.startswith("huggingface_tokenizer ")
+
+
+@pytest.mark.usefixtures("no_huggingface_tokenizer_loaded")
+def test_custom_tokenizer_that_failed_to_load_downloads_again_once_the_503s_retry_after_passes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    identifier: Final = "lit-tests/briefly-unreachable-custom-tokenizer"
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _self_hosted_router(("custom", "my-chat", _pinned_custom_tokenizer(identifier))),
+    )
+    downloaded: Final = litellm.utils._load_huggingface_tokenizer("deepseek")
+    downloads: Final[list[str]] = []
+
+    def hub_down_once(identifier: str, revision: str = "main", token: str | None = None) -> HuggingFace:
+        downloads.append(identifier)
+        if len(downloads) == 1:
+            raise OSError("Connection reset by peer")
+        return downloaded
+
+    monkeypatch.setattr(litellm.utils.tokenizer_dispatch, "from_pretrained", hub_down_once)
+
+    async def count_again_after_retry_after(loop: _SkippableClockLoop) -> tuple[str, ...]:
+        try:
+            await _token_counter_route(
+                TokenCountRequest(model="custom", messages=[{"role": "user", "content": "What is new?"}])
+            )
+        except ProxyException as e:
+            loop.skip(float(e.headers["Retry-After"]))
+            return e.code, await _counted_by("custom")
+        return ("200",)
+
+    failed, after_retry_after = _run_on_skippable_clock(count_again_after_retry_after)
+
+    assert failed == "503"
+    assert after_retry_after.startswith("huggingface_tokenizer ")
+    assert downloads == [identifier, identifier]
+
+
+@pytest.mark.usefixtures("no_huggingface_tokenizer_loaded")
+@pytest.mark.parametrize("path", ["/v1/messages/count_tokens", "/utils/token_counter"])
+def test_custom_tokenizer_503_tells_the_client_when_to_retry(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    def hub_down(identifier: str, revision: str = "main", token: str | None = None) -> HuggingFace:
+        raise OSError("Connection reset by peer")
+
+    monkeypatch.setattr(litellm.utils.tokenizer_dispatch, "from_pretrained", hub_down)
+
+    response: Final = _post_count(
+        monkeypatch,
+        path,
+        {
+            "model_name": "custom",
+            "litellm_params": {"model": "hosted_vllm/my-chat", "api_base": "http://127.0.0.1:9/v1"},
+            "model_info": {"custom_tokenizer": _pinned_custom_tokenizer("lit-tests/unreachable-custom-tokenizer")},
+        },
+        {"model": "custom", "messages": [{"role": "user", "content": "What is new?"}]},
+        {},
+    )
+
+    assert response.status_code == 503, response.text
+    assert response.headers["retry-after"] == str(CUSTOM_TOKENIZER_RETRY_SECONDS)
 
 
 _COUNTED_HELLO: Final[Mapping[str, JsonValue]] = MappingProxyType(
@@ -9927,6 +11965,66 @@ async def test_utils_token_counter_counts_a_bare_prompt_with_a_tool_choice_like_
     )
 
     assert (with_choice.error, with_choice.total_tokens) == (False, prompt_alone.total_tokens)
+
+
+def _v41_deployment() -> CountedDeployment:
+    return CountedDeployment(
+        model="deepseek-v4-1-flash-1017",
+        custom_llm_provider="mistral",
+        params={},
+        model_info=None,
+        base_model=None,
+        model_group=None,
+        drop_params=True,
+        additional_drop_params=(),
+        allowed_openai_params=(),
+        thinks_by_default=True,
+        host_switches=ALL_THINKING_SWITCHES,
+        responses_host_switches=DEFAULT_RESPONSES_THINKING_SWITCHES,
+    )
+
+
+async def _thinking_state(settings: TokenCountSettings, deployment: Callable[[], CountedDeployment]) -> object:
+    return await _thinks_when_counted(settings, lambda: ChatCount(params={}), deployment)
+
+
+async def _sent_effort_counter(settings: TokenCountSettings, deployment: Callable[[], CountedDeployment]) -> object:
+    counter: Final = MistralTokenCounter()
+    sent: Final = await _counter_with_sent_effort(
+        counter, settings, lambda: ChatCount(params={"reasoning_effort": "high"}), deployment
+    )
+    return sent is not counter
+
+
+@pytest.mark.parametrize("resolve", [_thinking_state, _sent_effort_counter])
+def test_a_count_resolves_what_the_host_gets_without_holding_the_event_loop_or_the_default_executor(
+    resolve: Callable[[TokenCountSettings, Callable[[], CountedDeployment]], Coroutine[object, object, object]],
+) -> None:
+    settings: Final = TokenCountSettings(
+        framing=None,
+        count_model=None,
+        thinking=ThinkingFraming(thinking=24, not_thinking=0, thinks_by_default=True),
+    )
+    count_started: Final = threading.Event()
+    release_count: Final = threading.Event()
+
+    def held_v41_deployment() -> CountedDeployment:
+        count_started.set()
+        release_count.wait(timeout=30)
+        return _v41_deployment()
+
+    async def count_beside_a_chat_job_on_a_one_thread_default_pool() -> tuple[object, bool, bool]:
+        loop: Final = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        count: Final = asyncio.ensure_future(resolve(settings, held_v41_deployment))
+        chat_job_ran_while_the_count_was_held: Final = await loop.run_in_executor(
+            None, lambda: count_started.wait(timeout=30) and not release_count.is_set()
+        )
+        loop_ran_while_the_count_was_held: Final = not count.done()
+        release_count.set()
+        return await count, chat_job_ran_while_the_count_was_held, loop_ran_while_the_count_was_held
+
+    assert asyncio.run(count_beside_a_chat_job_on_a_one_thread_default_pool()) == (True, True, True)
 
 
 _PDF_BLIND_MODEL: Final = "azure_ai/DeepSeek-V4-Flash-0731"

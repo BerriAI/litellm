@@ -12375,6 +12375,8 @@ OWN_ISSUER: Final = "https://sso.example.com"
         ),
         pytest.param({"url": "https://mcp.notion.com/mcp"}, VENDOR_ISSUER, True, id="no client needed"),
         pytest.param({"preserve": True}, VENDOR_ISSUER, True, id="caller keeps what it sends"),
+        pytest.param({"moved_to": "https://api.githubcopilot.com/mcp"}, VENDOR_ISSUER, False, id="address respelled"),
+        pytest.param({"moved_to": "https://mcp.example.com/mcp"}, VENDOR_ISSUER, True, id="moved to another address"),
     ],
 )
 @pytest.mark.asyncio
@@ -12395,7 +12397,7 @@ async def test_an_edit_that_hands_back_the_discovered_issuer_does_not_store_it(
             "auth_type": MCPAuth.oauth2,
             "oauth2_flow": "authorization_code",
             "issuer": VENDOR_ISSUER,
-            **before,
+            **{field: value for field, value in before.items() if field != "moved_to"},
         }
     )
     row: Final = generate_mock_mcp_server_db_record(server_id="server-1", url=registered.url, transport="http")
@@ -12413,6 +12415,7 @@ async def test_an_edit_that_hands_back_the_discovered_issuer_does_not_store_it(
                 server_id="server-1",
                 issuer=submitted,
                 preserve_explicit_oauth_settings="preserve" in before,
+                **({"url": before["moved_to"]} if "moved_to" in before else {}),
             ),
             user_api_key_dict=generate_mock_user_api_key_auth(user_role=LitellmUserRoles.PROXY_ADMIN),
         )
@@ -12421,6 +12424,8 @@ async def test_an_edit_that_hands_back_the_discovered_issuer_does_not_store_it(
         write.call_args.args[1], exclude_unset=True, fields_set=write.call_args.kwargs["fields_set"]
     )
     assert ("issuer" in written) is stored
+    echoed: Final = not stored or "moved_to" in before
+    assert write.call_args.kwargs["discovered_issuer"] == (VENDOR_ISSUER if echoed else None)
 
 
 @pytest.mark.parametrize(

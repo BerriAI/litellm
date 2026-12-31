@@ -1,4 +1,4 @@
-"""What `mcp.toolset.read` shows and `mcp.toolset.write` changes."""
+"""What `mcp.toolset.read` shows and `mcp.toolset.create`, `.update` and `.delete` change."""
 
 import json
 import os
@@ -15,7 +15,7 @@ from integration._support.database import read_rows, write_rows
 from integration._support.mcp_roles import holder, saved_server, two_role_proxies
 
 READ: Final = "mcp.toolset.read"
-WRITE: Final = "mcp.toolset.write"
+WRITE: Final = ("mcp.toolset.create", "mcp.toolset.update", "mcp.toolset.delete")
 STORED: Final = 'SELECT toolset_name, description FROM "LiteLLM_MCPToolsetTable" WHERE toolset_id = %s'
 TAKEN: Final = {"detail": {"error": "An MCP access group already uses this name."}}
 
@@ -72,6 +72,32 @@ def test_read_shows_every_toolset_and_changes_none(scenario: Scenario, two_proxi
     assert [response.status_code for response in writes] == [403, 403, 403]
 
 
+@pytest.mark.parametrize(
+    "permission, answers", [(WRITE[0], [201, 403, 403]), (WRITE[1], [403, 200, 403]), (WRITE[2], [403, 403, 202])]
+)
+def test_each_permission_makes_only_its_own_change(
+    scenario: Scenario, two_proxies: tuple[Gateway, Gateway], permission: str, answers: list[int]
+) -> None:
+    first, second = two_proxies
+    toolset_id: Final = _created(first, scenario, first.key)
+    key: Final = holder(scenario, permission)
+
+    made: Final = second.request("POST", "/v1/mcp/toolset", {"toolset_name": _name(), "tools": []}, key=key)
+    if made.status_code == 201:
+        scenario.cleanups.callback(first.request, "DELETE", f"/v1/mcp/toolset/{made.json()['toolset_id']}")
+    changed: Final = second.request("PUT", "/v1/mcp/toolset", {"toolset_id": toolset_id, "description": "n"}, key=key)
+    removed: Final = second.request("DELETE", f"/v1/mcp/toolset/{toolset_id}", key=key)
+
+    assert [made.status_code, changed.status_code, removed.status_code] == answers
+    assert len(read_rows(STORED, (toolset_id,))) == (0 if permission == WRITE[2] else 1)
+
+
+def test_with_roles_off_a_holder_is_told_nothing_about_toolset_servers(gateway: Gateway, scenario: Scenario) -> None:
+    saved_server(gateway, scenario)
+
+    assert _marks(gateway, holder(scenario, *WRITE)) == {}
+
+
 def test_with_roles_off_a_holder_is_answered_like_anyone_else(gateway: Gateway, scenario: Scenario) -> None:
     toolset_id: Final = _created(gateway, scenario, gateway.key)
     name: Final = _name()
@@ -87,7 +113,7 @@ def test_with_roles_off_a_holder_is_answered_like_anyone_else(gateway: Gateway, 
         responses: Final = (gateway.request(method, path, body, key=key) for method, path, body in requests)
         return [(response.status_code, response.json()) for response in responses]
 
-    by_holder: Final = answers(holder(scenario, READ, WRITE))
+    by_holder: Final = answers(holder(scenario, READ, *WRITE))
 
     assert by_holder == answers(holder(scenario))
     assert [status for status, _ in by_holder] == [200, 403, 403, 403, 403]
@@ -100,7 +126,7 @@ def test_write_without_read_answers_an_edit_with_only_what_was_sent(
     scenario: Scenario, two_proxies: tuple[Gateway, Gateway]
 ) -> None:
     first, second = two_proxies
-    writer: Final = holder(scenario, WRITE)
+    writer: Final = holder(scenario, *WRITE)
     server_id: Final = saved_server(first, scenario)
     toolset_id: Final = _created(
         first,
@@ -131,7 +157,7 @@ def test_only_a_proxy_admin_gives_a_toolset_the_name_of_an_access_group(
     first, second = two_proxies
     group: Final = f"group_{uuid.uuid4().hex[:12]}"
     saved_server(first, scenario, mcp_access_groups=[group])
-    writer: Final = holder(scenario, READ, WRITE)
+    writer: Final = holder(scenario, READ, *WRITE)
     toolset_id: Final = _created(first, scenario, writer)
 
     created: Final = second.request("POST", "/v1/mcp/toolset", {"toolset_name": group, "tools": []}, key=writer)
@@ -168,7 +194,7 @@ def test_a_role_adds_only_tools_of_servers_it_may_hand_out(
     scenario: Scenario, two_proxies: tuple[Gateway, Gateway]
 ) -> None:
     first, second = two_proxies
-    writer: Final = holder(scenario, READ, WRITE)
+    writer: Final = holder(scenario, READ, *WRITE)
     remote, program, waiting = saved_server(first, scenario), _program(first, scenario), saved_server(first, scenario)
     write_rows(
         'UPDATE "LiteLLM_MCPServerTable" SET approval_status = %s WHERE server_id = %s', ("pending_review", waiting)
@@ -201,24 +227,32 @@ def test_a_role_adds_only_tools_of_servers_it_may_hand_out(
     assert _entries(made_by_admin) == [_tool(remote)]
 
 
+def _marks(proxy: Gateway, key: str) -> dict[str, object]:
+    """``can_add_to_toolset`` of every listed server that carries it."""
+    response: Final = proxy.request("GET", "/v1/mcp/server", key=key)
+    assert response.status_code == 200, response.text
+    return {
+        str(each["server_id"]): each["can_add_to_toolset"] for each in response.json() if "can_add_to_toolset" in each
+    }
+
+
+@pytest.mark.parametrize("sees", [(), ("mcp.server.read",)], ids=["granted-servers", "every-server"])
 def test_a_role_is_told_which_servers_it_may_add_and_the_save_agrees(
-    scenario: Scenario, two_proxies: tuple[Gateway, Gateway]
+    scenario: Scenario, two_proxies: tuple[Gateway, Gateway], sees: tuple[str, ...]
 ) -> None:
     first, second = two_proxies
-    writer: Final = holder(scenario, WRITE)
-    remote, program, waiting = saved_server(first, scenario), _program(first, scenario), saved_server(first, scenario)
+    remote: Final = saved_server(first, scenario, allow_all_keys=True)
+    program, waiting = _program(first, scenario), saved_server(first, scenario)
     write_rows(
         'UPDATE "LiteLLM_MCPServerTable" SET approval_status = %s WHERE server_id = %s', ("pending_review", waiting)
     )
+    every: Final = (remote, program, waiting)
+    writer: Final = holder(scenario, *WRITE, *sees)
 
-    asked: Final = {"server_ids": [remote, program, waiting]}
-    told: Final = second.request("POST", "/v1/mcp/toolset/addable_servers", asked, key=writer)
-    untold: Final = second.request("POST", "/v1/mcp/toolset/addable_servers", asked, key=holder(scenario, READ))
-    assert told.status_code == 200, told.text
-    addable: Final = set(told.json()["server_ids"])
+    marks: Final = _marks(second, writer)
     answers: Final = {
         each: second.request("POST", "/v1/mcp/toolset", {"toolset_name": _name(), "tools": [_tool(each)]}, key=writer)
-        for each in (remote, program, waiting)
+        for each in every
     }
     made: Final = tuple(str(each.json()["toolset_id"]) for each in answers.values() if each.status_code == 201)
     scenario.cleanups.callback(
@@ -226,9 +260,20 @@ def test_a_role_is_told_which_servers_it_may_add_and_the_save_agrees(
     )
     saves: Final = {each: answer.status_code for each, answer in answers.items()}
 
-    assert {each: each in addable for each in saves} == {remote: True, program: False, waiting: False}
     assert saves == {remote: 201, program: 403, waiting: 403}
-    assert untold.status_code == 403, untold.text
+    assert marks[remote] is True
+    assert {each: marks[each] for each in every if each in marks} == {
+        each: saves[each] == 201 for each in every if each in marks
+    }
+    assert set(marks) >= ({remote, program} if sees else {remote})  # a waiting server is not listed
+
+
+def test_only_a_role_that_changes_toolsets_is_told(scenario: Scenario, two_proxies: tuple[Gateway, Gateway]) -> None:
+    first, second = two_proxies
+    saved_server(first, scenario)
+    others: Final = (first.key, holder(scenario), holder(scenario, READ), holder(scenario, "mcp.server.read"))
+
+    assert [_marks(second, key) for key in others] == [{}, {}, {}, {}]
 
 
 def test_a_role_naming_more_servers_than_one_query_binds_is_refused(
@@ -238,7 +283,7 @@ def test_a_role_naming_more_servers_than_one_query_binds_is_refused(
     tools: Final = [{"server_id": f"no-such-{index}", "tool_name": "search"} for index in range(40_000)]
 
     response: Final = first.request(
-        "POST", "/v1/mcp/toolset", {"toolset_name": _name(), "tools": tools}, key=holder(scenario, WRITE)
+        "POST", "/v1/mcp/toolset", {"toolset_name": _name(), "tools": tools}, key=holder(scenario, *WRITE)
     )
 
     assert response.status_code == 403, response.text
@@ -248,7 +293,7 @@ def test_an_entry_removed_while_a_role_edits_does_not_come_back(
     scenario: Scenario, two_proxies: tuple[Gateway, Gateway]
 ) -> None:
     first, second = two_proxies
-    writer: Final = holder(scenario, WRITE)
+    writer: Final = holder(scenario, *WRITE)
     program: Final = _program(first, scenario)
     toolset_id: Final = _created(first, scenario, first.key, tools=[_tool(program)])
     body: Final = {"toolset_id": toolset_id, "tools": [_tool(program)]}
@@ -287,7 +332,7 @@ def test_a_holder_gets_the_error_a_proxy_admin_gets(
 ) -> None:
     first, _ = two_proxies
 
-    by_role: Final = first.request(method, path, body, key=holder(scenario, READ, WRITE))
+    by_role: Final = first.request(method, path, body, key=holder(scenario, READ, *WRITE))
     by_admin: Final = first.request(method, path, body)
 
     assert (by_role.status_code, by_role.json()) == (by_admin.status_code, by_admin.json())
