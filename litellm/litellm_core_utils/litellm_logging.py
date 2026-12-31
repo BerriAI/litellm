@@ -8059,7 +8059,7 @@ def start_sentry(dsn: str) -> None:
         import sentry_sdk
     except ImportError:
         print_verbose("Package 'sentry_sdk' is missing. Installing it...")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "sentry_sdk"])
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "sentry-sdk==2.21.0"])
         import sentry_sdk
     from litellm.litellm_core_utils.sentry_scrubbing import build_sentry_init_options
 
@@ -8115,7 +8115,7 @@ def set_callbacks(
                     from slack_bolt import App
                 except ImportError:
                     print_verbose("Package 'slack_bolt' is missing. Installing it...")
-                    subprocess.check_call([sys.executable, "-m", "pip", "install", "slack_bolt"])
+                    subprocess.check_call([sys.executable, "-m", "pip", "install", "slack-bolt==1.30.0"])
                     from slack_bolt import App
                 slack_app = App(
                     token=os.environ.get("SLACK_API_TOKEN"),
