@@ -2971,11 +2971,11 @@ def _function_definitions_for_tool(tool: Mapping[str, object]) -> Iterable[Mappi
     if "input_schema" not in tool and is_custom_tool_fields(tool.get("type"), function, custom):
         yield _custom_tool_definition(custom if custom is not None else tool)
         return
-    declarations: Final = tool.get("function_declarations") or tool.get("functionDeclarations")
-    if isinstance(declarations, list):
+    declarations: Final = as_object_list(tool.get("functionDeclarations") or tool.get("function_declarations"))
+    if declarations is not None:
         for declaration in declarations:
-            if isinstance(declaration, Mapping):
-                yield declaration
+            if (fields := as_str_mapping(declaration)) is not None:
+                yield _google_declaration_definition(fields)
         return
     input_schema: Final = tool.get("input_schema")
     parameters: Final = input_schema or tool.get("parameters") or {}
@@ -3005,6 +3005,18 @@ def _custom_tool_definition(custom: Mapping[str, object]) -> Mapping[str, object
         "name": custom.get("name"),
         **({"description": "\n".join(description_parts)} if description_parts else {}),
     }
+
+
+_GOOGLE_DECLARATION_PARAMETERS_KEYS: Final = ("parametersJsonSchema", "parameters_json_schema", "parameters")
+
+
+def _google_declaration_definition(declaration: Mapping[str, object]) -> Mapping[str, object]:
+    selected: Final = next(
+        (declaration[key] for key in _GOOGLE_DECLARATION_PARAMETERS_KEYS if declaration.get(key) is not None), None
+    )
+    parameters: Final = as_str_mapping(selected)
+    fields: Final = {key: value for key, value in declaration.items() if key not in _GOOGLE_DECLARATION_PARAMETERS_KEYS}
+    return fields if parameters is None else {**fields, "parameters": parameters}
 
 
 def _format_single_function_definition(function: Mapping[str, object]) -> tuple[str, ...]:
