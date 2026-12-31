@@ -400,6 +400,89 @@ class TestTablePassedToAHelper:
         )
         assert _tables(tmp_path, source) == ("LiteLLM_SpendLogs",)
 
+    _SHARED = "async def read_rows_of(table, where):\n    return await table.find_many(where=where)\n"
+
+    def _across_modules(self, tmp_path: Path, caller: str) -> tuple:
+        files = {"helpers.py": self._SHARED, "module.py": caller}
+        return tuple((f.path.name, f.table, f.line) for f in _scan(tmp_path, files))
+
+    @pytest.mark.parametrize(
+        "imported, name",
+        [
+            ("from helpers import read_rows_of", "read_rows_of"),
+            ("from helpers import (\n    read_rows_of as rows,\n)", "rows"),
+        ],
+    )
+    def test_a_table_passed_to_a_helper_imported_from_another_module_is_reported_at_the_read(
+        self, tmp_path, imported, name
+    ):
+        caller = (
+            f"{imported}\n\n\nasync def caller(prisma_client, k):\n"
+            f'    return await {name}(prisma_client.db.litellm_spendlogs, {{"api_key": k}})\n'
+        )
+        assert self._across_modules(tmp_path, caller) == (("helpers.py", "LiteLLM_SpendLogs", 2),)
+
+    def test_a_keyed_filter_passed_from_another_module_bounds_the_read(self, tmp_path):
+        caller = (
+            "from helpers import read_rows_of\n\n\nasync def caller(prisma_client, k):\n"
+            '    return await read_rows_of(prisma_client.db.litellm_spendlogs, {"request_id": k})\n'
+        )
+        assert self._across_modules(tmp_path, caller) == ()
+
+    def test_a_same_named_function_the_caller_defines_itself_is_not_the_helper(self, tmp_path):
+        caller = (
+            "def read_rows_of(table, where):\n    return None\n\n\nasync def caller(prisma_client):\n"
+            "    return await read_rows_of(prisma_client.db.litellm_spendlogs, {})\n"
+        )
+        assert self._across_modules(tmp_path, caller) == ()
+
+    _CHUNKED = (
+        "def _chunk_filter(field, chunk, where):\n"
+        '    membership = {field: {"in": list(chunk)}}\n'
+        "    if where is None:\n"
+        "        return membership\n"
+        '    return {"AND": (dict(where), membership)}\n\n\n'
+        "async def _each_chunk(field, values, where, run):\n"
+        "    starts = range(0, len(values), 100)\n"
+        "    return [await run(_chunk_filter(field, values[at : at + 100], where)) for at in starts]\n\n\n"
+        "async def find_many_in(table, field, values, *, where=None):\n"
+        "    return await _each_chunk(field, values, where, lambda chunk: table.find_many(where=chunk))\n"
+    )
+
+    @pytest.mark.parametrize(
+        "arguments, reported",
+        [
+            ('prisma_client.db.litellm_endusertable, "user_id", ids', ()),
+            ('prisma_client.db.litellm_endusertable, "user_id", ids, where={"alias": x}', ()),
+            ('prisma_client.db.litellm_endusertable, "alias", ids', (("chunked.py", "LiteLLM_EndUserTable", 14),)),
+            ("prisma_client.db.litellm_endusertable, field, ids", (("chunked.py", "LiteLLM_EndUserTable", 14),)),
+        ],
+    )
+    def test_a_filter_built_from_a_field_name_and_handed_to_the_read_through_a_callback_is_followed(
+        self, tmp_path, arguments, reported
+    ):
+        files = {
+            "chunked.py": self._CHUNKED,
+            "module.py": f"from chunked import find_many_in\n\n\nasync def caller(prisma_client, ids, field, x):\n"
+            f"    return await find_many_in({arguments})\n",
+        }
+        assert tuple((f.path.name, f.table, f.line) for f in _scan(tmp_path, files)) == reported
+
+    def test_a_method_of_a_class_imported_from_another_module_is_followed_to_its_call_sites(self, tmp_path):
+        files = {
+            "jobs.py": (
+                "class Job:\n    async def fetch(self, table, take):\n        return await table.find_many(take=take)\n"
+            ),
+            "module.py": (
+                "from jobs import Job\n\n\nasync def caller(prisma_client):\n"
+                "    await Job().fetch(prisma_client.db.litellm_usertable, 50)\n"
+                "    return await Job().fetch(prisma_client.db.litellm_spendlogs, None)\n"
+            ),
+        }
+        assert tuple((f.path.name, f.table, f.line) for f in _scan(tmp_path, files)) == (
+            ("jobs.py", "LiteLLM_SpendLogs", 3),
+        )
+
 
 class TestWhereFilters:
     @pytest.mark.parametrize(
@@ -767,6 +850,15 @@ class TestRawSql:
             'SELECT COUNT(*) FROM "LiteLLM_SpendLogs" WHERE api_key = $1',
             'SELECT * FROM "LiteLLM_DailyTeamSpend" WHERE date = $1',
             'SELECT * FROM "LiteLLM_SpendLogToolIndex" t JOIN "LiteLLM_DailyModelUsage" m ON m.model = t.tool_name',
+            'SELECT * FROM "LiteLLM_SpendLogs" ORDER BY "startTime" DESC LIMIT ALL',
+            'SELECT * FROM "LiteLLM_SpendLogs" LIMIT NULL',
+            'SELECT array_agg(request_id) FROM "LiteLLM_SpendLogs" WHERE team_id = $1 LIMIT 1',
+            'SELECT json_agg(s) FROM "LiteLLM_SpendLogs" s LIMIT 1',
+            'SELECT jsonb_object_agg(request_id, team_id) FROM "LiteLLM_SpendLogs" LIMIT 1',
+            "SELECT string_agg(request_id, ',') FROM \"LiteLLM_SpendLogs\" LIMIT 1",
+            'SELECT xmlagg(request_id) FROM "LiteLLM_SpendLogs" LIMIT 1',
+            'SELECT bool_or(team_id IS NULL) FROM "LiteLLM_SpendLogs" LIMIT 1',
+            'SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY "startTime") FROM "LiteLLM_SpendLogs" LIMIT 1',
         ],
     )
     def test_unbounded_sql_is_reported(self, tmp_path, sql):
@@ -794,6 +886,7 @@ class TestRawSql:
             'SELECT * FROM "LiteLLM_SpendLogs" WHERE team_id = $2 AND (request_id = $1 OR request_id = $3)',
             'SELECT * FROM "LiteLLM_ErrorLogs" WHERE error_id = $1',
             'SELECT * FROM "LiteLLM_SpendLogs" WHERE team_id = $2 OR request_id = $1 LIMIT 10',
+            'SELECT aggregate_id FROM "LiteLLM_SpendLogs" ORDER BY "startTime" LIMIT $1',
         ],
     )
     def test_bounded_sql_is_not_reported(self, tmp_path, sql):
@@ -873,6 +966,155 @@ class TestRawSql:
     def test_a_lower_index_rows_share_is_no_bound(self):
         shared = 'CREATE INDEX IF NOT EXISTS "u_email_lower" ON "LiteLLM_UserTable"(LOWER("user_email"));'
         assert checker.lower_indexes((shared,)) == frozenset()
+
+
+class TestTableNameFromAPythonValue:
+    _LOGS = "LOGS = '\"LiteLLM_SpendLogs\"'\n"
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            'SPEND_LOGS_TABLE = "LiteLLM_SpendLogs"\n'
+            "QUERY = f'SELECT * FROM \"{SPEND_LOGS_TABLE}\" WHERE team_id = $1'\n",
+            _LOGS + 'def q():\n    return f"SELECT * FROM {LOGS}"\n',
+            _LOGS + 'QUERY = "SELECT * FROM " + LOGS + " WHERE team_id = $1"\n',
+            "class Repo:\n    TABLE = '\"LiteLLM_SpendLogs\"'\n\n"
+            '    def q(self):\n        return f"SELECT * FROM {self.TABLE}"\n',
+            'class Repo:\n    TABLE: str = \'"LiteLLM_SpendLogs"\'\n\n\nQUERY = f"SELECT * FROM {Repo.TABLE}"\n',
+        ],
+    )
+    def test_a_table_named_by_a_constant_is_read(self, tmp_path, source):
+        assert _tables(tmp_path, source) == ("LiteLLM_SpendLogs",)
+
+    def test_a_constant_imported_from_another_module_names_the_table(self, tmp_path):
+        files = {
+            "names.py": 'SPEND_LOGS_TABLE = "LiteLLM_SpendLogs"\n',
+            "module.py": (
+                "from names import SPEND_LOGS_TABLE as LOGS\n\n\n"
+                "def q():\n    return f'SELECT * FROM \"{LOGS}\" WHERE team_id = $1'\n"
+            ),
+        }
+        assert tuple((f.path.name, f.table) for f in _scan(tmp_path, files)) == (("module.py", "LiteLLM_SpendLogs"),)
+
+    _SOURCES = (
+        "from dataclasses import dataclass\n\n\n"
+        "@dataclass(frozen=True, slots=True)\nclass _Source:\n    table: str\n    column: str\n\n\n"
+        "_SOURCES = {\n"
+        '    "team": _Source(\'"LiteLLM_DailyTeamSpend"\', "team_id"),\n'
+        '    "user": _Source(column="user_id", table=\'"LiteLLM_UserTable"\'),\n'
+        '    "gateway": _Source(\'"LiteLLM_TeamTable"\', "team_id"),\n'
+        "}\n"
+        "_TUPLES = {\n"
+        '    "team": (\'"LiteLLM_DailyTeamSpend"\', "team_id"),\n'
+        '    "logs": (\'"LiteLLM_SpendLogs"\', "api_key"),\n'
+        "}\n\n\n"
+    )
+
+    def test_a_record_picked_by_a_parameter_is_checked_against_every_table_it_can_name(self, tmp_path):
+        source = self._SOURCES + (
+            "def page(scope):\n    source = _SOURCES[scope]\n"
+            '    return f"SELECT SUM(spend) FROM {source.table} LIMIT $1"\n'
+        )
+        assert sorted(_tables(tmp_path, source)) == ["LiteLLM_DailyTeamSpend", "LiteLLM_UserTable"]
+
+    def test_a_tuple_unpacked_from_a_mapping_names_each_table(self, tmp_path):
+        source = self._SOURCES + (
+            "def history(scope):\n    table, column = _TUPLES[scope]\n"
+            '    return f"SELECT * FROM requested r LEFT JOIN {table} d ON d.{column} = r.id"\n'
+        )
+        assert sorted(_tables(tmp_path, source)) == ["LiteLLM_DailyTeamSpend", "LiteLLM_SpendLogs"]
+
+    def test_a_constant_key_picks_its_own_entry(self, tmp_path):
+        source = self._SOURCES + "QUERY = f\"SELECT * FROM {_SOURCES['user'].table}\"\n"
+        assert _tables(tmp_path, source) == ("LiteLLM_UserTable",)
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            _LOGS + 'QUERY = f"SELECT * FROM {LOGS} WHERE request_id = $1"\n',
+            _LOGS + 'QUERY = f"SELECT * FROM {LOGS} ORDER BY request_id LIMIT 10"\n',
+            _LOGS + 'QUERY = f"SELECT * FROM {LOGS} l JOIN teams t ON l.request_id = t.id WHERE t.id = $1"\n',
+            'TEAMS = \'"LiteLLM_TeamTable"\'\nQUERY = f"SELECT * FROM {TEAMS}"\n',
+            'def q(table):\n    return f"SELECT * FROM {table}"\n',
+            _LOGS + 'LOGS = choose()\nQUERY = f"SELECT * FROM {LOGS}"\n',
+        ],
+    )
+    def test_a_bounded_read_or_a_value_that_does_not_resolve_is_not_reported(self, tmp_path, source):
+        assert _reported(tmp_path, source) == ()
+
+
+_VIEWS = (
+    'TAGS = """CREATE OR REPLACE VIEW "DailyTagSpend" AS\n'
+    'SELECT tag, DATE("startTime") AS day, COUNT(*) AS requests FROM "LiteLLM_SpendLogs" GROUP BY tag, day;"""\n'
+    'USERS = """CREATE VIEW "UserView" AS SELECT u.*, t.team_alias FROM "LiteLLM_UserTable" u\n'
+    'LEFT JOIN "LiteLLM_TeamTable" t ON t.team_id = u.user_id"""\n'
+    "NESTED = 'CREATE VIEW nested_tags AS SELECT * FROM \"DailyTagSpend\" WHERE requests > 0'\n"
+    'SNAPSHOT = """CREATE MATERIALIZED VIEW "TagSnapshot" AS\n'
+    'SELECT tag, COUNT(*) FROM "LiteLLM_SpendLogs" GROUP BY tag"""\n'
+    'RECENT = \'CREATE VIEW "RecentLogs" AS SELECT * FROM "LiteLLM_SpendLogs" ORDER BY "startTime" DESC LIMIT 100\'\n'
+)
+
+
+class TestViews:
+    def _found(self, tmp_path: Path, sql: str) -> tuple:
+        files = {"views.py": _VIEWS, "module.py": f"QUERY = {sql!r}\n"}
+        return tuple(f.table for f in _scan(tmp_path, files) if f.path.name == "module.py")
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            'SELECT * FROM "DailyTagSpend"',
+            'SELECT * FROM "DailyTagSpend" LIMIT 1',
+            'SELECT * FROM "DailyTagSpend" WHERE tag = $1 AND day = $2',
+        ],
+    )
+    def test_a_view_that_aggregates_a_growing_table_is_unbounded_whatever_the_outer_query_says(self, tmp_path, sql):
+        assert self._found(tmp_path, sql) == ("DailyTagSpend",)
+
+    def test_a_view_over_an_aggregating_view_aggregates_too(self, tmp_path):
+        assert self._found(tmp_path, "SELECT * FROM nested_tags LIMIT 1") == ("nested_tags",)
+
+    @pytest.mark.parametrize(
+        "sql, view",
+        [
+            ('SELECT * FROM "UserView"', "UserView"),
+            ('SELECT * FROM "UserView" WHERE team_alias = $1', "UserView"),
+            ('SELECT * FROM "TagSnapshot" WHERE tag = $1', "TagSnapshot"),
+        ],
+    )
+    def test_a_projecting_or_stored_view_with_no_bound_is_reported(self, tmp_path, sql, view):
+        assert self._found(tmp_path, sql) == (view,)
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            'SELECT * FROM "UserView" LIMIT 10',
+            'SELECT * FROM "UserView" WHERE user_id = $1',
+            'SELECT * FROM "TagSnapshot" LIMIT 10',
+            'SELECT * FROM "RecentLogs"',
+            'SELECT * FROM "UndefinedView"',
+        ],
+    )
+    def test_a_projecting_or_stored_view_is_bounded_the_usual_ways_and_a_bounded_view_does_not_grow(
+        self, tmp_path, sql
+    ):
+        assert self._found(tmp_path, sql) == ()
+
+    def test_a_view_defined_in_a_sql_file_is_known(self, tmp_path):
+        paths = _write(
+            tmp_path,
+            {
+                "views.sql": (
+                    'CREATE VIEW "TeamUsage" AS\nSELECT team_id, COUNT(*) FROM "LiteLLM_SpendLogs" GROUP BY 1;\n'
+                ),
+                "module.py": "QUERY = 'SELECT * FROM \"TeamUsage\" LIMIT 5'\n",
+            },
+        )
+        findings = checker.scan(paths, checker.parse_schema(SCHEMA))
+        assert tuple((f.path.name, f.table) for f in findings) == (
+            ("module.py", "TeamUsage"),
+            ("views.sql", "LiteLLM_SpendLogs"),
+        )
 
 
 class TestSqlFiles:
@@ -1125,4 +1367,11 @@ class TestBaseline:
         )
         assert self._run(tmp_path) == 0
         _write(tmp_path / "no-migrations" / "002_drop", {"migration.sql": 'DROP INDEX "u_lower";'})
+        assert self._run(tmp_path) == 1
+
+    def test_views_come_from_the_migrations_directory(self, tmp_path):
+        _write(tmp_path / "src", {"module.py": "QUERY = 'SELECT * FROM \"TeamUsage\" LIMIT 5'\n"})
+        assert self._run(tmp_path) == 0
+        view = 'CREATE VIEW "TeamUsage" AS SELECT team_id, COUNT(*) FROM "LiteLLM_SpendLogs" GROUP BY team_id;'
+        _write(tmp_path / "no-migrations" / "001_view", {"migration.sql": view})
         assert self._run(tmp_path) == 1
