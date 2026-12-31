@@ -1018,11 +1018,7 @@ def _redacted_gateway_mcp_tool_results_part(part: object, redacted_str: str) -> 
     return {
         **part_mapping,
         "text": json.dumps(
-            [
-                {**result, **({"result": redacted_str} if result.get("result") is not None else {})}
-                for result in results
-            ],
-            indent=2,
+            [{**result, **({"result": redacted_str} if result.get("result") is not None else {})} for result in results]
         ),
     }
 
