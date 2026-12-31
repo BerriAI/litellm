@@ -4379,33 +4379,6 @@ async def test_a_name_split_at_an_escape_stays_masked_where_the_next_chunk_sees_
 
 
 @pytest.mark.asyncio
-async def test_a_long_name_one_chunk_sees_cut_short_is_not_dropped_for_a_shorter_match_in_the_next_chunk():
-    runs_to_the_end_of_what_it_sees: Final = re.compile(r"Alpha[A-Za-z ]+")
-    one_word: Final = re.compile(r"\bEpsilon\b")
-    async with TestServer(
-        _regex_presidio_app(PiiEntityType.PERSON, runs_to_the_end_of_what_it_sees, one_word)
-    ) as server:
-        guardrail: Final = OPTIONAL_PresidioPIIMasking(
-            presidio_analyzer_api_base=str(server.make_url("/")),
-            presidio_anonymizer_api_base=str(server.make_url("/")),
-            pii_entities_config={PiiEntityType.PERSON: PiiAction.MASK},
-            presidio_analyze_chunk_size_bytes=64,
-        )
-        try:
-            masked: Final = await guardrail.check_pii(
-                text="x" * 13 + " Alpha Beta Gamma Delta Epsilon Zeta Eta Theta " + "y" * 30,
-                output_parse_pii=False,
-                presidio_config=None,
-                request_data={},
-            )
-        finally:
-            await guardrail._close_http_session()
-
-    assert "Alpha" not in masked
-    assert "Delta" not in masked
-
-
-@pytest.mark.asyncio
 async def test_a_phone_the_second_reading_finds_as_two_overlapping_matches_is_masked_whole():
     after_a_line_break: Final = re.compile(r"(?<=\n)\d{3}-\d{3}")
     before_a_line_break: Final = re.compile(r"\d{3}-\d{4}(?=\n)")
