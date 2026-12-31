@@ -5,7 +5,8 @@ admin, the model the request names."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter
@@ -79,10 +80,10 @@ def _scope_models(auth: object, routed_model: object, request: Mapping[str, obje
 
 
 def caller_fields(
-    request: Mapping[str, object], routed_model: object, registry: RouterRegistry
+    request: Mapping[str, object], routed_model: object, registry: RouterRegistry, hop_models: Iterable[str] = ()
 ) -> Mapping[str, object]:
     """``proxy_admin``, ``allowed_models``, ``key_models``, ``scope_models`` and ``admin_model`` for the Rust request
-    document of a call for ``routed_model``."""
+    document of a call for ``routed_model`` whose fallbacks may route to ``hop_models``."""
     auth: Final[object] = request_user_api_key_auth(request)
     if auth is None:
         return {}
@@ -90,7 +91,8 @@ def caller_fields(
     allowed: Final = sorted({*key, *_names(getattr(auth, "team_models", None))})
     listed_scopes: Final = _scope_models(auth, routed_model, request)
     scopes: Final = (
-        wildcard_scope_grants(routed_model, listed_scopes, get_request_team_id(request), registry) or listed_scopes
+        wildcard_scope_grants((routed_model, *hop_models), listed_scopes, get_request_team_id(request), registry)
+        or listed_scopes
     )
     admin: Final = is_proxy_admin_request(request)
     model: Final = _admin_model(request) if admin else None
@@ -123,33 +125,42 @@ def _patterned(scope: tuple[str, ...]) -> bool:
     return any("*" in model for model in scope)
 
 
-def wildcard_scope_grants(
-    name: object, scope_models: object, team_id: str | None, registry: RouterRegistry
-) -> tuple[tuple[str, ...], ...] | None:
-    """Each scope whose wildcard pattern reaches the requested model (or a pinned deployment's model) grants
-    every deployment of it, as auth grants it, so the name is added to it. None when no scope changes. Only a
-    scope holding a pattern costs a registry lookup, and one lookup serves them all."""
-    scopes: Final = _SCOPES.validate_python(scope_models) if scope_models else ()
-    if not isinstance(name, str):
-        return None
-    candidates: Final = tuple(scope for scope in scopes if name not in scope and _patterned(scope))
-    if not candidates:
-        return None
-    from litellm.proxy.auth.auth_checks import model_matches_any_wildcard_pattern_in_list
-
+def _wildcard_reach(name: str, team_id: str | None, registry: RouterRegistry) -> tuple[str, frozenset[str]]:
+    """The model name a wildcard pattern is matched against for ``name`` (a pinned deployment's model for a
+    deployment id) and the access groups that model's deployments carry, which are never patterns."""
     deployment: Final = None if name in registry.index("model_name") else registry.deployment(name)
     model_name: Final = deployment.model_name if deployment is not None else name
-    access_groups: Final = registry.access_groups(model_name=model_name, team_id=team_id)
-    reached: Final = frozenset(
-        scope
-        for scope in candidates
-        if model_matches_any_wildcard_pattern_in_list(
+    return model_name, frozenset(registry.access_groups(model_name=model_name, team_id=team_id))
+
+
+def _reached_names(scope: tuple[str, ...], reaches: Mapping[str, tuple[str, frozenset[str]]]) -> tuple[str, ...]:
+    from litellm.proxy.auth.auth_checks import model_matches_any_wildcard_pattern_in_list
+
+    return tuple(
+        name
+        for name, (model_name, access_groups) in reaches.items()
+        if name not in scope
+        and model_matches_any_wildcard_pattern_in_list(
             model_name, tuple(model for model in scope if model not in access_groups)
         )
     )
-    if not reached:
+
+
+def wildcard_scope_grants(
+    names: tuple[object, ...], scope_models: object, team_id: str | None, registry: RouterRegistry
+) -> tuple[tuple[str, ...], ...] | None:
+    """Each scope whose wildcard pattern reaches a model the call may route to (the requested one, a fallback
+    hop's, or a pinned deployment's model) grants every deployment of it, as auth grants it, so the name is added
+    to it. None when no scope changes. Only a scope holding a pattern costs registry lookups, one per name."""
+    scopes: Final = _SCOPES.validate_python(scope_models) if scope_models else ()
+    if not any(map(_patterned, scopes)):
         return None
-    return tuple((*scope, name) if scope in reached else scope for scope in scopes)
+    named: Final = dict.fromkeys(name for name in names if isinstance(name, str))
+    reaches: Final = MappingProxyType({name: _wildcard_reach(name, team_id, registry) for name in named})
+    granted: Final = tuple(
+        (*scope, *_reached_names(scope, reaches)) if _patterned(scope) else scope for scope in scopes
+    )
+    return granted if granted != scopes else None
 
 
 def _router_weights_error(raw: object) -> BaseException:

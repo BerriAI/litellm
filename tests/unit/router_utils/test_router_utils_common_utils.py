@@ -605,6 +605,45 @@ async def test_a_wildcard_route_is_narrowed_by_model_scopes_only(auth: UserAPIKe
 
 
 @pytest.mark.asyncio
+async def test_a_fallback_hop_to_a_wildcard_model_gets_the_grant_a_direct_call_gets() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "key-0", "mock_response": "primary"},
+                "model_info": {"id": "primary", "access_groups": ["G"]},
+            },
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "key-1", "mock_response": "open"},
+                "model_info": {"id": "open"},
+            },
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "key-2", "mock_response": "grouped"},
+                "model_info": {"id": "grouped", "access_groups": ["G"]},
+            },
+        ]
+    )
+    auth: Final = _auth_held_to(("G", "openai/*"))
+
+    served: Final = {
+        (
+            await router.acompletion(
+                model="primary",
+                messages=[{"role": "user", "content": "hi"}],
+                metadata={"user_api_key_auth": auth},
+                mock_testing_fallbacks=True,
+                fallbacks=["openai/gpt-6-luna"],
+            )
+        )._hidden_params["model_id"]
+        for _ in range(24)
+    }
+
+    assert served == {"open", "grouped"}
+
+
+@pytest.mark.asyncio
 async def test_an_auth_object_carrying_only_key_models_still_routes_by_them() -> None:
     auth: Final = SimpleNamespace(models=["G"], team_models=[])
 

@@ -1263,8 +1263,11 @@ def _model_call_fields(plan: Plan | None, fields: Mapping[str, object]) -> Mappi
     return {name: value for name, value in fields.items() if not stored or name != "scope_models"}
 
 
-def _start_fields(request: Mapping[str, object], model: object, registry: RouterRegistry) -> Mapping[str, object]:
-    """The request fields the Rust core routes on for a call for ``model``."""
+def _start_fields(
+    request: Mapping[str, object], model: object, registry: RouterRegistry, hop_models: Iterable[str] = ()
+) -> Mapping[str, object]:
+    """The request fields the Rust core routes on for a call for ``model`` whose fallbacks may route to
+    ``hop_models``."""
     normalized: Final = _request_start_fields(request)
     excluded: Final = {
         name: True
@@ -1287,7 +1290,7 @@ def _start_fields(request: Mapping[str, object], model: object, registry: Router
         **({"provider_prefixed": prefixed} if prefixed else {}),
         **request_retry_fields(request.get("num_retries")),
         **request_fields,
-        **caller_fields(request, model, registry),
+        **caller_fields(request, model, registry, hop_models),
     }
 
 
@@ -3158,7 +3161,12 @@ class RustCore(
             or self._model_tag_filtering()
         )
         fields: dict[str, object] = dict(  # mutable-ok: built up below  # rebind-ok: same
-            _start_fields(request, request.get("model") if model is None else model, self.registry())
+            _start_fields(
+                request,
+                request.get("model") if model is None else model,
+                self.registry(),
+                self._policy_lookup_names(request),
+            )
         )
         fields.update(self._group_policy_fields(request))
         team_id: Final = get_request_team_id(request)
@@ -3450,7 +3458,7 @@ class RustCore(
         routing: Final = _document(
             {
                 "model": _routed_model(request),
-                **_start_fields(request, _routed_model(request), self.registry()),
+                **_start_fields(request, _routed_model(request), self.registry(), self._policy_lookup_names(request)),
                 **self._group_policy_fields(request),
                 **self._retry_policy_raises(request),
             }
