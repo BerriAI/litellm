@@ -218,12 +218,38 @@ describe("HealthCheckComponent", () => {
       const props = { modelData: twoModels, allModelsOnProxy: everyId, rowCount: 120 };
       const healthy = { healthy_count: 1, unhealthy_count: 0 };
 
+      const heldAnswers: Array<() => void> = [];
       const holdHealthChecks = () => {
         const answers: Record<string, () => void> = {};
         mockIndividualModelHealthCheckCall.mockImplementation(
-          (_token, modelId) => new Promise((resolve) => (answers[modelId] = () => resolve(healthy))),
+          (_token, modelId) =>
+            new Promise((resolve) => {
+              answers[modelId] = () => resolve(healthy);
+              heldAnswers.push(answers[modelId]);
+            }),
         );
         return answers;
+      };
+      afterEach(async () => {
+        mockIndividualModelHealthCheckCall.mockResolvedValue(healthy);
+        await act(async () => heldAnswers.splice(0).forEach((answer) => answer()));
+      });
+      const answerInOrder = async (answers: Record<string, () => void>, modelIds: string[]) => {
+        for (const modelId of modelIds) {
+          await waitFor(() => expect(answers).toHaveProperty(modelId));
+          await act(async () => answers[modelId]());
+        }
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 20));
+        });
+      };
+      const answerEveryCheck = async () => {
+        while (heldAnswers.length > 0) {
+          await act(async () => {
+            heldAnswers.splice(0).forEach((answer) => answer());
+            await new Promise((r) => setTimeout(r, 20));
+          });
+        }
       };
       const checkedIds = () => mockIndividualModelHealthCheckCall.mock.calls.map(([, modelId]) => modelId);
       const runButton = () => screen.getByTestId("run-health-checks");
@@ -234,34 +260,24 @@ describe("HealthCheckComponent", () => {
         await renderHealthCheck(props, queryClient);
       };
 
-      it("checks every model once, starting with the page on screen, with at most 10 checks open", async () => {
-        const answers = holdHealthChecks();
-        await renderHealthCheck(props);
-
-        await userEvent.setup().click(runButton());
-        await waitFor(() => expect(checkedIds()).toEqual(everyId.slice(0, 10)));
-
-        for (const [index, modelId] of everyId.entries()) {
-          await act(async () => answers[modelId]());
-          expect(checkedIds()).toEqual(everyId.slice(0, index + 11));
-        }
-        await waitFor(() => expect(runButton()).toBeEnabled());
-      });
-
-      it("starts every check on the page at once, and others only while fewer than 10 are open", async () => {
+      it("checks the page on screen at once, then the other pages with at most 3 checks open", async () => {
         const answers = holdHealthChecks();
         const pageIds = Array.from({ length: 12 }, (_, index) => `page-${index}`);
         const data = pageIds.map((id) => makeModel(id, id));
-        await renderHealthCheck({ ...props, modelData: { data }, allModelsOnProxy: [...pageIds, ...otherIds] });
+        const fetchAllModelIds = vi.fn(async () => [...pageIds, ...otherIds]);
+        await renderHealthCheck({ ...props, modelData: { data }, fetchAllModelIds });
 
         await userEvent.setup().click(runButton());
-        await waitFor(() => expect(checkedIds()).toEqual(pageIds));
-
-        await act(async () => pageIds.slice(0, 2).forEach((modelId) => answers[modelId]()));
+        await act(async () => pageIds.slice(1).forEach((modelId) => answers[modelId]()));
         expect(checkedIds()).toEqual(pageIds);
+        expect(fetchAllModelIds).not.toHaveBeenCalled();
 
-        await act(async () => answers["page-2"]());
-        expect(checkedIds()).toEqual([...pageIds, "id-0"]);
+        await act(async () => answers["page-0"]());
+        for (const [index, modelId] of otherIds.entries()) {
+          await waitFor(() => expect(checkedIds()).toEqual([...pageIds, ...otherIds.slice(0, index + 3)]));
+          await act(async () => answers[modelId]());
+        }
+        await waitFor(() => expect(runButton()).toBeEnabled());
       });
 
       it("checks each model once when the page and the list repeat one and the list misses one on the page", async () => {
@@ -274,7 +290,7 @@ describe("HealthCheckComponent", () => {
         await waitFor(() => expect(checkedIds()).toEqual([...bothIds, "id-0", "id-1"]));
       });
 
-      it("checks the page on screen while the model list is loading, and blocks a second full run there", async () => {
+      it("shows the results of the page on screen while the model list is loading, and blocks a second full run there", async () => {
         await renderHealthCheck({ ...props, fetchAllModelIds: () => new Promise<string[]>(() => {}) });
 
         await userEvent.setup().click(runButton());
@@ -291,7 +307,11 @@ describe("HealthCheckComponent", () => {
 
           await userEvent.setup().click(runButton());
 
-          await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+          await waitFor(() =>
+            expect(toast.error).toHaveBeenCalledWith(
+              "The full model list could not be loaded, so this run did not check models on other pages",
+            ),
+          );
           expect(checkedIds()).toEqual(bothIds);
           await waitFor(() => expect(runButton()).toBeEnabled());
         } finally {
@@ -329,11 +349,8 @@ describe("HealthCheckComponent", () => {
         const answers = holdHealthChecks();
         await renderHealthCheck(props);
         await userEvent.setup().click(runButton());
-        for (const modelId of everyId.slice(0, -1)) await act(async () => answers[modelId]());
+        await answerInOrder(answers, everyId.slice(0, -1));
         expect(checkedIds()).toEqual(everyId);
-        await act(async () => {
-          await new Promise((r) => setTimeout(r, 20));
-        });
         expect(runButton()).toBeDisabled();
         await userEvent.setup().click(screen.getByTestId("datatable-select-row-id-alpha"));
         expect(runButton()).toBeEnabled();
@@ -352,7 +369,7 @@ describe("HealthCheckComponent", () => {
           const queryClient = new QueryClient();
           const view = await renderHealthCheck(props, queryClient);
           await userEvent.setup().click(runButton());
-          await waitFor(() => expect(checkedIds()).toHaveLength(10));
+          await waitFor(() => expect(checkedIds()).toEqual(bothIds));
           expect(runButton()).toBeDisabled();
           rowButtons().forEach((button) => expect(button).toBeDisabled());
 
@@ -370,33 +387,48 @@ describe("HealthCheckComponent", () => {
           const oldAnswers = { ...answers };
           mockIndividualModelHealthCheckCall.mockClear();
           await userEvent.setup().click(runButton());
-          await waitFor(() => expect(checkedIds()).toHaveLength(10));
-          await act(async () => Object.values(oldAnswers).forEach((answer) => answer()));
-          expect(checkedIds()).toEqual(everyId.slice(0, 10));
+          const newAnswers = { ...answers };
+          await act(async () => bothIds.forEach((modelId) => oldAnswers[modelId]()));
+          await waitFor(() => expect(checkedIds()).toEqual(everyId.slice(0, 5)));
           expect(runButton()).toBeDisabled();
 
-          for (const modelId of everyId) await act(async () => answers[modelId]());
-          expect(checkedIds()).toEqual(everyId);
+          await act(async () => bothIds.forEach((modelId) => newAnswers[modelId]()));
+          await answerEveryCheck();
+          expect(new Set(checkedIds())).toEqual(new Set(everyId));
           await waitFor(() => expect(runButton()).toBeEnabled());
         },
       );
 
-      it("keeps the old full run going when the model list of the new one fails", async () => {
+      it.each([
+        ["fails", () => Promise.reject(new Error("down")), 1],
+        ["is empty", async () => [], 0],
+        ["misses models", async () => [...bothIds, "id-20"], 0],
+      ])("still checks every other model once when the list of a second full run %s", async (_name, list, errors) => {
         const answers = holdHealthChecks();
         const fetchAllModelIds = vi.fn(async () => everyId);
         await renderHealthCheck({ ...props, fetchAllModelIds });
         await userEvent.setup().click(runButton());
-        await waitFor(() => expect(checkedIds()).toHaveLength(10));
+        await answerInOrder(answers, bothIds);
         await goToNextPage();
-        fetchAllModelIds.mockRejectedValueOnce(new Error("down"));
-        const oldAnswers = { ...answers };
+        fetchAllModelIds.mockImplementationOnce(list);
         await userEvent.setup().click(runButton());
-        await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+        await waitFor(() => expect(checkedIds()).toHaveLength(7));
+        await answerEveryCheck();
 
-        await act(async () => Object.values(oldAnswers).forEach((answer) => answer()));
-        for (const modelId of everyId.slice(10)) await act(async () => answers[modelId]());
+        expect(checkedIds().sort()).toEqual([...bothIds, ...everyId].sort());
+        expect(toast.error).toHaveBeenCalledTimes(errors);
+      });
 
-        expect(new Set(checkedIds())).toEqual(new Set(everyId));
+      it("keeps at most 3 checks of other pages open when a second full run starts", async () => {
+        const answers = holdHealthChecks();
+        await renderHealthCheck(props);
+        await userEvent.setup().click(runButton());
+        await answerInOrder(answers, bothIds);
+        await goToNextPage();
+        await userEvent.setup().click(runButton());
+        await answerInOrder(answers, bothIds);
+
+        expect(checkedIds()).toEqual([...bothIds, "id-0", "id-1", "id-2", ...bothIds]);
       });
 
       it("shows no error when the model list of a replaced full run fails", async () => {
@@ -414,24 +446,23 @@ describe("HealthCheckComponent", () => {
         expect(toast.error).not.toHaveBeenCalled();
       });
 
-      it("starts no more checks for a replaced full run when its model list arrives late", async () => {
+      it("repeats no check for a replaced full run when its model list arrives late", async () => {
         let finishFirstList = () => {};
         const firstList = new Promise<string[]>((resolve) => (finishFirstList = () => resolve(everyId)));
         const fetchAllModelIds = vi.fn(async () => everyId).mockReturnValueOnce(firstList);
-        holdHealthChecks();
+        const answers = holdHealthChecks();
         await renderHealthCheck({ ...props, fetchAllModelIds });
         await userEvent.setup().click(runButton());
+        await answerInOrder(answers, bothIds);
         await goToNextPage();
         mockIndividualModelHealthCheckCall.mockClear();
         await userEvent.setup().click(runButton());
-        await waitFor(() => expect(checkedIds()).toHaveLength(10));
+        await answerInOrder(answers, bothIds);
 
         await act(async () => finishFirstList());
-        await act(async () => {
-          await new Promise((r) => setTimeout(r, 20));
-        });
+        await answerInOrder(answers, otherIds);
 
-        expect(checkedIds()).toEqual(everyId.slice(0, 10));
+        expect(checkedIds()).toEqual(everyId);
       });
 
       it("keeps blocking a second full run when stored results requested before it arrive", async () => {
@@ -444,13 +475,14 @@ describe("HealthCheckComponent", () => {
         await userEvent.setup().click(runButton());
 
         await act(async () => finishLoading());
-        await waitFor(() => rowButtons().forEach((button) => expect(button).toBeEnabled()));
+        await waitFor(() => expect(rowButtons()[0]).toBeEnabled());
 
+        expect(rowButtons()[1]).toBeEnabled();
         expect(runButton()).toBeDisabled();
       });
 
       it.each([
-        ["Run All Checks", "run-health-checks", everyId.slice(0, 10)],
+        ["Run All Checks", "run-health-checks", bothIds],
         ["a row button", "run-health-check-btn", ["id-alpha"]],
       ])("starts the checks once when %s is clicked twice at once", async (_name, testId, expected) => {
         holdHealthChecks();
@@ -471,7 +503,7 @@ describe("HealthCheckComponent", () => {
         await userEvent.setup().click(runButton());
         await goToNextPage();
 
-        for (const modelId of everyId) await act(async () => answers[modelId]());
+        await answerInOrder(answers, everyId);
 
         expect(checkedIds()).toEqual(everyId);
       });
@@ -534,6 +566,7 @@ describe("HealthCheckComponent", () => {
         const fetchAllModelIds = async () => bothIds;
         const view = await renderHealthCheck({ ...alphaPage, fetchAllModelIds });
         await userEvent.setup().click(runButton());
+        await answerInOrder(answers, ["id-alpha"]);
         const oldAnswers = { ...answers };
         await goToNextPage();
         await act(async () => view.rerender(<Harness {...betaPage} fetchAllModelIds={fetchAllModelIds} />));
@@ -541,12 +574,9 @@ describe("HealthCheckComponent", () => {
         const older = { status: "unhealthy", checked_at: "2024-01-15T10:00:00Z", error_message: null };
         mockLatestHealthChecksCall.mockResolvedValue({ latest_health_checks: { "id-beta": older } });
 
-        await act(async () => bothIds.forEach((modelId) => oldAnswers[modelId]()));
-        await act(async () => {
-          await new Promise((r) => setTimeout(r, 20));
-        });
+        await answerInOrder(oldAnswers, ["id-beta"]);
 
-        expect(checkedIds()).toHaveLength(4);
+        expect(checkedIds()).toEqual(["id-alpha", "id-beta", "id-beta"]);
         expect(screen.queryByText("unhealthy")).not.toBeInTheDocument();
       });
 
@@ -568,7 +598,7 @@ describe("HealthCheckComponent", () => {
         const queryClient = new QueryClient();
         const view = await renderHealthCheck(props, queryClient);
         await userEvent.setup().click(runButton());
-        await waitFor(() => expect(checkedIds()).toHaveLength(10));
+        await waitFor(() => expect(checkedIds()).toEqual(bothIds));
         view.unmount();
         await act(async () => answers["id-alpha"]());
 

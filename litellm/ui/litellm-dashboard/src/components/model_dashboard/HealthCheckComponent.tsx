@@ -32,10 +32,11 @@ interface LatestHealthCheck {
 
 type HealthStatusMap = { [key: string]: HealthStatus };
 
-const MAX_CONCURRENT_HEALTH_CHECKS = 10;
+const MAX_OTHER_PAGE_CHECKS = 3;
 const NO_STATUSES: HealthStatusMap = {};
 let fullRunCount = 0;
-let latestListedFullRun = 0;
+const latestFullRunByModel = new Map<string, number>();
+const otherPageChecks = new Set<Promise<void>>();
 const HEALTH_STATUSES_QUERY = {
   queryKey: ["modelHealthStatuses"],
   queryFn: skipToken,
@@ -466,42 +467,41 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
       }
     };
 
-    const running = new Set<Promise<void>>();
-    const startCheck = (modelId: string) => {
-      const check: Promise<void> = checkModel(modelId).finally(() => running.delete(check));
-      running.add(check);
-    };
-
     const checkOtherPages = async () => {
-      const run = ++fullRunCount;
-      setActiveFullRun({ run, modelData });
-      const isReplaced = () => latestListedFullRun > run;
+      const isReplaced = (modelId: string) => (latestFullRunByModel.get(modelId) ?? 0) > run;
       const listModelIds = async () => {
         try {
-          const modelIds = await fetchAllModelIds();
-          latestListedFullRun = Math.max(latestListedFullRun, run);
-          return modelIds;
+          return await fetchAllModelIds();
         } catch {
-          if (!isReplaced()) toast.error(t("modelDashboard.healthCheckComponent.healthCheckFailed"));
+          if (run === fullRunCount) toast.error(t("modelDashboard.healthCheckComponent.otherPagesNotChecked"));
           return [];
         }
       };
 
       const otherModelIds = [...new Set(await listModelIds())].filter((modelId) => !pageModelIds.includes(modelId));
+      otherModelIds
+        .filter((modelId) => !isReplaced(modelId))
+        .forEach((modelId) => latestFullRunByModel.set(modelId, run));
       for (const modelId of otherModelIds) {
-        while (running.size >= MAX_CONCURRENT_HEALTH_CHECKS) await Promise.race(running);
-        if (isReplaced()) break;
-        startCheck(modelId);
+        while (otherPageChecks.size >= MAX_OTHER_PAGE_CHECKS) await Promise.race(otherPageChecks);
+        if (isReplaced(modelId)) continue;
+        const check: Promise<void> = checkModel(modelId).finally(() => otherPageChecks.delete(check));
+        otherPageChecks.add(check);
       }
-      await Promise.all(running);
+      await Promise.all(otherPageChecks);
       setActiveFullRun((active) => (active?.run === run ? null : active));
-      if (otherModelIds.length > 0 && !isReplaced()) await showStoredResults(otherModelIds);
+      const ownModelIds = otherModelIds.filter((modelId) => !isReplaced(modelId));
+      if (ownModelIds.length > 0) await showStoredResults(ownModelIds);
     };
 
-    if (!hasSelection && !isEveryModelLoaded) void checkOtherPages();
-    visibleModelsToCheck.forEach(startCheck);
-    await Promise.all(running);
-    await showStoredResults(visibleModelsToCheck);
+    const isFullRun = !hasSelection && !isEveryModelLoaded;
+    const run = isFullRun ? ++fullRunCount : 0;
+    if (isFullRun) {
+      setActiveFullRun({ run, modelData });
+      pageModelIds.forEach((modelId) => latestFullRunByModel.set(modelId, run));
+    }
+    await Promise.all(visibleModelsToCheck.map(checkModel));
+    await Promise.all([showStoredResults(visibleModelsToCheck), isFullRun && checkOtherPages()]);
   };
 
   // Changing the page swaps the underlying rows, so a carried-over selection would
