@@ -1751,8 +1751,8 @@ def _timed_out_earlier_records(
     model_call_details: Mapping[str, object],
 ) -> tuple[Mapping[str, object], ...]:
     """The provider-billed ``Timeout`` breadcrumbs for calls other than the final attempt, one per provider
-    call. A connect timeout never reached the provider and is skipped; a record written before the cause was
-    stored keeps the historical billed treatment."""
+    call. A connect or pool timeout never reached the provider and is skipped; a record written before the cause
+    was stored keeps the historical billed treatment."""
     by_identity: Final = {
         _attempt_identity(record): record
         for record in _retry_attempt_records(litellm_params)
@@ -1761,7 +1761,10 @@ def _timed_out_earlier_records(
     return tuple(record for identity, record in by_identity.items() if identity != final_identity)
 
 
-_PROVIDERS_BILLING_A_STREAM_CLOSED_BEFORE_OUTPUT: Final = frozenset({"anthropic"})
+_PROVIDERS_UNBILLED_FOR_A_STREAM_CLOSED_BEFORE_OUTPUT: Final = frozenset({"openai", "bedrock"})
+_TIMEOUT_CAUSES_THAT_NEVER_REACHED_THE_PROVIDER: Final = frozenset(
+    {httpx.ConnectTimeout.__name__, httpx.PoolTimeout.__name__}
+)
 
 
 def _record_provider(model_call_details: Mapping[str, object], record: Mapping[str, object]) -> str | None:
@@ -1778,12 +1781,12 @@ def _record_provider(model_call_details: Mapping[str, object], record: Mapping[s
 
 def _record_is_billed_timeout(record: Mapping[str, object], provider: str | None) -> bool:
     """A ``stream_ttft_timeout`` expiry is the router closing a stream before its first output, which
-    Anthropic bills (the prompt and the tokens generated so far) while OpenAI and Bedrock bill nothing."""
+    OpenAI and Bedrock bill nothing for while Anthropic bills the prompt and the tokens generated so far."""
     if record.get("exception_type") != litellm.Timeout.__name__:
         return False
     if record.get("stream_ttft_expired") is True:
-        return provider in _PROVIDERS_BILLING_A_STREAM_CLOSED_BEFORE_OUTPUT
-    return record.get("exception_cause_type", httpx.ReadTimeout.__name__) == httpx.ReadTimeout.__name__
+        return provider not in _PROVIDERS_UNBILLED_FOR_A_STREAM_CLOSED_BEFORE_OUTPUT
+    return record.get("exception_cause_type") not in _TIMEOUT_CAUSES_THAT_NEVER_REACHED_THE_PROVIDER
 
 
 def _record_pricing(
@@ -1876,9 +1879,9 @@ def _billed_earlier_attempts(
     cannot tell the groups apart). Another attempt that ended in a ``Timeout`` had the same prompt
     accepted by its deployment, so it is billed like the failure row's attempt, at that deployment's
     input rate (else the cost map's rate for the record's own ``base_model`` or model, which a
-    fallback hop can make a different model). Only a read timeout reached the provider; a connect
-    timeout never opened the connection and is not billed, like any other failure class. A
-    ``stream_ttft_timeout`` expiry is billed only where the provider bills a stream closed before output."""
+    fallback hop can make a different model). A connect or pool timeout never reached the provider and
+    is not billed, like any other failure class, and a ``stream_ttft_timeout`` expiry is not billed on a
+    provider that bills nothing for a stream closed before its first output."""
     final_identity: Final = _final_attempt_identity(litellm_params, deployment_id)
     return tuple(
         _billed_earlier_attempt(model_call_details, record, index, estimated_usage, base_model)
