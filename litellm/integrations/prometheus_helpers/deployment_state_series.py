@@ -84,7 +84,8 @@ class DeploymentStateSeriesTracker:
     success and 1 on a failure. A request whose series is a held line writes nothing on it while a holder is inside its
     known cooldown, and after that writes as with no cooldown, a success clearing the line whenever it was sent. A cooldown reported as ``served_while_cooling``, as
     under health-check routing with an allowed fails policy, where the router still sends requests to a group whose
-    deployments all cool down, recovers on its first success sent after the report, without waiting for its end. Series
+    deployments all cool down, recovers on its first success sent after the report, without waiting for its end, and
+    its line clears once no other holder is inside its known cooldown. Series
     are told apart by ``exported_line``, the line the metric exports each one on: under a label filter several
     deployments can hold one line, and a recovered deployment keeps holding it while another holder is inside its known
     cooldown.
@@ -111,7 +112,7 @@ class DeploymentStateSeriesTracker:
         with self._lock:
             cooling: Final = self._cooling.get(series.model_id)
             if cooling is not None and self._recovered(cooling, sent_at):
-                self._recover(cooling, sent_at)
+                self._recover(series.model_id, cooling, sent_at)
             self._write_request(DeploymentState.HEALTHY, series)
 
     def partial_outage(self, series: DeploymentStateSeries) -> None:
@@ -151,18 +152,21 @@ class DeploymentStateSeriesTracker:
     def _recovered(self, cooling: CoolingDeployment, sent_at: float | None) -> bool:
         return not cooling.awaits_its_end(self._clock()) and cooling.sent_after_report(sent_at)
 
-    def _recover(self, cooling: CoolingDeployment, sent_at: float | None) -> None:
+    def _recover(self, model_id: object, cooling: CoolingDeployment, sent_at: float | None) -> None:
         for line in cooling.lines:
-            if self._clears(line, sent_at):
+            if self._clears(line, model_id, sent_at):
                 self._clear(line)
+        still_cooling: Final = self._cooling.get(model_id)
+        if still_cooling is not None and still_cooling.running(self._clock()):
+            self._cooling[model_id] = replace(still_cooling, ends_at=None)
 
-    def _clears(self, line: Hashable, sent_at: float | None) -> bool:
-        """Whether a success sent at ``sent_at`` clears the line: no holder awaits its known end and the request was
-        sent after every holder's latest report."""
-        holders: Final = tuple(self._cooling[holder] for holder in self._held[line].holders)
-        return not any(holder.awaits_its_end(self._clock()) for holder in holders) and all(
-            holder.sent_after_report(sent_at) for holder in holders
-        )
+    def _clears(self, line: Hashable, recovered: object, sent_at: float | None) -> bool:
+        """Whether the ``recovered`` deployment's success sent at ``sent_at`` clears the line: no other holder is inside
+        its known cooldown and the request was sent after every holder's latest report."""
+        holders: Final = self._held[line].holders
+        return not any(
+            self._cooling[holder].running(self._clock()) for holder in holders if holder != recovered
+        ) and all(self._cooling[holder].sent_after_report(sent_at) for holder in holders)
 
     def _clear(self, line: Hashable) -> None:
         held: Final = self._held.pop(line)

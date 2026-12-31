@@ -323,6 +323,24 @@ def test_a_failure_inside_the_cooldown_leaves_the_group_line_of_a_deployment_ser
     assert gauge == {chat: PARTIAL_OUTAGE, group_series("dep-1"): COMPLETE_OUTAGE}
 
 
+def test_a_shared_group_line_stays_at_two_until_each_deployment_served_while_cooling_has_its_own_success() -> None:
+    tracker, gauge, clock = tracker_exporting_without_model_id()
+    for model_id in ("dep-a", "dep-b"):
+        tracker.cooldown_lasts(
+            model_id, 60.0, report=tracker.complete_outage(group_series(model_id), served_while_cooling=True)
+        )
+    clock.now = 2.0
+
+    tracker.healthy(request_series("dep-a"), sent_at=clock.now)
+
+    assert gauge == {SHARED_GROUP_LINE: COMPLETE_OUTAGE, SHARED_REQUEST_LINE: HEALTHY}
+
+    clock.now = 3.0
+    tracker.healthy(request_series("dep-b"), sent_at=clock.now)
+
+    assert gauge == {SHARED_GROUP_LINE: HEALTHY, SHARED_REQUEST_LINE: HEALTHY}
+
+
 def test_a_cooldown_with_no_known_length_lasts_until_the_next_success() -> None:
     tracker, gauge, clock, chat = cooled_down(cooldown_seconds=None)
     clock.now = 86_400.0
