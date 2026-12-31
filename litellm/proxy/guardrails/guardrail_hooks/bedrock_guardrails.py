@@ -1326,7 +1326,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
                 ),
             )
         except HTTPException as exc:
-            if allow_chunking and self._needs_smaller_pieces(exc.detail, content):
+            if allow_chunking and self._needs_smaller_pieces(exc.detail, content, can_split=True):
                 batches: Final = self._bin_pack_bedrock_content(content, budget=self.chunk_budget_chars)
                 if len(batches) > 1:
                     verbose_proxy_logger.warning(
@@ -1444,8 +1444,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             except HTTPException as exc:
                 if (
                     exc.status_code != 429
-                    or self._is_input_too_large_error(exc.detail)
-                    or (allow_chunking and self._needs_smaller_pieces(exc.detail, content))
+                    or self._needs_smaller_pieces(exc.detail, content, can_split=allow_chunking)
                     or attempt >= _BEDROCK_APPLY_GUARDRAIL_MAX_THROTTLE_RETRIES
                 ):
                     raise
@@ -1801,7 +1800,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         )
         return next((split for split in candidates if 0 < split < len(text)), midpoint)
 
-    def _needs_smaller_pieces(self, detail: object, content: Sequence[BedrockContentItem]) -> bool:
+    def _needs_smaller_pieces(self, detail: object, content: Sequence[BedrockContentItem], can_split: bool) -> bool:
         """True when re-posting `content` whole cannot succeed, so it must be split.
 
         That is a too-large rejection, or a text-units-per-second throttle on
@@ -1811,10 +1810,13 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         call over the budget is taken as the second case: waiting never brings it
         under the quota, while budget-sized pieces posted one after another pass.
         Content within the budget keeps the backoff retry, so a busy account is
-        not sent extra calls.
+        not sent extra calls, and so does content the caller cannot split
+        (`can_split` false), since the retry is then its only way through.
         """
         if self._is_input_too_large_error(detail):
             return True
+        if not can_split:
+            return False
         if not isinstance(detail, str) or _BEDROCK_TEXT_UNITS_PER_SECOND_ERROR_SUBSTRING not in detail.lower():
             return False
         return (
