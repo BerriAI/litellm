@@ -3002,3 +3002,31 @@ def test_get_prompt_text_for_dlp_includes_reasoning_content_and_thinking_blocks(
     assert PurviewGuardrailBase._extract_reasoning_text_from_message(
         {"role": "assistant", "thinking_blocks": ({"type": "thinking", "thinking": "secret-tuple-444"},)}
     ) == ("secret-tuple-444",)
+
+
+def test_responses_input_text_parts_reach_dlp_on_separate_lines() -> None:
+    guardrail: Final = _make_guardrail()
+    scanned: Final = guardrail._responses_api_input_to_str(
+        {
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Find the invoice"},
+                        {"type": "input_text", "text": "for order 42"},
+                    ],
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [
+                        {"type": "summary_text", "text": "Looking up order 42"},
+                        {"type": "summary_text", "text": "Invoice found"},
+                    ],
+                },
+                {"role": "user", "content": "Summarize it."},
+            ]
+        }
+    )
+
+    assert scanned == "Find the invoice\nfor order 42\n\nLooking up order 42\nInvoice found\n\nSummarize it."
