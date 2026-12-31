@@ -107,6 +107,7 @@ def token_cost(
         custom_cost_per_token=request.custom_cost_per_token,
         requested_model_info_override=request.model_info_override,
         deployment_row=deployment_row,
+        served_by_deployment=request.router_model_id is not None,
         prompt_characters=(
             vertex_prompt_characters(request.messages, prompt_characters) if is_vertex else prompt_characters
         ),

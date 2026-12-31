@@ -12,6 +12,7 @@ from litellm.constants import (
     FIREWORKS_AI_176_B_MOE,
 )
 from litellm.cost.shared.token_cost import generic_cost_per_token
+from litellm.cost.shared.unpriced_registration import is_registered_without_a_price
 from litellm.types.utils import ModelInfo, Usage
 from litellm.utils import get_model_info
 
@@ -57,17 +58,21 @@ def get_base_model_for_pricing(model_name: str) -> str:
 
 def _resolve_model_info(model: str) -> ModelInfo:
     try:
-        return get_model_info(model=model, custom_llm_provider="fireworks_ai")
+        row: Final = get_model_info(model=model, custom_llm_provider="fireworks_ai")
     except Exception:
         return _resolve_routed_model_info(model)
+    return _size_category_model_info(model) if is_registered_without_a_price(row["key"]) else row
 
 
 def _resolve_routed_model_info(model: str) -> ModelInfo:
     try:
         return get_model_info(model=model.removeprefix("fireworks_ai/"))
     except Exception:
-        base_model: Final = get_base_model_for_pricing(model_name=model)
-        return get_model_info(model=base_model, custom_llm_provider="fireworks_ai")
+        return _size_category_model_info(model)
+
+
+def _size_category_model_info(model: str) -> ModelInfo:
+    return get_model_info(model=get_base_model_for_pricing(model_name=model), custom_llm_provider="fireworks_ai")
 
 
 def cost_per_token(
