@@ -2037,7 +2037,10 @@ async def _bedrock_count_tokens(
             routed_deployment is None or not isinstance(route.miss, _ROUTING_CAPACITY_MISSES)
         ):
             raise rejected_token_count(
-                HTTPException(status_code=_routing_refusal_status(route.miss), detail={"error": str(route.miss)}),
+                HTTPException(
+                    status_code=_routing_refusal_status(route.miss),
+                    detail={"error": redact_internal_details_from_client_message(str(route.miss))},
+                ),
                 litellm_call_id,
                 model,
             )
@@ -2055,7 +2058,10 @@ async def _bedrock_count_tokens(
         except Exception as e:
             verbose_proxy_logger.exception("A routing callback refused the Bedrock count fallback: %s", e)
             raise rejected_token_count(
-                HTTPException(status_code=_routing_refusal_status(e), detail={"error": str(e)}),
+                HTTPException(
+                    status_code=_routing_refusal_status(e),
+                    detail={"error": redact_internal_details_from_client_message(str(e))},
+                ),
                 litellm_call_id,
                 model,
             ) from e
@@ -2147,7 +2153,11 @@ async def _bedrock_count_tokens(
         aws_error: Final = _aws_error_reply(e.response, forwarded_headers) if native_count else None
         if aws_error is not None:
             return aws_error
-        raise HTTPException(status_code=e.status_code, detail={"error": e.message}, headers=forwarded_headers)
+        raise HTTPException(
+            status_code=e.status_code,
+            detail={"error": redact_internal_details_from_client_message(e.message)},
+            headers=forwarded_headers,
+        )
     except HTTPException:
         # Re-raise HTTP exceptions as-is
         raise
@@ -2155,7 +2165,10 @@ async def _bedrock_count_tokens(
         raise rejected_token_count(e, litellm_call_id, model)
     except Exception as e:
         verbose_proxy_logger.error("Error in handle_bedrock_count_tokens: %s", e)
-        raise HTTPException(status_code=500, detail={"error": f"CountTokens processing error: {e}"})
+        raise HTTPException(
+            status_code=500,
+            detail={"error": redact_internal_details_from_client_message(f"CountTokens processing error: {e}")},
+        )
 
 
 async def bedrock_llm_proxy_route(

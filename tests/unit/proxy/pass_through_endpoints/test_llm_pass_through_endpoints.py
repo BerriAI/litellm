@@ -9382,7 +9382,7 @@ def _bedrock_count_deployment(
 async def _bedrock_native_count(
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
-    aws_reply: httpx.Response,
+    aws_reply: httpx.Response | httpx.TransportError,
     fastapi_response: Response,
     request_body: Mapping[str, object] = _BEDROCK_COUNT_BODY,
     model_list: Sequence[Mapping[str, object]] = (
@@ -9415,7 +9415,7 @@ async def _bedrock_native_count(
         )
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
     respx_mock.post(host="bedrock-runtime.us-east-1.amazonaws.com", path__regex=r"/count-tokens$").mock(
-        return_value=aws_reply
+        side_effect=aws_reply
     )
     request: Final = Request(
         {
@@ -9882,6 +9882,29 @@ async def test_bedrock_native_count_tokens_answers_a_routing_callback_refusal_of
 
     assert exc_info.value.status_code == status_code
     assert len(respx_mock.calls) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_body", ({"input": _AWS_SDK_CONVERSE_INPUT}, _BEDROCK_COUNT_BODY), ids=("aws-sdk-body", "anthropic-body")
+)
+async def test_bedrock_count_tokens_keeps_an_unreachable_endpoints_address_out_of_its_error(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    request_body: Mapping[str, object],
+) -> None:
+    with pytest.raises(HTTPException) as exc_info:
+        await _bedrock_native_count(
+            monkeypatch,
+            respx_mock,
+            httpx.ConnectError("Cannot connect to host 10.20.30.40:443 [Connect call failed ('10.20.30.40', 443)]"),
+            Response(),
+            request_body=request_body,
+        )
+
+    assert exc_info.value.status_code == 500
+    assert "10.20.30.40" not in json.dumps(exc_info.value.detail)
 
 
 @pytest.mark.asyncio
