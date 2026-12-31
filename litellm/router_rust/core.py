@@ -476,6 +476,7 @@ _SERVED_ARGUMENTS: Final = frozenset(
         "fallback_on_unsupported_params",
         "dynamic_queue",
         "enable_cross_model_group_collision_check",
+        "claude_code_session_router_honors_requested_model",
         # Built host-side as CustomLogger checks (litellm/router_rust/steps/callbacks.py); router-core runs
         # their deployment filters through its callback_filters stage.
         "optional_pre_call_checks",
@@ -812,6 +813,7 @@ class Resolved:
     model_group_retry_policy: object = None
     health_routing: HealthRouting = dataclasses.field(default_factory=HealthRouting)
     enable_cross_model_group_collision_check: bool = False
+    claude_code_session_router_honors_requested_model: bool = False
     dynamic_queue: "DynamicQueueSettings | None" = None
     # `_core_default_deployment`, as assigned (detached).
     default_deployment: object = None
@@ -937,6 +939,9 @@ class Resolved:
             health_routing=HealthRouting.of(config),
             enable_cross_model_group_collision_check=_cross_model_group_collision_check(
                 get("enable_cross_model_group_collision_check")
+            ),
+            claude_code_session_router_honors_requested_model=(
+                lax_bool(get("claude_code_session_router_honors_requested_model")) is True
             ),
             dynamic_queue=_dynamic_queue(get("dynamic_queue"), get("default_priority")),
         )
@@ -1709,7 +1714,14 @@ class RustCore(
             self._hosted, host, ctx, config.get("auto_router_capability_limit"), self._session_pins
         )
         self._hosted.strategies = strategies
-        self._prerouter: Final = PreRouter(strategies, self._hosted, host, ctx, self._cache)
+        self._prerouter: Final = PreRouter(
+            strategies,
+            self._hosted,
+            host,
+            ctx,
+            self._cache,
+            honors_requested_model=resolved.claude_code_session_router_honors_requested_model,
+        )
         # `register_plugin`: a custom strategy that replaces every pick (the host answers the
         # Rust core's pre_route step with its deployment).
         self._custom_strategy: CustomRoutingStrategyBase | None = None

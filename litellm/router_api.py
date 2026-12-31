@@ -297,6 +297,7 @@ ROUTER_INIT_ARGS: Final[tuple[str, ...]] = (
     "auto_router_capability_limit",
     "session_affinity_repin_on_failover",
     "enable_cross_model_group_collision_check",
+    "claude_code_session_router_honors_requested_model",
 )
 
 

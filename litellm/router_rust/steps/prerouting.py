@@ -974,11 +974,13 @@ class PreRouter:
         host: "PythonHost",
         ctx: object,
         routing_cache: DualCache,
+        honors_requested_model: bool = False,
     ) -> None:
         self._strategies: Final = strategies
         self._hosted: Final = hosted
         self._host: Final = host
         self._ctx: Final = ctx
+        self._honors_requested_model: Final = honors_requested_model
         self._session_cache: Final = DualCache(redis_cache=routing_cache.redis_cache, in_memory_cache=InMemoryCache())
 
     def attach_redis_cache(self, redis_cache: "RedisCache") -> None:
@@ -1285,6 +1287,8 @@ class PreRouter:
         match_any: bool,
     ) -> str:
         """``_resolve_claude_code_session_router``."""
+        if self._honors_requested_model:
+            return registered
         if is_native_compaction_call() or not self._strategies.any_registered():
             return registered
         cache_key: Final = _session_router_cache_key(request_kwargs)
