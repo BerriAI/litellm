@@ -490,5 +490,14 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "quicksilverpro": {
+    "base_url": "https://api.quicksilverpro.io/v1",
+    "api_key_env": "QUICKSILVERPRO_API_KEY",
+    "api_base_env": "QUICKSILVERPRO_API_BASE",
+    "provider_info": {
+      "supports_reasoning": true
+    },
+    "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
   }
 }
