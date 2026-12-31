@@ -813,6 +813,13 @@ async def _async_generate_content_frames(
     return tuple([frame async for frame in stream])
 
 
+async def _sync_stream_read_with_async_for(
+    entrypoint: str, deployment: dict[str, str], options: dict[str, object]
+) -> tuple[bytes, ...]:
+    stream: Final = _sync_generate_content_stream(entrypoint, deployment, options)
+    return tuple([frame async for frame in stream])
+
+
 @pytest.mark.parametrize("entrypoint", ["sdk", "router"])
 @pytest.mark.parametrize(
     ("model", "api_base", "upstream_url", "upstream_sse", "options", "first_part", "prompt_tokens"),
@@ -865,14 +872,16 @@ def test_sync_generate_content_stream_yields_the_async_frames_and_forwards_tools
         )
         sync_frames: Final = tuple(_sync_generate_content_stream(entrypoint, deployment, options))
         async_frames: Final = asyncio.run(_async_generate_content_frames(entrypoint, deployment, options))
+        sync_frames_read_async: Final = asyncio.run(_sync_stream_read_with_async_for(entrypoint, deployment, options))
 
     sync_payloads: Final = _generate_content_payloads(sync_frames)
     assert sync_payloads == _generate_content_payloads(async_frames)
+    assert sync_payloads == _generate_content_payloads(sync_frames_read_async)
     assert sync_payloads[0]["candidates"][0]["content"]["parts"] == [first_part]
     assert sync_payloads[-1]["candidates"][0]["finishReason"] == "STOP"
     assert sync_payloads[-1]["usageMetadata"]["promptTokenCount"] == prompt_tokens
     sent_tools: Final = [json.loads(call.request.content)["tools"] for call in route.calls]
-    assert [[tool.get("function", tool)["name"] for tool in tools] for tools in sent_tools] == [["get_weather"]] * 2
+    assert [[tool.get("function", tool)["name"] for tool in tools] for tools in sent_tools] == [["get_weather"]] * 3
 
 
 def test_sync_router_generate_content_stream_names_the_deployment_that_answered(_httpx_transport: None):

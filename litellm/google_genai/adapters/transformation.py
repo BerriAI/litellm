@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 import json
 import re
@@ -466,8 +467,9 @@ class GoogleGenAISyncSSEStream(Iterator[bytes], PricedAtStreamEnd):
     def __next__(self) -> bytes:
         return next(self._byte_stream)
 
-    def __aiter__(self) -> AsyncGenerator[bytes, None]:
-        return GoogleGenAIStreamWrapper(completion_stream=self._completion_stream).async_google_genai_sse_wrapper()
+    async def __aiter__(self) -> AsyncGenerator[bytes, None]:
+        while (frame := await asyncio.to_thread(next, self._byte_stream, None)) is not None:
+            yield frame
 
     def close(self) -> None:
         close_if_supported(self._completion_stream)
