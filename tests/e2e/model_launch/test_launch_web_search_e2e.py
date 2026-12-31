@@ -2,9 +2,9 @@
 again two turns later, and still knows the get_inventory result at the end, with every search turn resent.
 
 LiteLLM keeps Claude's search calls, results and citations in `provider_specific_fields` on chat and turns them into
-`web_search_call` items on /v1/responses, rebuilds them in order on replay, pairs Gemini's grounding invocations with
-their results, and maps a /v1/messages search to OpenAI's hosted search. Bedrock serves no hosted Claude search, so it
-has no leg."""
+`web_search_call` items on /v1/responses, rebuilds them in order on replay, and pairs Gemini's grounding invocations with
+their results. Bedrock serves no hosted Claude search, and Vertex AI refuses Claude's search under this project's
+organization policy, so neither has a Claude leg."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from model_launch.hosted_conversations import (
     CHAT_INVENTORY_TOOL,
     MESSAGES_INVENTORY_TOOL,
     RESPONSES_INVENTORY_TOOL,
+    Checkpoint,
     JsonObject,
     KnownBug,
     Recall,
@@ -58,9 +59,10 @@ CHAT_SEARCH: Final[JsonObject] = {"web_search_options": {"search_context_size": 
 RESPONSES_SEARCH: Final[JsonObject] = {"type": "web_search"}
 MESSAGES_SEARCH: Final[JsonObject] = {"type": "web_search_20250305", "name": "web_search", "max_uses": 5}
 GROUNDING_METADATA: Final = TypeAdapter(list[dict[str, object]])
-CLAUDE_ROUTES: Final = frozenset[LaunchRoute]({"azure_ai"})
+CLAUDE_ROUTES: Final = frozenset[LaunchRoute]({"anthropic"})
 GEMINI_ROUTES: Final = frozenset[LaunchRoute]({"gemini"})
 OPENAI_ROUTES: Final = frozenset[LaunchRoute]({"openai"})
+MESSAGES_CITING_ROUTES: Final = CLAUDE_ROUTES
 CHAT_SEARCH_REPLAY_BUG: Final = KnownBug(
     reason=(
         "chat completions replay the thinking Claude wrote after a web search ahead of that search, so Claude answers "
@@ -85,6 +87,14 @@ GEMINI_STREAM_BUG: Final = KnownBug(
     error=RuntimeError,
     says="Expected list delta entry to have an `index` key",
 )
+OPENAI_RESPONSES_SEARCH_LOOP_BUG: Final = KnownBug(
+    reason=(
+        "/v1/responses to OpenAI loses the turn's web search on the resent history, so the model searches and calls "
+        "get_inventory again on every request, while OpenAI direct answers after one or two"
+    ),
+    error=ConversationStalled,
+    says="still calling tools",
+)
 OPENAI_MESSAGES_SEARCH_BUG: Final = KnownBug(
     reason=(
         "/v1/messages to OpenAI drops the web search turn from the resent history, so the model searches and calls "
@@ -99,9 +109,11 @@ def _turns(tools: tuple[JsonObject, ...], extra_body: JsonObject | None = None) 
     return tuple(Turn(prompt, tools, extra_body or {}) for prompt in PROMPTS)
 
 
-def _first_turn(index: int, searched: bool, called: bool) -> None:
-    if index == 0 and not (searched and called):
-        raise ShapeNotProduced(f"turn 1 showed hosted search results: {searched}, called {TOOL_NAME}: {called}")
+def _first_turn(index: int, searched: bool, called: bool, cited: bool = True) -> None:
+    if index == 0 and not (searched and called and cited):
+        raise ShapeNotProduced(
+            f"turn 1 showed hosted search results: {searched}, called {TOOL_NAME}: {called}, cited a page: {cited}"
+        )
 
 
 def _grounding_supports(reply: ChatCompletion) -> bool:
@@ -127,13 +139,20 @@ def _responses_searched(index: int, replies: tuple[Response, ...]) -> None:
     _first_turn(index, "web_search_call" in types, "function_call" in types)
 
 
-def _messages_searched(index: int, replies: tuple[BetaMessage, ...]) -> None:
-    blocks: Final = tuple(block for reply in replies for block in reply.content)
-    requests: Final = sum(
-        reply.usage.server_tool_use.web_search_requests for reply in replies if reply.usage.server_tool_use is not None
-    )
-    called: Final = any(block.type == "tool_use" and block.name == TOOL_NAME for block in blocks)
-    _first_turn(index, requests > 0 or any(block.type == "web_search_tool_result" for block in blocks), called)
+def _messages_searched(needs_citation: bool) -> Checkpoint[BetaMessage]:
+    def check(index: int, replies: tuple[BetaMessage, ...]) -> None:
+        blocks: Final = tuple(block for reply in replies for block in reply.content)
+        requests: Final = sum(
+            reply.usage.server_tool_use.web_search_requests
+            for reply in replies
+            if reply.usage.server_tool_use is not None
+        )
+        called: Final = any(block.type == "tool_use" and block.name == TOOL_NAME for block in blocks)
+        cited: Final = not needs_citation or any(block.type == "text" and block.citations for block in blocks)
+        searched: Final = requests > 0 or any(block.type == "web_search_tool_result" for block in blocks)
+        _first_turn(index, searched, called, cited)
+
+    return check
 
 
 class TestHostedWebSearchWithClientTool:
@@ -142,7 +161,7 @@ class TestHostedWebSearchWithClientTool:
         Mode.NONSTREAM,
         CLAUDE_ROUTES | GEMINI_ROUTES,
         CAPABILITIES,
-        bugs={"azure_ai": CHAT_SEARCH_REPLAY_BUG},
+        bugs={"anthropic": CHAT_SEARCH_REPLAY_BUG},
     )
     def test_chat_conversation_that_searches_the_web(
         self,
@@ -160,7 +179,7 @@ class TestHostedWebSearchWithClientTool:
         Mode.STREAM,
         CLAUDE_ROUTES | GEMINI_ROUTES,
         CAPABILITIES,
-        bugs={"azure_ai": CHAT_SEARCH_REPLAY_BUG, "gemini": GEMINI_STREAM_BUG},
+        bugs={"anthropic": CHAT_SEARCH_REPLAY_BUG, "gemini": GEMINI_STREAM_BUG},
     )
     def test_streamed_chat_conversation_that_searches_the_web(
         self,
@@ -176,9 +195,12 @@ class TestHostedWebSearchWithClientTool:
     @launch_legs(
         Route.RESPONSES,
         Mode.NONSTREAM,
-        CLAUDE_ROUTES,
+        CLAUDE_ROUTES | GEMINI_ROUTES | OPENAI_ROUTES,
         CAPABILITIES,
-        bugs={"azure_ai": RESPONSES_SEARCH_REPLAY_BUG},
+        bugs={
+            "anthropic": RESPONSES_SEARCH_REPLAY_BUG,
+            "openai": OPENAI_RESPONSES_SEARCH_LOOP_BUG.on_some_runs(),
+        },
     )
     def test_responses_conversation_that_searches_the_web(
         self,
@@ -194,9 +216,9 @@ class TestHostedWebSearchWithClientTool:
     @launch_legs(
         Route.RESPONSES,
         Mode.STREAM,
-        CLAUDE_ROUTES | GEMINI_ROUTES,
+        CLAUDE_ROUTES | GEMINI_ROUTES | OPENAI_ROUTES,
         CAPABILITIES,
-        bugs={"azure_ai": RESPONSES_SEARCH_REPLAY_BUG},
+        bugs={"anthropic": RESPONSES_SEARCH_REPLAY_BUG, "openai": OPENAI_RESPONSES_SEARCH_LOOP_BUG.on_some_runs()},
     )
     def test_streamed_responses_conversation_that_searches_the_web(
         self,
@@ -212,7 +234,7 @@ class TestHostedWebSearchWithClientTool:
     @launch_legs(
         Route.MESSAGES,
         Mode.NONSTREAM,
-        GEMINI_ROUTES | OPENAI_ROUTES,
+        CLAUDE_ROUTES | GEMINI_ROUTES | OPENAI_ROUTES,
         CAPABILITIES,
         bugs={"openai": OPENAI_MESSAGES_SEARCH_BUG.on_some_runs()},
     )
@@ -230,7 +252,7 @@ class TestHostedWebSearchWithClientTool:
     @launch_legs(
         Route.MESSAGES,
         Mode.STREAM,
-        GEMINI_ROUTES | OPENAI_ROUTES,
+        CLAUDE_ROUTES | GEMINI_ROUTES | OPENAI_ROUTES,
         CAPABILITIES,
         bugs={"openai": OPENAI_MESSAGES_SEARCH_BUG.on_some_runs()},
     )
@@ -323,7 +345,7 @@ class TestHostedWebSearchWithClientTool:
                 _turns((MESSAGES_SEARCH, MESSAGES_INVENTORY_TOOL)),
                 stream=stream,
                 answer=messages_inventory_answer(units),
-                checkpoint=_messages_searched,
+                checkpoint=_messages_searched(provider_route in MESSAGES_CITING_ROUTES),
             )
             return Recall(last, str(units))
 

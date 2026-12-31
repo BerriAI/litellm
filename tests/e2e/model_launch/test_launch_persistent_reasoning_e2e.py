@@ -140,6 +140,7 @@ class TestPersistentReasoning:
             turns: Final = (
                 Turn(USER_TURNS[0], tools, PERSISTENT_EFFORT),
                 Turn(USER_TURNS[1], tools, PERSISTENT_EFFORT),
+                Turn(USER_TURNS[2], tools, PERSISTENT_EFFORT),
                 Turn(USER_TURNS[3], tools),
             )
             last: Final = hold_chat(
@@ -173,7 +174,7 @@ class TestPersistentReasoning:
 
         def hold() -> Recall:
             units: Final = fresh_units()
-            turns: Final = (Turn(USER_TURNS[0], tools), Turn(USER_TURNS[1], tools), Turn(USER_TURNS[3], tools))
+            turns: Final = tuple(Turn(prompt, tools) for prompt in USER_TURNS)
             last: Final = hold_responses(
                 client,
                 name,
@@ -232,6 +233,7 @@ class TestPersistentReasoning:
             turns: Final = (
                 Turn(CALL_AND_SAY, tools, PERSISTENT_EFFORT),
                 Turn(USER_TURNS[1], tools, PERSISTENT_EFFORT),
+                Turn(USER_TURNS[2], tools, PERSISTENT_EFFORT),
                 Turn(USER_TURNS[3], tools),
             )
             last: Final = hold_messages(
