@@ -599,10 +599,10 @@ class UnifiedLLMGuardrails(CustomLogger):
         user_api_key_dict: UserAPIKeyAuth,
     ) -> AsyncGenerator[object, None]:
         token_maps: Final = token_maps_of(request_data.get("litellm_logging_obj"))
-        token_maps.serves_a_stream = True
+        token_map: Final = token_maps.begin_stream()
         if token_maps.restores_native_reply(CallTypes.aresponses.value):
             restorer: Final = ResponsesTokenRestorer.for_request(
-                token_maps.restoring, request_data, request_data.get("litellm_logging_obj")
+                token_map, request_data, request_data.get("litellm_logging_obj")
             )
             try:
                 async with contextlib.aclosing(restorer.stream(stream)) as events:

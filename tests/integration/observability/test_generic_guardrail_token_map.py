@@ -63,6 +63,7 @@ CUSTOM_TOOL_MODEL: Final = "token-map-custom-tool"
 LEGACY_FUNCTIONS_MODEL: Final = "token-map-legacy-functions"
 JSON_MODEL: Final = "token-map-json"
 PERMISSIVE_POLICY_MODEL: Final = "token-map-permissive-policy"
+RESPONSES_JSON_MODEL: Final = "token-map-responses-json"
 BACKGROUND_REPLY: Final = "respond with a background run"
 SLOW_READER: Final = "reads-a-slow-stream"
 THINK_FIRST: Final = "Think first."
@@ -296,6 +297,7 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
                 name="lookup_profile",
                 arguments={"who": placeholders},
                 argument_chunk_size=3,
+                text=json.dumps({"recipients": placeholders}) if body.get("text") else None,
             )(request)
             if BACKGROUND_REPLY in sent:
                 return replace(
@@ -444,6 +446,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         _model(LEGACY_FUNCTIONS_MODEL, provider.url, functions=[LEGACY_FUNCTION]),
                         _model(JSON_MODEL, provider.url, response_format={"type": "json_object"}),
                         _model(PERMISSIVE_POLICY_MODEL, provider.url),
+                        _model(RESPONSES_JSON_MODEL, provider.url, text={"format": {"type": "json_object"}}),
                     ],
                     "policies": {
                         "permissive": {
@@ -1148,6 +1151,53 @@ def test_concurrent_responses_with_the_same_call_id_restore_each_requests_value(
     with ThreadPoolExecutor(max_workers=2) as pool:
         results: Final = tuple(pool.map(lookup, (EMAIL, OTHER_EMAIL)))
     assert results == ({"who": [EMAIL]}, {"who": [OTHER_EMAIL]})
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_cached_responses_preserve_the_deployments_json_format(rig: Rig, stream: bool) -> None:
+    marker: Final = _marker()
+    request: Final = {
+        "model": RESPONSES_JSON_MODEL,
+        "input": f"Write JSON for {NAME} ({marker})",
+        "guardrails": [TOKEN_MAP_NAMES],
+        "stream": stream,
+    }
+
+    def recipients() -> object:
+        response: Final = rig.gateway.request("POST", "/v1/responses", request)
+        assert response.status_code == 200, response.text
+        events: Final = _payloads(response.text, stream)
+        terminal: Final = object_value(events[-1]["response"]) if stream else events[0]
+        (message,) = list_value(terminal["output"])
+        (part,) = list_value(object_value(message)["content"])
+        output: Final = object_value(part)["text"]
+        if stream:
+            deltas: Final = (event["delta"] for event in events if event.get("type") == "response.output_text.delta")
+            assert "".join(str(delta) for delta in deltas) == output
+        return json.loads(str(output))
+
+    _ = rig.provider.drain()
+    assert recipients() == {"recipients": [NAME]}
+    sent: Final = _provider_bodies(rig)
+    assert len(sent) == 1 and "<NAME_1>" in sent[0]
+    cached: Final = eventually(recipients, lambda _: not _provider_bodies(rig))
+    assert cached == {"recipients": [NAME]}
+
+
+def test_responses_refuse_a_custom_tool_inside_a_namespace(rig: Rig) -> None:
+    _ = rig.provider.drain()
+    response: Final = rig.gateway.request(
+        "POST",
+        "/v1/responses",
+        {
+            "model": MODEL,
+            "input": f"Look up {EMAIL}",
+            "guardrails": [TOKEN_MAP],
+            "tools": [{"type": "namespace", "name": "contacts", "tools": [{"type": "custom", "name": "lookup"}]}],
+        },
+    )
+    assert response.status_code == 400 and "returned a token_map" in response.text, response.text
+    assert _provider_bodies(rig) == []
 
 
 def test_responses_refuse_to_restore_a_background_run_created_by_the_provider(rig: Rig) -> None:

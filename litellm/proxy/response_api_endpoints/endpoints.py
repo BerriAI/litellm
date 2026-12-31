@@ -72,7 +72,11 @@ from litellm.llms.openai.responses.guardrail_translation.handler import (
     OpenAIResponsesHandler,
     build_blocked_response,
 )
-from litellm.llms.openai.responses.guardrail_translation.token_map import restored_client_response
+from litellm.llms.openai.responses.guardrail_translation.token_map import (
+    rejects_responses_token_map,
+    requests_json_text,
+    restored_client_response,
+)
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import (
     get_team_object,
@@ -395,7 +399,10 @@ async def _resolve_cursor_model_variant_before_auth(request: Request) -> None:
 
 
 _HTTP_TOKEN_MAP_ROUTE: Final = NativeTokenMapRoute(
-    call_type=CallTypes.aresponses.value, restore_reply=restored_client_response
+    call_type=CallTypes.aresponses.value,
+    restore_reply=restored_client_response,
+    rejects_tools=rejects_responses_token_map,
+    json_reply=requests_json_text,
 )
 
 

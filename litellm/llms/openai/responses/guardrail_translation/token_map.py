@@ -7,19 +7,35 @@ from typing import Final, NamedTuple
 
 from pydantic import BaseModel
 
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.guardrail_token_map import (
     UNRESTORABLE_TOKEN_MAP,
     RefusedTokenMap,
     StreamingTokenText,
     TokenMap,
     asks_for_a_json_reply,
+    executes_or_hides_tool_calls,
     restored_json,
     restored_json_reply,
     restored_text,
+    token_maps_of,
 )
 from litellm.litellm_core_utils.internal_call_metadata import is_background_response
 from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
+from litellm.responses.additional_tools import with_additional_tools_hoisted
+
+
+def requests_json_text(request: Mapping[str, object]) -> bool:
+    return asks_for_a_json_reply(request, None, request_text=request.get("text"))
+
+
+def rejects_responses_token_map(request: Mapping[str, object]) -> bool:
+    extra: Final = as_str_mapping(request.get("extra_body")) or {}
+    effective: Final = with_additional_tools_hoisted({**request, **extra}, drop_params=False)
+    if is_background_response(effective) or executes_or_hides_tool_calls(effective):
+        return True
+    offered: Final = (as_str_mapping(tool) or {} for tool in as_object_list(effective.get("tools")) or ())
+    return any(executes_or_hides_tool_calls(tool) for tool in offered if tool.get("type") == "namespace")
 
 
 def _with_field(item: object, field: str, value: object) -> object:
@@ -133,7 +149,10 @@ class ResponsesTokenRestorer:
     def for_request(
         cls, token_map: TokenMap, request_data: Mapping[str, object], logging_obj: object
     ) -> "ResponsesTokenRestorer":
-        return cls(token_map, asks_for_a_json_reply(request_data, logging_obj, request_text=request_data.get("text")))
+        structured: Final = token_maps_of(logging_obj).native_json_reply or asks_for_a_json_reply(
+            request_data, logging_obj, request_text=request_data.get("text")
+        )
+        return cls(token_map, structured)
 
     def restore_string(self, item: object, field: str, document: Callable[[str], str] | None = None) -> object:
         value: Final = stream_item_field(item, field)

@@ -67,10 +67,8 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
 from litellm.litellm_core_utils.guardrail_token_map import (
     UNRESTORABLE_TOKEN_MAP,
     RefusedTokenMap,
-    executes_or_hides_tool_calls,
     token_maps_of,
 )
-from litellm.litellm_core_utils.internal_call_metadata import is_background_response
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.per_call_pricing import per_call_model_info, request_set_prices
@@ -152,6 +150,7 @@ else:
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.get_llm_provider_logic import is_openai_compatible_endpoint
 from litellm.llms.openai.data_residency import infer_openai_data_residency
+from litellm.llms.openai.responses.guardrail_translation.token_map import rejects_responses_token_map
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.types.litellm_params import (
     PROMPT_TEMPLATE_APPLIED,
@@ -1614,7 +1613,7 @@ def _check_token_map_delivery(
     if not token_maps_of(logging_obj).restores_native_reply(CallTypes.aresponses.value):
         return
     effective: Final = {**request_kwargs, "tools": tools, **(extra_body or {})}
-    if background or is_background_response(effective) or executes_or_hides_tool_calls(effective):
+    if background or rejects_responses_token_map(effective):
         raise RefusedTokenMap(message=UNRESTORABLE_TOKEN_MAP, should_wrap_with_default_message=False)
 
 

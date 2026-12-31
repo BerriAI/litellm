@@ -269,18 +269,20 @@ class NativeTokenMapRoute:
     call_type: str
     restore_reply: Callable[[object, TokenMap, Mapping[str, object], object], object]
     rejects_tools: Callable[[Mapping[str, object]], bool] | None = None
+    json_reply: Callable[[Mapping[str, object]], bool] | None = None
 
 
 class GuardrailTokenMaps:
     """One request's token maps by the name of the guardrail that may return them."""
 
-    __slots__ = ("_returned", "native_route", "restoring", "serves_a_stream")
+    __slots__ = ("_returned", "native_json_reply", "native_route", "restoring", "serves_a_stream")
 
     def __init__(self) -> None:
         self._returned: Mapping[str | None, Mapping[str, str]] = MappingProxyType({})
         self.restoring: TokenMap = _NOTHING_TO_RESTORE
         self.serves_a_stream: bool = False
         self.native_route: NativeTokenMapRoute | None = None
+        self.native_json_reply: bool = False
 
     def __deepcopy__(self, memo: object) -> GuardrailTokenMaps:
         return self
@@ -320,6 +322,18 @@ class GuardrailTokenMaps:
             return
         left_to_earlier_answers: Final = {placeholder: placeholder for placeholder in token_map if placeholder in held}
         self.restoring = token_map_of({**token_map, **left_to_earlier_answers}, self.restoring)
+
+    def prepare_native_request(self, request: Mapping[str, object]) -> None:
+        route: Final = self.native_route
+        if route is None or not self.restores_reply():
+            return
+        if route.rejects_tools is not None and route.rejects_tools(request):
+            raise RefusedTokenMap(message=UNRESTORABLE_TOKEN_MAP, should_wrap_with_default_message=False)
+        self.native_json_reply = route.json_reply is not None and route.json_reply(request)
+
+    def begin_stream(self) -> TokenMap:
+        self.serves_a_stream = True
+        return self.restoring
 
     def drop(self) -> None:
         self._returned = MappingProxyType(dict.fromkeys(self._returned, _NOTHING_TO_RESTORE.values))
