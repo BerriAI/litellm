@@ -146,11 +146,16 @@ def _start_naming_every_group(
 ) -> asyncio.Task[tuple[str, ...]]:
     naming: Final = asyncio.create_task(_name_every_group(router, public_names))
 
-    def forget_a_failure(done: asyncio.Task[tuple[str, ...]]) -> None:
-        if (done.cancelled() or done.exception() is not None) and _EVERY_NAME.get(state) is done:
+    def keep_only_a_current_answer(done: asyncio.Task[tuple[str, ...]]) -> None:
+        current: Final = (
+            not done.cancelled()
+            and done.exception() is None
+            and _served_state(router, litellm.public_model_groups or ()) == state
+        )
+        if not current and _EVERY_NAME.get(state) is done:
             del _EVERY_NAME[state]
 
-    naming.add_done_callback(forget_a_failure)
+    naming.add_done_callback(keep_only_a_current_answer)
     _EVERY_NAME[state] = naming
     return naming
 

@@ -1,5 +1,6 @@
 import asyncio
-from collections.abc import Iterator
+import weakref
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
@@ -12,6 +13,7 @@ import litellm
 from litellm.constants import MODEL_HUB_CACHE_TTL_SECONDS
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.public_endpoints import model_hub_rows
 from litellm.proxy.public_endpoints.model_hub_rows import NoModelsConfigured, published_hub_rows
 from litellm.proxy.public_endpoints.public_endpoints import public_model_hub
 from litellm.router_api import ChangeSet
@@ -273,6 +275,13 @@ async def test_star_inside_a_plain_string_does_not_publish_the_served_groups(
     assert NAMED not in {row.info.model_group for row in rows}, rows
 
 
+@pytest.fixture(autouse=True)
+def cold_hub() -> Iterator[None]:
+    yield
+    model_hub_rows._EVERY_NAME.clear()
+    model_hub_rows._ROWS.clear()
+
+
 @pytest.fixture
 def clock() -> Iterator[time_machine.Coordinates]:
     with time_machine.travel(datetime(2026, 1, 1, tzinfo=timezone.utc), tick=False) as traveller:
@@ -325,8 +334,9 @@ async def test_model_group_info_reuses_the_hub_names_but_builds_its_own_rows_eve
     hub_names: Final = await _hub_names(monkeypatch, ["*"])
     row_builds.reset_mock()
 
+    assert {NAMED, PARTLY_PAUSED} <= set(hub_names)
     for _ in range(2):
-        assert await _info_flags(UserAPIKeyAuth(models=[NAMED, PAUSED])) == {name: name in hub_names for name in (NAMED, PAUSED)}
+        assert await _info_flags(UserAPIKeyAuth(models=[NAMED, PARTLY_PAUSED])) == {NAMED: True, PARTLY_PAUSED: True}
     assert (name_builds.call_count, row_builds.call_count) == (1, 2)
 
 
@@ -404,11 +414,64 @@ async def test_a_replaced_router_at_the_same_version_shows_on_the_next_read(monk
     assert await _hub_names(monkeypatch, ["*"]) == ("hub-second",)
 
 
+def test_a_dead_router_never_matches_a_new_one_at_the_same_address():
+    first, second = (litellm.Router(model_list=[]) for _ in range(2))
+    held: Final = model_hub_rows._served_state(first, ()).router
+    same_address: Final = type(held)(router=weakref.ref(second), address=held.address)
+
+    assert held == model_hub_rows._served_state(first, ()).router
+    assert hash(held) == hash(same_address) and held != same_address
+
+
+def _publish_one_more(published: list[str], router: litellm.Router) -> Callable[[], None]:
+    published.append(HIDDEN)
+    return lambda: published.remove(HIDDEN)
+
+
+def _alias_one_more(published: list[str], router: litellm.Router) -> Callable[[], None]:
+    aliases: Final = router.registry().aliases()
+    aliases["hub-alias-added-mid-build"] = NAMED
+    return lambda: aliases.pop("hub-alias-added-mid-build", None) and None
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("clock")
+@pytest.mark.parametrize("change", [_publish_one_more, _alias_one_more], ids=["published-list", "alias"])
+async def test_a_change_made_during_a_build_and_undone_after_it_is_not_kept(
+    monkeypatch: pytest.MonkeyPatch,
+    router: litellm.Router,
+    change: Callable[[list[str], litellm.Router], Callable[[], None]],
+):
+    published: Final = ["*"]
+    every_name: Final = await _hub_names(monkeypatch, published)
+    model_hub_rows._EVERY_NAME.clear()
+    model_hub_rows._ROWS.clear()
+    name_every_group: Final = proxy_server.every_model_group_name
+    started: Final = asyncio.Event()
+    changed: Final = asyncio.Event()
+
+    async def held_open(serving: litellm.Router) -> tuple[str, ...]:
+        started.set()
+        await changed.wait()
+        return await name_every_group(serving)
+
+    monkeypatch.setattr(proxy_server, "every_model_group_name", held_open)
+    reading: Final = asyncio.create_task(published_hub_rows())
+    await started.wait()
+    undo: Final = change(published, router)
+    changed.set()
+    assert await reading != tuple(every_name)
+    undo()
+
+    assert await _hub_names(monkeypatch, published) == every_name
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("router")
 async def test_the_hub_rebuilds_once_its_rows_are_thirty_seconds_old(
     monkeypatch: pytest.MonkeyPatch, clock: time_machine.Coordinates, name_builds: AsyncMock, row_builds: Mock
 ):
+    assert MODEL_HUB_CACHE_TTL_SECONDS == 30
     await _hub_names(monkeypatch, ["*"])
     clock.shift(MODEL_HUB_CACHE_TTL_SECONDS - 1)
     await _hub_names(monkeypatch, ["*"])
