@@ -36,6 +36,7 @@ class CoolingDeployment:
     reported_at: float
     report: int
     served_while_cooling: bool = False
+    recovered: bool = False
 
     def running(self, now: float) -> bool:
         """Whether the cooldown has a known end that ``now`` has not reached."""
@@ -45,6 +46,11 @@ class CoolingDeployment:
         """Whether the cooldown keeps its lines at 2 until its known end: it is running and the router sends the
         deployment no request before then."""
         return self.running(now) and not self.served_while_cooling
+
+    def holds_until_its_end(self, now: float) -> bool:
+        """Whether the cooldown still keeps its lines at 2: it is running and the deployment has not recovered inside
+        it. A length given later for the same report leaves a recovery standing."""
+        return self.running(now) and not self.recovered
 
     def sent_after_report(self, sent_at: float | None) -> bool:
         """Whether a request whose provider call started at ``sent_at`` was sent after the latest cooldown report."""
@@ -157,15 +163,15 @@ class DeploymentStateSeriesTracker:
             if self._clears(line, model_id, sent_at):
                 self._clear(line)
         still_cooling: Final = self._cooling.get(model_id)
-        if still_cooling is not None and still_cooling.running(self._clock()):
-            self._cooling[model_id] = replace(still_cooling, ends_at=None)
+        if still_cooling is not None:
+            self._cooling[model_id] = replace(still_cooling, recovered=True)
 
     def _clears(self, line: Hashable, recovered: object, sent_at: float | None) -> bool:
         """Whether the ``recovered`` deployment's success sent at ``sent_at`` clears the line: no other holder is inside
         its known cooldown and the request was sent after every holder's latest report."""
         holders: Final = self._held[line].holders
         return not any(
-            self._cooling[holder].running(self._clock()) for holder in holders if holder != recovered
+            self._cooling[holder].holds_until_its_end(self._clock()) for holder in holders if holder != recovered
         ) and all(self._cooling[holder].sent_after_report(sent_at) for holder in holders)
 
     def _clear(self, line: Hashable) -> None:
@@ -187,7 +193,7 @@ class DeploymentStateSeriesTracker:
         if held is None:
             self._write_series(state, series)
             return
-        if any(self._cooling[holder].running(self._clock()) for holder in held.holders):
+        if any(self._cooling[holder].holds_until_its_end(self._clock()) for holder in held.holders):
             return
         if state == DeploymentState.HEALTHY:
             self._clear(line)

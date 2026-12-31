@@ -341,6 +341,24 @@ def test_a_shared_group_line_stays_at_two_until_each_deployment_served_while_coo
     assert gauge == {SHARED_GROUP_LINE: HEALTHY, SHARED_REQUEST_LINE: HEALTHY}
 
 
+def test_a_cooldown_length_read_after_a_deployment_recovered_inside_its_cooldown_leaves_it_recovered() -> None:
+    tracker, gauge, clock = tracker_exporting_without_model_id()
+    reports: Final = {
+        model_id: tracker.complete_outage(group_series(model_id), served_while_cooling=True)
+        for model_id in ("dep-a", "dep-b")
+    }
+    for model_id, report in reports.items():
+        tracker.cooldown_lasts(model_id, 60.0, report=report)
+    clock.now = 2.0
+    tracker.healthy(request_series("dep-a"), sent_at=clock.now)
+    tracker.cooldown_lasts("dep-a", 58.0, report=reports["dep-a"])
+    clock.now = 3.0
+
+    tracker.healthy(request_series("dep-b"), sent_at=clock.now)
+
+    assert gauge == {SHARED_GROUP_LINE: HEALTHY, SHARED_REQUEST_LINE: HEALTHY}
+
+
 def test_a_cooldown_with_no_known_length_lasts_until_the_next_success() -> None:
     tracker, gauge, clock, chat = cooled_down(cooldown_seconds=None)
     clock.now = 86_400.0
