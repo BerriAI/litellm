@@ -59,7 +59,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_values
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
-from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
+from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry, VersionCached
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     schema_property_count,
@@ -75,7 +75,12 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.request_metadata import bedrock_request_metadata_is_owned
 from litellm.secret_managers.main import get_secret, get_secret_str
 from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
-from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, AwsAuthParams
+from litellm.types.llms.bedrock import (
+    AWS_AUTH_PARAM_KEYS,
+    AwsAuthParams,
+    BedrockConverseReasoningSigner,
+    BedrockConverseReasoningTarget,
+)
 from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams
 from litellm.types.utils import is_litellm_owned_kwarg
 
@@ -726,6 +731,33 @@ def bedrock_batch_record_takes_native_output(
         or schema_property_count(schema) <= BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES
         or _bedrock_map_flag(model, "supports_bedrock_native_structured_output_by_default") is not True
     )
+
+
+_SYSTEM_PROFILE_GEOS_BY_REGION_PREFIX: Final = MappingProxyType({"us": "us", "eu": "eu", "ca": "ca", "ap": "apac"})
+
+
+def _region_turns_native_output_off(region: str, model: str) -> bool:
+    in_region: Final = f"{region}/{model}"
+    legacy: Final = _bedrock_map_flag(in_region, "supports_bedrock_native_structured_output_by_default")
+    current: Final = (
+        legacy
+        if legacy is not None
+        else _bedrock_map_flag(in_region, "bedrock_supports_native_structured_output_by_default_v2")
+    )
+    return current is False
+
+
+def bedrock_batch_structured_output_model(profile_arn: str, model_behind_profile: str) -> str:
+    arn_fields: Final = strip_bedrock_routing_prefix(profile_arn).split(":")
+    region: Final = arn_fields[3] if len(arn_fields) > 3 else ""
+    model: Final = strip_bedrock_routing_prefix(model_behind_profile)
+    geo: Final = (
+        "us-gov" if region.startswith("us-gov-") else _SYSTEM_PROFILE_GEOS_BY_REGION_PREFIX.get(region.split("-")[0])
+    )
+    system_profile: Final = f"{geo}.{model}" if geo is not None else None
+    if system_profile is None or _region_turns_native_output_off(region, model):
+        return model
+    return system_profile if _model_cost_row_as_read(system_profile) is not None else model
 
 
 def bedrock_cleaned_output_schema(
@@ -1566,6 +1598,11 @@ def _bedrock_price_map_flag(model: str, flag: str) -> bool:
     return any(entry is not None and entry.get(flag) is True for entry in _bedrock_price_map_entries(model))
 
 
+def _bedrock_price_map_str(model: str, field: str) -> str | None:
+    values: Final = (None if entry is None else entry.get(field) for entry in _bedrock_price_map_entries(model))
+    return next((value for value in values if isinstance(value, str)), None)
+
+
 def _loaded_catalog_reasoning_effort_levels(model: str) -> tuple[Sequence[object], ...]:
     catalog: Final = GetModelCostMap.loaded_model_cost_map()
     keys: Final = (GetModelCostMap.loaded_model_cost_map_key(key) for key in _bedrock_price_map_keys(model))
@@ -2387,16 +2424,67 @@ def bedrock_model_name_without_provider(model: str) -> str:
     return name if separator and provider.isalnum() else base
 
 
-def bedrock_converse_accepts_redacted_thinking(model: str, base_model: str | None) -> bool:
-    """
-    Whether ``reasoningContent.redactedContent`` may be replayed to this Converse target.
+_REASONING_SIGNERS: Final = frozenset({"oai", "amazon", "xai"})
 
-    Only Claude takes it back. Nova, Llama, DeepSeek and gpt-oss 400 on it (checked live in us-west-2 on
-    2026-10-14), so every other target keeps dropping the block. A model id that names its model decides on
-    its own. An ARN that hides its model, like an application inference profile, falls back to the
-    deployment's ``base_model`` and counts as non-Claude without one.
+
+def bedrock_converse_reasoning_target(
+    model: str, base_model: str | None, model_info: Mapping[str, object] | None = None
+) -> BedrockConverseReasoningTarget:
     """
-    return _is_claude(_converse_target_model(model, base_model))
+    Whose rules a Converse request follows for replayed signed reasoning.
+
+    Claude takes back base64 of its own ``data``. A model whose cost map entry sets ``bedrock_converse_reasoning_signer``
+    takes back only the ``redactedContent`` and ``reasoningText.signature`` that signer signed, since GPT, Ergo, Grok and
+    Claude 400 on each other's (us-east-1, 2026-12-03 to 2026-12-06). Nova, Llama, DeepSeek and gpt-oss 400 on
+    ``redactedContent`` (checked live in us-west-2 on 2026-10-14), so every other target drops the block. A model id or
+    an inference profile ARN that names its model decides on its own. An ARN that hides its model, like an application
+    inference profile, falls back to the deployment's ``base_model`` and is ``"other"`` without one. A bare or
+    region-prefixed id without a row of its own, such as ``xai.grok-4.6``, takes its cross-region profiles' signer.
+    The deployment's ``model_info.bedrock_converse_reasoning_signer`` wins over the cost map when it is ``oai``,
+    ``amazon`` or ``xai``.
+    """
+    cost_map_target: Final = _cost_map_reasoning_target(model, base_model)
+    deployment_signer: Final = _deployment_reasoning_signer(model_info)
+    if deployment_signer is None or cost_map_target == "claude":
+        return cost_map_target
+    return BedrockConverseReasoningSigner(name=deployment_signer)
+
+
+@VersionCached
+def _cost_map_reasoning_target(model: str, base_model: str | None) -> BedrockConverseReasoningTarget:
+    target: Final = _converse_target_model(model, base_model)
+    if _is_claude(target):
+        return "claude"
+    signer: Final = _converse_reasoning_signer(extract_model_name_from_bedrock_arn(target))
+    return "other" if signer is None else BedrockConverseReasoningSigner(name=signer)
+
+
+def _deployment_reasoning_signer(model_info: Mapping[str, object] | None) -> str | None:
+    match (model_info or {}).get("bedrock_converse_reasoning_signer"):
+        case None:
+            return None
+        case str() as signer if signer in _REASONING_SIGNERS:
+            return signer
+        case signer:
+            verbose_logger.warning(
+                "Ignored model_info.bedrock_converse_reasoning_signer=%r, which is none of %s",
+                signer,
+                ", ".join(sorted(_REASONING_SIGNERS)),
+            )
+            return None
+
+
+def _converse_reasoning_signer(model: str) -> str | None:
+    model_id: Final = get_bedrock_base_model(model)
+    candidates: Final = (
+        model,
+        model_id,
+        *(f"{region}.{model_id}" for region in get_bedrock_cross_region_inference_regions()),
+    )
+    signers: Final = (
+        _bedrock_price_map_str(candidate, "bedrock_converse_reasoning_signer") for candidate in candidates
+    )
+    return next((signer for signer in signers if signer is not None), None)
 
 
 def bedrock_converse_target_unidentified(model: str, base_model: str | None) -> bool:

@@ -260,6 +260,7 @@ def _credential_fingerprint(aws_params: Mapping[str, object], bearer_token: str 
 def profile_lookup_params(
     litellm_params: Mapping[str, object],
     optional_params: Mapping[str, object],
+    *,
     api_key: str | None,
     api_base: str | None,
 ) -> Mapping[str, object]:
@@ -301,7 +302,7 @@ def rejects_budget_thinking(
     return rejecting_profiles.get_cache(strip_bedrock_routing_prefix(model)) is True
 
 
-def claude_model_behind_profile(
+def model_behind_profile(
     model: str,
     aws_params: Mapping[str, object],
     *,
@@ -322,7 +323,32 @@ def claude_model_behind_profile(
         lookup_pool=lookup_pool,
         clock=clock,
     )
-    return _claude_only(_model_id(found))
+    return _model_id(found)
+
+
+def claude_model_behind_profile(
+    model: str,
+    aws_params: Mapping[str, object],
+    *,
+    client: HTTPHandler | None = None,
+    lookups: ProfileLookupCache = PROFILE_LOOKUPS,
+    found_models: ProfileLookupCache = FOUND_PROFILE_MODELS,
+    lookup_pool: ProfileLookupPool = PROFILE_LOOKUP_POOL,
+    clock: Callable[[], float] = time.monotonic,
+    first_lookup_wait_seconds: float = FIRST_LOOKUP_WAIT_SECONDS,
+) -> str | None:
+    return _claude_only(
+        model_behind_profile(
+            model,
+            aws_params,
+            client=client,
+            lookups=lookups,
+            found_models=found_models,
+            lookup_pool=lookup_pool,
+            clock=clock,
+            first_lookup_wait_seconds=first_lookup_wait_seconds,
+        )
+    )
 
 
 async def aclaude_model_behind_profile(

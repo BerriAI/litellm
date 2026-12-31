@@ -1097,6 +1097,14 @@ def client_pricing_metadata_fields_stripped_for(user_api_key_dict: UserAPIKeyAut
     )
 
 
+def without_client_callback_credentials(body: Mapping[str, object]) -> Mapping[str, object]:
+    cleaned: Final[dict[str, object]] = copy.deepcopy(  # mutable-ok: _strip_client_callback_credentials strips in place
+        dict(body)
+    )
+    _strip_client_callback_credentials(cleaned)
+    return MappingProxyType(cleaned)
+
+
 def _opts_out_of_message_redaction(fields: Mapping[str, object]) -> bool:
     return "turn_off_message_logging" in fields and _is_false_like(fields["turn_off_message_logging"])
 

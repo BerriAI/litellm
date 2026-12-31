@@ -155,7 +155,7 @@ def application_profile_pricing(
     arn: Final = match["arn"]
     return ApplicationProfilePricing(
         arn=arn,
-        lookup_params=profile_lookup_params(litellm_params, request_params, api_key, api_base),
+        lookup_params=profile_lookup_params(litellm_params, request_params, api_key=api_key, api_base=api_base),
         client=client if isinstance(client, HTTPHandler) else None,
         rate_key=model_rate_key or _rate_key((arn, f"bedrock/{arn}", f"bedrock/converse/{arn}")),
         wait_seconds=INFERENCE_PROFILE_CALL_WAIT_SECONDS if waits_for_lookup else 0.0,
