@@ -39830,6 +39830,7 @@
         "gemini_requires_thought_signature": false,
         "gemini_uses_v1alpha_api": false,
         "gemini_supports_response_json_schema": true,
+        "gemini_supports_text_only_output": false,
         "gemini_chat_model_config": {
             "requires_thought_signature": false,
             "supports_function_call_id": false,
@@ -41157,6 +41158,7 @@
         "deprecation_date": "2027-01-30",
         "deprecation_source": "https://ai.google.dev/gemini-api/docs/deprecations",
         "successor_model": "gemini/gemini-3.8-flash-tts",
+        "gemini_supports_text_only_output": false,
         "input_cost_per_token": 5e-07,
         "input_cost_per_token_batches": 2.5e-07,
         "litellm_provider": "gemini",
@@ -42863,6 +42865,7 @@
         "gemini_requires_thought_signature": false,
         "gemini_uses_v1alpha_api": false,
         "gemini_supports_response_json_schema": true,
+        "gemini_supports_text_only_output": false,
         "gemini_chat_model_config": {
             "requires_thought_signature": false,
             "supports_function_call_id": false,
@@ -43135,6 +43138,7 @@
         "supports_vision": true
     },
     "gemini/lyria-3-clip-preview": {
+        "gemini_supports_text_only_output": false,
         "supports_part_media_resolution": false,
         "input_cost_per_token": 0,
         "litellm_provider": "gemini",
@@ -43160,6 +43164,7 @@
         "supports_web_search": false
     },
     "gemini/lyria-3-pro-preview": {
+        "gemini_supports_text_only_output": false,
         "supports_part_media_resolution": false,
         "input_cost_per_token": 0,
         "litellm_provider": "gemini",
@@ -70056,6 +70061,7 @@
         "supports_tool_choice": true
     },
     "vertex_ai/lyria-002": {
+        "gemini_supports_text_only_output": false,
         "litellm_provider": "vertex_ai",
         "mode": "audio_speech",
         "output_cost_per_image": 0.06,
@@ -70076,6 +70082,7 @@
         "vertex_ai_audio_api": "lyria_predict"
     },
     "vertex_ai/lyria-3-clip-preview": {
+        "gemini_supports_text_only_output": false,
         "input_cost_per_token": 0,
         "litellm_provider": "vertex_ai",
         "max_input_tokens": 131072,
@@ -70111,6 +70118,7 @@
         "vertex_ai_audio_api": "lyria_interactions"
     },
     "vertex_ai/lyria-3-pro-preview": {
+        "gemini_supports_text_only_output": false,
         "input_cost_per_token": 0,
         "litellm_provider": "vertex_ai",
         "max_input_tokens": 131072,
@@ -76999,6 +77007,7 @@
         "deprecation_date": "2027-01-30",
         "deprecation_source": "https://ai.google.dev/gemini-api/docs/deprecations",
         "successor_model": "gemini/gemini-3.8-flash-tts",
+        "gemini_supports_text_only_output": false,
         "input_cost_per_token": 1e-06,
         "input_cost_per_token_batches": 5e-07,
         "litellm_provider": "gemini",
@@ -77020,6 +77029,7 @@
         "supports_web_search": false
     },
     "gemini/gemini-3.8-flash-tts": {
+        "gemini_supports_text_only_output": false,
         "input_cost_per_token": 5e-07,
         "input_cost_per_token_batches": 2.5e-07,
         "input_cost_per_token_flex": 2.5e-07,
@@ -77044,6 +77054,7 @@
         ]
     },
     "gemini/gemini-3.8-flash-lite-tts": {
+        "gemini_supports_text_only_output": false,
         "input_cost_per_token": 5e-07,
         "input_cost_per_token_batches": 2.5e-07,
         "input_cost_per_token_flex": 2.5e-07,
@@ -77071,6 +77082,7 @@
         "deprecation_date": "2027-01-30",
         "deprecation_source": "https://ai.google.dev/gemini-api/docs/deprecations",
         "successor_model": "gemini/gemini-3.8-flash-tts",
+        "gemini_supports_text_only_output": false,
         "input_cost_per_token": 5e-07,
         "input_cost_per_token_batches": 2.5e-07,
         "litellm_provider": "gemini",
@@ -91816,6 +91828,7 @@
         ]
     },
     "gemini/lyria-3.5-clip-preview": {
+        "gemini_supports_text_only_output": false,
         "input_cost_per_token": 0,
         "litellm_provider": "gemini",
         "max_input_tokens": 131072,
@@ -91840,6 +91853,7 @@
         "supports_web_search": false
     },
     "gemini/lyria-3.5-pro-preview": {
+        "gemini_supports_text_only_output": false,
         "input_cost_per_token": 0,
         "litellm_provider": "gemini",
         "max_input_tokens": 131072,
@@ -91864,6 +91878,7 @@
         "output_cost_per_image": 0.08
     },
     "gemini/lyria-3.5": {
+        "gemini_supports_text_only_output": false,
         "supports_part_media_resolution": false,
         "input_cost_per_token": 0,
         "litellm_provider": "gemini",
@@ -91891,6 +91906,7 @@
     "gemini/lyria-realtime-exp": {
         "deprecation_date": "2026-12-15",
         "deprecation_source": "https://ai.google.dev/gemini-api/docs/deprecations",
+        "gemini_supports_text_only_output": false,
         "input_cost_per_token": 0,
         "litellm_provider": "gemini",
         "max_input_tokens": 1048576,
@@ -92415,6 +92431,7 @@
         "source": "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"
     },
     "vertex_ai/gemini-2.5-flash-preview-tts": {
+        "gemini_supports_text_only_output": false,
         "input_cost_per_token": 5e-07,
         "input_cost_per_token_batches": 2.5e-07,
         "litellm_provider": "vertex_ai",
@@ -92426,6 +92443,7 @@
         "supports_speech_metadata": true
     },
     "vertex_ai/gemini-3.1-flash-tts-preview": {
+        "gemini_supports_text_only_output": false,
         "input_cost_per_token": 1e-06,
         "input_cost_per_token_batches": 5e-07,
         "litellm_provider": "vertex_ai",
@@ -97329,6 +97347,7 @@
         ]
     },
     "vertex_ai/gemini-2.5-flash-tts": {
+        "gemini_supports_text_only_output": false,
         "input_cost_per_token": 5e-07,
         "input_cost_per_token_batches": 2.5e-07,
         "litellm_provider": "vertex_ai",
@@ -97340,6 +97359,7 @@
         "supports_speech_metadata": true
     },
     "vertex_ai/gemini-2.5-pro-tts": {
+        "gemini_supports_text_only_output": false,
         "input_cost_per_token": 1e-06,
         "input_cost_per_token_batches": 5e-07,
         "litellm_provider": "vertex_ai",
@@ -101289,6 +101309,7 @@
         }
     },
     "vertex_ai/gemini-3.8-flash-tts": {
+        "gemini_supports_text_only_output": false,
         "input_cost_per_token": 5e-07,
         "litellm_provider": "vertex_ai",
         "max_input_tokens": 8192,
@@ -101306,6 +101327,7 @@
         ]
     },
     "vertex_ai/gemini-3.8-flash-lite-tts": {
+        "gemini_supports_text_only_output": false,
         "input_cost_per_token": 5e-07,
         "litellm_provider": "vertex_ai",
         "max_input_tokens": 8192,
@@ -155285,6 +155307,7 @@
         "supports_vision": true
     },
     "gemini/lyria-4": {
+        "gemini_supports_text_only_output": false,
         "supports_part_media_resolution": false,
         "input_cost_per_token": 0.0,
         "litellm_provider": "gemini",

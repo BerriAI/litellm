@@ -6,12 +6,14 @@ from typing import Final, Literal, NoReturn, TypeAlias
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
-import litellm
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
-from litellm.types.utils import LlmProviders
+from litellm.llms.vertex_ai.common_utils import gemini_supports_text_only_output, vertex_ai_speech_serves_lyria
+from litellm.types.utils import LlmProviders, LlmProvidersSet
+from litellm.utils import get_base_model_from_metadata
 
 BridgedEndpoint: TypeAlias = Literal["/v1/responses", "/v1/messages", "/v1/completions"]
+AudioEndpoint: TypeAlias = Literal["/v1/chat/completions", "/v1/audio/speech"]
 
 
 _STRINGS: Final = TypeAdapter(tuple[str, ...])
@@ -22,9 +24,10 @@ _GEMINI_PROVIDERS: Final = frozenset(
 
 
 @dataclass(frozen=True, slots=True)
-class AudioOnlyModel:
+class AudioOutputModel:
     model: str
     custom_llm_provider: str | None
+    audio_endpoint: AudioEndpoint
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,7 +37,7 @@ class AudioRequested:
     params: tuple[str, ...]
 
 
-AudioOutputRefusal: TypeAlias = AudioOnlyModel | AudioRequested
+AudioOutputRefusal: TypeAlias = AudioOutputModel | AudioRequested
 
 
 def _strings(value: object) -> tuple[str, ...]:
@@ -62,12 +65,33 @@ def _without_audio_output(request: Mapping[str, object]) -> Mapping[str, object]
     return MappingProxyType({**kept, "modalities": other_modalities} if other_modalities else kept)
 
 
+def _audio_endpoint(model: str, custom_llm_provider: str | None) -> AudioEndpoint | None:
+    if custom_llm_provider not in _GEMINI_PROVIDERS or gemini_supports_text_only_output(model, custom_llm_provider):
+        return None
+    return "/v1/audio/speech" if vertex_ai_speech_serves_lyria(model, custom_llm_provider) else "/v1/chat/completions"
+
+
+def _base_model_audio_endpoint(request: Mapping[str, object], custom_llm_provider: str | None) -> AudioEndpoint | None:
+    base_model: Final = get_base_model_from_metadata({"litellm_params": request})
+    if base_model is None:
+        return None
+    provider, _, name = base_model.partition("/")
+    if provider in LlmProvidersSet and name:
+        return _audio_endpoint(name, provider)
+    return _audio_endpoint(base_model, custom_llm_provider)
+
+
 def bridged_audio_output_request(
     request: Mapping[str, object], model: str, custom_llm_provider: str | None
 ) -> Mapping[str, object] | AudioOutputRefusal:
     display_name: Final = "/".join(part for part in (custom_llm_provider, model) if part)
-    if custom_llm_provider in _GEMINI_PROVIDERS and litellm.utils.is_gemini_tts_model(model):
-        return AudioOnlyModel(model=display_name, custom_llm_provider=custom_llm_provider)
+    audio_endpoint: Final = _audio_endpoint(model, custom_llm_provider) or _base_model_audio_endpoint(
+        request, custom_llm_provider
+    )
+    if audio_endpoint is not None:
+        return AudioOutputModel(
+            model=display_name, custom_llm_provider=custom_llm_provider, audio_endpoint=audio_endpoint
+        )
     params: Final = _requested_audio_params(request)
     if not params:
         return request
@@ -78,10 +102,10 @@ def bridged_audio_output_request(
 
 def _refusal_message(refusal: AudioOutputRefusal, endpoint: BridgedEndpoint) -> str:
     match refusal:
-        case AudioOnlyModel():
+        case AudioOutputModel():
             return (
                 f"{refusal.model} returns audio, which {endpoint} cannot carry. "
-                "Call /v1/chat/completions to get the audio."
+                f"Call {refusal.audio_endpoint} to get the audio."
             )
         case AudioRequested():
             return (

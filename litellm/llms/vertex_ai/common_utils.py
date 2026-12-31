@@ -51,8 +51,9 @@ from litellm.types.llms.vertex_ai import (
     Schema,
 )
 from litellm.types.router import GenericLiteLLMParams
-from litellm.types.utils import CountContextManagement, TokenCountMessagesFormat, TokenCountResponse
+from litellm.types.utils import CountContextManagement, LlmProviders, TokenCountMessagesFormat, TokenCountResponse
 from litellm.utils import (
+    is_gemini_lyria_model,
     is_gemini_tts_model,
     remove_additional_properties,
     remove_strict_from_schema,
@@ -220,6 +221,18 @@ def vertex_ai_keeps_speaker_labels_with_custom_vocabulary(model: str) -> bool:
     )
 
 
+def gemini_supports_text_only_output(model: str, custom_llm_provider: str | None) -> bool:
+    flag: Final = _gemini_catalog_flag(model, "gemini_supports_text_only_output", custom_llm_provider)
+    return not (is_gemini_tts_model(model) or is_gemini_lyria_model(model)) if flag is None else flag
+
+
+_VERTEX_AI_SPEECH_PROVIDERS: Final = frozenset((LlmProviders.VERTEX_AI.value, LlmProviders.VERTEX_AI_BETA.value))
+
+
+def vertex_ai_speech_serves_lyria(model: str, custom_llm_provider: str | None) -> bool:
+    return custom_llm_provider in _VERTEX_AI_SPEECH_PROVIDERS and get_vertex_ai_lyria_model_info(model) is not None
+
+
 def gemini_takes_speech_metadata(model: str, custom_llm_provider: str | None, drop_params: bool) -> bool:
     flag: Final = _gemini_catalog_flag(model, "supports_speech_metadata", custom_llm_provider)
     return is_gemini_tts_model(model) and not drop_params if flag is None else flag
@@ -349,11 +362,13 @@ def get_vertex_ai_lyria_model_info(model: str) -> VertexAILyriaModelInfo | None:
     return runtime_model_info or _bundled_vertex_ai_lyria_model_infos().get(model_key)
 
 
+def vertex_ai_lyria_price_per_song(cost_map_row: object) -> float | None:
+    return _vertex_ai_lyria_generation_cost(_validate_vertex_ai_lyria_model_info(cost_map_row))
+
+
 def get_vertex_ai_lyria_generation_cost(model: str) -> float | None:
     model_key: Final = _vertex_ai_lyria_model_key(model)
-    runtime_cost: Final = _vertex_ai_lyria_generation_cost(
-        _validate_vertex_ai_lyria_model_info(litellm.model_cost.get(model_key))
-    )
+    runtime_cost: Final = vertex_ai_lyria_price_per_song(litellm.model_cost.get(model_key))
     if runtime_cost is not None:
         return runtime_cost
     return _vertex_ai_lyria_generation_cost(_bundled_vertex_ai_lyria_model_infos().get(model_key))
