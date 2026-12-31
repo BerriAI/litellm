@@ -7,7 +7,8 @@ from collections.abc import MutableMapping
 from typing import Final
 
 from fastapi import Request
-from starlette.routing import get_route_path
+from starlette.applications import Starlette
+from starlette.routing import Match, get_route_path
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 import litellm
@@ -22,6 +23,15 @@ _METRICS_MOUNT: Final = "/metrics"
 def _is_metrics_route(scope: Scope) -> bool:
     route_path: Final = get_route_path(scope)
     return route_path == _METRICS_MOUNT or route_path.startswith(_METRICS_MOUNT + "/")
+
+
+def _scope_as_routed(scope: Scope) -> Scope:
+    """Auth runs here before routing, so give it the endpoint the router will dispatch the request to."""
+    app: Final[object] = scope.get("app")
+    if not isinstance(app, Starlette):
+        return scope
+    matches: Final = (route.matches(scope) for route in app.router.routes)
+    return next(({**scope, **child} for match, child in matches if match is Match.FULL), scope)
 
 
 class PrometheusAuthMiddleware:
@@ -59,7 +69,7 @@ class PrometheusAuthMiddleware:
                 buffered_messages.append(message)
                 return message
 
-            request: Final = Request(scope, receive_for_auth)
+            request: Final = Request(_scope_as_routed(scope), receive_for_auth)
 
             try:
                 await user_api_key_auth(

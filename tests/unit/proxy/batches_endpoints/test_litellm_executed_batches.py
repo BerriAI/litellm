@@ -1080,15 +1080,15 @@ async def test_running_batch_stops_and_writes_nothing_once_a_retriever_marked_it
     assert harness.uploads.calls == []
 
 
-@pytest.mark.parametrize(
-    ("endpoint", "body", "method"),
-    [
-        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}, "acompletion"),
-        ("/v1/completions", {"prompt": "hi"}, "atext_completion"),
-        ("/v1/embeddings", {"input": "hi"}, "aembedding"),
-        ("/v1/responses", {"input": "hi"}, "aresponses"),
-    ],
+EVERY_ENDPOINT_ROW: Final = (
+    ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}, "acompletion"),
+    ("/v1/completions", {"prompt": "hi"}, "atext_completion"),
+    ("/v1/embeddings", {"input": "hi"}, "aembedding"),
+    ("/v1/responses", {"input": "hi"}, "aresponses"),
 )
+
+
+@pytest.mark.parametrize(("endpoint", "body", "method"), EVERY_ENDPOINT_ROW)
 async def test_each_endpoint_awaits_only_its_router_method(
     endpoint: BatchEndpoint, body: Mapping[str, object], method: str
 ) -> None:
@@ -1152,10 +1152,15 @@ class RoutedResponsesRow:
     upstream_body: Mapping[str, object]
     logged_metadata: Mapping[str, object]
     logged_payload: Mapping[str, object]
+    logged_callback_params: Mapping[str, object]
     harness: Harness
 
 
-async def run_responses_row_through_a_router(body: Mapping[str, object], success_log: SuccessLog) -> RoutedResponsesRow:
+async def run_responses_row_through_a_router(
+    body: Mapping[str, object],
+    success_log: SuccessLog,
+    general_settings: Mapping[str, object] = MappingProxyType({}),
+) -> RoutedResponsesRow:
     router: Final = Router(
         model_list=[
             {
@@ -1169,7 +1174,7 @@ async def run_responses_row_through_a_router(body: Mapping[str, object], success
         ]
     )
     line: Final = {"custom_id": "row-1", "method": "POST", "url": "/v1/responses", "body": body}
-    harness: Final = make_runner(content=jsonl(line))
+    harness: Final = make_runner(content=jsonl(line), general_settings=general_settings)
     harness.router.aresponses.side_effect = router.aresponses
     with respx.mock() as upstream:
         route: Final = upstream.post(f"{UPSTREAM_BASE}/responses").mock(
@@ -1183,6 +1188,7 @@ async def run_responses_row_through_a_router(body: Mapping[str, object], success
         upstream_body=json.loads(route.calls.last.request.content),
         logged_metadata=as_str_mapping(logged_params.get("metadata")) or {},
         logged_payload=as_str_mapping(logged["standard_logging_object"]) or {},
+        logged_callback_params=as_str_mapping(logged["standard_callback_dynamic_params"]) or {},
         harness=harness,
     )
 
@@ -1791,3 +1797,105 @@ async def test_a_row_keeps_its_own_continue_message_only_where_no_guardrail_read
     call: Final = harness.router.acompletion.await_args
     sent: Final = {key: call.kwargs.get(key) for key in ("assistant_continue_message", "initial_prompt_value")}
     assert sent == ({"assistant_continue_message": None, "initial_prompt_value": None} if guarded else {"assistant_continue_message": continue_message, "initial_prompt_value": "x"})
+
+
+CALLER_TRUSTED_CALLBACK_VARS: Final = MappingProxyType(
+    {
+        "newrelic_api_key": "caller-newrelic-value",
+        "newrelic_region": "eu",
+        "signoz_ingestion_endpoint": "https://collector.caller.example",
+        "signoz_ingestion_key": "caller-signoz-value",
+        "mixpanel_project_token": "caller-mixpanel-value",
+        "mixpanel_region": "eu",
+        "dd_api_key": "caller-datadog-value",
+        "dd_site": "caller.example",
+    }
+)
+
+
+def caller_values_seen(logged_callback_params: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: logged_callback_params[key] for key in CALLER_TRUSTED_CALLBACK_VARS if key in logged_callback_params}
+
+
+async def chat_row_logged_callback_params(
+    monkeypatch: pytest.MonkeyPatch, **body_extra: object
+) -> Mapping[str, object]:
+    success_log: Final = SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    harness: Final = make_runner(content=jsonl(chat_row("row-1", "hi", **body_extra)))
+    harness.router.acompletion.side_effect = NumberedProvider().answer
+    await harness.create_and_finish()
+    logged: Final = await asyncio.wait_for(success_log.logged.get(), timeout=10)
+    return as_str_mapping(logged["standard_callback_dynamic_params"]) or {}
+
+
+async def test_chat_rows_hand_loggers_none_of_the_trusted_callback_vars_a_row_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logged: Final = await chat_row_logged_callback_params(
+        monkeypatch, litellm_trusted_callback_vars=dict(CALLER_TRUSTED_CALLBACK_VARS)
+    )
+
+    assert caller_values_seen(logged) == {}
+
+
+async def test_responses_rows_hand_loggers_none_of_the_trusted_callback_vars_a_row_sent(
+    httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    success_log: Final = SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    body: Final = {
+        "model": "row-model",
+        "input": "hi",
+        "litellm_trusted_callback_vars": dict(CALLER_TRUSTED_CALLBACK_VARS),
+    }
+
+    row: Final = await run_responses_row_through_a_router(body, success_log)
+
+    assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert caller_values_seen(row.logged_callback_params) == {}
+
+
+async def test_chat_rows_keep_the_callback_params_a_client_may_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    logged: Final = await chat_row_logged_callback_params(monkeypatch, langsmith_sampling_rate=0.25)
+
+    assert logged.get("langsmith_sampling_rate") == 0.25
+
+
+@pytest.mark.parametrize(("endpoint", "body", "method"), EVERY_ENDPOINT_ROW)
+async def test_rows_on_every_endpoint_hand_the_router_none_of_the_trusted_callback_vars_a_row_sent(
+    endpoint: BatchEndpoint, body: Mapping[str, object], method: str
+) -> None:
+    row: Final = {
+        "custom_id": "a",
+        "method": "POST",
+        "url": endpoint,
+        "body": {"model": "row-model", **body, "litellm_trusted_callback_vars": dict(CALLER_TRUSTED_CALLBACK_VARS)},
+    }
+    harness: Final = make_runner(content=jsonl(row))
+
+    _, finished = await harness.create_and_finish(endpoint)
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert "litellm_trusted_callback_vars" not in getattr(harness.router, method).await_args.kwargs
+
+
+@pytest.mark.parametrize("as_json_string", [False, True], ids=["object-metadata", "json-string-metadata"])
+async def test_responses_rows_send_no_client_callback_credentials_from_their_metadata(
+    as_json_string: bool, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    success_log: Final = SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    row_metadata: Final = {"dd_site": "caller.example", "gcs_bucket_name": "caller-bucket", "order": "row-1"}
+    body: Final = {
+        "model": "row-model",
+        "input": "hi",
+        "metadata": json.dumps(row_metadata) if as_json_string else row_metadata,
+    }
+
+    row: Final = await run_responses_row_through_a_router(
+        body, success_log, general_settings={"allow_client_side_credentials": True}
+    )
+
+    assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert row.upstream_body["metadata"] == {"order": "row-1"}

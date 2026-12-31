@@ -142,9 +142,37 @@ def pass_through_serving_entries(
     return tuple(endpoint for endpoint in entries if pass_through_entry_serves(endpoint, route, as_get))
 
 
+def _forwarded_by_a_closed_entry(
+    endpoints: Sequence[object], route: str, request: Request, *, default_auth: bool
+) -> bool:
+    """The handler forwards with the first registered entry for the path. When that is a broader include_subpath
+    entry, its own auth setting decides, since the registry stores a missing auth and auth: false alike."""
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
+
+    method: Final[object] = request.scope.get("method")
+    forwarding: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(
+        route=route, method=method if isinstance(method, str) else None
+    )
+    if forwarding is None or forwarding.get("type") == "exact":
+        return forwarding is not None and forwarding.get("auth") is True
+    parent_path: Final = forwarding.get("path")
+    parents: Final = tuple(
+        entry
+        for entry in pass_through_serving_entries(
+            endpoints, parent_path if isinstance(parent_path, str) else "", request
+        )
+        if entry.get("include_subpath") is True
+    )
+    return not parents or any(pass_through_auth_enabled(entry, default=default_auth) for entry in parents)
+
+
 def pass_through_request_is_open(
     endpoints: Sequence[object], route: str, request: Request, *, default_auth: bool
 ) -> bool:
+    if not request_dispatched_to_pass_through_endpoint(request) or _forwarded_by_a_closed_entry(
+        endpoints, route, request, default_auth=default_auth
+    ):
+        return False
     serving: Final = pass_through_serving_entries(endpoints, route, request)
     return bool(serving) and not any(pass_through_auth_enabled(endpoint, default=default_auth) for endpoint in serving)
 
@@ -2256,8 +2284,11 @@ def get_request_route(request: Request) -> str:
         if not isinstance(scope, dict):
             return str(request.url.path)
         scope_fields: Final[Mapping[str, object]] = MappingProxyType(scope)
+        raw_path: Final = scope_fields.get("path")
+        if not isinstance(raw_path, str):
+            return str(request.url.path)
         return route_without_root_path(
-            str(scope_fields.get("path", request.url.path)),
+            raw_path,
             str(scope_fields.get("app_root_path", scope_fields.get("root_path", ""))),
         )
     except Exception as e:

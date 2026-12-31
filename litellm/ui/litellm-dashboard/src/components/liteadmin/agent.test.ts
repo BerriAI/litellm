@@ -326,6 +326,7 @@ describe("fixed management operations", () => {
       expect(query.get("start_date")).toBe(dates.start_date);
       expect(query.get("end_date")).toBe(dates.end_date);
       expect(query.get("api_key_limit")).toBe("20");
+      expect(query.get("entity_limit")).toBe(name === "get_tag_usage_data" ? "1000" : null);
       const result = model.requests[1].messages.at(-1);
       expect(result?.role).toBe("tool");
       const expectedResult = {
