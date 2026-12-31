@@ -47,6 +47,9 @@ class ArtifactListResponse(BaseModel):
     recommend_object_storage: bool = False
     viewer_policy: ArtifactDomains | None = None
     managed_viewer_fields: tuple[str, ...] = ()
+    artifact_capacity: service.ArtifactCapacity | None = Field(
+        default=None, exclude_if=lambda capacity: capacity is None
+    )
 
 
 async def _enabled(*, library: bool = False) -> "tuple[PrismaClient, ArtifactSettings]":
@@ -124,6 +127,7 @@ async def list_artifacts(
     return ArtifactListResponse(
         viewer_policy=sharing.viewer_policy if can_configure else None,
         managed_viewer_fields=tuple(sorted(settings.viewer_domains.model_fields_set)) if can_configure else (),
+        artifact_capacity=await service.capacity_for(prisma_client, settings) if can_configure else None,
         artifacts=page.artifacts,
         has_more=page.has_more,
         next_offset=page.next_offset,

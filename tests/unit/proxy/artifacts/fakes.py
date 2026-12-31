@@ -343,8 +343,8 @@ class FakeConfig:
 
 
 class FakeUISettings:
-    def __init__(self) -> None:
-        self.ui_settings: dict[str, object] = {}
+    def __init__(self, stored: Mapping[str, object] | None = None) -> None:
+        self.ui_settings: dict[str, object] = dict(stored or ())
 
     async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace:
         return SimpleNamespace(ui_settings=dict(self.ui_settings))
@@ -444,7 +444,10 @@ class FakeTransaction:
 
 
 def fake_prisma(
-    users: Mapping[str, Mapping[str, object]] | None = None, team_organizations: Mapping[str, str] | None = None
+    users: Mapping[str, Mapping[str, object]] | None = None,
+    team_organizations: Mapping[str, str] | None = None,
+    *,
+    ui_settings: Mapping[str, object] | None = None,
 ) -> SimpleNamespace:
     people = {user_id: dict(user) for user_id, user in (USERS if users is None else users).items()}
     organizations = {"team-a": None, "team-b": None, **(team_organizations or {})}
@@ -453,7 +456,7 @@ def fake_prisma(
         litellm_artifactcommenttable=FakeComments(),
         litellm_artifacttable=FakeArtifacts(people, organizations),
         litellm_usertable=FakeUsers(people),
-        litellm_uisettings=FakeUISettings(),
+        litellm_uisettings=FakeUISettings(ui_settings),
         litellm_teamtable=FakeTeams(organizations),
         litellm_organizationtable=FakeOrganizations(organizations, people),
         litellm_organizationmembership=FakeMemberships(people),

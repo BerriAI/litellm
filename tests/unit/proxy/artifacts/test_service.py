@@ -619,6 +619,21 @@ async def test_the_limit_counts_a_users_artifacts_and_an_update_never_counts_aga
     assert not isinstance(update, Refused) and not isinstance(by_someone_else, Refused)
 
 
+@pytest.mark.parametrize(("configured_capacity", "expected"), [(None, 1), (2, 2)])
+@pytest.mark.asyncio
+async def test_publish_enforces_saved_capacity_unless_config_sets_it(
+    configured_capacity: int | None, expected: int
+) -> None:
+    prisma: Final = fake_prisma(ui_settings={"artifact_max_per_user": 1})
+    settings: Final = (
+        db_settings() if configured_capacity is None else db_settings(max_artifacts_per_user=configured_capacity)
+    )
+    for _ in range(expected):
+        await _publish(prisma, config=settings)
+    refused: Final = await _try_publish(prisma, config=settings)
+    assert f"You already have {expected} artifacts" in _refusal(refused)
+
+
 @pytest.mark.parametrize(
     "fields",
     [

@@ -39,6 +39,7 @@ from litellm.constants import UI_THEME_ASSET_MAX_SIZE_BYTES
 from litellm.litellm_core_utils.sensitive_data_masker import mask_sensitive_keys
 from litellm.proxy._types import *
 from litellm.proxy.artifacts.domains import domain_updates
+from litellm.proxy.artifacts.service import ARTIFACT_CAPACITY_SETTING, ArtifactCapacityUpdate
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
@@ -2351,6 +2352,11 @@ async def update_ui_settings(
     """
     Update UI-specific configuration flags.
     Only proxy admins are allowed to modify these settings.
+
+    Set `artifact_max_per_user` to a positive integer to change how many artifacts each user
+    can publish. An explicit `general_settings.artifact_settings.max_artifacts_per_user`
+    in the proxy configuration takes precedence. Proxy admins can read the effective cap
+    at `GET /artifact/list?scope=library`.
     """
     from litellm.proxy.proxy_server import (
         create_config_audit_log,
@@ -2387,6 +2393,11 @@ async def update_ui_settings(
     try:
         settings: Final = effective_cls.model_validate(settings_body)
         domains: Final = domain_updates(settings_body)
+        capacity: Final = (
+            ArtifactCapacityUpdate.model_validate(settings_body).artifact_max_per_user
+            if ARTIFACT_CAPACITY_SETTING in settings_body
+            else None
+        )
     except ValidationError as e:
         raise HTTPException(status_code=422, detail=public_validation_errors(e.errors()))
 
@@ -2427,7 +2438,7 @@ async def update_ui_settings(
         },
     )
 
-    if domains or incoming.get("artifacts_enabled") is True:
+    if domains or capacity is not None or incoming.get("artifacts_enabled") is True:
         from litellm.proxy.artifacts.service import load_artifact_settings
         from litellm.proxy.proxy_server import general_settings_view
 
@@ -2435,6 +2446,8 @@ async def update_ui_settings(
         if configured is None:
             raise HTTPException(status_code=400, detail="Correct artifact_settings before enabling Artifacts.")
         if any(f"artifact_{field}" in domains for field in configured.viewer_domains.model_fields_set):
+            raise HTTPException(status_code=409, detail="This artifact setting is managed by config.")
+        if capacity is not None and configured.capacity_managed_by_config:
             raise HTTPException(status_code=409, detail="This artifact setting is managed by config.")
 
     async with prisma_client.tx() as transaction:
@@ -2445,7 +2458,12 @@ async def update_ui_settings(
         row: Final = await settings_table.find_unique(where={"id": "ui_settings"})
         stored: Final = row.ui_settings if row is not None else None
         existing: Final = _UI_SETTINGS_OBJECT.validate_json(stored) if isinstance(stored, str) else dict(stored or {})
-        ui_settings: Final = {**existing, **incoming, **domains}
+        ui_settings: Final = {
+            **existing,
+            **incoming,
+            **domains,
+            **({} if capacity is None else {ARTIFACT_CAPACITY_SETTING: capacity}),
+        }
         encoded: Final = json.dumps(ui_settings)
         await settings_table.upsert(
             where={"id": "ui_settings"},

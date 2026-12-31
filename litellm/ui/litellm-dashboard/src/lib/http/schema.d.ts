@@ -20966,6 +20966,11 @@ export interface paths {
          * Update Ui Settings
          * @description Update UI-specific configuration flags.
          *     Only proxy admins are allowed to modify these settings.
+         *
+         *     Set `artifact_max_per_user` to a positive integer to change how many artifacts each user
+         *     can publish. An explicit `general_settings.artifact_settings.max_artifacts_per_user`
+         *     in the proxy configuration takes precedence. Proxy admins can read the effective cap
+         *     at `GET /artifact/list?scope=library`.
          */
         patch: operations["update_ui_settings_update_ui_settings_patch"];
         trace?: never;
@@ -30684,6 +30689,13 @@ export interface components {
             updated_at: string | null;
             visibility: components["schemas"]["ArtifactVisibility"];
         };
+        /** ArtifactCapacity */
+        ArtifactCapacity: {
+            /** Managed By Config */
+            managed_by_config: boolean;
+            /** Max Artifacts Per User */
+            max_artifacts_per_user: number;
+        };
         /** ArtifactCommentInput */
         ArtifactCommentInput: {
             anchor?: components["schemas"]["CommentAnchor"] | null;
@@ -30716,6 +30728,7 @@ export interface components {
             allow_public_links: boolean;
             /** Allow Sharing With Everyone */
             allow_sharing_with_everyone: boolean;
+            artifact_capacity?: components["schemas"]["ArtifactCapacity"] | null;
             /** Artifacts */
             artifacts: components["schemas"]["Artifact"][];
             /** Has More */
@@ -43386,7 +43399,7 @@ export interface components {
             checks?: components["schemas"]["BedrockChecksConfigModel"] | components["schemas"]["DecisionModelCheck"][] | null;
             /**
              * Chunk Budget Chars
-             * @description ApplyGuardrail: batch size, in characters, used to re-send content after AWS has rejected a request as too large. Requests AWS accepts are always sent in a single call, so this has no effect until a rejection happens. Defaults to 25,000; a batch AWS still rejects is bisected automatically, so this value only trades round trips against batch size and cannot fail a request on its own.
+             * @description ApplyGuardrail: batch size, in characters, used to re-send content after AWS has rejected a request as too large. Requests AWS accepts are always sent in a single call, so this has no effect until a rejection happens. A text-units-per-second throttle on content longer than this is split the same way, and shorter content is retried whole, so raise it when the account's per-second quota is above 25 text units. Defaults to 25,000; a batch AWS still rejects is bisected automatically, so this value only trades round trips against batch size and cannot fail a request on its own.
              * @default 25000
              */
             chunk_budget_chars: number;
