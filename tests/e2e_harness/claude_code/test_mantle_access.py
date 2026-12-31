@@ -8,11 +8,9 @@ stay in so the Claude CLI run reports it.
 from __future__ import annotations
 
 import pytest
-
+from claude_code._gpt_cells import marketplace_denial
 from e2e_http import NetworkError, RateLimitedError, Result, Success, UnauthorizedError, UnknownApiError
 from models import AnthropicContentBlock, AnthropicMessagesResponse
-
-from claude_code._gpt_cells import marketplace_denial
 
 STAGE_DENIAL = (
     '{"type":"error","error":{"type":"authentication_error","message":"litellm.PermissionDeniedError: '
