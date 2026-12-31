@@ -70,12 +70,14 @@ def test_unmapped_model_keeps_sampling_params_and_no_reasoning_features() -> Non
 @pytest.mark.parametrize(
     ("model", "flags", "known_without"),
     [
-        pytest.param("claude-test-reasoning-without", {"supports_reasoning": True}, True, id="reasoning-row-without-it"),
+        pytest.param("claude-sonnet-5-6", None, True, id="cost-map-row-flagged-without-it"),
+        pytest.param("claude-haiku-5-5", None, True, id="cost-map-reasoning-row-without-the-flag"),
+        pytest.param("claude-sonnet-5-5", None, False, id="cost-map-row-with-it"),
         pytest.param(
-            "claude-test-reasoning-with",
-            {"supports_reasoning": True, "supports_between_tools_thinking": True},
+            "team-sonnet-gateway",
+            {"supports_reasoning": True},
             False,
-            id="reasoning-row-with-it",
+            id="reasoning-row-only-a-deployment-registered",
         ),
         pytest.param("gateway-registered-alias", {}, False, id="row-without-reasoning"),
         pytest.param("my-claude-gateway-alias", None, False, id="unlisted"),

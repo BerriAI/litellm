@@ -88,7 +88,7 @@ pub fn anthropic_model_capabilities(
         thinking_always_on,
         supports_between_tools_thinking,
         known_without_between_tools_thinking: !supports_between_tools_thinking
-            && supports_reasoning,
+            && probe.listed("supports_reasoning"),
         thinking_on_by_default: thinking_always_on || probe.supports("thinking_on_by_default"),
         supports_legacy_thinking: probe.supports("supports_legacy_thinking"),
         supports_output_config: probe.supports("supports_output_config"),
@@ -341,14 +341,14 @@ impl<'a> Probe<'a> {
     }
 
     fn supports(&self, capability: &str) -> bool {
-        if let Some(supported) = (self.declared)(capability) {
-            return supported;
-        }
-        if let Some(supported) = flag(self.info.as_ref(), capability) {
-            return supported;
-        }
-        self.bare_supports(capability)
-            || backstop(self.catalog, &self.fallbacks, capability) == Some(true)
+        (self.declared)(capability).unwrap_or_else(|| self.listed(capability))
+    }
+
+    fn listed(&self, capability: &str) -> bool {
+        flag(self.info.as_ref(), capability).unwrap_or_else(|| {
+            self.bare_supports(capability)
+                || backstop(self.catalog, &self.fallbacks, capability) == Some(true)
+        })
     }
 
     fn factory(&self, capability: &str) -> bool {
@@ -799,6 +799,29 @@ mod tests {
                 capabilities.known_without_between_tools_thinking
             ),
             (supports, known_without)
+        );
+    }
+
+    #[rstest]
+    #[case::unlisted_name("anthropic/my-claude-gateway", false)]
+    #[case::listed_reasoning_row("anthropic/claude-listed-5", true)]
+    fn a_deployment_declaring_reasoning_does_not_mark_a_name_the_catalog_lacks(
+        #[case] model: &str,
+        #[case] known_without: bool,
+    ) {
+        let catalog = Catalog::parse(
+            br#"{"claude-listed-5": {"litellm_provider": "anthropic", "mode": "chat", "supports_reasoning": true, "thinking_always_on": true}}"#,
+        )
+        .unwrap()
+        .value;
+        let declared = |capability: &str| (capability == "supports_reasoning").then_some(true);
+        let capabilities = anthropic_model_capabilities(&catalog, model, None, None, &declared);
+        assert_eq!(
+            (
+                capabilities.supports_reasoning,
+                capabilities.known_without_between_tools_thinking
+            ),
+            (true, known_without)
         );
     }
 

@@ -1658,11 +1658,19 @@ class AnthropicModelInfo(BaseLLMModelInfo):
     def _known_without_between_tools_thinking(
         model: str, custom_llm_provider: str, deployment_capabilities: Container[str]
     ) -> bool:
+        from litellm.litellm_core_utils.fallback_generalizations import match_fill_missing_generalizations
+
         if "supports_between_tools_thinking" in deployment_capabilities or AnthropicModelInfo.supports_model_capability(
             model, "supports_between_tools_thinking", custom_llm_provider
         ):
             return False
-        return AnthropicModelInfo.supports_model_capability(model, "supports_reasoning", custom_llm_provider)
+        described_by_cost_map: Final = (
+            AnthropicModelInfo.is_catalog_model(model, custom_llm_provider)
+            or match_fill_missing_generalizations(model, custom_llm_provider) is not None
+        )
+        return described_by_cost_map and AnthropicModelInfo.supports_model_capability(
+            model, "supports_reasoning", custom_llm_provider
+        )
 
     @staticmethod
     def _drop_unsupported_between_tools_thinking(

@@ -18,6 +18,7 @@ from litellm.llms.anthropic.messages.native.transformation import (
 from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeMessagesConfig,
 )
+from litellm.llms.openai_like.messages.transformation import OpenAILikeAnthropicMessagesConfig
 from litellm.types.router import GenericLiteLLMParams
 
 
@@ -585,3 +586,37 @@ def test_between_tools_thinking_the_model_rejects_follows_drop_params_messages(
     )
 
     assert result.get("thinking") == expected
+
+
+def test_between_tools_thinking_survives_drop_params_on_a_name_only_its_deployment_describes(
+    local_model_cost_map, monkeypatch
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    litellm.register_model(
+        {"anthropic/team-sonnet-gateway": {"litellm_provider": "anthropic", "mode": "chat", "supports_reasoning": True}}
+    )
+    result = AnthropicMessagesConfig().transform_anthropic_messages_request(
+        model="team-sonnet-gateway",
+        messages=[{"role": "user", "content": "Hello"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, "thinking": {"type": "between_tools"}},
+        litellm_params=GenericLiteLLMParams(drop_params=True),
+        headers={},
+    )
+
+    assert result.get("thinking") == {"type": "between_tools"}
+
+
+def test_between_tools_thinking_a_deployment_declares_survives_drop_params(local_model_cost_map, monkeypatch):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    config = OpenAILikeAnthropicMessagesConfig(
+        thinking_capabilities=frozenset({"thinking_always_on", "supports_between_tools_thinking"})
+    )
+    result = config.transform_anthropic_messages_request(
+        model="claude-sonnet-5-6",
+        messages=[{"role": "user", "content": "Hello"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, "thinking": {"type": "between_tools"}},
+        litellm_params=GenericLiteLLMParams(drop_params=True),
+        headers={},
+    )
+
+    assert result.get("thinking") == {"type": "between_tools"}
