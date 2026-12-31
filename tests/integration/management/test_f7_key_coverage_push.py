@@ -1,13 +1,16 @@
+import asyncio
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Final, Optional
 
+import httpx
 import pytest
 from prisma import Json
 
 from litellm.proxy.utils import hash_token
 
 from tests.integration._support.actors import TEAM_ALPHA, TEAM_BETA, Actor
+from tests.integration._support.actors import ActorSet, GatewayClient, ManagementDatabase, ScratchResources
 from tests.integration._support.actors import create_scratch_key, create_scratch_team
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
@@ -856,11 +859,71 @@ async def test_regenerate_with_grace_period_inserts_deprecated_row(
     )
 
 
-async def test_regenerate_with_invalid_grace_period_format(
+async def _race_two_regenerates_with_grace_period(
+    client: httpx.AsyncClient, db: ManagementDatabase, seeder: str, cleartext: str
+) -> tuple[list[int], bool, bool, int, int]:
+    old_hash: Final = hash_token(cleartext)
+    stores: Final = [f"{old_hash[:12]}-store-from-request-{request}" for request in range(2)]
+    permission: Final = await db.db.litellm_objectpermissiontable.create(data={"vector_stores": []})
+    await db.db.litellm_verificationtoken.update(
+        where={"token": old_hash},
+        data={"object_permission_id": permission.object_permission_id},
+    )
+    responses: Final = await asyncio.gather(
+        *(
+            client.post(
+                "/key/regenerate",
+                headers={"Authorization": f"Bearer {seeder}"},
+                json={
+                    "key": cleartext,
+                    "grace_period": "1h",
+                    "object_permission": {"vector_stores": [store]},
+                },
+            )
+            for store in stores
+        )
+    )
+    permission_rows: Final = await db.db.litellm_objectpermissiontable.find_many(
+        where={"vector_stores": {"hasSome": stores}}
+    )
+    await db.db.litellm_objectpermissiontable.delete_many(where={"vector_stores": {"hasSome": stores}})
+    rotated: Final = [hash_token(resp.json()["key"]) for resp in responses if resp.status_code == 200]
+    grace_row: Final = await db.db.litellm_deprecatedverificationtoken.find_unique(where={"token": old_hash})
+    archived: Final = await db.db.litellm_deletedverificationtoken.count(where={"token": old_hash})
+    old_key_call: Final = await client.get("/key/info", headers={"Authorization": f"Bearer {cleartext}"})
+    await db.db.litellm_deprecatedverificationtoken.delete_many(where={"token": old_hash})
+    await db.db.litellm_deletedverificationtoken.delete_many(where={"token": old_hash})
+    return (
+        sorted(resp.status_code for resp in responses),
+        grace_row is not None and [grace_row.active_token_id] == rotated,
+        [row.vector_stores for row in permission_rows]
+        == [[store] for store, resp in zip(stores, responses) if resp.status_code == 200],
+        archived,
+        old_key_call.status_code,
+    )
+
+
+async def test_concurrent_regenerates_with_grace_period_keep_the_old_key_usable(
+    gateway_client: GatewayClient, db: ManagementDatabase, resources: ScratchResources, actors: ActorSet
+) -> None:
+    admin: Final = actors.keys[Actor.PROXY_ADMIN]
+    async with httpx.AsyncClient(base_url=gateway_client.gateway.client.base_url, timeout=60, trust_env=False) as client:
+        outcomes: Final = [
+            await _race_two_regenerates_with_grace_period(
+                client,
+                db,
+                admin.cleartext,
+                await _seed_token(db, resources.prefix, user_id=admin.user_id, suffix=f"grace-race-{attempt}"),
+            )
+            for attempt in range(5)
+        ]
+
+    assert outcomes == [([200, 404], True, True, 1, 200)] * 5
+
+
+async def test_regenerate_with_invalid_grace_period_is_rejected_and_keeps_the_old_key(
     gateway_client, db, resources, actors
 ):
-    """Invalid grace_period format falls through silently (line 4170–4175);
-    regenerate still succeeds but no deprecated row is inserted."""
     cleartext = await _seed_token(
         db,
         resources.prefix,
@@ -874,11 +937,12 @@ async def test_regenerate_with_invalid_grace_period_format(
         headers={"Authorization": f"Bearer {seeder}"},
         json={"grace_period": "totally-not-a-duration"},
     )
-    assert resp.status_code == 200, resp.text
-    deprecated_row = await db.db.litellm_deprecatedverificationtoken.find_unique(
-        where={"token": old_hash}
-    )
-    assert deprecated_row is None, "deprecated row created despite invalid grace_period"
+    assert resp.status_code == 400, resp.text
+    assert "Invalid grace_period" in resp.text
+    old_key_row: Final = await db.db.litellm_verificationtoken.find_unique(where={"token": old_hash})
+    assert old_key_row is not None, "the old key was rotated away despite the rejected grace_period"
+    old_key_call: Final = await gateway_client.get("/key/info", headers={"Authorization": f"Bearer {cleartext}"})
+    assert old_key_call.status_code == 200, old_key_call.text
 
 
 async def test_key_list_key_hash_filter_unauthorized(

@@ -136,11 +136,14 @@ class AuthCacheStore:
         self._handle.delete_sync(keys)
 
     @with_service_target(AUTH_CACHE_TARGET)
-    async def read_missing(self, keys: Sequence[AuthObject]) -> Mapping[AuthObject, object]:
+    async def read_missing(
+        self, keys: Sequence[AuthObject], *, bool_ttl: float | None = None
+    ) -> Mapping[AuthObject, object]:
         """One read of ``keys`` (already missing in memory), on the request's pre-call batch inside a request, which
-        then notes the keys Redis lacks. Absent keys map to None; raises when Redis failed."""
+        then notes the keys Redis lacks. With bool_ttl, copy boolean hits to memory unless evicted during the read.
+        Absent keys map to None; raises when Redis failed."""
         target: Final = route(Batch.PRE_CALL)
-        pending: Final = self._handle.get_many(keys, target.send)
+        pending: Final = self._handle.get_many(keys, target.send, bool_ttl_seconds=bool_ttl)
         if pending is None:
             return MappingProxyType({})
         return MappingProxyType(dict(zip(keys, await target.result(pending), strict=True)))

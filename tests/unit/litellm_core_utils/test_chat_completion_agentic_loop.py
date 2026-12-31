@@ -29,8 +29,10 @@ from contextlib import asynccontextmanager
 from typing import Any, ClassVar, Dict, Final, List, Optional, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 import pytest_asyncio
+import respx
 from openai._legacy_response import LegacyAPIResponse
 
 import litellm
@@ -803,6 +805,43 @@ async def test_acompletion_bills_the_first_call_on_the_failure_log_when_the_foll
     )
 
 
+@respx.mock
+@pytest.mark.asyncio
+async def test_a_failing_follow_up_is_retried_as_litellm_num_retries_says(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "num_retries", 2)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            _GateOnlyLogger(
+                plan=AgenticLoopPlan(
+                    run_agentic_loop=True, request_patch=AgenticLoopRequestPatch(messages=_patched_messages())
+                ),
+                tool_calls={"tool_calls": [{"id": "call_abc"}]},
+            )
+        ],
+    )
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx.post("https://followups.test/v1/chat/completions").mock(
+        side_effect=[
+            httpx.Response(200, json=_tool_call_model_response().model_dump()),
+            *(httpx.Response(500, json={"error": {"message": "boom", "type": "server_error"}}) for _ in range(10)),
+        ]
+    )
+
+    with pytest.raises(litellm.InternalServerError):
+        await litellm.acompletion(
+            model="openai/gpt-4o-mini",
+            messages=[{"role": "user", "content": "what is 6*7?"}],
+            api_base="https://followups.test/v1",
+            api_key="unused",
+            max_retries=0,
+        )
+
+    assert upstream.call_count == 4, "the tool call turn is sent once and its follow-up gets 1 attempt plus 2 retries"
+
+
 async def _agentic_turn_with_follow_up(
     logger: _PlanRecordingLogger, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[ModelResponse, Logging]:
@@ -1267,6 +1306,58 @@ async def test_converted_stream_replays_the_final_answer_with_the_requested_usag
         if include_usage
         else []
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "raw_model"),
+    (
+        ("databricks/dbx-endpoint", "databricks", "dbx-endpoint"),
+        ("openai/gpt-4o", "openrouter", "openai/gpt-4o"),
+    ),
+    ids=("routing_prefix_dropped", "model_own_slash_kept"),
+)
+async def test_raw_model_name_drops_only_the_routing_prefix_from_a_converted_stream(
+    model: str, custom_llm_provider: str, raw_model: str
+):
+    from litellm.proxy.proxy_server import _restamp_streaming_chunk_model
+
+    logging_obj: Final = Logging(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="call-raw-model",
+        function_id="fn-raw-model",
+    )
+
+    replay: Final = await maybe_run_chat_completion_agentic_loop(
+        response=_plain_model_response("OK"),
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={},
+        kwargs={f"{WEBSEARCH_INTERCEPTION_PREFIX}_converted_stream": True},
+        logging_obj=logging_obj,
+        custom_llm_provider=custom_llm_provider,
+        stream=False,
+    )
+
+    assert isinstance(replay, CustomStreamWrapper)
+    served_models: Final = {
+        restamped.model
+        for restamped, _ in [
+            _restamp_streaming_chunk_model(
+                chunk=chunk,
+                requested_model_from_client="public-alias",
+                request_data={},
+                model_mismatch_logged=False,
+                response_model_settings={"return_raw_model_name": True},
+            )
+            async for chunk in replay
+        ]
+    }
+    assert served_models == {raw_model}
 
 
 class TestAgenticFollowUpKeepsTheProviderPrefix:

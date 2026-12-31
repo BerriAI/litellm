@@ -138,3 +138,11 @@ def test_an_input_exactly_at_the_window_reaches_the_provider(rig: _Rig, shape: s
     status, text, requests = _embed(rig, value)
     assert status == 200, text
     _assert_provider_input(requests, value)
+
+
+@pytest.mark.timeout(_TIMEOUT)
+def test_the_embedding_window_applies_to_each_input_in_a_batch(rig: _Rig) -> None:
+    value: Final[JsonValue] = ["short", _text_with_tokens(_WINDOW)]
+    status, text, requests = _embed(rig, value)
+    assert status == 200, text
+    _assert_provider_input(requests, value)

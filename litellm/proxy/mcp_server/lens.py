@@ -32,7 +32,11 @@ def configured_lens_server() -> BuiltinLensServer | None:
         url=connection.remote.endpoint(_MCP_PATH),
         transport=MCPTransport.http,
         protocol_version="auto",
-        mcp_info={"server_name": LENS_MCP_NAME, "description": "Read Lens traces and analysis."},
+        mcp_info={
+            "server_name": LENS_MCP_NAME,
+            "display_name": "LiteLLM Lens",
+            "description": "Ask about agent runs, errors, and costs in your Lens traces.",
+        },
     )
 
 

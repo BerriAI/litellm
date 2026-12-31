@@ -55,6 +55,28 @@ response = requests.post(
 
 print(response.json()["answers"])`;
 
+const rerankExample = (baseUrl: string, model: string, keyHeaderName: string): string => `import requests
+
+response = requests.post(
+    ${JSON.stringify(`${baseUrl}/v1/rerank`)},  # Your LiteLLM Proxy URL
+    headers={${JSON.stringify(keyHeaderName)}: "Bearer your_api_key"},
+    json={
+        "model": ${JSON.stringify(model)},
+        "query": "What is the capital of France?",
+        "documents": [
+            "Paris is the capital of France.",
+            "Berlin is the capital of Germany.",
+            "Madrid is the capital of Spain."
+        ],
+        "top_n": 2
+    }
+)
+
+print(response.json()["results"])`;
+
+export const hasDedicatedUsageExample = (mode: string | null | undefined): boolean =>
+  mode === "rerank" || isDecisionMode(mode);
+
 export const modelUsageExample = (
   mode: string | null | undefined,
   baseUrl: string,
@@ -63,6 +85,9 @@ export const modelUsageExample = (
 ): string => {
   if (mode === "extraction") {
     return extractionExample(baseUrl, model, keyHeaderName);
+  }
+  if (mode === "rerank") {
+    return rerankExample(baseUrl, model, keyHeaderName);
   }
   return isDecisionMode(mode)
     ? systemOneExample(baseUrl, model, keyHeaderName)

@@ -1,0 +1,40 @@
+# With allow_requests_on_db_unavailable on in front of Python and a database the gateway reads,
+# boot read no stored config for a reason other than an outage. Python reads the database through
+# its own client and may still serve, so every request goes to Python, as with the setting off.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+    store_model_in_db: true
+    allow_requests_on_db_unavailable: true
+
+database: true
+stored: unread
+
+keys:
+  sk-plain: {}
+
+requests:
+  - name: the master key
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: db_config_not_loaded
+    over: store_model_in_db
+
+  - name: a key's own token
+    headers: {authorization: Bearer sk-plain}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: db_config_not_loaded
+    over: store_model_in_db
+
+  - name: no credential
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: db_config_not_loaded
+    over: store_model_in_db

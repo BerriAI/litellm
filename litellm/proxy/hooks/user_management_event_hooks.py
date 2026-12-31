@@ -15,6 +15,7 @@ from litellm.proxy._types import (
     LiteLLM_AuditLogs,
     Litellm_EntityType,
     LitellmTableNames,
+    LitellmUserRoles,
     NewUserRequest,
     NewUserResponse,
     UserAPIKeyAuth,
@@ -27,6 +28,14 @@ from litellm.proxy.management_helpers.audit_logs import (
     with_audit_actor,
 )
 from litellm.repositories.user_repository import UserRepository
+
+
+def _proxy_admin_id(caller: UserAPIKeyAuth) -> str | None:
+    if caller.user_role != LitellmUserRoles.PROXY_ADMIN:
+        return None
+    from litellm.proxy.proxy_server import litellm_proxy_admin_name
+
+    return caller.user_id or litellm_proxy_admin_name
 
 
 class UserManagementEventHooks:
@@ -113,6 +122,7 @@ class UserManagementEventHooks:
             user_email=response.user_email,
             team_id=response.team_id,
             key_alias=response.key_alias,
+            invited_by_proxy_admin=_proxy_admin_id(user_api_key_dict),
         )
 
         sent_via_v2: Final = await UserManagementEventHooks._send_v2_user_invitation_emails(

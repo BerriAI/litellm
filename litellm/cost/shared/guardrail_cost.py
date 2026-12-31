@@ -1,8 +1,8 @@
 import math
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from functools import partial
 from itertools import chain
-from typing import Annotated, Final
+from typing import Annotated, Final, TypeVar, cast  # noqa: TID251  # types a marked dict copy as its TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 from typing_extensions import TypeIs  # noqa: TID251  # TypeIs reaches typing only on 3.13
@@ -133,6 +133,82 @@ def is_str_keyed_dict(
     return isinstance(value, dict)
 
 
+_EntryT = TypeVar("_EntryT")
+
+
+def _unstamped(entry: object) -> object:
+    """``entry`` as it was logged, before the proxy stamped the ``latency_added`` it set to None then. A fallback or a
+    route adapter can copy a during record in between, and that copy is the same guardrail run."""
+    if is_str_keyed_dict(entry) and entry.get("latency_added") is not None:
+        return {**entry, "latency_added": None}
+    return entry
+
+
+def _unstamped_by_id(entries: Iterable[object]) -> Mapping[int, object]:
+    """Each entry unstamped once, so an entry listed in several buckets stays one object and compares by identity."""
+    return {id(entry): _unstamped(entry) for entry in entries}
+
+
+def distinct_guardrail_entries(entries: Sequence[_EntryT]) -> tuple[_EntryT, ...]:
+    """``entries`` with each guardrail run once, keeping its first entry."""
+    unstamped: Final = _unstamped_by_id(entries)
+    runs: Final = tuple(unstamped[id(entry)] for entry in entries)
+    return tuple(entry for index, entry in enumerate(entries) if runs[index] not in runs[:index])
+
+
+def new_guardrail_entries(known: Sequence[object], entries: Sequence[_EntryT]) -> tuple[_EntryT, ...]:
+    """The entries whose guardrail run ``known`` does not hold."""
+    unstamped: Final = _unstamped_by_id(chain(known, entries))
+    runs: Final = tuple(unstamped[id(entry)] for entry in known)
+    return tuple(entry for entry in entries if unstamped[id(entry)] not in runs)
+
+
+def _stamped(entry: object) -> bool:
+    return is_str_keyed_dict(entry) and entry.get("latency_added") is not None
+
+
+def _awaiting_stamp(entry: object) -> bool:
+    return is_str_keyed_dict(entry) and "latency_added" in entry and entry["latency_added"] is None
+
+
+def _stamped_runs(logged: Sequence[object]) -> list[object]:  # mutable-ok: a sync adds each run it keeps
+    return [_unstamped(kept) for kept in logged if _stamped(kept)]
+
+
+def log_guardrail_entries(
+    logged: list[object],  # mutable-ok: the logged call's own guardrail records, appended to in place
+    entries: Sequence[object],
+    fresh: object = None,
+) -> None:
+    """Add to ``logged`` each entry whose guardrail run it does not hold yet. A copy taken before the proxy stamped the
+    run's ``latency_added`` is that run, and the stamped record is the one kept. ``fresh`` is a record made just now,
+    so no copy of it exists yet."""
+    already_logged: Final = frozenset(map(id, logged))
+    stamped_runs: list[object] | None = None  # mutable-ok: grows per run kept  # rebind-ok: built when first needed
+    for entry in entries:
+        if id(entry) in already_logged:
+            continue
+        run = _unstamped(entry)
+        if run is not entry:
+            if run in logged:
+                logged[logged.index(run)] = entry  # rebind-ok: the stamped record takes its copy's place
+            elif entry not in logged:
+                logged.append(entry)
+            if stamped_runs is not None:
+                stamped_runs.append(run)
+            continue
+        if stamped_runs and entry in stamped_runs:
+            continue
+        if entry in logged:
+            continue
+        if entry is not fresh and _awaiting_stamp(entry):
+            if stamped_runs is None:
+                stamped_runs = _stamped_runs(logged)
+            if entry in stamped_runs:
+                continue
+        logged.append(entry)
+
+
 def _trace_field(response: object, field: str) -> Mapping[str, object] | None:
     source: Final = object_mapping(response)
     trace: Final = object_mapping(source.get(field) if source is not None else getattr(response, field, None))
@@ -229,7 +305,7 @@ def native_bedrock_guardrail_information(
     priced: Final[StandardLoggingGuardrailInformation] = (
         {"guardrail_cost_by_unit": cost_by_unit} if cost_by_unit is not None else {}
     )
-    return {
+    entry: Final[StandardLoggingGuardrailInformation] = {
         "guardrail_name": name,
         "guardrail_id": name,
         "guardrail_provider": "bedrock",
@@ -240,12 +316,26 @@ def native_bedrock_guardrail_information(
         "guardrail_cost": guardrail_cost_total(cost_by_unit),
         **priced,
     }
+    return proxy_recorded(entry)
 
 
 def guardrail_entries(raw: object) -> tuple[object, ...]:
     """The entries under ``standard_logging_guardrail_information``, which older writers stored as one dict."""
     single: Final = object_mapping(raw)
     return (single,) if single is not None else object_items(raw)
+
+
+class ProxyRecordedGuardrailInformation(dict[str, object]):
+    """A guardrail entry the proxy built itself. Request JSON can never construct one."""
+
+
+def proxy_recorded(entry: StandardLoggingGuardrailInformation) -> StandardLoggingGuardrailInformation:
+    return cast(StandardLoggingGuardrailInformation, ProxyRecordedGuardrailInformation(entry))  # cast-ok: a marked copy
+
+
+def proxy_recorded_entries(value: object) -> tuple[ProxyRecordedGuardrailInformation, ...]:
+    items: Final = (value,) if isinstance(value, ProxyRecordedGuardrailInformation) else object_items(value)
+    return tuple(item for item in items if isinstance(item, ProxyRecordedGuardrailInformation))
 
 
 def with_guardrail_entry(

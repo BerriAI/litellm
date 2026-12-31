@@ -361,28 +361,35 @@ class TestQwenBrandCostParity:
         monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
 
     @pytest.mark.parametrize("brand", BRAND_CASES)
-    def test_get_model_info(self, brand):
+    def test_get_model_info_reads_the_brand_row(self, brand):
         model_info = litellm.get_model_info(f"{brand['provider']}/qwen-max")
-        dashscope_info = litellm.get_model_info("dashscope/qwen-max")
+        row = litellm.model_cost[f"{brand['provider']}/qwen-max"]
         assert model_info["litellm_provider"] == brand["provider"]
-        assert model_info["input_cost_per_token"] == dashscope_info["input_cost_per_token"]
-        assert model_info["output_cost_per_token"] == dashscope_info["output_cost_per_token"]
+        assert model_info["input_cost_per_token"] == row["input_cost_per_token"]
+        assert model_info["output_cost_per_token"] == row["output_cost_per_token"]
 
     @pytest.mark.parametrize("brand", BRAND_CASES)
-    def test_flat_pricing_matches_dashscope(self, brand):
+    def test_flat_pricing_bills_the_brand_row(self, brand):
         usage = Usage(prompt_tokens=1000, completion_tokens=500)
-        brand_costs = dashscope_cost_per_token(model="qwen-max", usage=usage, custom_llm_provider=brand["provider"])
-        dashscope_costs = dashscope_cost_per_token(model="qwen-max", usage=usage)
-        assert brand_costs == dashscope_costs
+        prompt_cost, completion_cost = dashscope_cost_per_token(
+            model="qwen-max", usage=usage, custom_llm_provider=brand["provider"]
+        )
+        row = litellm.model_cost[f"{brand['provider']}/qwen-max"]
+        assert math.isclose(prompt_cost, 1000 * row["input_cost_per_token"], rel_tol=1e-10)
+        assert math.isclose(completion_cost, 500 * row["output_cost_per_token"], rel_tol=1e-10)
 
     @pytest.mark.parametrize("brand", BRAND_CASES)
-    def test_tiered_pricing_matches_dashscope(self, brand):
-        usage = Usage(prompt_tokens=300000, completion_tokens=300000)
-        brand_costs = dashscope_cost_per_token(model="qwen-flash", usage=usage, custom_llm_provider=brand["provider"])
-        dashscope_costs = dashscope_cost_per_token(model="qwen-flash", usage=usage)
-        assert brand_costs == dashscope_costs
-        tier_2 = litellm.get_model_info(f"{brand['provider']}/qwen-flash")["tiered_pricing"][1]
-        assert math.isclose(brand_costs[0], 300000 * tier_2["input_cost_per_token"], rel_tol=1e-10)
+    def test_tiered_pricing_bills_the_brand_tier(self, brand):
+        tokens = 300000
+        usage = Usage(prompt_tokens=tokens, completion_tokens=tokens)
+        prompt_cost, completion_cost = dashscope_cost_per_token(
+            model="qwen-flash", usage=usage, custom_llm_provider=brand["provider"]
+        )
+        tiers = litellm.get_model_info(f"{brand['provider']}/qwen-flash")["tiered_pricing"]
+        tier = next(t for t in tiers if t["range"][0] < tokens <= t["range"][1])
+        assert tier is not tiers[0]
+        assert math.isclose(prompt_cost, tokens * tier["input_cost_per_token"], rel_tol=1e-10)
+        assert math.isclose(completion_cost, tokens * tier["output_cost_per_token"], rel_tol=1e-10)
 
     @pytest.mark.parametrize("brand", BRAND_CASES)
     def test_public_cost_per_token_routes_to_dashscope_calculator(self, brand):
@@ -392,13 +399,12 @@ class TestQwenBrandCostParity:
             completion_tokens=500,
             custom_llm_provider=brand["provider"],
         )
-        dashscope_costs = litellm.cost_per_token(
-            model="dashscope/qwen-max",
-            prompt_tokens=1000,
-            completion_tokens=500,
-            custom_llm_provider="dashscope",
+        calculator_costs = dashscope_cost_per_token(
+            model="qwen-max",
+            usage=Usage(prompt_tokens=1000, completion_tokens=500),
+            custom_llm_provider=brand["provider"],
         )
-        assert brand_costs == dashscope_costs
+        assert brand_costs == calculator_costs
 
 
 class TestQwenBrandCompletionMock:

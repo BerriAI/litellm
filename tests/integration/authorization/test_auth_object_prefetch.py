@@ -138,6 +138,7 @@ async def test_join_reads_team_model_aliases_from_the_mapped_column(prisma):
 
         assert expected_team is not None and expected_team.litellm_model_table is not None
         assert team.litellm_model_table is not None
+        assert (team.created_at, team.updated_at) == (expected_team.created_at, expected_team.updated_at)
         assert team.litellm_model_table.model_aliases == expected_team.litellm_model_table.model_aliases == aliases
         assert team_model_aliases(team) == aliases
     finally:

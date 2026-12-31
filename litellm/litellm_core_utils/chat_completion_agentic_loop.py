@@ -9,7 +9,12 @@ from typing import Final, TypeVar
 
 from pydantic import TypeAdapter, ValidationError
 
-from litellm._internal_context import billed_separately, internal_sub_call, is_internal_call
+from litellm._internal_context import (
+    applying_global_retries,
+    billed_separately,
+    internal_sub_call,
+    is_internal_call,
+)
 from litellm._logging import verbose_logger
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
 from litellm.integrations.custom_logger import CustomLogger
@@ -91,7 +96,8 @@ async def bill_first_round_on_failure(
     dispatch: Awaitable[_DispatchResult], *, logging_obj: object, response: object, stream: bool
 ) -> _DispatchResult:
     try:
-        return await dispatch
+        with applying_global_retries():
+            return await dispatch
     except Exception as error:
         if stream or not isinstance(logging_obj, LiteLLMLoggingObject):
             mark_agentic_followup_failure(error, rounds_served_before(error))
@@ -200,6 +206,7 @@ def _converted_stream_replay(
     every_round: Final = _price_of_every_round(response)
     if every_round is not None:
         logging_obj.record_every_round_breakdown(every_round.cost_breakdown)
+    routing_prefix: Final = f"{custom_llm_provider}/"
 
     return CustomStreamWrapper(
         completion_stream=MockResponseIterator(model_response=response),
@@ -208,6 +215,7 @@ def _converted_stream_replay(
         logging_obj=logging_obj,
         stream_options=_stashed_stream_options(kwargs),
         response_cost=None if every_round is None else every_round.cost,
+        recorded_model_prefix=routing_prefix if model.startswith(routing_prefix) else "",
     )
 
 

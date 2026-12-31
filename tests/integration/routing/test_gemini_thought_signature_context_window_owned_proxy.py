@@ -116,7 +116,7 @@ def _responses_body(marker: str, *, signed: bool) -> dict[str, JsonValue]:
 
 
 def _send(rig: _Rig, surface: str, *, signed: bool) -> tuple[int, str, tuple[Request, ...]]:
-    marker: Final = uuid.uuid4().hex
+    marker: Final = uuid.uuid5(uuid.NAMESPACE_OID, f"gemini-{surface}-{signed}").hex
     path, body = (
         ("/v1/responses", _responses_body(marker, signed=signed))
         if surface == "responses"
@@ -143,7 +143,7 @@ def test_an_unsigned_tool_conversation_within_the_window_reaches_gemini(rig: _Ri
 
 @pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
 def test_a_prompt_over_the_window_is_rejected_before_gemini(rig: _Rig) -> None:
-    marker: Final = uuid.uuid4().hex
+    marker: Final = uuid.uuid5(uuid.NAMESPACE_OID, "gemini-over-window").hex
     response: Final = rig.owned.gateway.request(
         "POST",
         "/v1/chat/completions",

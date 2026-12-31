@@ -113,6 +113,7 @@ def _pass_through_client() -> httpx.AsyncClient:
 
 
 PollHeaders: TypeAlias = Callable[[str], Awaitable[Mapping[str, str] | None]]
+ResumesCreator: TypeAlias = Callable[[BackgroundResponseCreator], bool]
 
 
 async def _openai_passthrough_poll_headers(api_base: str) -> Mapping[str, str] | None:
@@ -377,12 +378,13 @@ async def sweep_background_response_polls(
     settle: SettlePolledResponse,
     api_base: str,
     poll_headers: PollHeaders,
+    resumes: ResumesCreator,
     interaction_poll_headers: InteractionPollHeaders = _interactions_passthrough_poll_headers,
     resumes_interactions: bool = True,
 ) -> tuple["asyncio.Task[None]", ...]:
     try:
         return await _sweep(
-            creators, poller, settle, api_base, poll_headers, interaction_poll_headers, resumes_interactions
+            creators, poller, settle, api_base, poll_headers, resumes, interaction_poll_headers, resumes_interactions
         )
     except Exception as e:  # noqa: BLE001  # a failed sweep must not end the sweeps; an unpolled row waits for the next
         verbose_proxy_logger.warning(
@@ -399,6 +401,7 @@ async def _sweep(
     settle: SettlePolledResponse,
     api_base: str,
     poll_headers: PollHeaders,
+    resumes: ResumesCreator,
     interaction_poll_headers: InteractionPollHeaders,
     resumes_interactions: bool,
 ) -> tuple["asyncio.Task[None]", ...]:
@@ -410,7 +413,8 @@ async def _sweep(
         candidates: Final = tuple(
             creator
             for creator in unleased
-            if (_resumable(creator, api_base_origin) or (resumes_interactions and _resumable_interaction(creator)))
+            if resumes(creator)
+            and (_resumable(creator, api_base_origin) or (resumes_interactions and _resumable_interaction(creator)))
             and not poller.polls(creator.response_id)
         )
         if not candidates:

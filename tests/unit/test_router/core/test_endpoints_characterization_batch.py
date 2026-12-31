@@ -504,8 +504,21 @@ async def test_fastest_response_returns_the_first_success_marked_in_hidden_param
     assert response._hidden_params["fastest_response_batch_completion"] is True
 
 
-async def test_fastest_response_raises_when_every_model_fails(make_core: MakeCore, host: EndpointHost):
-    host.answer("*", bad_request())
+async def test_fastest_response_raises_the_client_error_every_model_answered(
+    make_core: MakeCore, host: EndpointHost
+):
+    host.answer("*", bad_request(message="additional_drop_params must be a list of parameter names"))
+    core: Final = make_core(model_list=[deployment("a", "d1"), deployment("b", "d2")], num_retries=0)
+    with pytest.raises(litellm.BadRequestError, match="additional_drop_params must be a list") as raised:
+        await core.abatch_completion_fastest_response(model="a,b", messages=MESSAGES)
+    assert raised.value.status_code == 400
+
+
+async def test_fastest_response_raises_all_tasks_failed_when_a_model_fails_on_the_server(
+    make_core: MakeCore, host: EndpointHost
+):
+    host.answer("openai/d1", bad_request("d1"))
+    host.answer("openai/d2", server_error("d2"))
     core: Final = make_core(model_list=[deployment("a", "d1"), deployment("b", "d2")], num_retries=0)
     with pytest.raises(Exception, match="All tasks failed"):
         await core.abatch_completion_fastest_response(model="a,b", messages=MESSAGES)

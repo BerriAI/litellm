@@ -1,5 +1,6 @@
 import asyncio, importlib
 import json
+import logging
 from concurrent.futures import ThreadPoolExecutor
 import os
 import threading
@@ -13,16 +14,19 @@ import respx
 from fastapi.testclient import TestClient
 
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Dict, Final, Optional
 from unittest.mock import MagicMock, Mock, patch
 
 from botocore.awsrequest import AWSPreparedRequest, AWSRequest
+from botocore.client import BaseClient
 from botocore.auth import SigV4Auth
 from botocore.credentials import Credentials
 from botocore.exceptions import ClientError, NoCredentialsError
+from botocore.stub import ANY, Stubber
 
 import litellm
 from litellm.llms.bedrock.base_aws_llm import (
@@ -227,6 +231,181 @@ def test_get_credentials_falls_back_to_ambient_aws_profile_name_env():
         base.get_credentials(aws_profile_name=None)
 
     assert mock_profile.call_args.args[0] == "ambient-profile"
+
+
+ENV_ACCESS_KEY: Final = "ASIAENVIDENTITY"
+ENV_SECRET_KEY: Final = "env-identity-secret"
+ENV_SESSION_TOKEN: Final = "env-identity-session-token"
+
+
+ENV_TEMPORARY_CREDENTIALS: Final = MappingProxyType(
+    {
+        "AWS_ACCESS_KEY_ID": ENV_ACCESS_KEY,
+        "AWS_SECRET_ACCESS_KEY": ENV_SECRET_KEY,
+        "AWS_SESSION_TOKEN": ENV_SESSION_TOKEN,
+    }
+)
+DEPLOYMENT_KEY_PAIR: Final = MappingProxyType(
+    {"aws_access_key_id": "AKIADEPLOYMENT", "aws_secret_access_key": "deployment-secret"}
+)
+
+
+@pytest.mark.parametrize(
+    "env_credentials,credential_params,expected_access_key,expected_session_token",
+    [
+        pytest.param(
+            ENV_TEMPORARY_CREDENTIALS,
+            DEPLOYMENT_KEY_PAIR,
+            "AKIADEPLOYMENT",
+            None,
+            id="deployment-key-pair-without-token",
+        ),
+        pytest.param(
+            ENV_TEMPORARY_CREDENTIALS,
+            {
+                "aws_access_key_id": "ASIADEPLOYMENT",
+                "aws_secret_access_key": "deployment-secret",
+                "aws_session_token": "deployment-session-token",
+            },
+            "ASIADEPLOYMENT",
+            "deployment-session-token",
+            id="deployment-key-pair-with-its-own-token",
+        ),
+        pytest.param(
+            ENV_TEMPORARY_CREDENTIALS,
+            {"aws_access_key_id": ENV_ACCESS_KEY, "aws_secret_access_key": ENV_SECRET_KEY},
+            ENV_ACCESS_KEY,
+            ENV_SESSION_TOKEN,
+            id="config-references-the-env-key-pair",
+        ),
+        pytest.param(ENV_TEMPORARY_CREDENTIALS, {}, ENV_ACCESS_KEY, ENV_SESSION_TOKEN, id="ambient-env-key-pair"),
+        pytest.param(
+            {"AWS_SESSION_TOKEN": ENV_SESSION_TOKEN},
+            {"aws_access_key_id": "ASIADEPLOYMENT", "aws_secret_access_key": "deployment-secret"},
+            "ASIADEPLOYMENT",
+            ENV_SESSION_TOKEN,
+            id="env-holds-only-the-token-of-the-deployment-key-pair",
+        ),
+        pytest.param(
+            {"AWS_ACCESS_KEY_ID": "", "AWS_SESSION_TOKEN": ENV_SESSION_TOKEN},
+            {"aws_access_key_id": "ASIADEPLOYMENT", "aws_secret_access_key": "deployment-secret"},
+            "ASIADEPLOYMENT",
+            ENV_SESSION_TOKEN,
+            id="env-holds-a-blank-key-id-and-the-token-of-the-deployment-key-pair",
+        ),
+        pytest.param(
+            {"AWS_SESSION_TOKEN": ENV_SESSION_TOKEN},
+            DEPLOYMENT_KEY_PAIR,
+            "AKIADEPLOYMENT",
+            None,
+            id="long-term-deployment-key-pair-beside-an-env-token-alone",
+        ),
+        pytest.param(
+            {"AWS_ACCESS_KEY_ID": "AKIAENVIDENTITY", "AWS_SECRET_ACCESS_KEY": ENV_SECRET_KEY, "AWS_SESSION_TOKEN": "stray"},
+            {},
+            "AKIAENVIDENTITY",
+            None,
+            id="long-term-env-key-pair-beside-a-stray-token",
+        ),
+        pytest.param(
+            ENV_TEMPORARY_CREDENTIALS,
+            {"aws_access_key_id": ENV_ACCESS_KEY, "aws_secret_access_key": "another-secret"},
+            ENV_ACCESS_KEY,
+            None,
+            id="config-pairs-the-env-key-id-with-another-secret",
+        ),
+        pytest.param(
+            {"AWS_ACCESS_KEY_ID": ENV_ACCESS_KEY, "AWS_SESSION_TOKEN": ENV_SESSION_TOKEN},
+            {"aws_access_key_id": ENV_ACCESS_KEY, "aws_secret_access_key": "secret-kept-under-another-name"},
+            ENV_ACCESS_KEY,
+            ENV_SESSION_TOKEN,
+            id="env-holds-the-key-id-and-token-of-a-pair-whose-secret-lives-elsewhere",
+        ),
+        pytest.param(
+            {"AWS_ACCESS_KEY_ID": ENV_ACCESS_KEY, "AWS_SESSION_TOKEN": ENV_SESSION_TOKEN},
+            {"aws_access_key_id": "ASIADEPLOYMENT", "aws_secret_access_key": "deployment-secret"},
+            "ASIADEPLOYMENT",
+            None,
+            id="env-holds-another-key-id-and-its-token-with-no-secret",
+        ),
+        pytest.param(
+            ENV_TEMPORARY_CREDENTIALS,
+            {"aws_access_key_id": "", "aws_secret_access_key": ""},
+            "",
+            None,
+            id="blank-deployment-key-pair",
+        ),
+    ],
+)
+def test_bedrock_request_carries_only_the_session_token_of_the_key_pair_that_signs_it(
+    env_credentials: Mapping[str, str],
+    credential_params: Mapping[str, str],
+    expected_access_key: str,
+    expected_session_token: str | None,
+):
+    env: Final = {**_os_environ_without_aws_keys(), **env_credentials}
+    with patch.dict(os.environ, env, clear=True):
+        headers, _ = BaseAWSLLM()._sign_request(
+            service_name="bedrock",
+            headers={},
+            optional_params={**credential_params, "aws_region_name": "us-west-2"},
+            request_data={"messages": [{"role": "user", "content": [{"text": "hi"}]}]},
+            api_base="https://bedrock-runtime.us-west-2.amazonaws.com/model/anthropic.claude-sonnet-4-6/converse",
+        )
+
+    lowered: Final = {name.lower(): value for name, value in headers.items()}
+    assert lowered["authorization"].startswith(f"AWS4-HMAC-SHA256 Credential={expected_access_key}/")
+    assert lowered.get("x-amz-security-token") == expected_session_token
+
+
+def _sts_client_answering_for_its_source_credentials(service_name: str, **client_kwargs: object) -> MagicMock:
+    sts: Final = MagicMock()
+    sts.get_caller_identity.return_value = {"Arn": "arn:aws:sts::111111111111:assumed-role/SomeOtherRole/probe"}
+    sts.assume_role.return_value = {
+        "Credentials": {
+            "AccessKeyId": "ASIAASSUMEDROLE",
+            "SecretAccessKey": "assumed-secret",
+            "SessionToken": f"assumed-by:{client_kwargs.get('aws_access_key_id')}:{client_kwargs.get('aws_session_token')}",
+            "Expiration": datetime(2100, 1, 1, tzinfo=timezone.utc),
+        }
+    }
+    return sts
+
+
+@pytest.mark.parametrize(
+    "credential_params,expected_assumed_token",
+    [
+        pytest.param({}, f"assumed-by:{ENV_ACCESS_KEY}:{ENV_SESSION_TOKEN}", id="env-key-pair"),
+        pytest.param(DEPLOYMENT_KEY_PAIR, "assumed-by:AKIADEPLOYMENT:None", id="deployment-key-pair-without-token"),
+    ],
+)
+def test_assume_role_source_session_carries_only_the_session_token_of_its_key_pair(
+    credential_params: Mapping[str, str],
+    expected_assumed_token: str,
+):
+    with (
+        patch.dict(os.environ, {**_os_environ_without_aws_keys(), **ENV_TEMPORARY_CREDENTIALS}, clear=True),
+        patch("boto3.client", side_effect=_sts_client_answering_for_its_source_credentials),
+    ):
+        credentials: Final = BaseAWSLLM().get_credentials(
+            aws_role_name="arn:aws:iam::222222222222:role/LitellmTargetRole",
+            aws_session_name="source-session",
+            aws_region_name="us-east-1",
+            **credential_params,
+        )
+
+    assert (credentials.access_key, credentials.token) == ("ASIAASSUMEDROLE", expected_assumed_token)
+
+
+def test_explicit_key_pair_without_a_region_signs_instead_of_the_env_temporary_identity():
+    with patch.dict(os.environ, {**_os_environ_without_aws_keys(), **ENV_TEMPORARY_CREDENTIALS}, clear=True):
+        credentials: Final = BaseAWSLLM().get_credentials(**DEPLOYMENT_KEY_PAIR)
+
+    assert (credentials.access_key, credentials.secret_key, credentials.token) == (
+        "AKIADEPLOYMENT",
+        "deployment-secret",
+        None,
+    )
 
 
 def test_get_credentials_ambient_fallback_resolves_aws_external_id():
@@ -2230,7 +2409,6 @@ def test_auth_with_aws_role_same_role_irsa():
                 aws_access_key_id=None,
                 aws_secret_access_key=None,
                 aws_role_name="arn:aws:iam::111111111111:role/LitellmRole",  # Same as AWS_ROLE_ARN
-                aws_session_name="test-session",
                 aws_region_name="us-east-1",
             )
 
@@ -3512,6 +3690,43 @@ def test_attributed_same_role_never_uses_ambient_credentials(
     assert sts.get_caller_identity.call_count == 0
 
 
+@pytest.mark.parametrize("runtime", ["ecs", "irsa"])
+@pytest.mark.parametrize("denied", [False, True])
+def test_explicit_session_name_on_own_role_signs_as_that_session_or_falls_back_with_a_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, runtime: str, denied: bool
+) -> None:
+    from litellm.types.llms.bedrock import AwsAuthParams
+
+    role: Final = "arn:aws:iam::123456789012:role/litellm-target"
+    sts: Final = _recording_boto3_client({})("sts")
+    sts.get_caller_identity.return_value = {"Arn": "arn:aws:sts::123456789012:assumed-role/litellm-target/gateway"}
+    if denied:
+        sts.assume_role.side_effect = ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": f"not authorized to perform: sts:AssumeRole on {role}"}},
+            "AssumeRole",
+        )
+    ambient: Final = Credentials(access_key="ASIAAMBIENT", secret_key="ambient-secret", token="ambient-token")
+    runtime_env: Final = (
+        {"AWS_ROLE_ARN": role, "AWS_WEB_IDENTITY_TOKEN_FILE": str(tmp_path / "token")} if runtime == "irsa" else {}
+    )
+    with (
+        patch.dict(os.environ, {**_os_environ_without_aws_keys(), **runtime_env}, clear=True),
+        patch("boto3.client", return_value=sts),
+        patch("boto3.Session", return_value=MagicMock(get_credentials=MagicMock(return_value=ambient))),
+        caplog.at_level(logging.WARNING, logger="LiteLLM"),
+    ):
+        credentials: Final = BaseAWSLLM().resolve_credentials(
+            AwsAuthParams(aws_role_name=role, aws_session_name="litellm-qa-named"), "us-east-1"
+        )
+
+    sts.assume_role.assert_called_once_with(RoleArn=role, RoleSessionName="litellm-qa-named")
+    fallback_warnings: Final = [
+        r.getMessage() for r in caplog.records if "falling back to ambient credentials" in r.getMessage()
+    ]
+    assert credentials.access_key == ("ASIAAMBIENT" if denied else "ASIAASSUMED")
+    assert len(fallback_warnings) == (1 if denied else 0)
+
+
 def test_resolve_credentials_forwards_static_keys_role_session_and_external_id():
     """Every field the role-assumption route reads must reach STS, so a dropped struct field fails here."""
     from litellm.types.llms.bedrock import AwsAuthParams
@@ -3546,6 +3761,135 @@ def test_resolve_credentials_forwards_static_keys_role_session_and_external_id()
         {"Key": "team", "Value": "genai"},
     )
     assert credentials.access_key == "ASIAASSUMED"
+
+
+_WEB_IDENTITY_ROLE_ARN: Final = "arn:aws:iam::123456789012:role/litellm-web-identity"
+
+
+def _stubbed_sts_client() -> tuple[BaseClient, Stubber]:
+    sts: Final = boto3.client(
+        "sts", region_name="us-east-1", aws_access_key_id="unused", aws_secret_access_key="unused"
+    )
+    return sts, Stubber(sts)
+
+
+def _web_identity_login(
+    sts: BaseClient, external_id_param: str | None, external_id_env: str | None
+) -> Credentials:
+    from litellm.types.llms.bedrock import AwsAuthParams
+
+    env_external_id: Final = {} if external_id_env is None else {"AWS_EXTERNAL_ID": external_id_env}
+    env: Final = {
+        **_os_environ_without_aws_keys(),
+        "LITELLM_TEST_OIDC_TOKEN": "header.payload.signature",
+        **env_external_id,
+    }
+    auth_params: Final = AwsAuthParams(
+        aws_web_identity_token="oidc/env/LITELLM_TEST_OIDC_TOKEN",
+        aws_role_name=_WEB_IDENTITY_ROLE_ARN,
+        aws_session_name="litellm-session",
+        aws_external_id=external_id_param,
+    )
+    with patch.dict(os.environ, env, clear=True), patch("boto3.client", return_value=sts):
+        return BaseAWSLLM().resolve_credentials(auth_params, "us-east-1")
+
+
+@pytest.mark.parametrize(
+    ("deployment_external_id", "env_external_id", "warns"),
+    [
+        ("litellm-external-id", None, True),
+        (None, "litellm-external-id-from-env", True),
+        (None, "", False),
+        ("", "litellm-external-id-from-env", False),
+    ],
+    ids=["deployment-param", "env-var", "empty-env-var", "empty-param-over-env-var"],
+)
+def test_web_identity_login_succeeds_and_warns_only_for_a_real_external_id(
+    deployment_external_id: str | None, env_external_id: str | None, warns: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """STS AssumeRoleWithWebIdentity has no ExternalId, so a configured one must not stop the login before STS."""
+    sts, stubber = _stubbed_sts_client()
+    stubber.add_response(
+        "assume_role_with_web_identity",
+        {
+            "Credentials": {
+                "AccessKeyId": "web-identity-key",
+                "SecretAccessKey": "web-identity-secret",
+                "SessionToken": "web-identity-session",
+                "Expiration": datetime.now(timezone.utc) + timedelta(hours=1),
+            },
+            "PackedPolicySize": 10,
+        },
+        {
+            "RoleArn": _WEB_IDENTITY_ROLE_ARN,
+            "RoleSessionName": "litellm-session",
+            "WebIdentityToken": "header.payload.signature",
+            "DurationSeconds": 3600,
+            "Policy": ANY,
+        },
+    )
+
+    with stubber, caplog.at_level("WARNING"):
+        credentials: Final = _web_identity_login(sts, deployment_external_id, env_external_id)
+
+    stubber.assert_no_pending_responses()
+    assert credentials.access_key == "web-identity-key"
+    assert any("AWS_EXTERNAL_ID" in record.getMessage() for record in caplog.records) is warns
+
+
+@pytest.mark.parametrize(
+    ("deployment_external_id", "env_external_id"),
+    [("litellm-external-id", None), (None, "litellm-external-id-from-env")],
+    ids=["deployment-param", "env-var"],
+)
+def test_web_identity_access_denied_names_the_unsendable_external_id(
+    deployment_external_id: str | None, env_external_id: str | None
+) -> None:
+    """A trust policy requiring sts:ExternalId can never pass a web identity login, so the denial must say so."""
+    sts, stubber = _stubbed_sts_client()
+    stubber.add_client_error(
+        "assume_role_with_web_identity",
+        service_error_code="AccessDenied",
+        service_message="Not authorized to perform sts:AssumeRoleWithWebIdentity",
+        http_status_code=403,
+        response_meta={"RequestId": "sts-request-id"},
+    )
+
+    with stubber, pytest.raises(ClientError) as raised:
+        _web_identity_login(sts, deployment_external_id, env_external_id)
+
+    assert raised.value.response["Error"]["Code"] == "AccessDenied"
+    assert raised.value.response["ResponseMetadata"]["RequestId"] == "sts-request-id"
+    assert raised.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+    assert "Not authorized to perform sts:AssumeRoleWithWebIdentity. An external id is set" in str(raised.value)
+    assert "AWS_EXTERNAL_ID" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("error_code", "deployment_external_id", "env_external_id"),
+    [
+        ("AccessDenied", None, None),
+        ("AccessDenied", None, ""),
+        ("IDPRejectedClaim", "litellm-external-id", None),
+    ],
+    ids=["no-external-id", "empty-env-var", "other-sts-error"],
+)
+def test_web_identity_denial_keeps_the_bare_sts_error_when_no_external_id_applies(
+    error_code: str, deployment_external_id: str | None, env_external_id: str | None
+) -> None:
+    sts, stubber = _stubbed_sts_client()
+    stubber.add_client_error(
+        "assume_role_with_web_identity",
+        service_error_code=error_code,
+        service_message="STS refused the login",
+        http_status_code=403,
+    )
+
+    with stubber, pytest.raises(ClientError) as raised:
+        _web_identity_login(sts, deployment_external_id, env_external_id)
+
+    assert raised.value.response["Error"]["Code"] == error_code
+    assert "AWS_EXTERNAL_ID" not in str(raised.value)
 
 
 @pytest.mark.parametrize(
@@ -4280,11 +4624,268 @@ def test_shared_json_signer_preserves_body_and_signs_for_the_requested_service()
     assert "/us-west-2/s3/aws4_request" in request.headers["Authorization"]
 
 
+@pytest.mark.parametrize(
+    ("api_base", "signing_region"),
+    [
+        ("https://bedrock-runtime.us-east-1.amazonaws.com/model/m/invoke", "us-east-1"),
+        ("https://bedrock-runtime-fips.us-gov-west-1.amazonaws.com/model/m/invoke", "us-gov-west-1"),
+        ("https://vpce-0abc.bedrock-runtime.eu-west-1.vpce.amazonaws.com/model/m/invoke", "eu-west-1"),
+        ("https://bedrock-runtime.cn-north-1.amazonaws.com.cn/model/m/invoke", "cn-north-1"),
+        ("https://bedrock-runtime.us-iso-west-1.c2s.ic.gov/model/m/invoke", "us-iso-west-1"),
+        ("https://bedrock-gateway.internal.example/model/m/invoke", "us-west-2"),
+        ("https://bedrock-runtime.us-east-1.amazonaws.com.corp.example/model/m/invoke", "us-west-2"),
+        ("https://abc123.execute-api.us-east-1.amazonaws.com/bedrock/model/m/invoke", "us-west-2"),
+    ],
+)
+def test_sign_request_signs_for_the_aws_host_region_over_the_model_path_region(
+    base_aws_llm: BaseAWSLLM, api_base: str, signing_region: str
+) -> None:
+    headers, _ = base_aws_llm._sign_request(
+        service_name="bedrock",
+        headers={},
+        optional_params={"aws_access_key_id": "<AWS_ACCESS_KEY_ID>", "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>"},
+        request_data={"messages": []},
+        api_base=api_base,
+        model="us-west-2/us.anthropic.claude-sonnet-5-5",
+    )
+
+    assert f"/{signing_region}/bedrock/aws4_request" in headers["Authorization"]
+
+
 _CONVERSE_SIGNED_RESPONSE: Final = {
     "output": {"message": {"role": "assistant", "content": [{"text": "signed"}]}},
     "stopReason": "end_turn",
     "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
 }
+
+_INVOKE_SIGNED_RESPONSE: Final = {
+    "id": "msg_1",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-haiku-5-5",
+    "content": [{"type": "text", "text": "signed"}],
+    "stop_reason": "end_turn",
+    "usage": {"input_tokens": 1, "output_tokens": 1},
+}
+
+
+@pytest.mark.parametrize(
+    ("model", "region_params", "api_base", "url_pattern", "reply", "signing_region"),
+    [
+        pytest.param(
+            "bedrock/us.anthropic.claude-haiku-5-5",
+            {"aws_region_name": "us-west-2"},
+            "https://bedrock-runtime.us-east-1.amazonaws.com",
+            r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/[^/]+/converse",
+            _CONVERSE_SIGNED_RESPONSE,
+            "us-east-1",
+            id="converse-aws-host-beats-aws-region-name",
+        ),
+        pytest.param(
+            "bedrock/invoke/us.anthropic.claude-haiku-5-5",
+            {"aws_region_name": "us-west-2"},
+            "https://bedrock-runtime.us-east-1.amazonaws.com",
+            r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/[^/]+/invoke",
+            _INVOKE_SIGNED_RESPONSE,
+            "us-east-1",
+            id="invoke-aws-host-beats-aws-region-name",
+        ),
+        pytest.param(
+            "bedrock/invoke/us-west-2/us.anthropic.claude-haiku-5-5",
+            {"model_id": "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"},
+            "https://bedrock-gateway.internal.example",
+            r"https://bedrock-gateway\.internal\.example/model/[^/]+/invoke",
+            _INVOKE_SIGNED_RESPONSE,
+            "us-west-2",
+            id="invoke-gateway-host-keeps-the-model-path-region",
+        ),
+        pytest.param(
+            "bedrock/us.anthropic.claude-haiku-5-5",
+            {"aws_region_name": "eu-central-1"},
+            "https://abc123.execute-api.us-east-1.amazonaws.com/bedrock",
+            r"https://abc123\.execute-api\.us-east-1\.amazonaws\.com/bedrock/model/[^/]+/converse",
+            _CONVERSE_SIGNED_RESPONSE,
+            "eu-central-1",
+            id="converse-api-gateway-host-keeps-aws-region-name",
+        ),
+    ],
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_a_chat_call_signs_for_its_aws_host_else_the_model_path_region(
+    model: str,
+    region_params: Dict[str, str],
+    api_base: str,
+    url_pattern: str,
+    reply: Dict[str, object],
+    signing_region: str,
+    respx_mock: respx.Router,
+) -> None:
+    route: Final = respx_mock.post(re.compile(url_pattern)).mock(return_value=httpx.Response(200, json=reply))
+
+    response: Final = litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        api_base=api_base,
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        client=HTTPHandler(),
+        **region_params,
+    )
+
+    assert response.choices[0].message.content == "signed"
+    assert f"/{signing_region}/bedrock/aws4_request" in route.calls[0].request.headers["authorization"]
+
+
+@pytest.mark.parametrize(
+    ("endpoint_params", "url_pattern", "priced_model"),
+    [
+        pytest.param(
+            {"api_base": "https://bedrock-runtime.us-east-1.amazonaws.com", "aws_region_name": "eu-central-1"},
+            r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/[^/]+/converse",
+            "bedrock/us-east-1/amazon.nova-pro-v1:0",
+            id="aws-host-differs-from-aws-region-name",
+        ),
+        pytest.param(
+            {
+                "api_base": "https://bedrock-runtime.eu-central-1.amazonaws.com",
+                "aws_bedrock_runtime_endpoint": "https://bedrock-runtime.us-west-1.amazonaws.com",
+                "aws_region_name": "us-east-1",
+            },
+            r"https://bedrock-runtime\.us-west-1\.amazonaws\.com/model/[^/]+/converse",
+            "bedrock/us-west-1/amazon.nova-pro-v1:0",
+            id="converse-runtime-endpoint-beats-api-base",
+        ),
+        pytest.param(
+            {
+                "api_base": "https://abc123.execute-api.us-east-1.amazonaws.com/bedrock",
+                "aws_region_name": "eu-central-1",
+            },
+            r"https://abc123\.execute-api\.us-east-1\.amazonaws\.com/bedrock/model/[^/]+/converse",
+            "bedrock/eu-central-1/amazon.nova-pro-v1:0",
+            id="api-gateway-host-keeps-aws-region-name",
+        ),
+        pytest.param(
+            {"api_base": "https://bedrock-runtime.eu-west-2.amazonaws.com"},
+            r"https://bedrock-runtime\.eu-west-2\.amazonaws\.com/model/[^/]+/converse",
+            "bedrock/eu-west-2/amazon.nova-pro-v1:0",
+            id="no-aws-region-name-prices-the-aws-host-region",
+        ),
+    ],
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_a_chat_call_is_priced_for_its_aws_host_region(
+    endpoint_params: dict[str, str],
+    url_pattern: str,
+    priced_model: str,
+    respx_mock: respx.Router,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    respx_mock.post(re.compile(url_pattern)).mock(return_value=httpx.Response(200, json=_CONVERSE_SIGNED_RESPONSE))
+
+    response: Final = litellm.completion(
+        model="bedrock/amazon.nova-pro-v1:0",
+        messages=[{"role": "user", "content": "hi"}],
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        client=HTTPHandler(),
+        **endpoint_params,
+    )
+    price: Final = litellm.model_cost[priced_model]
+
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        price["input_cost_per_token"] + price["output_cost_per_token"]
+    )
+
+
+@pytest.mark.parametrize("route", ["converse", "invoke"])
+@pytest.mark.respx(assert_all_called=True)
+def test_a_chat_call_on_a_model_id_arn_is_priced_for_the_arn_region_over_the_model_path_region(
+    route: str, respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    monkeypatch.delenv("AWS_REGION_NAME", raising=False)
+    respx_mock.post(re.compile(rf"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/arn[^/]+/{route}")).mock(
+        return_value=httpx.Response(200, json=_CONVERSE_SIGNED_RESPONSE)
+    )
+
+    response: Final = litellm.completion(
+        model=f"bedrock/{route}/eu-west-2/amazon.nova-pro-v1:0",
+        model_id="arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+        messages=[{"role": "user", "content": "hi"}],
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        client=HTTPHandler(),
+    )
+    price: Final = litellm.model_cost["bedrock/us-east-1/amazon.nova-pro-v1:0"]
+
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        price["input_cost_per_token"] + price["output_cost_per_token"]
+    )
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_a_claude_platform_call_is_priced_for_aws_region_name_over_a_runtime_endpoint(
+    respx_mock: respx.Router,
+) -> None:
+    route: Final = respx_mock.post("https://aws-external-anthropic.us-west-2.api.aws/v1/messages").mock(
+        return_value=httpx.Response(200, json=_INVOKE_SIGNED_RESPONSE)
+    )
+
+    response: Final = litellm.completion(
+        model="bedrock/claude_platform/claude-haiku-5-5",
+        messages=[{"role": "user", "content": "hi"}],
+        aws_region_name="us-west-2",
+        aws_bedrock_runtime_endpoint="https://bedrock-runtime.us-east-1.amazonaws.com",
+        workspace_id="wrkspc_test",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        client=HTTPHandler(),
+    )
+
+    price: Final = litellm.model_cost["bedrock/claude_platform/claude-haiku-5-5"]
+
+    assert "/us-west-2/aws-external-anthropic/aws4_request" in route.calls[0].request.headers["authorization"]
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        price["input_cost_per_token"] + price["output_cost_per_token"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("region_params", "priced_region"),
+    [
+        pytest.param({"aws_region_name": "us-gov-west-1"}, "us-gov-east-1", id="aws-host-overrides-aws-region-name"),
+        pytest.param({}, "us-gov-east-1", id="aws-host-overrides-the-environment-region"),
+    ],
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_an_embedding_signs_for_its_aws_host_and_is_priced_for_it(
+    region_params: dict[str, str],
+    priced_region: str,
+    respx_mock: respx.Router,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AWS_REGION_NAME", "us-gov-west-1")
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    route: Final = respx_mock.post(
+        re.compile(r"https://bedrock-runtime\.us-gov-east-1\.amazonaws\.com/model/[^/]+/invoke")
+    ).mock(return_value=httpx.Response(200, json={"embedding": [0.1, 0.2], "inputTextTokenCount": 3}))
+
+    response: Final = litellm.embedding(
+        model="bedrock/amazon.titan-embed-text-v2:0",
+        input=["hi"],
+        api_base="https://bedrock-runtime.us-gov-east-1.amazonaws.com",
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        client=HTTPHandler(),
+        **region_params,
+    )
+
+    assert response.data[0]["embedding"] == [0.1, 0.2]
+    assert "/us-gov-east-1/bedrock/aws4_request" in route.calls[0].request.headers["authorization"]
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        3 * litellm.model_cost[f"bedrock/{priced_region}/amazon.titan-embed-text-v2:0"]["input_cost_per_token"]
+    )
 
 
 @pytest.mark.parametrize(

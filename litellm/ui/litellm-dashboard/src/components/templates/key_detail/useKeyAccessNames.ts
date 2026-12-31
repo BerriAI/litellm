@@ -3,8 +3,16 @@ import { useQuery } from "@tanstack/react-query";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { useMCPServers } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers";
 import { useMCPToolsets } from "@/app/(dashboard)/hooks/mcpServers/useMCPToolsets";
-import { mcpAllowedToolsFor, mcpServersForIdentifier } from "@/components/mcp_server_management/effectiveMcpServers";
+import { useAccessGroups } from "@/app/(dashboard)/hooks/accessGroups/useAccessGroups";
+import {
+  mcpAccessGroupsMayGrantToolsOn,
+  mcpAllowedToolsFor,
+  mcpKeyOwnedAccessGroups,
+  mcpServersForIdentifier,
+  mcpToolsetsMayGrantToolsOn,
+} from "@/components/mcp_server_management/effectiveMcpServers";
 import { getAgentsList, vectorStoreListCall } from "@/components/networking";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 
 import type { KeyAccess } from "./keyOverviewSections";
 
@@ -17,6 +25,7 @@ export interface ResolvedMcpServer {
   readonly identifier: string;
   readonly name: string;
   readonly allowedTools: readonly string[] | undefined;
+  readonly otherGrantsMayAddTools: boolean;
 }
 
 export interface KeyAccessNames {
@@ -42,29 +51,42 @@ const nameLookup =
   (id: string): string =>
     records.find((record) => record.id === id)?.name ?? id;
 
-export function useKeyAccessNames(access: KeyAccess): KeyAccessNames {
+export interface KeyAccessGroupScope {
+  readonly groupIds: readonly string[];
+  readonly teamId: string | null | undefined;
+  readonly keyToken: string | null | undefined;
+}
+
+export function useKeyAccessNames(access: KeyAccess, accessGroupScope: KeyAccessGroupScope): KeyAccessNames {
+  const controlPlane = useControlPlane();
   const { accessToken } = useAuthorized();
   const { data: servers } = useMCPServers();
   const { data: toolsets } = useMCPToolsets();
+  const { data: accessGroups } = useAccessGroups();
   const vectorStores = useQuery({
     queryKey: ["keyDetail", "vectorStoreNames"],
     queryFn: async () =>
       toNamedRecords((await vectorStoreListCall(accessToken!)).data, "vector_store_id", "vector_store_name"),
-    enabled: Boolean(accessToken) && access.vectorStores.length > 0,
+    enabled: !controlPlane && Boolean(accessToken) && access.vectorStores.length > 0,
   });
   const agents = useQuery({
     queryKey: ["keyDetail", "agentNames"],
     queryFn: async () => toNamedRecords((await getAgentsList(accessToken!)).agents, "agent_id", "agent_name"),
-    enabled: Boolean(accessToken) && access.agents.length > 0,
+    enabled: !controlPlane && Boolean(accessToken) && access.agents.length > 0,
   });
 
   const serverCatalog = servers ?? [];
+  const keyToolsetIds = access.mcp.kind === "list" ? access.mcp.toolsets : [];
+  const ownedAccessGroups = mcpKeyOwnedAccessGroups(accessGroupScope.groupIds, accessGroups, accessGroupScope);
   const mcpServers =
     access.mcp.kind === "list"
       ? access.mcp.servers.map((identifier) => {
           const [detail] = mcpServersForIdentifier(serverCatalog, identifier);
           return {
             identifier,
+            otherGrantsMayAddTools:
+              mcpToolsetsMayGrantToolsOn(identifier, serverCatalog, keyToolsetIds, toolsets ?? []) ||
+              mcpAccessGroupsMayGrantToolsOn(identifier, serverCatalog, ownedAccessGroups),
             name: detail ? detail.alias || detail.server_name || detail.server_id : identifier,
             allowedTools: detail
               ? mcpAllowedToolsFor(detail, access.mcpToolPermissions, serverCatalog)

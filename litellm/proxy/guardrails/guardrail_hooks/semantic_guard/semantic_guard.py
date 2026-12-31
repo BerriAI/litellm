@@ -28,6 +28,8 @@ try:
 except ImportError:
     HTTPException = None
 
+_EMBEDDING_CALL_TYPES: Final = frozenset({CallTypes.embedding.value, CallTypes.aembedding.value})
+
 if TYPE_CHECKING:
     from semantic_router.routers import SemanticRouter
 
@@ -135,6 +137,9 @@ class SemanticGuardrail(CustomGuardrail):
         call_type: str,
     ):
         """Check user messages against semantic routes before LLM call."""
+        if call_type in _EMBEDDING_CALL_TYPES:
+            return
+
         messages: Final = self.get_guardrails_messages_for_call_type(call_type=CallTypes(call_type), data=data)
         if not messages:
             return
