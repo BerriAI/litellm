@@ -539,6 +539,7 @@ def responses_backend(
     text: str | None = None,
     incomplete: bool = False,
     argument_chunk_size: int | None = None,
+    citation: Mapping[str, JsonValue] | None = None,
 ) -> Responder:
     command: Final[Mapping[str, JsonValue]] = arguments if arguments is not None else {"command": DANGEROUS_COMMAND}
     item_id: Final = f"fc_{identity}"
@@ -555,7 +556,9 @@ def responses_backend(
         "id": f"msg_{identity}",
         "role": "assistant",
         "status": "completed",
-        "content": [{"type": "output_text", "text": text or "", "annotations": []}],
+        "content": [
+            {"type": "output_text", "text": text or "", "annotations": [dict(citation)] if citation is not None else []}
+        ],
     }
     output: Final[list[JsonValue]] = [message_item] if text is not None else [call_item]
     usage: Final[Mapping[str, JsonValue]] = {"input_tokens": 40, "output_tokens": 9, "total_tokens": 49}
@@ -579,14 +582,31 @@ def responses_backend(
             **(details if with_output else {}),
         }
 
+    def text_frames(value: str) -> tuple[bytes, ...]:
+        location: Final[dict[str, JsonValue]] = {"item_id": f"msg_{identity}", "output_index": 0, "content_index": 0}
+        annotation: Final[tuple[dict[str, JsonValue], ...]] = (
+            (
+                {
+                    "type": "response.output_text.annotation.added",
+                    **location,
+                    "annotation_index": 0,
+                    "annotation": dict(citation),
+                },
+            )
+            if citation is not None
+            else ()
+        )
+        frames: Final[tuple[dict[str, JsonValue], ...]] = (
+            {"type": "response.output_item.added", "output_index": 0, "item": message_item},
+            {"type": "response.output_text.delta", **location, "delta": value},
+            *annotation,
+            {"type": "response.output_item.done", "output_index": 0, "item": message_item},
+        )
+        return tuple(_responses_event(number, frame) for number, frame in enumerate(frames, start=2))
+
     def item_frames() -> tuple[bytes, ...]:
         if text is not None:
-            delta: Final = {"item_id": f"msg_{identity}", "output_index": 0, "content_index": 0, "delta": text}
-            return (
-                _responses_event(2, {"type": "response.output_item.added", "output_index": 0, "item": message_item}),
-                _responses_event(3, {"type": "response.output_text.delta", **delta}),
-                _responses_event(4, {"type": "response.output_item.done", "output_index": 0, "item": message_item}),
-            )
+            return text_frames(text)
         added: Final = {**call_item, "arguments": "", "status": "in_progress"}
         document: Final = json.dumps(command)
         size: Final = argument_chunk_size or len(document)

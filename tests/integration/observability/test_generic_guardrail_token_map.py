@@ -21,7 +21,7 @@ from integration._support.responses_ws_peer import PROVIDER_MODEL, create, respo
 from integration._support.safeguards_rig import responses_backend
 from integration._support.tls import write_self_signed_cert
 from integration._support.wire import Reply, Request, Wire, wire_server
-from openai.types.responses import ResponseFunctionToolCall
+from openai.types.responses import ResponseFunctionToolCall, ResponseOutputText
 from pydantic import JsonValue, TypeAdapter
 
 EMAIL: Final = "jane.doe@example.com"
@@ -290,6 +290,20 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
             return Reply(content_type="text/event-stream", chunks=(opening, b""), abort_after=1)
         sent: Final = json.dumps(body.get("messages") or body.get("input"), ensure_ascii=False)
         placeholders: Final = list(dict.fromkeys(_PLACEHOLDERS.findall(sent)))
+        if request.target == "/v1/responses" and "cite the report" in sent:
+            cited_text: Final = f"{EMAIL_PLACEHOLDER} Report"
+            return responses_backend(
+                "cited",
+                stream=body.get("stream") is True,
+                text=cited_text,
+                citation={
+                    "type": "url_citation",
+                    "start_index": cited_text.index("Report"),
+                    "end_index": len(cited_text),
+                    "url": "https://example.org/report",
+                    "title": "Report",
+                },
+            )(request)
         if request.target == "/v1/responses":
             response: Final = responses_backend(
                 next(iter(_MARKERS.findall(sent)), "unmarked"),
@@ -1080,6 +1094,29 @@ def test_a_guardrail_that_returned_a_token_map_can_still_block_the_reply(rig: Ri
 
     assert BLOCKED_REPLY in served.raw, served.raw
     assert EMAIL not in served.raw + _spend_rows(rig, marker)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_responses_citation_points_at_the_report_in_the_restored_client_text(rig: Rig, stream: bool) -> None:
+    response: Final = rig.gateway.request(
+        "POST",
+        "/v1/responses",
+        {"model": MODEL, "input": f"Email {EMAIL} and cite the report", "guardrails": [TOKEN_MAP], "stream": stream},
+    )
+    assert response.status_code == 200, response.text
+    events: Final = _payloads(response.text, stream)
+    terminal: Final = object_value(events[-1]["response"]) if stream else events[0]
+    (message,) = list_value(terminal["output"])
+    (part,) = list_value(object_value(message)["content"])
+    text: Final = ResponseOutputText.model_validate(part)
+    (citation,) = text.annotations
+    assert citation.type == "url_citation"
+    assert text.text == f"{EMAIL} Report"
+    assert text.text[citation.start_index : citation.end_index] == "Report"
+    if stream:
+        (added,) = (e for e in events if e["type"] == "response.output_text.annotation.added")
+        native: Final = object_value(added["annotation"])
+        assert (native["start_index"], native["end_index"]) == (citation.start_index, citation.end_index)
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
