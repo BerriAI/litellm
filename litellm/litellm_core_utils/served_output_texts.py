@@ -192,6 +192,13 @@ def _indexed_texts_by_choice(indexed_texts: Sequence[tuple[int, ServedChoiceText
     return _served_or_none(tuple(_joined_choice_text(indexed_texts, index) for index in range(choice_count)))
 
 
+def recorded_served_output_texts(model_call_details: Mapping[str, object]) -> ServedTexts | None:
+    try:
+        return _TEXTS.validate_python(model_call_details.get(SERVED_OUTPUT_TEXTS_KEY))
+    except ValidationError:
+        return None
+
+
 def record_served_output_texts(model_call_details: dict[str, object], texts: ServedTexts | None) -> None:
     if texts is None:
         return

@@ -145,8 +145,9 @@ from litellm.litellm_core_utils.prompt_templates.file_id_utils import configurat
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.served_output_texts import (
-    SERVED_OUTPUT_TEXTS_KEY,
+    ServedTexts,
     record_served_output_texts,
+    recorded_served_output_texts,
     served_output_texts,
     with_served_output_texts,
 )
@@ -700,7 +701,10 @@ def _logged_input_after_hooks(
 
 
 def _keep_deferred_guardrail_masking(
-    logging_obj: LiteLLMLoggingObj, served_texts: object, audited_texts: object, logged_reply: object
+    logging_obj: LiteLLMLoggingObj,
+    served_texts: ServedTexts | None,
+    audited_texts: ServedTexts | None,
+    logged_reply: LLMResponseTypes,
 ) -> None:
     if served_texts is None or audited_texts != served_texts:
         return
@@ -6106,7 +6110,7 @@ class ProxyBaseLLMRequestProcessing:
         implementation directly rather than reimplementing the closure.
         """
         assembled: Final[LLMResponseTypes] = assembled_response
-        served_texts: Final[object] = captured_logging_obj.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY)
+        served_texts: Final = recorded_served_output_texts(captured_logging_obj.model_call_details)
         served_reply: Final = with_served_output_texts(assembled, served_texts)
         audited_texts: Final = served_output_texts(served_reply)
         run: Final[HookRun[LLMResponseTypes]] = HookRun(response=served_reply)
