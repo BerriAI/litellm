@@ -62,6 +62,10 @@ from litellm.llms.sap.credentials import (
     credential_document_names_server_files,
     reject_credential_document_naming_server_files,
 )
+from litellm.llms.watsonx.passthrough.transformation import (
+    select_watsonx_pass_through_deployment,
+    watsonx_pass_through_model_group,
+)
 from litellm.proxy._types import *
 from litellm.proxy.auth.route_checks import GEMINI_V1_ACTION_ROUTE, RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import (
@@ -98,6 +102,7 @@ from litellm.types.utils import (
     oauth_token_exchange_litellm_params,
 )
 from litellm.types.videos.main import DecodedVideoId
+from litellm.utils import with_named_credential
 
 _PASS_THROUGH_AUTH_FLAG: Final = TypeAdapter(bool)
 
@@ -142,9 +147,37 @@ def pass_through_serving_entries(
     return tuple(endpoint for endpoint in entries if pass_through_entry_serves(endpoint, route, as_get))
 
 
+def _forwarded_by_a_closed_entry(
+    endpoints: Sequence[object], route: str, request: Request, *, default_auth: bool
+) -> bool:
+    """The handler forwards with the first registered entry for the path. When that is a broader include_subpath
+    entry, its own auth setting decides, since the registry stores a missing auth and auth: false alike."""
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
+
+    method: Final[object] = request.scope.get("method")
+    forwarding: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(
+        route=route, method=method if isinstance(method, str) else None
+    )
+    if forwarding is None or forwarding.get("type") == "exact":
+        return forwarding is not None and forwarding.get("auth") is True
+    parent_path: Final = forwarding.get("path")
+    parents: Final = tuple(
+        entry
+        for entry in pass_through_serving_entries(
+            endpoints, parent_path if isinstance(parent_path, str) else "", request
+        )
+        if entry.get("include_subpath") is True
+    )
+    return not parents or any(pass_through_auth_enabled(entry, default=default_auth) for entry in parents)
+
+
 def pass_through_request_is_open(
     endpoints: Sequence[object], route: str, request: Request, *, default_auth: bool
 ) -> bool:
+    if not request_dispatched_to_pass_through_endpoint(request) or _forwarded_by_a_closed_entry(
+        endpoints, route, request, default_auth=default_auth
+    ):
+        return False
     serving: Final = pass_through_serving_entries(endpoints, route, request)
     return bool(serving) and not any(pass_through_auth_enabled(endpoint, default=default_auth) for endpoint in serving)
 
@@ -3821,6 +3854,17 @@ def get_model_from_request(
             nvidia_nim_model_group_in_path(route, llm_router.registry().deployments()) if llm_router else None
         )
         return model if nvidia_nim_model is None else nvidia_nim_model
+
+    if route.startswith("/watsonx/"):
+        return watsonx_pass_through_model_group(
+            select_watsonx_pass_through_deployment(
+                llm_router,
+                request_data,
+                request_query_params or {},
+                route.removeprefix("/watsonx/"),
+                with_named_credential,
+            )
+        )
 
     return model
 

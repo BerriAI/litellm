@@ -14,6 +14,7 @@ when the feature gate is off.
 import os
 import time
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 
@@ -159,6 +160,39 @@ def _passthrough_span_name_hook(span: "_RenameableSpan | None", scope: Mapping[s
         pass
 
 
+_unrouted_server_span: Final[ContextVar["tuple[Span, Scope, int] | None"]] = ContextVar(
+    "litellm_otel_unrouted_server_span", default=None
+)
+
+
+def _remember_unrouted(span: "Span", scope: "Scope", routes: int) -> None:
+    from opentelemetry.sdk.trace import ReadableSpan
+
+    unrouted: Final = isinstance(span, ReadableSpan) and "http.route" not in (span.attributes or {})
+    _unrouted_server_span.set((span, dict(scope), routes) if unrouted else None)
+
+
+def name_server_span_after_route_load(routes: int) -> None:
+    """Name the server span of a request whose route was not registered yet when the span started.
+
+    ``routes`` is the size of the route table now. The span is matched against the scope it started with, so it
+    gets the name every later request to the route gets.
+    """
+    unrouted: Final = _unrouted_server_span.get()
+    if unrouted is None or unrouted[2] == routes:
+        return
+    try:
+        from opentelemetry.instrumentation.fastapi import (
+            _get_default_span_details,  # pyright: ignore[reportPrivateUsage]  # upstream has no public way to name a span
+        )
+    except ImportError:
+        return
+    span, scope, _ = unrouted
+    name, attributes = _get_default_span_details(scope)
+    span.update_name(name)
+    span.set_attributes(attributes)
+
+
 @runtime_checkable
 class _WrapsAnApp(Protocol):
     app: "ASGIApp"
@@ -230,11 +264,13 @@ def instrument_fastapi_app(
         from litellm.integrations.otel.plumbing.named_trace import ArrivalTimedTracerProvider, forget_named_trace
         from litellm.integrations.otel.trace_response import UpstreamFirstTraceResponsePropagator
 
-        def server_request_hook(span: "Span | None", scope: Mapping[str, object]) -> None:
+        def server_request_hook(span: "Span | None", scope: "Scope") -> None:
             forget_named_trace()
             if span is not None:
                 claim_server_span(span)
             _passthrough_span_name_hook(span, scope)
+            if span is not None:
+                _remember_unrouted(span, scope, len(app.routes))
 
         excluded_urls: Final = os.environ.get("OTEL_PYTHON_FASTAPI_EXCLUDED_URLS", _DEFAULT_EXCLUDED_URLS)
         plain_stack: Final = app.build_middleware_stack
