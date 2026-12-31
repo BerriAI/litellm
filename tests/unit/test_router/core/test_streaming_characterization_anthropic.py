@@ -390,7 +390,7 @@ async def test_a_raised_permission_denied_on_two_retried_streams_is_answered_by_
     host.answer("openai/a1", anthropic_stream(MESSAGE_START, error=permission_denied()))
     host.answer("openai/a2", anthropic_stream(MESSAGE_START, error=permission_denied()))
     host.answer("openai/a3", answered_ok())
-    core = make_core(
+    core: Final = make_core(
         model_list=[
             deployment("a", "a1", weight=1000),
             deployment("a", "a2", weight=1000),
@@ -398,8 +398,8 @@ async def test_a_raised_permission_denied_on_two_retried_streams_is_answered_by_
         ],
         num_retries=2,
     )
-    frames = await collect_bytes(await open_stream(core))
-    called = host.deployments_called()
+    frames: Final = await collect_bytes(await open_stream(core))
+    called: Final = host.deployments_called()
     assert (frames, called[-1], len(set(called)) == len(called)) == (
         [MESSAGE_START, text_delta("A"), MESSAGE_STOP],
         "a3",
