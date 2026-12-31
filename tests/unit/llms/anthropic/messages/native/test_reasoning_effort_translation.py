@@ -19,19 +19,7 @@ from litellm.llms.azure_ai.anthropic.messages_transformation import AzureAnthrop
 from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeMessagesConfig,
 )
-from litellm.llms.bigmodel.messages.transformation import BigModelMessagesConfig
-from litellm.llms.claude_subscription import ClaudeSubscriptionMessagesConfig
-from litellm.llms.dashscope.messages.transformation import DashScopeAnthropicMessagesConfig
-from litellm.llms.databricks.messages.transformation import DatabricksAnthropicMessagesConfig
-from litellm.llms.deepseek.messages.transformation import DeepSeekAnthropicMessagesConfig
-from litellm.llms.edenai.messages.transformation import EdenAIAnthropicMessagesConfig
-from litellm.llms.github_copilot.messages.transformation import GithubCopilotAnthropicMessagesConfig
 from litellm.llms.minimax.messages.transformation import MinimaxMessagesConfig
-from litellm.llms.opencode.messages.transformation import OpenCodeMessagesConfig
-from litellm.llms.tencent.messages.transformation import TencentAnthropicMessagesConfig
-from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.messages.transformation import (
-    VertexAIPartnerModelsAnthropicMessagesConfig,
-)
 from litellm.types.router import GenericLiteLLMParams
 
 
@@ -576,15 +564,17 @@ def test_disabled_thinking_becomes_between_tools_or_is_omitted_messages(
     assert result.get("thinking") == expected
 
 
-def _transform_with_modify_params(
-    monkeypatch: pytest.MonkeyPatch, modify_params: bool, model: str, params: dict[str, object]
+def _transform_with_fit(
+    fit_thinking_budget_to_max_tokens: bool | None,
+    model: str,
+    params: dict[str, object],
+    config: AnthropicMessagesConfig | None = None,
 ) -> dict[str, object]:
-    monkeypatch.setattr(litellm, "modify_params", modify_params)
-    return AnthropicMessagesConfig().transform_anthropic_messages_request(
+    return (config or AnthropicMessagesConfig()).transform_anthropic_messages_request(
         model=model,
         messages=[{"role": "user", "content": "Hello"}],
         anthropic_messages_optional_request_params=params,
-        litellm_params=GenericLiteLLMParams(),
+        litellm_params=GenericLiteLLMParams(fit_thinking_budget_to_max_tokens=fit_thinking_budget_to_max_tokens),
         headers={},
     )
 
@@ -613,8 +603,14 @@ def _transform_with_modify_params(
         pytest.param(
             "claude-sonnet-4-5",
             {"max_tokens": 1024, "thinking": {"type": "enabled", "budget_tokens": 8000}},
-            {"max_tokens": 1024, "thinking": {"type": "enabled", "budget_tokens": 8000}},
-            id="max-tokens-at-min-budget-keeps-the-client-thinking",
+            {"max_tokens": 1024},
+            id="max-tokens-at-min-budget-drops-thinking",
+        ),
+        pytest.param(
+            "claude-sonnet-4-5",
+            {"max_tokens": 1000, "temperature": 0.5, "thinking": {"type": "enabled", "budget_tokens": 8000}},
+            {"max_tokens": 1000, "temperature": 0.5},
+            id="dropped-thinking-keeps-the-temperature",
         ),
         pytest.param(
             "claude-sonnet-4-5",
@@ -625,14 +621,8 @@ def _transform_with_modify_params(
                     "edits": [{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]
                 },
             },
-            {
-                "max_tokens": 1000,
-                "thinking": {"type": "enabled", "budget_tokens": 8000},
-                "context_management": {
-                    "edits": [{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]
-                },
-            },
-            id="max-tokens-below-min-budget-keeps-the-client-thinking-and-its-edits",
+            {"max_tokens": 1000, "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}},
+            id="dropped-thinking-takes-its-clear-thinking-edit",
         ),
         pytest.param(
             "claude-sonnet-4-5",
@@ -654,26 +644,27 @@ def _transform_with_modify_params(
         ),
     ],
 )
-def test_modify_params_fits_the_client_thinking_budget_under_max_tokens(
-    local_model_cost_map: None,
-    monkeypatch: pytest.MonkeyPatch,
-    model: str,
-    params: dict[str, object],
-    expected: dict[str, object],
+def test_the_fit_setting_fits_the_client_thinking_budget_under_max_tokens(
+    local_model_cost_map: None, model: str, params: dict[str, object], expected: dict[str, object]
 ) -> None:
-    result: Final = _transform_with_modify_params(monkeypatch, True, model, params)
+    result: Final = _transform_with_fit(True, model, params)
 
     assert {key: result[key] for key in expected} == expected
     assert result.keys() - {"model", "messages"} == expected.keys()
 
 
+@pytest.mark.parametrize("fit_thinking_budget_to_max_tokens", [None, False])
 @pytest.mark.parametrize("max_tokens", [1500, 1000])
-def test_without_modify_params_the_client_thinking_budget_is_forwarded(
-    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, max_tokens: int
+def test_without_the_fit_setting_the_client_thinking_budget_is_forwarded_even_under_modify_params(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    fit_thinking_budget_to_max_tokens: bool | None,
+    max_tokens: int,
 ) -> None:
-    result: Final = _transform_with_modify_params(
-        monkeypatch,
-        False,
+    monkeypatch.setattr(litellm, "modify_params", True)
+
+    result: Final = _transform_with_fit(
+        fit_thinking_budget_to_max_tokens,
         "claude-sonnet-4-5",
         {"max_tokens": max_tokens, "thinking": {"type": "enabled", "budget_tokens": 8000}},
     )
@@ -681,97 +672,66 @@ def test_without_modify_params_the_client_thinking_budget_is_forwarded(
     assert result["thinking"] == {"type": "enabled", "budget_tokens": 8000}
 
 
-def test_modify_params_names_the_lowered_budget_in_one_warning(
-    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
-        _transform_with_modify_params(
-            monkeypatch,
-            True,
-            "claude-sonnet-4-6",
-            {"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 8000}},
-        )
-
-    warnings: Final = tuple(
-        record.getMessage() for record in caplog.records if "thinking.budget_tokens" in record.getMessage()
-    )
-    assert warnings == (
-        "Lowering thinking.budget_tokens from 8000 to 1499 for model=claude-sonnet-4-6 (modify_params=True): "
-        "Anthropic requires budget_tokens below max_tokens=1500.",
-    )
-
-
-def _transform_on(
-    monkeypatch: pytest.MonkeyPatch, config: AnthropicMessagesConfig, model: str, max_tokens: int
-) -> dict[str, object]:
-    monkeypatch.setattr(litellm, "modify_params", True)
-    return config.transform_anthropic_messages_request(
-        model=model,
-        messages=[{"role": "user", "content": "Hello"}],
-        anthropic_messages_optional_request_params={
-            "max_tokens": max_tokens,
-            "thinking": {"type": "enabled", "budget_tokens": 8000},
-        },
-        litellm_params=GenericLiteLLMParams(),
-        headers={},
-    )
-
-
-@pytest.mark.parametrize("max_tokens", [1000, 1500])
+@pytest.mark.parametrize(
+    ("fit_thinking_budget_to_max_tokens", "expected_thinking"),
+    [
+        pytest.param(True, {"type": "enabled", "budget_tokens": 1499}, id="on"),
+        pytest.param(None, {"type": "enabled", "budget_tokens": 8000}, id="off"),
+    ],
+)
 @pytest.mark.parametrize(
     ("config", "model"),
     [
         pytest.param(MinimaxMessagesConfig, "MiniMax-M3", id="minimax"),
-        pytest.param(DeepSeekAnthropicMessagesConfig, "deepseek-v4-pro", id="deepseek"),
-        pytest.param(DashScopeAnthropicMessagesConfig, "qwen3-max", id="dashscope"),
-        pytest.param(TencentAnthropicMessagesConfig, "hunyuan-t1", id="tencent"),
-        pytest.param(OpenCodeMessagesConfig, "minimax-m2.5", id="opencode"),
-        pytest.param(GithubCopilotAnthropicMessagesConfig, "claude-sonnet-4.5", id="github-copilot"),
-        pytest.param(BigModelMessagesConfig, "glm-5", id="bigmodel"),
-        pytest.param(EdenAIAnthropicMessagesConfig, "anthropic/claude-sonnet-4-5", id="edenai"),
+        pytest.param(AzureAnthropicMessagesConfig, "claude-sonnet-4-5", id="azure-ai"),
     ],
 )
-def test_modify_params_leaves_the_thinking_budget_of_a_provider_that_is_no_claude_host_alone(
+def test_the_fit_setting_is_honored_on_any_messages_provider(
     local_model_cost_map: None,
-    monkeypatch: pytest.MonkeyPatch,
     config: type[AnthropicMessagesConfig],
     model: str,
-    max_tokens: int,
+    fit_thinking_budget_to_max_tokens: bool | None,
+    expected_thinking: dict[str, object],
 ) -> None:
-    result: Final = _transform_on(monkeypatch, config(), model, max_tokens)
+    result: Final = _transform_with_fit(
+        fit_thinking_budget_to_max_tokens,
+        model,
+        {"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 8000}},
+        config(),
+    )
 
-    assert result["thinking"] == {"type": "enabled", "budget_tokens": 8000}
+    assert result["thinking"] == expected_thinking
 
 
 @pytest.mark.parametrize(
-    ("max_tokens", "expected_thinking"),
+    ("max_tokens", "expected_warning"),
     [
-        pytest.param(1500, {"type": "enabled", "budget_tokens": 1499}, id="lowered"),
-        pytest.param(1024, {"type": "enabled", "budget_tokens": 8000}, id="kept-at-the-min-budget"),
-        pytest.param(1000, {"type": "enabled", "budget_tokens": 8000}, id="kept-below-the-min-budget"),
-    ],
-)
-@pytest.mark.parametrize(
-    ("config", "model"),
-    [
-        pytest.param(AnthropicMessagesConfig, "claude-sonnet-4-5", id="anthropic"),
-        pytest.param(ClaudeSubscriptionMessagesConfig, "claude-sonnet-4-5", id="claude-subscription"),
-        pytest.param(AzureAnthropicMessagesConfig, "claude-sonnet-4-5", id="azure-ai"),
-        pytest.param(VertexAIPartnerModelsAnthropicMessagesConfig, "claude-sonnet-4-5", id="vertex-ai"),
-        pytest.param(DatabricksAnthropicMessagesConfig, "databricks-claude-sonnet-4-5", id="databricks"),
         pytest.param(
-            AmazonAnthropicClaudeMessagesConfig, "us.anthropic.claude-sonnet-4-5-20250929-v1:0", id="bedrock-invoke"
+            1500,
+            "Lowering thinking.budget_tokens from 8000 to 1499 for model=claude-sonnet-4-6 "
+            "(fit_thinking_budget_to_max_tokens=True): the deployment requires budget_tokens below max_tokens=1500.",
+            id="lowered",
+        ),
+        pytest.param(
+            1000,
+            "Dropping `thinking` for model=claude-sonnet-4-6 (fit_thinking_budget_to_max_tokens=True): max_tokens=1000 "
+            "leaves no room for the minimum thinking budget of 1024.",
+            id="dropped",
         ),
     ],
 )
-def test_modify_params_fits_the_client_thinking_budget_on_every_claude_host(
-    local_model_cost_map: None,
-    monkeypatch: pytest.MonkeyPatch,
-    config: type[AnthropicMessagesConfig],
-    model: str,
-    max_tokens: int,
-    expected_thinking: dict[str, object] | None,
+def test_the_fit_setting_names_itself_in_one_warning(
+    local_model_cost_map: None, caplog: pytest.LogCaptureFixture, max_tokens: int, expected_warning: str
 ) -> None:
-    result: Final = _transform_on(monkeypatch, config(), model, max_tokens)
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        _transform_with_fit(
+            True,
+            "claude-sonnet-4-6",
+            {"max_tokens": max_tokens, "thinking": {"type": "enabled", "budget_tokens": 8000}},
+        )
 
-    assert result.get("thinking") == expected_thinking
+    assert tuple(
+        record.getMessage()
+        for record in caplog.records
+        if "fit_thinking_budget_to_max_tokens" in record.getMessage()
+    ) == (expected_warning,)

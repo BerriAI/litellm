@@ -12370,108 +12370,61 @@ def test_adaptive_thinking_dropped_when_max_tokens_too_small_converse():
     assert "thinking" not in optional_params
 
 
-def _converse_thinking_with_modify_params(
-    monkeypatch: pytest.MonkeyPatch, modify_params: bool, non_default_params: dict[str, object], model: str
-) -> object:
-    monkeypatch.setattr(litellm, "modify_params", modify_params)
+def _converse_request_with_litellm_params(
+    model: str, non_default_params: dict[str, object], litellm_params: dict[str, object]
+) -> Mapping[str, object]:
     config: Final = AmazonConverseConfig()
     optional_params: Final = config.map_openai_params(
         non_default_params=non_default_params, optional_params={}, model=model, drop_params=False
     )
-    request: Final = config._transform_request(
+    return config._transform_request(
         model=model,
         messages=[{"role": "user", "content": "hi"}],
         optional_params=optional_params,
-        litellm_params={},
+        litellm_params=litellm_params,
         headers={},
     )
-    return request.get("additionalModelRequestFields", {}).get("thinking")
+
+
+_CLAUDE_ON_CONVERSE: Final = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
 
 
 @pytest.mark.parametrize(
-    ("non_default_params", "expected_thinking"),
+    ("max_tokens", "expected_thinking"),
     [
-        pytest.param(
-            {"thinking": {"type": "enabled", "budget_tokens": 8000}, "max_tokens": 1500},
-            {"type": "enabled", "budget_tokens": 1499},
-            id="budget-above-max-tokens-is-lowered",
-        ),
-        pytest.param(
-            {"thinking": {"type": "enabled", "budget_tokens": 1500}, "max_completion_tokens": 1500},
-            {"type": "enabled", "budget_tokens": 1499},
-            id="budget-equal-to-max-completion-tokens-is-lowered",
-        ),
-        pytest.param(
-            {"thinking": {"type": "enabled", "budget_tokens": 8000}, "max_tokens": 1024},
-            {"type": "enabled", "budget_tokens": 8000},
-            id="max-tokens-at-min-budget-keeps-the-client-thinking",
-        ),
-        pytest.param(
-            {"thinking": {"type": "enabled", "budget_tokens": 8000}, "max_tokens": 1000},
-            {"type": "enabled", "budget_tokens": 8000},
-            id="max-tokens-below-min-budget-keeps-the-client-thinking",
-        ),
-        pytest.param(
-            {"thinking": {"type": "enabled", "budget_tokens": 1499}, "max_tokens": 1500},
-            {"type": "enabled", "budget_tokens": 1499},
-            id="budget-below-max-tokens-is-kept",
-        ),
+        pytest.param(1500, {"type": "enabled", "budget_tokens": 1499}, id="lowered"),
+        pytest.param(1024, None, id="dropped-at-the-min-budget"),
+        pytest.param(1000, None, id="dropped-below-the-min-budget"),
+        pytest.param(9000, {"type": "enabled", "budget_tokens": 8000}, id="kept-below-max-tokens"),
     ],
 )
-def test_modify_params_fits_the_client_thinking_budget_on_converse(
-    monkeypatch: pytest.MonkeyPatch, non_default_params: dict[str, object], expected_thinking: object
+def test_the_fit_setting_fits_the_client_thinking_budget_on_converse(
+    max_tokens: int, expected_thinking: dict[str, object] | None
 ) -> None:
-    thinking: Final = _converse_thinking_with_modify_params(
-        monkeypatch, True, non_default_params, "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+    request: Final = _converse_request_with_litellm_params(
+        _CLAUDE_ON_CONVERSE,
+        {"thinking": {"type": "enabled", "budget_tokens": 8000}, "max_tokens": max_tokens},
+        {"fit_thinking_budget_to_max_tokens": True},
     )
 
-    assert thinking == expected_thinking
+    assert request.get("additionalModelRequestFields", {}).get("thinking") == expected_thinking
+    assert request["inferenceConfig"] == {"maxTokens": max_tokens}
 
 
-def test_modify_params_leaves_a_legacy_budget_translated_to_adaptive_alone_on_converse(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    thinking: Final = _converse_thinking_with_modify_params(
-        monkeypatch,
-        True,
-        {"thinking": {"type": "enabled", "budget_tokens": 8000}, "max_tokens": 1500},
-        "us.anthropic.claude-opus-4-7",
-    )
-
-    assert thinking == {"type": "adaptive"}
-
-
+@pytest.mark.parametrize("litellm_params", [{}, {"fit_thinking_budget_to_max_tokens": False}])
 @pytest.mark.parametrize("max_tokens", [1500, 1000])
-@pytest.mark.parametrize(
-    "model", ["qwen.qwen3-32b-v1:0", "moonshotai.kimi-k3", "global.amazon.nova-2-lite-v1:0", "zai.glm-5"]
-)
-def test_modify_params_leaves_the_thinking_budget_of_a_converse_model_that_is_no_claude_alone(
-    monkeypatch: pytest.MonkeyPatch, model: str, max_tokens: int
+def test_without_the_fit_setting_converse_forwards_the_client_thinking_budget(
+    monkeypatch: pytest.MonkeyPatch, litellm_params: dict[str, object], max_tokens: int
 ) -> None:
     monkeypatch.setattr(litellm, "modify_params", True)
 
-    optional_params: Final = AmazonConverseConfig().map_openai_params(
-        non_default_params={"thinking": {"type": "enabled", "budget_tokens": 8000}, "max_tokens": max_tokens},
-        optional_params={},
-        model=model,
-        drop_params=False,
-    )
-
-    assert optional_params["thinking"] == {"type": "enabled", "budget_tokens": 8000}
-
-
-@pytest.mark.parametrize("max_tokens", [1500, 1000])
-def test_without_modify_params_a_client_thinking_budget_is_forwarded_on_converse(
-    monkeypatch: pytest.MonkeyPatch, max_tokens: int
-) -> None:
-    thinking: Final = _converse_thinking_with_modify_params(
-        monkeypatch,
-        False,
+    request: Final = _converse_request_with_litellm_params(
+        _CLAUDE_ON_CONVERSE,
         {"thinking": {"type": "enabled", "budget_tokens": 8000}, "max_tokens": max_tokens},
-        "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        litellm_params,
     )
 
-    assert thinking == {"type": "enabled", "budget_tokens": 8000}
+    assert request["additionalModelRequestFields"]["thinking"] == {"type": "enabled", "budget_tokens": 8000}
 
 
 def test_converse_usage_reports_unknown_split_for_signature_only_thinking():

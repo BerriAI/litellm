@@ -105,6 +105,7 @@ OPTIONAL_KWARGS_KEYS: Final = (
             "thought_signature_in_tool_call_id",
             "responses_api_version",
             "allowed_openai_params",
+            "fit_thinking_budget_to_max_tokens",
             PROVIDER_AFFINITY_HEADER_KWARG_KEY,
             SENT_SESSION_ID_PARAM_KEY,
         }

@@ -1575,35 +1575,47 @@ def test_map_openai_params_upgrades_legacy_thinking_on_adaptive_only_claude(
 
 
 @pytest.mark.parametrize(
-    ("modify_params", "max_tokens", "expected_thinking"),
+    ("litellm_params", "max_tokens", "expected_thinking"),
     [
-        pytest.param(True, 1500, {"type": "enabled", "budget_tokens": 1499}, id="modify-params-lowers-the-budget"),
         pytest.param(
-            True, 1024, {"type": "enabled", "budget_tokens": 8000}, id="modify-params-keeps-thinking-at-the-min-budget"
+            {"fit_thinking_budget_to_max_tokens": True},
+            1500,
+            {"type": "enabled", "budget_tokens": 1499},
+            id="setting-lowers-the-budget",
         ),
         pytest.param(
-            True,
-            1000,
-            {"type": "enabled", "budget_tokens": 8000},
-            id="modify-params-keeps-thinking-below-the-min-budget",
+            {"fit_thinking_budget_to_max_tokens": True}, 1000, None, id="setting-drops-thinking-below-the-min-budget"
         ),
-        pytest.param(False, 1500, {"type": "enabled", "budget_tokens": 8000}, id="without-modify-params-forwarded"),
+        pytest.param({}, 1500, {"type": "enabled", "budget_tokens": 8000}, id="without-the-setting-forwarded"),
+        pytest.param({}, 1000, {"type": "enabled", "budget_tokens": 8000}, id="without-the-setting-kept"),
     ],
 )
-def test_map_openai_params_fits_the_client_thinking_budget_under_max_tokens_on_claude(
-    monkeypatch: pytest.MonkeyPatch, modify_params: bool, max_tokens: int, expected_thinking: object
+def test_transform_request_fits_the_client_thinking_budget_under_the_setting(
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_params: dict[str, object],
+    max_tokens: int,
+    expected_thinking: object,
 ) -> None:
-    monkeypatch.setattr(litellm, "modify_params", modify_params)
-
-    mapped: Final = DatabricksConfig().map_openai_params(
+    monkeypatch.setattr(litellm, "modify_params", True)
+    config: Final = DatabricksConfig()
+    optional_params: Final = config.map_openai_params(
         non_default_params={"thinking": {"type": "enabled", "budget_tokens": 8000}, "max_tokens": max_tokens},
         optional_params={},
         model="databricks-claude-opus-4-6",
         drop_params=False,
     )
 
-    assert mapped.get("thinking") == expected_thinking
-    assert mapped["max_tokens"] == max_tokens
+    body: Final = config.transform_request(
+        model="databricks-claude-opus-4-6",
+        messages=[{"role": "user", "content": "Hi"}],
+        optional_params=optional_params,
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert body.get("thinking") == expected_thinking
+    assert body["max_tokens"] == max_tokens
+    assert "fit_thinking_budget_to_max_tokens" not in body
 
 
 def _map_reasoning_effort(model: str, reasoning_effort: str):

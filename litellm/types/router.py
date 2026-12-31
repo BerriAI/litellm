@@ -736,6 +736,12 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
         default=None,
         description="Send the LiteLLM user id of the calling key as the `user` field on Fireworks AI chat, responses and messages requests.",
     )
+    fit_thinking_budget_to_max_tokens: bool | None = Field(
+        default=None,
+        description="This deployment's upstream enforces Anthropic's 1024 <= thinking.budget_tokens < max_tokens rule, "
+        "even with the interleaved-thinking beta. LiteLLM lowers a client's budget to max_tokens - 1, or drops "
+        "thinking when max_tokens is 1024 or less.",
+    )
     model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
     merge_reasoning_content_in_choices: bool | None = False
     thought_signature_in_tool_call_id: Annotated[

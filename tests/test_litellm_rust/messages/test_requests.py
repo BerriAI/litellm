@@ -198,21 +198,23 @@ async def test_modify_params_clamps_a_positional_max_tokens_like_its_keyword_twi
 
 
 @pytest.mark.parametrize(
-    ("modify_params", "expected_max_tokens", "expected_budget"),
+    ("fit_setting", "expected_max_tokens", "expected_thinking"),
     [
-        pytest.param(True, 4_096, 4_095, id="modify-params-fits-the-budget-under-the-clamped-max-tokens"),
-        pytest.param(False, 32_000, 8_000, id="without-modify-params-the-request-is-forwarded"),
+        pytest.param(
+            {"fit_thinking_budget_to_max_tokens": True}, 4_096, {"type": "enabled", "budget_tokens": 4_095}, id="on"
+        ),
+        pytest.param({}, 4_096, {"type": "enabled", "budget_tokens": 8_000}, id="off-even-under-modify-params"),
     ],
 )
 @pytest.mark.asyncio
-async def test_modify_params_fits_a_client_thinking_budget_under_the_clamped_max_tokens(
+async def test_the_fit_setting_fits_a_client_thinking_budget_under_the_clamped_max_tokens(
     server: RecordingServer,
     monkeypatch: pytest.MonkeyPatch,
-    modify_params: bool,
+    fit_setting: dict[str, object],
     expected_max_tokens: int,
-    expected_budget: int,
+    expected_thinking: dict[str, object],
 ) -> None:
-    monkeypatch.setattr(litellm, "modify_params", modify_params)
+    monkeypatch.setattr(litellm, "modify_params", True)
     monkeypatch.setitem(
         litellm.model_cost,
         CLAMP_MODEL,
@@ -226,11 +228,13 @@ async def test_modify_params_fits_a_client_thinking_budget_under_the_clamped_max
         thinking={"type": "enabled", "budget_tokens": 8_000},
         api_key="test-key",
         api_base=server.base_url,
+        **fit_setting,
     )
 
     body, _ = sent(server)
     assert body["max_tokens"] == expected_max_tokens
-    assert body["thinking"] == {"type": "enabled", "budget_tokens": expected_budget}
+    assert body["thinking"] == expected_thinking
+    assert "fit_thinking_budget_to_max_tokens" not in body
 
 
 @pytest.mark.asyncio

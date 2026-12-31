@@ -20642,6 +20642,61 @@ def test_router_anthropic_key_comes_from_model_list(
     assert route.calls[0].request.headers["x-api-key"] == "model-list-anthropic-key"
 
 
+@pytest.mark.parametrize(
+    ("deployment_setting", "expected_thinking"),
+    [
+        pytest.param({"fit_thinking_budget_to_max_tokens": True}, {"type": "enabled", "budget_tokens": 1499}, id="on"),
+        pytest.param({}, {"type": "enabled", "budget_tokens": 8000}, id="off"),
+    ],
+)
+def test_router_carries_a_deployment_thinking_budget_fit_into_its_calls(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    deployment_setting: dict[str, object],
+    expected_thinking: dict[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg-router",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-4-5-20251001",
+                "content": [{"type": "text", "text": "anthropic reply"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 2, "output_tokens": 2},
+            },
+        )
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "anthropic-model",
+                "litellm_params": {
+                    "model": "anthropic/claude-haiku-4-5-20251001",
+                    "api_key": "model-list-anthropic-key",
+                    **deployment_setting,
+                },
+            }
+        ],
+        num_retries=0,
+    )
+
+    router.completion(
+        model="anthropic-model",
+        messages=[{"role": "user", "content": "think"}],
+        thinking={"type": "enabled", "budget_tokens": 8000},
+        max_tokens=1500,
+    )
+
+    sent: Final = json.loads(route.calls[0].request.content)
+    assert sent["thinking"] == expected_thinking
+    assert "fit_thinking_budget_to_max_tokens" not in sent
+
+
 def test_router_does_not_cool_down_api_connection_errors() -> None:
     router: Final = Router()
 

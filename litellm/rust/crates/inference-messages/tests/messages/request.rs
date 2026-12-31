@@ -727,49 +727,32 @@ async fn additional_drop_params_thinking_leaves_the_edit_to_the_effort_translati
 }
 
 #[rstest]
-#[case::anthropic_lowers_the_budget("anthropic", true, 1500, json!({"type": "enabled", "budget_tokens": 1499}))]
-#[case::azure_ai_lowers_the_budget("azure_ai", true, 1500, json!({"type": "enabled", "budget_tokens": 1499}))]
-#[case::anthropic_keeps_thinking_at_the_min_budget(
-    "anthropic",
-    true,
-    1024,
-    json!({"type": "enabled", "budget_tokens": 8000})
-)]
-#[case::anthropic_keeps_thinking_below_the_min_budget(
-    "anthropic",
-    true,
-    1000,
-    json!({"type": "enabled", "budget_tokens": 8000})
-)]
-#[case::minimax_keeps_the_budget_above_max_tokens(
-    "minimax",
-    true,
-    1500,
-    json!({"type": "enabled", "budget_tokens": 8000})
-)]
-#[case::minimax_keeps_thinking_below_the_min_budget(
-    "minimax",
-    true,
-    1000,
-    json!({"type": "enabled", "budget_tokens": 8000})
-)]
-#[case::deepseek_keeps_thinking_below_the_min_budget(
-    "deepseek",
-    true,
-    1000,
-    json!({"type": "enabled", "budget_tokens": 8000})
-)]
-#[case::anthropic_without_modify_params_forwards_the_budget(
+#[case::lowers_the_budget("anthropic", true, 1500, json!({"type": "enabled", "budget_tokens": 1499}))]
+#[case::drops_thinking_below_the_min_budget("anthropic", true, 1000, Value::Null)]
+#[case::is_honored_on_any_provider("minimax", true, 1500, json!({"type": "enabled", "budget_tokens": 1499}))]
+#[case::left_off_forwards_the_budget(
     "anthropic",
     false,
     1500,
     json!({"type": "enabled", "budget_tokens": 8000})
 )]
+#[case::left_off_forwards_thinking_below_the_min_budget(
+    "anthropic",
+    false,
+    1000,
+    json!({"type": "enabled", "budget_tokens": 8000})
+)]
+#[case::left_off_forwards_a_non_claude_budget(
+    "minimax",
+    false,
+    1500,
+    json!({"type": "enabled", "budget_tokens": 8000})
+)]
 #[tokio::test]
-async fn modify_params_fits_the_client_thinking_budget_only_for_a_claude_host(
+async fn the_fit_setting_fits_the_client_thinking_budget_under_max_tokens(
     call: MessagesCall,
     #[case] provider: &str,
-    #[case] modify_params: bool,
+    #[case] fit_thinking_budget_to_max_tokens: bool,
     #[case] max_tokens: u64,
     #[case] expected_thinking: Value,
 ) {
@@ -781,7 +764,7 @@ async fn modify_params_fits_the_client_thinking_budget_only_for_a_claude_host(
         api_base: Some(upstream.uri()),
         shaping: MessagesShaping {
             settings: MessagesSettings {
-                modify_params,
+                fit_thinking_budget_to_max_tokens,
                 ..MessagesSettings::default()
             },
             ..MessagesShaping::default()

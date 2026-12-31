@@ -339,10 +339,6 @@ impl MessagesAuth for BedrockInvokeMessagesConfig {
 }
 
 impl MessagesDialect for BedrockInvokeMessagesConfig {
-    fn enforces_anthropic_thinking_budget(&self) -> bool {
-        true
-    }
-
     fn without_dropped_thinking(
         &self,
         request: MessagesRequest,

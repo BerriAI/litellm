@@ -198,8 +198,8 @@ pub struct ThinkingContext {
     /// a model that always thinks.
     pub warns_dropped_disabled_thinking: bool,
     pub keeps_clear_thinking_edits: bool,
-    /// `litellm.modify_params` on a provider that enforces Anthropic's thinking budget range, which
-    /// fits a client's thinking budget under `max_tokens`.
+    /// The deployment's `fit_thinking_budget_to_max_tokens`: its upstream refuses a thinking budget
+    /// outside `1024 <= budget_tokens < max_tokens`.
     pub fits_client_thinking_budget: bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

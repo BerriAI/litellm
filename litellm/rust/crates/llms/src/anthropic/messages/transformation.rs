@@ -142,10 +142,6 @@ impl MessagesAuth for AnthropicMessagesConfig {
 }
 
 impl MessagesDialect for AnthropicMessagesConfig {
-    fn enforces_anthropic_thinking_budget(&self) -> bool {
-        true
-    }
-
     fn without_dropped_thinking(
         &self,
         request: MessagesRequest,

@@ -20,7 +20,12 @@ from litellm.anthropic_beta_headers_manager import (
     is_beta_header_supported_by_bundled_config,
 )
 from litellm.exceptions import AuthenticationError, UnsupportedParamsError
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params, keyword_arguments
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    drops_unsupported_params,
+    keyword_arguments,
+    lax_bool,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.reasoning_effort_utils import OPAQUE_VALUE, warn_non_string_reasoning_effort
 from litellm.litellm_core_utils.url_utils import ensure_api_route
@@ -39,7 +44,7 @@ from litellm.types.llms.anthropic import (
     ANTHROPIC_ADVISOR_TOOL_TYPE,
     ANTHROPIC_BETA_HEADER_VALUES,
     ANTHROPIC_MID_CONVERSATION_TOOL_CHANGES_BETA_HEADER,
-    CLAUDE_ONLY_ANTHROPIC_FORMAT_PROVIDERS,
+    FIT_THINKING_BUDGET_TO_MAX_TOKENS,
     AnthropicMessagesRequest,
 )
 from litellm.types.llms.anthropic_messages.anthropic_response import (
@@ -800,11 +805,13 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         model: str,
         optional_params: dict[str, object],  # mutable-ok: edits optional params in place
         max_tokens: object,
+        litellm_params: GenericLiteLLMParams,
     ) -> None:
-        if self._resolved_provider not in CLAUDE_ONLY_ANTHROPIC_FORMAT_PROVIDERS:
+        if lax_bool(litellm_params.get(FIT_THINKING_BUDGET_TO_MAX_TOKENS)) is not True:
             return
         from litellm.llms.anthropic.chat.transformation import (
             AnthropicConfig,
+            ClientThinkingDropped,
             ClientThinkingKept,
             ClientThinkingLowered,
         )
@@ -817,6 +824,8 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         match fit:
             case ClientThinkingLowered(thinking=lowered):
                 optional_params["thinking"] = dict(lowered)  # rebind-ok: edits the request params in place
+            case ClientThinkingDropped(max_tokens=limit):
+                self._drop_thinking(optional_params, model, self._resolved_provider, limit)
             case ClientThinkingKept():
                 pass
 
@@ -954,6 +963,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             model=model,
             optional_params=anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
             max_tokens=max_tokens,  # pyright: ignore[reportUnknownArgumentType]  # max_tokens is popped from the bare request dict
+            litellm_params=litellm_params,
         )
         always_on_thinking_dropped: Final = (
             "thinking_always_on" in self._deployment_thinking_capabilities

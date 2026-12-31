@@ -808,10 +808,6 @@ impl MessagesAuth for BedrockMantleMessagesConfig {
 }
 
 impl MessagesDialect for BedrockMantleMessagesConfig {
-    fn enforces_anthropic_thinking_budget(&self) -> bool {
-        true
-    }
-
     fn without_dropped_thinking(
         &self,
         request: MessagesRequest,
