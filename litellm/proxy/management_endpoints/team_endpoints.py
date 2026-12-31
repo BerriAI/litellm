@@ -7568,7 +7568,7 @@ async def append_team_models(
         own_team_model_aliases(
             data.team_id,
             team_row_model_aliases(
-                await _team_db(prisma_client).find_unique(
+                await TeamRepository(prisma_client, use_writer=True).table.find_unique(
                     where={"team_id": data.team_id}, include={"litellm_model_table": True}
                 )
             ),

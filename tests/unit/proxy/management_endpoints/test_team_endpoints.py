@@ -21710,7 +21710,7 @@ async def test_a_team_model_add_passes_the_names_the_teams_alias_row_maps_to_its
     )
     prisma_client: Final = MagicMock()
     prisma_client.db.execute_raw = AsyncMock(return_value=1)
-    prisma_client.db.litellm_teamtable.find_unique = AsyncMock(return_value=team_row)
+    prisma_client.writer_db.litellm_teamtable.find_unique = AsyncMock(return_value=team_row)
     prisma_client.db.litellm_teamtable.update = AsyncMock(return_value=None)
 
     with pytest.raises(HTTPException):
