@@ -3431,9 +3431,10 @@ def test_a_router_deployment_registers_a_datetime_in_its_model_info(monkeypatch:
     del router
 
 
-
 def _cost_map_output_rate(azure_ai_model: str) -> float | None:
-    row: Final = litellm.model_cost.get(azure_ai_model) or litellm.model_cost.get(azure_ai_model.removeprefix("azure_ai/"))
+    row: Final = litellm.model_cost.get(azure_ai_model) or litellm.model_cost.get(
+        azure_ai_model.removeprefix("azure_ai/")
+    )
     return row.get("output_cost_per_token") if isinstance(row, dict) else None
 
 

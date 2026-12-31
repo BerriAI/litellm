@@ -764,7 +764,6 @@ def test_get_model_info_returns_every_capability_key_the_cost_map_sets(monkeypat
     assert dropped == {}, f"get_model_info drops or changes these cost-map keys (model, cost map, returned): {dropped}"
 
 
-
 _GLOBAL_AZURE_OPENAI_BASE: Final = "https://qa-resource.openai.azure.com"
 
 
@@ -797,7 +796,6 @@ def test_an_azure_row_named_with_its_provider_answers_with_itself(
     assert {key: got for key, got in answered.items() if got != key} == {}
 
 
-
 @pytest.mark.parametrize(
     "azure_ai_api_base",
     [pytest.param(None, id="no-global-base"), pytest.param(_GLOBAL_AZURE_OPENAI_BASE, id="global-azure-openai-base")],
@@ -821,6 +819,7 @@ def test_a_bare_row_named_with_its_provider_prefix_is_found(
 
     assert prefixed_names
     assert missed == ()
+
 
 def test_an_azure_ai_name_for_an_openai_model_answers_the_same_beside_a_global_azure_openai_base(
     monkeypatch: pytest.MonkeyPatch,
