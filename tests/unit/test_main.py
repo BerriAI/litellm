@@ -13263,6 +13263,53 @@ def test_moderation_posts_input_to_custom_base_and_parses_results():
     ) == (0.91, 0.02)
 
 
+@pytest.mark.parametrize("is_async", (False, True), ids=("sync", "async"))
+@pytest.mark.parametrize(
+    ("timeout_kwarg", "expected_timeout"),
+    (({"timeout": 0.5}, 0.5), ({"request_timeout": "2"}, 2.0)),
+    ids=("timeout", "request-timeout-string"),
+)
+def test_moderation_honors_configured_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    is_async: bool,
+    timeout_kwarg: dict[str, object],
+    expected_timeout: float,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://moderation-timeout.unit-test/v1/moderations").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "modr-timeout-test",
+                "model": "omni-moderation-latest",
+                "results": [
+                    {
+                        "flagged": False,
+                        "categories": {"violence": False},
+                        "category_scores": {"violence": 0.01},
+                    }
+                ],
+            },
+        )
+    )
+    call_kwargs: Final = {
+        "input": "hello",
+        "model": "omni-moderation-latest",
+        "api_key": "sk-moderation-test",
+        "api_base": "https://moderation-timeout.unit-test/v1",
+        **timeout_kwarg,
+    }
+
+    if is_async:
+        asyncio.run(litellm.amoderation(**call_kwargs))
+    else:
+        litellm.moderation(**call_kwargs)
+
+    assert route.call_count == 1
+    assert route.calls.last.request.extensions["timeout"]["read"] == expected_timeout
+
+
 @respx.mock
 def test_mistral_tool_use_round_trip():
     first_response: Final = {

@@ -8088,6 +8088,15 @@ def adapter_completion(*, adapter_id: str, **kwargs: object) -> BaseModel | Adap
 ##### Moderation #######################
 
 
+def _moderation_timeout(timeout: object, request_timeout: object) -> float | httpx.Timeout | None:
+    explicit: Final = next((value for value in (timeout, request_timeout) if value is not None), None)
+    if explicit is None:
+        explicit = get_configured_request_timeout()
+    if explicit is None:
+        return None
+    return CompletionTimeout.as_limit(explicit)
+
+
 def moderation(
     input: str,
     model: str | None = None,
@@ -8095,6 +8104,7 @@ def moderation(
     custom_llm_provider: str | None = None,
     **kwargs,
 ) -> OpenAIModerationResponse:
+    timeout: Final = _moderation_timeout(kwargs.get("timeout"), kwargs.get("request_timeout"))
     api_base: Final = _text_or_none(kwargs.get("api_base", None))
     caller_client: Final = kwargs.get("client", None)
     key_provider, dynamic_api_key = (
@@ -8113,13 +8123,16 @@ def moderation(
     openai_client: Final = caller_client or build_openai_client(
         api_key=static_api_key,
         api_base=api_base,
+        **({"timeout": timeout} if timeout is not None else {}),
         litellm_params=kwargs,
     )
 
+    create_kwargs: Final[dict[str, object]] = {"input": input}
     if model is not None:
-        response = openai_client.moderations.create(input=input, model=model)
-    else:
-        response = openai_client.moderations.create(input=input)
+        create_kwargs["model"] = model
+    if timeout is not None:
+        create_kwargs["timeout"] = timeout
+    response = openai_client.moderations.create(**create_kwargs)
 
     response_dict: Final[dict] = response.model_dump()
     return litellm.utils.LiteLLMResponseObjectHandler.convert_to_moderation_response(
@@ -8171,6 +8184,7 @@ async def amoderation(
     from openai import AsyncOpenAI
 
     optional_params: Final = GenericLiteLLMParams.model_validate(kwargs)
+    timeout: Final = _moderation_timeout(optional_params.timeout, kwargs.get("request_timeout"))
     litellm_logging_obj: Final[LiteLLMLoggingObj | None] = kwargs.get("litellm_logging_obj", None)
     (model, custom_llm_provider, _dynamic_api_key, _dynamic_api_base) = _moderation_provider_route(
         model, custom_llm_provider, optional_params
@@ -8198,6 +8212,7 @@ async def amoderation(
             is_async=True,
             api_key=static_api_key,
             api_base=optional_params.api_base or _dynamic_api_base,
+            **({"timeout": timeout} if timeout is not None else {}),
             litellm_params=optional_params.model_dump(exclude_none=True),
         )
     else:
@@ -8225,10 +8240,12 @@ async def amoderation(
             },
         )
 
+    create_kwargs: Final[dict[str, object]] = {"input": input}
     if model is not None:
-        response = await _openai_client.moderations.create(input=input, model=model)
-    else:
-        response = await _openai_client.moderations.create(input=input)
+        create_kwargs["model"] = model
+    if timeout is not None:
+        create_kwargs["timeout"] = timeout
+    response = await _openai_client.moderations.create(**create_kwargs)
     response_dict: Final[dict] = response.model_dump()
     return litellm.utils.LiteLLMResponseObjectHandler.convert_to_moderation_response(
         response_object=response_dict,
