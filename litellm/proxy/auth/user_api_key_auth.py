@@ -525,10 +525,8 @@ async def body_check_served_models(
     router_settings: Final[Mapping[str, object]] = settings if isinstance(settings, Mapping) else MappingProxyType({})
     general_settings: Final = proxy.general_settings_view()
     cli_model: Final = proxy.user_model_view()
-    request_model: Final = request_data.get("model")
-    batch: Final = batch_members((request_model,), runs_as_batch) if isinstance(request_model, str) else ()
     selected: Final = (
-        request_model,
+        request_data.get("model"),
         cli_model,
         general_settings.get("completion_model")
         if dispatch is None or dispatch.kind in _COMPLETION_MODEL_KINDS
@@ -543,7 +541,9 @@ async def body_check_served_models(
     served_by_handler: Final = _handler_served_models(dispatch, general_settings, cli_model, valid_token, group_alias)
     models: Final = tuple(dict.fromkeys((*served, *served_by_handler)))
     alias_of: Final = router_alias_of(llm_router)
-    members: Final = tuple(dict.fromkeys(member for member in batch if member and member != request_model))
+    members: Final = tuple(
+        dict.fromkeys(member for member in batch_members(models, runs_as_batch) if member and member not in models)
+    )
     key_fallbacks: Final = itertools.chain.from_iterable(
         router_settings_fallback_model_names(router_settings, names, request_data, alias_of)
         for names in ((*selected_names, *models), *((member,) for member in members))

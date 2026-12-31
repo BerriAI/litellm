@@ -3687,6 +3687,15 @@ async def test_deferred_body_check_uses_only_the_authenticated_teams_deployments
         ({}, "unserved-group", {}, False),
         ({"router_settings": {"fallbacks": [{"no-aws": ["pinned-bedrock"]}]}}, "no-aws-backup,no-aws", {}, False),
         ({"aliases": {"no-aws": "pinned-bedrock"}}, "no-aws-backup,no-aws", {}, True),
+        (
+            {
+                "aliases": {"key-alias": "no-aws-backup,no-aws"},
+                "router_settings": {"fallbacks": [{"no-aws": ["pinned-bedrock"]}]},
+            },
+            "key-alias",
+            {},
+            False,
+        ),
     ],
     ids=[
         "plain_group",
@@ -3701,6 +3710,7 @@ async def test_deferred_body_check_uses_only_the_authenticated_teams_deployments
         "unserved_model",
         "comma_batch_member_s_router_settings_fallback_to_bedrock",
         "key_alias_never_renames_a_comma_batch_member",
+        "key_alias_to_a_comma_batch_whose_member_falls_back_to_bedrock",
     ],
 )
 async def test_body_aws_fields_are_checked_against_every_model_the_key_can_be_served_by(
@@ -14223,6 +14233,15 @@ async def test_only_a_proxy_admin_may_name_a_stored_credential_in_a_request_body
             None,
             True,
         ),
+        (
+            {
+                "aliases": {"no-vertex,no-vertex-backup": "no-vertex-backup"},
+                "router_settings": {"fallbacks": [{"no-vertex": ["pinned-vertex"]}]},
+            },
+            "no-vertex,no-vertex-backup",
+            None,
+            True,
+        ),
     ],
     ids=[
         "plain_group",
@@ -14238,6 +14257,7 @@ async def test_only_a_proxy_admin_may_name_a_stored_credential_in_a_request_body
         "comma_batch_member_s_router_settings_fallback_to_pinned_vertex",
         "router_settings_alias_never_renames_a_comma_batch_member",
         "comma_batch_with_router_settings_fallback_to_plain_group",
+        "key_alias_from_a_comma_name_to_one_group_runs_no_batch",
     ],
 )
 async def test_body_vertex_fields_are_checked_against_every_model_the_key_can_be_served_by(
