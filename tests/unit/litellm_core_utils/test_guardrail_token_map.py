@@ -19,6 +19,8 @@ from litellm.litellm_core_utils.guardrail_token_map import (
     restored_text,
     token_map_of,
     token_maps_of,
+    with_placeholders_renamed,
+    with_token_maps_held_aside,
 )
 
 EMAIL: Final = "jane.doe@example.com"
@@ -458,3 +460,29 @@ def test_tool_calls_that_keep_their_placeholders_are_refused_only_while_there_is
     with pytest.raises(RefusedTokenMap, match="custom tools"):
         refuse_hidden_tool_calls(request, **offered)
     refuse_hidden_tool_calls(request, tools=[FUNCTION_TOOL], functions=None, function_call=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("placeholder", "renamed"),
+    [("[EMAIL_1]", "[EMAIL_2]"), ("<EMAIL>", "<EMAIL_2>"), ("EMAIL", "EMAIL_2")],
+)
+async def test_an_answer_held_aside_takes_a_fresh_placeholder_for_a_different_value_and_keeps_one_for_the_same(
+    placeholder: str, renamed: str
+) -> None:
+    maps: Final = GuardrailTokenMaps()
+    maps.open_slot("pii")
+    maps.keep("pii", {placeholder: "jane@example.com"})
+
+    async def answer_in_the_reasoning() -> None:
+        maps.keep("pii", {placeholder: "john@example.com", "[PHONE_1]": "555-0100"})
+
+    _, ((name, answer),) = await with_token_maps_held_aside(answer_in_the_reasoning())
+    renames: Final = maps.adopt(name, answer)
+    again: Final = maps.adopt(name, {placeholder: "jane@example.com"})
+
+    assert (renames, again) == ({placeholder: renamed}, {})
+    assert with_placeholders_renamed(f"Mail {placeholder} or call [PHONE_1].", answer, renames) == (
+        f"Mail {renamed} or call [PHONE_1]."
+    )
+    assert restored_text(f"{placeholder} and {renamed}", maps.restoring).text == "jane@example.com and john@example.com"

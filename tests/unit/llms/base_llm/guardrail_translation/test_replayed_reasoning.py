@@ -3856,6 +3856,92 @@ async def test_a_guardrails_replayed_reasoning_scan_emits_one_span_that_errors_o
     ] == spans
 
 
+USER_EMAIL: Final = "jane.doe@example.com"
+REASONING_EMAIL: Final = "john.roe@example.com"
+EMAIL_PATTERN: Final = re.compile(r"[\w.]+@example\.com")
+PLACEHOLDER_PATTERN: Final = re.compile(r"\[EMAIL_\d+\]")
+
+
+def _per_call_pii_guardrail(slow_on: str) -> CustomGuardrail:
+    from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api import GenericGuardrailAPI
+
+    async def answer(request: httpx.Request) -> httpx.Response:
+        texts: Final[list[str]] = json.loads(request.content)["texts"]
+        if any(slow_on in text for text in texts):
+            await asyncio.sleep(0.05)
+        found: Final = tuple(dict.fromkeys(chain.from_iterable(map(EMAIL_PATTERN.findall, texts))))
+        named: Final = {email: f"[EMAIL_{number}]" for number, email in enumerate(found, start=1)}
+        return httpx.Response(
+            200,
+            json={
+                "action": "GUARDRAIL_INTERVENED",
+                "texts": [EMAIL_PATTERN.sub(lambda match: named[match.group()], text) for text in texts],
+                "token_map": {placeholder: email for email, placeholder in named.items()},
+            },
+            request=request,
+        )
+
+    return GenericGuardrailAPI(
+        api_base="https://pii.guardrail.internal",
+        guardrail_name="pii",
+        event_hook="pre_call",
+        default_on=True,
+        supports_token_map=True,
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(answer)),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "slow_on", [USER_EMAIL, REASONING_EMAIL], ids=["the-reasoning-answers-first", "the-main-call-answers-first"]
+)
+@pytest.mark.parametrize(
+    ("model_group", "fallbacks"),
+    [
+        pytest.param("deepseek", [], id="deepseek"),
+        pytest.param("kimi-anthropic", [], id="kimi"),
+        pytest.param("claude", [{"claude": ["kimi-anthropic"]}], id="claude-with-a-kimi-fallback"),
+    ],
+)
+async def test_a_token_map_guardrail_masks_and_restores_pii_in_the_turn_and_in_the_replayed_reasoning(
+    slow_on: str, model_group: str, fallbacks: list[dict[str, list[str]]]
+) -> None:
+    from litellm.litellm_core_utils.guardrail_token_map import restored_text, token_maps_of
+
+    log: Final = LiteLLMLoggingObj(
+        model=model_group,
+        messages=[],
+        stream=False,
+        call_type="acompletion",
+        litellm_call_id="call-1",
+        function_id="function-1",
+        start_time=None,
+    )
+    token_maps_of(log).open_slot("pii")
+    data: Final = {
+        "model": model_group,
+        "messages": [
+            {"role": "user", "content": f"My email is {USER_EMAIL}."},
+            _turn(reasoning_content=f"Write to {REASONING_EMAIL}."),
+            {"role": "user", "content": "Go on."},
+        ],
+        "litellm_logging_obj": log,
+    }
+
+    await _chat_handler(_router(fallbacks=fallbacks)).process_input_messages(
+        data=data, guardrail_to_apply=_per_call_pii_guardrail(slow_on), litellm_logging_obj=log
+    )
+
+    restoring: Final = token_maps_of(log).restoring
+    sent: Final = (data["messages"][0]["content"], data["messages"][1]["reasoning_content"])
+    assert [restored_text(text, restoring).text for text in sent] == [
+        f"My email is {USER_EMAIL}.",
+        f"Write to {REASONING_EMAIL}.",
+    ]
+    assert not any(EMAIL_PATTERN.search(text) for text in sent)
+    assert len({*PLACEHOLDER_PATTERN.findall(sent[0]), *PLACEHOLDER_PATTERN.findall(sent[1])}) == 2
+
+
 class PausingDuringCallGuardrail(CustomGuardrail):
     def __init__(self) -> None:
         super().__init__(guardrail_name="pausing", event_hook=GuardrailEventHooks.during_call)

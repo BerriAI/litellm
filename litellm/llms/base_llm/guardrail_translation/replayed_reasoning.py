@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from functools import lru_cache, reduce
@@ -46,6 +46,14 @@ from litellm.litellm_core_utils.core_helpers import (
     get_or_create_metadata_bucket,  # pyright: ignore[reportUnknownVariableType]  # it returns the untyped metadata dict
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+from litellm.litellm_core_utils.guardrail_token_map import (
+    GuardrailTokenMaps,
+    RefusedTokenMap,
+    StagedTokenMap,
+    token_maps_of,
+    with_placeholders_renamed,
+    with_token_maps_held_aside,
+)
 from litellm.litellm_core_utils.network_fetch_guard import NetworkFetchRefused, without_network_fetches
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import strip_encrypted_reasoning_from_messages
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
@@ -1447,13 +1455,19 @@ def _reasoning_request(
     return {**request_data, **{key: list(rows) for key in _REASONING_ROW_KEYS if key in request_data}}
 
 
+@dataclass(frozen=True, slots=True)
+class _Answer:
+    rewrites: tuple[str, ...]
+    token_maps: tuple[StagedTokenMap, ...] = ()
+
+
 async def _guardrailed(
     guardrail: "CustomGuardrail",
     texts: Sequence[ReplayedReasoningText],
     request_data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
     logging_obj: "LiteLLMLoggingObj | None",
     model: object,
-) -> tuple[str, ...]:
+) -> _Answer:
     guardrail_scope.set(REPLAYED_REASONING_SCOPE)
     assistant_turns: Final[list[AllMessageValues]] = [  # mutable-ok: guardrail inputs take a list
         ChatCompletionAssistantMessage(role="assistant", content=item.text) for item in texts
@@ -1461,16 +1475,18 @@ async def _guardrailed(
     inputs: Final = GenericGuardrailAPIInputs(texts=[item.text for item in texts], structured_messages=assistant_turns)
     reasoning_request: Final = _reasoning_request(request_data, assistant_turns)
     handed_over: Final = MappingProxyType(dict(reasoning_request))
-    guardrailed: Final = await guardrail.apply_guardrail(
-        inputs={**inputs, "model": model} if isinstance(model, str) and model else inputs,
-        request_data=reasoning_request,
-        input_type="request",
-        logging_obj=logging_obj,
+    guardrailed, token_maps = await with_token_maps_held_aside(
+        guardrail.apply_guardrail(
+            inputs={**inputs, "model": model} if isinstance(model, str) and model else inputs,
+            request_data=reasoning_request,
+            input_type="request",
+            logging_obj=logging_obj,
+        )
     )
     for key, value in reasoning_request.items():
         if key not in _REASONING_ROW_KEYS and value is not handed_over.get(key, _REMOVED):
             _keep_field(request_data, key, value)
-    return _rewrites(tuple(item.text for item in texts), guardrailed, assistant_turns)
+    return _Answer(_rewrites(tuple(item.text for item in texts), guardrailed, assistant_turns), token_maps)
 
 
 _KeptField: TypeAlias = tuple[dict[str, object], str, object]
@@ -1515,11 +1531,54 @@ def _rewrites(
 
 
 @dataclass(frozen=True, slots=True)
+class _HeldTokenMaps:
+    """The token_map answers of one reasoning call, held aside until the main call's are kept, and the rewrites, by
+    position, that call wrote their placeholders into."""
+
+    positions: range
+    token_maps: tuple[StagedTokenMap, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class _ScanOutcome:
     rewrites: tuple[str, ...]
     blocked: tuple[ReplayedReasoningText, ...] = ()
     block_error: Exception | None = None
     unapplied: frozenset[int] = frozenset()
+    token_maps: tuple[_HeldTokenMaps, ...] = ()
+
+
+def _held_token_maps(answer: _Answer, start: int) -> tuple[_HeldTokenMaps, ...]:
+    if not answer.token_maps:
+        return ()
+    return (_HeldTokenMaps(range(start, start + len(answer.rewrites)), answer.token_maps),)
+
+
+def _with_renames(
+    rewrites: tuple[str, ...], held: _HeldTokenMaps, renames: Mapping[str, str], placeholders: Iterable[str]
+) -> tuple[str, ...]:
+    return tuple(
+        with_placeholders_renamed(rewrite, placeholders, renames) if index in held.positions else rewrite
+        for index, rewrite in enumerate(rewrites)
+    )
+
+
+def _adopted(rewrites: tuple[str, ...], held: _HeldTokenMaps, token_maps: GuardrailTokenMaps) -> tuple[str, ...]:
+    def adopt(so_far: tuple[str, ...], answer: StagedTokenMap) -> tuple[str, ...]:
+        guardrail_name, values = answer
+        renames: Final = token_maps.adopt(guardrail_name, values)
+        if isinstance(renames, str):
+            raise RefusedTokenMap(guardrail_name=guardrail_name, message=renames)
+        return _with_renames(so_far, held, renames, values)
+
+    return reduce(adopt, held.token_maps, rewrites)
+
+
+def _rewrites_adopting_token_maps(outcome: _ScanOutcome, logging_obj: object) -> tuple[str, ...]:
+    if not outcome.token_maps:
+        return outcome.rewrites
+    token_maps: Final = token_maps_of(logging_obj)
+    return reduce(lambda rewrites, held: _adopted(rewrites, held, token_maps), outcome.token_maps, outcome.rewrites)
 
 
 async def _scanned_alone(
@@ -1528,12 +1587,11 @@ async def _scanned_alone(
     request_data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
     logging_obj: "LiteLLMLoggingObj | None",
     model: object,
-) -> str | Exception:
+) -> _Answer | Exception:
     try:
-        (rewrite,) = await _guardrailed(guardrail, (item,), request_data, logging_obj, model)
+        return await _guardrailed(guardrail, (item,), request_data, logging_obj, model)
     except Exception as error:  # noqa: BLE001  # reasoning only a fallback reads fails only the attempts that send it
         return error
-    return rewrite
 
 
 def _reasoning_entries_since(
@@ -1557,31 +1615,45 @@ async def _scanned(
 ) -> _ScanOutcome:
     logged_before: Final = guardrail_log_entries(request_data)
     try:
-        return _ScanOutcome(
-            await _guardrailed(guardrail, (*reasoning.sent, *reasoning.fallback_only), request_data, logging_obj, model)
+        whole: Final = await _guardrailed(
+            guardrail, (*reasoning.sent, *reasoning.fallback_only), request_data, logging_obj, model
         )
+        return _ScanOutcome(whole.rewrites, token_maps=_held_token_maps(whole, 0))
     except Exception:
         if not reasoning.fallback_only:
             raise
     before_sent: Final = guardrail_log_entries(request_data)
     sent: Final = (
-        await _guardrailed(guardrail, reasoning.sent, request_data, logging_obj, model) if reasoning.sent else ()
+        await _guardrailed(guardrail, reasoning.sent, request_data, logging_obj, model)
+        if reasoning.sent
+        else _Answer(())
     )
     applied: Final = _reasoning_entries_since(request_data, before_sent, guardrail)
     alone: Final = await _all_of(
         tuple(_scanned_alone(guardrail, item, request_data, logging_obj, model) for item in reasoning.fallback_only)
     )
+    first_alone: Final = len(sent.rewrites)
     return _ScanOutcome(
         (
-            *sent,
+            *sent.rewrites,
             *(
-                text if isinstance(text, str) else item.text
-                for item, text in zip(reasoning.fallback_only, alone, strict=True)
+                answer.rewrites[0] if isinstance(answer, _Answer) else item.text
+                for item, answer in zip(reasoning.fallback_only, alone, strict=True)
             ),
         ),
-        tuple(item for item, text in zip(reasoning.fallback_only, alone, strict=True) if isinstance(text, Exception)),
-        next((text for text in alone if isinstance(text, Exception)), None),
+        tuple(
+            item for item, answer in zip(reasoning.fallback_only, alone, strict=True) if isinstance(answer, Exception)
+        ),
+        next((answer for answer in alone if isinstance(answer, Exception)), None),
         _reasoning_entries_since(request_data, logged_before, guardrail) - applied,
+        (
+            *_held_token_maps(sent, 0),
+            *chain.from_iterable(
+                _held_token_maps(answer, first_alone + index)
+                for index, answer in enumerate(alone)
+                if isinstance(answer, _Answer)
+            ),
+        ),
     )
 
 
@@ -1614,6 +1686,7 @@ class ReasoningScan:
     guardrail_name: str | None = None
     reasoning: ProbedReasoning = ProbedReasoning()
     shared_metadata: dict[str, object] | None = None  # mutable-ok: both runs of the guardrail write their state here
+    logging_obj: object = None
 
     async def alongside(self, main_call: Awaitable[_MainResult]) -> _MainResult:
         try:
@@ -1637,7 +1710,7 @@ class ReasoningScan:
         finally:
             self._drop_unused_metadata()
         fold_replayed_reasoning_scans(self.request_data, self.logged_before, self.guardrail_name, outcome.unapplied)
-        _write_back(messages, self.texts, outcome.rewrites, guardrail)
+        _write_back(messages, self.texts, _rewrites_adopting_token_maps(outcome, self.logging_obj), guardrail)
         if outcome.block_error is None:
             return
         blocked: Final = frozenset(outcome.blocked)
@@ -1950,7 +2023,9 @@ def start_reasoning_scan(
     shared_metadata: Final = _shared_metadata(request_data)
     task: Final = _started_alongside(_scanned(guardrail, reasoning, request_data, logging_obj, model))
     task.add_done_callback(_retrieve_exception)
-    return ReasoningScan(texts, task, request_data, logged_before, guardrail.guardrail_name, reasoning, shared_metadata)
+    return ReasoningScan(
+        texts, task, request_data, logged_before, guardrail.guardrail_name, reasoning, shared_metadata, logging_obj
+    )
 
 
 def _shared_metadata(
