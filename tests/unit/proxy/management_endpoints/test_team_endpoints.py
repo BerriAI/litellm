@@ -21696,3 +21696,30 @@ async def test_update_team_records_a_proxy_admins_new_wildcard_grant_in_the_team
 
     written: Final = mock_db_client.db.litellm_teamtable.update.call_args.kwargs["data"]["metadata"]
     assert written == expected_metadata
+
+
+@pytest.mark.asyncio
+async def test_a_team_model_add_passes_the_names_the_teams_alias_row_maps_to_its_own_team_models() -> None:
+    from litellm.proxy._types import TeamModelAddRequest
+    from litellm.proxy.management_endpoints.team_endpoints import AddedByTeamModel, append_team_models
+
+    team_row: Final = SimpleNamespace(
+        litellm_model_table=SimpleNamespace(
+            model_aliases=json.dumps({"admin-*": "model_name_team-x_legacy", "gpt-alias": "gpt-x"})
+        )
+    )
+    prisma_client: Final = MagicMock()
+    prisma_client.db.execute_raw = AsyncMock(return_value=1)
+    prisma_client.db.litellm_teamtable.find_unique = AsyncMock(return_value=team_row)
+    prisma_client.db.litellm_teamtable.update = AsyncMock(return_value=None)
+
+    with pytest.raises(HTTPException):
+        await append_team_models(
+            data=TeamModelAddRequest(team_id="team-x", models=["admin-*"]),
+            prisma_client=prisma_client,
+            user_api_key_cache=MagicMock(),
+            proxy_logging_obj=MagicMock(),
+            added_by_team_model=AddedByTeamModel(team_model_ids=("new-row",)),
+        )
+
+    assert prisma_client.db.execute_raw.call_args.args[5] == ["admin-*"]

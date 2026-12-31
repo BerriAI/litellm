@@ -6217,7 +6217,7 @@ async def can_team_access_model(
             team_object.metadata,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # untyped team metadata, validated in team_model_wildcards
             team_object.models,
             llm_router,
-            {**_team_object_model_aliases(team_object), **(team_model_aliases or {})},
+            {**team_row_model_aliases(team_object), **(team_model_aliases or {})},
             stored_team_model_wildcards,
         )
         if team_object
@@ -6261,9 +6261,17 @@ async def can_team_access_model(
 _RECORDED_TEAM_MODEL_WILDCARDS: Final = TypeAdapter(tuple[str, ...])
 
 
-def _team_object_model_aliases(team_object: LiteLLM_TeamTable) -> Mapping[str, object]:
-    aliases: Final = attribute_or_none(attribute_or_none(team_object, "litellm_model_table"), "model_aliases")
+def team_row_model_aliases(team_row: object) -> Mapping[str, object]:
+    aliases: Final = attribute_or_none(attribute_or_none(team_row, "litellm_model_table"), "model_aliases")
     return as_str_mapping(_safe_json_loads_obj(aliases) if isinstance(aliases, str) else aliases) or {}
+
+
+def own_team_model_aliases(team_id: str, team_model_aliases: Mapping[str, object] | None) -> frozenset[str]:
+    return frozenset(
+        alias
+        for alias, target in (team_model_aliases or {}).items()
+        if isinstance(target, str) and target.startswith(f"model_name_{team_id}_")
+    )
 
 
 def _stored_team_model_wildcard(row: object) -> tuple[str, str] | None:
@@ -6318,11 +6326,7 @@ def team_model_wildcards(
         stored_team_model_wildcards if stored_team_model_wildcards is not None else _proxy_stored_team_model_wildcards()
     ).get(team_id, frozenset[str]())
     loaded_team_names: Final = llm_router.registry().index("team_model") if llm_router is not None else {}
-    legacy_team_aliases: Final = frozenset(
-        alias
-        for alias, target in (team_model_aliases or {}).items()
-        if isinstance(target, str) and target.startswith(f"model_name_{team_id}_")
-    )
+    legacy_team_aliases: Final = own_team_model_aliases(team_id, team_model_aliases)
     current_team_model_names: Final = frozenset(
         w for w in wildcards if w in stored_names or (team_id, w) in loaded_team_names or w in legacy_team_aliases
     )

@@ -128,8 +128,10 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     get_team_object,
     get_user_object,
     invalidate_team_member_spend_state,
+    own_team_model_aliases,
     resolve_effective_team_member_budget,
     team_max_budget_alert_emails_error,
+    team_row_model_aliases,
 )
 from litellm.proxy.auth.auth_utils import (
     enforce_batch_limits_are_admin_only,
@@ -7562,6 +7564,18 @@ async def append_team_models(
     added_by_team_models: Final = _recorded_team_model_wildcards(TEAM_MODEL_WILDCARDS_METADATA_KEY)
     proxy_admin_wildcards: Final = _recorded_team_model_wildcards(PROXY_ADMIN_WILDCARDS_METADATA_KEY)
     wildcards_added: Final = "SELECT added FROM unnest($1::text[]) AS added WHERE strpos(added, '*') > 0"
+    alias_backed_names: Final = (
+        own_team_model_aliases(
+            data.team_id,
+            team_row_model_aliases(
+                await _team_db(prisma_client).find_unique(
+                    where={"team_id": data.team_id}, include={"litellm_model_table": True}
+                )
+            ),
+        )
+        if added_by_team_model is not None
+        else frozenset[str]()
+    )
     await _execute_raw(prisma_client)(
         'UPDATE "LiteLLM_TeamTable" AS team '
         "SET metadata = CASE "
@@ -7584,9 +7598,7 @@ async def append_team_models(
         "                     AND team_model.model_info ->> 'team_id' = $2 "
         "                     AND team_model.model_info ->> 'team_public_model_name' = added "
         "                     AND NOT (team_model.model_id = ANY($4::text[]))) "
-        "                 AND NOT starts_with(COALESCE((SELECT team_aliases.aliases ->> added "
-        "                   FROM \"LiteLLM_ModelTable\" AS team_aliases WHERE team_aliases.id = team.model_id), ''), "
-        "                   'model_name_' || $2 || '_'))"
+        "                 AND NOT (added = ANY($5::text[])))"
         "      )) AS granted"
         "    ) AS names"
         "  ) "
@@ -7617,6 +7629,7 @@ async def append_team_models(
         data.team_id,
         added_by_team_model is not None,
         list(added_by_team_model.team_model_ids if added_by_team_model is not None else ()),
+        list(alias_backed_names),
     )
     # Re-fetch via update (write-routed) instead of find_unique (read-routed)
     # to avoid returning stale data from a read replica. The models column
