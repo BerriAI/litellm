@@ -362,15 +362,38 @@ def test_a_browser_object_without_a_name_still_starts_the_sign_in(requests_mock:
 
 
 @pytest.mark.parametrize(
+    "variable", ["JENKINS_URL", "TEAMCITY_VERSION", "TF_BUILD", "CODEBUILD_BUILD_ID", "bamboo_planKey"]
+)
+def test_a_ci_system_that_leaves_ci_unset_never_looks_for_a_browser(requests_mock: Mocker, variable: str) -> None:
+    def browser_lookup(_name: str | None) -> webbrowser.BaseBrowser:
+        raise AssertionError(f"looked for a browser while {variable} is set")
+
+    outcome: Final = PkceBrowserSignIn(
+        find_browser=browser_lookup, environ={variable: "True", "BROWSER": "firefox"}
+    ).unavailable_because()
+
+    assert outcome == PkceFailure(f"the {variable} environment variable is set, so lite does not open a browser")
+    assert requests_mock.call_count == 0
+
+
+@pytest.mark.parametrize(
     "environ",
     [
         {"BROWSER": "firefox"},
         {"CI": "false", "BROWSER": "firefox"},
         {"CI": "0", "BROWSER": "firefox"},
+        {"CI": "false", "JENKINS_URL": "https://jenkins.example.com/", "BROWSER": "firefox"},
         {"SSH_CONNECTION": "203.0.113.7 52144 10.0.0.5 22", "BROWSER": "firefox"},
         {"SSH_CONNECTION": "203.0.113.7 52144 10.0.0.5 22", "DISPLAY": "localhost:10.0", "BROWSER": "firefox"},
     ],
-    ids=["browser-picks-it", "ci-false", "ci-zero", "ssh-with-a-browser-forwarder", "ssh-with-x11-forwarding"],
+    ids=[
+        "browser-picks-it",
+        "ci-false",
+        "ci-zero",
+        "ci-false-on-jenkins",
+        "ssh-with-a-browser-forwarder",
+        "ssh-with-x11-forwarding",
+    ],
 )
 def test_a_browser_the_user_picked_starts_the_sign_in_and_names_how_long_it_waits(
     requests_mock: Mocker, environ: dict[str, str]

@@ -39,6 +39,14 @@ class SignInLock(Protocol):
 _TEXT_MODE_BROWSERS: Final = frozenset({"www-browser", "links", "elinks", "lynx", "w3m"})
 _SSH_SESSION_VARIABLES: Final = ("SSH_CONNECTION", "SSH_TTY")
 _DISPLAY_VARIABLES: Final = ("DISPLAY", "WAYLAND_DISPLAY")
+_CI_VENDOR_VARIABLES: Final = (
+    "JENKINS_URL",
+    "TEAMCITY_VERSION",
+    "TF_BUILD",
+    "CODEBUILD_BUILD_ID",
+    "bamboo_planKey",
+    "CONTINUOUS_INTEGRATION",
+)
 _SIGNED_IN_LOGIN_WITHOUT_KEY_ROW: Final = HTTPStatus.NOT_FOUND
 _WAIT_FOR_ANOTHER_SIGN_IN_SECONDS: Final = LOGIN_TIMEOUT_SECONDS + 60
 _PROXY_REASON_CHARS: Final = 500
@@ -46,8 +54,13 @@ _NO_PROXY_REASON: Final = "no printable reason"
 _UNPRINTABLE_CHARACTERS: Final = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\ufffd]")
 
 
-def _runs_in_ci(environ: Mapping[str, str]) -> bool:
-    return environ.get("CI", "").strip().lower() not in {"", "0", "false"}
+def _ci_variable(environ: Mapping[str, str]) -> str | None:
+    ci: Final = environ.get("CI", "").strip().lower()
+    if ci in {"0", "false"}:
+        return None
+    if ci:
+        return "CI"
+    return next((name for name in _CI_VENDOR_VARIABLES if environ.get(name)), None)
 
 
 def _ssh_session_without_a_display(environ: Mapping[str, str]) -> bool:
@@ -112,8 +125,9 @@ class PkceBrowserSignIn:
         return tuple(name for name in windowed if name is not None)
 
     def unavailable_because(self) -> PkceFailure | None:
-        if _runs_in_ci(self.environ):
-            return PkceFailure("the CI environment variable is set, so lite does not open a browser")
+        ci_variable: Final = _ci_variable(self.environ)
+        if ci_variable is not None:
+            return PkceFailure(f"the {ci_variable} environment variable is set, so lite does not open a browser")
         if not _listed_browsers(self.environ) and _ssh_session_without_a_display(self.environ):
             return PkceFailure(
                 "this is an SSH session without a display, so a browser would open where you cannot see it"
