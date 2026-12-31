@@ -3593,7 +3593,9 @@ async def test_bedrock_thinking_that_opens_with_an_empty_piece_after_text_keeps_
     )
 
     assert [
-        json.loads(event.item.encrypted_content) if event.item.type == "reasoning" else event.item.content[0]["text"]
+        list(decode_thinking_blocks(event.item.encrypted_content) or ())
+        if event.item.type == "reasoning"
+        else event.item.content[0]["text"]
         for event in events
         if event.type == "response.output_item.done"
     ] == [
