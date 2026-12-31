@@ -3397,7 +3397,11 @@ if MCP_AVAILABLE:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={"error": "User ID not found in token"},
             )
-        oauth_creds: Final = await list_user_oauth_credentials(prisma_client, user_id)
+        oauth_creds: Final = tuple(
+            cred
+            for cred in await list_user_oauth_credentials(prisma_client, user_id)
+            if not _hides_builtin_artifacts(cred.get("server_id", ""), user_api_key_dict)
+        )
         if not oauth_creds:
             return []
         # Fetch server metadata for display names — single batch query instead of N+1.
@@ -3423,10 +3427,10 @@ if MCP_AVAILABLE:
                 manager=global_mcp_server_manager,
                 db_lookup=lookup_metadata,
             )
-            if resolved is None or _hides_builtin_artifacts(resolved.table.server_id, user_api_key_dict):
-                return None
-            visible: Final = allowed_server_ids is None or resolved.table.server_id in allowed_server_ids
-            return resolved.table if visible else None
+            visible: Final = resolved is not None and (
+                allowed_server_ids is None or resolved.table.server_id in allowed_server_ids
+            )
+            return resolved.table if resolved is not None and visible else None
 
         items: Final[list[MCPUserCredentialListItem]] = []
         for cred in oauth_creds:

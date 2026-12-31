@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 from collections.abc import Mapping, Sequence
 from types import SimpleNamespace
@@ -1376,6 +1377,39 @@ async def test_the_public_registry_advertises_the_artifacts_server_only_while_ar
     registry = await management.get_mcp_registry(request)
 
     assert ("artifacts" in {entry["server"]["title"] for entry in registry["servers"]}) is advertised
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("artifacts_enabled", "caller", "listed"),
+    [
+        (False, OWNER_KEY, ("other-server",)),
+        (False, ADMIN_KEY, (ARTIFACTS_MCP_ID, "other-server")),
+        (None, OWNER_KEY, (ARTIFACTS_MCP_ID, "other-server")),
+        (True, OWNER_KEY, (ARTIFACTS_MCP_ID, "other-server")),
+    ],
+    ids=["off-for-a-user", "off-for-an-admin", "unset-for-a-user", "on-for-a-user"],
+)
+async def test_a_saved_artifacts_credential_is_listed_to_users_only_while_artifacts_are_not_off_in_config(
+    listing_prisma, monkeypatch, artifacts_enabled, caller, listed
+):
+    from litellm.proxy.management_endpoints import mcp_management_endpoints as management
+
+    settings = {} if artifacts_enabled is None else {"artifacts_enabled": artifacts_enabled}
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    stored = base64.urlsafe_b64encode(json.dumps({"type": "oauth2", "access_token": "saved"}).encode()).decode()
+    listing_prisma.db.litellm_mcpusercredentials = SimpleNamespace(
+        find_many=AsyncMock(
+            return_value=[
+                SimpleNamespace(user_id=caller.user_id, server_id=server_id, credential_b64=stored)
+                for server_id in (ARTIFACTS_MCP_ID, "other-server")
+            ]
+        )
+    )
+
+    credentials = await management.list_mcp_user_credentials(user_api_key_dict=caller)
+
+    assert tuple(credential.server_id for credential in credentials) == listed
 
 
 @pytest.mark.asyncio
