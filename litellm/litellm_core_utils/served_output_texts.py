@@ -331,16 +331,22 @@ def overlay_served_output_texts(
     return response_obj if overlaid is None else {**logged, **overlaid}
 
 
+def _with_served_responses_output(
+    response: ResponsesAPIResponse, served_output: ServedResponsesOutput
+) -> ResponsesAPIResponse:
+    logged_items: Final = _output_items(response)
+    output: Final = _served_output_items(logged_items, served_output)
+    if all(served is logged for served, logged in zip(output, logged_items, strict=True)):
+        return response
+    return response.model_copy(update={"output": list(output)})
+
+
 def with_served_output_texts(response: _Response, served_texts: object) -> _Response:
     if isinstance(response, _RESPONSES_TERMINAL_EVENTS) and isinstance(served_texts, ServedResponsesOutput):
-        served_reply: Final = with_served_output_texts(response.response, served_texts)
+        served_reply: Final = _with_served_responses_output(response.response, served_texts)
         return response if served_reply is response.response else response.model_copy(update={"response": served_reply})
     if isinstance(response, ResponsesAPIResponse) and isinstance(served_texts, ServedResponsesOutput):
-        logged_items: Final = _output_items(response)
-        output: Final = _served_output_items(logged_items, served_texts)
-        if all(served is logged for served, logged in zip(output, logged_items, strict=True)):
-            return response
-        return response.model_copy(update={"output": list(output)})
+        return _with_served_responses_output(response, served_texts)
     if served_texts is None or not isinstance(response, ModelResponse):
         return response
     logged: Final = _as_json_object(response)
