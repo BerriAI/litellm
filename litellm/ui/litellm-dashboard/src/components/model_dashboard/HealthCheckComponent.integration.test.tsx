@@ -444,8 +444,11 @@ describe("HealthCheckComponent", () => {
         await userEvent.setup().click(runButton());
 
         await act(async () => finishLoading());
-        await waitFor(() => rowButtons().forEach((button) => expect(button).toBeEnabled()));
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 20));
+        });
 
+        rowButtons().forEach((button) => expect(button).toBeDisabled());
         expect(runButton()).toBeDisabled();
       });
 
@@ -525,6 +528,29 @@ describe("HealthCheckComponent", () => {
         await act(async () => answers["id-beta"]());
 
         expect(await screen.findByText("unhealthy")).toBeInTheDocument();
+      });
+
+      it("keeps a result that arrives while older stored results load, and shows those of other rows", async () => {
+        const answers = holdHealthChecks();
+        const firstPage = { ...props, modelData: { data: [makeModel("id-alpha")] }, allModelsOnProxy: bothIds };
+        const secondPage = { ...props, modelData: { data: [makeModel("id-beta"), makeModel("id-gamma")] } };
+        const view = await renderHealthCheck(firstPage);
+        await userEvent.setup().click(runButton());
+        const stored = { status: "unhealthy", checked_at: "2099-01-15T10:00:00Z", error_message: null };
+        let finishLoading = () => {};
+        const loading = new Promise((resolve) => {
+          finishLoading = () => resolve({ latest_health_checks: { "id-beta": stored, "id-gamma": stored } });
+        });
+        mockLatestHealthChecksCall.mockReturnValueOnce(loading);
+        await act(async () => view.rerender(<Harness {...secondPage} />));
+        await act(async () => answers["id-beta"]());
+        expect(await screen.findByText("healthy")).toBeInTheDocument();
+        mockLatestHealthChecksCall.mockReturnValue(new Promise(() => {}));
+
+        await act(async () => finishLoading());
+
+        expect(await screen.findAllByText("unhealthy")).toHaveLength(1);
+        expect(screen.getByText("healthy")).toBeInTheDocument();
       });
 
       it("does not load stored results for the other pages of a replaced run", async () => {
@@ -622,6 +648,24 @@ describe("HealthCheckComponent", () => {
 
       expect(await screen.findByText("unhealthy")).toBeInTheDocument();
       expect(screen.getAllByText("healthy")).toHaveLength(1);
+    });
+
+    it("shows the stored results of the last table reload when an earlier one is still loading", async () => {
+      const storedAs = (status: string) => ({ latest_health_checks: { "id-alpha": { status } } });
+      const finish: (() => void)[] = [];
+      const props = { allModelsOnProxy: bothIds, rowCount: 2 };
+      const view = await renderHealthCheck({ ...props, modelData: twoModels });
+      for (const status of ["unhealthy", "healthy"]) {
+        mockLatestHealthChecksCall.mockReturnValueOnce(
+          new Promise((resolve) => finish.push(() => resolve(storedAs(status)))),
+        );
+        await act(async () => view.rerender(<Harness {...props} modelData={{ data: [...twoModels.data] }} />));
+      }
+
+      for (const finishLoading of finish) await act(async () => finishLoading());
+
+      expect(await screen.findByText("healthy")).toBeInTheDocument();
+      expect(screen.queryByText("unhealthy")).not.toBeInTheDocument();
     });
 
     it("frees the row of a hung check when the table reloads", async () => {

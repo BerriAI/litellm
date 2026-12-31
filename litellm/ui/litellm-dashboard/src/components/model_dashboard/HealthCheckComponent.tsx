@@ -224,6 +224,9 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
   useEffect(() => {
     if (!accessToken || !modelData?.data) return;
 
+    let isLatestLoad = true;
+    const statusesAtStart = getModelHealthStatuses();
+
     const initializeHealthStatuses = async () => {
       const healthStatusMap: HealthStatusMap = {};
 
@@ -261,11 +264,17 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
         console.warn("Failed to load health check history (using default states):", healthError);
       }
 
-      setModelHealthStatuses((prev) => ({ ...finishedOnly(prev), ...healthStatusMap }));
+      if (!isLatestLoad) return;
+      setModelHealthStatuses((prev) => ({
+        ...finishedOnly(prev),
+        ...healthStatusMap,
+        ...Object.fromEntries(Object.entries(prev).filter(([modelId, status]) => status !== statusesAtStart[modelId])),
+      }));
     };
 
     initializeHealthStatuses();
-  }, [accessToken, modelData, setModelHealthStatuses]);
+    return () => void (isLatestLoad = false);
+  }, [accessToken, modelData, setModelHealthStatuses, getModelHealthStatuses]);
 
   const runIndividualHealthCheck = useCallback(
     async (modelId: string) => {
