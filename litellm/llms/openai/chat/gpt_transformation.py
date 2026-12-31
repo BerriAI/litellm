@@ -4,7 +4,6 @@ Support for gpt model family
 
 import asyncio
 import json
-import os
 from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from types import MappingProxyType
@@ -94,7 +93,12 @@ from litellm.types.utils import (
 )
 from litellm.utils import convert_to_model_response_object, declares_system_first
 
-from ..common_utils import OpenAIError, RelayOnlyBodyOpenAIError, without_cache_control
+from ..common_utils import (
+    OpenAIError,
+    RelayOnlyBodyOpenAIError,
+    openai_api_base_from_secrets,
+    without_cache_control,
+)
 from ..workload_identity import get_workload_identity_bearer_token, resolve_openai_workload_identity_config
 
 if TYPE_CHECKING:
@@ -126,7 +130,7 @@ def _pdf_data_url(url: str) -> str:
 
 
 def _resolved_openai_api_base(api_base: str | None) -> str | None:
-    return api_base or litellm.api_base or os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE")
+    return api_base or litellm.api_base or openai_api_base_from_secrets()
 
 
 def targets_openai_hosted_endpoint(custom_llm_provider: str | None, api_base: str | None) -> bool:

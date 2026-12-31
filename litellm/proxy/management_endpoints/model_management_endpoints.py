@@ -78,6 +78,7 @@ from litellm.proxy._types import (
     TeamModelDeleteRequest,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.auth_utils import reject_non_admin_server_file_key
 from litellm.proxy.auth.litellm_license import AUTO_ROUTER_LICENSE_REMEDY
 from litellm.proxy.auth.model_checks import (
     GLOBAL_ALIASES_ONLY,
@@ -231,7 +232,12 @@ from litellm.types.utils import (
     is_server_derived_pricing_key,
     without_server_derived_pricing,
 )
-from litellm.utils import get_utc_datetime, ollama_routed_model
+from litellm.utils import (
+    derived_max_tokens,
+    get_utc_datetime,
+    ollama_routed_model,
+    shows_own_output_limit_as_max_tokens,
+)
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -1551,6 +1557,24 @@ def _displayed_entry(
         return MappingProxyType({})
 
 
+def _derived_max_tokens_entries(
+    stored_model_info: Mapping[str, object], shows_own_output_limit: bool
+) -> tuple[Mapping[str, object], ...]:
+    """The ``max_tokens`` ``/model/info`` derives from the deployment's own output limit where it shows that."""
+    if stored_model_info.get("max_tokens") is not None or not shows_own_output_limit:
+        return ()
+    return ({"max_tokens": derived_max_tokens(stored_model_info)},)
+
+
+def _echoed_derived_max_tokens(
+    incoming_model_info: Mapping[str, object], derived_entries: tuple[Mapping[str, object], ...]
+) -> tuple[str, ...]:
+    """``max_tokens`` when the body repeats the one ``/model/info`` derived from the deployment's own limits, which
+    comes without the cost map ``key`` a model the cost map does not list has none of."""
+    shown: Final = incoming_model_info.get("max_tokens")
+    return ("max_tokens",) if shown is not None and any(e.get("max_tokens") == shown for e in derived_entries) else ()
+
+
 def _discovered_limits(
     db_model: Deployment, incoming_model_info: Mapping[str, object], listed_row: _ListedRow
 ) -> tuple[Mapping[str, object], ...]:
@@ -1682,14 +1706,35 @@ def update_db_model(
     if updated_patch.model_info:
         incoming_model_info: Final = updated_patch.model_info.model_dump(exclude_none=True)
         listed_row: Final = _ListedRow(listed_name or updated_patch.model_name, llm_router, caller_aliases)
+        discovered_limits: Final = _discovered_limits(db_model, incoming_model_info, listed_row)
+        displayed_entry: Final = _displayed_entry(db_model, incoming_model_info, listed_row)
+        served_params: Final = _served_litellm_params(db_model, llm_router)
+        shows_own_output_limit: Final = shows_own_output_limit_as_max_tokens(
+            stored_model_info, served_params.get("model"), served_params.get("custom_llm_provider")
+        )
+        derived_max_tokens_entries: Final = _derived_max_tokens_entries(stored_model_info, shows_own_output_limit)
         cost_map_entries: Final = (
             _cost_map_entry(db_model, incoming_model_info, listed_row),
             _routed_cost_map_entry(db_model, listed_row),
-            _displayed_entry(db_model, incoming_model_info, listed_row),
+            displayed_entry,
             _loaded_catalog_entry(incoming_model_info, loaded_catalog),
-            *_discovered_limits(db_model, incoming_model_info, listed_row),
+            *discovered_limits,
+            *derived_max_tokens_entries,
         )
-        echoed_fields: Final = echoed_cost_map_fields(incoming_model_info, *cost_map_entries)
+        echoed_fields: Final = tuple(
+            sorted(
+                frozenset(
+                    (
+                        *echoed_cost_map_fields(incoming_model_info, *cost_map_entries),
+                        *(
+                            _echoed_derived_max_tokens(incoming_model_info, derived_max_tokens_entries)
+                            if shows_own_output_limit
+                            else ()
+                        ),
+                    )
+                )
+            )
+        )
         stored_model_info_fields: Final[Mapping[str, object]] = without_server_derived_pricing(incoming_model_info)
         merged_model_info.update(
             MappingProxyType(dict((k, v) for k, v in stored_model_info_fields.items() if k not in echoed_fields))
@@ -3341,6 +3386,7 @@ class ModelManagementAuthChecks:
         ModelManagementAuthChecks._reject_team_inline_api_key_secret_reference(
             model_params=model_params, incoming_params=incoming_params, incoming_model_params=incoming_model_params
         )
+        reject_non_admin_server_file_key(incoming_params, user_api_key_dict)
         raise_auto_router_environment_reference_error(
             auto_router_environment_reference_error(
                 config=_OPTIONAL_JSON_OBJECT.validate_python(
