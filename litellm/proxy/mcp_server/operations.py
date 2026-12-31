@@ -1482,6 +1482,7 @@ async def _get_tools_from_mcp_servers(
     list_tools_start_time: Final = datetime.now()
     litellm_logging_obj: LiteLLMLoggingObj | None = None
     list_tools_request_data: dict[str, object] = {}
+    spend_logs_metadata: Final[dict[str, object]] = {"mcp_operation": "list_tools"}
 
     if log_list_tools_to_spendlogs:
         # This is intentionally minimal: only async_success_handler / post_call_failure_hook
@@ -1489,9 +1490,6 @@ async def _get_tools_from_mcp_servers(
         list_tools_call_id: Final = str(uuid.uuid4())
         # Derive trace_id from raw_headers when not explicitly passed (same as A2A / MCP call_tool)
         effective_litellm_trace_id: Final = litellm_trace_id or get_chain_id_from_headers(raw_headers)
-        spend_logs_metadata: Final[dict[str, object]] = {
-            "mcp_operation": "list_tools",
-        }
         if isinstance(list_tools_log_source, str):
             spend_logs_metadata["source"] = list_tools_log_source
         if isinstance(mcp_servers, list):
@@ -1660,18 +1658,12 @@ async def _get_tools_from_mcp_servers(
                 for key, outcome in server_outcomes.items()
             }
 
-            metadata_dict: Final = litellm_logging_obj.model_call_details.get("metadata")
-            if isinstance(metadata_dict, dict):
-                spend_meta = metadata_dict.get("spend_logs_metadata")
-                if not isinstance(spend_meta, dict):
-                    spend_meta = {}
-                    metadata_dict["spend_logs_metadata"] = spend_meta
-                spend_meta["allowed_server_count"] = len(allowed_mcp_servers)
-                spend_meta["tool_count_total"] = len(all_tools)
-                spend_meta["per_server_tool_counts"] = per_server_tool_counts
-                spend_meta["per_server_list_outcomes"] = {
-                    key: outcome_wire_value(outcome) for key, outcome in server_outcomes.items()
-                }
+            spend_logs_metadata["allowed_server_count"] = len(allowed_mcp_servers)
+            spend_logs_metadata["tool_count_total"] = len(all_tools)
+            spend_logs_metadata["per_server_tool_counts"] = per_server_tool_counts
+            spend_logs_metadata["per_server_list_outcomes"] = {
+                key: outcome_wire_value(outcome) for key, outcome in server_outcomes.items()
+            }
 
             end_time: Final = datetime.now()
             try:
