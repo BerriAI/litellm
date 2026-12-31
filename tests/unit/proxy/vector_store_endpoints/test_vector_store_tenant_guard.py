@@ -399,6 +399,7 @@ def test_rag_payload_scan_ignores_primitive_list_beyond_depth_limit():
 
 
 _OTHER_TEAM_FILE_SEARCH = {"type": "file_search", "vector_store_ids": ["vs_other_team"]}
+_OTHER_TEAM_STORE_TOOL = {"type": "vector_store", "vector_store_ids": ["vs_other_team"]}
 
 
 @pytest.mark.asyncio
@@ -414,6 +415,13 @@ _OTHER_TEAM_FILE_SEARCH = {"type": "file_search", "vector_store_ids": ["vs_other
                 {"type": "tool_search_output", "call_id": "ts_1", "execution": "client", "tools": [_OTHER_TEAM_FILE_SEARCH]}
             ]
         },
+        {
+            "input": [
+                {"type": "tool_search_output", "call_id": "ts_1", "execution": "server", "tools": [_OTHER_TEAM_FILE_SEARCH]}
+            ]
+        },
+        {"tools": [_OTHER_TEAM_STORE_TOOL]},
+        {"input": [{"type": "additional_tools", "tools": [_OTHER_TEAM_STORE_TOOL]}, {"role": "user", "content": "hi"}]},
     ],
     ids=[
         "top-level-tools",
@@ -421,6 +429,9 @@ _OTHER_TEAM_FILE_SEARCH = {"type": "file_search", "vector_store_ids": ["vs_other
         "configuration-update-replace",
         "additional-tools-item",
         "tool-search-output-item",
+        "server-run-tool-search-output-item",
+        "non-file-search-tool-naming-a-store",
+        "non-file-search-tool-in-an-additional-tools-item",
     ],
 )
 async def test_responses_file_search_denies_other_team_vector_store(request_body):

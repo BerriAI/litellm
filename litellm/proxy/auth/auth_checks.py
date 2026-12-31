@@ -9012,8 +9012,8 @@ def _tool_vector_store_ids(tool: object) -> tuple[str, ...]:
 
 def _strict_requested_vector_store_ids(request_body: Mapping[str, object]) -> tuple[str, ...]:
     """
-    Same fields VectorStoreRegistry.get_vector_store_ids_to_run reads, plus the tools of `additional_tools`
-    input items, but a vector_store_ids that is not a list of strings is a 400 instead of being skipped or
+    Same fields VectorStoreRegistry.get_vector_store_ids_to_run reads, plus the tools that Responses input items
+    declare or load, but a vector_store_ids that is not a list of strings is a 400 instead of being skipped or
     iterated, and tools that are not objects name no store.
     """
     return tuple(

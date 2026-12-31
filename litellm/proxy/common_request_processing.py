@@ -114,6 +114,8 @@ from litellm.litellm_core_utils.cloud_storage_security import (
 )
 from litellm.litellm_core_utils.core_helpers import (
     FinishEvidence,
+    as_object_list,
+    as_str_mapping,
     attribute_or_none,
     finish_evidence_of,
     finite_cost,
@@ -1476,32 +1478,26 @@ def proxy_exception_from_route_error(exc: Exception) -> ProxyException:
     )
 
 
+def _tool_vector_store_ids(tool: object) -> tuple[str, ...]:
+    fields: Final = as_str_mapping(tool)
+    if fields is None:
+        return ()
+    listed: Final = fields.get("vector_store_ids")
+    if not listed:
+        return ()
+    ids: Final = as_object_list(listed)
+    valid_ids: Final = tuple(i for i in ids or () if isinstance(i, str) and i and "\x00" not in i)
+    if ids is None or len(valid_ids) != len(ids):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": f"{fields.get('type') or 'tool'}.vector_store_ids must be a list of strings"},
+        )
+    return valid_ids
+
+
 def _collect_response_file_search_vector_store_ids(data: Mapping[str, object]) -> set[str]:
-    vector_store_ids: Final[set[str]] = set()
-    top_level_tools: Final = data.get("tools")
-    tools: Final = (
-        *(top_level_tools if isinstance(top_level_tools, list) else ()),
-        *input_tool_definitions(data.get("input")),
-    )
-
-    for tool in tools:
-        if not isinstance(tool, Mapping) or tool.get("type") != "file_search":
-            continue
-        ids = tool.get("vector_store_ids") or []
-        if not isinstance(ids, list):
-            raise HTTPException(
-                status_code=400,
-                detail={"error": "file_search.vector_store_ids must be a list of strings"},
-            )
-        for vector_store_id in ids:
-            if not isinstance(vector_store_id, str) or not vector_store_id or "\x00" in vector_store_id:
-                raise HTTPException(
-                    status_code=400,
-                    detail={"error": "file_search.vector_store_ids must be a list of strings"},
-                )
-            vector_store_ids.add(vector_store_id)
-
-    return vector_store_ids
+    tools: Final = (*(as_object_list(data.get("tools")) or ()), *input_tool_definitions(data.get("input")))
+    return set(chain.from_iterable(map(_tool_vector_store_ids, tools)))
 
 
 async def _authorize_response_file_search_vector_stores(
