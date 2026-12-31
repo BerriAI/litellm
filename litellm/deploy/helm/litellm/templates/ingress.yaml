@@ -154,7 +154,7 @@
 {{- end -}}
 {{- end -}}
 {{- $renderedGatewayPrefixes := ternary $appgwPrefixes $gatewayPrefixes (eq $controller "appgw") -}}
-{{- $gatewayExactPaths := list "/test" "/debug/memory/summary" "/eu_jev/v1/systemone" -}}
+{{- $gatewayExactPaths := list "/test" "/debug/memory/summary" "/eu_jev/v1/systemone" "/soniox" -}}
 {{- $renderedGatewayExactPaths := ternary (concat $gatewayExactPaths $appgwExactPaths) $gatewayExactPaths (eq $controller "appgw") -}}
 {{/*
   /test is gateway-only as an EXACT path (GATEWAY_EXACT_PATHS), but its

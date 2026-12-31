@@ -1,6 +1,7 @@
 import dataclasses
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
+import contextvars
 from typing import Final, cast
 
 import pytest
@@ -12,12 +13,14 @@ from litellm.caching.dual_cache import DualCache
 from litellm.proxy import proxy_server
 from litellm.proxy._types import (
     LiteLLM_JWTAuth,
+    LiteLLMRoutes,
     LiteLLM_TeamTableCachedObj,
     LitellmUserRoles,
     ProxyErrorTypes,
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.common_utils.realtime_utils import mark_native_websocket_connection
 from litellm.proxy.auth import core
 from litellm.proxy.auth.auth_utils import is_authentication_failure
 from litellm.proxy.auth.host.facts import EndUserRow
@@ -388,3 +391,26 @@ async def test_a_refusal_writes_a_spend_row_only_once_the_credential_authenticat
             custom_litellm_key_header=None,
         )
     assert len(written.written) == rows
+
+
+@pytest.mark.parametrize("method", ["GET", "POST", None, "WEBSOCKET"])
+@pytest.mark.parametrize("native", [False, True])
+def test_the_soniox_path_runs_inference_checks_only_on_its_native_websocket(method: str | None, native: bool) -> None:
+    def plan() -> core.AuthRequest:
+        if native:
+            mark_native_websocket_connection()
+        return core.request("sk-caller", "/soniox", method)
+
+    planned: Final = contextvars.copy_context().run(plan)
+
+    assert (planned.is_llm_api_route, planned.runs_inference_checks) == (native, native)
+
+
+def test_an_auth_enforced_http_passthrough_on_the_soniox_path_keeps_its_inference_checks() -> None:
+    LiteLLMRoutes.openai_routes.value.append("/soniox")
+    try:
+        planned: Final = core.request("sk-caller", "/soniox", "GET")
+    finally:
+        LiteLLMRoutes.openai_routes.value.remove("/soniox")
+
+    assert (planned.is_llm_api_route, planned.runs_inference_checks) == (True, True)

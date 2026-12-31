@@ -333,6 +333,7 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
             "/openai/",
             "/opensearch/",
             "/openai_passthrough/",
+            "/soniox",
             "/tinyfish/",
             "/transcribe",
             "/eu_jev/",

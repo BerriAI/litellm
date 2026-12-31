@@ -94,7 +94,7 @@ locals {
     "/mistral/*", "/groq/*", "/voyage/*", "/cursor/*", "/milvus/*",
     "/openai_passthrough/*",
     "/toolset/*",
-    "/v1/realtime*", "/realtime*",
+    "/v1/realtime*", "/realtime*", "/soniox",
     "/health*", "/metrics", "/test*",
     "/v1/interactions", "/v1/interactions/*",
   ]

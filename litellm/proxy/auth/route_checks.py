@@ -24,6 +24,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
+from litellm.proxy.common_utils.realtime_utils import is_fixed_model_websocket, on_native_websocket_connection
 from litellm.rust_bridge._rust import (
     auth_allowed_routes_grant,
     auth_first_denied_route,
@@ -610,6 +611,9 @@ class RouteChecks:
         if RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes.litellm_native_routes.value):
             return True
 
+        if route in LiteLLMRoutes.native_websocket_routes.value and on_native_websocket_connection():
+            return True
+
         # fuzzy match routes like "/v1/threads/thread_49EIN5QF32s4mH20M7GFKdlZ"
         # Check for routes with placeholders or wildcard patterns
         for openai_route in LiteLLMRoutes.openai_routes.value:
@@ -906,6 +910,8 @@ class RouteChecks:
     def get_request_method(request: Request | None) -> str | None:
         if request is None:
             return None
+        if is_fixed_model_websocket(request):
+            return "WEBSOCKET"
 
         try:
             method: Final = cast(  # cast-ok: request.method is str at runtime; tests hand a MagicMock
