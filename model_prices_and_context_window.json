@@ -78128,13 +78128,7 @@
             "supports_converse_reasoning_effort_block": true,
             "supports_converse_tool_result_images": false,
             "supports_runtime_chat_completions_response_format": true
-        },
-        "search_context_cost_per_query": {
-            "search_context_size_high": 0.012,
-            "search_context_size_low": 0.012,
-            "search_context_size_medium": 0.012
-        },
-        "supports_web_search": true
+        }
     },
     "global.openai.gpt-daybreak-blue-5.6-sol": {
         "bedrock_converse_min_max_tokens": 16,
@@ -78183,13 +78177,7 @@
             "supports_converse_reasoning_effort_block": true,
             "supports_converse_tool_result_images": false,
             "supports_runtime_chat_completions_response_format": true
-        },
-        "search_context_cost_per_query": {
-            "search_context_size_high": 0.012,
-            "search_context_size_low": 0.012,
-            "search_context_size_medium": 0.012
-        },
-        "supports_web_search": true
+        }
     },
     "bedrock_mantle/openai.gpt-daybreak-blue-6-sol": {
         "input_cost_per_token": 2.2e-06,
@@ -78224,13 +78212,7 @@
         "supports_tool_choice": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_vision": true,
-        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-6-sol.html",
-        "search_context_cost_per_query": {
-            "search_context_size_high": 0.012,
-            "search_context_size_low": 0.012,
-            "search_context_size_medium": 0.012
-        },
-        "supports_web_search": true
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-6-sol.html"
     },
     "us.openai.gpt-daybreak-blue-6-sol": {
         "bedrock_converse_min_max_tokens": 16,
@@ -78279,13 +78261,7 @@
             "supports_converse_reasoning_effort_block": true,
             "supports_converse_tool_result_images": false,
             "supports_runtime_chat_completions_response_format": true
-        },
-        "search_context_cost_per_query": {
-            "search_context_size_high": 0.012,
-            "search_context_size_low": 0.012,
-            "search_context_size_medium": 0.012
-        },
-        "supports_web_search": true
+        }
     },
     "global.openai.gpt-daybreak-blue-6-sol": {
         "bedrock_converse_min_max_tokens": 16,
@@ -78334,13 +78310,7 @@
             "supports_converse_reasoning_effort_block": true,
             "supports_converse_tool_result_images": false,
             "supports_runtime_chat_completions_response_format": true
-        },
-        "search_context_cost_per_query": {
-            "search_context_size_high": 0.012,
-            "search_context_size_low": 0.012,
-            "search_context_size_medium": 0.012
-        },
-        "supports_web_search": true
+        }
     },
     "bedrock_mantle/openai.gpt-daybreak-blue-6-luna": {
         "input_cost_per_token": 1.1e-07,
@@ -78375,13 +78345,7 @@
         "supports_tool_choice": true,
         "supports_xhigh_reasoning_effort": true,
         "supports_vision": true,
-        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-6-luna.html",
-        "search_context_cost_per_query": {
-            "search_context_size_high": 0.012,
-            "search_context_size_low": 0.012,
-            "search_context_size_medium": 0.012
-        },
-        "supports_web_search": true
+        "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-openai-gpt-daybreak-blue-6-luna.html"
     },
     "us.openai.gpt-daybreak-blue-6-luna": {
         "bedrock_converse_min_max_tokens": 16,
@@ -78430,13 +78394,7 @@
             "supports_converse_reasoning_effort_block": true,
             "supports_converse_tool_result_images": false,
             "supports_runtime_chat_completions_response_format": true
-        },
-        "search_context_cost_per_query": {
-            "search_context_size_high": 0.012,
-            "search_context_size_low": 0.012,
-            "search_context_size_medium": 0.012
-        },
-        "supports_web_search": true
+        }
     },
     "global.openai.gpt-daybreak-blue-6-luna": {
         "bedrock_converse_min_max_tokens": 16,
@@ -78485,13 +78443,7 @@
             "supports_converse_reasoning_effort_block": true,
             "supports_converse_tool_result_images": false,
             "supports_runtime_chat_completions_response_format": true
-        },
-        "search_context_cost_per_query": {
-            "search_context_size_high": 0.012,
-            "search_context_size_low": 0.012,
-            "search_context_size_medium": 0.012
-        },
-        "supports_web_search": true
+        }
     },
     "us.openai.gpt-5.6-cyber": {
         "bedrock_converse_min_max_tokens": 16,
