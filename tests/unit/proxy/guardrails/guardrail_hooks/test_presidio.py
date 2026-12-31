@@ -47,6 +47,7 @@ from litellm.proxy.guardrails.guardrail_hooks.presidio import (
 )
 from litellm.proxy.guardrails.guardrail_initializers import initialize_presidio
 from litellm.proxy.policy_engine.pipeline_executor import PipelineExecutor, UndeliverableStreamRewrite
+from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import Guardrail, GuardrailEventHooks, LitellmParams, Mode, PiiAction, PiiEntityType
 from litellm.types.llms.openai import (
     BaseLiteLLMOpenAIResponseObject,
@@ -2921,6 +2922,41 @@ async def test_a_presidio_policy_pipeline_step_masks_streamed_v1_messages_thinki
 
     assert result.terminal_action == "allow"
     assert chunks == _masked_phone(upstream)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode", ["post_call", ["pre_call", "post_call"], "pre_call"], ids=["post_call", "pre_and_post_call", "pre_call"]
+)
+async def test_a_presidio_guardrail_that_checks_replies_masks_streamed_v1_messages_thinking_after_one_analyzer_call(
+    monkeypatch: pytest.MonkeyPatch, mode: str | list[str]
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    upstream: Final = (
+        _message_start_sse(),
+        *_thinking_block_sse(0, f"Restating it: {_PHONE}.", signature="sig-a"),
+        *_text_block_sse(1, "Saved."),
+        _block_stop_sse(1),
+        *_MESSAGE_END_SSE,
+    )
+
+    async def reply() -> AsyncIterator[bytes]:
+        for chunk in upstream:
+            yield chunk
+
+    analyzed: Final[list[str]] = []  # mutable-ok: callee-filled text log
+    async with _initialized_presidio_guardrails(mode, analyzed):
+        streamed: Final = [
+            chunk
+            async for chunk in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+                response=reply(),
+                user_api_key_dict=UserAPIKeyAuth(api_key="test-key", request_route="/v1/messages"),
+                request_data={"model": "m"},
+            )
+        ]
+
+    assert streamed == _masked_phone(upstream)
+    assert len([text for text in analyzed if text.startswith("Restating it")]) == 1
 
 
 @pytest.mark.asyncio
