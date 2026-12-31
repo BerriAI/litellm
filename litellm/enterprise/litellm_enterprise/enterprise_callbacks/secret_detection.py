@@ -182,7 +182,11 @@ class _ScanBudget:
     limit: float | None
 
     def abandoned_after(self, started: float) -> Callable[[], bool]:
-        return lambda: self.stop.is_set() or (self.limit is not None and time.monotonic() - started >= self.limit)
+        return lambda: self.stop.is_set() or (self.limit is not None and _scan_clock() - started >= self.limit)
+
+
+# Read at call time, so tests drive scan_timeout_seconds with a controlled clock instead of real waits.
+_scan_clock: Final[Callable[[], float]] = time.monotonic
 
 _custom_plugins_path = "file://" + os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "secrets_plugins"
@@ -1057,14 +1061,18 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         if abandoned():
             return None
         with _detect_secrets_settings.using(self._detect_secrets_config_key, self._detect_secrets_config):
+            if abandoned():
+                return None
             return _scan_lines(lines) if first_owned_line == 1 else _scan_lines(lines, first_owned_line)
 
     def _scan_texts(self, texts: Mapping[bytes, str], budget: _ScanBudget) -> _ScanOutcome:
         """Scan each text in the scan thread, stopping between runs of lines once the request gave up on it."""
-        abandoned: Final = budget.abandoned_after(time.monotonic())
+        abandoned: Final = budget.abandoned_after(_scan_clock())
         scanned: Final = tuple((digest, self._scan(text, digest, abandoned)) for digest, text in texts.items())
         finished: Final = {digest: findings for digest, findings in scanned if findings is not None}
-        return _ScanOutcome(findings=MappingProxyType(finished), complete=len(finished) == len(scanned))
+        return _ScanOutcome(
+            findings=MappingProxyType(finished), complete=len(finished) == len(scanned) and not abandoned()
+        )
 
     def _share_clean(self, scan: "asyncio.Future[_ScanOutcome]") -> None:
         """Share every text the scan finished clean, also when its request already timed out or was cancelled,

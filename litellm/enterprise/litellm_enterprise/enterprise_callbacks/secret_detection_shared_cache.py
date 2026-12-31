@@ -20,6 +20,7 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm._redis import resolve_secret_references
 from litellm.caching.redis_cache import RedisCache
+from litellm.caching.redis_cluster_cache import RedisClusterCache
 from litellm.types.proxy.guardrails.guardrail_hooks.hide_secrets import HideSecretsCleanScanCache
 
 _KEY_PREFIX: Final = "litellm:hide_secrets:clean"
@@ -118,14 +119,29 @@ def clean_scan_key_prefix(detect_secrets_config: Mapping[str, object]) -> str:
 
 def build_shared_clean_scans(settings: HideSecretsCleanScanCache) -> SharedCleanScans:
     connection: Final = resolve_secret_references(settings.model_dump(exclude_none=True), kept_references=frozenset())
-    store: Final = RedisCache(
-        host=connection.get("host"),
-        port=connection.get("port"),
-        password=connection.get("password"),
-        socket_timeout=settings.socket_timeout,
-        startup_nodes=_STARTUP_NODES.validate_python(connection.get("startup_nodes")),
-        namespace=None,
-        redis_flush_size=None,
-        **{key: value for key, value in connection.items() if key not in _NAMED_SETTINGS},
+    startup_nodes: Final = _STARTUP_NODES.validate_python(connection.get("startup_nodes"))
+    rest: Final = {key: value for key, value in connection.items() if key not in _NAMED_SETTINGS}
+    store: Final = (
+        RedisClusterCache(
+            host=connection.get("host"),
+            port=connection.get("port"),
+            password=connection.get("password"),
+            socket_timeout=settings.socket_timeout,
+            startup_nodes=startup_nodes,
+            namespace=None,
+            redis_flush_size=None,
+            **rest,
+        )
+        if startup_nodes
+        else RedisCache(
+            host=connection.get("host"),
+            port=connection.get("port"),
+            password=connection.get("password"),
+            socket_timeout=settings.socket_timeout,
+            startup_nodes=None,
+            namespace=None,
+            redis_flush_size=None,
+            **rest,
+        )
     )
     return SharedCleanScans(store=store, ttl_seconds=settings.ttl_seconds, writes=set())
