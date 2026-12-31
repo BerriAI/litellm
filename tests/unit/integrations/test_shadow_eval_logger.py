@@ -1420,6 +1420,25 @@ class TestTargetMatching:
             router.acompletion.assert_not_called()
             prisma.db.litellm_shadowevalattempt.create.assert_not_called()
 
+    async def test_a_team_job_never_samples_a_call_whose_team_is_only_a_trusted_header_label(self):
+        prisma = _prisma()
+        router = _router()
+        logger = _logger(router=router, prisma=prisma, jobs_by_target={("team", "team-eng"): (_job(),)})
+        hook_kwargs = _success_kwargs(
+            request_metadata={"user_api_key_team_id": "team-eng", "user_api_key_team_id_is_spend_label": True}
+        )
+        hook_kwargs["standard_logging_object"]["metadata"] = {
+            "user_api_key_hash": None,
+            "user_api_key_team_id": "team-eng",
+            "user_api_key_user_id": None,
+        }
+
+        await logger.async_log_success_event(hook_kwargs, RESPONSE, None, None)
+        await _drain(logger)
+
+        router.acompletion.assert_not_called()
+        prisma.db.litellm_shadowevalattempt.create.assert_not_called()
+
     async def test_an_event_with_no_identity_early_returns_without_a_cache_read(self):
         prisma = _prisma()
         router = _router()
