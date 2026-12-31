@@ -17,6 +17,7 @@ from typing import Final, Protocol
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm._internal_context import with_service_target
+from litellm._logging import verbose_proxy_logger
 from litellm._redis import resolve_secret_references
 from litellm.caching.redis_cache import RedisCache
 from litellm.types.proxy.guardrails.guardrail_hooks.hide_secrets import HideSecretsCleanScanCache
@@ -56,7 +57,11 @@ class SharedCleanScans:
         if not digests:
             return frozenset()
         keys: Final = tuple(f"{key_prefix}:{digest.hex()}" for digest in digests)
-        found: Final = await self.store.async_batch_get_cache(list(keys))
+        try:
+            found: Final = await self.store.async_batch_get_cache(list(keys))
+        except Exception as error:  # noqa: BLE001  # an unreachable or tripped Redis must leave the text to be scanned
+            verbose_proxy_logger.warning("Hide secrets could not read shared clean scans, so it scans: %s", error)
+            return frozenset()
         return frozenset(digest for digest, key in zip(digests, keys) if found.get(key) is not None)
 
     def share(self, key_prefix: str, digests: Iterable[bytes]) -> None:
@@ -70,7 +75,10 @@ class SharedCleanScans:
 
     @with_service_target(_SERVICE_TARGET)
     async def _write(self, entries: Sequence[tuple[str, object]]) -> None:
-        await self.store.async_set_cache_pipeline(entries, ttl=self.ttl_seconds)
+        try:
+            await self.store.async_set_cache_pipeline(entries, ttl=self.ttl_seconds)
+        except Exception as error:  # noqa: BLE001  # a failed write only costs another worker a scan
+            verbose_proxy_logger.warning("Hide secrets could not share clean scans: %s", error)
 
 
 def _package_version(name: str) -> str:

@@ -12,6 +12,7 @@ Covers the three defects from the ticket:
 
 import asyncio
 import base64
+import contextlib
 import cProfile
 import hashlib
 import json
@@ -2238,6 +2239,7 @@ async def test_pre_call_hook_refuses_the_request_when_the_scan_times_out(
     assert raised.value.status_code == 503
     assert raised.value.blocked_content is False
     assert "refused rather than forwarded unscanned" in raised.value.message
+    assert _recorded(data)["guardrail_status"] == "guardrail_failed_to_respond"
 
 
 @pytest.mark.asyncio
@@ -2431,6 +2433,46 @@ async def test_a_request_whose_texts_all_scanned_clean_does_not_wait_behind_a_ru
     await large
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", ["fail_closed", "fail_open"])
+async def test_a_request_right_after_a_timed_out_large_text_is_scanned_within_its_own_limit(
+    monkeypatch: pytest.MonkeyPatch, fallback: str
+):
+    """One large tool result that runs out of time must not use up the next request's limit, which under
+    fail_open would forward that request's secret unredacted."""
+
+    def scan_at_a_megabyte_a_second(lines: Sequence[str], first_owned_line: int = 1) -> frozenset[tuple[str, str]]:
+        time.sleep(sum(map(len, lines)) / 1_000_000)
+        return frozenset({("hunter2hunter2", "Secret Keyword")}) if any("hunter2hunter2" in line for line in lines) else frozenset()
+
+    monkeypatch.setattr(secret_detection, "_scan_lines", scan_at_a_megabyte_a_second)
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="hide-secrets",
+        event_hook="pre_call",
+        default_on=True,
+        scan_timeout_seconds=0.3,
+        scan_timeout_fallback=fallback,
+    )
+    large: Final = asyncio.create_task(_pre_call(guardrail, _clean_message_request("\n".join(["x" * 40_000] * 60))))
+    await asyncio.sleep(0.05)
+    data: Final = _clean_message_request("password=hunter2hunter2")
+    await _pre_call(guardrail, data)
+    assert data["messages"][0]["content"] == "password=[REDACTED]"
+    with contextlib.suppress(Exception):
+        await large
+
+
+@pytest.mark.parametrize("pragma", [True, False], ids=["allowlisted", "not_allowlisted"])
+def test_an_allowlist_pragma_covers_the_next_line_when_that_line_starts_a_new_scan_run(pragma: bool):
+    filler: Final = tuple(f"step {n:05d} " + "a" * 89 for n in range(325))
+    marker: Final = "# pragma: allowlist nextline secret" if pragma else "# the next line sets the db password"
+    secret_line: Final = 'db_password = "hunter2brahms9xQ7Lm"  # ' + "z" * 300
+    lines: Final = (*filler, marker, secret_line)
+    assert [run[-1] for run in secret_detection._line_runs(lines)] == [marker, secret_line]
+    redacted: Final = _guardrail().redact_text("\n".join(lines))
+    assert ("hunter2brahms9xQ7Lm" in redacted) is pragma
+
+
 class _CleanScanStore:
     def __init__(self) -> None:
         self.entries: Final[dict[str, tuple[object, float | None]]] = {}  # mutable-ok: stands in for Redis
@@ -2442,7 +2484,25 @@ class _CleanScanStore:
         self.entries.update({key: (value, ttl) for key, value in cache_list})
 
 
-def _worker(store: _CleanScanStore, **kwargs: object) -> _ENTERPRISE_SecretDetection:
+class _UnreachableCleanScanStore:
+    async def async_batch_get_cache(self, key_list: list[str]) -> Mapping[str, object]:  # mutable-ok: matches RedisCache
+        raise RuntimeError("Redis circuit breaker is open - skipping async_batch_get_cache")
+
+    async def async_set_cache_pipeline(self, cache_list: Sequence[tuple[str, object]], ttl: float | None = None) -> None:
+        raise RuntimeError("Redis circuit breaker is open - skipping async_set_cache_pipeline")
+
+
+@pytest.mark.asyncio
+async def test_an_unreachable_shared_cache_leaves_every_text_scanned_and_the_request_served():
+    scanned_by_a_failing_cache: Final = _worker(_UnreachableCleanScanStore())
+    data: Final = _clean_message_request(f"AWS_ACCESS_KEY_ID={AWS_KEY}", "nothing sensitive here")
+    await _pre_call(scanned_by_a_failing_cache, data)
+    await _writes_settled()
+    assert data["messages"][0]["content"] == "AWS_ACCESS_KEY_ID=[REDACTED]"
+    assert data["messages"][1]["content"] == "nothing sensitive here"
+
+
+def _worker(store: object, **kwargs: object) -> _ENTERPRISE_SecretDetection:
     from litellm_enterprise.enterprise_callbacks.secret_detection_shared_cache import SharedCleanScans
 
     return _ENTERPRISE_SecretDetection(

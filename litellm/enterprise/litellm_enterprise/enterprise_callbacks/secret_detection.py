@@ -115,14 +115,14 @@ def _digest(text: str) -> bytes:
 
 @dataclass(frozen=True, slots=True)
 class _ScanBudget:
+    """A request's scan time, counted from when the scan thread starts on it, so time spent waiting behind other
+    requests' scans never uses it up."""
+
     stop: threading.Event
-    deadline: float | None
+    limit: float | None
 
-    def remaining(self) -> float | None:
-        return None if self.deadline is None else max(0.0, self.deadline - time.monotonic())
-
-    def abandoned(self) -> bool:
-        return self.stop.is_set() or (self.deadline is not None and time.monotonic() >= self.deadline)
+    def abandoned_after(self, started: float) -> Callable[[], bool]:
+        return lambda: self.stop.is_set() or (self.limit is not None and time.monotonic() - started >= self.limit)
 
 _custom_plugins_path = "file://" + os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "secrets_plugins"
@@ -682,6 +682,9 @@ _SHELL_TRAILER: Final = re.compile(r"\\|#.*|-*\w[\w.-]*=\S*")
 
 _SCAN_SUFFIX: Final = ".py"
 
+# Characters scanned between checks of whether the request gave up, about a quarter second of detect-secrets work.
+_SCAN_RUN_CHARS: Final = 32768
+
 # Digests of scan inputs that held no secret, so the history an agent resends every turn is scanned once. 65536
 # digests take about 10 MB and hold a few hundred interleaved agent sessions per worker.
 _CLEAN_SCAN_CACHE_SIZE: Final = 65536
@@ -779,7 +782,7 @@ def _plugin_module(file: str) -> ModuleType:
     return module  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
 
 
-def _scan_lines(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
+def _scan_lines(lines: Sequence[str], first_owned_line: int = 1) -> frozenset[tuple[str, str]]:
     from detect_secrets import SecretsCollection
 
     secrets: Final = SecretsCollection()
@@ -790,8 +793,24 @@ def _scan_lines(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
         (found_secret.secret_value, found_secret.type)
         for file in secrets.files
         for found_secret in secrets[file]
-        if found_secret.secret_value is not None
+        if found_secret.secret_value is not None and found_secret.line_number >= first_owned_line
     )
+
+
+def _line_runs(lines: Sequence[str]) -> tuple[tuple[str, ...], ...]:
+    """Consecutive lines grouped into runs of about ``_SCAN_RUN_CHARS``, so a long text's scan can stop between runs."""
+    states: Final = itertools.accumulate(
+        (len(line) for line in lines), partial(_next_scan_run, _SCAN_RUN_CHARS), initial=(0, 0)
+    )
+    run_ids: Final = (state[0] for state in itertools.islice(states, 1, None))
+    return tuple(tuple(line for line, _ in run) for _, run in itertools.groupby(zip(lines, run_ids), key=lambda pair: pair[1]))
+
+
+def _next_scan_run(budget: int, state: tuple[int, int], size: int) -> tuple[int, int]:
+    run_id, total = state
+    if total and total + size > budget:
+        return run_id + 1, size
+    return run_id, total + size
 
 
 def _classify_line(state: tuple[bool, str | None], numbered: tuple[int, str]) -> tuple[bool, str | None]:
@@ -947,30 +966,47 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         digest: Final = _digest(message_content)
         if isinstance(plan, _UseScanResults) and digest in plan.findings:
             return [dict(secret) for secret in plan.findings[digest]]
-        return [dict(secret) for secret in self._scan(message_content, digest)]
+        return [dict(secret) for secret in self._scan(message_content, digest) or ()]
 
-    def _scan(self, text: str, digest: bytes) -> _Findings:
-        from detect_secrets.settings import transient_settings
+    def _scan(self, text: str, digest: bytes, abandoned: Callable[[], bool] = lambda: False) -> _Findings | None:
+        """The secrets in ``text``, or None when ``abandoned`` turned true before the last run of its lines.
 
+        Each run after the first is scanned behind the last line of the run before it, whose findings are dropped
+        there, so an allowlist pragma on a line's previous line still applies across runs."""
         if self._is_clean(digest):
             return ()
-        with _scan_lock, transient_settings(self._detect_secrets_config):
-            _register_plugin_classes()
-            found: Final = _scan_lines((*text.splitlines(), *_quoted_assignments(text)))
-        if not found:
+        runs: Final = _line_runs((*text.splitlines(), *_quoted_assignments(text)))
+        found: Final = tuple(
+            self._scan_run(run if index == 0 else (runs[index - 1][-1], *run), 1 if index == 0 else 2, abandoned)
+            for index, run in enumerate(runs)
+        )
+        if any(run is None for run in found):
+            return None
+        secrets: Final = frozenset(itertools.chain.from_iterable(run for run in found if run is not None))
+        if not secrets:
             self._remember_clean((digest,))
         return tuple(
             {"type": secret_type, "value": value}
-            for value, secret_type in sorted(found, key=lambda pair: (-len(pair[0]), pair[1], pair[0]))
+            for value, secret_type in sorted(secrets, key=lambda pair: (-len(pair[0]), pair[1], pair[0]))
         )
 
+    def _scan_run(
+        self, lines: Sequence[str], first_owned_line: int, abandoned: Callable[[], bool]
+    ) -> frozenset[tuple[str, str]] | None:
+        from detect_secrets.settings import transient_settings
+
+        if abandoned():
+            return None
+        with _scan_lock, transient_settings(self._detect_secrets_config):
+            _register_plugin_classes()
+            return _scan_lines(lines) if first_owned_line == 1 else _scan_lines(lines, first_owned_line)
+
     def _scan_texts(self, texts: Mapping[bytes, str], budget: _ScanBudget) -> Mapping[bytes, _Findings] | None:
-        """Scan each text in the scan thread, stopping before the next one once the request gave up on it."""
-        scanned: Final = tuple(
-            (digest, self._scan(text, digest))
-            for digest, text in itertools.takewhile(lambda _: not budget.abandoned(), texts.items())
-        )
-        return MappingProxyType(dict(scanned)) if len(scanned) == len(texts) else None
+        """Scan each text in the scan thread, stopping between runs of lines once the request gave up on it."""
+        abandoned: Final = budget.abandoned_after(time.monotonic())
+        scanned: Final = tuple((digest, self._scan(text, digest, abandoned)) for digest, text in texts.items())
+        finished: Final = {digest: findings for digest, findings in scanned if findings is not None}
+        return MappingProxyType(finished) if len(finished) == len(scanned) else None
 
     def _on_scan_timeout(self) -> None:
         if self._scan_timeout_fallback == "fail_open":
@@ -982,6 +1018,7 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
             )
             _scan_timed_out.set(True)
             return
+        _scan_timed_out.set(True)
         raise GuardrailRaisedException(
             guardrail_name=self.guardrail_name or GUARDRAIL_NAME,
             message=(
@@ -997,10 +1034,6 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         inline, so guardrails running beside this one cannot read the request before it is redacted."""
         if self.run_in_parallel:
             return redact()
-        budget: Final = _ScanBudget(
-            stop=threading.Event(),
-            deadline=None if self._scan_timeout_seconds is None else time.monotonic() + self._scan_timeout_seconds,
-        )
         collected: Final = _CollectScanInputs(texts=[])
         with _planned(collected):
             _ = redact()
@@ -1015,18 +1048,25 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         to_scan: Final = MappingProxyType({digest: texts[digest] for digest in unknown if digest not in shared})
         if not to_scan:
             return self._finish(redact, texts, MappingProxyType({}))
-        scan: Final = asyncio.get_running_loop().run_in_executor(
-            _scan_executor, contextvars.copy_context().run, partial(self._scan_texts, to_scan, budget)
-        )
+        budget: Final = _ScanBudget(stop=threading.Event(), limit=self._scan_timeout_seconds)
+        loop: Final = asyncio.get_running_loop()
+        started: Final = asyncio.Event()
+
+        def scan_once_started() -> Mapping[bytes, _Findings] | None:
+            _ = loop.call_soon_threadsafe(started.set)
+            return self._scan_texts(to_scan, budget)
+
+        scan: Final = loop.run_in_executor(_scan_executor, contextvars.copy_context().run, scan_once_started)
         try:
-            scanned: Final = await asyncio.wait_for(asyncio.shield(scan), timeout=budget.remaining())
+            _ = await started.wait()
+            scanned: Final = await asyncio.wait_for(asyncio.shield(scan), timeout=self._scan_timeout_seconds)
         except asyncio.TimeoutError:
             budget.stop.set()
             return self._on_scan_timeout()
         except asyncio.CancelledError:
             # A cancelled request is still logged, so it finishes redacting before the cancellation surfaces.
-            with contextlib.suppress(asyncio.TimeoutError):
-                late: Final = await asyncio.wait_for(asyncio.shield(scan), timeout=budget.remaining())
+            with contextlib.suppress(Exception):
+                late: Final = await asyncio.shield(scan)
                 if late is not None:
                     _ = self._finish(redact, texts, late)
             budget.stop.set()
@@ -1242,6 +1282,8 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         group with the successful ones in the monitor. Nameless legacy
         instances record nothing, matching ``_process_response``."""
         _masked_entity_count.set(None)
+        timed_out: Final = _scan_timed_out.get()
+        _scan_timed_out.set(False)
         if self.guardrail_name is None:
             raise e
         self.add_standard_logging_guardrail_information_to_request_data(
@@ -1249,7 +1291,7 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
             request_data=request_data,
             guardrail_status=(
                 "guardrail_intervened"
-                if self._is_guardrail_intervention(e)
+                if self._is_guardrail_intervention(e) and not timed_out
                 else "guardrail_failed_to_respond"
             ),
             duration=duration,
