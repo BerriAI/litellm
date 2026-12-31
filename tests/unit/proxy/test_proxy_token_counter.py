@@ -6782,6 +6782,28 @@ async def test_an_arn_in_front_of_a_claude_model_without_a_count_model_counts_li
 
 
 @pytest.mark.parametrize(
+    "fronted_model", ["anthropic.claude-haiku-4-5-20251001-v1:0", *_claude_rows_without_a_count_model()]
+)
+@pytest.mark.asyncio
+async def test_a_profile_deployment_without_a_region_counts_in_the_region_its_arn_names(
+    monkeypatch: pytest.MonkeyPatch, fronted_model: str
+):
+    monkeypatch.setenv("AWS_REGION_NAME", "eu-west-1")
+    arn: Final = _profile_arn(f"no region {fronted_model}")
+    bedrock: Final = _BedrockWithProfiles({arn: fronted_model})
+    _serve_profile_deployments(
+        monkeypatch, {"profile": (f"bedrock/{arn}", {})}, {"profile": {"aws_region_name": None}}
+    )
+
+    with _serving_bedrock(bedrock):
+        counted: Final = await _count_on("profile")
+
+    assert counted.total_tokens == 42
+    assert bedrock.count_paths
+    assert all(path.startswith("bedrock-runtime.us-east-1.amazonaws.com/") for path in bedrock.count_paths)
+
+
+@pytest.mark.parametrize(
     "model",
     [
         "bedrock/" + _profile_arn("profile lookup denied"),
