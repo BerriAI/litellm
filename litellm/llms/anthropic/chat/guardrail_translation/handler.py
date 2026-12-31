@@ -330,7 +330,7 @@ def _web_search_result_strings(block_idx: int, result_idx: int, result: object) 
     )
 
 
-def _is_server_tool_use(block: Mapping[str, object]) -> bool:
+def is_server_tool_use(block: Mapping[str, object]) -> bool:
     block_id: Final = block.get("id")
     match block.get("type"):
         case "server_tool_use":
@@ -347,7 +347,7 @@ def _web_search_block_strings(
     """The strings a client reads off a native web search block: the ``server_tool_use`` query and each
     ``web_search_tool_result`` result's title and url."""
     match block.get("type"):
-        case "server_tool_use" | "tool_use" if with_query and _is_server_tool_use(block):
+        case "server_tool_use" | "tool_use" if with_query and is_server_tool_use(block):
             tool_input: Final = as_str_mapping(block.get("input"))
             query: Final = None if tool_input is None else tool_input.get("query")
             return (_WebSearchString(block_idx, None, "query", query),) if isinstance(query, str) and query else ()
@@ -378,7 +378,7 @@ def _rewritten_web_search_block(
     block: Mapping[str, object], rewrites: Sequence[tuple[_WebSearchString, str]]
 ) -> Mapping[str, object]:
     by_location: Final = MappingProxyType({(target.result_idx, target.field): value for target, value in rewrites})
-    if _is_server_tool_use(block):
+    if is_server_tool_use(block):
         query: Final = by_location.get((None, "query"))
         tool_input: Final = as_str_mapping(block.get("input")) or MappingProxyType({})
         return block if query is None else {**block, "input": {**tool_input, "query": query}}
@@ -2092,7 +2092,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         tool_calls_to_check: Final[list[ChatCompletionToolCallChunk]] = []
         task_mappings: Final[list[tuple[int, int | None]]] = []
 
-        response_content: Final = self._get_response_content(response)
+        response_content: Final = self.response_content(response)
         if not response_content:
             return response
 
@@ -2449,7 +2449,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         )
 
     @staticmethod
-    def _get_response_content(response: object) -> Sequence[object]:
+    def response_content(response: object) -> Sequence[object]:
         """Extract content list from a dict or object response."""
         if isinstance(response, dict):
             return response.get("content", []) or []

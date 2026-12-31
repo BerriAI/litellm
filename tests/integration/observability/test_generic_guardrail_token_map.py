@@ -3,6 +3,7 @@ import re
 import threading
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from functools import reduce
@@ -15,7 +16,8 @@ import httpx
 import pytest
 import yaml
 from anthropic import Anthropic
-from anthropic.types import MessageParam, ToolParam
+from anthropic.types import Message, MessageParam, ToolParam
+from integration._support.anthropic_thinking import message_events, redacted_events, sse_chunks, thinking_events
 from integration._support.client import Gateway, eventually, gateway_from_environment, list_value, object_value
 from integration._support.process import owned_proxy_process
 from integration._support.wire import Reply, Request, Wire, wire_server
@@ -51,6 +53,7 @@ REPLY_BLOCKER_IN_CODE: Final = "reply-blocker-in-code"
 BLOCKED_REPLY: Final = "the reply names a recipient"
 HIDDEN_WORD: Final = "[HIDDEN]"
 MODEL: Final = "token-map-model"
+MESSAGES_MODEL: Final = "token-map-messages"
 DOWN_MODEL: Final = "token-map-down"
 CUT_MODEL: Final = "token-map-cut"
 GUARDED_MODEL: Final = "token-map-guarded"
@@ -269,6 +272,56 @@ def _complete(identity: str, text: str, call: ToolCall | None, choices: int) -> 
     )
 
 
+def _native_messages(identity: str, text: str, placeholders: list[str], stream: bool) -> Reply:
+    block_input: Final[dict[str, JsonValue]] = {"who": [*placeholders]}
+    tool: Final[dict[str, JsonValue]] = {
+        "type": "tool_use",
+        "id": "tool_1",
+        "name": "lookup_profile",
+        "input": block_input,
+    }
+    thinking: Final = {"type": "thinking", "thinking": EMAIL_PLACEHOLDER, "signature": EMAIL_PLACEHOLDER}
+    redacted: Final = {"type": "redacted_thinking", "data": EMAIL_PLACEHOLDER}
+    if not stream:
+        return Reply(
+            body=json.dumps(
+                {
+                    "id": identity,
+                    "type": "message",
+                    "role": "assistant",
+                    "model": MESSAGES_MODEL,
+                    "content": [thinking, redacted, {"type": "text", "text": text}, tool],
+                    "stop_reason": "tool_use",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 12, "output_tokens": 9},
+                }
+            ).encode()
+        )
+
+    def deltas(
+        index: int, start: dict[str, JsonValue], kind: str, field: str, value: str
+    ) -> tuple[dict[str, JsonValue], ...]:
+        return (
+            {"type": "content_block_start", "index": index, "content_block": start},
+            *(
+                {"type": "content_block_delta", "index": index, "delta": {"type": kind, field: piece}}
+                for piece in _pieces(value, 4)
+            ),
+            {"type": "content_block_stop", "index": index},
+        )
+
+    events: Final = message_events(
+        identity,
+        (
+            thinking_events(0, [EMAIL_PLACEHOLDER], [EMAIL_PLACEHOLDER]),
+            redacted_events(1, EMAIL_PLACEHOLDER),
+            deltas(2, {"type": "text", "text": ""}, "text_delta", "text", text),
+            deltas(3, {**tool, "input": {}}, "input_json_delta", "partial_json", json.dumps(block_input)),
+        ),
+    )
+    return Reply(content_type="text/event-stream", chunks=sse_chunks(events))
+
+
 def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
     def respond(request: Request) -> Reply:
         if request.method == "GET":
@@ -290,6 +343,8 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
             if body.get("tools") == TOOLS_CALLED_WITHOUT_A_WORD
             else "Writing to " + " and ".join(placeholders) + "."
         )
+        if request.target.partition("?")[0].endswith("/messages"):
+            return _native_messages(identity, text, placeholders, bool(body.get("stream")))
         split_name: Final = ToolCall("send_", json.dumps({"who": placeholders}), rest_of_name="email")
         logs_next: Final = ToolCall("log_", json.dumps({"to": placeholders}), "call_2", rest_of_name="email")
         call: Final = (
@@ -411,6 +466,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                     **config,
                     "model_list": [
                         _model(MODEL, provider.url),
+                        _model(MESSAGES_MODEL, provider.url, model="anthropic/claude-opus-5-6"),
                         _model(DOWN_MODEL, provider.url, model=f"openai/{DOWN_MODEL}"),
                         _model(CUT_MODEL, provider.url, model=f"openai/{CUT_MODEL}"),
                         _model(GUARDED_MODEL, provider.url, guardrails=[TOKEN_MAP]),
@@ -632,32 +688,46 @@ def test_a_guardrail_balanced_over_two_services_restores_the_reply_and_keeps_the
     _assert_the_logs_keep_the_placeholders(rig, marker, EMAIL)
 
 
-@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
-def test_messages_restores_text_and_tool_inputs_and_keeps_provider_and_logs_masked(rig: Rig, stream: bool) -> None:
-    marker: Final = _marker()
-    messages: Final[tuple[MessageParam, ...]] = (
-        {"role": "user", "content": f"Look up {EMAIL} for {NAME} ({marker})"},
-    )
+def _messages(
+    rig: Rig,
+    model: str,
+    marker: str,
+    email: str,
+    *,
+    stream: bool,
+    call_id: str,
+    guardrails: tuple[str, ...] = (TOKEN_MAP, TOKEN_MAP_NAMES),
+) -> Message:
+    messages: Final[tuple[MessageParam, ...]] = ({"role": "user", "content": f"Look up {email} for {NAME} ({marker})"},)
     tools: Final[tuple[ToolParam, ...]] = (
         {"name": "lookup_profile", "input_schema": {"type": "object", "properties": {"who": {"type": "array"}}}},
     )
-    extra: Final = {"guardrails": [TOKEN_MAP, TOKEN_MAP_NAMES]}
-    _ = rig.provider.drain()
-    _ = rig.pii.drain()
+    extra: Final = {"guardrails": list(guardrails)}
     with Anthropic(
         api_key=rig.gateway.key,
         base_url=str(rig.gateway.client.base_url),
         max_retries=0,
-        http_client=httpx.Client(trust_env=False, timeout=30),
+        default_headers={"x-litellm-call-id": call_id},
+        http_client=httpx.Client(trust_env=False, timeout=60),
     ) as client:
         if stream:
             with client.messages.stream(
-                model=MODEL, max_tokens=256, messages=messages, tools=tools, extra_body=extra
+                model=model, max_tokens=256, messages=messages, tools=tools, extra_body=extra
             ) as events:
-                answer = events.get_final_message()
-        else:
-            answer = client.messages.create(model=MODEL, max_tokens=256, messages=messages, tools=tools, extra_body=extra)
+                return events.get_final_message()
+        return client.messages.create(model=model, max_tokens=256, messages=messages, tools=tools, extra_body=extra)
 
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_messages_restores_text_and_tool_inputs_and_keeps_provider_and_logs_masked(rig: Rig, stream: bool) -> None:
+    marker: Final = _marker()
+    _ = rig.provider.drain()
+    _ = rig.pii.drain()
+    answer: Final = _messages(rig, MESSAGES_MODEL, marker, EMAIL, stream=stream, call_id=str(uuid.uuid4()))
+    assert [(part.thinking, part.signature) for part in answer.content if part.type == "thinking"] == [
+        (EMAIL_PLACEHOLDER, EMAIL_PLACEHOLDER)
+    ]
+    assert [part.data for part in answer.content if part.type == "redacted_thinking"] == [EMAIL_PLACEHOLDER]
     assert [part.text for part in answer.content if part.type == "text"] == [f"Writing to {EMAIL} and {NAME}."]
     assert [(part.name, part.input) for part in answer.content if part.type == "tool_use"] == [
         ("lookup_profile", {"who": [EMAIL, NAME]})
@@ -666,6 +736,39 @@ def test_messages_restores_text_and_tool_inputs_and_keeps_provider_and_logs_mask
     assert len(sent) == 1 and EMAIL_PLACEHOLDER in sent[0] and EMAIL not in sent[0], sent
     assert _guardrail_calls(rig) == ["request", "request"]
     _assert_the_logs_keep_the_placeholders(rig, marker, EMAIL, NAME_FRAGMENT)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_messages_checks_the_masked_reply_before_the_client_receives_the_value(rig: Rig, stream: bool) -> None:
+    _ = rig.moderation.drain()
+    _ = rig.pii.drain()
+    answer: Final = _messages(
+        rig,
+        MESSAGES_MODEL,
+        _marker(),
+        EMAIL,
+        stream=stream,
+        call_id=str(uuid.uuid4()),
+        guardrails=(TOKEN_MAP, REPLY_MODERATION),
+    )
+    assert [part.input for part in answer.content if part.type == "tool_use"] == [{"who": [EMAIL]}]
+    assert _guardrail_calls(rig) == ["request"]
+    checks: Final = [item.body.decode() for item in rig.moderation.drain()]
+    assert checks and any(EMAIL_PLACEHOLDER in checked for checked in checks)
+    assert all(EMAIL not in checked for checked in checks)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_messages_sharing_a_call_id_and_alias_restore_each_requests_own_value(rig: Rig, stream: bool) -> None:
+    call_id: Final = str(uuid.uuid4())
+
+    def restored(email: str) -> list[object]:
+        answer: Final = _messages(rig, MESSAGES_MODEL, _marker(), email, stream=stream, call_id=call_id)
+        return [part.input for part in answer.content if part.type == "tool_use"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        answers: Final = tuple(pool.map(restored, (EMAIL, OTHER_EMAIL)))
+    assert answers == ([{"who": [EMAIL, NAME]}], [{"who": [OTHER_EMAIL, NAME]}])
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
@@ -938,7 +1041,6 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
             TOKEN_MAP,
         ),
         ("/v1/responses", {"input": f"Email {EMAIL}"}, TOKEN_MAP),
-        ("/v1/messages", {"messages": [{"role": "user", "content": f"Email {EMAIL}"}], "max_tokens": 64}, TOKEN_MAP),
     ],
     ids=[
         "legacy_functions",
@@ -950,7 +1052,6 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
         "one_reply_from_each_of_two_models",
         "policy_that_lets_a_failed_guardrail_through",
         "responses_api",
-        "messages_api",
     ],
 )
 def test_a_token_map_the_reply_cannot_use_refuses_the_request_before_the_model_is_called(

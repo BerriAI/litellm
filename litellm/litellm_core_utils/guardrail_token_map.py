@@ -26,7 +26,7 @@ CONFLICTING_TOKEN_MAP: Final = (
     "that overlaps a placeholder of another guardrail, so the request was refused"
 )
 UNRESTORABLE_TOKEN_MAP: Final = (
-    "the guardrail returned a token_map, which is only restored on proxy /chat/completions requests that run the "
+    "the guardrail returned a token_map, which is only restored on proxy /chat/completions or /v1/messages requests that run the "
     "guardrail in pre_call mode (not in a pre_call policy pipeline, with run_in_parallel, with scan_raw_request or "
     "on a fallback model alone) and use no legacy functions, custom tools, comma-separated models or MCP tools with "
     "require_approval: never, so the request was refused"

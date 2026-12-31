@@ -556,7 +556,10 @@ class UnifiedLLMGuardrails(CustomLogger):
     ) -> None:
         if not guardrail.supports_token_map() or guardrail.scan_raw_request:
             return
-        if call_type != CallTypes.acompletion.value:
+        messages: Final = (
+            call_type == CallTypes.anthropic_messages.value and user_api_key_dict.request_route == "/v1/messages"
+        )
+        if not messages and call_type != CallTypes.acompletion.value:
             return
         if _runs_or_hides_tool_calls(data) or _asks_every_listed_model(data):
             return
@@ -565,7 +568,10 @@ class UnifiedLLMGuardrails(CustomLogger):
         )
         if runs_before_the_call is not True:
             return
-        if self._resolve_transform_call_type(user_api_key_dict, load_guardrail_translation_mappings()) is None:
+        if (
+            not messages
+            and self._resolve_transform_call_type(user_api_key_dict, load_guardrail_translation_mappings()) is None
+        ):
             return
         token_maps_of(data.get("litellm_logging_obj")).open_slot(guardrail.guardrail_name)
 
@@ -577,8 +583,14 @@ class UnifiedLLMGuardrails(CustomLogger):
         token_maps: Final = token_maps_of(logging_obj)
         if not token_maps.restores_reply():
             return response
-        translation: Final = _as_endpoint_translation(load_guardrail_translation_mappings()[CallTypes.acompletion]())
         try:
+            if user_api_key_dict.request_route == "/v1/messages":
+                from litellm.proxy.anthropic_endpoints.token_map import restored_messages_reply
+
+                return restored_messages_reply(response, token_maps.restoring, request_data)
+            translation: Final = _as_endpoint_translation(
+                load_guardrail_translation_mappings()[CallTypes.acompletion]()
+            )
             return await translation.process_output_response(
                 response=copy.deepcopy(response),
                 guardrail_to_apply=_REPLY_RESTORER,

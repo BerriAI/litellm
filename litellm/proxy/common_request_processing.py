@@ -417,6 +417,7 @@ if TYPE_CHECKING:
     ProxyConfig = _ProxyConfig
 else:
     ProxyConfig = Any
+from litellm.litellm_core_utils.guardrail_token_map import token_maps_of
 from litellm.litellm_core_utils.total_deadline import (
     TOTAL_TIMEOUT_FIELD,
     TOTAL_TIMEOUT_HEADER,
@@ -433,6 +434,7 @@ from litellm.proxy.anthropic_endpoints.answered_status import with_answered_stat
 from litellm.proxy.anthropic_endpoints.streaming_model_restamp import (
     AnthropicStreamModelRestamper,
 )
+from litellm.proxy.anthropic_endpoints.token_map import restored_messages_stream
 from litellm.proxy.litellm_pre_call_utils import (
     ROUTER_SCHEDULED_ROUTE_TYPES,
     SCHEDULER_PRIORITY_HEADER,
@@ -6771,7 +6773,7 @@ class ProxyBaseLLMRequestProcessing:
             block_reply.record(frame)
             return frame
 
-        return wrap_sse_stream_with_keepalive_pings(
+        masked: Final = wrap_sse_stream_with_keepalive_pings(
             stream=ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
                 response=response,
                 user_api_key_dict=user_api_key_dict,
@@ -6790,6 +6792,9 @@ class ProxyBaseLLMRequestProcessing:
             error_frame_after_start=_anthropic_refusal_sse_frame,
             holds_first_ping=lambda: getattr(response, "awaits_fallback", False) is True,
         )
+
+        token_maps: Final = token_maps_of(request_data.get("litellm_logging_obj"))
+        return restored_messages_stream(masked, token_maps, request_data) if token_maps.restores_reply() else masked
 
     process_chunk_with_cost_injection = staticmethod(process_chunk_with_cost_injection)
     _process_chunk_with_cost_injection = process_chunk_with_cost_injection

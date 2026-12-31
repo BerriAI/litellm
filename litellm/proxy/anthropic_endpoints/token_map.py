@@ -1,0 +1,188 @@
+import codecs
+import io
+import json
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Mapping
+from contextlib import aclosing
+from typing import Final
+
+from pydantic import BaseModel, TypeAdapter
+
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, loads_json_object
+from litellm.litellm_core_utils.guardrail_token_map import (
+    GuardrailTokenMaps,
+    StreamingTokenText,
+    TokenMap,
+    restored_json,
+    restored_json_reply,
+    restored_text,
+)
+from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler, is_server_tool_use
+from litellm.llms.anthropic.messages.stream_assembly import anthropic_sse_frames
+from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines
+
+_STRING: Final = TypeAdapter(str)
+
+
+def _with_fields(original: object, fields: Mapping[str, object]) -> object:
+    if isinstance(original, BaseModel):
+        return original.model_copy(update=fields)
+    return {**(as_str_mapping(original) or {}), **fields}
+
+
+def _fields(block: object) -> Mapping[str, object]:
+    return block.model_dump() if isinstance(block, BaseModel) else as_str_mapping(block) or {}
+
+
+def _input_value(value: object, token_map: TokenMap) -> object:
+    if isinstance(value, str):
+        return _STRING.validate_json(restored_json(json.dumps(value, ensure_ascii=False), token_map))
+    mapping: Final = as_str_mapping(value)
+    if mapping is not None:
+        return {key: _input_value(child, token_map) for key, child in mapping.items()}
+    items: Final = as_object_list(value)
+    return [_input_value(child, token_map) for child in items] if items is not None else value
+
+
+def _restored_block(block: object, token_map: TokenMap, *, json_text: bool) -> object:
+    match _fields(block):
+        case {"type": "text", "text": str() as text}:
+            changed: Final = restored_json_reply(text, token_map) if json_text else restored_text(text, token_map).text
+            return _with_fields(block, {"text": changed}) if changed != text else block
+        case {"type": "tool_use", "input": value} as fields if not is_server_tool_use(fields):
+            return _with_fields(block, {"input": _input_value(value, token_map)})
+        case _:
+            return block
+
+
+def _json_text(request_data: Mapping[str, object]) -> bool:
+    config: Final = as_str_mapping(request_data.get("output_config")) or {}
+    fmt: Final = as_str_mapping(config.get("format") or request_data.get("output_format")) or {}
+    return fmt.get("type") == "json_schema"
+
+
+def restored_messages_reply(response: object, token_map: TokenMap, request_data: Mapping[str, object]) -> object:
+    blocks: Final = AnthropicMessagesHandler.response_content(response)
+    if not blocks:
+        return response
+    json_text: Final = _json_text(request_data)
+    content: Final = [_restored_block(block, token_map, json_text=json_text) for block in blocks]
+    return _with_fields(response, {"content": content})
+
+
+async def _decoded(stream: AsyncIterable[str | bytes]) -> AsyncIterator[str]:
+    decoder: Final = codecs.getincrementaldecoder("utf-8")()
+    async for chunk in stream:
+        yield decoder.decode(chunk) if isinstance(chunk, bytes) else chunk
+    tail: Final = decoder.decode(b"", final=True)
+    if tail:
+        yield tail
+
+
+async def _frames(stream: AsyncIterable[str | bytes]) -> AsyncIterator[str]:
+    held: Final = io.StringIO()
+    async for line in aiter_sse_lines(_decoded(stream)):
+        _ = held.write(line + "\n")
+        if not line:
+            yield held.getvalue()
+            _ = held.seek(0)
+            _ = held.truncate()
+    if held.tell():
+        yield held.getvalue()
+
+
+def _event_frame(event: Mapping[str, object], raw: str = "") -> str:
+    fields: Final = tuple(line for line in raw.split("\n") if line and line.partition(":")[0] != "data")
+    header: Final = fields if raw else (f"event: {event['type']}",)
+    return "\n".join((*header, f"data: {json.dumps(event, ensure_ascii=False)}", "", ""))
+
+
+class _Block:
+    def __init__(self, kind: str, token_map: TokenMap, *, json_text: bool) -> None:
+        self.kind: Final = kind
+        self._tokens: Final = token_map
+        self._document: Final = io.StringIO() if kind == "tool_use" else None
+        self._text: Final = StreamingTokenText(token_map, as_json=json_text)
+
+    def append(self, piece: str) -> str:
+        if self._document is None:
+            return self._text.append(piece)
+        _ = self._document.write(piece)
+        return ""
+
+    def finish(self) -> str:
+        if self._document is None:
+            return self._text.finish()
+        raw: Final = self._document.getvalue()
+        parsed: Final = loads_json_object(raw)
+        if parsed is None:
+            return restored_json(raw, self._tokens)
+        return json.dumps(_input_value(parsed, self._tokens), ensure_ascii=False)
+
+
+class _MessageStream:
+    def __init__(self, token_map: TokenMap, *, json_text: bool) -> None:
+        self._tokens: Final = token_map
+        self._json_text: Final = json_text
+        self._blocks: Final[dict[int, _Block]] = {}  # mutable-ok: one cursor per open content block
+
+    def frame(self, raw: str) -> str:
+        frames: Final = anthropic_sse_frames((raw,))
+        if not frames:
+            return raw
+        event: Final = frames[0].event
+        match event:
+            case {"type": "content_block_start", "index": int() as index, "content_block": opening}:
+                block: Final = as_str_mapping(opening)
+                if block is None or is_server_tool_use(block):
+                    return raw
+                kind: Final = block.get("type")
+                if not isinstance(kind, str) or kind not in ("text", "tool_use"):
+                    return raw
+                state: Final = _Block(kind, self._tokens, json_text=self._json_text)
+                self._blocks[index] = state
+                if kind == "text" and isinstance(text := block.get("text"), str):
+                    return (
+                        raw
+                        if (visible_text := state.append(text)) == text
+                        else _event_frame({**event, "content_block": {**block, "text": visible_text}}, raw)
+                    )
+                start: Final = _restored_block(block, self._tokens, json_text=self._json_text)
+                return raw if start == block else _event_frame({**event, "content_block": start}, raw)
+            case {"type": "content_block_delta", "index": int() as index, "delta": delta}:
+                block_state: Final = self._blocks.get(index)
+                fields: Final = as_str_mapping(delta) or {}
+                if block_state is None:
+                    return raw
+                field, delta_kind = (
+                    ("text", "text_delta") if block_state.kind == "text" else ("partial_json", "input_json_delta")
+                )
+                piece: Final = fields.get(field)
+                if fields.get("type") != delta_kind or not isinstance(piece, str):
+                    return raw
+                visible: Final = block_state.append(piece)
+                return raw if visible == piece else _event_frame({**event, "delta": {**fields, field: visible}}, raw)
+            case {"type": "content_block_stop", "index": int() as index}:
+                closed: Final = self._blocks.pop(index, None)
+                if closed is None or not (last := closed.finish()):
+                    return raw
+                ending: Final = (
+                    {"type": "text_delta", "text": last}
+                    if closed.kind == "text"
+                    else {"type": "input_json_delta", "partial_json": last}
+                )
+                return _event_frame({"type": "content_block_delta", "index": index, "delta": ending}) + raw
+            case _:
+                return raw
+
+
+async def restored_messages_stream(
+    stream: AsyncGenerator[str, None], token_maps: GuardrailTokenMaps, request_data: Mapping[str, object]
+) -> AsyncGenerator[str, None]:
+    token_maps.serves_a_stream = True
+    state: Final = _MessageStream(token_maps.restoring, json_text=_json_text(request_data))
+    try:
+        async with aclosing(stream):
+            async for frame in _frames(stream):
+                yield state.frame(frame)
+    finally:
+        token_maps.drop()
