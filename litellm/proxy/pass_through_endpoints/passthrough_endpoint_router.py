@@ -213,6 +213,7 @@ class PassthroughEndpointRouter:
             query_params,
             endpoint,
             with_named_credential,
+            names_unloaded_credential,
         )
 
     @staticmethod
