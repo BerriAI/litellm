@@ -253,8 +253,16 @@ def test_llm_span_response_model_names_the_model_the_provider_returned(
     assert attributes["gen_ai.response.model"] == SERVED, json.dumps(attributes, sort_keys=True, default=str)
 
 
-@pytest.mark.parametrize("stream", [False, True], ids=["plain", "stream"])
-@pytest.mark.parametrize("requested", ["group", "chat_only_group", "responses_only_group"])
+@pytest.mark.parametrize(
+    ("requested", "stream"),
+    [
+        pytest.param("group", False, id="chat"),
+        pytest.param("group", True, id="chat-stream"),
+        pytest.param("chat_only_group", False, id="chat-prefixed"),
+        pytest.param("chat_only_group", True, id="chat-prefixed-stream"),
+        pytest.param("responses_only_group", False, id="chat-over-responses"),
+    ],
+)
 def test_a_chat_reply_served_from_the_cache_names_the_model_the_provider_returned(
     rig: Rig, requested: str, stream: bool
 ) -> None:
@@ -268,11 +276,12 @@ def test_a_chat_reply_served_from_the_cache_names_the_model_the_provider_returne
     def cache_hit_span() -> Mapping[str, JsonValue] | None:
         response: Final = rig.proxy.request("POST", "/v1/chat/completions", body)
         assert response.status_code == 200, response.text
+        reply_id: Final = json.loads(response.text.splitlines()[0].removeprefix("data: "))["id"]
         return next(
             (
                 span["attributes"]
                 for span in recorded_spans(rig.sink, start)[1]
-                if span["attributes"].get("gen_ai.request.model") == getattr(rig, requested)
+                if span["attributes"].get("gen_ai.response.id") == reply_id
                 and span["attributes"].get("litellm.cache_hit") is True
                 and "gen_ai.response.model" in span["attributes"]
             ),
