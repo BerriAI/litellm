@@ -617,6 +617,26 @@ def raise_if_body_param_mistyped(route_type: str, data: Mapping[str, object]) ->
     )
 
 
+class ProxyUnqueueableRequestError(ProxyException):
+    def __init__(self, param: str, what: str) -> None:
+        super().__init__(
+            message=(
+                f"{what} cannot wait in the proxy's priority queue, so /queue/chat/completions refuses it. "
+                "Send it to /v1/chat/completions instead."
+            ),
+            type="invalid_request_error",
+            param=param,
+            code=status.HTTP_400_BAD_REQUEST,
+        )
+
+
+def _raise_if_the_proxy_router_cannot_queue(request_fields: Mapping[str, object]) -> None:
+    if "user_config" in request_fields:
+        raise ProxyUnqueueableRequestError("user_config", "A request with its own user_config")
+    if _is_a2a_agent_model(request_fields.get("model")):
+        raise ProxyUnqueueableRequestError("model", "An agent model")
+
+
 class ProxyCommaSeparatedModelsStreamError(ProxyException):
     def __init__(self) -> None:
         super().__init__(
@@ -1319,6 +1339,8 @@ async def _route_request_single_attempt(
         if "generationConfig" in data and "config" not in data:
             data["config"] = data.pop("generationConfig")
     request_fields: Final = _REQUEST_FIELDS.validate_python(data)
+    if queued:
+        _raise_if_the_proxy_router_cannot_queue(request_fields)
     if not is_blank_credential(request_fields.get("api_key")) or not is_blank_credential(
         request_fields.get("api_base")
     ):
@@ -1329,6 +1351,7 @@ async def _route_request_single_attempt(
 
     elif (
         route_type == "acompletion"
+        and not queued
         and isinstance(comma_separated_models := data.get("model"), str)
         and "," in comma_separated_models
         and llm_router is not None

@@ -719,7 +719,7 @@ def test_the_queue_answers_and_calls_the_provider_as_chat_does_for_the_same_requ
     assert (queue_status, queue_body) == (chat_status, chat_body)
 
 
-def test_the_queue_routes_a_client_user_config_as_chat_does(
+def test_the_queue_refuses_a_client_user_config_it_cannot_queue_while_chat_routes_it(
     client: TestClient,
     auth_as: Callable[..., AbstractContextManager[None]],
     monkeypatch: pytest.MonkeyPatch,
@@ -733,12 +733,59 @@ def test_the_queue_routes_a_client_user_config_as_chat_does(
     }
     user_config: Final = {"model_list": [{"model_name": "gpt-4", "litellm_params": callers_own_deployment}]}
     chat, queued = _send_to_both_routes(client, auth_as, monkeypatch, {}, {"messages": HI, "user_config": user_config})
-    chat_status, chat_body, chat_call = chat
+    chat_status, _, chat_call = chat
     queue_status, queue_body, queue_call = queued
 
-    assert chat_status == 200
-    assert queue_call == chat_call
-    assert (queue_status, queue_body) == (chat_status, chat_body)
+    assert (chat_status, _fields(chat_call).get("model")) == (200, "gpt-4o-mini")
+    assert queue_status == 400
+    assert _fields(_fields(queue_body).get("error")).get("param") == "user_config"
+    assert queue_call is None
+
+
+def test_the_queue_refuses_an_agent_model_it_cannot_queue(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _queue_router(monkeypatch, default_priority=0)
+    with patch("litellm.proxy.agent_endpoints.a2a_routing.route_a2a_agent_request") as route_to_agent:
+        with auth_as():
+            response: Final = client.post(
+                "/queue/chat/completions", json={"model": "a2a/my-agent", "messages": HI, "priority": 0}
+            )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "model"
+    assert route_to_agent.call_count == 0
+
+
+def test_the_queue_serves_a_model_group_whose_name_has_a_comma_as_one_group(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt,eu",
+                "litellm_params": {"model": "openai/gpt-4", "api_key": "sk-queue-test", "mock_response": "from gpt,eu"},
+            }
+        ],
+        default_priority=0,
+    )
+    for name, value in (
+        ("llm_router", router),
+        ("llm_model_list", router.registry().all()),
+        ("prisma_client", None),
+        ("general_settings", {}),
+        ("user_model", None),
+    ):
+        monkeypatch.setattr(proxy_server, name, value)
+    with auth_as():
+        response: Final = client.post("/queue/chat/completions", json={"model": "gpt,eu", "messages": HI})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["choices"][0]["message"]["content"] == "from gpt,eu"
 
 
 MESSAGE_REDACTION_OPT_OUTS: Final = {
