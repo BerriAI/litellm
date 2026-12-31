@@ -6701,6 +6701,7 @@ class ProxyConfig:
     ) -> None:
         self._read_bucket_config: Final = read_bucket_config
         self._schedule_model_info_refresh: Final = schedule_model_info_refresh
+        self._model_info_refresh_pending: bool = False
         self._config_models_on_router: Mapping[str, Mapping[str, object]] = MappingProxyType({})
         self._config_model_ids: frozenset[str] = frozenset()
         self._config_models_file_path: str | None = None
@@ -8885,7 +8886,8 @@ class ProxyConfig:
 
     def add_deployments_and_refresh_model_info(self, db_models: Sequence[_ProxyModelRow]) -> int:
         added: Final = self._add_deployment(db_models=list(db_models))
-        if added > 0:
+        if added > 0 or self._model_info_refresh_pending:
+            self._model_info_refresh_pending = False
             self._schedule_model_info_refresh()
         return added
 
@@ -10544,7 +10546,7 @@ class ProxyConfig:
         with model_cost_registration_batch():
             loads: Final = tuple(self._load_db_model(router, row) for row in read.changed)
         if "changed" in loads:
-            self._schedule_model_info_refresh()
+            self._model_info_refresh_pending = True
         loaded_now: Final = frozenset(
             row.model_id for row, load in zip(read.changed, loads, strict=True) if load != "failed"
         )

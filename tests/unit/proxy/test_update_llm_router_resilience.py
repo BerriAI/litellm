@@ -573,27 +573,29 @@ class TestModelRoutesReloadForQuotaChecks:
         assert outcome == ModelRoutesReload(routes_current=True)
         assert sorted(router.registry().names(kind="ids")) == ["cfg-flagged", "db-kept"]
 
-    @pytest.mark.parametrize(
-        "changed_rows",
-        [
-            pytest.param((_db_row("db-kept", _NEW_ROUTE),), id="a model moves"),
-            pytest.param((_db_row("db-kept", _OLD_ROUTE), _db_row("db-added", _OLD_ROUTE)), id="a model is added"),
-        ],
-    )
     @pytest.mark.asyncio
-    async def test_a_reload_refreshes_discovered_model_info_only_when_it_adds_or_moves_a_model(
-        self, monkeypatch: pytest.MonkeyPatch, changed_rows: Sequence[LiteLLM_ProxyModelTable]
+    async def test_quota_reloads_that_move_models_leave_one_model_info_refresh_to_the_periodic_reload(
+        self, monkeypatch: pytest.MonkeyPatch
     ):
         refresh: Final = MagicMock()
+        proxy_config: Final = ProxyConfig(schedule_model_info_refresh=refresh)
         router: Final = _router_with(("db-kept", _OLD_ROUTE, True))
-        await self._reload(monkeypatch, router, [_db_row("db-kept", _OLD_ROUTE)], schedule_model_info_refresh=refresh)
+        await self._reload(monkeypatch, router, [_db_row("db-kept", _OLD_ROUTE)], proxy_config=proxy_config)
+        proxy_config.add_deployments_and_refresh_model_info(db_models=[])
         refresh.reset_mock()
 
-        await self._reload(monkeypatch, router, changed_rows, schedule_model_info_refresh=refresh)
-        refreshes_after_the_change: Final = refresh.call_count
-        await self._reload(monkeypatch, router, changed_rows, schedule_model_info_refresh=refresh)
+        await self._reload(monkeypatch, router, [_db_row("db-kept", _NEW_ROUTE)], proxy_config=proxy_config)
+        await self._reload(
+            monkeypatch,
+            router,
+            [_db_row("db-kept", _OLD_ROUTE), _db_row("db-added", _OLD_ROUTE)],
+            proxy_config=proxy_config,
+        )
+        refreshes_during_quota_reloads: Final = refresh.call_count
+        proxy_config.add_deployments_and_refresh_model_info(db_models=[])
+        proxy_config.add_deployments_and_refresh_model_info(db_models=[])
 
-        assert (refreshes_after_the_change, refresh.call_count) == (1, 1)
+        assert (refreshes_during_quota_reloads, refresh.call_count) == (0, 1)
 
 
 class TestDeleteDeploymentResilience:
