@@ -65,6 +65,8 @@ LEGACY_FUNCTIONS_MODEL: Final = "token-map-legacy-functions"
 JSON_MODEL: Final = "token-map-json"
 PERMISSIVE_POLICY_MODEL: Final = "token-map-permissive-policy"
 RESPONSES_JSON_MODEL: Final = "token-map-responses-json"
+RESPONSES_EXTRA_JSON: Final = "token-map-responses-extra-json"
+RESPONSES_EXTRA_TEXT: Final = "token-map-responses-extra-text"
 BACKGROUND_REPLY: Final = "respond with a background run"
 NUMERIC_ALIAS: Final = "return the numeric alias alongside its count"
 SLOW_READER: Final = "reads-a-slow-stream"
@@ -294,6 +296,10 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
             return Reply(content_type="text/event-stream", chunks=(opening, b""), abort_after=1)
         sent: Final = json.dumps(body.get("messages") or body.get("input"), ensure_ascii=False)
         placeholders: Final = list(dict.fromkeys(_PLACEHOLDERS.findall(sent)))
+        if request.target == "/v1/responses" and "use the selected output format" in sent:
+            selected: Final = object_value(object_value(body["text"])["format"])["type"]
+            output: Final = json.dumps({"recipients": placeholders}) if selected == "json_object" else placeholders[0]
+            return responses_backend("formatted", stream=body.get("stream") is True, text=output)(request)
         if request.target == "/v1/responses" and "keep the declared field names" in sent:
             fields: Final[dict[str, JsonValue]] = {"42": "first", NAME: "second", "value": "42"}
             document: Final[dict[str, JsonValue]] = {"fields": fields, "body": json.dumps(fields)}
@@ -494,6 +500,15 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         _model(JSON_MODEL, provider.url, response_format={"type": "json_object"}),
                         _model(PERMISSIVE_POLICY_MODEL, provider.url),
                         _model(RESPONSES_JSON_MODEL, provider.url, text={"format": {"type": "json_object"}}),
+                        _model(
+                            RESPONSES_EXTRA_JSON, provider.url, extra_body={"text": {"format": {"type": "json_object"}}}
+                        ),
+                        _model(
+                            RESPONSES_EXTRA_TEXT,
+                            provider.url,
+                            text={"format": {"type": "json_object"}},
+                            extra_body={"text": {"format": {"type": "text"}}},
+                        ),
                     ],
                     "policies": {
                         "permissive": {
@@ -1329,16 +1344,18 @@ def test_numeric_aliases_in_responses_json_preserve_numeric_values(rig: Rig, str
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
-def test_cached_responses_preserve_the_deployments_json_format(rig: Rig, stream: bool) -> None:
+@pytest.mark.parametrize("model", [RESPONSES_JSON_MODEL, RESPONSES_EXTRA_JSON, RESPONSES_EXTRA_TEXT])
+def test_cached_responses_preserve_the_deployments_json_format(rig: Rig, stream: bool, model: str) -> None:
     marker: Final = _marker()
     request: Final = {
-        "model": RESPONSES_JSON_MODEL,
-        "input": f"Write JSON for {NAME} ({marker})",
+        "model": model,
+        "input": f"For {NAME} use the selected output format ({marker})",
         "guardrails": [TOKEN_MAP_NAMES],
         "stream": stream,
+        **({"text": {"format": {"type": "json_object"}}} if model == RESPONSES_EXTRA_TEXT else {}),
     }
 
-    def recipients() -> object:
+    def visible_text() -> str:
         response: Final = rig.gateway.request("POST", "/v1/responses", request)
         assert response.status_code == 200, response.text
         events: Final = _payloads(response.text, stream)
@@ -1349,14 +1366,15 @@ def test_cached_responses_preserve_the_deployments_json_format(rig: Rig, stream:
         if stream:
             deltas: Final = (event["delta"] for event in events if event.get("type") == "response.output_text.delta")
             assert "".join(str(delta) for delta in deltas) == output
-        return json.loads(str(output))
+        return str(output)
 
     _ = rig.provider.drain()
-    assert recipients() == {"recipients": [NAME]}
+    expected: Final = NAME if model == RESPONSES_EXTRA_TEXT else json.dumps({"recipients": [NAME]})
+    assert visible_text() == expected
     sent: Final = _provider_bodies(rig)
     assert len(sent) == 1 and "<NAME_1>" in sent[0]
-    cached: Final = eventually(recipients, lambda _: not _provider_bodies(rig))
-    assert cached == {"recipients": [NAME]}
+    cached: Final = eventually(visible_text, lambda _: not _provider_bodies(rig))
+    assert cached == expected
 
 
 def test_responses_refuse_a_custom_tool_inside_a_namespace(rig: Rig) -> None:

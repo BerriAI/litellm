@@ -32,8 +32,11 @@ from litellm.llms.openai.responses.guardrail_translation.citation_offsets import
 from litellm.responses.additional_tools import with_additional_tools_hoisted
 
 
-def requests_json_text(request: Mapping[str, object]) -> bool:
-    return asks_for_a_json_reply(request, None, request_text=request.get("text"))
+def requests_json_text(request: Mapping[str, object], logging_obj: object = None) -> bool:
+    extra: Final = as_str_mapping(request.get("extra_body"))
+    if extra is not None and "text" in extra:
+        return asks_for_a_json_reply({}, None, request_text=extra["text"])
+    return asks_for_a_json_reply(request, logging_obj, request_text=request.get("text"))
 
 
 def rejects_responses_token_map(request: Mapping[str, object]) -> bool:
@@ -192,10 +195,8 @@ class ResponsesTokenRestorer:
     def for_request(
         cls, token_map: TokenMap, request_data: Mapping[str, object], logging_obj: object
     ) -> "ResponsesTokenRestorer":
-        structured: Final = token_maps_of(logging_obj).native_json_reply or asks_for_a_json_reply(
-            request_data, logging_obj, request_text=request_data.get("text")
-        )
-        return cls(token_map, structured)
+        selected: Final = token_maps_of(logging_obj).native_json_reply
+        return cls(token_map, requests_json_text(request_data, logging_obj) if selected is None else selected)
 
     def restore_string(self, item: object, field: str, document: Callable[[str], str] | None = None) -> object:
         value: Final = stream_item_field(item, field)

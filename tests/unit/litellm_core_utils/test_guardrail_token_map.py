@@ -69,6 +69,7 @@ def test_stream_restores_the_longest_alias_and_composes_answers_without_delaying
     ("chunks", "expected"),
     [
         (("[4", "2]"), "[42]"),
+        (('["first","', r"\u0034", r'\u0032"]'), '["first","Jane"]'),
         (('{"4', '2":1,"Jane":2,"name":"4', '2"}'), '{"42":1,"Jane":2,"name":"Jane"}'),
         (("[4", "2]", " is missing"), "[Jane] is missing"),
         (('{"nested":"[', '42]","name":"4', '2"}'), '{"nested":"[42]","name":"Jane"}'),

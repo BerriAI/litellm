@@ -319,12 +319,10 @@ class StreamingJsonReply:
                     return ""
                 raw: Final = field.getvalue()
                 prose: Final = restored_text(raw, self._tokens, as_json=True).text
-                candidate: Final = (
-                    raw if self._possible_key else _restored_part(f'"{raw}"', self._tokens, strings_only=True)[1:-1]
-                )
+                candidate: Final = _restored_part(f'"{raw}"', self._tokens, strings_only=True)[1:-1]
                 _ = self._value.finish()
                 self._held = False
-                self._wait = candidate != prose
+                self._wait = candidate != prose or (self._possible_key and raw != prose)
                 return "" if self._wait else candidate[self._field_released :]
         settled: Final = self._value.append(piece) + (self._value.finish() if boundary else "")
         if field is not None and not self._possible_key:
@@ -400,7 +398,7 @@ class GuardrailTokenMaps:
         self.restoring: TokenMap = _NOTHING_TO_RESTORE
         self.serves_a_stream: bool = False
         self.native_route: NativeTokenMapRoute | None = None
-        self.native_json_reply: bool = False
+        self.native_json_reply: bool | None = None
 
     def __deepcopy__(self, memo: object) -> GuardrailTokenMaps:
         return self
