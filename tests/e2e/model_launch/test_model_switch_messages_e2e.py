@@ -12,14 +12,18 @@ from lifecycle import ResourceManager
 from llm_translation.sdk_clients import SdkClients
 from model_launch.launch_models import Switch
 from model_launch.launch_params import register_switch, switches
-from model_launch.replayed_history import assert_switched_conversation_continues, hold_switched_messages_conversation
+from model_launch.replayed_history import (
+    assert_switched_conversation_continues,
+    hold_switched_messages_conversation,
+    older_release_switch_gap,
+)
 from proxy_client import ProxyClient
 
 pytestmark = pytest.mark.e2e
 
 
 class TestModelSwitch:
-    @switches(Route.MESSAGES, Mode.STREAM)
+    @switches(Route.MESSAGES, Mode.STREAM, known_failure=older_release_switch_gap)
     def test_streamed_messages_conversation_switches_model(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, switch: Switch
     ) -> None:

@@ -90,6 +90,10 @@ class LaunchModels(BaseModel):
     def home_route(self, model: str) -> LaunchRoute:
         return self.models[model][0]
 
+    def is_claude(self, model: str) -> bool:
+        launch: Final = next((name for name, older in self.previous_in_family.items() if older.model == model), model)
+        return "anthropic" in self.models[launch]
+
     def switches(self) -> tuple[Switch, ...]:
         return tuple(self._switches())
 

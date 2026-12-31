@@ -17,7 +17,7 @@ from e2e_metadata import Mode, Route
 from lifecycle import ResourceManager
 from llm_translation.sdk_clients import SdkClients
 from model_launch.launch_models import BRIDGED_ROUTES, LAUNCH_MODELS, LaunchRoute
-from model_launch.launch_params import KnownFailure, launches, register
+from model_launch.launch_params import GatewayRelease, KnownFailure, launches, register
 from model_launch.replayed_history import (
     assert_upgraded_conversation_continues,
     continue_chat_conversation_from_previous_release,
@@ -32,13 +32,16 @@ pytestmark = pytest.mark.e2e
 THINKING_FIRST_MESSAGES_ROUTES: Final = frozenset[LaunchRoute]({"bedrock"})
 """The other routes returned a /v1/messages turn in the order Claude wrote it on the previous release too."""
 
+REJECTS_THINKING_FIRST_MESSAGES_TURNS: Final[GatewayRelease] = (1, 116)
+"""LTS 1.108 still takes a thinking-first Bedrock turn on /v1/messages, and 1.116 is the oldest open release that does not."""
+
 
 def _known_gap(model: str, _provider_route: LaunchRoute) -> KnownFailure | None:
     return misplaced_thinking_gap(model, openai.BadRequestError)
 
 
 def _known_gap_on_messages(model: str, _provider_route: LaunchRoute) -> KnownFailure | None:
-    return misplaced_thinking_gap(model, anthropic.BadRequestError)
+    return misplaced_thinking_gap(model, anthropic.BadRequestError, REJECTS_THINKING_FIRST_MESSAGES_TURNS)
 
 
 class TestHistoryFromPreviousRelease:

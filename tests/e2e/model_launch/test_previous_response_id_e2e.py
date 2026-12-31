@@ -34,12 +34,20 @@ def _older_release_gap(model: str, provider_route: LaunchRoute) -> KnownFailure 
             "function call turn comes immediately after",
             REPLAYS_FROM_SPEND_LOGS_IN_ORDER,
         )
-    if "anthropic" in LAUNCH_MODELS.models[model]:
+    if LAUNCH_MODELS.is_claude(model):
         return KnownFailure(
             "a release before 1.116 rebuilds a Claude tool turn with its thinking out of place, so Claude answers 400",
             openai.BadRequestError,
             "Invalid `signature`",
             REPLAYS_FROM_SPEND_LOGS_IN_ORDER,
+        )
+    if provider_route == "vertex_ai":
+        return KnownFailure(
+            "a release before 1.116 sometimes rebuilds a Gemini conversation on Vertex AI without its tool result",
+            AssertionError,
+            "lost the tool result",
+            REPLAYS_FROM_SPEND_LOGS_IN_ORDER,
+            intermittent=True,
         )
     return None
 

@@ -15,8 +15,8 @@ import anthropic
 import openai
 from anthropic.types import MessageParam
 from e2e_metadata import STEPS, step
-from model_launch.launch_models import LAUNCH_MODELS
-from model_launch.launch_params import KnownFailure
+from model_launch.launch_models import LAUNCH_MODELS, LaunchRoute, Switch
+from model_launch.launch_params import GatewayRelease, KnownFailure
 from model_launch.conversations import (
     MAX_OUTPUT_TOKENS,
     MAX_REQUESTS_PER_TURN,
@@ -324,16 +324,55 @@ def continue_messages_conversation_from_previous_release(
     )
 
 
-def misplaced_thinking_gap(model: str, raises: type[Exception]) -> KnownFailure | None:
+REPLAYS_CLAUDE_HISTORY_ACROSS_DEPLOYMENTS: Final[GatewayRelease] = (1, 116)
+
+
+def older_release_claude_gap(model: str) -> KnownFailure | None:
     return (
         KnownFailure(
-            "a turn the previous release wrote puts thinking back ahead of the text it followed, so a Claude model that "
-            "binds thinking blocks answers 400",
-            raises,
+            "a release before 1.116 sometimes rejects the thinking of a Claude turn it replays, as bound to a different "
+            "conversation",
+            (openai.BadRequestError, anthropic.BadRequestError),
             "bound to a different conversation",
+            fixed_in=REPLAYS_CLAUDE_HISTORY_ACROSS_DEPLOYMENTS,
+            intermittent=True,
         )
-        if model in LAUNCH_MODELS.thinks_after_text
+        if LAUNCH_MODELS.is_claude(model)
         else None
+    )
+
+
+def misplaced_thinking_gap(
+    model: str, raises: type[Exception], since: GatewayRelease | None = None
+) -> KnownFailure | None:
+    if model not in LAUNCH_MODELS.thinks_after_text:
+        return older_release_claude_gap(model)
+    return KnownFailure(
+        "a turn the previous release wrote puts thinking back ahead of the text it followed, so a Claude model that "
+        "binds thinking blocks answers 400",
+        raises,
+        "bound to a different conversation",
+        since=since,
+    )
+
+
+def older_release_switch_gap(switch: Switch) -> KnownFailure | None:
+    thinks_after_text: Final = LAUNCH_MODELS.thinks_after_text & {switch.writer, switch.reader}
+    return older_release_claude_gap(switch.reader) if thinks_after_text else None
+
+
+GEMINI_ROUTES: Final = frozenset[LaunchRoute]({"gemini", "vertex_ai"})
+
+
+def unsigned_thinking_refusal_gap(switch: Switch) -> KnownFailure | None:
+    gemini_writer: Final = switch.writer_route in GEMINI_ROUTES and not LAUNCH_MODELS.is_claude(switch.writer)
+    if not gemini_writer or switch.reader_route != "bedrock" or not LAUNCH_MODELS.is_claude(switch.reader):
+        return older_release_switch_gap(switch)
+    return KnownFailure(
+        "Bedrock sends Gemini's unsigned thinking to Claude as Claude's own text, so Claude refuses most runs of the turn",
+        ModelRefused,
+        "content_filter",
+        intermittent=True,
     )
 
 

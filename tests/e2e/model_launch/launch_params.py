@@ -22,21 +22,24 @@ type GatewayRelease = tuple[int, int]
 
 @dataclass(frozen=True, slots=True)
 class KnownFailure:
-    """An open bug that fails a leg with `raises` carrying `says`, on every gateway or on releases before `fixed_in`.
+    """An open bug that fails a leg with `raises` carrying `says`, on gateways from `since` up to before `fixed_in`.
 
     Any other error still fails the leg. A leg that never wrote the shape it needs never reached the bug, so that
-    failure counts as the expected one too."""
+    failure counts as the expected one too. An `intermittent` bug fails only some runs, which no strict xfail can
+    expect, so the leg is skipped wherever that bug holds."""
 
     reason: str
     raises: type[Exception] | tuple[type[Exception], ...]
     says: str
     fixed_in: GatewayRelease | None = None
+    since: GatewayRelease | None = None
+    intermittent: bool = False
 
     def seen_in(self, error: BaseException) -> bool:
         return isinstance(error, ShapeNotProduced) or (isinstance(error, self.raises) and self.says in str(error))
 
     def expected_on(self, gateway: GatewayRelease) -> bool:
-        return self.fixed_in is None or gateway < self.fixed_in
+        return (self.since is None or gateway >= self.since) and (self.fixed_in is None or gateway < self.fixed_in)
 
 
 class KnownFailureSeen(AssertionError):
@@ -127,6 +130,7 @@ def switches(
     )
 
 
+@step("Register {model} on {provider_route} as a new model group")
 def register(proxy: ProxyClient, resources: ResourceManager, model: str, provider_route: LaunchRoute) -> str:
     name: Final = f"e2e-model-launch-{unique_marker()}"
     model_id: Final = proxy.create_model(name, deployment_params(model, provider_route))
@@ -134,6 +138,7 @@ def register(proxy: ProxyClient, resources: ResourceManager, model: str, provide
     return name
 
 
+@step("Register {switch.writer} on {switch.writer_route} and {switch.reader} on {switch.reader_route}")
 def register_switch(proxy: ProxyClient, resources: ResourceManager, switch: Switch) -> tuple[str, str]:
     return (
         register(proxy, resources, switch.writer, switch.writer_route),

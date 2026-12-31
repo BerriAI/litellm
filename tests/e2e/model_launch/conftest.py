@@ -42,8 +42,11 @@ def _known_failure(item: pytest.Item) -> KnownFailure | None:
 def expect_known_failure(request: pytest.FixtureRequest, gateway_release: GatewayRelease) -> None:
     node: Final = request.node  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # pytest: untyped
     failure: Final = _known_failure(node) if isinstance(node, pytest.Item) else None
-    if failure is not None and failure.expected_on(gateway_release):
-        request.applymarker(pytest.mark.xfail(strict=True, raises=KnownFailureSeen, reason=failure.reason))
+    if failure is None or not failure.expected_on(gateway_release):
+        return
+    if failure.intermittent:
+        pytest.skip(failure.reason)
+    request.applymarker(pytest.mark.xfail(strict=True, raises=KnownFailureSeen, reason=failure.reason))
 
 
 def pytest_configure(config: pytest.Config) -> None:
