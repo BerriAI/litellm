@@ -21473,8 +21473,8 @@ async def test_a_route_that_returns_one_response_opens_no_keepalive_stream(route
 
 
 @pytest.mark.asyncio
-async def test_a_single_response_after_a_keepalive_ping_reaches_the_client_as_one_data_frame() -> None:
-    response: Final = await _base_process_a_stream_request("avector_store_create")
+async def test_a_plain_result_after_a_keepalive_ping_reaches_the_client_as_one_data_frame() -> None:
+    response: Final = await _base_process_a_stream_request("anthropic_messages")
 
     assert isinstance(response, StreamingResponse)
     collected: Final = await _drain(response)
