@@ -2328,9 +2328,9 @@ def _anthropic_recoverable_frame_error(
     bridged_failure: Exception | None = None,
 ) -> Exception | None:
     """The exception a provider ``event: error`` frame before content recovers through when a retry of
-    its class or a fallback can still take over; None forwards the frame as the provider sent it. A frame
-    a bridge wrote for a 401, 403, 404 or 408 recovers too, through the provider's own error, as the same
-    call without streaming does."""
+    its class or a fallback can still take over; None forwards the frame as the provider sent it. A 401,
+    403, 404 or 408 frame recovers too, as the same call without streaming does, through the provider's
+    own error when a bridge wrote the frame in its place."""
     from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
 
     if has_generated_content or error_event is None:
@@ -2338,13 +2338,13 @@ def _anthropic_recoverable_frame_error(
     if isinstance(bridged_failure, litellm_exceptions.ContextWindowExceededError):
         return bridged_failure if attempt.policy().get("context_window_takeover") is True else None
     error_type, message, status_code = error_event
-    bridged_refusal: Final = bridged_failure if status_code in _REFUSALS_RECOVERED_AS_A_CALL else None
-    recovers: Final = _is_retriable_anthropic_status(status_code) or bridged_refusal is not None
+    refusal: Final = status_code in _REFUSALS_RECOVERED_AS_A_CALL
+    recovers: Final = _is_retriable_anthropic_status(status_code) or refusal
     if not recovers or _anthropic_stream_error_is_gateway_verdict(chunk):
         return None
     frame_error: Final = (
-        bridged_refusal
-        if bridged_refusal is not None
+        bridged_failure
+        if refusal and bridged_failure is not None
         else anthropic_error_frame_exception(error_type, message, status_code, model_group)
     )
     budget, _ = attempt.retry_budget(frame_error)

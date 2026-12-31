@@ -219,6 +219,38 @@ async def test_a_non_retriable_error_frame_is_forwarded_even_with_a_fallback(
     assert host.deployments_called() == ["a"]
 
 
+@pytest.mark.parametrize("error_type", ("authentication_error", "permission_error", "not_found_error"))
+async def test_a_refusal_error_frame_before_content_falls_back(
+    error_type: str, make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, error_frame(error_type, "Access denied.")))
+    host.answer("openai/b", fallback_ok())
+    core: Final = make_core(model_list=GROUPS_AB, fallbacks=[{"a": ["b"]}], num_retries=0)
+    frames: Final = await collect_bytes(await open_stream(core))
+    assert (frames, host.deployments_called()) == ([MESSAGE_START, text_delta("B"), MESSAGE_STOP], ["a", "b"])
+
+
+async def test_a_permission_error_frame_before_content_is_retried_on_another_deployment(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("*", anthropic_stream(MESSAGE_START, error_frame("permission_error", "Access denied.")), answered_ok())
+    core: Final = make_core(model_list=[deployment("a", "a1"), deployment("a", "a2")], num_retries=2)
+    frames: Final = await collect_bytes(await open_stream(core))
+    assert frames == [MESSAGE_START, text_delta("A"), MESSAGE_STOP]
+    assert sorted(map(str, host.deployments_called())) == ["a1", "a2"]
+
+
+async def test_a_permission_error_frame_before_content_with_nothing_to_take_over_is_raised_once(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, error_frame("permission_error", "Access denied.")))
+    core: Final = make_core(model_list=[deployment("a", "a")], num_retries=2)
+    stream: Final = await open_stream(core)
+    with pytest.raises(litellm.PermissionDeniedError) as raised:
+        await collect_bytes(stream)
+    assert (raised.value.status_code, host.deployments_called()) == (403, ["a"])
+
+
 async def test_disable_fallbacks_forwards_a_retriable_error_frame(make_core: MakeCore, host: ScriptedHost) -> None:
     host.answer("openai/a", anthropic_stream(MESSAGE_START, error_frame()))
     host.answer("openai/b", fallback_ok())
