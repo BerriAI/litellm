@@ -10,8 +10,8 @@ import sys
 import threading
 import uuid
 import zlib
-from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from io import BytesIO
@@ -80,6 +80,7 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     _parse_request_data_by_content_type,
     _registered_pass_through_routes,
     _truncate_upstream_error_body,
+    _warn_once_entry_never_serves,
     _update_metadata_with_tags_in_header,
     _with_trace_context,
     chat_completion_pass_through_endpoint,
@@ -104,10 +105,11 @@ from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.rate_limits import RateLimitScope
 from litellm.router_strategy.least_busy import LeastBusyLoggingHandler
 from litellm.types import utils as types_utils
-from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.guardrails import GuardrailEventHooks, Mode
 from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, StandardLoggingPayload
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY,
+    LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
     EndpointType,
     PassthroughStandardLoggingPayload,
@@ -1299,6 +1301,48 @@ async def test_sync_keeps_serving_a_broken_route_beside_a_working_route_on_the_s
         _registered_pass_through_routes.update(saved_registry)
 
 
+@pytest.mark.asyncio
+async def test_sync_stops_serving_a_deleted_route_that_shared_its_path_with_a_broken_route_keeping_its_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    from starlette.routing import Match
+
+    from litellm.proxy import proxy_server
+
+    reads: Final[dict[str, object]] = {
+        "id": "reads-id",
+        "path": "/sync-deleted-sibling",
+        "target": "http://example.com",
+        "methods": ["GET"],
+    }
+    writes: Final[dict[str, object]] = {**reads, "id": "writes-id", "methods": ["POST"]}
+    saved_registry: Final = dict(_registered_pass_through_routes)
+    try:
+        _registered_pass_through_routes.clear()
+        app: Final = FastAPI()
+        monkeypatch.setattr(proxy_server, "app", app)
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+        monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+        await initialize_pass_through_endpoints([dict(reads), dict(writes)])
+
+        await initialize_pass_through_endpoints([{**reads, "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"}}])
+
+        served_methods: Final = [
+            method
+            for method in ("GET", "POST")
+            if any(
+                route.matches({"type": "http", "path": "/sync-deleted-sibling", "method": method})[0] is Match.FULL
+                for route in app.router.routes
+            )
+        ]
+        assert (served_methods, len(_registered_pass_through_routes)) == (["GET"], 1)
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+
+
 @pytest.mark.parametrize("kept_methods", [["GET", "POST"], ["get", "post"]])
 @pytest.mark.asyncio
 async def test_sync_serves_a_working_replacement_ahead_of_the_kept_version_of_a_broken_route_on_its_methods(
@@ -1480,7 +1524,11 @@ async def test_sync_keeps_a_child_route_ahead_of_a_working_parent_route_added_be
         "include_subpath": True,
         "methods": ["GET"],
     }
-    narrow: Final[dict[str, object]] = {"path": "/sync-scope/narrow", "target": "http://narrow.test", "methods": ["POST"]}
+    narrow: Final[dict[str, object]] = {
+        "path": "/sync-scope/narrow",
+        "target": "http://narrow.test",
+        "methods": ["POST"],
+    }
     saved_registry: Final = dict(_registered_pass_through_routes)
     try:
         _registered_pass_through_routes.clear()
@@ -1634,6 +1682,98 @@ def test_remove_unregistered_routes_keeps_routes_still_backed_by_the_registry() 
         _registered_pass_through_routes.update(saved_registry)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "include_subpath", "request_path"),
+    [
+        ("/v1/chat/completions", False, "/v1/chat/completions"),
+        ("/v1/chat/completions", True, "/v1/chat/completions"),
+        ("/v1/containers", True, "/v1/containers/example/files"),
+    ],
+)
+async def test_removing_pass_through_preserves_builtin_inference_access(
+    path: str,
+    include_subpath: bool,
+    request_path: str,
+) -> None:
+    from litellm.proxy._types import LiteLLMRoutes
+    from litellm.proxy.auth.route_checks import RouteChecks
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _register_pass_through_endpoint
+
+    saved_registry: Final = dict(_registered_pass_through_routes)
+    saved_openai_routes: Final = tuple(LiteLLMRoutes.openai_routes.value)
+    try:
+        _registered_pass_through_routes.clear()
+        await _register_pass_through_endpoint(
+            endpoint={
+                "id": "builtin-collision",
+                "path": path,
+                "target": "https://example.com",
+                "auth": True,
+                "include_subpath": include_subpath,
+                "methods": ["POST"],
+            },
+            app=FastAPI(),
+            premium_user=False,
+            visited_endpoints=set(),
+        )
+
+        InitPassThroughEndpointHelpers.remove_endpoint_routes("builtin-collision")
+
+        assert not InitPassThroughEndpointHelpers.is_registered_pass_through_route(path)
+        assert RouteChecks.is_llm_api_route(request_path)
+        RouteChecks.non_proxy_admin_allowed_routes_check(
+            user_obj=None,
+            _user_role=None,
+            route=request_path,
+            request=Request({"type": "http", "method": "POST", "path": request_path, "headers": []}),
+            valid_token=UserAPIKeyAuth(allowed_routes=["llm_api_routes"]),
+            request_data={},
+        )
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+        LiteLLMRoutes.openai_routes.value[:] = saved_openai_routes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_subpath", [False, True])
+async def test_removing_pass_through_revokes_custom_inference_access(include_subpath: bool) -> None:
+    from litellm.proxy._types import LiteLLMRoutes
+    from litellm.proxy.auth.route_checks import RouteChecks
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _register_pass_through_endpoint
+
+    saved_registry: Final = dict(_registered_pass_through_routes)
+    saved_openai_routes: Final = tuple(LiteLLMRoutes.openai_routes.value)
+    path: Final = "/custom-cleanup-regression"
+    try:
+        _registered_pass_through_routes.clear()
+        await _register_pass_through_endpoint(
+            endpoint={
+                "id": "custom-cleanup",
+                "path": path,
+                "target": "https://example.com",
+                "auth": True,
+                "include_subpath": include_subpath,
+                "methods": ["POST"],
+            },
+            app=FastAPI(),
+            premium_user=False,
+            visited_endpoints=set(),
+        )
+        assert RouteChecks.is_llm_api_route(path)
+
+        InitPassThroughEndpointHelpers.remove_endpoint_routes("custom-cleanup")
+
+        assert not InitPassThroughEndpointHelpers.is_registered_pass_through_route(path)
+        assert not RouteChecks.is_llm_api_route(path)
+        assert not RouteChecks.is_llm_api_route(path + "/child")
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+        LiteLLMRoutes.openai_routes.value[:] = saved_openai_routes
+
+
 def test_remove_unregistered_routes_drops_unregistered_methods() -> None:
     from fastapi import FastAPI
     from starlette.routing import Match, Route
@@ -1773,6 +1913,392 @@ def test_remove_unregistered_routes_keeps_overlapping_method_route() -> None:
         _registered_pass_through_routes.clear()
         _registered_pass_through_routes.update(saved_registry)
         LiteLLMRoutes.openai_routes.value[:] = saved_openai_routes
+
+
+@pytest.fixture
+def pass_through_sync_app(monkeypatch: pytest.MonkeyPatch) -> Iterator[FastAPI]:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLMRoutes
+
+    saved_registry: Final = dict(_registered_pass_through_routes)
+    saved_openai_routes: Final = tuple(LiteLLMRoutes.openai_routes.value)
+    _registered_pass_through_routes.clear()
+    _warn_once_entry_never_serves.cache_clear()
+    app: Final = FastAPI()
+    monkeypatch.setattr(proxy_server, "app", app)
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+    try:
+        yield app
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+        LiteLLMRoutes.openai_routes.value[:] = saved_openai_routes
+
+
+async def _built_in_handler() -> dict[str, str]:
+    return {"served_by": "built-in"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth", [False, True], ids=["auth false", "auth true"])
+async def test_deleting_an_entry_a_built_in_llm_route_serves_leaves_the_path_an_llm_route(
+    pass_through_sync_app: FastAPI, auth: bool
+) -> None:
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    pass_through_sync_app.add_api_route("/chat/completions", _built_in_handler, methods=["POST"])
+    await initialize_pass_through_endpoints(
+        [{"id": "chat-entry", "path": "/chat/completions", "target": "http://example.com", "auth": auth}]
+    )
+
+    InitPassThroughEndpointHelpers.remove_endpoint_routes("chat-entry")
+
+    assert RouteChecks.is_llm_api_route(route="/chat/completions")
+
+
+@pytest.mark.asyncio
+async def test_a_path_stays_an_llm_route_until_its_last_protected_entry_is_deleted(
+    pass_through_sync_app: FastAPI,
+) -> None:
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    await initialize_pass_through_endpoints(
+        [
+            {"id": "get-entry", "path": "/shared-upstream", "target": "http://example.com", "auth": True, "methods": ["GET"]},
+            {"id": "post-entry", "path": "/shared-upstream", "target": "http://example.com", "auth": True, "methods": ["POST"]},
+        ]
+    )
+
+    InitPassThroughEndpointHelpers.remove_endpoint_routes("get-entry")
+    kept_after_first_delete: Final = RouteChecks.is_llm_api_route(route="/shared-upstream")
+    InitPassThroughEndpointHelpers.remove_endpoint_routes("post-entry")
+
+    assert (kept_after_first_delete, RouteChecks.is_llm_api_route(route="/shared-upstream")) == (True, False)
+
+
+def _route_treatment(route: str) -> tuple[bool, bool, bool]:
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    return (
+        RouteChecks.is_llm_api_route(route=route),
+        RouteChecks.is_auth_enforced_pass_through_route(route=route, method="GET"),
+        InitPassThroughEndpointHelpers.is_registered_pass_through_route(route=route),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_protected_entry_a_built_in_route_serves_leaves_that_route_as_it_was(
+    pass_through_sync_app: FastAPI,
+) -> None:
+    pass_through_sync_app.add_api_route("/builtin-admin", _built_in_handler, methods=["GET"])
+    before: Final = _route_treatment("/builtin-admin")
+
+    await initialize_pass_through_endpoints(
+        [{"id": "admin-entry", "path": "/builtin-admin", "target": "http://example.com", "auth": True}]
+    )
+
+    assert _route_treatment("/builtin-admin") == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "warns"),
+    [("/builtin-admin", True), ("/my-own-service", False)],
+    ids=["a built-in route answers the path", "nothing else answers the path"],
+)
+async def test_an_entry_warns_the_operator_only_when_a_built_in_route_keeps_it_from_serving(
+    pass_through_sync_app: FastAPI, caplog: pytest.LogCaptureFixture, path: str, warns: bool
+) -> None:
+    pass_through_sync_app.add_api_route("/builtin-admin", _built_in_handler, methods=["GET"])
+
+    with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+        await initialize_pass_through_endpoints(
+            [{"id": "admin-entry", "path": path, "target": "http://example.com", "auth": True}]
+        )
+
+    never_serves_warnings: Final = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "never serves" in record.getMessage()
+    ]
+    assert bool(never_serves_warnings) is warns
+    assert all(path in message for message in never_serves_warnings)
+
+
+@pytest.mark.asyncio
+async def test_an_entry_a_built_in_route_answers_warns_once_however_many_syncs_run(
+    pass_through_sync_app: FastAPI, caplog: pytest.LogCaptureFixture
+) -> None:
+    pass_through_sync_app.add_api_route("/builtin-admin", _built_in_handler, methods=["GET"])
+    entries: Final = [{"id": "admin-entry", "path": "/builtin-admin", "target": "http://example.com", "auth": True}]
+
+    with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+        for _ in range(3):
+            await initialize_pass_through_endpoints(entries)
+
+    never_serves_warnings: Final = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "never serves" in record.getMessage()
+    ]
+    assert len(never_serves_warnings) == 1
+
+
+def _configured_handler() -> None:
+    return None
+
+
+setattr(_configured_handler, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
+
+
+def _route_check_outcome(
+    method: str,
+    handler: object,
+    valid_token: UserAPIKeyAuth,
+    role: str = "internal_user",
+    path: str = "/builtin-metrics",
+) -> str:
+    from litellm.proxy._types import LiteLLM_UserTable
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    request: Final = Request(scope={"type": "http", "method": method, "path": path, "headers": [], "endpoint": handler})
+    try:
+        RouteChecks.non_proxy_admin_allowed_routes_check(
+            user_obj=LiteLLM_UserTable(user_id="metrics-user", user_role=role),
+            _user_role=role,
+            route=path,
+            request=request,
+            valid_token=valid_token,
+            request_data={},
+        )
+        RouteChecks.assert_key_allowed_routes_grant(route=path, valid_token=valid_token, request=request)
+    except (HTTPException, ProxyException) as exc:
+        return f"denied {getattr(exc, 'status_code', None) or getattr(exc, 'code', None)}"
+    return "allowed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "entries",
+    [
+        [{"id": "metrics-post", "methods": ["POST"]}],
+        [{"id": "metrics-get", "methods": ["GET"]}, {"id": "metrics-post", "methods": ["POST"]}],
+    ],
+    ids=["only a method the built-in does not answer", "beside an entry for the built-in's method"],
+)
+@pytest.mark.parametrize(
+    "allowed_routes", [None, ["openai_routes"], ["llm_api_routes"]], ids=["no route limit", "openai_routes", "llm_api_routes"]
+)
+async def test_a_protected_entry_for_another_method_leaves_ordinary_keys_where_they_were_on_the_built_in_route(
+    pass_through_sync_app: FastAPI, entries: list[dict[str, object]], allowed_routes: list[str] | None
+) -> None:
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    pass_through_sync_app.add_api_route("/builtin-metrics", _built_in_handler, methods=["GET"])
+    ordinary_key: Final = UserAPIKeyAuth(user_id="metrics-user", allowed_routes=allowed_routes)
+    granted_key: Final = UserAPIKeyAuth(
+        user_id="metrics-user",
+        allowed_routes=allowed_routes,
+        metadata={"allowed_passthrough_routes": ["/builtin-metrics"]},
+    )
+    without_entries: Final = _route_check_outcome("GET", _built_in_handler, ordinary_key)
+
+    await initialize_pass_through_endpoints(
+        [
+            {"path": "/builtin-metrics", "target": "http://example.com", "auth": True, **entry}
+            for entry in entries
+        ]
+    )
+
+    assert (
+        _route_check_outcome("GET", _built_in_handler, ordinary_key),
+        _route_check_outcome("POST", _configured_handler, ordinary_key).startswith("denied"),
+        _route_check_outcome("POST", _configured_handler, granted_key),
+        RouteChecks.runs_inference_checks(route="/builtin-metrics"),
+    ) == (without_entries, True, "allowed", True)
+
+
+@pytest.mark.asyncio
+async def test_a_protected_entry_for_another_method_leaves_admin_viewers_reading_the_built_in_route(
+    pass_through_sync_app: FastAPI,
+) -> None:
+    pass_through_sync_app.add_api_route("/model/metrics", _built_in_handler, methods=["GET"])
+    viewer: Final = UserAPIKeyAuth(user_id="metrics-user")
+    without_entries: Final = _route_check_outcome("GET", _built_in_handler, viewer, "proxy_admin_viewer", "/model/metrics")
+
+    await initialize_pass_through_endpoints(
+        [{"id": "metrics-post", "path": "/model/metrics", "target": "http://example.com", "auth": True, "methods": ["POST"]}]
+    )
+
+    assert (
+        without_entries,
+        _route_check_outcome("GET", _built_in_handler, viewer, "proxy_admin_viewer", "/model/metrics"),
+    ) == ("allowed", "allowed")
+
+
+@pytest.mark.asyncio
+async def test_a_protected_entry_that_leaves_the_config_stops_making_its_path_an_llm_route(
+    pass_through_sync_app: FastAPI,
+) -> None:
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    await initialize_pass_through_endpoints(
+        [{"id": "departing-entry", "path": "/departing-upstream", "target": "http://example.com", "auth": True}]
+    )
+    while_configured: Final = RouteChecks.is_llm_api_route(route="/departing-upstream")
+
+    await initialize_pass_through_endpoints([])
+
+    assert (while_configured, RouteChecks.is_llm_api_route(route="/departing-upstream")) == (True, False)
+
+
+@pytest.mark.asyncio
+async def test_a_configured_entry_takes_over_a_built_in_route_that_yields_to_it_when_routes_load_eagerly(
+    pass_through_sync_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import eu_jev_router
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    pass_through_sync_app.include_router(eu_jev_router)
+    monkeypatch.setitem(
+        pass_through_sync_app.dependency_overrides, user_api_key_auth, lambda: UserAPIKeyAuth(api_key="virtual-key")
+    )
+    await initialize_pass_through_endpoints(
+        [
+            {
+                "id": "operator-eu-jev",
+                "path": "/eu_jev/v1/systemone",
+                "target": "https://operator.example/decide",
+                "auth": True,
+                "methods": ["POST"],
+            }
+        ]
+    )
+
+    with respx.mock(assert_all_called=False) as upstream, TestClient(pass_through_sync_app) as client:
+        operator: Final = upstream.route(host="operator.example").respond(200, json={"operator": True})
+        response: Final = client.post("/eu_jev/v1/systemone", json={"state": "x"})
+
+    assert (response.status_code, response.json(), operator.called) == (200, {"operator": True}, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entry", "method", "request_path"),
+    [
+        ({"path": "/things/thing-1"}, "POST", "/things/thing-1"),
+        ({"path": "/things", "include_subpath": True}, "GET", "/things/thing-1/parts"),
+    ],
+    ids=["method a built-in template does not answer", "sub-path no built-in route answers"],
+)
+async def test_an_entry_next_to_built_in_routes_keeps_forwarding_what_no_built_in_route_answers(
+    pass_through_sync_app: FastAPI, monkeypatch: pytest.MonkeyPatch, entry: dict[str, object], method: str, request_path: str
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    pass_through_sync_app.add_api_route("/things", _built_in_handler, methods=["GET"])
+    pass_through_sync_app.add_api_route("/things/{thing_id}", _built_in_handler, methods=["GET"])
+    monkeypatch.setitem(
+        pass_through_sync_app.dependency_overrides, user_api_key_auth, lambda: UserAPIKeyAuth(api_key="virtual-key")
+    )
+    await initialize_pass_through_endpoints(
+        [{"id": "things-entry", "target": "https://upstream.example/things", "auth": True, **entry}]
+    )
+
+    with respx.mock(assert_all_called=False) as upstream, TestClient(pass_through_sync_app) as client:
+        forwarded: Final = upstream.route(host="upstream.example").respond(200, json={"forwarded": True})
+        response: Final = client.request(method, request_path, json={} if method == "POST" else None)
+
+    assert (response.status_code, response.json(), forwarded.called) == (200, {"forwarded": True}, True)
+
+
+@pytest.mark.asyncio
+async def test_an_entry_gives_its_path_back_once_a_switched_off_built_in_route_is_switched_on(
+    pass_through_sync_app: FastAPI,
+) -> None:
+    from litellm.proxy.common_utils.switched_route import SwitchedRoute
+
+    switch: Final = {"off": True}
+
+    class _SwitchableRoute(SwitchedRoute):
+        @property
+        def switched_off(self) -> bool:
+            return switch["off"]
+
+    pass_through_sync_app.router.routes.append(_SwitchableRoute("/switchable", _built_in_handler, methods=["GET"]))
+    entries: Final = [
+        {"id": "switch-entry", "path": "/switchable", "target": "http://example.com", "auth": True, "methods": ["GET"]}
+    ]
+    untouched: Final = _route_treatment("/switchable")
+    await initialize_pass_through_endpoints(entries)
+    while_off: Final = _route_treatment("/switchable")
+
+    switch["off"] = False
+    await initialize_pass_through_endpoints(entries)
+
+    assert (while_off, _route_treatment("/switchable")) == ((True, True, True), untouched)
+
+
+def _answers_with_the_entry(app: FastAPI, method: str, path: str) -> bool:
+    from starlette.routing import Match
+
+    scope: Final = {"type": "http", "method": method, "path": path, "root_path": "", "headers": [], "query_string": b""}
+    matched: Final = next((route for route in app.router.routes if route.matches(dict(scope))[0] is Match.FULL), None)
+    return matched is not None and getattr(matched.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is True
+
+
+@pytest.mark.asyncio
+async def test_an_entry_a_built_in_route_answers_in_part_forwards_none_of_its_methods(
+    pass_through_sync_app: FastAPI,
+) -> None:
+    pass_through_sync_app.add_api_route("/builtin-admin", _built_in_handler, methods=["GET"])
+
+    await initialize_pass_through_endpoints(
+        [
+            {
+                "id": "admin-entry",
+                "path": "/builtin-admin",
+                "target": "http://example.com",
+                "auth": False,
+                "methods": ["GET", "POST"],
+            }
+        ]
+    )
+
+    assert (
+        _answers_with_the_entry(pass_through_sync_app, "GET", "/builtin-admin"),
+        _answers_with_the_entry(pass_through_sync_app, "POST", "/builtin-admin"),
+    ) == (False, False)
+
+
+@pytest.mark.asyncio
+async def test_an_entry_takes_its_path_once_a_built_in_route_that_answered_it_is_switched_off(
+    pass_through_sync_app: FastAPI,
+) -> None:
+    from litellm.proxy.common_utils.switched_route import SwitchedRoute
+
+    switch: Final = {"off": False}
+
+    class _SwitchableRoute(SwitchedRoute):
+        @property
+        def switched_off(self) -> bool:
+            return switch["off"]
+
+    pass_through_sync_app.router.routes.append(_SwitchableRoute("/switchable", _built_in_handler, methods=["GET"]))
+    entries: Final = [{"id": "switch-entry", "path": "/switchable", "target": "http://example.com", "auth": True}]
+    await initialize_pass_through_endpoints(entries)
+    while_on: Final = _answers_with_the_entry(pass_through_sync_app, "GET", "/switchable")
+
+    switch["off"] = True
+    await initialize_pass_through_endpoints(entries)
+    await initialize_pass_through_endpoints(entries)
+
+    assert (while_on, _answers_with_the_entry(pass_through_sync_app, "GET", "/switchable")) == (False, True)
 
 
 def test_add_subpath_route_for_an_unrelated_prefix_leaves_the_route_order_untouched():
@@ -7157,7 +7683,9 @@ async def _send_through_pass_through(
     try:
         with ExitStack() as stack:
             stack.enter_context(
-                patch("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+                patch(
+                    "litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache())
+                )
             )
             stack.enter_context(
                 patch(
@@ -7260,14 +7788,147 @@ async def test_pass_through_pre_call_hook_url_hides_every_query_value(
     )
 
     hook_context: Final = (
-        await _send_through_pass_through(request, strip_litellm_params=True, auth=UserAPIKeyAuth(), monkeypatch=monkeypatch)
+        await _send_through_pass_through(
+            request, strip_litellm_params=True, auth=UserAPIKeyAuth(), monkeypatch=monkeypatch
+        )
     ).pre_call_context
 
     assert isinstance(hook_context, dict)
     hook_url: Final = httpx.URL(hook_context["url"])
     assert virtual_key not in hook_context["url"]
     assert hook_url.path == "/gemini/v1beta/models/gemini-3.8-flash:generateContent"
-    assert dict(hook_url.params) == {"alt": REDACTED_HEADER_VALUE, "key": REDACTED_HEADER_VALUE, "api_key": REDACTED_HEADER_VALUE}
+    assert dict(hook_url.params) == {
+        "alt": REDACTED_HEADER_VALUE,
+        "key": REDACTED_HEADER_VALUE,
+        "api_key": REDACTED_HEADER_VALUE,
+    }
+
+
+class _TagModeGuardrail(CustomGuardrail):
+    def __init__(self, *, event_hook: Mode) -> None:
+        super().__init__(guardrail_name="blocked-word", event_hook=event_hook, default_on=True)
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        if any("forbidden" in text for text in inputs.get("texts") or ()):
+            raise HTTPException(status_code=400, detail="blocked by blocked-word")
+        return inputs
+
+
+class _RefusingGuardrail(CustomGuardrail):
+    def __init__(self, *, event_hook: Mode) -> None:
+        super().__init__(guardrail_name="refusing", event_hook=event_hook, default_on=True)
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        raise HTTPException(status_code=400, detail="refused")
+
+
+async def _send_with_tag_mode(
+    mode: Mode, user_agent: str, body: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> tuple[int, list[Mapping[str, object]]]:
+    upstream_bodies: Final[list[Mapping[str, object]]] = []
+
+    def upstream(upstream_request: httpx.Request) -> httpx.Response:
+        upstream_bodies.append(json.loads(upstream_request.read()))
+        return httpx.Response(200, json={"ok": True}, request=upstream_request)
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_TagModeGuardrail(event_hook=mode)])
+    fake_client, cleanup = _inject_fake_passthrough_client(httpx.MockTransport(upstream), timeout=None)
+    try:
+        response: Final = await pass_through_request(
+            request=_client_json_request("/anthropic/v1/messages", b"", [(b"user-agent", user_agent.encode())], body),
+            target="https://api.anthropic.com/v1/messages",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+        )
+        return response.status_code, upstream_bodies
+    except ProxyException as refused:
+        return int(refused.code or 0), upstream_bodies
+    finally:
+        cleanup()
+        await fake_client.aclose()
+
+
+_UA_TAG: Final = "User-Agent: claude-cli"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "user_agent", "prompt", "body_tags", "status"),
+    [
+        pytest.param(Mode(tags={_UA_TAG: "during_call"}, default="pre_call"), "claude-cli/2.0", "forbidden", None, 400),
+        pytest.param(
+            Mode(tags={_UA_TAG: ["during_call", "post_call"]}, default=["pre_call", "post_call"]),
+            "claude-cli/2.0",
+            "forbidden",
+            None,
+            400,
+        ),
+        pytest.param(Mode(tags={_UA_TAG: "during_call"}, default="pre_call"), "claude-cli/2.0", "hello", None, 200),
+        pytest.param(Mode(tags={_UA_TAG: "during_call"}, default="pre_call"), "curl/8.0", "forbidden", None, 400),
+        pytest.param(Mode(tags={_UA_TAG: "post_call"}, default="pre_call"), "claude-cli/2.0", "forbidden", None, 200),
+        pytest.param(Mode(tags={_UA_TAG: "during_call"}, default="post_call"), "claude-cli/2.0", "forbidden", None, 200),
+        pytest.param(Mode(tags={_UA_TAG: "during_call"}), "claude-cli/2.0", "forbidden", None, 200),
+        pytest.param(Mode(tags={"batch": "during_call"}, default="pre_call"), "curl/8.0", "forbidden", ["batch"], 200),
+    ],
+    ids=[
+        "tag-moves-check-to-during-call",
+        "tag-moves-check-to-during-and-post-call",
+        "clean-prompt",
+        "other-client",
+        "tag-moves-check-to-post-call",
+        "default-never-checked-the-prompt",
+        "no-default",
+        "body-tag",
+    ],
+)
+async def test_pass_through_checks_the_prompt_when_a_user_agent_tag_moves_the_check_to_during_call(
+    mode: Mode,
+    user_agent: str,
+    prompt: str,
+    body_tags: list[str] | None,
+    status: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body: Final = {
+        "model": "claude-haiku-5-5",
+        "messages": [{"role": "user", "content": prompt}],
+        **({"metadata": {"tags": body_tags}} if body_tags else {}),
+    }
+
+    answered, upstream_bodies = await _send_with_tag_mode(mode, user_agent, body, monkeypatch)
+
+    assert answered == status
+    assert len(upstream_bodies) == (1 if status == 200 else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("moved_to", "forwarded"), [("during_call", False), ("post_call", True)])
+async def test_pass_through_withholds_the_end_user_id_a_moved_check_cannot_scan(
+    moved_to: str, forwarded: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body: Final = {
+        "model": "claude-haiku-5-5",
+        "messages": [{"role": "user", "content": "hello"}],
+        "metadata": {"user_id": "user-1"},
+    }
+
+    _, upstream_bodies = await _send_with_tag_mode(
+        Mode(tags={_UA_TAG: moved_to}, default="pre_call"), "claude-cli/2.0", body, monkeypatch
+    )
+
+    assert upstream_bodies[0].get("metadata") == ({"user_id": "user-1"} if forwarded else None)
 
 
 async def _relay_with_trace_headers(
@@ -8912,6 +9573,45 @@ async def test_websocket_passthrough_team_guardrail_follows_the_key_team(key_tea
         )
 
     assert decisions == [runs, runs]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("moved_to", "runs"), [("during_call", True), ("post_call", False)])
+async def test_websocket_passthrough_runs_a_check_a_user_agent_tag_moves_to_during_call(
+    moved_to: str, runs: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from starlette.websockets import WebSocketState
+
+    upstream: Final = FakeUpstreamConnect(FakeUpstreamWebSocket("{}"))
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    )
+    monkeypatch.setattr(
+        litellm, "callbacks", [_RefusingGuardrail(event_hook=Mode(tags={_UA_TAG: moved_to}, default="pre_call"))]
+    )
+    connect: Final = MagicMock(return_value=upstream)
+    monkeypatch.setattr("litellm.proxy.pass_through_endpoints.pass_through_endpoints.connect", connect)
+    websocket: Final = MagicMock()
+    websocket.accept = AsyncMock()
+    websocket.send_text = AsyncMock()
+    websocket.close = AsyncMock()
+    websocket.receive = AsyncMock(return_value={"type": "websocket.disconnect"})
+    websocket.headers = {"user-agent": "claude-cli/2.0"}
+    websocket.client_state = WebSocketState.CONNECTED
+
+    with pytest.raises(HTTPException, match="refused") if runs else nullcontext():
+        await websocket_passthrough_request(
+            websocket=websocket,
+            target="wss://api.openai.com/v1/realtime?model=gpt-realtime",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+            forward_headers=False,
+            endpoint="/openai/v1/realtime",
+            accept_websocket=True,
+        )
+
+    assert connect.called is not runs
 
 
 @pytest.mark.asyncio
@@ -12590,6 +13290,35 @@ async def test_pass_through_request_wires_team_callbacks():
     assert ("langfuse_public_key", "pk_test") in logging_obj._trusted_callback_vars
 
 
+_LANGSMITH_LOGGING: Final = {
+    "callback_name": "langsmith",
+    "callback_type": "success",
+    "callback_vars": {"langsmith_api_key": "ls_test"},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("logging_metadata", "langsmith_api_key"),
+    [
+        pytest.param({}, None, id="no-callbacks-of-its-own"),
+        pytest.param({"logging": [_LANGSMITH_LOGGING]}, "ls_test", id="own-callback"),
+        pytest.param({"logging": 5}, None, id="callbacks-fail-to-load"),
+    ],
+)
+async def test_pass_through_request_honors_the_key_disabled_callbacks(
+    logging_metadata: dict[str, object], langsmith_api_key: str | None
+) -> None:
+    status_code, logging_obj = await _drive_passthrough_request_and_capture_logging(
+        UserAPIKeyAuth(api_key="test-key", metadata={**logging_metadata, "litellm_disabled_callbacks": ["Langfuse"]})
+    )
+
+    assert status_code == 200
+    assert logging_obj is not None
+    assert logging_obj.standard_callback_dynamic_params.get("litellm_disabled_callbacks") == ["langfuse"]
+    assert logging_obj.standard_callback_dynamic_params.get("langsmith_api_key") == langsmith_api_key
+
+
 @pytest.mark.asyncio
 async def test_pass_through_request_survives_malformed_team_logging_metadata():
     """LIT-5152 fail-open: a malformed team ``logging`` value (here a non-iterable)
@@ -13873,7 +14602,9 @@ _BUSY_PROXY_REJECTION: Final = ProxyException(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rejection", [_BUSY_GUARDRAIL, _BUSY_PROXY_REJECTION], ids=["http_exception", "proxy_exception"])
+@pytest.mark.parametrize(
+    "rejection", [_BUSY_GUARDRAIL, _BUSY_PROXY_REJECTION], ids=["http_exception", "proxy_exception"]
+)
 async def test_chat_completion_pass_through_endpoint_keeps_a_guardrails_retry_after(
     rejection: Exception,
     monkeypatch: pytest.MonkeyPatch,
@@ -14050,6 +14781,8 @@ async def test_chat_completion_pass_through_endpoint_without_a_model_answers_mod
     logged_exception: Final = proxy_logging.post_call_failure_hook.call_args.kwargs["original_exception"]
     assert isinstance(logged_exception, ProxyModelNotFoundError)
     assert raised.value.code == "400"
+
+
 @pytest.mark.parametrize(
     "content_type, general_settings, expected_body_read, expected_seen",
     [
@@ -14071,7 +14804,9 @@ async def test_chat_completion_pass_through_endpoint_reads_the_body_sign_in_read
     expected_seen: dict[str, object],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    add_litellm_data: Final = AsyncMock(side_effect=HTTPException(status_code=400, detail="stop after the body is read"))
+    add_litellm_data: Final = AsyncMock(
+        side_effect=HTTPException(status_code=400, detail="stop after the body is read")
+    )
     proxy_logging: Final = MagicMock()
     proxy_logging.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
     proxy_logging.post_call_failure_hook = AsyncMock()
@@ -15987,6 +16722,65 @@ async def test_update_pass_through_endpoint_keeps_llm_api_route_checks_on_the_up
 
 
 @pytest.mark.asyncio
+async def test_turning_auth_off_on_an_entry_at_a_built_in_llm_path_leaves_the_built_in_routes_llm_routes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, PassThroughGenericEndpoint
+    from litellm.proxy.auth.route_checks import RouteChecks
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import update_pass_through_endpoints
+
+    stored_endpoint: Final = {
+        "id": "containers-entry",
+        "path": "/containers",
+        "target": "http://example.com/api",
+        "auth": True,
+        "include_subpath": True,
+    }
+    stored_rows: Final = {"general_settings": {"pass_through_endpoints": [stored_endpoint]}}
+
+    async def find_stored_row(where: dict[str, str], **_: object) -> SimpleNamespace | None:
+        value: Final = stored_rows.get(where["param_name"])
+        return None if value is None else SimpleNamespace(param_name=where["param_name"], param_value=value)
+
+    async def upsert_stored_row(where: dict[str, str], data: dict[str, dict[str, str]]) -> SimpleNamespace:
+        stored_rows[where["param_name"]] = json.loads(data["update"]["param_value"])
+        return SimpleNamespace(param_name=where["param_name"], param_value=stored_rows[where["param_name"]])
+
+    config_table: Final = SimpleNamespace(
+        find_first=find_stored_row, find_unique=find_stored_row, upsert=upsert_stored_row
+    )
+    saved_registry: Final = dict(_registered_pass_through_routes)
+    saved_openai_routes: Final = tuple(LiteLLMRoutes.openai_routes.value)
+    try:
+        _registered_pass_through_routes.clear()
+        monkeypatch.setattr(proxy_server, "app", FastAPI())
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+        monkeypatch.setattr(proxy_server, "proxy_config", proxy_server.ProxyConfig())
+        monkeypatch.setattr(proxy_server, "general_settings", proxy_server.general_settings)
+        monkeypatch.setattr(proxy_server, "disable_spend_logs", proxy_server.disable_spend_logs)
+        database: Final = SimpleNamespace(litellm_config=config_table)
+        monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=database, writer_db=database))
+        await initialize_pass_through_endpoints([stored_endpoint])
+        await update_pass_through_endpoints(
+            endpoint_id="containers-entry",
+            data=PassThroughGenericEndpoint.model_validate(
+                {"path": "/containers", "target": "http://example.com/api", "auth": False}
+            ),
+            request=MagicMock(spec=Request),
+            user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+
+        assert stored_rows["general_settings"]["pass_through_endpoints"][0]["auth"] is False
+        assert RouteChecks.is_llm_api_route(route="/containers/cntr_123/files")
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+        LiteLLMRoutes.openai_routes.value[:] = saved_openai_routes
+
+
+@pytest.mark.asyncio
 async def test_update_pass_through_endpoint_keeps_llm_api_route_checks_on_a_path_another_endpoint_shares(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -16196,7 +16990,11 @@ async def test_chat_completion_pass_through_endpoint_refuses_a_body_that_is_not_
             user_api_key_dict=UserAPIKeyAuth(),
         )
 
-    assert (raised.value.code, raised.value.type, raised.value.param) == ("400", "invalid_request_error", "request_body")
+    assert (raised.value.code, raised.value.type, raised.value.param) == (
+        "400",
+        "invalid_request_error",
+        "request_body",
+    )
     assert raised.value.message == "Invalid JSON payload: expected an object"
     proxy_logging.pre_call_hook.assert_not_called()
 
@@ -16218,7 +17016,11 @@ async def test_chat_completion_pass_through_endpoint_refuses_a_body_that_does_no
             user_api_key_dict=UserAPIKeyAuth(),
         )
 
-    assert (raised.value.code, raised.value.type, raised.value.param) == ("400", "invalid_request_error", "request_body")
+    assert (raised.value.code, raised.value.type, raised.value.param) == (
+        "400",
+        "invalid_request_error",
+        "request_body",
+    )
     assert raised.value.message.startswith("Invalid JSON payload: ")
     proxy_logging.pre_call_hook.assert_not_called()
 
@@ -16590,3 +17392,90 @@ def test_init_kwargs_for_pass_through_endpoint_reads_spend_logs_metadata_header(
 
     assert kwargs["litellm_params"]["metadata"].get("spend_logs_metadata") == expected
 
+
+def _served_by_a_configured_pass_through(route: str) -> Request:
+    from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
+
+    def configured_pass_through() -> None: ...
+
+    setattr(configured_pass_through, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": route,
+            "headers": [],
+            "query_string": b"",
+            "endpoint": configured_pass_through,
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved_through", ("create", "update"))
+async def test_an_auth_false_pass_through_saved_through_the_api_keeps_its_answer_for_an_ordinary_key(
+    saved_through: str,
+):
+    from litellm.proxy._types import ConfigFieldInfo, PassThroughGenericEndpoint
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        create_pass_through_endpoints,
+        update_pass_through_endpoints,
+    )
+
+    registry: Final[dict[str, object]] = {}
+    endpoint_id: Final = "api-saved-auth-false"
+    saved: Final = PassThroughGenericEndpoint(
+        path="/v1/live", target="http://example.com/live", include_subpath=True, auth=False
+    )
+    stored: Final = [
+        {
+            "id": endpoint_id,
+            "path": "/v1/live",
+            "target": "http://example.com/live",
+            "include_subpath": True,
+            "auth": True,
+        }
+    ]
+
+    with (
+        patch("litellm.proxy.proxy_server.get_config_general_settings") as mock_get_config,
+        patch("litellm.proxy.proxy_server.update_config_general_settings"),
+        patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints._registered_pass_through_routes", registry),
+        patch("litellm.proxy.utils.get_server_root_path", return_value="/"),
+    ):
+        mock_get_config.return_value = ConfigFieldInfo(
+            field_name="pass_through_endpoints", field_value=[] if saved_through == "create" else stored
+        )
+        if saved_through == "create":
+            await create_pass_through_endpoints(
+                data=saved, request=MagicMock(spec=Request), user_api_key_dict=MagicMock(spec=UserAPIKeyAuth)
+            )
+        else:
+            await update_pass_through_endpoints(
+                endpoint_id=endpoint_id,
+                data=saved,
+                request=MagicMock(spec=Request),
+                user_api_key_dict=MagicMock(spec=UserAPIKeyAuth),
+            )
+
+        outcome: Final = _ordinary_key_outcome("/v1/live/sessions")
+
+    assert outcome == "allowed"
+
+
+def _ordinary_key_outcome(route: str) -> str:
+    from litellm.proxy._types import LitellmUserRoles
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    try:
+        RouteChecks.non_proxy_admin_allowed_routes_check(
+            user_obj=None,
+            _user_role=LitellmUserRoles.INTERNAL_USER.value,
+            route=route,
+            request=_served_by_a_configured_pass_through(route),
+            valid_token=UserAPIKeyAuth(user_id="u", user_role=LitellmUserRoles.INTERNAL_USER),
+            request_data={},
+        )
+    except ProxyException as refused:
+        return f"{refused.code}: {refused.message}"
+    return "allowed"

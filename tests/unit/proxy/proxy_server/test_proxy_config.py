@@ -69,6 +69,7 @@ from litellm.proxy.utils import evict_config_param
 from litellm.router_api import ApplyResult, ChangeSet, RouterSettings
 from litellm.rust_bridge import _rust
 from litellm.types.router import Deployment, LiteLLM_Params
+from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 from litellm.types.utils import CredentialItem
 from litellm.utils import get_model_cost_key
@@ -1114,6 +1115,31 @@ async def test_ProxyConfig__get_config_from_file_loads_yaml(tmp_path):
         "general_settings": {},
         "litellm_settings": {"drop_params": True},
     }
+
+
+@pytest.mark.asyncio
+async def test_ProxyConfig__get_config_from_file_names_the_file_and_not_its_contents_in_a_yaml_syntax_error(
+    tmp_path: Path,
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text("general_settings:\n  master_key: do-not-echo-this-value: [\n", encoding="utf-8")
+
+    with pytest.raises(yaml.YAMLError) as raised:
+        await ProxyConfig()._get_config_from_file(config_file_path=str(config_file))
+
+    assert str(config_file) in str(raised.value)
+    assert "do-not-echo-this-value" not in str(raised.value)
+
+
+def test_ProxyConfig__load_yaml_file_names_the_file_and_not_its_contents_in_a_yaml_syntax_error(tmp_path: Path) -> None:
+    included: Final = tmp_path / "models.yaml"
+    included.write_text("general_settings:\n  master_key: do-not-echo-this-value: [\n", encoding="utf-8")
+
+    with pytest.raises(Exception, match="Error loading yaml file") as raised:
+        ProxyConfig()._load_yaml_file(str(included))
+
+    assert f'in "{included}"' in str(raised.value)
+    assert "do-not-echo-this-value" not in str(raised.value)
 
 
 @pytest.mark.asyncio
@@ -3711,6 +3737,27 @@ async def test_bucket_config_reload_keeps_a_startup_only_general_setting_in_use_
     (environment_changed,) = _reload_warnings(caplog, "environment_variables")
     assert "['LUNA_REGION']" in environment_changed
     assert "luna-region" not in environment_changed
+
+
+@pytest.mark.parametrize("at_startup", [False, True], ids=["upload turns it on", "upload turns it off"])
+@pytest.mark.asyncio
+async def test_bucket_config_reload_keeps_resource_discovery_as_it_started(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, at_startup: bool
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.agent_discovery.flag import resource_discovery_enabled
+
+    bucket: Final = _FakeBucket({**_LUNA_V1, "general_settings": {"enable_resource_discovery": at_startup}})
+    proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
+    bucket.config = {**_LUNA_V1, "general_settings": {"enable_resource_discovery": not at_startup}}
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await proxy_config.reload_bucket_config_models()
+
+    assert proxy_server.general_settings.get("enable_resource_discovery") is at_startup
+    assert resource_discovery_enabled() is at_startup
+    (needing_restart,) = _reload_warnings(caplog, "proxy restart")
+    assert "['general_settings.enable_resource_discovery']" in needing_restart
 
 
 @pytest.mark.asyncio
@@ -8172,6 +8219,13 @@ async def test_ProxyConfig_serve_pass_through_endpoints_names_each_broken_route_
     assert any(route.matches(scope)[0] is Match.FULL for route in app.router.routes)
 
 
+def _configured_pass_through_handler() -> None:
+    return None
+
+
+setattr(_configured_pass_through_handler, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("broken_id", ["kept-id", "new-id"], ids=["same-id", "changed-its-id"])
 async def test_ProxyConfig_serve_pass_through_endpoints_keeps_auth_on_a_route_whose_public_replacement_failed(
@@ -8202,7 +8256,15 @@ async def test_ProxyConfig_serve_pass_through_endpoints_keeps_auth_on_a_route_wh
         return pass_through_request_is_open(
             pc.settings["pass_through_endpoints"],
             path,
-            Request(scope={"type": "http", "method": "GET", "path": path, "headers": []}),
+            Request(
+                scope={
+                    "type": "http",
+                    "method": "GET",
+                    "path": path,
+                    "headers": [],
+                    "endpoint": _configured_pass_through_handler,
+                }
+            ),
             default_auth=False,
         )
 
@@ -8215,6 +8277,104 @@ async def test_ProxyConfig_serve_pass_through_endpoints_keeps_auth_on_a_route_wh
     auth_off_after_working_save: Final = auth_off("/private")
 
     assert (auth_off_after_failed_save, auth_off_after_working_save) == ([False, True], True)
+
+
+@pytest.mark.asyncio
+async def test_get_config_list_returns_pass_through_endpoints_that_save_again_while_a_failed_private_route_serves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    from starlette.requests import Request
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LitellmUserRoles, PassThroughGenericEndpoint, UserAPIKeyAuth
+    from litellm.proxy.auth.auth_utils import pass_through_request_is_open
+    from litellm.proxy.pass_through_endpoints import pass_through_endpoints
+
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+    monkeypatch.setattr(proxy_server, "app", FastAPI())
+    monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+    monkeypatch.setattr(pass_through_endpoints, "_registered_pass_through_routes", dict())
+    pc: Final = ProxyConfig()
+    monkeypatch.setattr(proxy_server, "proxy_config", pc)
+    monkeypatch.setattr(proxy_server, "general_settings", pc.settings)
+    monkeypatch.setattr(
+        proxy_server,
+        "prisma_client",
+        SimpleNamespace(db=SimpleNamespace(litellm_config=SimpleNamespace(find_first=AsyncMock(return_value=None)))),
+    )
+    private: Final[dict[str, JsonValue]] = {
+        "id": "kept-id",
+        "path": "/private",
+        "target": "http://upstream.test",
+        "auth": True,
+    }
+    await pc.serve_pass_through_endpoints([private])
+    await pc.serve_pass_through_endpoints([{**private, "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"}}])
+
+    listed: Final = await proxy_server.get_config_list(
+        config_type="general_settings", user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    )
+    shown: Final = next(field.field_value for field in listed if field.field_name == "pass_through_endpoints")
+    still_private: Final = not pass_through_request_is_open(
+        pc.settings["pass_through_endpoints"],
+        "/private",
+        Request(scope={"type": "http", "method": "GET", "path": "/private", "headers": []}),
+        default_auth=False,
+    )
+
+    assert isinstance(shown, list)
+    assert ([PassThroughGenericEndpoint.model_validate(entry).path for entry in shown], still_private) == (
+        ["/private"],
+        True,
+    )
+
+
+def test_with_auth_kept_where_served_with_auth_reads_the_route_registry_once_for_every_stored_route(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints import pass_through_endpoints
+
+    reads: Final[list[str]] = []
+
+    class CountsReads(dict[str, object]):
+        def __iter__(self) -> Iterator[str]:
+            reads.append("keys")
+            return super().__iter__()
+
+        def items(self):  # noqa: ANN202  # dict's own view type
+            reads.append("items")
+            return super().items()
+
+    paths: Final = tuple(f"/stored-{number}" for number in range(40))
+    monkeypatch.setattr(
+        pass_through_endpoints,
+        "_registered_pass_through_routes",
+        CountsReads(
+            {
+                f"id-{path}:exact:{path}:GET,POST": {
+                    "endpoint_id": f"id-{path}",
+                    "path": path,
+                    "type": "exact",
+                    "methods": ["GET", "POST"],
+                    "auth": path != "/stored-7",
+                }
+                for path in paths
+            }
+        ),
+    )
+
+    published: Final = proxy_server._with_auth_kept_where_served_with_auth(
+        [{"path": path, "target": "http://upstream.test"} for path in paths]
+    )
+
+    kept: Final = [entry for entry in published if isinstance(entry, dict) and "target" not in entry]
+    assert (len(reads), len(kept), {"path": "/stored-3", "methods": ["GET", "HEAD", "POST"], "auth": True} in kept) == (
+        1,
+        39,
+        True,
+    )
 
 
 @pytest.mark.asyncio
@@ -8256,7 +8416,15 @@ async def test_ProxyConfig_serve_pass_through_endpoints_keeps_a_public_method_op
         pass_through_request_is_open(
             pc.settings["pass_through_endpoints"],
             "/split",
-            Request(scope={"type": "http", "method": method, "path": "/split", "headers": []}),
+            Request(
+                scope={
+                    "type": "http",
+                    "method": method,
+                    "path": "/split",
+                    "headers": [],
+                    "endpoint": _configured_pass_through_handler,
+                }
+            ),
             default_auth=False,
         )
         for method in ("GET", "POST", "HEAD")
@@ -8305,7 +8473,15 @@ async def test_ProxyConfig_serve_pass_through_endpoints_keeps_auth_on_a_method_t
     assert not pass_through_request_is_open(
         pc.settings["pass_through_endpoints"],
         "/unlisted",
-        Request(scope={"type": "http", "method": "OPTIONS", "path": "/unlisted", "headers": []}),
+        Request(
+            scope={
+                "type": "http",
+                "method": "OPTIONS",
+                "path": "/unlisted",
+                "headers": [],
+                "endpoint": _configured_pass_through_handler,
+            }
+        ),
         default_auth=False,
     )
 

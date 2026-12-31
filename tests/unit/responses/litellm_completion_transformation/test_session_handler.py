@@ -1,3 +1,4 @@
+import base64
 import json
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
@@ -615,6 +616,222 @@ async def test_message_history_skips_the_turns_the_provider_rejected():
     assert [(message.get("role"), message.get("content")) for message in result["messages"]] == [
         ("user", "What is the weather in Paris?"),
         ("assistant", "Checking."),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_as_json_text", [False, True])
+async def test_message_history_skips_the_silent_model_copy_logged_under_the_same_session(stored_as_json_text: bool):
+    session_id: Final = "0d0c6f1e-6a55-4f0b-8a3e-3b7f3a2a9c11"
+    answered_request_id: Final = "resp_1111"
+    silent_metadata: Final = {"is_silent_experiment": True}
+    answered_turn: Final = {
+        **_spend_log(answered_request_id, session_id, "Pick a number", "5287403"),
+        "metadata": {},
+    }
+    silent_copy: Final = {
+        **_spend_log("resp_2222", session_id, "Pick a number", "5938741"),
+        "metadata": json.dumps(silent_metadata) if stored_as_json_text else silent_metadata,
+    }
+    fake_prisma_client: Final = _FakePrismaClient(results=[[silent_copy, answered_turn, silent_copy]])
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        result: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            answered_request_id
+        )
+
+    assert [(message.get("role"), message.get("content")) for message in result["messages"]] == [
+        ("user", "Pick a number"),
+        ("assistant", "5287403"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_follow_up_to_a_cached_silent_model_answer_replays_that_answer():
+    session_id: Final = "0d0c6f1e-6a55-4f0b-8a3e-3b7f3a2a9c11"
+    silent_request_id: Final = "resp_2222"
+    silent_copy: Final = {
+        **_spend_log(silent_request_id, session_id, "Pick a number", "5938741"),
+        "metadata": {"is_silent_experiment": True},
+    }
+    fake_prisma_client: Final = _FakePrismaClient(results=[[silent_copy]])
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        result: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            silent_request_id
+        )
+
+    assert [(message.get("role"), message.get("content")) for message in result["messages"]] == [
+        ("user", "Pick a number"),
+        ("assistant", "5938741"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_follow_up_to_a_cached_silent_model_answer_replays_it_once_without_the_answer_it_mirrored():
+    session_id: Final = "0d0c6f1e-6a55-4f0b-8a3e-3b7f3a2a9c11"
+    silent_request_id: Final = "resp_2222"
+    call_id: Final = "098baea2-2faa-4f26-8185-73059ee887cc"
+    earlier_turn: Final = {**_spend_log("resp_0000", session_id, "Hello", "Hi"), "metadata": {}}
+    answered_turn: Final = {**_spend_log("resp_1111", session_id, "Pick a number", "5287403"), "metadata": {}}
+    silent_copy: Final = {
+        **_spend_log(silent_request_id, session_id, "Pick a number", "5938741"),
+        "metadata": {"is_silent_experiment": True},
+    }
+    for turn in (answered_turn, silent_copy):
+        turn["proxy_server_request"] = {**turn["proxy_server_request"], "litellm_call_id": call_id}
+    cache_hit: Final = {
+        **_spend_log("resp_2222_cache_hit1798393296.1350234", session_id, "Pick a number", "5938741"),
+        "metadata": {},
+        "cache_hit": "True",
+        "cache_key": "ca235665:2e5540de",
+    }
+    silent_copy["cache_key"] = cache_hit["cache_key"]
+    fake_prisma_client: Final = _FakePrismaClient(results=[[earlier_turn, answered_turn, silent_copy, cache_hit]])
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        result: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            silent_request_id
+        )
+
+    assert [(message.get("role"), message.get("content")) for message in result["messages"]] == [
+        ("user", "Hello"),
+        ("assistant", "Hi"),
+        ("user", "Pick a number"),
+        ("assistant", "5938741"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_follow_up_to_a_cached_silent_model_answer_replays_it_after_the_turns_sent_before_the_cache_hit():
+    session_id: Final = "0d0c6f1e-6a55-4f0b-8a3e-3b7f3a2a9c11"
+    silent_request_id: Final = "resp_2222"
+    call_id: Final = "098baea2-2faa-4f26-8185-73059ee887cc"
+    answered_turn: Final = {**_spend_log("resp_1111", session_id, "Pick a number", "5287403"), "metadata": {}}
+    silent_copy: Final = {
+        **_spend_log(silent_request_id, session_id, "Pick a number", "5938741"),
+        "metadata": {"is_silent_experiment": True},
+    }
+    for turn in (answered_turn, silent_copy):
+        turn["proxy_server_request"] = {**turn["proxy_server_request"], "litellm_call_id": call_id}
+    another_question: Final = {**_spend_log("resp_3333", session_id, "Name an animal", "platypus"), "metadata": {}}
+    cache_hit: Final = {
+        **_spend_log("resp_2222_cache_hit1798393296.1350234", session_id, "Pick a number", "5938741"),
+        "metadata": {},
+        "cache_hit": "True",
+        "cache_key": "ca235665:2e5540de",
+    }
+    silent_copy["cache_key"] = cache_hit["cache_key"]
+    fake_prisma_client: Final = _FakePrismaClient(results=[[answered_turn, silent_copy, another_question, cache_hit]])
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        result: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            silent_request_id
+        )
+
+    assert [(message.get("role"), message.get("content")) for message in result["messages"]] == [
+        ("user", "Name an animal"),
+        ("assistant", "platypus"),
+        ("user", "Pick a number"),
+        ("assistant", "5938741"),
+    ]
+    assert result["previous_response_ids"] == ("resp_3333", silent_request_id)
+
+
+@pytest.mark.asyncio
+async def test_a_cache_hit_that_served_another_answer_under_the_same_key_leaves_the_silent_model_answer_in_place():
+    session_id: Final = "0d0c6f1e-6a55-4f0b-8a3e-3b7f3a2a9c11"
+    silent_request_id: Final = "resp_2222"
+    cache_key: Final = "ca235665:2e5540de"
+    silent_copy: Final = {
+        **_spend_log(silent_request_id, session_id, "Pick a number", "5938741"),
+        "metadata": {"is_silent_experiment": True},
+        "cache_key": cache_key,
+    }
+    another_question: Final = {**_spend_log("resp_3333", session_id, "Name an animal", "platypus"), "metadata": {}}
+    hit_on_a_refreshed_entry: Final = {
+        **_spend_log("resp_4444_cache_hit1798393296.1350234", session_id, "Pick a number", "1112223"),
+        "metadata": {},
+        "cache_hit": "True",
+        "cache_key": cache_key,
+    }
+    fake_prisma_client: Final = _FakePrismaClient(results=[[silent_copy, another_question, hit_on_a_refreshed_entry]])
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        result: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            silent_request_id
+        )
+
+    assert [(message.get("role"), message.get("content")) for message in result["messages"]] == [
+        ("user", "Pick a number"),
+        ("assistant", "5938741"),
+        ("user", "Name an animal"),
+        ("assistant", "platypus"),
+    ]
+    assert result["previous_response_ids"] == (silent_request_id, "resp_3333")
+
+
+@pytest.mark.asyncio
+async def test_a_cache_hit_after_a_follow_up_leaves_the_silent_model_answer_before_that_follow_up():
+    session_id: Final = "0d0c6f1e-6a55-4f0b-8a3e-3b7f3a2a9c11"
+    silent_request_id: Final = "resp_2222"
+    follow_up_request_id: Final = "resp_3333"
+    cache_key: Final = "ca235665:2e5540de"
+    silent_copy: Final = {
+        **_spend_log(silent_request_id, session_id, "Pick a number", "5938741"),
+        "metadata": {"is_silent_experiment": True, PREVIOUS_RESPONSE_IDS_METADATA_KEY: []},
+        "cache_key": cache_key,
+    }
+    follow_up: Final = {
+        **_spend_log(follow_up_request_id, session_id, "Double it", "11877482"),
+        "metadata": {PREVIOUS_RESPONSE_IDS_METADATA_KEY: [silent_request_id]},
+    }
+    later_cache_hit: Final = {
+        **_spend_log("resp_2222_cache_hit1798393296.1350234", session_id, "Pick a number", "5938741"),
+        "metadata": {PREVIOUS_RESPONSE_IDS_METADATA_KEY: []},
+        "cache_hit": "True",
+        "cache_key": cache_key,
+    }
+    fake_prisma_client: Final = _FakePrismaClient(results=[[silent_copy, follow_up, later_cache_hit]])
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        result: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            follow_up_request_id
+        )
+
+    assert [(message.get("role"), message.get("content")) for message in result["messages"]] == [
+        ("user", "Pick a number"),
+        ("assistant", "5938741"),
+        ("user", "Double it"),
+        ("assistant", "11877482"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_later_turns_keep_the_cached_silent_model_answer_the_conversation_continued():
+    session_id: Final = "0d0c6f1e-6a55-4f0b-8a3e-3b7f3a2a9c11"
+    silent_request_id: Final = "resp_2222"
+    follow_up_request_id: Final = "resp_3333"
+    silent_copy: Final = {
+        **_spend_log(silent_request_id, session_id, "Pick a number", "5938741"),
+        "metadata": {"is_silent_experiment": True, PREVIOUS_RESPONSE_IDS_METADATA_KEY: []},
+    }
+    follow_up: Final = {
+        **_spend_log(follow_up_request_id, session_id, "Double it", "11877482"),
+        "metadata": {PREVIOUS_RESPONSE_IDS_METADATA_KEY: [silent_request_id]},
+    }
+    fake_prisma_client: Final = _FakePrismaClient(results=[[silent_copy, follow_up]])
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        result: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            follow_up_request_id
+        )
+
+    assert [(message.get("role"), message.get("content")) for message in result["messages"]] == [
+        ("user", "Pick a number"),
+        ("assistant", "5938741"),
+        ("user", "Double it"),
+        ("assistant", "11877482"),
     ]
 
 
@@ -2832,6 +3049,76 @@ def _turn_stored_in_full(response_id: str, turn_input: list[dict[str, str]], ans
     }
 
 
+_NOTES_DATA_URL: Final = "data:text/plain;base64," + base64.b64encode(
+    "".join(f"Note {number}: Project Heron ships on Friday.\n" for number in range(200)).encode()
+).decode()
+_PNG_DATA_URL: Final = "data:image/png;base64," + base64.b64encode(bytes(range(256)) * 12).decode()
+
+
+def _bedrock_turn_stored_through_spend_logs(file_part: Mapping[str, object]) -> tuple[str, _StoredSpendLogs]:
+    response_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id(
+        custom_llm_provider="bedrock", model_id=None, response_id="chatcmpl-notes-turn"
+    )
+    turn_input: Final = [
+        {"role": "user", "content": [{"type": "input_text", "text": "When does Project Heron ship?"}, file_part]}
+    ]
+    with patch(
+        "litellm.proxy.spend_tracking.spend_tracking_utils.should_store_prompts_and_responses_in_spend_logs",
+        return_value=True,
+    ):
+        stored_request: Final = json.loads(
+            _get_proxy_server_request_for_spend_logs_payload(
+                metadata={},
+                litellm_params={"proxy_server_request": {"body": {"model": "bedrock-bridge", "input": turn_input}}},
+            )
+        )
+    return response_id, _StoredSpendLogs(
+        (
+            {
+                "request_id": response_id,
+                "call_type": "aresponses",
+                "session_id": "notes-session",
+                "proxy_server_request": stored_request,
+                "response": _chat_completion_response(response_id, "Friday."),
+            },
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "file_part",
+    [
+        pytest.param({"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL}, id="input_file"),
+        pytest.param({"type": "input_image", "image_url": _PNG_DATA_URL}, id="input_image"),
+    ],
+)
+async def test_previous_response_on_bedrock_converse_after_a_file_spend_logs_stored_cut_answers_400(
+    file_part: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_id, stored = _bedrock_turn_stored_through_spend_logs(file_part)
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock(
+        assert_all_called=False
+    ) as router:
+        bedrock: Final = router.post(url__regex=r"https://bedrock-runtime\..*").mock(
+            return_value=httpx.Response(200, json={})
+        )
+        with pytest.raises(litellm.BadRequestError, match="MAX_STRING_LENGTH_PROMPT_IN_DB") as refusal:
+            await litellm.aresponses(
+                model="bedrock/converse/us.anthropic.claude-sonnet-5-6",
+                input="Which day was that again?",
+                previous_response_id=response_id,
+                aws_access_key_id="test-access-key-id",
+                aws_secret_access_key="test-secret-access-key",
+                aws_region_name="us-east-1",
+                num_retries=0,
+            )
+
+    assert refusal.value.status_code == 400
+    assert "previous_response_id" in refusal.value.message
+    assert not bedrock.called
+
 _CODE_WORD_TURN: Final = [{"role": "user", "content": "My code word is PLUM-42. Reply with OK only."}]
 
 
@@ -3754,10 +4041,135 @@ def test_a_stored_turn_that_offered_remote_mcp_replays_every_block_of_a_model_th
         },
         proxy_server_request_dict={
             "input": [{"role": "user", "content": "Count the solutions, then record the result."}],
-            "tools": [_REMOTE_MCP_TOOL, {"type": "function", "name": "record_result", "parameters": {"type": "object"}}],
+            "tools": [
+                _REMOTE_MCP_TOOL,
+                {"type": "function", "name": "record_result", "parameters": {"type": "object"}},
+            ],
         },
         chat_completion_message_history=[],
     )
 
     assistants: Final = [message for message in history if message["role"] == "assistant"]
     assert [message["thinking_blocks"] for message in assistants] == [blocks[-kept_blocks:]]
+
+
+def test_a_stored_turn_whose_input_resent_an_older_models_remote_mcp_turn_replays_its_newest_thinking_block() -> None:
+    signature: Final = base64.b64encode(b"\x0a\x15\x32\x11claude-sonnet-4-6\x38\x00").decode()
+    blocks: Final = [
+        {"type": "thinking", "thinking": "Look first.", "signature": signature},
+        {"type": "thinking", "thinking": "Now pick one.", "signature": signature},
+    ]
+    history: Final = ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
+        spend_log={"model": "claude-sonnet-5-6", "custom_llm_provider": "anthropic", "response": {}},
+        proxy_server_request_dict={
+            "input": [
+                {"role": "user", "content": "Read the wiki, then record the result."},
+                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(blocks)},
+                {"type": "function_call", "call_id": "call_1", "name": "record_result", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "recorded"},
+            ],
+            "tools": [
+                _REMOTE_MCP_TOOL,
+                {"type": "function", "name": "record_result", "parameters": {"type": "object"}},
+            ],
+        },
+        chat_completion_message_history=[],
+    )
+
+    assistants: Final = [message for message in history if message["role"] == "assistant"]
+    assert [message["thinking_blocks"] for message in assistants] == [blocks[-1:]]
+
+
+@pytest.mark.parametrize(
+    ("model", "provider", "replayed_blocks"),
+    [
+        pytest.param("claude-sonnet-5-6", "anthropic", [], id="model_that_binds_thinking_blocks"),
+        pytest.param("claude-sonnet-4-6", "anthropic", [["sig-search"], ["sig-first"]], id="model_that_does_not"),
+        pytest.param(
+            "anthropic.claude-sonnet-5-6",
+            "bedrock",
+            [["sig-search"], ["sig-first"]],
+            id="route_that_never_runs_the_remote_mcp_step",
+        ),
+    ],
+)
+def test_a_stored_turn_that_offered_remote_mcp_replays_no_thinking_once_the_spend_log_cut_a_reasoning_item(
+    model: str, provider: str, replayed_blocks: list[list[str]]
+) -> None:
+    from litellm.proxy.spend_tracking.spend_tracking_utils import _sanitize_request_body_for_spend_logs_payload
+
+    search_blocks: Final = [{"type": "thinking", "thinking": "Search first.", "signature": "sig-search"}]
+    answer_blocks: Final = [
+        {"type": "thinking", "thinking": "Ask the wiki.", "signature": "sig-first"},
+        {"type": "thinking", "thinking": "Compare. " * 300, "signature": "sig-newest-" + "s" * 1500},
+    ]
+    stored_request: Final = _sanitize_request_body_for_spend_logs_payload(
+        {
+            "input": [
+                {"role": "user", "content": "Search, then read the wiki and compare."},
+                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(search_blocks)},
+                {"type": "web_search_call", "id": "srvtoolu_1", "status": "completed", "action": {"type": "search", "query": "litellm"}},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Found it."}]},
+                {"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": json.dumps(answer_blocks)},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Compared."}]},
+                {"role": "user", "content": "What is 17 times 23?"},
+            ],
+            "tools": [_REMOTE_MCP_TOOL],
+        }
+    )
+
+    history: Final = ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
+        spend_log={"model": model, "custom_llm_provider": provider, "response": {}},
+        proxy_server_request_dict=stored_request,
+        chat_completion_message_history=[],
+    )
+
+    assert [
+        [block["signature"] for block in message["thinking_blocks"]]
+        for message in history
+        if message["role"] == "assistant" and message.get("thinking_blocks")
+    ] == replayed_blocks
+
+
+def test_a_stored_turn_keeps_its_hosted_search_result_once_the_spend_log_cut_another_reasoning_item() -> None:
+    from litellm.proxy.spend_tracking.spend_tracking_utils import _sanitize_request_body_for_spend_logs_payload
+    from litellm.responses.litellm_completion_transformation.reasoning_items import (
+        decode_late_hosted_tool_results,
+        decode_thinking_blocks,
+    )
+    from litellm.responses.litellm_completion_transformation.session_handler import (
+        _without_thinking_when_an_item_was_cut,
+    )
+
+    search_result: Final = {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []}
+    stored_request: Final = _sanitize_request_body_for_spend_logs_payload(
+        {
+            "input": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [],
+                    "encrypted_content": json.dumps(
+                        [{"type": "thinking", "thinking": "Search first.", "signature": "sig-search"}, search_result]
+                    ),
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_2",
+                    "summary": [],
+                    "encrypted_content": json.dumps(
+                        [{"type": "thinking", "thinking": "Compare. " * 300, "signature": "s" * 1500}]
+                    ),
+                },
+            ]
+        }
+    )
+
+    kept: Final = [
+        item.get("encrypted_content") for item in _without_thinking_when_an_item_was_cut(stored_request["input"])
+    ]
+
+    assert [(decode_thinking_blocks(content), list(decode_late_hosted_tool_results(content))) for content in kept] == [
+        (None, [search_result]),
+        (None, []),
+    ]

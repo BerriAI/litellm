@@ -1,5 +1,6 @@
 import { $api } from "@/lib/http/api";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { USAGE_TOP_TAGS_LIMIT } from "@/lib/usageTagLimit";
 
 const isoDay = (date: Date) => {
   const month = String(date.getMonth() + 1).padStart(2, "0");
@@ -18,6 +19,7 @@ export const useTagSummary = (startTime: Date | null, endTime: Date | null, enab
         query: {
           start_date: startTime ? isoDay(startTime) : "",
           end_date: endTime ? isoDay(endTime) : "",
+          limit: USAGE_TOP_TAGS_LIMIT,
         },
       },
     },

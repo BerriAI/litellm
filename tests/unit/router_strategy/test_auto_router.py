@@ -831,7 +831,7 @@ class TestAutoRouterAttributesItsEmbeddingSpend:
     """The query embedding is billed to the key that sent the request, like any other call it made."""
 
     @pytest.mark.asyncio
-    async def test_should_forward_the_callers_identity_to_the_query_embedding_minus_its_budget_reservation(self):
+    async def test_should_forward_the_callers_identity_to_the_query_embedding_minus_reservation_and_record_ids(self):
         from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
 
         router: Final = StubEmbeddingRouter()
@@ -841,6 +841,9 @@ class TestAutoRouterAttributesItsEmbeddingSpend:
                 "user_api_key": "hashed-key",
                 "user_api_key_team_id": "team-1",
                 "user_api_key_budget_reservation": {"reservation_id": "r-1"},
+                "trace_id": "trace-1",
+                "generation_id": "gen-1",
+                "run_id": "run-1",
             },
             "litellm_session_id": "session-1",
         }
@@ -859,6 +862,9 @@ class TestAutoRouterAttributesItsEmbeddingSpend:
         assert forwarded["user_api_key_team_id"] == "team-1"
         assert forwarded[INTERNAL_CALL_ORIGIN_METADATA_KEY] == "autorouter_classifier"
         assert "user_api_key_budget_reservation" not in forwarded
+        assert forwarded["trace_id"] == "trace-1"
+        assert "generation_id" not in forwarded
+        assert "run_id" not in forwarded
         assert router.aembedding_kwargs["litellm_session_id"] == "session-1"
         assert router.aembedding_kwargs["proxy_server_request"] == {
             "body": {"model": "text-embedding-3-small", "input": ["fix this stack trace"]}

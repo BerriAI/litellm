@@ -87,15 +87,20 @@ LITELLM_TRACE_CONTROL_METADATA_FIELDS: Final = frozenset(
         "trace_version",
     }
 )
-LOGGING_INTEGRATION_ID_METADATA_KEYS: Final = frozenset(
+LOGGING_RECORD_ID_METADATA_KEYS: Final = frozenset(
+    {"generation_id", "id", "run_id", "dotted_order", "span_id", "step_id"}
+)
+"""Keys that name one log record (Langfuse, LangSmith, Braintrust, Datadog LLM Obs, Literal AI), so
+a sub-call that kept them would log under the request's own record id. Dropping them lets each logger mint the
+sub-call its own id, while trace and parent keys (``trace_id``, ``existing_trace_id``, ``parent_observation_id``,
+``parent_run_id``, ``session_id``, tags) keep it beside the request in the caller's trace. ``gcs_log_id`` stays because
+the GCS bucket logger already adds a fresh uuid to every object it names from it."""
+LOGGING_INTEGRATION_ID_METADATA_KEYS: Final = LOGGING_RECORD_ID_METADATA_KEYS | frozenset(
     {
         "conversation_id",
-        "dotted_order",
         "existing_trace_id",
         "external_reference_id",
         "gcs_log_id",
-        "generation_id",
-        "id",
         "literalai_parent_id",
         "literalai_root_run_id",
         "literalai_thread_id",
@@ -103,10 +108,7 @@ LOGGING_INTEGRATION_ID_METADATA_KEYS: Final = frozenset(
         "parent_observation_id",
         "parent_run_id",
         "root_span_id",
-        "run_id",
-        "span_id",
         "span_parents",
-        "step_id",
         "thread_id",
     }
 )
@@ -204,12 +206,15 @@ budget_reservation_disabled_info_emitted = False
 DYNAMIC_RATE_LIMIT_ERROR_THRESHOLD_PER_MINUTE = get_env_int("DYNAMIC_RATE_LIMIT_ERROR_THRESHOLD_PER_MINUTE", 1)
 DEFAULT_SQS_BATCH_SIZE: Final = get_env_int("DEFAULT_SQS_BATCH_SIZE", 512)
 SQS_SEND_MESSAGE_ACTION: Final = "SendMessage"
+SQS_SEND_TIMEOUT_SECONDS: Final = 30.0
 SQS_API_VERSION: Final = "2012-11-05"
 DEFAULT_MAX_RETRIES: Final = get_env_int("DEFAULT_MAX_RETRIES", 2)
 # Max records accepted in one POST /v1/callbacks/logs batch. Bounds the blast
 # radius: each record fans out to spend logs + every callback integration.
 MAX_CALLBACK_LOG_RECORDS: Final = 1000
 DEFAULT_MAX_RECURSE_DEPTH: Final = get_env_int("DEFAULT_MAX_RECURSE_DEPTH", 100)
+# Prisma refuses a JSON column nested 128 levels deep, and a cut at depth N stores N + 1 levels
+MAX_SPEND_LOG_JSON_DEPTH: Final = min(DEFAULT_MAX_RECURSE_DEPTH, 126)
 GUARDRAIL_ROTATION_ATTEMPTS: Final = 3
 DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER = get_env_int("DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER", 10)
 DEFAULT_FAILURE_THRESHOLD_PERCENT: Final = get_env_float(
@@ -819,6 +824,7 @@ VLLM_PROMPT_DERIVED_FIELDS: Final = (*VLLM_STREAM_PROMPT_FIELDS, "prompt_logprob
 VLLM_PROMPT_FIELD_REQUEST_PARAMS: Final = ("prompt_logprobs", "return_prompt_text", "return_token_ids")
 CACHE_HIT_MAY_KEEP_PROMPT_FIELDS: Final = "cache_hit_may_keep_prompt_fields"
 CACHE_ENTRY_PROMPT_FOLLOWS_KEY: Final = "litellm_prompt_follows_cache_key"
+CACHE_ENTRY_STREAM_LOGPROBS_KEY: Final = "litellm_stream_logprobs"
 ### SPEND TRACKING ###
 DEFAULT_REPLICATE_GPU_PRICE_PER_SECOND: Final = get_env_float(
     "DEFAULT_REPLICATE_GPU_PRICE_PER_SECOND", 0.001400
@@ -913,6 +919,10 @@ ANTHROPIC_IMAGE_PIXELS_PER_TOKEN: Final = 750
 OPENAI_PDF_TEXT_PAGE_FRAMING_TOKENS: Final = 13
 OPENAI_CHAT_PDF_FILE_TOKENS: Final = 192
 TEXT_READ_PDF_DOCUMENT_TOKENS: Final = 46
+GEMINI_PDF_PAGE_TOKENS: Final = 560
+GEMINI_HIGH_PDF_PAGE_TOKENS: Final = 1120
+GEMINI_2_PDF_PAGE_TOKENS: Final = 258
+GEMINI_2_ONE_PAGE_PDF_TOKENS: Final = 1290
 PDF_DATA_URL_PREFIX: Final = "data:application/pdf;base64,"
 TRUNCATED_BASE64_MARKER: Final = "[base64_data truncated: "
 PDF_MAX_FORM_XOBJECT_DEPTH: Final = 32
@@ -1031,6 +1041,7 @@ LITELLM_CHAT_PROVIDERS: Final = [
     "heroku",
     "oci",
     "morph",
+    "opencode",
     "opencode_go",
     "lambda_ai",
     "inception",
@@ -1053,11 +1064,13 @@ PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO: Final = frozenset(
     }
 )
 
-PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS: Final = frozenset({"ollama", "ollama_chat", "lemonade"})
+OLLAMA_PROVIDERS: Final = frozenset({"ollama", "ollama_chat"})
+PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS: Final = frozenset({*OLLAMA_PROVIDERS, "lemonade"})
 FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS: Final = 60
 RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS: Final = 2.0
 RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS: Final = 1.0
 RUNTIME_MODEL_INFO_LATE_ANSWER_TIMEOUT_SECONDS: Final = 30.0
+RUNTIME_MODEL_INFO_LATE_ANSWER_MAX_RUNNING: Final = 256
 RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS: Final = 32
 RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE: Final = 1024
 MODEL_INFO_CACHE_SIZE: Final = get_env_int(
@@ -1344,6 +1357,7 @@ openai_compatible_providers: Final[list[str]] = [
     "v0",
     "helicone",
     "morph",
+    "opencode",
     "opencode_go",
     "lambda_ai",
     "inception",
@@ -1898,6 +1912,7 @@ SESSION_ID_INHERITED_METADATA_KEY: Final = "litellm_session_id_inherited"
 PREVIOUS_RESPONSE_IDS_METADATA_KEY: Final = "litellm_previous_response_ids"
 COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY: Final = "_complexity_router_child_session_id"
 LITELLM_TRUNCATED_PAYLOAD_FIELD: Final = "litellm_truncated"
+LITELLM_TRUNCATION_MARKER_PATTERN: Final = r"\(litellm_truncated (?:skipped )?\d+ chars[.)]"
 LITELLM_TRUNCATION_DB_SAFEGUARD_NOTE: Final = (
     "Truncation is a DB storage safeguard. "
     "Full, untruncated data is logged to logging callbacks (OTEL, Datadog, etc.). "
@@ -2366,6 +2381,7 @@ SENTRY_DENYLIST: Final = [
     "x-goog-api-key",
     "ocp-apim-subscription-key",
     "x-litellm-api-key",
+    "x-litellm-claude-connection-token",
     "x-mcp-auth",
     "cookie",
     "set-cookie",
@@ -2612,6 +2628,8 @@ PTU_ROLLUP_JOB_ID: Final[str] = "ptu_flat_cost_rollup_job"
 PTU_ROLLUP_LOCK_TTL_SECONDS: Final[int] = 900
 USAGE_TOP_API_KEYS_DEFAULT: Final[int] = 100
 USAGE_TOP_API_KEYS_MAX: Final[int] = 1000
+USAGE_TOP_ENTITIES_MAX: Final[int] = 5000
+USAGE_TOP_TAGS_MAX: Final[int] = 5000
 USAGE_AGGREGATE_PAGE_DAYS: Final[int] = 7
 USAGE_AGGREGATE_PAGE_MAX_DAYS: Final[int] = 31
 USAGE_KEY_PAGE_DEFAULT: Final[int] = 50

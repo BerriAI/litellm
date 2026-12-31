@@ -28,10 +28,10 @@ class InvalidAuthProfiles:
 
 def parse_auth_profiles(server: str, raw: object) -> tuple[MCPAuthProfile, ...] | InvalidAuthProfiles:
     if not isinstance(raw, (tuple, list)):
-        return InvalidAuthProfiles(f"additional_auth of MCP server '{server}' must be a list")
+        return InvalidAuthProfiles(f"auth_profiles of MCP server '{server}' must be a list")
     items: Final = _ITEMS.validate_python(raw)
     if len(items) > _MAX_PROFILES:
-        return InvalidAuthProfiles(f"additional_auth of MCP server '{server}' has more than {_MAX_PROFILES} profiles")
+        return InvalidAuthProfiles(f"auth_profiles of MCP server '{server}' has more than {_MAX_PROFILES} profiles")
 
     try:
         profiles: Final = _PROFILES.validate_python(items)
@@ -39,17 +39,15 @@ def parse_auth_profiles(server: str, raw: object) -> tuple[MCPAuthProfile, ...] 
         error: Final = exc.errors(include_input=False, include_context=False)[0]
         index, *path_parts = error["loc"]
         path: Final = "".join(f".{part}" for part in path_parts[1:])
-        return InvalidAuthProfiles(
-            f"additional_auth[{index}]{path} of MCP server '{server}' is invalid: {error['msg']}"
-        )
+        return InvalidAuthProfiles(f"auth_profiles[{index}]{path} of MCP server '{server}' is invalid: {error['msg']}")
 
     keys: Final = tuple(profile_id_key(profile.id) for profile in profiles)
     for position, key in enumerate(keys):
         first = keys.index(key)
         if first != position:
             return InvalidAuthProfiles(
-                f"additional_auth[{position}] of MCP server '{server}' repeats profile id '{profiles[position].id}'"
-                f" (first '{profiles[first].id}' at additional_auth[{first}])"
+                f"auth_profiles[{position}] of MCP server '{server}' repeats profile id '{profiles[position].id}'"
+                f" (first '{profiles[first].id}' at auth_profiles[{first}])"
             )
     return profiles
 
