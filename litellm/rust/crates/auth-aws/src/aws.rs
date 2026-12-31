@@ -541,10 +541,10 @@ impl AwsAuthService {
     }
 
     /// aws-config's profile provider hands out its setup error (a profile no file defines) once
-    /// and an "already taken" error on every later call, which also stops the chain before its
-    /// container and instance metadata providers. So a provider whose lookup failed is never asked
-    /// again: the next call builds a fresh one, and a provider kept from an earlier call that now
-    /// fails gets one more try through a fresh one.
+    /// and answers every later call with an untyped "initialization error already taken", which
+    /// stops the chain before any credential source runs. A kept provider that fails that way gets
+    /// one more try through a fresh provider, which then replaces it. Any other failure keeps the
+    /// provider, so an outage costs the same requests as it does with no retry at all.
     async fn provided_credentials(
         &self,
         resolved: &AwsAuthConfig,
@@ -555,16 +555,15 @@ impl AwsAuthService {
             Ok(credentials) => return Ok(credentials),
             Err(failure) => failure,
         };
-        self.providers.invalidate(resolved).await;
-        if built_now {
+        if built_now || !stopped_before_any_credential_source(&failure) {
             return Err(Error::credentials(flow.credential_flow())(failure));
         }
+        self.providers.invalidate(resolved).await;
         let (fresh, _) = self.provider(resolved, flow).await?;
-        let retried = fresh.provide_credentials().await;
-        if retried.is_err() {
-            self.providers.invalidate(resolved).await;
-        }
-        retried.map_err(Error::credentials(flow.credential_flow()))
+        fresh
+            .provide_credentials()
+            .await
+            .map_err(Error::credentials(flow.credential_flow()))
     }
 
     async fn provider(
@@ -924,7 +923,29 @@ fn source_chain_found_nothing(error: &Error) -> bool {
     })
 }
 
-fn reached_a_credential_service(error: &Error) -> bool {
+/// A failure whose innermost credentials error is aws-config's untyped `Unhandled`, with no STS
+/// answer, no container or instance metadata request, and no unreachable or timed out endpoint
+/// under it.
+fn stopped_before_any_credential_source(failure: &CredentialsError) -> bool {
+    let innermost = std::iter::successors(
+        Some(failure as &(dyn std::error::Error + 'static)),
+        |cause| cause.source(),
+    )
+    .filter_map(|cause| cause.downcast_ref::<CredentialsError>())
+    .last();
+    matches!(innermost, Some(CredentialsError::Unhandled(_)))
+        && !reached_a_credential_service(failure)
+        && litellm_error::find::<
+            aws_smithy_runtime_api::client::result::SdkError<
+                CredentialsError,
+                aws_smithy_runtime_api::client::orchestrator::HttpResponse,
+            >,
+        >(failure)
+        .is_none()
+        && litellm_error::find::<aws_config::imds::client::error::ImdsError>(failure).is_none()
+}
+
+fn reached_a_credential_service(error: &(dyn std::error::Error + 'static)) -> bool {
     litellm_error::find::<aws_sdk_sts::operation::assume_role::AssumeRoleError>(error).is_some()
         || litellm_error::find::<
             aws_sdk_sts::operation::assume_role_with_web_identity::AssumeRoleWithWebIdentityError,
@@ -3736,6 +3757,7 @@ region = us-east-1
     #[derive(Clone, Debug, Default)]
     struct Sts {
         requests: Arc<std::sync::Mutex<Vec<StsRequest>>>,
+        outage: Option<u16>,
         deny_assume_role: bool,
         reject_web_identity: Option<&'static str>,
         unreachable: bool,
@@ -3770,6 +3792,9 @@ region = us-east-1
                     "<ErrorResponse xmlns=\"{STS_XMLNS}\"><Error><Type>Sender</Type><Code>{code}</Code><Message>denied</Message></Error><RequestId>r</RequestId></ErrorResponse>"
                 )
             };
+            if let Some(status) = self.outage {
+                return (status, error("InternalFailure"));
+            }
             match request.action() {
                 "AssumeRole" if self.deny_assume_role => (403, error("AccessDenied")),
                 "AssumeRoleWithWebIdentity" if self.reject_web_identity.is_some() => {
@@ -3859,6 +3884,24 @@ region = us-east-1
     }
 
     fn sts_service(sts: &Sts, tokens: Option<Arc<dyn WebIdentityTokenSource>>) -> AwsAuthService {
+        sts_service_over(
+            sts,
+            tokens,
+            SharedCredentialsProvider::new(Credentials::new(
+                "ambient-access",
+                "ambient-secret",
+                None,
+                None,
+                "ambient",
+            )),
+        )
+    }
+
+    fn sts_service_over(
+        sts: &Sts,
+        tokens: Option<Arc<dyn WebIdentityTokenSource>>,
+        ambient: SharedCredentialsProvider,
+    ) -> AwsAuthService {
         use aws_smithy_runtime_api::client::http::{SharedHttpConnector, http_client_fn};
         let connector = sts.clone();
         AwsAuthService::new(Arc::new(NativeProviderLoader {
@@ -3867,13 +3910,7 @@ region = us-east-1
             http_client: Some(SharedHttpClient::new(http_client_fn(move |_, _| {
                 SharedHttpConnector::new(connector.clone())
             }))),
-            ambient: Some(SharedCredentialsProvider::new(Credentials::new(
-                "ambient-access",
-                "ambient-secret",
-                None,
-                None,
-                "ambient",
-            ))),
+            ambient: Some(ambient),
         }))
     }
 
@@ -4716,12 +4753,13 @@ region = us-east-1
         assert!(!named.is_unusable_caller_credentials());
     }
 
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Debug)]
     enum ChainTail {
         Empty,
         Credentials,
         ContainerOutage,
         InstanceMetadataAbsent,
+        Counted(CountingSource),
     }
 
     impl ChainTail {
@@ -4755,6 +4793,7 @@ region = us-east-1
                         ))
                     }),
                 ),
+                Self::Counted(source) => SharedCredentialsProvider::new(source),
             }
         }
     }
@@ -4808,7 +4847,7 @@ region = us-east-1
                     aws_config::meta::credentials::CredentialsProviderChain::first_try(
                         "Profile", profile,
                     )
-                    .or_else("Tail", self.tail.provider().await),
+                    .or_else("Tail", self.tail.clone().provider().await),
                 );
                 Ok(match flow {
                     AwsAuthFlow::AssumeRole { .. } => {
@@ -4991,5 +5030,161 @@ region = us-east-1
             .await
             .unwrap();
         assert_eq!(second.access_key_id(), first.access_key_id());
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum SourceAnswer {
+        Credentials,
+        Outage,
+        Hang,
+    }
+
+    #[derive(Clone, Debug)]
+    struct CountingSource {
+        asks: Arc<std::sync::atomic::AtomicUsize>,
+        answer: Arc<std::sync::Mutex<SourceAnswer>>,
+    }
+
+    impl CountingSource {
+        fn answering(answer: SourceAnswer) -> Self {
+            Self {
+                asks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                answer: Arc::new(std::sync::Mutex::new(answer)),
+            }
+        }
+
+        fn answer_with(&self, answer: SourceAnswer) {
+            *self.answer.lock().unwrap() = answer;
+        }
+
+        fn asks(&self) -> usize {
+            self.asks.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl ProvideCredentials for CountingSource {
+        fn provide_credentials<'a>(
+            &'a self,
+        ) -> aws_credential_types::provider::future::ProvideCredentials<'a>
+        where
+            Self: 'a,
+        {
+            aws_credential_types::provider::future::ProvideCredentials::new(async move {
+                self.asks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let answer = *self.answer.lock().unwrap();
+                match answer {
+                    SourceAnswer::Credentials => Ok(Credentials::new(
+                        "source-access",
+                        "source-secret",
+                        None,
+                        None,
+                        "counting-source",
+                    )),
+                    SourceAnswer::Outage => Err(CredentialsError::provider_error(
+                        "container credentials endpoint answered 500",
+                    )),
+                    SourceAnswer::Hang => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Err(CredentialsError::unhandled(
+                            aws_smithy_runtime_api::client::result::SdkError::<
+                                CredentialsError,
+                                aws_smithy_runtime_api::client::orchestrator::HttpResponse,
+                            >::dispatch_failure(
+                                aws_smithy_runtime_api::client::result::ConnectorError::timeout(
+                                    "container credentials endpoint timed out".into(),
+                                ),
+                            ),
+                        ))
+                    }
+                }
+            })
+        }
+    }
+
+    const OTHER_CALLER: &str = "arn:aws:sts::123456789012:assumed-role/other/gateway";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct CallCost {
+        sts_requests: usize,
+        source_asks: usize,
+    }
+
+    impl CallCost {
+        fn total(self) -> usize {
+            self.sts_requests + self.source_asks
+        }
+    }
+
+    async fn failing_role_call(
+        auth: &AwsAuthService,
+        sts: &Sts,
+        source: &CountingSource,
+    ) -> CallCost {
+        let (sts_before, asks_before) = (sts.sent().len(), source.asks());
+        AwsCredentialSource::Chain(Box::new(AwsAuthConfig {
+            role_name: Some(TARGET_ROLE.into()),
+            ..AwsAuthConfig::default()
+        }))
+        .resolve(auth, "us-east-1", BEDROCK_SERVICE, &no_env)
+        .await
+        .unwrap_err();
+        CallCost {
+            sts_requests: sts.sent().len() - sts_before,
+            source_asks: source.asks() - asks_before,
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::sts_outage(Sts { outage: Some(500), ..Sts::default() }, SourceAnswer::Credentials)]
+    #[case::sts_denies_the_role(
+        Sts {
+            deny_assume_role: true,
+            caller_arns: Arc::new(std::sync::Mutex::new(vec![Some(OTHER_CALLER); 9])),
+            ..Sts::default()
+        },
+        SourceAnswer::Credentials
+    )]
+    #[case::source_outage(Sts::default(), SourceAnswer::Outage)]
+    #[case::source_hangs(Sts::default(), SourceAnswer::Hang)]
+    #[tokio::test]
+    async fn a_failing_role_lookup_repeats_only_the_requests_that_failed(
+        #[case] sts: Sts,
+        #[case] answer: SourceAnswer,
+    ) {
+        let source = CountingSource::answering(answer);
+        let auth = sts_service_over(&sts, None, SharedCredentialsProvider::new(source.clone()));
+        let first = failing_role_call(&auth, &sts, &source).await;
+        let second = failing_role_call(&auth, &sts, &source).await;
+        let third = failing_role_call(&auth, &sts, &source).await;
+        assert_eq!(third, second);
+        assert!(second.total() < first.total(), "{first:?} then {second:?}");
+    }
+
+    #[rstest::rstest]
+    #[case::outage(SourceAnswer::Outage)]
+    #[case::hang(SourceAnswer::Hang)]
+    #[tokio::test]
+    async fn a_source_that_fails_after_working_is_asked_the_same_on_every_failing_call(
+        profile_dir: tempfile::TempDir,
+        #[case] failure: SourceAnswer,
+    ) {
+        let source = CountingSource::answering(SourceAnswer::Credentials);
+        let auth = chain_service(&profile_dir, None, ChainTail::Counted(source.clone()));
+        auth.resolve_credentials(region_only_call(), &no_env)
+            .await
+            .unwrap();
+        source.answer_with(failure);
+        auth.invalidate_credentials(region_only_call(), &no_env)
+            .await;
+        let before_second = source.asks();
+        auth.resolve_credentials(region_only_call(), &no_env)
+            .await
+            .unwrap_err();
+        let second = source.asks() - before_second;
+        auth.resolve_credentials(region_only_call(), &no_env)
+            .await
+            .unwrap_err();
+        let third = source.asks() - before_second - second;
+        assert_eq!(second, third);
     }
 }

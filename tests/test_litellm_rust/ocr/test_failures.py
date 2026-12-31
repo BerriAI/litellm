@@ -1198,3 +1198,27 @@ async def test_ocr_contract_a_missing_aws_profile_is_named_on_every_call(
     assert cause in first.message
     assert second == first
     assert third == first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_ocr_contract_a_role_whose_container_source_is_down_asks_it_no_more_after_the_first_call(
+    server: RecordingServer,
+    asynchronous: bool,
+    aws_config_file: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", f"{server.base_url}/container-credentials")
+    answer_with(server, 500)
+    role: Final = f"arn:aws:iam::123456789012:role/litellm-qa-{tmp_path.name}"
+    first: Final = await textract_failure(server, asynchronous, aws_role_name=role)
+    after_first: Final = len(server.requests)
+    second: Final = await textract_failure(server, asynchronous, aws_role_name=role)
+    after_second: Final = len(server.requests)
+    third: Final = await textract_failure(server, asynchronous, aws_role_name=role)
+    after_third: Final = len(server.requests)
+    assert (first.status_code, second.status_code, third.status_code) == (500, 500, 500)
+    assert {request.path for request in server.requests} == {"/container-credentials"}
+    assert after_third - after_second == after_second - after_first
+    assert after_second - after_first < after_first
