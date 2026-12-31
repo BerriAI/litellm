@@ -1386,17 +1386,26 @@ def test_the_skip_follows_a_cost_map_row_that_changes_after_a_check(monkeypatch:
     assert hc_module.bills_media_on_probe(deployment) is True
 
 
+@pytest.mark.parametrize(
+    ("litellm_params", "mode"),
+    [
+        ({"model": "chatgpt/gpt-5.4"}, None),
+        ({"model": "chatgpt/gpt-5.4"}, "chat"),
+        ({"model": "gpt-5.4", "custom_llm_provider": "chatgpt"}, None),
+    ],
+)
 def test_deciding_the_skip_for_a_disabled_chatgpt_deployment_never_refreshes_its_token(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    litellm_params: dict[str, str], mode: str | None, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
     (tmp_path / "auth.json").write_text(
         json.dumps({"access_token": "expired-access", "refresh_token": "refresh-123", "expires_at": 0})
     )
     monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
     monkeypatch.delenv("CHATGPT_AUTH_FILE", raising=False)
+    mode_info: Final = {} if mode is None else {"mode": mode}
     deployment: Final = {
-        "litellm_params": {"model": "chatgpt/gpt-5.4"},
-        "model_info": {"id": f"chatgpt-{tmp_path.name}", "disable_background_health_check": True},
+        "litellm_params": litellm_params,
+        "model_info": {"id": f"chatgpt-{tmp_path.name}", "disable_background_health_check": True, **mode_info},
     }
 
     with respx.mock(assert_all_mocked=False, assert_all_called=False) as transport:

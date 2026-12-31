@@ -200,8 +200,8 @@ def _health_check_requires_audio_output(
         return False
     provider_param: Final = probe_params.get("custom_llm_provider")
     try:
-        _, provider, _, _ = litellm.get_llm_provider(
-            model=model, custom_llm_provider=provider_param if isinstance(provider_param, str) else None
+        _, provider = resolve_model_and_provider_for_metadata(
+            model, custom_llm_provider=provider_param if isinstance(provider_param, str) else None
         )
     except litellm.exceptions.BadRequestError:
         return False

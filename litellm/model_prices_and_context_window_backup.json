@@ -42842,6 +42842,7 @@
         }
     },
     "gemini/gemini-exp-1114": {
+        "deprecation_date": "2026-12-31",
         "input_cost_per_token": 0,
         "input_cost_per_token_above_128k_tokens": 0,
         "litellm_provider": "gemini",
@@ -42884,6 +42885,7 @@
         }
     },
     "gemini/gemini-exp-1206": {
+        "deprecation_date": "2026-12-31",
         "input_cost_per_token": 0,
         "input_cost_per_token_above_128k_tokens": 0,
         "litellm_provider": "gemini",
@@ -42926,6 +42928,7 @@
         }
     },
     "gemini/gemini-gemma-2-27b-it": {
+        "deprecation_date": "2026-12-31",
         "input_cost_per_token": 3.5e-07,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 1.75e-07,
@@ -42963,6 +42966,7 @@
         }
     },
     "gemini/gemini-gemma-2-9b-it": {
+        "deprecation_date": "2026-12-31",
         "input_cost_per_token": 3.5e-07,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 1.75e-07,
@@ -43000,6 +43004,7 @@
         }
     },
     "gemini/gemma-3-27b-it": {
+        "deprecation_date": "2026-12-31",
         "gemini_provider_config": {
             "input_cost_per_audio_per_second_above_128k_tokens": 0,
             "input_cost_per_character_above_128k_tokens": 0,
@@ -43064,6 +43069,7 @@
         "source": "https://ai.google.dev/gemini-api/docs/pricing"
     },
     "gemini/learnlm-1.5-pro-experimental": {
+        "deprecation_date": "2026-12-31",
         "gemini_provider_config": {
             "input_cost_per_audio_per_second_above_128k_tokens": 0,
             "input_cost_per_character_above_128k_tokens": 0,
