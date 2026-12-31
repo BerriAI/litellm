@@ -144,10 +144,12 @@ def _without_proxy_owned_metadata(body: Mapping[str, object]) -> Mapping[str, ob
     claimed: Final = body.get("litellm_metadata")
     if claimed is None:
         return body
-    caller: Final = LiteLLMProxyRequestSetup.caller_metadata(
-        dict(normalized_metadata_object("litellm_metadata", claimed))
+    caller: Final = _without_fields(
+        LiteLLMProxyRequestSetup.caller_metadata(dict(normalized_metadata_object("litellm_metadata", claimed))),
+        _SERVING_DEPLOYMENT_METADATA_FIELDS,
     )
-    return {**body, "litellm_metadata": _without_fields(caller, _SERVING_DEPLOYMENT_METADATA_FIELDS)}
+    rest: Final = _without_fields(body, frozenset({"litellm_metadata"}))
+    return {**rest, "litellm_metadata": caller} if caller else rest
 
 
 def _row_metadata_object(slot: str, value: object) -> Mapping[str, object]:

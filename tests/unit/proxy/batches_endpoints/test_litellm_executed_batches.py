@@ -2033,3 +2033,30 @@ async def test_a_row_whose_litellm_metadata_is_not_an_object_fails_like_a_direct
             "code": direct_call.value.code,
         }
     }
+
+
+@pytest.mark.parametrize(
+    "litellm_metadata",
+    [{}, {"model_info": {"id": "other-deployment"}, "model_group": "other-group", "deployment": "other/model"}],
+    ids=["empty", "only-deployment-fields"],
+)
+@pytest.mark.parametrize(("endpoint", "body", "method"), EVERY_ENDPOINT_ROW)
+async def test_a_row_whose_litellm_metadata_holds_only_dropped_fields_reaches_the_router_like_a_row_without_it(
+    endpoint: BatchEndpoint, body: Mapping[str, object], method: str, litellm_metadata: Mapping[str, object]
+) -> None:
+    rows: Final = (
+        {"custom_id": "a", "method": "POST", "url": endpoint, "body": {"model": "row-model", **body}},
+        {
+            "custom_id": "b",
+            "method": "POST",
+            "url": endpoint,
+            "body": {"model": "row-model", **body, "litellm_metadata": litellm_metadata},
+        },
+    )
+    harness: Final = make_runner(content=jsonl(*rows))
+
+    _, finished = await harness.create_and_finish(endpoint)
+
+    assert finished.request_counts == BatchRequestCounts(completed=2, failed=0, total=2)
+    without_metadata, with_dropped_metadata = (call.kwargs for call in getattr(harness.router, method).await_args_list)
+    assert with_dropped_metadata == without_metadata
