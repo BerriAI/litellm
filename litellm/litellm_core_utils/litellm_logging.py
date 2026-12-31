@@ -178,6 +178,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_provider_response_headers_from_hidden_params,
     has_attributes,
     is_expected_client_error,
+    is_provider_owned_metadata_call_type,
     native_messages_reported_cost,
     prompt_management_callback_names,
     provider_reported_usage_cost,
@@ -2267,6 +2268,18 @@ class Logging(LiteLLMLoggingBaseClass):
         self.litellm_params["custom_llm_provider"] = provider
         if logged_params is not self.litellm_params:
             self.model_call_details["litellm_params"] = {**logged_params, "custom_llm_provider": provider}
+
+    def _log_live_litellm_metadata(self) -> None:
+        logged_params: Final[object] = self.model_call_details.get("litellm_params")
+        if not is_provider_owned_metadata_call_type(self.call_type) or not is_str_keyed_dict(logged_params):
+            return
+        live: Final[object] = logged_params.get("litellm_metadata")
+        if not is_str_keyed_dict(live):
+            return
+        logged: Final[object] = logged_params.get("metadata")
+        metadata: Final = {**(logged if is_str_keyed_dict(logged) else {}), **live}
+        logged_params["metadata"] = metadata
+        self.litellm_params["metadata"] = metadata
 
     def bill_as_a2a_agent(self, agent_id: str | None, cost_per_query: object) -> None:
         self.a2a_agent_billing = A2AAgentBilling(agent_id=agent_id, cost_per_query=cost_per_query)
@@ -6727,6 +6740,7 @@ class Logging(LiteLLMLoggingBaseClass):
         if not hasattr(self, "model_call_details"):
             self.model_call_details = {}
         self._copy_logged_provider_to_litellm_params()
+        self._log_live_litellm_metadata()
         self._label_prepared_failure_usage_with_served_tier()
 
         previous_exception: Final[object] = (

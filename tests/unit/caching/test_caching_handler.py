@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 load_dotenv()
 import asyncio
 import contextlib
+import copy
 import hashlib
 import threading
 import random
@@ -71,6 +72,7 @@ from litellm.utils import token_counter
 from types import MappingProxyType
 from litellm.litellm_core_utils.hidden_params import served_from_cache
 from litellm.caching.llm_caching_handler import LLMClientCache
+from litellm.llms.anthropic.messages.native.handler import anthropic_messages as python_anthropic_messages
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 
 
@@ -678,67 +680,57 @@ async def test_a_cache_hit_logs_the_same_litellm_metadata_as_the_miss(
     assert logged == [(None, *expected), (True, *expected)], logged
 
 
-@pytest.mark.asyncio
-async def test_a_responses_cache_hit_keeps_the_key_and_team_a_caller_sent_in_metadata_beside_litellm_metadata(
-    monkeypatch: pytest.MonkeyPatch, copilot_response_cache: Cache
-) -> None:
-    logged: Final[list[tuple[object, object, object, object]]] = []
+class _LoggedMetadataRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final[list[tuple[object, object, object, object]]] = []
 
-    class Recorder(CustomLogger):
-        async def async_log_success_event(
-            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
-        ) -> None:
-            payload: Final = TypeAdapter(Mapping[str, object]).validate_python(kwargs["standard_logging_object"])
-            metadata: Final = TypeAdapter(Mapping[str, object]).validate_python(payload["metadata"])
-            logged.append(
-                (
-                    payload["cache_hit"],
-                    metadata["user_api_key_hash"],
-                    metadata["user_api_key_team_id"],
-                    metadata["spend_logs_metadata"],
-                )
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        payload: Final = TypeAdapter(Mapping[str, object]).validate_python(kwargs["standard_logging_object"])
+        payload_metadata: Final = TypeAdapter(Mapping[str, object]).validate_python(payload["metadata"])
+        params: Final = TypeAdapter(Mapping[str, object]).validate_python(kwargs["litellm_params"])
+        logged_metadata: Final = TypeAdapter(Mapping[str, object]).validate_python(params["metadata"])
+        self.logged.append(
+            (
+                payload["cache_hit"],
+                payload_metadata["spend_logs_metadata"],
+                payload_metadata["user_api_key_hash"],
+                {key: logged_metadata[key] for key in ("user_id", "order") if key in logged_metadata},
             )
+        )
 
+
+async def _send_twice_to_a_provider(
+    monkeypatch: pytest.MonkeyPatch, send: Callable[[], Awaitable[object]]
+) -> _LoggedMetadataRecorder:
+    recorder: Final = _LoggedMetadataRecorder()
     monkeypatch.setattr(litellm, "success_callback", [])
     monkeypatch.setattr(litellm, "_async_success_callback", [])
-    monkeypatch.setattr(litellm, "callbacks", [Recorder()])
-
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
     for _ in range(2):
-        await aresponses(
-            model="openai/gpt-6.3-astra",
-            input="batch row metadata",
-            mock_response="ok",
-            caching=True,
-            metadata={"user_api_key_hash": "row-key-hash", "user_api_key_team_id": "row-team"},
-            litellm_metadata={"spend_logs_metadata": {"source": "litellm_metadata"}},
-        )
+        await send()
         await asyncio.gather(*_PENDING_CACHE_WRITES)
         await drain_logging_tasks()
         await GLOBAL_LOGGING_WORKER.flush()
+    return recorder
 
-    assert [row[0] for row in logged] == [None, True], logged
-    assert logged[1][1:] == ("row-key-hash", "row-team", {"source": "litellm_metadata"}), logged
+
+_SENT_IN_BOTH_METADATA_BUCKETS: Final = MappingProxyType(
+    {
+        "metadata": {"spend_logs_metadata": {"source": "metadata"}, "user_api_key_hash": "body-key", "order": "o-1"},
+        "litellm_metadata": {"spend_logs_metadata": {"source": "litellm_metadata"}},
+    }
+)
 
 
 @pytest.mark.asyncio
-async def test_a_responses_cache_hit_logs_the_spend_logs_metadata_a_provider_answered_miss_logged(
+async def test_a_responses_cache_hit_logs_only_the_metadata_a_provider_answered_miss_logged(
     monkeypatch: pytest.MonkeyPatch, copilot_response_cache: Cache, respx_mock: respx.MockRouter
 ) -> None:
-    logged: Final[list[tuple[object, object]]] = []
-
-    class Recorder(CustomLogger):
-        async def async_log_success_event(
-            self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
-        ) -> None:
-            payload: Final = TypeAdapter(Mapping[str, object]).validate_python(kwargs["standard_logging_object"])
-            metadata: Final = TypeAdapter(Mapping[str, object]).validate_python(payload["metadata"])
-            logged.append((payload["cache_hit"], metadata["spend_logs_metadata"]))
-
-    monkeypatch.setattr(litellm, "success_callback", [])
-    monkeypatch.setattr(litellm, "_async_success_callback", [])
-    monkeypatch.setattr(litellm, "callbacks", [Recorder()])
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
     provider: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
         return_value=httpx.Response(
             200,
@@ -762,21 +754,59 @@ async def test_a_responses_cache_hit_logs_the_spend_logs_metadata_a_provider_ans
         )
     )
 
-    for _ in range(2):
-        await aresponses(
+    recorder: Final = await _send_twice_to_a_provider(
+        monkeypatch,
+        lambda: aresponses(
             model="openai/gpt-6.3-astra",
             input="provider answered miss",
             api_key="test-key",
             caching=True,
-            metadata={"spend_logs_metadata": {"source": "metadata"}},
-            litellm_metadata={"spend_logs_metadata": {"source": "litellm_metadata"}},
-        )
-        await asyncio.gather(*_PENDING_CACHE_WRITES)
-        await drain_logging_tasks()
-        await GLOBAL_LOGGING_WORKER.flush()
+            **copy.deepcopy(dict(_SENT_IN_BOTH_METADATA_BUCKETS)),
+        ),
+    )
 
     assert provider.call_count == 1
-    assert logged == [(None, {"source": "litellm_metadata"}), (True, {"source": "litellm_metadata"})], logged
+    logged_by_the_miss: Final = ({"source": "litellm_metadata"}, None, {})
+    assert recorder.logged == [(None, *logged_by_the_miss), (True, *logged_by_the_miss)], recorder.logged
+
+
+@pytest.mark.asyncio
+async def test_a_messages_cache_hit_logs_the_user_id_and_spend_logs_metadata_a_provider_answered_miss_logged(
+    monkeypatch: pytest.MonkeyPatch, copilot_response_cache: Cache, respx_mock: respx.MockRouter
+) -> None:
+    provider: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_provider",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-6",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 3, "output_tokens": 1},
+            },
+        )
+    )
+    sent: Final = copy.deepcopy(dict(_SENT_IN_BOTH_METADATA_BUCKETS))
+
+    recorder: Final = await _send_twice_to_a_provider(
+        monkeypatch,
+        lambda: python_anthropic_messages(
+            model="anthropic/claude-sonnet-5-6",
+            messages=[{"role": "user", "content": "provider answered miss"}],
+            max_tokens=16,
+            api_key="test-key",
+            caching=True,
+            metadata={**sent["metadata"], "user_id": "claude-code-user"},
+            litellm_metadata=sent["litellm_metadata"],
+        ),
+    )
+
+    assert provider.call_count == 1
+    logged_by_the_miss: Final = ({"source": "litellm_metadata"}, None, {"user_id": "claude-code-user"})
+    assert recorder.logged == [(None, *logged_by_the_miss), (True, *logged_by_the_miss)], recorder.logged
 
 
 @pytest.mark.parametrize(

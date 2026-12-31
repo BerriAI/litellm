@@ -91,6 +91,7 @@ from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
     get_parent_otel_span_from_kwargs,
+    is_provider_owned_metadata_call_type,
     json_contains,
     logged_litellm_metadata,
     require_attributes,
@@ -1793,11 +1794,17 @@ class LLMCachingHandler:
             None
         """
         request_kwargs: Final = dict[str, object](kwargs)
+        read_litellm_metadata: Final = as_str_mapping(kwargs.get("litellm_metadata"))
         litellm_params: Final = {
             "logger_fn": kwargs.get("logger_fn", None),
             "acompletion": is_async,
             "api_base": kwargs.get("api_base", ""),
             "metadata": logged_litellm_metadata(kwargs, logging_obj.call_type, {}),
+            **(
+                {"litellm_metadata": read_litellm_metadata}
+                if read_litellm_metadata is not None and is_provider_owned_metadata_call_type(logging_obj.call_type)
+                else {}
+            ),
             "model_info": kwargs.get("model_info", {}),
             "proxy_server_request": kwargs.get("proxy_server_request", None),
             "stream_response": kwargs.get("stream_response", {}),
