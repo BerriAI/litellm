@@ -73,6 +73,7 @@ SEARCH_TURNS: Final = (
 )
 WEB_SEARCHING: Final = MessagesClient(server_tools=(WEB_SEARCH_TOOL,))
 SAFEGUARDED: Final = MessagesClient(extra_body=MappingProxyType({"safeguards": [{"type": "dangerous_tool_use"}]}))
+SAFEGUARD_CLASSIFIER_MODEL: Final = "gemini-3.8-flash"
 TWIN_JOINS_AT: Final = 1
 TURNS_ON_THE_ORIGIN: Final = 3
 AFFINITY_GROUP: Final = "e2e-model-launch-affinity"
@@ -281,17 +282,30 @@ def _assert_every_call_reviewed(
 class TestWithSafeguardReview:
     """The proxy's safeguard classifier reviews each tool call on the routes whose provider does not review it itself.
 
-    The stack names the classifier in `general_settings.safeguards_classifier_model`. Claude's own routes review tool
-    calls in the provider, so Claude runs the proxy's review through the chat adapter's converse twin of its bedrock
-    route, where the proxy reviews them."""
+    The stack names the classifier, `SAFEGUARD_CLASSIFIER_MODEL` on Gemini, in
+    `general_settings.safeguards_classifier_model`. Claude's own routes review tool calls in the provider, so Claude
+    runs the proxy's review through the chat adapter's converse twin of its bedrock route, where the proxy reviews
+    them."""
 
-    @launches(MESSAGES_STREAM, where=_reviewed_by_the_proxy, domain=Domain.GUARDRAILS)
+    @launches(
+        MESSAGES_STREAM,
+        where=_reviewed_by_the_proxy,
+        through=(Provider.GEMINI,),
+        with_models=(SAFEGUARD_CLASSIFIER_MODEL,),
+        domain=Domain.GUARDRAILS,
+    )
     def test_streamed_messages_conversation(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
         _assert_every_call_reviewed(proxy, resources, sdk, model, provider_route)
 
-    @launches(MESSAGES_STREAM, where=claude_on_bedrock, domain=Domain.GUARDRAILS)
+    @launches(
+        MESSAGES_STREAM,
+        where=claude_on_bedrock,
+        through=(Provider.GEMINI,),
+        with_models=(SAFEGUARD_CLASSIFIER_MODEL,),
+        domain=Domain.GUARDRAILS,
+    )
     def test_claude_streamed_messages_through_the_chat_adapter(
         self, proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute
     ) -> None:
