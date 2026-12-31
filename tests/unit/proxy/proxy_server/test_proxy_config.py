@@ -5870,6 +5870,69 @@ async def test_a_guardrail_that_embeds_at_startup_reads_a_credential_from_the_co
 
 
 @pytest.mark.asyncio
+async def test_a_guardrail_whose_embedding_credential_is_stored_in_the_db_starts_once_stored_credentials_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+    from litellm.proxy import proxy_server
+
+    def embeddings(request: httpx.Request) -> httpx.Response:
+        inputs: Final = json.loads(request.content)["input"]
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [{"object": "embedding", "index": i, "embedding": [1.0, 0.0]} for i in range(len(inputs))],
+                "model": "text-embedding-3-small",
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            },
+        )
+
+    upstream: Final = respx_mock.post("https://embeddings.example.test/v1/embeddings").mock(side_effect=embeddings)
+    config_file: Final = tmp_path / "semantic_guard_db_credential.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        "  - model_name: guard-embeddings\n"
+        "    litellm_params:\n"
+        "      model: openai/text-embedding-3-small\n"
+        "      api_base: https://embeddings.example.test/v1\n"
+        "      litellm_credential_name: db-cred\n"
+        "guardrails:\n"
+        "  - guardrail_name: sg-db\n"
+        "    litellm_params:\n"
+        "      guardrail: semantic_guard\n"
+        "      mode: pre_call\n"
+        "      embedding_model: guard-embeddings\n"
+        "      custom_routes:\n"
+        "        - route_name: off-topic\n"
+        "          utterances: [tell me a joke]\n"
+        "general_settings:\n"
+        "  store_model_in_db: true\n"
+        "  fail_startup_on_invalid_guardrail: true\n"
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    proxy_config: Final = ProxyConfig()
+
+    router, _, _ = await proxy_config.load_config(router=None, config_file_path=str(config_file))
+    loaded_before_the_db_credentials: Final = "sg-db" in loaded_guardrail_names()
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    CredentialAccessor.upsert_credentials(
+        [
+            CredentialItem(
+                credential_name="db-cred", credential_values={"api_key": "credential-key-from-db"}, credential_info={}
+            )
+        ]
+    )
+    proxy_config.start_deferred_config_guardrails()
+
+    assert (loaded_before_the_db_credentials, "sg-db" in loaded_guardrail_names()) == (False, True)
+    assert upstream.calls.last.request.headers["authorization"] == "Bearer credential-key-from-db"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "general_settings_yaml",
     [
