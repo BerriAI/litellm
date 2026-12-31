@@ -1346,12 +1346,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 "Presidio second scan around escaped line breaks failed, so only the first scan applies: %s", failure
             )
             return ()
-        kept: Final = tuple(
-            _same_type_overlaps_joined(self._kept_by_score(result))
-            for result in found
-            if not isinstance(result, BaseException)
-        )
-        merged: Final = self._merge_chunked_analyze_results(text_chunks=pieces, chunk_results=kept)
+        kept: Final = tuple(self._kept_by_score(result) for result in found if not isinstance(result, BaseException))
+        merged: Final = self._decoded_reading_merged(pieces, kept)
         return tuple(chain.from_iterable(map(decoded.at_original_offsets, merged)))
 
     async def _pieces_analyzed(
@@ -1626,6 +1622,15 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             effective_overlap = min(overlap_chars, len(chunk) // 2)
             start = max(start + 1, end - effective_overlap)
         return chunks
+
+    @staticmethod
+    def _decoded_reading_merged(
+        pieces: Sequence[tuple[int, str]], found: Sequence[Sequence[PresidioAnalyzeResponseItem]]
+    ) -> Sequence[PresidioAnalyzeResponseItem]:
+        joined: Final = tuple(map(_same_type_overlaps_joined, found))
+        if len(joined) == 1:
+            return joined[0]
+        return _OPTIONAL_PresidioPIIMasking._merge_chunked_analyze_results(text_chunks=pieces, chunk_results=joined)
 
     @staticmethod
     def _merge_chunked_analyze_results(
