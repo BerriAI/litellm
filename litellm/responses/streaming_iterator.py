@@ -395,8 +395,12 @@ def _status_code_for_error_fields(error_type: str | None, error_code: str | None
     return next((status for status in map(_status_code_for_error_field, fields) if status is not None), 500)
 
 
+def _is_request_body_size_event(message: str, error_code: str | None) -> bool:
+    return error_code == CONTEXT_LENGTH_EXCEEDED_CODE and is_request_body_size_error_message(message)
+
+
 def _status_code_for_error_event(message: str, error_type: str | None, error_code: str | None) -> int:
-    if error_code == CONTEXT_LENGTH_EXCEEDED_CODE and is_request_body_size_error_message(message):
+    if _is_request_body_size_event(message, error_code):
         return 413
     return _status_code_for_error_fields(error_type, error_code)
 
@@ -469,16 +473,11 @@ def _error_event_error_object(event: object) -> object:
     }
 
 
-def _mid_stream_fallback_eligible(mapped_exception: Exception, fallbacks_take_request_too_large: bool) -> bool:
-    if isinstance(mapped_exception, litellm.ContentPolicyViolationError):
+def _mid_stream_fallback_eligible(mapped_exception: Exception, fallbacks_take_request_body_size: bool) -> bool:
+    if isinstance(mapped_exception, litellm.ContentPolicyViolationError) or fallbacks_take_request_body_size:
         return True
     status_code: Final = getattr(mapped_exception, "status_code", None)
-    return (
-        not isinstance(status_code, int)
-        or status_code >= 500
-        or status_code == 429
-        or (fallbacks_take_request_too_large and status_code == 413)
-    )
+    return not isinstance(status_code, int) or status_code >= 500 or status_code == 429
 
 
 PRE_OUTPUT_LIFECYCLE_EVENT_TYPES: Final = frozenset({"response.created", "response.in_progress", "response.queued"})
@@ -1001,7 +1000,11 @@ class BaseResponsesAPIStreamingIterator:
         )
 
         mapped_exception: Final = self._map_error_event_exception(error_obj)
-        if not _mid_stream_fallback_eligible(mapped_exception, self._fallbacks_take_request_too_large):
+        message, _, error_code = _error_event_fields(error_obj)
+        if not _mid_stream_fallback_eligible(
+            mapped_exception,
+            self._fallbacks_take_request_too_large and _is_request_body_size_event(message, error_code),
+        ):
             raise mapped_exception
         mapped_status: Final[object] = getattr(mapped_exception, "status_code", None)
         raise MidStreamFallbackError(

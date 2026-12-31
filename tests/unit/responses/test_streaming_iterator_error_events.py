@@ -633,6 +633,15 @@ def test_response_failed_numeric_code_maps_to_its_http_status(code: int | str):
     assert isinstance(exc_info.value.original_exception, litellm.RateLimitError)
 
 
+def test_response_failed_413_without_a_body_size_message_is_not_handed_to_fallbacks() -> None:
+    iterator: Final = _make_iterator()
+    chunk: Final = _make_failed_chunk({"code": "413", "message": "upstream refused"})
+    with pytest.raises(litellm.APIError) as raised:
+        iterator._maybe_raise_for_error_event(chunk)
+    assert not isinstance(raised.value, MidStreamFallbackError), raised.value
+    assert raised.value.status_code == 413
+
+
 def test_response_failed_invalid_parameter_raises_bad_request_without_mid_stream_fallback():
     iterator: Final = _make_iterator()
     mock_response_obj: Final = Mock()
