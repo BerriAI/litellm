@@ -563,3 +563,174 @@ async def test_an_ocr_response_is_skipped_only_when_its_pages_were_checked(
     )
 
     assert sorted(guardrail.checked) == sorted(checks)
+
+
+class SettingsRecordingG(_CountedGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: object = None,
+    ) -> GenericGuardrailAPIInputs:
+        settings: Final = self.get_guardrail_dynamic_request_body_params(request_data)
+        self.checked = (*self.checked, json.dumps(settings, sort_keys=True))
+        return inputs
+
+
+STRICT: Final = json.dumps({"block_words": ["mango"]})
+LOOSE: Final = json.dumps({"block_words": []})
+NO_SETTINGS: Final = json.dumps({})
+
+
+def _settings_for_g(settings: str) -> list[object]:
+    return [{"G": {"extra_body": json.loads(settings)}}]
+
+
+def _settings_recording_g() -> SettingsRecordingG:
+    return SettingsRecordingG(guardrail_name="G", event_hook=GuardrailEventHooks.post_call)
+
+
+@pytest.mark.parametrize(
+    ("deployment_settings", "checks"),
+    [
+        pytest.param(STRICT, (STRICT,), id="same-settings-checked-once"),
+        pytest.param(LOOSE, (LOOSE, STRICT), id="other-settings-checked-again-with-the-proxy-settings"),
+    ],
+)
+async def test_the_proxy_skips_a_guardrail_only_when_the_deployment_ran_it_with_the_same_settings(
+    monkeypatch: pytest.MonkeyPatch, deployment_settings: str, checks: tuple[str, ...]
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    guardrail: Final = _settings_recording_g()
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    data: Final = {
+        "model": "gpt",
+        "proxy_server_request": {"url": "http://localhost:4000/v1/chat/completions"},
+        "metadata": {"guardrails": _settings_for_g(STRICT)},
+    }
+    reply: Final = ModelResponse(model="provider-model", choices=[{"message": {"role": "assistant", "content": REPLY}}])
+
+    await guardrail.async_post_call_success_deployment_hook(
+        request_data={**data, "guardrails": _settings_for_g(deployment_settings)},
+        response=reply,
+        call_type=CallTypes.acompletion,
+    )
+    await ProxyLogging(user_api_key_cache=UserApiKeyCache()).post_call_success_hook(
+        data=data, response=reply, user_api_key_dict=UserAPIKeyAuth()
+    )
+
+    assert guardrail.checked == checks
+
+
+AdminGuardrail = Literal["deployment", "router-default"]
+_FALLBACK_ENTRY_GUARDRAILS: Final = (
+    pytest.param([], id="entry-lists-no-guardrails"),
+    pytest.param(_settings_for_g(LOOSE), id="entry-loosens-g"),
+    pytest.param({}, id="entry-guardrails-not-a-list"),
+)
+
+
+def _router_with_admin_g(admin: AdminGuardrail) -> Router:
+    backup: Final = _deployment("gpt-backup", ("G",) if admin == "deployment" else (), _OPENAI_API_BASE)
+    return Router(
+        model_list=[_deployment("gpt", (), _FAILING_API_BASE), backup],
+        num_retries=0,
+        **({"default_litellm_params": {"guardrails": _settings_for_g(STRICT)}} if admin == "router-default" else {}),
+    )
+
+
+@pytest.mark.parametrize("admin", ["deployment", "router-default"])
+@pytest.mark.parametrize("entry_guardrails", _FALLBACK_ENTRY_GUARDRAILS)
+async def test_a_request_fallback_entry_cannot_drop_or_loosen_an_admin_guardrail_on_the_fallback(
+    monkeypatch: pytest.MonkeyPatch, admin: AdminGuardrail, entry_guardrails: object
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    guardrail: Final = _settings_recording_g()
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+
+    reply: Final = await _router_with_admin_g(admin).acompletion(
+        model="gpt",
+        messages=[{"role": "user", "content": "hello"}],
+        fallbacks=[{"model": "gpt-backup", "guardrails": entry_guardrails}],
+    )
+
+    assert REPLY in str(reply)
+    assert guardrail.checked == ((NO_SETTINGS,) if admin == "deployment" else (STRICT,))
+
+
+async def test_a_request_fallback_entry_can_add_a_guardrail_beside_the_deployments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    guardrail: Final = _settings_recording_g()
+    added: Final = SettingsRecordingG(guardrail_name="added", event_hook=GuardrailEventHooks.post_call)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail, added])
+
+    await _router_with_admin_g("deployment").acompletion(
+        model="gpt",
+        messages=[{"role": "user", "content": "hello"}],
+        fallbacks=[{"model": "gpt-backup", "guardrails": ["added"]}],
+    )
+
+    assert (guardrail.checked, added.checked) == ((NO_SETTINGS,), (NO_SETTINGS,))
+
+
+async def test_a_proxy_fallback_entry_cannot_loosen_a_router_default_metadata_guardrail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig, select_data_generator
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    guardrail: Final = _settings_recording_g()
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    router: Final = Router(
+        model_list=[_deployment("gpt", (), _FAILING_API_BASE), _deployment("gpt-backup", (), _OPENAI_API_BASE)],
+        num_retries=0,
+        default_litellm_params={"metadata": {"guardrails": _settings_for_g(STRICT)}},
+    )
+    path: Final = "/v1/chat/completions"
+
+    await ProxyBaseLLMRequestProcessing(
+        data={
+            "model": "gpt",
+            **_ROUTE_BODIES["acompletion"],
+            "fallbacks": [{"model": "gpt-backup", "guardrails": _settings_for_g(LOOSE)}],
+        }
+    ).base_process_llm_request(
+        request=Request({"type": "http", "method": "POST", "path": path, "headers": [], "query_string": b""}),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", request_route=path),
+        route_type="acompletion",
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        general_settings={},
+        proxy_config=ProxyConfig(),
+        select_data_generator=select_data_generator,
+        llm_router=router,
+        is_streaming_request=False,
+    )
+
+    assert guardrail.checked == (LOOSE, STRICT)
+
+
+async def test_a_guardrail_entry_without_settings_runs_the_guardrail_with_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    guardrail: Final = _settings_recording_g()
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    data: Final = {
+        "model": "gpt",
+        "proxy_server_request": {"url": "http://localhost:4000/v1/chat/completions"},
+        "metadata": {"guardrails": [{"G": None}]},
+    }
+    reply: Final = ModelResponse(model="provider-model", choices=[{"message": {"role": "assistant", "content": REPLY}}])
+
+    await guardrail.async_post_call_success_deployment_hook(
+        request_data={**data, "guardrails": [{"G": None}]}, response=reply, call_type=CallTypes.acompletion
+    )
+    await ProxyLogging(user_api_key_cache=UserApiKeyCache()).post_call_success_hook(
+        data=data, response=reply, user_api_key_dict=UserAPIKeyAuth()
+    )
+
+    assert guardrail.checked == (NO_SETTINGS,)

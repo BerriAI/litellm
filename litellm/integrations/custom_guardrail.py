@@ -649,6 +649,15 @@ def _response_fingerprint(response: object) -> str | None:
         return None
 
 
+def _settings_fingerprint(settings: Mapping[str, object]) -> str | None:
+    try:
+        return hashlib.sha256(
+            json.dumps(settings, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        ).hexdigest()
+    except (TypeError, ValueError):
+        return None
+
+
 _RESPONSE_GUARDRAIL_CHECKS_KEY: Final = "guardrail_checks"
 
 
@@ -1533,18 +1542,22 @@ class CustomGuardrail(CustomLogger):
         if target is self:
             return returned
         checked: Final = returned if returned is not None else response
-        marker: Final = self._post_call_check_marker(checked)
+        marker: Final = self._post_call_check_marker(checked, request_data)
         _record_guardrail_marker(request_data, marker)
         _write_response_marker(checked, marker)
         return returned
 
-    def _post_call_check_marker(self, response: object) -> str | None:
+    def _post_call_check_marker(self, response: object, request_data: Mapping[str, object]) -> str | None:
         fingerprint: Final = _response_fingerprint(response)
-        return self._marker(f"{_POST_CALL_CHECKED_TOKEN}:{fingerprint}") if fingerprint is not None else None
+        settings: Final = _settings_fingerprint(self.get_guardrail_dynamic_request_body_params(dict(request_data)))
+        if fingerprint is None or settings is None:
+            return None
+        return self._marker(f"{_POST_CALL_CHECKED_TOKEN}:{fingerprint}:{settings}")
 
     def post_call_already_checked(self, data: Mapping[str, object], response: object) -> bool:
-        """Whether a deployment-level hook of this request already ran this guardrail on this exact response."""
-        marker: Final = self._post_call_check_marker(response)
+        """Whether a deployment-level hook of this request already ran this guardrail on this exact response, with
+        the per-request settings ``data`` gives it."""
+        marker: Final = self._post_call_check_marker(response, data)
         return _request_carries_marker(data, marker) or _response_carries_marker(response, marker)
 
     async def async_logging_hook(
@@ -1878,7 +1891,10 @@ class CustomGuardrail(CustomLogger):
             return False
         return self.event_hook == event_type.value
 
-    def get_guardrail_dynamic_request_body_params(self, request_data: dict[str, object]) -> dict:
+    def get_guardrail_dynamic_request_body_params(
+        self,
+        request_data: dict[str, object],  # mutable-ok: subclasses override with this parameter type
+    ) -> dict[str, object]:  # mutable-ok: callers merge it into the guardrail API body
         """
         Returns `extra_body` to be added to the request body for the Guardrail API call
 
@@ -1896,27 +1912,27 @@ class CustomGuardrail(CustomLogger):
         Args:
             request_data: The original `request_data` passed to LiteLLM Proxy
         """
-        requested_guardrails: Final = self.get_guardrail_from_metadata(request_data)
-
-        # Look for the guardrail configuration matching self.guardrail_name
-        for guardrail in requested_guardrails:
-            if isinstance(guardrail, dict) and self.guardrail_name in guardrail:
-                # Get the configuration for this guardrail
-                guardrail_config: DynamicGuardrailParams = DynamicGuardrailParams(**guardrail[self.guardrail_name])
-                extra_body = guardrail_config.get("extra_body", {})
-                if self._validate_premium_user() is not True:
-                    if isinstance(extra_body, dict) and extra_body:
-                        verbose_logger.warning(
-                            "Guardrail %s: ignoring dynamic extra_body keys %s because premium_user is False",
-                            self.guardrail_name,
-                            list(extra_body.keys()),
-                        )
-                    return {}
-
-                # Return the extra_body if it exists, otherwise empty dict
-                return extra_body
-
-        return {}
+        entry: Final = next(
+            (
+                as_str_mapping(guardrail)
+                for guardrail in self.get_guardrail_from_metadata(request_data)
+                if isinstance(guardrail, dict) and self.guardrail_name in guardrail
+            ),
+            None,
+        )
+        if entry is None or self.guardrail_name is None:
+            return {}
+        settings: Final = as_str_mapping(entry[self.guardrail_name])
+        extra_body: Final = as_str_mapping(settings.get("extra_body")) if settings is not None else None
+        if self._validate_premium_user() is not True:
+            if extra_body:
+                verbose_logger.warning(
+                    "Guardrail %s: ignoring dynamic extra_body keys %s because premium_user is False",
+                    self.guardrail_name,
+                    list(extra_body.keys()),
+                )
+            return {}
+        return dict(extra_body) if extra_body is not None else {}
 
     def _validate_premium_user(self) -> bool:
         """

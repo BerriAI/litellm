@@ -311,3 +311,53 @@ async def test_a_null_request_api_key_keeps_the_deployments_own_when_listing_bat
 
     (listed,) = host.listed
     assert listed["api_key"] == _CONFIGURED
+
+
+_STRICT: Final = {"extra_body": {"block_words": ["mango"]}}
+_LOOSE: Final = {"extra_body": {"block_words": []}}
+
+
+@pytest.mark.parametrize(
+    ("deployment_guardrails", "default_guardrails", "request_guardrails", "sent"),
+    [
+        pytest.param(["M"], None, [], ["M"], id="an-empty-request-list-keeps-the-deployments"),
+        pytest.param(["M"], None, [{"M": _LOOSE}], ["M"], id="request-settings-never-replace-the-deployments-entry"),
+        pytest.param(["M"], None, {}, ["M"], id="a-request-value-that-is-not-a-list-keeps-the-deployments"),
+        pytest.param(["M"], None, ["X"], ["X", "M"], id="a-request-guardrail-is-added-beside-the-deployments"),
+        pytest.param(None, [{"D": _STRICT}], [{"D": _LOOSE}], [{"D": _STRICT}], id="the-router-defaults-settings-win"),
+        pytest.param(["M"], [{"D": _STRICT}], [], [{"D": _STRICT}, "M"], id="both-admin-lists-survive-an-empty-one"),
+        pytest.param(None, None, [{"X": _LOOSE}], [{"X": _LOOSE}], id="no-admin-list-leaves-the-request-as-sent"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_requests_guardrails_join_the_admin_lists_with_the_admin_settings_kept(
+    deployment_guardrails: list[object] | None,
+    default_guardrails: list[object] | None,
+    request_guardrails: object,
+    sent: list[object],
+) -> None:
+    host: Final = ScriptedHost()
+    deployment_params: Final = {} if deployment_guardrails is None else {"guardrails": deployment_guardrails}
+    defaults: Final = {} if default_guardrails is None else {"default_litellm_params": {"guardrails": default_guardrails}}
+    core: Final = rust_core(host, model_list=[_deployment(**deployment_params)], num_retries=0, **defaults)
+
+    await complete(core, guardrails=request_guardrails)
+
+    (call,) = host.calls_to("acompletion")
+    assert call.kwargs["guardrails"] == sent
+
+
+@pytest.mark.asyncio
+async def test_a_request_without_guardrails_sends_the_deployments_and_the_router_defaults() -> None:
+    host: Final = ScriptedHost()
+    core: Final = rust_core(
+        host,
+        model_list=[_deployment(guardrails=["M"])],
+        num_retries=0,
+        default_litellm_params={"guardrails": [{"D": _STRICT}]},
+    )
+
+    await complete(core)
+
+    (call,) = host.calls_to("acompletion")
+    assert call.kwargs["guardrails"] == [{"D": _STRICT}, "M"]

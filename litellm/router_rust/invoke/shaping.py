@@ -48,6 +48,7 @@ from litellm.litellm_core_utils.request_timeout_resolver import get_service_tier
 from litellm.litellm_core_utils.routing_common_utils import (
     deployment_model_id_pin,
     metadata_defaults_under_request,
+    request_items_then_default_items,
     request_user_api_key_auth,
 )
 from litellm.litellm_core_utils.tool_fields import TOOL_FIELDS, drop_policy
@@ -511,14 +512,20 @@ def update_kwargs_with_default_litellm_params(
     metadata_variable_name: str,
     caller_only_keys: frozenset[str] = frozenset(),
 ) -> None:
-    """``_update_kwargs_with_default_litellm_params``: unset non-None defaults fill the request;
-    the default metadata fills the keys the request leaves unset, the router's caching groups excepted."""
+    """``_update_kwargs_with_default_litellm_params``: unset non-None defaults fill the request, a default
+    ``guardrails`` list joins the request's with its own entries' settings kept; the default metadata fills the keys
+    the request leaves unset, the router's caching groups excepted."""
     defaults: Final = without(
         without_retrieve_stream_defaults(shaping.default_litellm_params, kwargs), *caller_only_keys
     )
     metadata_defaults: Final = defaults.pop("metadata", {}) or {}  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     for key, value in defaults.items():
         if value is None:
+            continue
+        if key == "guardrails":
+            kwargs[key] = (  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
+                request_items_then_default_items(default=value, requested=kwargs.get(key))
+            )
             continue
         kwargs.setdefault(key, value)
     bucket: Final = metadata_bucket(kwargs, metadata_variable_name)
@@ -1005,6 +1012,12 @@ def update_kwargs_with_deployment(
             STREAM_USAGE_INJECTED_FIELD
         ] = True
     update_kwargs_with_default_litellm_params(shaping, kwargs, metadata_variable_name, caller_only_keys)
+    if "guardrails" in kwargs:
+        kwargs["guardrails"] = (  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
+            request_items_then_default_items(
+                default=deployment_params.get("guardrails"), requested=kwargs["guardrails"]
+            )
+        )
     pinned_model_id: Final = deployment_model_id_pin(deployment_params)
     if pinned_model_id is not None:
         kwargs["model_id"] = (  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
