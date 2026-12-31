@@ -1,6 +1,7 @@
 import asyncio
 import os
 import unittest
+from collections.abc import Mapping
 from typing import Final
 from unittest.mock import patch
 
@@ -153,7 +154,9 @@ def test_inline_api_key_resolves_without_credential_name():
 
 
 @pytest.mark.parametrize("inline_api_key", [{}, {"api_key": "sk-inline"}])
-def test_missing_credential_refuses_instead_of_the_env_key(monkeypatch, inline_api_key):
+def test_missing_credential_refuses_instead_of_the_env_key(
+    monkeypatch: pytest.MonkeyPatch, inline_api_key: Mapping[str, str]
+) -> None:
     llm_router = litellm.Router(
         model_list=[_flagged_deployment("openai/gpt-4o", litellm_credential_name="cred_deleted", **inline_api_key)]
     )
@@ -166,7 +169,7 @@ def test_missing_credential_refuses_instead_of_the_env_key(monkeypatch, inline_a
         passthrough_router.get_proxy_wide_credentials(custom_llm_provider="openai")
 
 
-def test_missing_credential_on_one_deployment_leaves_a_loaded_sibling_serving(monkeypatch):
+def test_missing_credential_on_one_deployment_leaves_a_loaded_sibling_serving(monkeypatch: pytest.MonkeyPatch) -> None:
     CredentialAccessor.upsert_credentials([_credential("cred_live", "sk-live")])
     llm_router = litellm.Router(
         model_list=[
@@ -179,7 +182,7 @@ def test_missing_credential_on_one_deployment_leaves_a_loaded_sibling_serving(mo
     assert _passthrough_router(llm_router).get_credentials(custom_llm_provider="openai", region_name=None) == "sk-live"
 
 
-def test_missing_credential_on_another_provider_keeps_the_env_key(monkeypatch):
+def test_missing_credential_on_another_provider_keeps_the_env_key(monkeypatch: pytest.MonkeyPatch) -> None:
     llm_router = litellm.Router(
         model_list=[_flagged_deployment("anthropic/claude-haiku-5-5", litellm_credential_name="cred_deleted")]
     )
@@ -334,7 +337,7 @@ def _two_vertex_deployments_router() -> litellm.Router:
 
 
 
-def test_vertex_deployment_with_deleted_credential_refuses(monkeypatch):
+def test_vertex_deployment_with_deleted_credential_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
     CredentialAccessor.upsert_credentials(
         [_vertex_credential("cred_gone", {"vertex_project": "proj-db", "vertex_location": "global"})]
     )
@@ -354,7 +357,7 @@ def test_vertex_deployment_with_deleted_credential_refuses(monkeypatch):
         passthrough_router.get_vertex_deployment_from_router(model="gemini-live")
 
 
-def test_vertex_project_and_location_naming_a_deployment_with_a_missing_credential_refuse():
+def test_vertex_project_and_location_naming_a_deployment_with_a_missing_credential_refuse() -> None:
     llm_router = litellm.Router(
         model_list=[
             _vertex_deployment(
@@ -373,7 +376,9 @@ def test_vertex_project_and_location_naming_a_deployment_with_a_missing_credenti
     assert passthrough_router.get_vertex_credentials(project_id="proj-other", location="us-central1") is None
 
 
-def test_a_vertex_project_known_only_from_a_deleted_credential_refuses_its_stale_registration(monkeypatch):
+def test_a_vertex_project_known_only_from_a_deleted_credential_refuses_its_stale_registration(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:
     CredentialAccessor.upsert_credentials(
         [
             _vertex_credential(
@@ -522,7 +527,7 @@ def test_a_missing_credential_on_a_vertex_deployment_pinned_to_another_project_k
     assert resolved.vertex_project == "proxy-default-proj"
 
 
-def test_a_vertex_project_served_by_a_loaded_deployment_ignores_a_sibling_naming_a_missing_credential():
+def test_a_vertex_project_served_by_a_loaded_deployment_ignores_a_sibling_naming_a_missing_credential() -> None:
     CredentialAccessor.upsert_credentials(
         [_vertex_credential("cred_live", {"vertex_credentials": '{"type": "service_account"}'})]
     )
@@ -542,7 +547,7 @@ def test_a_vertex_project_served_by_a_loaded_deployment_ignores_a_sibling_naming
     assert resolved.vertex_credentials == '{"type": "service_account"}'
 
 
-def test_a_vertex_project_served_by_two_loaded_deployments_uses_the_later_ones_account():
+def test_a_vertex_project_served_by_two_loaded_deployments_uses_the_later_ones_account() -> None:
     CredentialAccessor.upsert_credentials(
         [
             _vertex_credential("cred_first", {"vertex_credentials": '{"sa": "first"}'}),

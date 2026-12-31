@@ -14,6 +14,11 @@ from litellm.exceptions import UnloadedCredentialError
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
+from litellm.llms.watsonx.passthrough.transformation import (
+    WatsonxPassThroughAuth,
+    WatsonxPassThroughSelection,
+    select_watsonx_pass_through_deployment,
+)
 from litellm.secret_managers.main import (
     GOOGLE_OIDC_SECRET_PREFIX,
     UnresolvableSecretReference,
@@ -24,7 +29,7 @@ from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES
 from litellm.types.passthrough_endpoints.vertex_ai import VertexPassThroughCredentials
 from litellm.types.router import DeploymentTypedDict, LiteLLMParamsTypedDict
 from litellm.types.utils import DEPLOYMENT_SCOPED_PRICING_FIELDS, CustomPricingLiteLLMParams
-from litellm.utils import names_unloaded_credential, unloaded_credential_error
+from litellm.utils import names_unloaded_credential, unloaded_credential_error, with_named_credential
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -199,21 +204,29 @@ class PassthroughEndpointRouter:
             api_base=deployment_credentials.api_base if deployment_credentials is not None else None,
         )
 
-    def get_proxy_wide_deployment_credentials(self, custom_llm_provider: str) -> _PassThroughCredentials | None:
-        deployment_credentials: Final = self._get_deployment_credentials(
-            custom_llm_provider=custom_llm_provider,
-            region_name=None,
-            include_team_deployments=False,
+    def select_watsonx_deployment(
+        self, request_body: Mapping[str, object], query_params: Mapping[str, object], endpoint: str
+    ) -> WatsonxPassThroughSelection:
+        return select_watsonx_pass_through_deployment(
+            self.llm_router_getter(),
+            request_body,
+            query_params,
+            endpoint,
+            with_named_credential,
         )
-        if deployment_credentials is None:
-            self._refuse_unloaded_credential(
-                custom_llm_provider=custom_llm_provider, region_name=None, include_team_deployments=False
-            )
-            return None
-        api_key: Final = _resolve_oidc_reference(deployment_credentials.api_key)
-        if not api_key:
-            return None
-        return _PassThroughCredentials(api_key=api_key, api_base=deployment_credentials.api_base)
+
+    @staticmethod
+    def get_watsonx_deployment_auth(deployment: DeploymentTypedDict) -> WatsonxPassThroughAuth:
+        effective_params: Final = with_named_credential(_str_keyed(deployment["litellm_params"]))
+        api_key, api_base, token, zen_api_key = (
+            _get_str_value(effective_params, field) for field in ("api_key", "api_base", "token", "zen_api_key")
+        )
+        return WatsonxPassThroughAuth(
+            api_key=_resolve_oidc_reference(api_key),
+            api_base=api_base,
+            token=_resolve_oidc_reference(token),
+            zen_api_key=_resolve_oidc_reference(zen_api_key),
+        )
 
     def has_credentials(self, custom_llm_provider: str) -> bool:
         if (

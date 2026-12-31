@@ -14180,7 +14180,7 @@ def _router_naming_an_unloaded_anthropic_credential() -> Router:
 @pytest.mark.asyncio
 async def test_a_local_count_for_a_deployment_naming_an_unloaded_credential_still_counts(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     monkeypatch.setattr(litellm, "credential_list", [])
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-the-proxy-own-key")
     monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _router_naming_an_unloaded_anthropic_credential())
@@ -14199,7 +14199,7 @@ async def test_a_local_count_for_a_deployment_naming_an_unloaded_credential_stil
 @pytest.mark.asyncio
 async def test_a_provider_count_for_a_deployment_naming_an_unloaded_credential_refuses_and_names_it(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     monkeypatch.setattr(litellm, "credential_list", [])
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-the-proxy-own-key")
     monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _router_naming_an_unloaded_anthropic_credential())

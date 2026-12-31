@@ -3004,7 +3004,9 @@ async def test_handle_stream_message_frames_mid_stream_failure_as_sse_error():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("proxy_hooks", [True, False], ids=["proxy-hooks", "no-hooks"])
-async def test_handle_stream_message_frames_a_refusal_on_an_unloaded_credential_as_invalid_params(proxy_hooks: bool):
+async def test_handle_stream_message_frames_a_refusal_on_an_unloaded_credential_as_invalid_params(
+    proxy_hooks: bool
+) -> None:
     from litellm.caching.caching import DualCache
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.agent_endpoints.a2a_endpoints import _handle_stream_message

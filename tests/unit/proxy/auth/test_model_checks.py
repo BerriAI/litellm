@@ -689,8 +689,8 @@ def test_wildcard_custom_prefix_keeps_org_segment_for_non_provider_first_segment
 
 
 def test_a_wildcard_naming_a_missing_credential_lists_no_models_and_asks_no_provider(
-    monkeypatch,
-):
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import litellm
     from litellm.proxy.auth import model_checks
     from litellm.proxy.auth.model_checks import get_known_models_from_wildcard

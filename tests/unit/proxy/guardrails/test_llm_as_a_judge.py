@@ -635,7 +635,7 @@ def _judge_naming_an_unloaded_credential(on_failure: str) -> LLMAsAJudgeGuardrai
 
 
 @pytest.mark.asyncio
-async def test_a_blocking_judge_whose_model_names_an_unloaded_credential_refuses_naming_it():
+async def test_a_blocking_judge_whose_model_names_an_unloaded_credential_refuses_naming_it() -> None:
     from litellm.exceptions import UnloadedCredentialError
 
     request_data: Final[dict] = {"messages": [], "metadata": {}}
@@ -647,7 +647,7 @@ async def test_a_blocking_judge_whose_model_names_an_unloaded_credential_refuses
 
 
 @pytest.mark.asyncio
-async def test_a_logging_judge_whose_model_names_an_unloaded_credential_lets_the_call_through():
+async def test_a_logging_judge_whose_model_names_an_unloaded_credential_lets_the_call_through() -> None:
     inputs: Final = {"texts": ["response"]}
 
     result: Final = await _judge_naming_an_unloaded_credential("log").apply_guardrail(

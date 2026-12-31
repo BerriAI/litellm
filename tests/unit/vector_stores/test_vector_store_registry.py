@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
@@ -34,7 +34,7 @@ def clear_client_cache():
         cache.flush_cache()
 
 
-def test_get_credentials_for_vector_store(monkeypatch):
+def test_get_credentials_for_vector_store(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test that get_credentials_for_vector_store returns correct credentials"""
     # Create test vector stores
     vector_store_1 = LiteLLM_ManagedVectorStore(
@@ -311,8 +311,8 @@ def test_an_unresolvable_registry_credential_reference_never_reaches_the_provide
 
 @pytest.mark.parametrize("call", [_search_vs1, _create_vs1_file], ids=["search", "file_create"])
 def test_a_store_naming_a_credential_that_is_not_loaded_sends_nothing_on_the_env_key(
-    registry_with_an_oidc_env_credential, monkeypatch, call
-):
+    registry_with_an_oidc_env_credential: None, monkeypatch: pytest.MonkeyPatch, call: Callable[..., None]
+) -> None:
     monkeypatch.setattr(litellm, "credential_list", [])
     monkeypatch.setenv("OPENAI_API_KEY", "env-key")
 

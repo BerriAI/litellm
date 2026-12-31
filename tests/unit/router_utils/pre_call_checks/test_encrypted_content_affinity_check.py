@@ -1316,7 +1316,7 @@ def test_boundary_fallback_matches_deployments_with_same_named_credential_values
 
 def test_a_deployment_naming_an_unloaded_credential_shares_no_boundary_and_the_others_still_match(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import (
         EncryptedContentAffinityCheck,
     )

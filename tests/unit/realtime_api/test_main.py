@@ -988,7 +988,7 @@ async def test_bearer_health_check_sends_the_secret_behind_an_oidc_credential(
 @pytest.mark.asyncio
 async def test_health_check_on_a_credential_that_is_not_loaded_fails_without_opening_a_connection(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     monkeypatch.setattr(litellm, "credential_list", [])
     monkeypatch.setenv("OPENAI_API_KEY", "sk-proxy-env")
     connect: Final = _CapturingConnect()

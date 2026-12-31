@@ -1,3 +1,4 @@
+import hashlib
 from collections import UserString
 from types import SimpleNamespace
 from typing import Final
@@ -5,6 +6,7 @@ from typing import Final
 import httpx
 import pytest
 import respx
+from botocore.exceptions import ClientError
 
 import litellm
 from litellm.rag.ingestion.base_ingestion import BaseRAGIngestion
@@ -80,7 +82,7 @@ def test_a_stored_credential_named_by_the_vector_store_replaces_the_caller_suppl
 @pytest.mark.parametrize("credential_list", [[], [_STORED_CREDENTIAL]], ids=["none-loaded", "another-loaded"])
 def test_a_credential_name_that_matches_no_stored_credential_refuses_before_any_provider_call(
     monkeypatch: pytest.MonkeyPatch, credential_list: list[CredentialItem]
-):
+) -> None:
     monkeypatch.setattr(litellm, "credential_list", credential_list)
 
     with pytest.raises(litellm.BadRequestError, match="No credential named 'gemini-staging' is loaded"):
@@ -93,7 +95,7 @@ def test_a_credential_name_that_matches_no_stored_credential_refuses_before_any_
 )
 def test_a_credential_name_that_is_no_name_leaves_the_vector_store_config_alone(
     monkeypatch: pytest.MonkeyPatch, litellm_credential_name: object
-):
+) -> None:
     monkeypatch.setattr(litellm, "credential_list", [_STORED_CREDENTIAL])
 
     ingestion: Final = GeminiRAGIngestion(
@@ -163,6 +165,31 @@ async def test_ingest_response_preserves_integer_exception_status_code(
     )
 
     assert response["error_status_code"] == expected_status_code
+
+
+async def test_a_failed_ingest_keeps_the_aws_signing_details_out_of_its_error() -> None:
+    session_token: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+    canonical_request: Final = (
+        "POST\n/knowledgebases/KB1/datasources/DS1/ingestionjobs/\n\nhost:bedrock-agent.us-west-2.amazonaws.com\n"
+        f"x-amz-security-token:{session_token}\n\nhost;x-amz-security-token\n{hashlib.sha256(b'{}').hexdigest()}"
+    )
+    rejection: Final = ClientError(
+        {
+            "Error": {
+                "Code": "InvalidSignatureException",
+                "Message": "The request signature we calculated does not match the signature you provided."
+                f"\n\nThe Canonical String for this request should have been\n'{canonical_request}'\n",
+            }
+        },
+        "StartIngestionJob",
+    )
+
+    response: Final = await _FailingStoreIngestion(rejection).ingest(file_data=_TEXT_FILE)
+
+    assert response["status"] == "failed"
+    assert response["error"].startswith("An error occurred (InvalidSignatureException)")
+    assert "should have been\nREDACTED" in response["error"]
+    assert session_token not in response["error"]
 
 
 async def test_an_existing_file_id_on_a_store_that_cannot_take_one_fails_as_a_bad_request() -> None:
@@ -239,7 +266,9 @@ async def test_a_gemini_upstream_error_keeps_its_status_on_the_failed_ingest(
 
 
 @pytest.mark.asyncio
-async def test_a_gemini_store_with_no_api_key_anywhere_fails_without_a_caller_error_status(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_gemini_store_with_no_api_key_anywhere_fails_without_a_caller_error_status(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     ingestion: Final = GeminiRAGIngestion(ingest_options={"vector_store": {"custom_llm_provider": "gemini"}})

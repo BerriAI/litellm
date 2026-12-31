@@ -6514,7 +6514,7 @@ class TestResponsesWSFirstFrameModelAuth:
         assert booked["request_data"]["model"] == "gpt-4o-mini"
 
     @pytest.mark.asyncio
-    async def test_a_turn_on_a_model_naming_an_unloaded_credential_closes_1008_naming_it(self):
+    async def test_a_turn_on_a_model_naming_an_unloaded_credential_closes_1008_naming_it(self) -> None:
         from litellm import Router
         from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
 
