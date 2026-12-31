@@ -92,7 +92,6 @@ from litellm.llms.azure.passthrough.transformation import (
     foreign_azure_deployment,
     is_azure_body_model_inference_endpoint,
 )
-from litellm.llms.base_llm.managed_resources.utils import resolve_passthrough_managed_id_provider
 from litellm.llms.bedrock.passthrough.transformation import is_bedrock_streaming_endpoint
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.llms.deepgram.common_utils import (
@@ -735,6 +734,7 @@ def _is_batch_create(method: str, path: str) -> bool | None:
 
 
 def _passthrough_managed_ids_apply(custom_llm_provider: litellm.LlmProviders) -> bool:
+    from litellm.llms.base_llm.managed_resources.utils import resolve_passthrough_managed_id_provider
     from litellm.proxy.proxy_server import proxy_logging_obj
 
     return (
