@@ -4,12 +4,14 @@ Test to verify the Google GenAI generate_content handler functionality
 """
 
 import asyncio
+import contextlib
 import gc
 import json
 import threading
 import time
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -20,9 +22,18 @@ import respx
 import litellm
 from litellm.google_genai import agenerate_content_stream, generate_content_stream
 from litellm.google_genai.adapters.handler import GenerateContentToCompletionHandler
-from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter, GoogleGenAIStreamWrapper
+from litellm.google_genai.adapters.transformation import (
+    GoogleGenAIAdapter,
+    GoogleGenAIStreamWrapper,
+    GoogleGenAISyncSSEStream,
+)
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.custom_llm import CustomLLM
+from litellm.redis.stores.router_pod_sessions import PodAttemptLease, PodReservation, RouterPodSessionStore
+from litellm.router_config import build_router_config
+from litellm.router_python_host import python_host
+from litellm.router_rust.core import RustCore
+from litellm.router_rust.invoke.streaming import StreamAttempt, open_attempt_stream_sync
 from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices, Usage
 
 
@@ -991,6 +1002,112 @@ def test_closing_a_sync_generate_content_stream_from_another_thread_closes_the_p
     assert first_frame.startswith(b"data: ")
     assert reader_blocked_on_the_provider
     assert closed_when_the_caller_closed
+
+
+async def _first_frame_then_stop_reading(stream: GoogleGenAISyncSSEStream) -> bytes:
+    frames: Final = stream.__aiter__()
+    first_frame: Final = await anext(frames)
+    await frames.aclose()
+    return first_frame
+
+
+def test_stopping_async_for_over_a_sync_generate_content_stream_closes_the_provider_stream(_httpx_transport: None):
+    upstream_body: Final = _RecordingUpstream(_LONG_CHAT_SSE.encode())
+
+    with respx.mock() as upstream:
+        upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=upstream_body)
+        )
+        stream: Final = generate_content_stream(
+            model="openai/gpt-5.4-mini", contents=_WEATHER_CONTENTS, api_base="http://upstream.test/v1", api_key="k"
+        )
+        first_frame: Final = asyncio.run(_first_frame_then_stop_reading(stream))
+        closed_when_the_caller_stopped: Final = upstream_body.closed
+
+    assert first_frame.startswith(b"data: ")
+    assert closed_when_the_caller_stopped
+
+
+async def _cancel_async_for_while_the_provider_holds(
+    stream: GoogleGenAISyncSSEStream, upstream_body: _HeldUpstream
+) -> bool:
+    async def read_every_frame() -> list[bytes]:
+        return [frame async for frame in stream]
+
+    reader: Final = asyncio.create_task(read_every_frame())
+    await asyncio.to_thread(upstream_body.reader_waiting.wait, 30)
+    reader.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await reader
+    closed_when_cancelled: Final = upstream_body.closed
+    upstream_body.released.set()
+    return closed_when_cancelled
+
+
+def test_cancelling_async_for_over_a_sync_generate_content_stream_closes_the_provider_stream(
+    _httpx_transport: None,
+):
+    upstream_body: Final = _HeldUpstream(_LONG_CHAT_SSE.split("\n\n")[0].encode() + b"\n\n")
+
+    with respx.mock() as upstream:
+        upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=upstream_body)
+        )
+        stream: Final = generate_content_stream(
+            model="openai/gpt-5.4-mini", contents=_WEATHER_CONTENTS, api_base="http://upstream.test/v1", api_key="k"
+        )
+        try:
+            closed_when_cancelled: Final = asyncio.run(_cancel_async_for_while_the_provider_holds(stream, upstream_body))
+        finally:
+            upstream_body.released.set()
+
+    assert closed_when_cancelled
+
+
+async def _read_with_async_for(stream: object) -> tuple[bytes, ...]:
+    return tuple([frame async for frame in stream])
+
+
+def test_a_pod_leased_sync_generate_content_stream_reads_with_async_for_and_releases_its_lease(
+    _httpx_transport: None,
+):
+    store: Final = RouterPodSessionStore()
+    pods: Final = ("first", "second")
+    held: Final = store.reserve("pool", "held", pods, 0, "held")
+    assert isinstance(held, PodReservation)
+    lease: Final = PodAttemptLease(store, held)
+    core: Final = RustCore.build(build_router_config(MappingProxyType({"model_list": []})), python_host)
+    attempt: Final = StreamAttempt(
+        core=core,
+        op="generate_content_stream",
+        request=MappingProxyType({"model": "chat"}),
+        kwargs=MappingProxyType({"stream": True}),
+        group="chat",
+        order=None,
+        depth=0,
+        level=0,
+        deployment_id=None,
+        attempted_retries=0,
+        pod_lease=lease,
+    )
+    try:
+        with respx.mock() as upstream:
+            upstream.post("http://upstream.test/v1/chat/completions").respond(
+                text=_CHAT_SSE, headers={"content-type": "text/event-stream"}
+            )
+            stream: Final = generate_content_stream(
+                model="openai/gpt-5.4-mini", contents=_WEATHER_CONTENTS, api_base="http://upstream.test/v1", api_key="k"
+            )
+            leased: Final = open_attempt_stream_sync(attempt, stream, None)
+            frames: Final = asyncio.run(_read_with_async_for(leased))
+    finally:
+        core.retire()
+
+    assert lease.transferred
+    assert _generate_content_payloads(frames)[-1]["candidates"][0]["finishReason"] == "STOP"
+    after: Final = store.reserve("pool", "after", pods, 0, "after")
+    assert isinstance(after, PodReservation)
+    assert after.ip == held.ip
 
 
 class _OpenProviderStream:

@@ -29,7 +29,7 @@ from litellm.litellm_core_utils.get_supported_openai_params import get_supported
 from litellm.litellm_core_utils.hidden_params import PricedAtStreamEnd
 from litellm.litellm_core_utils.json_validation_rule import normalize_json_schema_types, normalize_tool_schema
 from litellm.litellm_core_utils.prompt_templates.common_utils import filter_value_from_dict
-from litellm.llms.custom_httpx.stream_close import aclose_if_supported, close_if_supported
+from litellm.llms.custom_httpx.stream_close import SyncStreamCleanup, aclose_if_supported, close_if_supported
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAssistantMessage,
@@ -463,18 +463,27 @@ class GoogleGenAISyncSSEStream(Iterator[bytes], PricedAtStreamEnd):
         self._byte_stream: Final = byte_stream
         self._completion_stream: Final = completion_stream
         self._hidden_params: Final[dict[str, object]] = dict(bridged)  # mutable-ok: the router tags it
+        self.sync_stream_cleanup: Final = SyncStreamCleanup()
 
     def __next__(self) -> bytes:
-        return next(self._byte_stream)
+        with self.sync_stream_cleanup.close_on_iteration_end(self.close):
+            return next(self._byte_stream)
 
     async def __aiter__(self) -> AsyncGenerator[bytes, None]:
-        while (frame := await asyncio.to_thread(next, self._byte_stream, None)) is not None:
-            yield frame
+        try:
+            while (frame := await asyncio.to_thread(next, self, None)) is not None:
+                yield frame
+        except (GeneratorExit, asyncio.CancelledError):
+            self.close()
+            raise
 
     def close(self) -> None:
-        close_if_supported(self._completion_stream)
-        if inspect.getgeneratorstate(self._byte_stream) != inspect.GEN_RUNNING:
-            self._byte_stream.close()
+        try:
+            close_if_supported(self._completion_stream)
+            if inspect.getgeneratorstate(self._byte_stream) != inspect.GEN_RUNNING:
+                self._byte_stream.close()
+        finally:
+            self.sync_stream_cleanup.close()
 
 
 class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):
