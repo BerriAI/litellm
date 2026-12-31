@@ -1360,12 +1360,13 @@ async def test_fallback_sends_the_model_the_caller_listed_with_the_prompt_its_te
 
 
 @pytest.mark.timeout(30, method="thread")
+@pytest.mark.parametrize("backup_pin", ["backup-pinned", "pinned"], ids=["another-model", "the-same-model"])
 @pytest.mark.asyncio
 async def test_acompletion_fallback_naming_its_own_prompt_sends_the_model_that_prompt_pins(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, backup_pin: str
 ) -> None:
     _ = (tmp_path / "brief.prompt").write_text("---\nmodel: openai/pinned\n---\nUser: hello\n")
-    _ = (tmp_path / "backup-brief.prompt").write_text("---\nmodel: openai/backup-pinned\n---\nUser: hello\n")
+    _ = (tmp_path / "backup-brief.prompt").write_text(f"---\nmodel: openai/{backup_pin}\n---\nUser: hello\n")
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
     route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
@@ -1381,7 +1382,7 @@ async def test_acompletion_fallback_naming_its_own_prompt_sends_the_model_that_p
         api_key="openai-key",
     )
 
-    assert _requested_models(route) == ("pinned", "backup-pinned")
+    assert _requested_models(route) == ("pinned", backup_pin)
 
 
 @pytest.mark.timeout(30, method="thread")
@@ -1449,6 +1450,47 @@ async def test_fallback_named_with_a_registered_prompt_managers_prefix_reaches_t
     _ = await python_acompletion(**request) if is_async else python_completion(**request)
 
     assert _requested_models(route) == ("primary", "backup")
+
+
+class _PinningPrompts(CustomPromptManagement):
+    @property
+    def integration_name(self) -> str:
+        return "pinning_prompts"
+
+    def get_chat_completion_prompt(
+        self, model: str, messages: list[object], non_default_params: dict[str, object], *_: object, **__: object
+    ) -> tuple[str, list[object], dict[str, object]]:
+        return "openai/pinned", messages, non_default_params
+
+    async def async_get_chat_completion_prompt(
+        self, model: str, messages: list[object], non_default_params: dict[str, object], *_: object, **__: object
+    ) -> tuple[str, list[object], dict[str, object]]:
+        return "openai/pinned", messages, non_default_params
+
+
+@pytest.mark.timeout(30, method="thread")
+@pytest.mark.parametrize("is_async", [True, False], ids=["acompletion", "completion"])
+@pytest.mark.asyncio
+async def test_fallback_named_with_a_registered_prompt_managers_prefix_sends_the_model_its_template_pins(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-env-key")
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=[_model_unavailable(), httpx.Response(200, json=OPENAI_ANSWER)]
+    )
+    request: Final = {
+        "model": "openai/primary",
+        "messages": [{"role": "user", "content": "hello"}],
+        "prompt_id": "brief",
+        "callbacks": [_PinningPrompts()],
+        "fallbacks": ["pinning_prompts/openai/backup"],
+    }
+
+    _ = await python_acompletion(**request) if is_async else python_completion(**request)
+
+    assert _requested_models(route) == ("pinned", "pinned")
 
 
 class _RegionalModels(CustomPromptManagement):
@@ -1519,6 +1561,100 @@ async def test_acompletion_fallback_leaves_the_endpoint_of_a_template_pinned_to_
     assert len(template_endpoint.calls) == 1
     assert _requested_models(openai) == ("backup",)
     assert openai.calls.last.request.headers["authorization"] == "Bearer openai-env-key"
+
+
+@pytest.mark.timeout(30, method="thread")
+@pytest.mark.parametrize(
+    ("fallback", "fallback_url"),
+    [
+        ("openai/backup", "https://api.openai.com/v1/chat/completions"),
+        (
+            {"model": "openai/backup", "api_base": "https://caller-endpoint.example/v1"},
+            "https://caller-endpoint.example/v1/chat/completions",
+        ),
+    ],
+    ids=["string", "dict-naming-its-own-endpoint"],
+)
+@pytest.mark.asyncio
+async def test_acompletion_fallback_leaves_the_endpoint_and_key_of_a_template_on_the_same_provider_behind(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    fallback: str | dict[str, object],
+    fallback_url: str,
+) -> None:
+    _ = (tmp_path / "brief.prompt").write_text(
+        "---\nmodel: openai/pinned\napi_base: https://template-endpoint.example/v1\napi_key: template-key\n"
+        "---\nUser: hello\n"
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    template_endpoint: Final = respx_mock.route(host="template-endpoint.example").mock(
+        return_value=_model_unavailable()
+    )
+    fallback_route: Final = respx_mock.post(fallback_url).mock(return_value=httpx.Response(200, json=OPENAI_ANSWER))
+
+    _ = await python_acompletion(
+        model="openai/primary",
+        messages=[{"role": "user", "content": "hello"}],
+        prompt_id="brief",
+        callbacks=[DotpromptManager(prompt_directory=str(tmp_path))],
+        fallbacks=[fallback],
+        api_key="caller-key",
+    )
+
+    assert len(template_endpoint.calls) == 1
+    assert _requested_models(fallback_route) == ("backup",)
+    assert fallback_route.calls.last.request.headers["authorization"] == "Bearer caller-key"
+
+
+@pytest.mark.timeout(30, method="thread")
+@pytest.mark.parametrize(
+    ("pinned_model", "fallback_price"),
+    [
+        ("openai/gpt-5.4-nano", {"input_cost_per_token": 1.0, "output_cost_per_token": 1.0}),
+        ("openai/pinned", {}),
+    ],
+    ids=["fallback-to-the-templates-own-model", "fallback-to-another-model"],
+)
+@pytest.mark.asyncio
+async def test_acompletion_fallback_is_billed_at_the_templates_price_only_on_the_model_it_pins(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    pinned_model: str,
+    fallback_price: dict[str, object],
+) -> None:
+    _ = (tmp_path / "brief.prompt").write_text(
+        f"---\nmodel: {pinned_model}\ninput_cost_per_token: 1.0\noutput_cost_per_token: 1.0\n---\nUser: hello\n"
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    _ = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=(
+            _model_unavailable(),
+            httpx.Response(200, json=OPENAI_ANSWER),
+            httpx.Response(200, json=OPENAI_ANSWER),
+        )
+    )
+
+    through_fallback: Final = await python_acompletion(
+        model="openai/primary",
+        messages=[{"role": "user", "content": "hello"}],
+        prompt_id="brief",
+        callbacks=[DotpromptManager(prompt_directory=str(tmp_path))],
+        fallbacks=["openai/gpt-5.4-nano"],
+        api_key="test-key",
+    )
+    direct: Final = await python_acompletion(
+        model="openai/gpt-5.4-nano",
+        messages=[{"role": "user", "content": "hello"}],
+        api_key="test-key",
+        **fallback_price,
+    )
+
+    assert direct._hidden_params["response_cost"] is not None
+    assert through_fallback._hidden_params["response_cost"] == direct._hidden_params["response_cost"]
 
 
 @pytest.mark.timeout(30, method="thread")

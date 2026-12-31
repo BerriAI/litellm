@@ -41,6 +41,7 @@ _PROVIDER_BOUND_PARAMS: Final = UPSTREAM_BOUND_PARAMS | {
     "litellm_credential_name",
 }
 _MODEL_BOUND_PARAMS: Final = frozenset(CustomPricingLiteLLMParams.model_fields) | {"base_model"}
+_TEMPLATE_PARAMS_TIED_TO_ITS_MODEL: Final = _MODEL_BOUND_PARAMS | _PROVIDER_BOUND_PARAMS
 _GLOBAL_FALLBACKS_OFF: Final[ContextVar[bool]] = ContextVar("litellm_global_model_fallbacks_off", default=False)
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -129,6 +130,13 @@ def _resolved(model: str, custom_llm_provider: object) -> tuple[str, str] | None
         )
     except litellm.exceptions.BadRequestError:
         return None
+
+
+def _same_model(model: str, other_model: str, custom_llm_provider: object) -> bool:
+    if model == other_model:
+        return True
+    resolved: Final = _resolved(model, custom_llm_provider)
+    return resolved is not None and resolved == _resolved(other_model, custom_llm_provider)
 
 
 def _provider_of(model: str, custom_llm_provider: object) -> str | None:
@@ -276,15 +284,14 @@ def with_the_attempts_own_model(
     prompt: tuple[str, _Messages, Mapping[str, object]],
 ) -> tuple[str, _Messages, Mapping[str, object]]:
     rendered_model, messages, params = prompt
-    if rendered_model != request_kwargs.get(PINNED_MODEL_KWARG):
+    if rendered_model != request_kwargs.get(PINNED_MODEL_KWARG) or _same_model(
+        rendered_model, requested_model, request_kwargs.get("custom_llm_provider")
+    ):
         return prompt
-    left_behind: Final = _params_left_behind(
-        params, rendered_model, requested_model, {"custom_llm_provider": request_kwargs.get("custom_llm_provider")}
-    )
     return (
         requested_model,
         messages,
-        {key: value for key, value in params.items() if key not in left_behind or request_kwargs.get(key) is value},
+        {key: value for key, value in params.items() if key not in _TEMPLATE_PARAMS_TIED_TO_ITS_MODEL},
     )
 
 
