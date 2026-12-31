@@ -39,8 +39,8 @@ def requests_json_text(request: Mapping[str, object], logging_obj: object = None
     text: Final = request.get("text")
     schema: Final = request.get("text_format")
     if text is None and schema is not None:
-        if isinstance(schema, type) and issubclass(schema, BaseModel):
-            return True
+        if isinstance(schema, type):
+            return issubclass(schema, BaseModel)
         return asks_for_a_json_reply(request, logging_obj, request_text={"format": schema})
     return asks_for_a_json_reply(request, logging_obj, request_text=text)
 
