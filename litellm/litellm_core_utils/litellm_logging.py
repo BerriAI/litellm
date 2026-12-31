@@ -3034,6 +3034,8 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def _is_sync_call(self) -> bool:
         litellm_params: Final[object] = self.model_call_details.get("litellm_params") or {}
+        if not callable(getattr(litellm_params, "get", None)):
+            return True
         return self.is_sync_litellm_request(require_attributes(litellm_params, _ParamsLookup, "get"))
 
     def _original_response_may_be_read(self) -> bool:
