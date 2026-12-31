@@ -1281,7 +1281,12 @@ def _caller_metadata_buckets(data: Mapping[str, object]) -> tuple[object, ...]:
     )
     extra_body: Final = object_mapping(data.get("extra_body"))
     passthrough: Final = () if extra_body is None else (extra_body.get("metadata"),)
-    return data.get("metadata"), data.get("litellm_metadata"), *nested, *passthrough
+    fallbacks: Final = data.get("fallbacks")
+    entries: Final = _OBJECT_LIST_ADAPTER.validate_python(fallbacks) if isinstance(fallbacks, list) else []
+    fallback_buckets: Final = itertools.chain.from_iterable(
+        (entry.get("metadata"), entry.get("litellm_metadata")) for entry in map(object_mapping, entries) if entry
+    )
+    return data.get("metadata"), data.get("litellm_metadata"), *nested, *passthrough, *fallback_buckets
 
 
 def _strip_router_reserved_metadata(
