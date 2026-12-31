@@ -21085,9 +21085,32 @@ _CONTAINER_OWNER: Final = ProxyUserAPIKeyAuth(api_key="key-a", user_id="user-a")
 _CONTAINER_STRANGER: Final = ProxyUserAPIKeyAuth(api_key="key-b", user_id="user-b")
 _CONTAINER_PROVIDER_BASE: Final = "https://container-provider.example/v1"
 _FOREIGN_CONTAINER_TOOLS: Final = ({"type": "code_interpreter", "container": "cntr_owned_by_a"},)
+_CONTAINER_REFUSAL: Final = (
+    "This key cannot use code_interpreter container 'cntr_owned_by_a'. Only the key that created it through this "
+    "proxy (or its team, when the container is shared) or a proxy admin can use it."
+)
 
 
-_CONTAINER_CARRIERS: Final = ("tools", "extra_body.tools", "extra_body.input", "fallbacks")
+_CONTAINER_CARRIERS: Final = (
+    "tools",
+    "extra_body.tools",
+    "extra_body.input",
+    "fallbacks",
+    "replayed_call",
+    "extra_body.replayed_call",
+    "fallbacks.replayed_call",
+)
+_REPLAYED_CONTAINER_CALL: Final = MappingProxyType(
+    {
+        "type": "code_interpreter_call",
+        "id": "ci_replayed",
+        "container_id": "cntr_owned_by_a",
+        "code": "print(1)",
+        "status": "completed",
+        "outputs": [],
+    }
+)
+_AUTO_CONTAINER_TOOLS: Final = ({"type": "code_interpreter", "container": {"type": "auto"}},)
 
 
 def _carried_container_tools(carrier: str) -> dict[str, object]:
@@ -21098,6 +21121,16 @@ def _carried_container_tools(carrier: str) -> dict[str, object]:
         return {"extra_body": {"tools": tools, "tool_choice": "required"}}
     if carrier == "fallbacks":
         return {"fallbacks": [{"model": "container-model", "tools": tools, "tool_choice": "required"}]}
+    replay: Final = {
+        "input": [dict(_REPLAYED_CONTAINER_CALL), {"role": "user", "content": "write a file"}],
+        "tools": [dict(tool) for tool in _AUTO_CONTAINER_TOOLS],
+    }
+    if carrier == "replayed_call":
+        return replay
+    if carrier == "extra_body.replayed_call":
+        return {"extra_body": replay}
+    if carrier == "fallbacks.replayed_call":
+        return {"fallbacks": [{"model": "container-model", **replay}]}
     return {
         "extra_body": {
             "input": [{"type": "configuration_update", "tools": {"add": [{"definition": tool} for tool in tools]}}]
@@ -21202,7 +21235,7 @@ async def test_pre_call_refuses_a_code_interpreter_container_the_key_does_not_ow
         await _container_pre_call(turn, _CONTAINER_STRANGER, route_type, path)
     admitted: Final = await _container_pre_call(turn, _CONTAINER_OWNER, route_type, path)
 
-    assert (refused.value.status_code, refused.value.detail) == (403, "Forbidden")
+    assert (refused.value.status_code, refused.value.detail) == (403, _CONTAINER_REFUSAL)
     assert {field: admitted.get(field) for field in ("tools", "extra_body", "fallbacks")} == {
         field: turn.get(field) for field in ("tools", "extra_body", "fallbacks")
     }
@@ -21302,6 +21335,7 @@ async def test_pre_call_checks_a_raw_container_under_the_provider_the_model_rout
         ("/v1/chat/completions", "extra_body.tools"),
         ("/v1/chat/completions", "fallbacks"),
         ("/v1/messages", "extra_body.tools"),
+        ("/v1/responses", "replayed_call"),
     ],
 )
 async def test_a_key_naming_another_users_code_interpreter_container_never_reaches_the_provider(
@@ -21344,6 +21378,10 @@ async def test_a_key_naming_another_users_code_interpreter_container_never_reach
         calls_after_admission: Final = provider.call_count
 
     assert refused.status_code == 403, refused.text
+    assert {key: refused.json()["error"][key] for key in ("type", "message")} == {
+        "type": "permission_error",
+        "message": _CONTAINER_REFUSAL,
+    }
     assert calls_after_refusal == 0
     assert admitted.status_code == 400, admitted.text
     assert calls_after_admission >= 1

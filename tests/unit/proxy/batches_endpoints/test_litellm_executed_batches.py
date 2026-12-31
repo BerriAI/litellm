@@ -1412,7 +1412,7 @@ async def test_responses_row_cannot_claim_another_keys_semantic_cache_scope() ->
     ],
 )
 @pytest.mark.parametrize("sandboxed", [False, True], ids=["no-sandbox", "sandbox-for-every-provider"])
-@pytest.mark.parametrize("carrier", ["tools", "extra_body"])
+@pytest.mark.parametrize("carrier", ["tools", "extra_body", "replayed_call"])
 async def test_a_row_naming_another_users_code_interpreter_container_fails_without_a_provider_call(
     monkeypatch: pytest.MonkeyPatch,
     container_owners: ContainerOwners,
@@ -1432,8 +1432,25 @@ async def test_a_row_naming_another_users_code_interpreter_container_fails_witho
         "url": endpoint,
         "body": {
             "model": "row-model",
-            **({"tools": tools} if carrier == "tools" else {"extra_body": {"tools": tools}}),
             **body,
+            **{
+                "tools": {"tools": tools},
+                "extra_body": {"extra_body": {"tools": tools}},
+                "replayed_call": {
+                    "input": [
+                        {
+                            "type": "code_interpreter_call",
+                            "id": "ci_replayed",
+                            "container_id": "cntr_owned_by_a",
+                            "code": "print(1)",
+                            "status": "completed",
+                            "outputs": [],
+                        },
+                        {"role": "user", "content": "write a file"},
+                    ],
+                    "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+                },
+            }[carrier],
         },
     }
 

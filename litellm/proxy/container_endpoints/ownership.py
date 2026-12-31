@@ -381,13 +381,42 @@ def _tools_no_sandbox_replaces(data: Mapping[str, object]) -> tuple[object, ...]
     )
 
 
+def _replayed_container_id(item: object) -> str | None:
+    fields: Final = as_str_mapping(item)
+    if fields is None or fields.get("type") != "code_interpreter_call":
+        return None
+    container_id: Final = fields.get("container_id")
+    return container_id if isinstance(container_id, str) else None
+
+
+def _replayed_container_ids(data: Mapping[str, object]) -> frozenset[str]:
+    extra_body: Final = as_str_mapping(data.get("extra_body")) or {}
+    items: Final = (*(as_object_list(data.get("input")) or ()), *(as_object_list(extra_body.get("input")) or ()))
+    return frozenset(container_id for container_id in map(_replayed_container_id, items) if container_id is not None)
+
+
+def _deployment_provider(deployment: Mapping[str, object]) -> str | None:
+    params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
+    model: Final = params.get("model")
+    provider: Final = params.get("custom_llm_provider")
+    return declared_provider(model if isinstance(model, str) else None, provider if isinstance(provider, str) else None)
+
+
+def _routed_providers(model: str, team_id: str | None, llm_router: "Router") -> tuple[str, ...]:
+    registry: Final = llm_router.registry()
+    upstreams: Final = registry.resolve(model, kind="upstreams", team_id=team_id)
+    if upstreams:
+        return tuple(provider for _, provider in upstreams if provider)
+    wildcard_providers: Final = map(
+        _deployment_provider, registry.deployments(model, source="wildcard", team_id=team_id)
+    )
+    return tuple(provider for provider in wildcard_providers if provider)
+
+
 def _model_providers(model: object, team_id: str | None, llm_router: "Router | None") -> tuple[str, ...]:
     if not isinstance(model, str):
         return ()
-    upstreams: Final = (
-        llm_router.registry().resolve(model, kind="upstreams", team_id=team_id) if llm_router is not None else ()
-    )
-    routed: Final = tuple(provider for _, provider in upstreams if provider)
+    routed: Final = _routed_providers(model, team_id, llm_router) if llm_router is not None else ()
     declared: Final = declared_provider(model)
     return routed or ((declared,) if declared else ())
 
@@ -422,7 +451,7 @@ async def refuse_code_interpreter_containers_the_key_may_not_use(
     )
     checked_ids: Final = _container_ids_in(
         chain(chain.from_iterable(top_level_tools), chain.from_iterable(map(_tools_no_sandbox_replaces, bodies)))
-    )
+    ).union(*map(_replayed_container_ids, bodies))
     if not checked_ids or is_proxy_admin(user_api_key_dict):
         return
     providers: Final = _container_provider_candidates(
@@ -430,7 +459,14 @@ async def refuse_code_interpreter_containers_the_key_may_not_use(
     )
     for container_id in sorted(checked_ids):
         if not await _key_may_use_container(container_id, providers, user_api_key_dict):
-            raise HTTPException(status_code=403, detail="Forbidden")
+            raise HTTPException(status_code=403, detail=_container_refusal_message(container_id))
+
+
+def _container_refusal_message(container_id: str) -> str:
+    return (
+        f"This key cannot use code_interpreter container '{container_id}'. Only the key that created it through "
+        "this proxy (or its team, when the container is shared) or a proxy admin can use it."
+    )
 
 
 def _get_container_list_data(response: object) -> Sequence[object] | None:

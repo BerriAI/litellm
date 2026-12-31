@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Final
 
 import pytest
@@ -18,7 +18,14 @@ OWNER: Final = UserAPIKeyAuth(api_key="key-a", user_id="user-a")
 OTHER: Final = UserAPIKeyAuth(api_key="key-b", user_id="user-b")
 ADMIN: Final = UserAPIKeyAuth(api_key="key-admin", user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
 CONTAINER: Final = "cntr_owned_by_a"
-FORBIDDEN: Final = (403, "Forbidden")
+
+
+def _refused(container_id: str = CONTAINER) -> tuple[int, str]:
+    return (
+        403,
+        f"This key cannot use code_interpreter container '{container_id}'. Only the key that created it through "
+        "this proxy (or its team, when the container is shared) or a proxy admin can use it.",
+    )
 
 
 def _code_interpreter(container: object) -> dict[str, object]:
@@ -79,7 +86,7 @@ async def test_only_the_owner_may_name_a_container_wherever_the_turn_names_it(
 ) -> None:
     await container_owners.record(CONTAINER, OWNER)
 
-    assert await _refusal(_naming(CONTAINER, placement), OTHER) == FORBIDDEN
+    assert await _refusal(_naming(CONTAINER, placement), OTHER) == _refused()
     assert await _refusal(_naming(CONTAINER, placement), OWNER) is None
 
 
@@ -94,7 +101,7 @@ async def test_one_foreign_container_refuses_a_turn_that_also_names_an_owned_one
         "tools": [_code_interpreter("cntr_owned_by_b"), _code_interpreter(CONTAINER)],
     }
 
-    assert await _refusal(turn, OTHER) == FORBIDDEN
+    assert await _refusal(turn, OTHER) == _refused()
     assert await _refusal({**turn, "tools": [_code_interpreter("cntr_owned_by_b")]}, OTHER) is None
 
 
@@ -102,7 +109,7 @@ async def test_one_foreign_container_refuses_a_turn_that_also_names_an_owned_one
 async def test_a_container_the_proxy_never_recorded_is_refused_for_a_key_and_open_to_an_admin(
     container_owners: ContainerOwners,
 ) -> None:
-    assert await _refusal(_naming("cntr_untracked"), OWNER) == FORBIDDEN
+    assert await _refusal(_naming("cntr_untracked"), OWNER) == _refused("cntr_untracked")
     assert await _refusal(_naming("cntr_untracked"), ADMIN) is None
     assert container_owners.table.lookups == ["container:openai:cntr_untracked"]
 
@@ -145,9 +152,9 @@ async def test_a_raw_container_id_is_checked_under_the_providers_the_model_route
     await container_owners.record(CONTAINER, OWNER, recorded_under)
 
     assert await _refusal(_naming(CONTAINER, model="container-model"), OWNER, _router(*upstream_models)) == (
-        None if admitted else FORBIDDEN
+        None if admitted else _refused()
     )
-    assert await _refusal(_naming(CONTAINER, model="container-model"), OTHER, _router(*upstream_models)) == FORBIDDEN
+    assert await _refusal(_naming(CONTAINER, model="container-model"), OTHER, _router(*upstream_models)) == _refused()
 
 
 @pytest.mark.asyncio
@@ -176,7 +183,7 @@ async def test_a_model_the_router_cannot_route_is_checked_under_the_provider_it_
     await container_owners.record(CONTAINER, OWNER, recorded_under)
     llm_router: Final = _router("azure/gpt-5") if model == "unrouted-model" else None
 
-    assert await _refusal(_naming(CONTAINER, model=model), OWNER, llm_router) == (None if admitted else FORBIDDEN)
+    assert await _refusal(_naming(CONTAINER, model=model), OWNER, llm_router) == (None if admitted else _refused())
 
 
 @pytest.mark.asyncio
@@ -187,7 +194,7 @@ async def test_a_litellm_encoded_container_id_is_checked_as_the_container_it_wra
     encoded: Final = ResponsesAPIRequestUtils.build_container_id("azure", "deployment-1", "cntr_native")
 
     assert await _refusal(_naming(encoded), OWNER) is None
-    assert await _refusal(_naming(encoded), OTHER) == FORBIDDEN
+    assert await _refusal(_naming(encoded), OTHER) == _refused(encoded)
 
 
 @pytest.mark.asyncio
@@ -198,7 +205,7 @@ async def test_a_container_made_through_the_container_routes_stays_usable_on_ano
     vllm_router: Final = _router("hosted_vllm/qwen-3")
 
     assert await _refusal(_naming(CONTAINER, model="container-model"), OWNER, vllm_router) is None
-    assert await _refusal(_naming(CONTAINER, model="container-model"), OTHER, vllm_router) == FORBIDDEN
+    assert await _refusal(_naming(CONTAINER, model="container-model"), OTHER, vllm_router) == _refused()
 
 
 @pytest.mark.asyncio
@@ -224,7 +231,7 @@ async def test_the_owner_keeps_its_container_after_another_permitted_caller_reco
 
     assert await _refusal(_naming(CONTAINER), owner) is None
     assert await assert_user_can_access_container(CONTAINER, owner, "openai") == (CONTAINER, "openai")
-    assert await _refusal(_naming(CONTAINER), OTHER) == FORBIDDEN
+    assert await _refusal(_naming(CONTAINER), OTHER) == _refused()
 
 
 @pytest.mark.asyncio
@@ -235,9 +242,11 @@ async def test_sandboxed_top_level_tools_skip_only_the_top_level_containers(
     llm_router: Final = _router("openai/gpt-5")
 
     assert await _refusal(_naming("cntr_sandbox", model=model), OTHER, llm_router, True) is None
-    assert await _refusal(_naming("cntr_sandbox", model=model), OTHER, llm_router, False) == FORBIDDEN
+    assert await _refusal(_naming("cntr_sandbox", model=model), OTHER, llm_router, False) == _refused("cntr_sandbox")
     for placement in ("add", "extra_body.tools", "extra_body.add"):
-        assert await _refusal(_naming("cntr_sandbox", placement, model), OTHER, llm_router, True) == FORBIDDEN
+        assert await _refusal(_naming("cntr_sandbox", placement, model), OTHER, llm_router, True) == _refused(
+            "cntr_sandbox"
+        )
 
 
 @pytest.mark.asyncio
@@ -270,7 +279,7 @@ async def test_a_container_named_in_a_request_fallback_is_checked_like_the_reque
     await container_owners.record(CONTAINER, OWNER)
     turn: Final = {"model": "gpt-4o", "input": "run it", **request_shape}
 
-    assert await _refusal(turn, OTHER) == FORBIDDEN
+    assert await _refusal(turn, OTHER) == _refused()
     assert await _refusal(turn, OWNER) is None
 
 
@@ -288,8 +297,8 @@ async def test_a_sandbox_replaces_a_fallbacks_top_level_tools_but_not_its_extra_
     }
 
     assert await _refusal(sandboxed, OTHER, None, True) is None
-    assert await _refusal(sandboxed, OTHER, None, False) == FORBIDDEN
-    assert await _refusal(unsandboxed, OTHER, None, True) == FORBIDDEN
+    assert await _refusal(sandboxed, OTHER, None, False) == _refused()
+    assert await _refusal(unsandboxed, OTHER, None, True) == _refused()
 
 
 @pytest.mark.asyncio
@@ -324,8 +333,92 @@ async def test_a_container_is_checked_under_the_providers_of_every_fallback_mode
     )
     turn: Final = {**_naming(CONTAINER, model="openai-model"), "fallbacks": list(fallbacks)}
 
-    assert await _refusal(turn, OWNER, llm_router) == (None if admitted else FORBIDDEN)
-    assert await _refusal(turn, OTHER, llm_router) == FORBIDDEN
+    assert await _refusal(turn, OWNER, llm_router) == (None if admitted else _refused())
+    assert await _refusal(turn, OTHER, llm_router) == _refused()
+
+
+def _replaying(container_id: str) -> dict[str, object]:
+    return {
+        "input": [
+            {
+                "type": "code_interpreter_call",
+                "id": "ci_replayed",
+                "container_id": container_id,
+                "code": "print(1)",
+                "status": "completed",
+                "outputs": [],
+            },
+            {"role": "user", "content": "write a file"},
+        ],
+        "tools": [_code_interpreter({"type": "auto"})],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sandboxed", [False, True], ids=["no-sandbox", "sandbox-for-every-provider"])
+@pytest.mark.parametrize(
+    "carry",
+    [
+        lambda replay: replay,
+        lambda replay: {"input": "run it", "extra_body": replay},
+        lambda replay: {"input": "run it", "fallbacks": [{"model": "gpt-4o", **replay}]},
+        lambda replay: {"input": "run it", "fallbacks": [{"model": "gpt-4o", "extra_body": replay}]},
+    ],
+    ids=["input", "extra-body-input", "fallback-input", "fallback-extra-body-input"],
+)
+async def test_a_replayed_code_interpreter_call_names_the_container_it_ran_in(
+    container_owners: ContainerOwners, carry: Callable[[dict[str, object]], dict[str, object]], sandboxed: bool
+) -> None:
+    await container_owners.record(CONTAINER, OWNER)
+    turn: Final = {"model": "gpt-4o", **carry(_replaying(CONTAINER))}
+
+    assert await _refusal(turn, OTHER, None, sandboxed) == _refused()
+    assert await _refusal(turn, OWNER, None, sandboxed) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("wildcard_group", "wildcard_params", "model"),
+    [
+        ("*", {"model": "azure/*"}, "gpt-5"),
+        ("corp/*", {"model": "azure/*"}, "corp/gpt-5"),
+        ("corp/*", {"model": "*", "custom_llm_provider": "azure"}, "corp/gpt-5"),
+    ],
+    ids=["catch-all-to-azure", "prefix-to-azure", "prefix-to-a-declared-azure-provider"],
+)
+async def test_a_container_is_checked_under_the_provider_a_wildcard_route_sends_the_model_to(
+    container_owners: ContainerOwners, wildcard_group: str, wildcard_params: Mapping[str, str], model: str
+) -> None:
+    await container_owners.record(CONTAINER, OWNER, "azure")
+    llm_router: Final = Router(
+        model_list=[
+            {
+                "model_name": wildcard_group,
+                "litellm_params": {
+                    **wildcard_params,
+                    "api_key": "provider-key",
+                    "api_base": "https://provider.example",
+                    "api_version": "2025-04-01-preview",
+                },
+            }
+        ]
+    )
+
+    assert await _refusal(_naming(CONTAINER, model=model), OWNER, llm_router) is None
+    assert await _refusal(_naming(CONTAINER, model=model), OTHER, llm_router) == _refused()
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_reads_the_same_for_a_foreign_and_an_untracked_container(
+    container_owners: ContainerOwners,
+) -> None:
+    await container_owners.record(CONTAINER, OWNER)
+
+    foreign: Final = await _refusal(_naming(CONTAINER), OTHER)
+    untracked: Final = await _refusal(_naming("cntr_untracked"), OTHER)
+
+    assert foreign == _refused(CONTAINER)
+    assert untracked == _refused("cntr_untracked")
 
 
 @pytest.mark.asyncio

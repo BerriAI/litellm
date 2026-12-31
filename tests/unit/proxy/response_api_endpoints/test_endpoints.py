@@ -3289,6 +3289,16 @@ def _assert_managed_socket_answers_turns(
 
 
 _SANDBOX_PROVIDER_BASE: Final = "https://sandbox-provider.example"
+_REPLAYED_CONTAINER_CALL: Final = MappingProxyType(
+    {
+        "type": "code_interpreter_call",
+        "id": "ci_replayed",
+        "container_id": "cntr_owned_by_a",
+        "code": "print(1)",
+        "status": "completed",
+        "outputs": [],
+    }
+)
 
 
 def _code_interpreter_turn(_request: httpx.Request) -> httpx.Response:
@@ -4686,7 +4696,7 @@ class TestResponsesWSFirstFrameModelAuth:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("sandboxed", [False, True], ids=["no-sandbox", "sandbox-for-every-provider"])
-    @pytest.mark.parametrize("carrier", ["tools", "extra_body"])
+    @pytest.mark.parametrize("carrier", ["tools", "extra_body", "replayed_call"])
     @pytest.mark.parametrize("nested", [True, False])
     async def test_frame_guard_refuses_a_code_interpreter_container_of_another_user(
         self,
@@ -4706,7 +4716,14 @@ class TestResponsesWSFirstFrameModelAuth:
         monkeypatch.setattr(proxy_server, "llm_router", None)
         monkeypatch.setattr(litellm, "callbacks", [CodeInterpreterInterceptionLogger()] if sandboxed else [])
         tools: Final = [{"type": "code_interpreter", "container": "cntr_owned_by_a"}]
-        carried: Final = {"tools": tools} if carrier == "tools" else {"extra_body": {"tools": tools}}
+        carried: Final = {
+            "tools": {"tools": tools},
+            "extra_body": {"extra_body": {"tools": tools}},
+            "replayed_call": {
+                "input": [dict(_REPLAYED_CONTAINER_CALL), {"role": "user", "content": "write a file"}],
+                "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+            },
+        }[carrier]
         body: Final = {"input": "list /mnt/data", **carried}
         frame: Final = json.dumps(
             {"type": "response.create", "response": body} if nested else {"type": "response.create", **body}
