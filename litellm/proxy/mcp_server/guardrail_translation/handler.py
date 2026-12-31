@@ -25,11 +25,13 @@ from fastapi import HTTPException
 from mcp.types import Tool as MCPTool
 
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.mcp_client.tools import transform_mcp_tool_to_openai_tool
 from litellm.proxy.mcp_server.utils import (
     MAX_STRUCTURED_CONTENT_SCAN_DEPTH,
     JSONLeafPath,
+    exceeds_json_nesting_depth,
     json_string_leaves,
     json_unrewritable_labels,
     mcp_content_item_text,
@@ -88,14 +90,36 @@ def _leaf_replacements(
     return {path: masked for (path, original), masked in zip(leaves, masked_texts) if masked != original}
 
 
-def _schema_description_leaves(input_schema: object) -> tuple[tuple[JSONLeafPath, str], ...]:
-    leaves: Final = json_string_leaves(input_schema) if isinstance(input_schema, Mapping) else ()
+def _schema_too_deeply_nested() -> HTTPException:
+    return _blocked(
+        f"MCP tool input schema exceeds the maximum nesting depth of {MAX_STRUCTURED_CONTENT_SCAN_DEPTH} "
+        "and cannot be scanned by the configured guardrail"
+    )
+
+
+def _schema_description_leaves(input_schema: object, *, extract_text: bool) -> tuple[tuple[JSONLeafPath, str], ...]:
+    schema: Final = as_str_mapping(input_schema)
+    if schema is None:
+        return ()
+    if not extract_text:
+        if exceeds_json_nesting_depth(schema):
+            raise _schema_too_deeply_nested()
+        return ()
+    leaves: Final = json_string_leaves(schema)
     if leaves is None:
-        raise _blocked(
-            f"MCP tool input schema exceeds the maximum nesting depth of {MAX_STRUCTURED_CONTENT_SCAN_DEPTH} "
-            "and cannot be scanned by the configured guardrail"
-        )
+        raise _schema_too_deeply_nested()
     return tuple((path, text) for path, text in leaves if path and path[-1] == "description")
+
+
+def _argument_string_leaves(mcp_arguments: object, *, extract_text: bool) -> tuple[tuple[JSONLeafPath, str], ...]:
+    if not extract_text:
+        if exceeds_json_nesting_depth(mcp_arguments):
+            raise _too_deeply_nested()
+        return ()
+    leaves: Final = json_string_leaves(mcp_arguments)
+    if leaves is None:
+        raise _too_deeply_nested()
+    return leaves
 
 
 def _conflicting_rewrite_paths(
@@ -177,11 +201,10 @@ class MCPGuardrailTranslationHandler(BaseTranslation):
                 strict=fn.get("strict", False) or False,  # Default to False if None
             ),
         }
-        description_texts: Final = (str(mcp_tool_description),) if mcp_tool_description else ()
-        schema_leaves: Final = _schema_description_leaves(mcp_input_schema)
-        argument_leaves: Final = json_string_leaves(mcp_arguments)
-        if argument_leaves is None:
-            raise _too_deeply_nested()
+        reads_text: Final = guardrail_to_apply.reads_request_text
+        description_texts: Final = (str(mcp_tool_description),) if mcp_tool_description and reads_text else ()
+        schema_leaves: Final = _schema_description_leaves(mcp_input_schema, extract_text=reads_text)
+        argument_leaves: Final = _argument_string_leaves(mcp_arguments, extract_text=reads_text)
         scanned_texts: Final = (
             *description_texts,
             *(text for _, text in schema_leaves),

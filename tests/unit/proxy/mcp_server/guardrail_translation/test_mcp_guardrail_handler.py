@@ -1,6 +1,9 @@
 """Tests for the MCP guardrail translation handler."""
 
 import asyncio
+import functools
+from collections.abc import Mapping, Sequence
+from typing import Final
 
 import pytest
 from fastapi import HTTPException
@@ -252,6 +255,56 @@ async def test_deeply_nested_tool_text_is_blocked_rather_than_skipped(payload_fi
         await handler.process_input_messages(data, guardrail)
 
     assert exc_info.value.status_code == 400
+
+
+class RecordingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="recording-mcp-guardrail")
+        self.texts: Sequence[str] = ()
+
+    async def apply_guardrail(self, inputs, request_data, input_type, **kwargs):
+        self.texts = tuple(inputs.get("texts") or [])
+        return inputs
+
+
+class NamesOnlyRecordingGuardrail(RecordingGuardrail):
+    reads_request_text = False
+
+
+def _wrapped_once(inner: Mapping[str, object], _: int) -> Mapping[str, object]:
+    return {"next": inner}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload_field", ("mcp_arguments", "mcp_input_schema"))
+@pytest.mark.parametrize("guardrail_class", (RecordingGuardrail, NamesOnlyRecordingGuardrail))
+async def test_nesting_depth_limit_applies_even_when_guardrail_skips_text_extraction(
+    payload_field: str, guardrail_class: type[RecordingGuardrail]
+) -> None:
+    guardrail: Final = guardrail_class()
+    innermost: Final[Mapping[str, object]] = {"description": "jane.doe@example.com"}
+    nested: Final = functools.reduce(_wrapped_once, range(MAX_STRUCTURED_CONTENT_SCAN_DEPTH + 1), innermost)
+    data: Final = {"mcp_tool_name": "search", payload_field: nested}
+
+    with pytest.raises(HTTPException) as exc_info:
+        await MCPGuardrailTranslationHandler().process_input_messages(data, guardrail)
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guardrail_class", "expected_texts"),
+    [(RecordingGuardrail, ("Search things", "needle")), (NamesOnlyRecordingGuardrail, ())],
+)
+async def test_description_and_arguments_are_handed_only_to_guardrails_that_read_text(
+    guardrail_class: type[RecordingGuardrail], expected_texts: Sequence[str]
+) -> None:
+    guardrail: Final = guardrail_class()
+    data: Final = {"mcp_tool_name": "search", "mcp_tool_description": "Search things", "mcp_arguments": {"q": "needle"}}
+
+    await MCPGuardrailTranslationHandler().process_input_messages(data, guardrail)
+
+    assert guardrail.texts == expected_texts
 
 
 class SelfWritingMaskingGuardrail(ArgumentMaskingGuardrail):
