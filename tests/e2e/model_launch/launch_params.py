@@ -12,7 +12,6 @@ from e2e_config import MASTER_KEY, unique_marker
 from e2e_http import NoBody, unwrap
 from e2e_metadata import Capability, Domain, Mode, Route, Subject, meta, step
 from lifecycle import ResourceManager
-from model_launch.conversations import ShapeNotProduced
 from model_launch.launch_models import LAUNCH_MODELS, LaunchRoute, Switch, deployment_params, launch_id, provider_for
 from models import ReadinessDetailsResponse
 from proxy_client import ProxyClient
@@ -24,9 +23,9 @@ type GatewayRelease = tuple[int, int]
 class KnownFailure:
     """An open bug that fails a leg with `raises` carrying `says`, on gateways from `since` up to before `fixed_in`.
 
-    Any other error still fails the leg. A leg that never wrote the shape it needs never reached the bug, so that
-    failure counts as the expected one too. An `intermittent` bug fails only some runs, which no strict xfail can
-    expect, so the leg is skipped wherever that bug holds."""
+    Any other error still fails the leg. A leg that never wrote the shape it needs never reached the bug, so that run is
+    skipped. An `intermittent` bug fails only some runs, which no strict xfail can expect, so the leg is skipped
+    wherever that bug holds."""
 
     reason: str
     raises: type[Exception] | tuple[type[Exception], ...]
@@ -36,7 +35,7 @@ class KnownFailure:
     intermittent: bool = False
 
     def seen_in(self, error: BaseException) -> bool:
-        return isinstance(error, ShapeNotProduced) or (isinstance(error, self.raises) and self.says in str(error))
+        return isinstance(error, self.raises) and self.says in str(error)
 
     def expected_on(self, gateway: GatewayRelease) -> bool:
         return (self.since is None or gateway >= self.since) and (self.fixed_in is None or gateway < self.fixed_in)

@@ -7,6 +7,7 @@ from typing import Final
 import pytest
 from e2e_config import PROXY_BASE_URL, SLOW_PROVIDER_TIMEOUT_SECONDS
 from llm_translation.sdk_clients import SdkClients
+from model_launch.conversations import ShapeNotProduced
 from model_launch.launch_models import Switch
 from model_launch.launch_params import GatewayRelease, KnownFailure, KnownFailureSeen, read_gateway_release
 from proxy_client import ProxyClient
@@ -69,6 +70,10 @@ def pytest_runtest_call(item: pytest.Item) -> Generator[None]:
     try:
         return (yield)
     except Exception as error:
-        if failure is not None and item.get_closest_marker("xfail") and failure.seen_in(error):
+        if failure is None or not item.get_closest_marker("xfail"):
+            raise
+        if isinstance(error, ShapeNotProduced):
+            pytest.skip(f"the leg never wrote the shape its known bug needs, so it never reached the bug: {error}")
+        if failure.seen_in(error):
             raise KnownFailureSeen(str(error)) from error
         raise
