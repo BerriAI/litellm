@@ -1405,23 +1405,34 @@ def without_client_prompt_text_params(data: Mapping[str, object]) -> Mapping[str
     }
 
 
+def client_prompt_text_dropped_when_guarded(
+    data: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+    input_may_be_read: Callable[[Mapping[str, object]], bool],
+) -> Mapping[str, object]:
+    """These params add text to the prompt inside the provider call, after the input guardrails ran, so a request
+    something may read drops the caller's values and keeps the deployment's. Other requests keep them, since no
+    guardrail is skipped."""
+    if _key_or_team_allows_client_prompt_text_params(user_api_key_dict):
+        return data
+    kept: Final = without_client_prompt_text_params(data)
+    if kept == data or not input_may_be_read(data):
+        return data
+    verbose_proxy_logger.debug(
+        "Dropped client-supplied prompt text params from a request a guardrail may read. Set "
+        "`allow_client_prompt_text_params: true` on the key or team metadata to keep them."
+    )
+    return kept
+
+
 def drop_client_prompt_text_when_guarded(
     data: MutableMapping[str, object],  # mutable-ok: strips the request body every later pre-call step reads
     user_api_key_dict: UserAPIKeyAuth,
     input_may_be_read: Callable[[Mapping[str, object]], bool],
 ) -> None:
-    """These params add text to the prompt inside the provider call, after the input guardrails ran, so a request
-    something may read drops the caller's values and keeps the deployment's. Other requests keep them, since no
-    guardrail is skipped."""
-    if _key_or_team_allows_client_prompt_text_params(user_api_key_dict):
+    kept: Final = client_prompt_text_dropped_when_guarded(data, user_api_key_dict, input_may_be_read)
+    if kept is data:
         return
-    kept: Final = without_client_prompt_text_params(data)
-    if kept == data or not input_may_be_read(data):
-        return
-    verbose_proxy_logger.debug(
-        "Dropped client-supplied prompt text params from a request a guardrail may read. Set "
-        "`allow_client_prompt_text_params: true` on the key or team metadata to keep them."
-    )
     data.clear()
     data.update(kept)
 

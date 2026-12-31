@@ -4995,3 +4995,25 @@ async def test_refused_messages_stream_logs_only_the_refusal_when_the_client_han
     assert reservation_settled_before_the_failure_report == [False], (
         "the failure report settles the reservation at the row's cost, so a hangup must not settle it at input cost first"
     )
+
+
+
+@pytest.mark.parametrize(
+    ("callback_name", "reads"),
+    [("moderation", True), ("shipped_pre_call_hook", False), ("none", False)],
+)
+def test_a_moderation_callback_counts_as_reading_every_requests_input(monkeypatch, callback_name, reads):
+    from litellm.enterprise.enterprise_hooks.openai_moderation import ENTERPRISE_OpenAI_Moderation
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.hooks.cache_control_check import _PROXY_CacheControlCheck
+    from litellm.proxy.utils import ProxyLogging
+
+    callbacks = {
+        "moderation": [ENTERPRISE_OpenAI_Moderation()],
+        "shipped_pre_call_hook": [_PROXY_CacheControlCheck()],
+        "none": [],
+    }[callback_name]
+    monkeypatch.setattr(litellm, "callbacks", callbacks)
+    proxy_logging = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+
+    assert proxy_logging.request_input_may_be_read({"model": "gpt-5.4-mini", "messages": []}, None) is reads

@@ -4324,10 +4324,12 @@ class ProxyLogging:
         """
         Whether a guardrail or hook may read this request's content before the provider call, on the model it names
         or on any model a fallback, alias, or auto router can send it to. A model-level input guardrail anywhere on
-        the proxy counts, since any of those hops can reach it, and so does a pre-call or during-call hook that does
-        not ship with LiteLLM, since what it reads is its own.
+        the proxy counts, since any of those hops can reach it, and so does a moderation callback, which reads every
+        request's messages during the call, and a pre-call or during-call hook that does not ship with LiteLLM, since
+        what it reads is its own.
         """
-        if any(_is_custom_input_hook(callback) for callback in ProxyLogging.callback_capabilities().hook_callbacks):
+        capabilities: Final = ProxyLogging.callback_capabilities()
+        if capabilities.has_moderation_override or any(map(_is_custom_input_hook, capabilities.hook_callbacks)):
             return True
         if self._input_guardrails_read(request_data):
             return True

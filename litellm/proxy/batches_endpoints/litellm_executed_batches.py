@@ -4,6 +4,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from itertools import pairwise
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, runtime_checkable
@@ -41,6 +42,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
     client_pricing_fields_stripped_for,
     client_pricing_metadata_fields_stripped_for,
+    client_prompt_text_dropped_when_guarded,
     metadata_variable_name_for_route,
     normalized_metadata_object,
 )
@@ -738,13 +740,17 @@ class LiteLLMExecutedBatchRunner:
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
         body: Final = _without_client_pricing(line.body, run.user_api_key_dict)
-        params: Final = MappingProxyType(
-            {
-                **_without_proxy_owned_metadata(body),
-                "model": run.model,
-                **self._proxy_metadata(run, body),
-                "disable_fallbacks": True,
-            }
+        params: Final = client_prompt_text_dropped_when_guarded(
+            MappingProxyType(
+                {
+                    **_without_proxy_owned_metadata(body),
+                    "model": run.model,
+                    **self._proxy_metadata(run, body),
+                    "disable_fallbacks": True,
+                }
+            ),
+            run.user_api_key_dict,
+            partial(self.proxy_logging_obj.request_input_may_be_read, llm_router=self.llm_router),
         )
         return _dump(await self._router_call(run.endpoint)(**params))
 
