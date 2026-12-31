@@ -3929,3 +3929,28 @@ async def test_master_key_impersonates_on_uncached_and_cached_requests(monkeypat
     second: Final = await authenticate()
     assert (first.user_id, first.impersonated_by) == (subject_id, "litellm_proxy_master_key")
     assert (second.user_id, second.impersonated_by) == (subject_id, "litellm_proxy_master_key")
+
+
+@pytest.mark.asyncio
+async def test_a_budget_fallback_through_a_team_models_wildcard_never_reaches_a_proxy_admin_model():
+    from litellm.constants import TEAM_MODEL_WILDCARDS_METADATA_KEY
+    from litellm.proxy.auth.user_api_key_auth import _is_fallback_model_authorized
+
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": "openai/gpt-6-luna", "api_key": "k"}}
+            for name in ("global-untagged", "admin-tagged")
+        ]
+    )
+    team_key: Final = UserAPIKeyAuth(
+        token="hashed-team-x-key",
+        team_id="team-x",
+        team_models=["global-untagged", "admin-*"],
+        team_metadata={TEAM_MODEL_WILDCARDS_METADATA_KEY: ["admin-*"]},
+    )
+
+    authorized: Final = await _is_fallback_model_authorized(
+        model="admin-tagged", valid_token=team_key, llm_model_list=None, llm_router=router
+    )
+
+    assert authorized is False

@@ -7523,6 +7523,42 @@ def _team_model_wildcard_record(added_by_team_models: str) -> str:
     )
 
 
+async def keep_team_model_wildcards_scoped(
+    *,
+    team_id: str,
+    names: Sequence[str],
+    prisma_client: PrismaClient,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
+) -> None:
+    wildcards: Final = tuple(name for name in names if "*" in name)
+    if not wildcards:
+        return
+    added_by_team_models: Final = _recorded_team_model_wildcards(TEAM_MODEL_WILDCARDS_METADATA_KEY)
+    await _execute_raw(prisma_client)(
+        'UPDATE "LiteLLM_TeamTable" AS team '
+        f"SET metadata = (SELECT {_team_model_wildcard_record('names.added_by_team_models')} "
+        "  FROM (SELECT ARRAY(SELECT DISTINCT unnest("
+        f"    {added_by_team_models} || ARRAY(SELECT kept FROM unnest($1::text[]) AS kept "
+        "      WHERE kept = ANY(COALESCE(team.models, ARRAY[]::text[])))"
+        "  )) AS added_by_team_models) AS names) "
+        "WHERE team_id = $2",
+        list(wildcards),
+        team_id,
+    )
+    updated_team: Final = await _team_db(prisma_client).update(
+        where={"team_id": team_id},
+        data={"updated_at": datetime.now(timezone.utc)},
+        include={"litellm_model_table": True, "object_permission": True},
+    )
+    if updated_team is not None:
+        await refresh_cached_team(
+            team_row=updated_team,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+
+
 async def append_team_models(
     *,
     data: TeamModelAddRequest,

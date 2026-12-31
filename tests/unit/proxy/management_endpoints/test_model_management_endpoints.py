@@ -1971,6 +1971,7 @@ class _StoredModelDb:
         self.db = self
         self.litellm_proxymodeltable = self
         self.team_writes: tuple[Mapping[str, object], ...] = ()
+        self.raw_writes: tuple[tuple[object, ...], ...] = ()
         self.litellm_teamtable = SimpleNamespace(find_unique=self._find_team, update=self._update_team)
 
     async def _find_team(self, *, where: Mapping[str, str]) -> LiteLLM_TeamTable:
@@ -2008,6 +2009,7 @@ class _StoredModelDb:
         return ()
 
     async def execute_raw(self, query: str, *args: object) -> int:
+        self.raw_writes = (*self.raw_writes, args)
         return 0
 
     @contextlib.asynccontextmanager
@@ -2303,6 +2305,15 @@ class TestUpdateModel:
         assert persisted is not None
         assert persisted["team_id"] == "team-b"
         assert [write["team_id"] for write in db.team_writes] == ["team-b"]
+
+    @pytest.mark.asyncio
+    async def test_moving_a_team_model_keeps_its_wildcard_name_scoped_on_the_team_it_left(self):
+        db: Final = await self._update_model(
+            {"id": "m1", "team_id": "team-a", "team_public_model_name": "admin-*"},
+            ModelInfo(id="m1", team_id="team-b"),
+        )
+
+        assert (["admin-*"], "team-a") in db.raw_writes
 
     @pytest.mark.asyncio
     async def test_update_model_stores_the_same_row_as_patch_for_a_whole_model_info_body(self):
@@ -3917,6 +3928,65 @@ class TestDeleteTeamBYOKModelGhost:
         # A gateway-level deployment still serves the public name -> team access stays.
         mock_prisma.db.litellm_teamtable.update.assert_not_awaited()
         mock_refresh.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_deleting_a_wildcard_team_model_a_proxy_deployment_shares_keeps_its_name_scoped(self):
+        from litellm.proxy.management_endpoints.model_management_endpoints import ModelInfoDelete
+        from litellm.proxy.management_endpoints.model_management_endpoints import (
+            delete_model as delete_model_endpoint,
+        )
+
+        team_id = "team-wild"
+        model_id = "wild-model-1"
+        db_row = LiteLLM_ProxyModelTable(
+            model_id=model_id,
+            model_name=f"model_name_{team_id}_abc-uuid",
+            litellm_params={"model": "openai/*"},
+            model_info={"id": model_id, "team_id": team_id, "team_public_model_name": "openai/*"},
+            created_by="admin",
+            updated_by="admin",
+        )
+        team_row = LiteLLM_TeamTable(
+            team_id=team_id,
+            members_with_roles=[Member(user_id="admin", role="admin")],
+            models=["openai/*"],
+        )
+        stored_db = _StoredModelDb(db_row)
+        mock_prisma = MagicMock()
+        mock_prisma.db = MagicMock()
+        mock_prisma.db.execute_raw = stored_db.execute_raw
+        mock_prisma.db.query_raw = AsyncMock(return_value=[])
+        mock_prisma.db.litellm_proxymodeltable = AsyncMock()
+        mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=db_row)
+        mock_prisma.db.litellm_proxymodeltable.delete = AsyncMock(return_value=db_row)
+        mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
+        mock_prisma.db.litellm_teamtable = AsyncMock()
+        mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=team_row)
+        mock_prisma.db.litellm_teamtable.update = AsyncMock(return_value=team_row)
+        mock_prisma.db.litellm_modeltable = AsyncMock()
+        mock_prisma.db.litellm_modeltable.find_many = AsyncMock(return_value=[])
+
+        mock_router = MagicMock()
+        mock_router.registry.return_value.index.side_effect = {"model_name": {"openai/*": [0]}}.__getitem__
+
+        _PS = "litellm.proxy.proxy_server"
+        _MOD = "litellm.proxy.management_endpoints.model_management_endpoints"
+        with (
+            patch(f"{_PS}.prisma_client", mock_prisma),
+            patch(f"{_PS}.store_model_in_db", True),
+            patch(f"{_PS}.premium_user", True),
+            patch(f"{_PS}.llm_router", mock_router),
+            patch(f"{_PS}.proxy_logging_obj", MagicMock()),
+            patch(f"{_PS}.user_api_key_cache", MagicMock()),
+            patch(f"{_MOD}.refresh_cached_team", new=AsyncMock()),
+            patch("litellm.proxy.management_endpoints.team_endpoints.refresh_cached_team", new=AsyncMock()),
+        ):
+            await delete_model_endpoint(
+                model_info=ModelInfoDelete(id=model_id),
+                user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+            )
+
+        assert (["openai/*"], team_id) in stored_db.raw_writes
 
     @pytest.mark.asyncio
     async def test_delete_replica_keeps_alias_while_surviving_replica_serves_it(self):

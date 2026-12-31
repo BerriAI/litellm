@@ -115,6 +115,7 @@ from litellm.proxy.management.teams.dependencies import get_team_access
 from litellm.proxy.management_endpoints.team_endpoints import (  # noqa: F401  # legacy module exports
     _refresh_cached_team,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     append_team_models,
+    keep_team_model_wildcards_scoped,
     refresh_cached_team,
     team_model_delete,
 )
@@ -2681,6 +2682,9 @@ async def _update_team_model_in_db(
             public_model_name=public_model_name,
             prisma_client=prisma_client,
         )
+        moved_public_name: Final = db_model.model_info.team_public_model_name if db_model.model_info else None
+        if db_team_id is not None and moved_public_name is not None:
+            await _keep_team_model_name_scoped(db_team_id, moved_public_name, prisma_client)
     else:
         await _update_existing_team_model_assignment(
             team_id=patch_team_id,
@@ -2849,6 +2853,18 @@ async def _get_team_public_model_names(
     return public_names
 
 
+async def _keep_team_model_name_scoped(team_id: str, public_model_name: str, prisma_client: PrismaClient) -> None:
+    from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
+
+    await keep_team_model_wildcards_scoped(
+        team_id=team_id,
+        names=(public_model_name,),
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+
+
 async def _put_team_model_name_on_team(
     team_id: str, public_model_name: str, prisma_client: PrismaClient | None
 ) -> None:
@@ -2921,8 +2937,17 @@ async def _remove_unbacked_team_models(
     router_served_names: Final = (
         frozenset(name for name in candidate_names if name in llm_router.registry().index("model_name"))
         if llm_router is not None
-        else frozenset()
+        else frozenset[str]()
     )
+    names_kept_for_the_router: Final = tuple(sorted(router_served_names - team_backed_names))
+    if names_kept_for_the_router:
+        await keep_team_model_wildcards_scoped(
+            team_id=team_id,
+            names=names_kept_for_the_router,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+        )
     names_to_remove: Final = candidate_names - team_backed_names - router_served_names
     if not names_to_remove:
         return

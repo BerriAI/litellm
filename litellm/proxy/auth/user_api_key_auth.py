@@ -110,6 +110,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     stamp_matched_model_access_groups,
     team_member_max_budget_alert_check,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
     team_model_aliases_for_auth_check,
+    team_model_wildcards,
     teamless_caller_auth,
     virtual_key_max_budget_alert_check,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
     virtual_key_max_budget_check,
@@ -1197,14 +1198,22 @@ async def _is_fallback_model_authorized(
         else:
             team_models: Final = _token_team_models(valid_token)
             if team_models:
+                token_team_model_aliases: Final = _token_model_budget_fields(valid_token).team_model_aliases
                 can_object_call_model(
                     model=model,
                     llm_router=llm_router,
                     models=team_models,
-                    team_model_aliases=_token_model_budget_fields(valid_token).team_model_aliases,
+                    team_model_aliases=token_team_model_aliases,
                     team_id=valid_token.team_id,
                     key_model_aliases=key_model_aliases_for_auth_check(valid_token),
                     object_type="team",
+                    team_model_wildcards=team_model_wildcards(
+                        valid_token.team_id,
+                        valid_token.team_metadata,
+                        team_models,
+                        llm_router,
+                        token_team_model_aliases,
+                    ),
                 )
         member_allowed_models: Final = (
             team_membership.litellm_budget_table.allowed_models
