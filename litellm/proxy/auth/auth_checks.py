@@ -17,7 +17,8 @@ import time
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from itertools import chain
+from itertools import chain, groupby
+from operator import itemgetter
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Generic, Literal, NoReturn, Optional, Protocol, TypeAlias
 
@@ -6275,7 +6276,7 @@ def _stored_team_model_wildcard(row: object) -> tuple[str, str] | None:
 def team_model_wildcards_by_team(stored_models: Sequence[object]) -> TeamModelWildcardsByTeam:
     pairs: Final = frozenset(pair for row in stored_models if (pair := _stored_team_model_wildcard(row)) is not None)
     return MappingProxyType(
-        {team_id: frozenset(name for owner, name in pairs if owner == team_id) for team_id in {t for t, _ in pairs}}
+        {team_id: frozenset(name for _, name in owned) for team_id, owned in groupby(sorted(pairs), key=itemgetter(0))}
     )
 
 
