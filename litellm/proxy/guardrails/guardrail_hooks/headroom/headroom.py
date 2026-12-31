@@ -18,6 +18,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.compression.compress import get_protected_indices
 from litellm.constants import HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS
+from litellm.exceptions import UnsupportedParamsError
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
@@ -33,6 +34,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 )
 from litellm.litellm_core_utils.provider_affinity import get_caller_session_id
 from litellm.litellm_core_utils.routing_common_utils import request_user_api_key_auth
+from litellm.llms.anthropic.common_utils import verifies_claude_thinking_signatures
 from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
@@ -86,7 +88,7 @@ from litellm.types.proxy.guardrails.guardrail_hooks.headroom import (
     HeadroomGatewayTurn,
     HeadroomRequestContext,
 )
-from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, GuardrailStatus
+from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, GuardrailStatus, LlmProviders, ModelResponse
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -106,6 +108,7 @@ _UNTRANSLATABLE: Final = (ValueError, TypeError, KeyError, AttributeError, litel
 # stalled service holds the caller's request and a pooled connection for 600s or more.
 _COMPRESS_TIMEOUT_SECONDS: Final = 60.0
 HEADROOM_RETRIEVE_TOOL_NAME: Final = "headroom_retrieve"
+_THINKING_BLOCK_TYPES: Final = frozenset(("thinking", "redacted_thinking"))
 _HASH_PATTERN: Final = re.compile(r"[a-f0-9]{12,24}")
 _HASH_CACHE_TTL_SECONDS: Final = 15 * 60
 _GATEWAY_TURN_RETRY_SECONDS: Final = 300.0
@@ -553,6 +556,69 @@ def _at_agentic_loop_cap(kwargs: object) -> bool:
     )
 
 
+def _accepts_tool_choice_none(model: str, custom_llm_provider: object) -> bool:
+    """Whether a chat target takes ``tool_choice: none``; Bedrock Converse, for one, fails the call with a 400."""
+    from litellm.utils import ProviderConfigManager
+
+    try:
+        provider: Final = LlmProviders(custom_llm_provider)
+    except ValueError:
+        return True
+    config: Final = ProviderConfigManager.get_provider_chat_config(model=model, provider=provider)
+    map_tool_choice: Final = getattr(config, "map_tool_choice_values", None)
+    if map_tool_choice is None:
+        return True
+    try:
+        return map_tool_choice(model=model, tool_choice="none", drop_params=False) is not None
+    except UnsupportedParamsError:
+        return False
+
+
+def _tool_choice_at_cap(response: object, model: str, custom_llm_provider: object) -> dict[str, object]:
+    """The ``tool_choice`` that keeps the last call the loop may make from calling a tool, where the target takes one.
+
+    Without one the model may fetch again, and the loop then ends the turn with that answer as a capped loop does.
+    """
+    if _is_anthropic_messages_response(response):
+        return {"tool_choice": {"type": "none"}}
+    if _is_responses_api_response(response) or _accepts_tool_choice_none(model, custom_llm_provider):
+        return {"tool_choice": "none"}
+    return {}
+
+
+def _tool_name(tool: Mapping[str, object]) -> object:
+    function: Final = tool.get("function")
+    return function.get("name") if _is_str_object_dict(function) else tool.get("name")
+
+
+def _tool_choice_for_tools(tool_choice: object, tools: Sequence[Mapping[str, object]]) -> dict[str, object]:
+    """Stop forcing a named tool that a re-drive took out of the call's tools."""
+    if not _is_str_object_dict(tool_choice) or tool_choice.get("type") not in ("tool", "function"):
+        return {}
+    if _tool_name(tool_choice) in {_tool_name(tool) for tool in tools}:
+        return {}
+    return {"tool_choice": {"type": "auto"} if tool_choice.get("type") == "tool" else "auto"}
+
+
+def _without_thinking(response: object) -> object:
+    """The answer without thinking signed over a round the client never saw, which Claude rejects when replayed."""
+    if isinstance(response, ModelResponse):
+        for choice in response.choices:
+            message = getattr(choice, "message", None)
+            if message is not None and getattr(message, "thinking_blocks", None):
+                message.thinking_blocks = None
+        return response
+    content: Final = get_attribute_or_key(response, "content", None)
+    if not isinstance(response, dict) or not _is_object_list(content):
+        return response
+    kept: Final = [block for block in content if not _is_thinking_block(block)]
+    return response if len(kept) == len(content) else {**response, "content": kept}
+
+
+def _is_thinking_block(block: object) -> bool:
+    return _is_str_object_dict(block) and block.get("type") in _THINKING_BLOCK_TYPES
+
+
 def _retrieve_hash(tool_call: Mapping[str, object]) -> str:
     arguments: Final = tool_call.get("arguments", {})
     raw_hash: Final = arguments.get("hash", "") if _is_str_object_dict(arguments) else ""
@@ -581,11 +647,16 @@ def _build_assistant_message_from_response(
     result below. Other tool calls made in the same turn are omitted on purpose:
     the follow-up re-runs the model with the recovered content so it re-plans
     them. Echoing them would leave tool_calls with no matching tool result and
-    the provider would reject the request.
+    the provider would reject the request. The turn's signed thinking blocks are
+    kept, as Claude requires on a tool-calling turn while thinking is on.
     """
+    choices: Final = get_attribute_or_key(response, "choices", None)
+    message: Final = get_attribute_or_key(choices[0], "message", None) if _is_object_list(choices) and choices else None
+    thinking_blocks: Final = get_attribute_or_key(message, "thinking_blocks", None) if message is not None else None
     return {
         "role": "assistant",
         "content": assistant_text_from_response(response),
+        **({"thinking_blocks": thinking_blocks} if thinking_blocks else {}),
         "tool_calls": [
             {
                 "id": tool_call.get("id"),
@@ -621,12 +692,16 @@ def _build_anthropic_followup_messages(
     message, paired with a tool_result block in a user message keyed by the
     same tool_use_id -- it does not accept chat-style tool-role messages. Any
     text the model wrote alongside the tool call is preserved, so its reasoning
-    survives into the follow-up turn.
+    survives into the follow-up turn, and so does each thinking block with its signature, which Claude requires
+    on an assistant turn that calls a tool while thinking is on.
     """
     text: Final = assistant_text_from_response(response)
+    content: Final = get_attribute_or_key(response, "content", None)
+    thinking: Final = [block for block in content if _is_thinking_block(block)] if _is_object_list(content) else []
     assistant_message: Final[dict[str, object]] = {
         "role": "assistant",
-        "content": ([{"type": "text", "text": text}] if text else [])
+        "content": thinking
+        + ([{"type": "text", "text": text}] if text else [])
         + [
             {
                 "type": "tool_use",
@@ -1380,8 +1455,37 @@ class HeadroomGuardrail(CustomGuardrail):
         return not any(c.issued_hashes & called_hashes and self._issuer_of(c) is not None for c in contexts)
 
     def answers_tool_calls_at_agentic_loop_cap(self, custom_llm_provider: str, api_surface: str) -> bool:
-        """At the cap LiteLLM answers the retrieve calls itself and asks the model once more, with no tool calls."""
-        return True
+        """With re-drives on, a retrieve call at the cap is answered and the model asked once more for its answer.
+
+        With them off the turn ends at the cap as it does on main, with no extra billed call.
+        """
+        return self.gateway_turn_redrive
+
+    async def async_post_agentic_loop_response_hook(
+        self, response: object, plan: AgenticLoopPlan, kwargs: Mapping[str, object]
+    ) -> object:
+        """Drop the answer's thinking when the target checks Claude thinking signatures.
+
+        The follow-up's thinking is signed over a conversation that holds the hidden retrieval round, so Claude
+        rejects the client's next request that replays it, as it does for a streamed follow-up.
+        """
+        patch: Final = plan.request_patch
+        model: Final = patch.model if patch is not None and patch.model else ""
+        provider: Final = kwargs.get("custom_llm_provider")
+        base_model: Final = kwargs.get("base_model")
+        api_base: Final = kwargs.get("api_base")
+        names: Final = (model, base_model if isinstance(base_model, str) else "")
+        if any(
+            verifies_claude_thinking_signatures(
+                provider if isinstance(provider, str) else None,
+                name,
+                api_base if isinstance(api_base, str) else None,
+            )
+            for name in names
+            if name
+        ):
+            return _without_thinking(response)
+        return response
 
     async def async_should_run_agentic_loop(
         self,
@@ -1433,7 +1537,11 @@ class HeadroomGuardrail(CustomGuardrail):
         contexts: Final = _request_contexts(_REQUEST_DATA_ADAPTER.validate_python(kwargs))
         if isinstance(redrive, _Redrive):
             return self._gateway_redrive_plan(
-                redrive.request, self._with_own_turn(contexts, redrive.turn), model, logging_obj
+                redrive.request,
+                self._with_own_turn(contexts, redrive.turn),
+                model,
+                logging_obj,
+                anthropic_messages_optional_request_params.get("tool_choice"),
             )
         tool_calls: Final[list[dict[str, object]]] = tools.get("tool_calls", [])
 
@@ -1460,7 +1568,7 @@ class HeadroomGuardrail(CustomGuardrail):
         optional_params_without_max_tokens: Final = {
             **{k: v for k, v in anthropic_messages_optional_request_params.items() if k != "max_tokens"},
             **(
-                {"tool_choice": {"type": "none"} if _is_anthropic_messages_response(response) else "none"}
+                _tool_choice_at_cap(response, model, kwargs.get("custom_llm_provider"))
                 if _at_agentic_loop_cap(kwargs)
                 else {}
             ),
@@ -1501,7 +1609,9 @@ class HeadroomGuardrail(CustomGuardrail):
 
         A streamed Anthropic Messages answer is held back only when the request carries ``headroom_retrieve``;
         without it the client already has the whole message, so Headroom is not asked. None means the turn is over:
-        Headroom is done, forgot the turn, cannot be reached, or asked for a request that is not valid.
+        Headroom is done, forgot the turn, cannot be reached, or asked for a request that is not valid. An
+        unreachable, timed out, or failing Headroom pauses the response half with the request half, so a hung
+        Headroom holds up one round per pause, not every round.
         """
         if stream and not has_headroom_retrieve_tool(tools):
             verbose_proxy_logger.warning(
@@ -1517,11 +1627,13 @@ class HeadroomGuardrail(CustomGuardrail):
             )
             return None
         answer: Final = _plain_response(response) if translated is None else translated
-        if answer is None:
+        if answer is None or self._clock() < self._gateway_turn_retry_at:
             return None
         sent: Final = await self._post_compress(
             response_half_payload(turn.turn_id, turn.round, answer), affinity, "/v1/compress/response"
         )
+        if isinstance(sent, str) or sent.status_code >= 500:
+            self._gateway_turn_retry_at = self._clock() + _GATEWAY_TURN_RETRY_SECONDS
         if isinstance(sent, str) or sent.status_code != 200:
             verbose_proxy_logger.warning(
                 "Headroom: response half of gateway turn %s round %s failed (%s); the turn is not re-driven",
@@ -1555,6 +1667,7 @@ class HeadroomGuardrail(CustomGuardrail):
         contexts: tuple[HeadroomRequestContext, ...],
         model: str,
         logging_obj: LiteLLMLoggingObj | None,
+        tool_choice: object,
     ) -> AgenticLoopPlan:
         return AgenticLoopPlan(
             run_agentic_loop=True,
@@ -1562,6 +1675,7 @@ class HeadroomGuardrail(CustomGuardrail):
                 model=_agentic_model_name(model, logging_obj),
                 messages=request.messages,
                 tools=None if request.tools is None else [dict(tool) for tool in request.tools],
+                optional_params={} if request.tools is None else _tool_choice_for_tools(tool_choice, request.tools),
                 kwargs={HEADROOM_REQUEST_CONTEXT_KEY: contexts},
             ),
             metadata={"tool_type": "headroom_gateway_redrive"},

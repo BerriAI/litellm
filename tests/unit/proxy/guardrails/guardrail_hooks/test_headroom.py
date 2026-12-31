@@ -5401,3 +5401,116 @@ async def test_a_fourth_fetch_in_one_messages_turn_gets_the_client_an_answer(
     assert answer == ("row 37: NEEDLE-4417", [])
     assert len(upstream.calls) == 5
     assert json.loads(upstream.calls[-1].request.content)["tool_choice"] == "none"
+
+
+@pytest.mark.asyncio
+async def test_a_fetch_at_the_loop_cap_makes_no_extra_call_with_the_redrive_setting_off(
+    openai_upstream: respx.Route, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def tool_call(call_id: str) -> httpx.Response:
+        payload: Final = _openai_tool_call_payload()
+        (call,) = payload["choices"][0]["message"]["tool_calls"]
+        payload["choices"][0]["message"]["tool_calls"] = [{**call, "id": call_id}]
+        return httpx.Response(200, json=payload)
+
+    openai_upstream.mock(side_effect=[tool_call(f"call_{n}") for n in range(3)])
+
+    def headroom(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"original_content": GATEWAY_TOOL_RESULT})
+
+    guardrail: Final = _make_guardrail(async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(headroom)))
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+
+    response: Final = await litellm.acompletion(
+        model="openai/gpt-4o",
+        messages=[_chat_redrive_rows()[0]],
+        tools=[_retrieve_tool_definition()],
+        max_agentic_loops=1,
+        **{HEADROOM_REQUEST_CONTEXT_KEY: _issued_context(CCR_HASH)},
+    )
+
+    assert len(openai_upstream.calls) == 2
+    assert not response.choices[0].message.tool_calls
+
+
+@pytest.mark.asyncio
+async def test_a_fetch_at_the_loop_cap_on_bedrock_converse_sends_no_tool_choice_it_rejects(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bedrock Converse has no tool_choice 'none', and LiteLLM fails the call with a 400 when asked for it."""
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "<AWS_ACCESS_KEY_ID>")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "<AWS_SECRET_ACCESS_KEY>")
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    def converse(*content: dict[str, object], stop_reason: str) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "output": {"message": {"role": "assistant", "content": list(content)}},
+                "stopReason": stop_reason,
+                "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+                "metrics": {"latencyMs": 1},
+            },
+        )
+
+    retrieve_call: Final = {
+        "toolUse": {"toolUseId": f"call_{CCR_HASH}", "name": HEADROOM_RETRIEVE_TOOL_NAME, "input": {"hash": CCR_HASH}}
+    }
+    upstream: Final = respx_mock.post(url__regex=r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/.*/converse").mock(
+        side_effect=[
+            converse(retrieve_call, stop_reason="tool_use"),
+            converse(retrieve_call, stop_reason="tool_use"),
+            converse({"text": "row 37: NEEDLE-4417"}, stop_reason="end_turn"),
+        ]
+    )
+    guardrail, _ = _redriving_headroom(_redrive(_chat_redrive_rows(), [_retrieve_tool_definition()]))
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+
+    response: Final = await litellm.acompletion(
+        model="bedrock/converse/us.anthropic.claude-haiku-5-5",
+        messages=[_chat_redrive_rows()[0]],
+        tools=[_retrieve_tool_definition()],
+        max_agentic_loops=1,
+        **_gateway_turn_context(),
+    )
+
+    assert response.choices[0].message.content == "row 37: NEEDLE-4417"
+    assert len(upstream.calls) == 3
+    assert "toolChoice" not in json.loads(upstream.calls[-1].request.content).get("toolConfig", {})
+
+
+@pytest.mark.asyncio
+async def test_a_hung_headroom_pauses_the_response_half_too(
+    openai_upstream: respx.Route, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    openai_upstream.mock(
+        side_effect=[
+            httpx.Response(200, json=_openai_tool_call_payload()),
+            httpx.Response(200, json=_openai_text_payload("row 37: NEEDLE-4417")),
+        ]
+        * 2
+    )
+    asked: Final[list[str]] = []
+
+    def headroom(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        if request.method == "GET":
+            return httpx.Response(200, json={"original_content": GATEWAY_TOOL_RESULT})
+        raise httpx.ReadTimeout("hung")
+
+    clock: Final = _Clock()
+    guardrail: Final = _make_guardrail(
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(headroom)),
+        gateway_turn=True,
+        gateway_turn_redrive=True,
+        compression_mode="ccr",
+        clock=clock,
+    )
+
+    for _ in range(2):
+        response = await _ask_chat(guardrail, monkeypatch)
+        assert response.choices[0].message.content == "row 37: NEEDLE-4417"
+
+    assert asked.count("/v1/compress/response") == 1
