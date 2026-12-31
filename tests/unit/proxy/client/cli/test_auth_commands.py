@@ -18,7 +18,7 @@ import pytest
 import requests
 import responses
 import time_machine
-from click.testing import CliRunner
+from click.testing import CliRunner, Result
 from responses import matchers
 
 from litellm.litellm_core_utils.cli_keyring import (
@@ -30,10 +30,12 @@ from litellm.litellm_core_utils.cli_keyring import (
     SecretStored,
 )
 from litellm.litellm_core_utils.cli_token_utils import (
+    CLI_TOKEN_FRESHNESS_BUFFER_SECONDS,
     CliTokenRecord,
     CredentialNotRecorded,
     CredentialNotSaved,
     cli_token_lock,
+    load_cli_token,
     save_cli_token,
 )
 from litellm.proxy.client.cli import cli
@@ -944,6 +946,107 @@ class TestCLIKeyRegenerationFlow:
 
             mock_show_commands.assert_called_once()
 
+    @pytest.mark.parametrize(
+        ("args", "env", "polled_team", "prompted"),
+        [
+            (["--team", "team-beta"], {}, "team-beta", False),
+            (["--team", "Alpha Team"], {}, "team-alpha", False),
+            (["--team", "team-alpha"], {}, "team-alpha", False),
+            ([], {"LITELLM_PROXY_TEAM": "Alpha Team"}, "team-alpha", False),
+            (["--team", "team-beta"], {"LITELLM_PROXY_TEAM": "Alpha Team"}, "team-beta", False),
+            (["--team", "Shared"], {}, "team-gamma", True),
+            (["--team", "alpha team"], {}, "team-gamma", True),
+            (["--team", "team-not-mine"], {}, "team-gamma", True),
+            ([], {}, "team-gamma", True),
+        ],
+    )
+    def test_login_skips_the_team_prompt_only_when_the_requested_team_names_one_of_the_users_teams(
+        self, secret_vault_factory, args, env, polled_team, prompted
+    ):
+        team_pick = Mock(status_code=200)
+        team_pick.json.return_value = {
+            "status": "ready",
+            "requires_team_selection": True,
+            "user_id": "test-user-456",
+            "team_details": [
+                {"team_id": "team-delta", "team_alias": "team-alpha"},
+                {"team_id": "team-alpha", "team_alias": "Alpha Team"},
+                {"team_id": "team-beta", "team_alias": "Shared"},
+                {"team_id": "team-gamma", "team_alias": "Shared"},
+            ],
+        }
+        issued = Mock(status_code=200)
+        issued.json.return_value = {"status": "ready", "key": "sk-jwt", "user_id": "test-user-456"}
+        with (
+            patch("webbrowser.open"),
+            patch("requests.post", return_value=_mock_cli_sso_start_response(login_id="cli-session-uuid-456")),
+            patch("requests.get", side_effect=[team_pick, issued]) as mock_get,
+            patch("click.prompt", return_value="4") as prompt,
+        ):
+            result = self.runner.invoke(
+                login,
+                args,
+                obj={"base_url": "https://test.example.com", "secret_vault": secret_vault_factory()},
+                env=env,
+            )
+
+        assert "Login successful!" in result.output, result.output
+        assert mock_get.call_args_list[1].args[0].endswith(f"?team_id={polled_team}"), result.output
+        assert prompt.call_count == (1 if prompted else 0)
+        requested = "--team" in args or bool(env)
+        assert ("was not found among your teams" in result.output) is (prompted and requested), result.output
+
+    @pytest.mark.parametrize(
+        ("requested_team", "exit_code", "polls", "expected"),
+        [
+            ("Shared", 0, 2, "Generating JWT for team: team-beta"),
+            (
+                "team-not-mine",
+                1,
+                1,
+                "Team 'team-not-mine' was not found among your teams, pick one below.",
+            ),
+        ],
+    )
+    def test_headless_login_signs_in_to_the_requested_team_or_fails_without_a_key_when_it_is_not_one_of_yours(
+        self, secret_vault_factory, requested_team, exit_code, polls, expected
+    ):
+        team_pick = Mock(status_code=200)
+        team_pick.json.return_value = {
+            "status": "ready",
+            "requires_team_selection": True,
+            "user_id": "test-user-456",
+            "team_details": [
+                {"team_id": "team-alpha", "team_alias": "Alpha Team"},
+                {"team_id": "team-beta", "team_alias": "Shared"},
+            ],
+        }
+        issued = Mock(status_code=200)
+        issued.json.return_value = {"status": "ready", "key": "sk-jwt", "user_id": "test-user-456"}
+        with (
+            patch("webbrowser.open"),
+            patch("requests.post", return_value=_mock_cli_sso_start_response(login_id="cli-session-uuid-456")),
+            patch("requests.get", side_effect=[team_pick, issued]) as mock_get,
+            patch("litellm.proxy.client.cli.commands.auth.save_cli_token") as mock_save,
+        ):
+            result = self.runner.invoke(
+                login,
+                [],
+                obj={"base_url": "https://test.example.com", "secret_vault": secret_vault_factory()},
+                env={"LITELLM_PROXY_TEAM": requested_team},
+                input="",
+            )
+
+        assert result.exit_code == exit_code, result.output
+        assert expected in result.output, result.output
+        assert mock_get.call_count == polls
+        if exit_code:
+            assert "No team was picked because the team prompt was cancelled or got no input" in result.output
+            mock_save.assert_not_called()
+        else:
+            assert mock_get.call_args_list[1].args[0].endswith("?team_id=team-beta"), result.output
+            mock_save.assert_called_once()
+
     def test_login_skip_at_the_team_prompt_signs_in_with_the_first_team(self):
         team_selection = Mock(status_code=200)
         team_selection.json.return_value = {
@@ -1362,6 +1465,7 @@ class TestFileFallbackStorage:
 
 
 RELOGIN_CLOCK: Final = 1_800_000_000.0
+RENEWAL_CLOCK: Final = 1_800_000_000.0
 
 
 class TestKeychainBackedCommands:
@@ -1990,9 +2094,9 @@ class _FakeSession:
 
     instances = []
 
-    def __init__(self):
+    def __init__(self, response: _FakeHttpResponse | None = None):
         self.posts = []
-        self.response = _FakeHttpResponse(200, {})
+        self.response = response or _FakeHttpResponse(200, {})
         _FakeSession.instances.append(self)
 
     def post(self, url, *, data=None, json=None, timeout, allow_redirects):
@@ -2172,6 +2276,86 @@ class TestPkceLoginCommand:
 
         assert ("Login successful!" in result.output) is uses_pkce
         assert ("Authentication failed: classic sso flow" in result.output) is (not uses_pkce)
+
+    @pytest.mark.parametrize(
+        ("saved", "args", "env", "uses_pkce"),
+        [
+            (None, [], "true", True),
+            ("false", [], "true", True),
+            ("true", [], "false", False),
+            (None, ["--no-pkce"], "true", False),
+            (None, ["--pkce"], "false", True),
+        ],
+    )
+    def test_login_pkce_env_var_sits_between_the_flag_and_the_saved_setting(
+        self, secret_vault_factory, login_edges, saved, args, env, uses_pkce
+    ):
+        from litellm.proxy.client.cli.commands.config import save_config
+
+        if saved is not None:
+            save_config({"pkce": saved})
+        result = self.runner.invoke(
+            login,
+            args,
+            obj={"base_url": PKCE_BASE_URL, "secret_vault": secret_vault_factory()},
+            env={"LITELLM_PROXY_LOGIN_PKCE": env},
+        )
+
+        assert [flow for flow, _ in login_edges.login_reached] == ["pkce" if uses_pkce else "classic"], result.output
+
+    @pytest.mark.parametrize(
+        ("args", "env", "team"),
+        [
+            (["--pkce", "--team", "Team A"], {}, "Team A"),
+            (["--pkce"], {"LITELLM_PROXY_TEAM": "team-b"}, "team-b"),
+            (["--pkce", "--team", "Team A"], {"LITELLM_PROXY_TEAM": "team-b"}, "Team A"),
+            (["--pkce"], {}, None),
+        ],
+    )
+    def test_pkce_login_names_the_requested_team_in_the_authorize_url_it_opens(
+        self, secret_vault_factory, login_edges, args, env, team
+    ):
+        result = self.runner.invoke(
+            login, args, obj={"base_url": PKCE_BASE_URL, "secret_vault": secret_vault_factory()}, env=env
+        )
+
+        assert login_edges.login_reached == [("pkce", team)], result.output
+        before_browser: Final = result.output.partition("Opening browser to:")[0]
+        assert (f"Requested team '{team}'. The consent page preselects it only when" in before_browser) is bool(team)
+        assert ("Requested team" in result.output) is bool(team)
+
+    @pytest.mark.parametrize(("args", "line"), [(["--pkce", "--team", "Team B"], True), (["--pkce"], False)])
+    def test_pkce_login_with_a_requested_team_names_the_team_the_stored_login_is_for(self, args, line):
+        with (
+            patch("litellm.proxy.client.cli.commands.auth.run_pkce_login", return_value=_pkce_credential()) as run,
+            patch("litellm.proxy.client.cli.commands.auth.save_token", return_value=SecretStored()) as save,
+            patch("litellm.proxy.client.cli.interface.show_commands"),
+        ):
+            result = self.runner.invoke(login, args, obj={"base_url": PKCE_BASE_URL})
+
+        assert result.exit_code == 0, result.output
+        assert run.call_args.kwargs["team"] == ("Team B" if line else None)
+        assert save.call_args.args[0]["team_id"] == "team-b"
+        assert ("Requested team 'Team B'. This login is for team ID 'team-b'." in result.output) is line
+
+    def test_login_names_the_pkce_env_var_when_its_value_is_not_a_boolean(self, secret_vault_factory, login_edges):
+        result = self.runner.invoke(
+            login,
+            [],
+            obj={"base_url": PKCE_BASE_URL, "secret_vault": secret_vault_factory()},
+            env={"LITELLM_PROXY_LOGIN_PKCE": "maybe"},
+        )
+
+        assert result.exit_code != 0
+        assert "LITELLM_PROXY_LOGIN_PKCE" in result.output
+        assert "'maybe' is not a valid boolean" in result.output
+        assert login_edges.login_reached == []
+
+    def test_login_help_names_both_login_env_vars(self):
+        result = self.runner.invoke(login, ["--help"])
+
+        assert "LITELLM_PROXY_LOGIN_PKCE" in " ".join(result.output.split())
+        assert "LITELLM_PROXY_TEAM" in " ".join(result.output.split())
 
     def test_pkce_login_saves_the_refreshable_record_and_skips_the_sso_poll(self):
         with (
@@ -2775,6 +2959,129 @@ class TestPkcePrintToken:
         saved = save.call_args.args[0]
         assert saved["key"] == "sk-cli-rotated"
         assert saved["refresh_token"] == "llm_srefresh_rotated"
+
+    def _renew_read_only_then_writable(
+        self,
+        token_dir: Path,
+        vault: FakeSecretVault,
+        through_the_cli_group: bool = False,
+        read_only_mode: int = 0o500,
+    ) -> tuple[Result, Result]:
+        renewing_session: Final = functools.partial(_FakeSession, _FakeHttpResponse(200, PKCE_TOKEN_RESPONSE))
+
+        def run_print_token() -> Result:
+            if through_the_cli_group:
+                return self.runner.invoke(
+                    cli, ["--base-url", PKCE_BASE_URL, "auth", "print-token"], obj={"secret_vault": vault}
+                )
+            return self.runner.invoke(print_token, obj={"secret_vault": vault})
+
+        with patch("litellm.proxy.client.cli.commands.auth.requests.Session", renewing_session):
+            token_dir.chmod(read_only_mode)
+            try:
+                while_read_only: Final = run_print_token()
+                assert stat.S_IMODE(token_dir.stat().st_mode) == read_only_mode
+            finally:
+                token_dir.chmod(0o700)
+            once_writable: Final = run_print_token()
+        return while_read_only, once_writable
+
+    def _assert_renewed_with_the_unspent_refresh_token(
+        self, once_writable: Result, token_dir: Path, vault: FakeSecretVault
+    ) -> None:
+        assert once_writable.exit_code == 0, once_writable.output
+        assert once_writable.stdout == "sk-cli-rotated\n"
+        posts: Final = itertools.chain.from_iterable(session.posts for session in _FakeSession.instances)
+        assert [post["refresh_token"] for _, post in posts] == ["llm_srefresh_old"]
+        stored: Final = load_cli_token(vault=vault)
+        assert stored is not None
+        assert stored.refresh_token == "llm_srefresh_rotated"
+        assert sorted(path.name for path in token_dir.iterdir()) == ["token.json"]
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+    @pytest.mark.parametrize("read_only_mode", [0o500, 0o555], ids=["owner-only", "group-readable"])
+    @time_machine.travel(RENEWAL_CLOCK, tick=False)
+    def test_print_token_keeps_the_refresh_token_while_the_token_directory_is_read_only(
+        self, isolated_home: Path, secret_vault_factory: type[FakeSecretVault], read_only_mode: int
+    ) -> None:
+        vault: Final = secret_vault_factory()
+        due_for_renewal: Final = _pkce_record(expires_at=RENEWAL_CLOCK + CLI_TOKEN_FRESHNESS_BUFFER_SECONDS / 2)
+        save_cli_token(CliTokenRecord(**due_for_renewal), vault=vault)
+        token_dir: Final = isolated_home / ".litellm"
+
+        while_read_only, once_writable = self._renew_read_only_then_writable(
+            token_dir, vault, read_only_mode=read_only_mode
+        )
+
+        assert while_read_only.exit_code == 0, while_read_only.output
+        assert while_read_only.stdout == "sk-cli-old\n"
+        assert f"{token_dir} refused a write" in while_read_only.stderr
+        self._assert_renewed_with_the_unspent_refresh_token(once_writable, token_dir, vault)
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+    @pytest.mark.parametrize("through_the_cli_group", [False, True], ids=["print-token", "lite-auth-print-token"])
+    @time_machine.travel(RENEWAL_CLOCK, tick=False)
+    def test_print_token_after_expiry_in_a_read_only_token_directory_asks_for_a_writable_folder_not_a_new_sign_in(
+        self, isolated_home: Path, secret_vault_factory: type[FakeSecretVault], through_the_cli_group: bool
+    ) -> None:
+        vault: Final = secret_vault_factory()
+        save_cli_token(CliTokenRecord(**_pkce_record(expires_at=RENEWAL_CLOCK - 1)), vault=vault)
+        token_dir: Final = isolated_home / ".litellm"
+
+        while_read_only, once_writable = self._renew_read_only_then_writable(token_dir, vault, through_the_cli_group)
+
+        assert while_read_only.exit_code == 1
+        assert while_read_only.stdout == ""
+        assert f"Key expired and was not renewed, because {token_dir} refused a write" in while_read_only.stderr
+        assert "Fix that and run this command again" in while_read_only.stderr
+        assert "Run 'lite" not in while_read_only.stderr
+        self._assert_renewed_with_the_unspent_refresh_token(once_writable, token_dir, vault)
+
+    @time_machine.travel(RENEWAL_CLOCK, tick=False)
+    def test_print_token_leaves_the_token_directory_mode_alone_when_the_proxy_refuses_the_refresh(
+        self, isolated_home: Path, secret_vault_factory: type[FakeSecretVault]
+    ) -> None:
+        vault: Final = secret_vault_factory()
+        due_for_renewal: Final = _pkce_record(expires_at=RENEWAL_CLOCK + CLI_TOKEN_FRESHNESS_BUFFER_SECONDS / 2)
+        save_cli_token(CliTokenRecord(**due_for_renewal), vault=vault)
+        token_dir: Final = isolated_home / ".litellm"
+        token_dir.chmod(0o755)
+        refusing_session: Final = functools.partial(
+            _FakeSession, _FakeHttpResponse(400, {"error": "invalid_grant", "error_description": "revoked"})
+        )
+
+        with patch("litellm.proxy.client.cli.commands.auth.requests.Session", refusing_session):
+            result: Final = self.runner.invoke(print_token, obj={"secret_vault": vault})
+
+        assert result.exit_code == 0, result.output
+        assert result.stdout == "sk-cli-old\n"
+        assert "Could not renew the key: token request failed with 400: revoked" in result.stderr
+        assert stat.S_IMODE(token_dir.stat().st_mode) == 0o755
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+    @time_machine.travel(RENEWAL_CLOCK, tick=False)
+    def test_commands_and_key_providers_keep_working_after_expiry_in_a_read_only_token_directory(
+        self, isolated_home: Path, secret_vault_factory: type[FakeSecretVault]
+    ) -> None:
+        vault: Final = secret_vault_factory()
+        save_cli_token(CliTokenRecord(**_pkce_record(expires_at=RENEWAL_CLOCK - 1)), vault=vault)
+        token_dir: Final = isolated_home / ".litellm"
+        provider: Final = stored_pkce_key_provider(PKCE_BASE_URL, "sk-cli-old", vault)
+        assert provider is not None
+
+        with patch("litellm.proxy.client.cli.commands.auth.requests.Session", _FakeSession):
+            token_dir.chmod(0o500)
+            try:
+                whoami_result: Final = self.runner.invoke(
+                    cli, ["--base-url", PKCE_BASE_URL, "whoami"], obj={"secret_vault": vault}
+                )
+                provided_key: Final = provider()
+            finally:
+                token_dir.chmod(0o700)
+
+        assert whoami_result.exit_code == 0, whoami_result.output
+        assert provided_key is None
+        assert [session.posts for session in _FakeSession.instances] == [[] for _ in _FakeSession.instances]
 
     def test_print_token_prints_a_fresh_pkce_key_without_a_request(self):
         with (

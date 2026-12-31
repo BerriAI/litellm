@@ -177,18 +177,6 @@ class GitLabTemplateManager:
 
     _load_prompt_from_gitlab = load_prompt_from_gitlab
 
-    def load_all_prompts(self, *, recursive: bool = True) -> list[str]:
-        """
-        Eagerly load all .prompt files from prompts_path. Returns loaded IDs.
-        """
-        files: Final = self.list_templates(recursive=recursive)
-        loaded: Final[list[str]] = []
-        for pid in files:
-            if pid not in self.prompts:
-                self.load_prompt_from_gitlab(pid)
-            loaded.append(pid)
-        return loaded
-
     # ---------- parsing & rendering ----------
 
     def _parse_prompt_file(self, content: str, prompt_id: str) -> GitLabPromptTemplate:
@@ -408,7 +396,7 @@ class GitLabPromptManager(CustomPromptManagement):
                 "frequency_penalty",
                 "presence_penalty",
             ]:
-                if param in prompt_metadata:
+                if prompt_metadata.get(param) is not None:
                     litellm_params[param] = prompt_metadata[param]
 
             return final_messages, litellm_params
@@ -542,7 +530,7 @@ class GitLabPromptManager(CustomPromptManagement):
                 "frequency_penalty",
                 "presence_penalty",
             ]:
-                if param in prompt_metadata:
+                if prompt_metadata.get(param) is not None:
                     optional_params[param] = prompt_metadata[param]
 
             return PromptManagementClient(

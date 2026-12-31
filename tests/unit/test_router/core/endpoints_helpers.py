@@ -2,7 +2,7 @@
 Helpers for the endpoint characterization tests (``test_endpoints_characterization*.py``).
 
 ``EndpointHost`` is a ``ScriptedHost`` that also scripts the host ops ``ScriptedHost`` leaves to
-litellm (assistants, skills, realtime, fine-tuning, batches, ...), so every ``host.invoke`` the core
+litellm (skills, realtime, fine-tuning, batches, ...), so every ``host.invoke`` the core
 makes is answered and recorded.
 
 Some endpoints do not go through ``host.invoke``: the Python core binds litellm's own functions for
@@ -24,14 +24,6 @@ from tests.unit.test_router.core.scripted_host import INFERENCE_OPS, ScriptedHos
 EXTRA_HOST_OPS: Final = frozenset(
     {
         "aadapter_completion",
-        "acreate_assistants",
-        "adelete_assistant",
-        "aget_assistants",
-        "acreate_thread",
-        "aget_thread",
-        "a_add_message",
-        "aget_messages",
-        "arun_thread",
         "acompact_responses",
         "_arealtime",
         "acreate_realtime_client_secret",

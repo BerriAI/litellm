@@ -8,10 +8,12 @@ import copy
 import json
 import logging
 import pickle
+from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from itertools import chain
 from typing import Final, Literal
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from prometheus_client import REGISTRY
@@ -2495,10 +2497,150 @@ class _AnthropicMaskingLegacyGuardrail(_LegacyHookGuardrail):
         for block in response["content"]:
             if block["type"] == "text" and isinstance(text := block.get("text"), str):
                 block["text"] = text.replace("hello", "[MASKED]")
-            if block["type"] == "tool_use" and isinstance(tool_input := block.get("input"), dict):
+            if block["type"] in ("tool_use", "mcp_tool_use") and isinstance(tool_input := block.get("input"), dict):
                 block["input"] = {key: "[MASKED]" for key in tool_input}
             if block["type"] == "web_search_tool_result" and isinstance(results := block.get("content"), list):
                 block["content"] = [{**result, "title": "[MASKED]"} for result in results]
+            if block["type"] == "mcp_tool_result" and isinstance(result_text := block.get("content"), str):
+                block["content"] = result_text.replace("hello", "[MASKED]")
+
+
+def _mcp_tool_use_events(tool_input_in_deltas: bool, tool_use_id: str) -> tuple[dict[str, object], ...]:
+    start: Final = {
+        "type": "content_block_start",
+        "index": 1,
+        "content_block": {
+            "type": "mcp_tool_use",
+            "id": tool_use_id,
+            "name": "get_ticket",
+            "server_name": "tracker",
+            "input": {} if tool_input_in_deltas else {"id": "hello-1"},
+        },
+    }
+    deltas: Final = tuple(
+        {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": part}}
+        for part in ('{"id": ', '"hello-1"}')
+    )
+    return (start, *deltas) if tool_input_in_deltas else (start,)
+
+
+def _anthropic_mcp_stream(tool_input_in_deltas: bool = False, tool_use_id: str = "mcptoolu_1") -> list[bytes]:
+    return _anthropic_sse(
+        (
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "m",
+                    "content": [],
+                    "stop_reason": None,
+                    "usage": {"input_tokens": 1, "output_tokens": 0},
+                },
+            },
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hello, checking"}},
+            {"type": "content_block_stop", "index": 0},
+            *_mcp_tool_use_events(tool_input_in_deltas, tool_use_id),
+            {"type": "content_block_stop", "index": 1},
+            {
+                "type": "content_block_start",
+                "index": 2,
+                "content_block": {
+                    "type": "mcp_tool_result",
+                    "tool_use_id": tool_use_id,
+                    "is_error": False,
+                    "content": "owner is hello",
+                },
+            },
+            {"type": "content_block_stop", "index": 2},
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}},
+            {"type": "message_stop"},
+        )
+    )
+
+
+def _streamed_block_start(chunks: Sequence[bytes], index: int) -> object:
+    return next(
+        event["content_block"]
+        for event in _streamed_events(chunks)
+        if event["type"] == "content_block_start" and event.get("index") == index
+    )
+
+
+@pytest.mark.asyncio
+async def test_streaming_step_delivers_a_legacy_hook_mask_of_streamed_gateway_mcp_blocks(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    chunks: Final = _anthropic_mcp_stream(tool_use_id="litellm_mcp_1_toolu_1")
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        result: Final = await _run_legacy_streaming_step(
+            monkeypatch, _AnthropicMaskingLegacyGuardrail(), chunks, translation=AnthropicMessagesHandler()
+        )
+
+    assert [step.outcome for step in result.step_results] == ["pass"]
+    assert _streamed_block_deltas(chunks, 0, "text") == "[MASKED], checking"
+    assert _streamed_block_start(chunks, 1) == {
+        "type": "mcp_tool_use",
+        "id": "litellm_mcp_1_toolu_1",
+        "name": "get_ticket",
+        "server_name": "tracker",
+        "input": {"id": "[MASKED]"},
+    }
+    assert _streamed_block_start(chunks, 2) == {
+        "type": "mcp_tool_result",
+        "tool_use_id": "litellm_mcp_1_toolu_1",
+        "is_error": False,
+        "content": "owner is [MASKED]",
+    }
+    assert "hello" not in b"".join(chunks).decode()
+    assert not any("discarded" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_streaming_step_delivers_a_legacy_hook_mask_of_an_mcp_tool_input_sent_in_deltas(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chunks: Final = _anthropic_mcp_stream(tool_input_in_deltas=True)
+
+    result: Final = await _run_legacy_streaming_step(
+        monkeypatch, _AnthropicMaskingLegacyGuardrail(), chunks, translation=AnthropicMessagesHandler()
+    )
+
+    assert [step.outcome for step in result.step_results] == ["pass"]
+    assert json.loads(_streamed_block_deltas(chunks, 1, "partial_json")) == {"id": "[MASKED]"}
+    assert _streamed_block_deltas(chunks, 0, "text") == "[MASKED], checking"
+
+
+class _LastBlockMaskingLegacyGuardrail(_LegacyHookGuardrail):
+    async def async_post_call_success_hook(
+        self, data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, response: _AnthropicHookResponse
+    ) -> None:
+        last_block: Final = response["content"][-1]
+        if isinstance(text := last_block.get("text"), str):
+            last_block["text"] = text.replace("hello", "[MASKED]")
+
+
+@pytest.mark.asyncio
+async def test_streaming_step_hands_a_last_block_legacy_hook_the_reply_of_an_mcp_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chunks: Final = _anthropic_mcp_stream()
+
+    result: Final = await _run_legacy_streaming_step(
+        monkeypatch, _LastBlockMaskingLegacyGuardrail(), chunks, translation=AnthropicMessagesHandler()
+    )
+
+    assert [step.outcome for step in result.step_results] == ["pass"]
+    assert _streamed_block_deltas(chunks, 0, "text") == "[MASKED], checking"
+    assert _streamed_block_start(chunks, 2) == {
+        "type": "mcp_tool_result",
+        "tool_use_id": "mcptoolu_1",
+        "is_error": False,
+        "content": "owner is hello",
+    }
 
 
 @pytest.mark.parametrize(
@@ -2693,3 +2835,126 @@ async def test_pipeline_test_run_is_not_counted_in_the_guardrail_prometheus_metr
     assert result["terminal_action"] == "block"
     assert _guardrail_samples("litellm_guardrail_requests_total") == {}
     assert _guardrail_samples("litellm_guardrail_latency_seconds_count") == {}
+
+
+TEAM_A = "team-a"
+TEAM_B = "team-b"
+
+
+def _team_scoped_callback(monkeypatch):
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    handler = InMemoryGuardrailHandler()
+    handler.initialize_guardrail(
+        guardrail={
+            "guardrail_id": "id-team-guard",
+            "guardrail_name": "team-guard",
+            "litellm_params": {
+                "guardrail": "generic_guardrail_api",
+                "mode": ["pre_call", "post_call"],
+                "api_base": "https://callback.example.com",
+                "default_on": True,
+            },
+            "guardrail_info": {},
+            "team_id": TEAM_A,
+        },
+        source="db",
+    )
+    callback = handler.guardrail_id_to_custom_guardrail["id-team-guard"]
+    reply = MagicMock()
+    reply.json.return_value = {"action": "NONE"}
+    reply.raise_for_status.return_value = None
+    post = AsyncMock(return_value=reply)
+    callback.async_handler = SimpleNamespace(post=post)
+    return post
+
+
+class _CheckedBodyTranslation:
+    delivers_ended_stream_rewrites = False
+
+    async def process_output_streaming_response(
+        self, responses_so_far, guardrail_to_apply, litellm_logging_obj=None, user_api_key_dict=None, request_data=None
+    ):
+        await guardrail_to_apply.apply_guardrail(
+            inputs={"texts": ["CHECKED_BODY"]},
+            request_data=request_data or {},
+            input_type="response",
+            logging_obj=litellm_logging_obj,
+        )
+        return responses_so_far
+
+
+def _team_request(team: str) -> dict:
+    return {
+        "model": "model-a",
+        "messages": [{"role": "user", "content": "hello"}],
+        "metadata": {"user_api_key_team_id": team},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team,expected_calls", [(TEAM_A, 1), (TEAM_B, 0)], ids=["owning_team", "other_team"])
+async def test_buffered_stream_step_runs_a_team_guardrail_only_for_its_own_team(monkeypatch, team, expected_calls):
+    post = _team_scoped_callback(monkeypatch)
+
+    await PipelineExecutor.execute_steps(
+        steps=[PipelineStep(guardrail="team-guard", on_pass="allow", on_fail="block", on_error="next")],
+        mode="post_call",
+        data=_team_request(team),
+        user_api_key_dict=MagicMock(),
+        call_type="completion",
+        policy_name="p",
+        streaming_chunks=[object()],
+        endpoint_translation=_CheckedBodyTranslation(),
+    )
+
+    assert post.await_count == expected_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team,expected_calls", [(TEAM_A, 1), (TEAM_B, 0)], ids=["owning_team", "other_team"])
+async def test_chat_stream_step_sends_the_reply_only_for_the_owning_team(monkeypatch, team, expected_calls):
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+    from litellm.types.utils import ModelResponseStream
+
+    post = _team_scoped_callback(monkeypatch)
+    chunks = [
+        ModelResponseStream(choices=[{"index": 0, "delta": {"content": "CHECKED_BODY"}, "finish_reason": None}]),
+        ModelResponseStream(choices=[{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+    ]
+
+    await PipelineExecutor.execute_steps(
+        steps=[PipelineStep(guardrail="team-guard", on_pass="allow", on_fail="block", on_error="next")],
+        mode="post_call",
+        data=_team_request(team),
+        user_api_key_dict=UserAPIKeyAuth(),
+        call_type="acompletion",
+        policy_name="p",
+        streaming_chunks=chunks,
+        endpoint_translation=OpenAIChatCompletionsHandler(),
+    )
+
+    sent = [str(call.kwargs.get("json")) for call in post.await_args_list]
+    assert (post.await_count, any("CHECKED_BODY" in body for body in sent)) == (expected_calls, expected_calls == 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team,expected_calls", [(TEAM_A, 1), (TEAM_B, 0)], ids=["owning_team", "other_team"])
+async def test_the_pipeline_preview_runs_a_team_guardrail_for_its_own_team(monkeypatch, team, expected_calls):
+    from litellm.proxy.policy_engine import policy_endpoints
+
+    post = _team_scoped_callback(monkeypatch)
+
+    await policy_endpoints.test_pipeline(
+        request=policy_endpoints.PipelineTestRequest(
+            pipeline={
+                "mode": "pre_call",
+                "steps": [{"guardrail": "team-guard", "on_pass": "allow", "on_fail": "block"}],
+            },
+            test_messages=[{"role": "user", "content": "hello"}],
+        ),
+        user_api_key_dict=UserAPIKeyAuth(team_id=team),
+    )
+
+    assert post.await_count == expected_calls

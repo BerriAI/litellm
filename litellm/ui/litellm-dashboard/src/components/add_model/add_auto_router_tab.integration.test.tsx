@@ -603,7 +603,7 @@ describe("AddAutoRouterTab", () => {
   it("shows Jev essentials before tiers and saves tuning from its own disclosure", async () => {
     mockFetchAvailableModels.mockResolvedValue([
       ...ALL_FAMILY_MODELS,
-      { model_group: "my-decision", mode: "evaluation" },
+      { model_group: "my-decision", mode: "decisions" },
     ]);
     renderAdvanced(<Harness />);
     await waitForAutomaticTiers();
@@ -637,7 +637,7 @@ describe("AddAutoRouterTab", () => {
   });
 
   it.each([
-    { mode: "evaluation" },
+    { mode: "decisions" },
     { mode: "chat", supported_endpoints: ["/v1/decisions"] },
     { supported_endpoints: ["/v1/systemone"] },
   ])("selects and saves an onboarded alias using decision catalog metadata %j", async (metadata) => {
@@ -646,7 +646,7 @@ describe("AddAutoRouterTab", () => {
     vi.mocked(modelCostMap).mockResolvedValue({
       [underlyingModel]: { litellm_provider: "mixed-provider", ...metadata },
       "mixed-provider/chat-model": { litellm_provider: "mixed-provider", mode: "chat" },
-      "catalog-only/decision-model": { litellm_provider: "catalog-only", mode: "evaluation" },
+      "catalog-only/decision-model": { litellm_provider: "catalog-only", mode: "decisions" },
     });
     mockFetchAvailableModels.mockResolvedValue([
       ...ALL_FAMILY_MODELS,
@@ -789,7 +789,7 @@ describe("AddAutoRouterTab", () => {
     });
     mockFetchAvailableModels.mockResolvedValue([
       ...ALL_FAMILY_MODELS,
-      { model_group: "my-decision", mode: "evaluation" },
+      { model_group: "my-decision", mode: "decisions" },
     ]);
     renderAdvanced(<Harness />);
     await waitForAutomaticTiers();
@@ -837,7 +837,7 @@ describe("AddAutoRouterTab", () => {
     const user = userEvent.setup();
     mockFetchAvailableModels.mockResolvedValue([
       ...ALL_FAMILY_MODELS,
-      { model_group: "my-decision", mode: "evaluation" },
+      { model_group: "my-decision", mode: "decisions" },
     ]);
     renderAdvanced(<Harness />);
     await waitForAutomaticTiers();
@@ -2624,7 +2624,7 @@ describe("preset catalog fetch states", () => {
     vi.mocked(handleAddAutoRouterSubmit).mockReset();
     mockFetchAvailableModels.mockResolvedValue([
       ...ALL_FAMILY_MODELS,
-      { model_group: "my-decision", mode: "evaluation" },
+      { model_group: "my-decision", mode: "decisions" },
     ]);
     vi.mocked(useAutoRouterPresets).mockReturnValue({
       ...LOADED_PRESETS_QUERY,

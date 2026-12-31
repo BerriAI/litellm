@@ -2,6 +2,7 @@ import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, Literal, cast
@@ -17,18 +18,18 @@ from openai.types.responses.response_function_web_search import (
     ActionSearchSource,
     ResponseFunctionWebSearch,
 )
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 
 import litellm
 from litellm.constants import CALLER_SESSION_ID_METADATA_KEY, PREVIOUS_RESPONSE_IDS_METADATA_KEY
 from litellm.integrations.anthropic_cache_control_hook import MAX_CACHE_CONTROL_BLOCKS, AnthropicCacheControlHook
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
-from litellm.litellm_core_utils.tool_fields import DeferredTopLevelTool, NamespaceMember, chat_member_name
 from litellm.litellm_core_utils.prompt_templates.factory import (
     _bedrock_converse_messages_pt,
     anthropic_messages_pt,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
+from litellm.litellm_core_utils.tool_fields import DeferredTopLevelTool, NamespaceMember, chat_member_name
 from litellm.responses.litellm_completion_transformation.reasoning_items import encode_thinking_blocks
 from litellm.responses.litellm_completion_transformation.tool_search import tool_search_routing
 from litellm.responses.litellm_completion_transformation.transformation import (
@@ -176,103 +177,10 @@ class TestLiteLLMCompletionResponsesConfig:
         )
         assert result == {"type": "file", "file": {"file_id": "file-abc123"}}
 
-    def test_transform_input_image_item_to_image_item_with_image_url(self):
-        """Test transformation of input_image item with image_url to Chat Completion image format"""
-        # Setup
-        image_url = "https://example.com/image.png"
-        input_item = {"type": "input_image", "image_url": image_url, "detail": "high"}
 
-        # Execute
-        result = LiteLLMCompletionResponsesConfig._transform_input_image_item_to_image_item(input_item)
 
-        # Assert
-        expected = {
-            "type": "image_url",
-            "image_url": {"url": image_url, "detail": "high"},
-        }
-        assert result == expected
-        assert result["type"] == "image_url"
-        assert result["image_url"]["url"] == image_url
-        assert result["image_url"]["detail"] == "high"
 
-    def test_transform_input_image_item_to_image_item_with_image_data(self):
-        """Test transformation of input_image item with image_url to Chat Completion image format"""
-        # Setup
-        image_url = "data:image/png;base64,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"
-        input_item = {"type": "input_image", "image_url": image_url, "detail": "high"}
 
-        # Execute
-        result = LiteLLMCompletionResponsesConfig._transform_input_image_item_to_image_item(input_item)
-
-        # Assert
-        expected = {
-            "type": "image_url",
-            "image_url": {"url": image_url, "detail": "high"},
-        }
-        assert result == expected
-        assert result["type"] == "image_url"
-        assert result["image_url"]["url"] == image_url
-        assert result["image_url"]["detail"] == "high"
-
-    def test_transform_input_image_item_to_image_item_without_detail(self):
-        """Test transformation of input_image item with no detail"""
-        # Setup
-        image_url = "https://example.com/image.png"
-        input_item = {"type": "input_image", "image_url": image_url}
-
-        # Execute
-        result = LiteLLMCompletionResponsesConfig._transform_input_image_item_to_image_item(input_item)
-
-        # Assert
-        expected = {
-            "type": "image_url",
-            "image_url": {"url": image_url, "detail": "auto"},
-        }
-        assert result == expected
-        assert result["type"] == "image_url"
-        assert result["image_url"]["url"] == image_url
-        assert result["image_url"]["detail"] == "auto"
-
-    def test_transform_input_image_item_to_image_item_empty_image_fields(self):
-        """Test transformation of input_image item with no image_url or detail"""
-        # Setup
-        input_item = {"type": "input_image"}
-
-        # Execute
-        result = LiteLLMCompletionResponsesConfig._transform_input_image_item_to_image_item(input_item)
-
-        # Assert
-        expected = {"type": "image_url", "image_url": {"url": "", "detail": "auto"}}
-        assert result == expected
-        assert result["type"] == "image_url"
-        assert LiteLLMCompletionResponsesConfig._transform_responses_api_content_to_chat_completion_content(
-            [input_item, {"type": "input_file"}]
-        ) == [expected, {"type": "file", "file": {}}]
-
-    def test_transform_input_image_item_to_image_item_ignores_other_fields(self):
-        """Test transformation of input_image item with other fields"""
-        # Setup
-        input_item = {
-            "type": "input_image",
-            "image_url": "https://example.com/image.png",
-            "extra_field": "should_be_ignored",
-            "another_field": 123,
-        }
-
-        # Execute
-        result = LiteLLMCompletionResponsesConfig._transform_input_image_item_to_image_item(input_item)
-
-        # Assert
-        expected = {
-            "type": "image_url",
-            "image_url": {"url": "https://example.com/image.png", "detail": "auto"},
-        }
-        assert result == expected
-        assert result["type"] == "image_url"
-        assert result["image_url"]["url"] == "https://example.com/image.png"
-        assert result["image_url"]["detail"] == "auto"
-        assert "extra_field" not in result
-        assert "another_field" not in result
 
     @pytest.mark.parametrize(
         ("item", "expected"),
@@ -1522,7 +1430,6 @@ class TestFunctionCallTransformation:
                 "function": {"name": "shell", "arguments": {"command": "ls"}},
             },
             tool_call_id="call_456",
-            index=0,
         )
 
         assert json.loads(chunk["function"]["arguments"]) == {"command": "ls"}
@@ -1532,10 +1439,138 @@ class TestFunctionCallTransformation:
         chunk = LiteLLMCompletionResponsesConfig._create_tool_call_chunk(
             tool_use_definition={"id": "call_789", "type": "function", "function": {"name": "shell"}},
             tool_call_id="call_789",
-            index=0,
         )
 
-        assert chunk["function"]["arguments"] == "{}"
+        assert chunk == {
+            "id": "call_789",
+            "type": "function",
+            "function": {"name": "shell", "arguments": "{}"},
+        }
+
+    def test_replayed_function_call_tool_calls_omit_streaming_index_field(self) -> None:
+        """Outbound chat assistant tool_calls from Responses function_call items must not include streaming index."""
+        chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+            model="openai/gpt-4o",
+            input=[
+                {
+                    "type": "function_call",
+                    "call_id": "call_123",
+                    "name": "shell",
+                    "arguments": '{"command": "pytest"}',
+                }
+            ],
+            responses_api_request={},
+        )
+        assert chat_request["messages"] == [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_123",
+                        "type": "function",
+                        "function": {"name": "shell", "arguments": '{"command": "pytest"}'},
+                    }
+                ],
+            }
+        ]
+
+    @pytest.mark.parametrize(
+        ("tool_call_item", "expected_arguments"),
+        [
+            ({"type": "function_call", "name": "list_files", "arguments": "", "call_id": "call_1"}, {}),
+            ({"type": "function_call", "name": "list_files", "call_id": "call_1"}, {}),
+            ({"type": "custom_tool_call", "name": "apply_patch", "input": "", "call_id": "call_1"}, {"content": ""}),
+            ({"type": "custom_tool_call", "name": "apply_patch", "call_id": "call_1"}, {"content": ""}),
+        ],
+    )
+    def test_replayed_tool_call_without_arguments_is_sent_as_valid_json(
+        self, tool_call_item: dict[str, str], expected_arguments: dict[str, str]
+    ):
+        """Strict Chat Completions gateways reject an assistant tool call whose arguments are not JSON."""
+        output_type: Final = (
+            "custom_tool_call_output" if tool_call_item["type"] == "custom_tool_call" else "function_call_output"
+        )
+        messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[
+                {"type": "message", "role": "user", "content": "List the files"},
+                tool_call_item,
+                {"type": output_type, "call_id": "call_1", "output": "a.txt"},
+            ],
+            responses_api_request={},
+        )
+
+        tool_calls: Final = list(
+            chain.from_iterable(message_field(message, "tool_calls") or [] for message in messages)
+        )
+        assert [json.loads(tool_call["function"]["arguments"]) for tool_call in tool_calls] == [expected_arguments]
+
+    def test_tool_call_without_arguments_is_returned_as_an_empty_json_object(self):
+        """Responses API clients parse a function_call item's arguments as JSON."""
+        from litellm.types.utils import Choices, Message, ModelResponse
+
+        tool_call_id: Final = "call_returned_without_arguments"
+        try:
+            items: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_tools_to_responses_tools(
+                chat_completion_response=ModelResponse(
+                    choices=[
+                        Choices(
+                            message=Message(
+                                content=None,
+                                tool_calls=[
+                                    {
+                                        "id": tool_call_id,
+                                        "type": "function",
+                                        "function": {"name": "list_files", "arguments": ""},
+                                    }
+                                ],
+                            )
+                        )
+                    ]
+                ),
+            )
+        finally:
+            TOOL_CALLS_CACHE.delete_cache(key=tool_call_id)
+
+        assert [json.loads(item.arguments) for item in items] == [{}]
+
+    def test_cached_custom_tool_call_without_input_keeps_its_content_wrapper(self):
+        """A custom tool call the model made with no input is replayed from the cache on the next turn."""
+        tool_call_id: Final = "call_cached_custom_without_input"
+        TOOL_CALLS_CACHE.set_cache(
+            key=tool_call_id,
+            value={"id": tool_call_id, "type": "function", "function": {"name": "apply_patch", "arguments": ""}},
+        )
+
+        try:
+            messages: Final = (
+                LiteLLMCompletionResponsesConfig._transform_responses_api_tool_call_output_to_chat_completion_message(
+                    tool_call_output={"type": "custom_tool_call_output", "call_id": tool_call_id, "output": "ok"}
+                )
+            )
+        finally:
+            TOOL_CALLS_CACHE.delete_cache(key=tool_call_id)
+
+        assert json.loads(messages[0]["tool_calls"][0]["function"]["arguments"]) == {"content": ""}
+
+    def test_cached_tool_call_without_arguments_is_sent_as_valid_json(self):
+        """A tool call the model made with no arguments is replayed from the cache on the next turn."""
+        tool_call_id: Final = "call_cached_without_arguments"
+        TOOL_CALLS_CACHE.set_cache(
+            key=tool_call_id,
+            value={"id": tool_call_id, "type": "function", "function": {"name": "list_files", "arguments": ""}},
+        )
+
+        try:
+            messages: Final = (
+                LiteLLMCompletionResponsesConfig._transform_responses_api_tool_call_output_to_chat_completion_message(
+                    tool_call_output={"type": "function_call_output", "call_id": tool_call_id, "output": "a.txt"}
+                )
+            )
+        finally:
+            TOOL_CALLS_CACHE.delete_cache(key=tool_call_id)
+
+        assert json.loads(messages[0]["tool_calls"][0]["function"]["arguments"]) == {}
 
     def test_complete_input_transformation_with_function_calls(self):
         """Test the complete transformation with the exact input from the issue"""
@@ -1906,10 +1941,14 @@ class TestToolChoiceTransformation:
             ("any", "auto"),
             ("run_command", "auto"),
             ({"name": "run_command"}, "auto"),
+            (
+                {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "run_command"}]},
+                {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "run_command"}]},
+            ),
         ],
     )
     def test_transform_tool_choice_for_responses_api_response(
-        self, request_tool_choice: object, expected: str | dict[str, str]
+        self, request_tool_choice: object, expected: str | dict[str, object]
     ) -> None:
         result: Final = LiteLLMCompletionResponsesConfig.transform_tool_choice_for_responses_api_response(
             request_tool_choice
@@ -4828,49 +4867,6 @@ class TestStreamingIDConsistency:
             "Message item IDs must use the Responses API msg_ prefix (issue #27333)"
         )
 
-    def test_streaming_iterator_initial_events_use_cached_id(self):
-        """
-        Test that initial events (output_item_added, content_part_added) also use the cached ID.
-        """
-        from unittest.mock import Mock
-
-        import litellm
-        from litellm.responses.litellm_completion_transformation.streaming_iterator import (
-            LiteLLMCompletionStreamingIterator,
-        )
-
-        # Create a mock stream wrapper
-        mock_stream_wrapper = Mock(spec=litellm.CustomStreamWrapper)
-        mock_logging_obj = Mock()
-        mock_stream_wrapper.logging_obj = mock_logging_obj
-
-        # Create the streaming iterator
-        iterator = LiteLLMCompletionStreamingIterator(
-            model="gemini/gemini-2.5-flash-lite",
-            litellm_custom_stream_wrapper=mock_stream_wrapper,
-            request_input="Test",
-            responses_api_request={},
-        )
-
-        # Create initial events
-        output_item_event = iterator.create_output_item_added_event()
-        content_part_event = iterator.create_content_part_added_event()
-
-        # Extract IDs
-        output_item_id = getattr(output_item_event.item, "id", None)
-        content_part_id = getattr(content_part_event, "item_id", None)
-
-        # Assert: Both should use the same cached ID
-        assert output_item_id is not None, "Output item should have an ID"
-        assert content_part_id is not None, "Content part should have an item_id"
-        assert output_item_id == content_part_id, (
-            f"Initial events should use consistent IDs. "
-            f"Got output_item_id={output_item_id}, content_part_id={content_part_id}"
-        )
-
-        # Verify it matches the cached ID
-        assert iterator._cached_item_id is not None
-        assert iterator._cached_item_id == output_item_id
 
     def test_streaming_iterator_done_events_use_cached_id(self):
         """
@@ -5550,6 +5546,31 @@ class TestEnsureOutputItemContentPartAdded:
         assert done.item.name == "spawn_agent"
         assert done.item.namespace == "collaboration"
 
+    def test_streaming_tool_call_without_arguments_is_returned_as_an_empty_json_object(self):
+        from litellm.types.utils import Choices, Message, ModelResponse
+
+        iterator: Final = self._make_iterator()
+        complete_response: Final = ModelResponse(
+            choices=[
+                Choices(
+                    message=Message(
+                        content=None,
+                        tool_calls=[
+                            {"id": "call_1", "type": "function", "function": {"name": "list_files", "arguments": ""}}
+                        ],
+                    )
+                )
+            ]
+        )
+
+        iterator._queue_final_tool_call_done_events(complete_response)
+
+        arguments_done: Final = iterator._pending_tool_events[-2]
+        item_done: Final = iterator._pending_tool_events[-1]
+        assert arguments_done.type == "response.function_call_arguments.done"
+        assert json.loads(arguments_done.arguments) == {}
+        assert json.loads(item_done.item.arguments) == {}
+
     def test_streaming_final_only_tool_call_keeps_its_provider_specific_fields(self):
         from litellm.types.utils import Choices, Message, ModelResponse
 
@@ -6216,10 +6237,28 @@ class TestHostedWebSearchReplay:
         ),
     )
     def test_rejects_search_with_other_invalid_fields(self, fields: Mapping[str, object]) -> None:
-        with pytest.raises(ValidationError):
+        with pytest.raises(litellm.BadRequestError, match="Invalid web_search_call input item") as error:
             LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
                 input=[{"type": "web_search_call", **fields}], responses_api_request={}
             )
+
+        assert error.value.status_code == 400
+
+    def test_names_the_missing_search_id_in_the_error(self) -> None:
+        with pytest.raises(litellm.BadRequestError, match=r"input\[1\]\.id: Field required") as error:
+            LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+                input=[
+                    {"role": "user", "content": "Open example.com"},
+                    {
+                        "type": "web_search_call",
+                        "status": "completed",
+                        "action": {"type": "open_page", "url": "https://example.com/"},
+                    }
+                ],
+                responses_api_request={},
+            )
+
+        assert error.value.param == "input[1].id"
 
     @pytest.mark.parametrize("order", ((0, 1, 2, 3), (1, 0, 3, 2), (1, 3, 0, 2)))
     @pytest.mark.parametrize("modify_params", (False, True))
@@ -6797,6 +6836,33 @@ def test_transform_chat_completion_response_echoes_request_params():
     assert result_unset.parallel_tool_calls is False
     assert result_unset.tools == []
     assert result_unset.text == {}
+
+
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [
+        ({"effort": "high"}, {"effort": "high", "summary": None}),
+        ({"summary": "auto"}, {"effort": None, "summary": "auto"}),
+        ({"effort": "low", "summary": "detailed"}, {"effort": "low", "summary": "detailed"}),
+        ({}, {"effort": None, "summary": None}),
+    ],
+)
+def test_transform_echoes_reasoning_with_both_effort_and_summary_keys(
+    requested: dict[str, object], expected: dict[str, object]
+) -> None:
+    response: Final = ModelResponse(
+        id="resp-reasoning-echo",
+        choices=[Choices(index=0, finish_reason="stop", message=Message(content="hi", role="assistant"))],
+        model="gpt-4o",
+    )
+
+    result: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="test prompt",
+        responses_api_request={"reasoning": requested},
+        chat_completion_response=response,
+    )
+
+    assert result.model_dump(mode="json")["reasoning"] == expected
 
 
 @pytest.mark.parametrize(

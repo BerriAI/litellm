@@ -679,6 +679,9 @@ def logged_class_name(error: BaseException) -> str:
     return logged if isinstance(logged, str) else type(error).__name__
 
 
+CONTEXT_LENGTH_EXCEEDED_CODE: Final = "context_length_exceeded"
+
+
 # sub class of rate limit error - meant to give more granularity for error handling context window exceeded errors
 class ContextWindowExceededError(BadRequestError):
     def __init__(
@@ -705,6 +708,7 @@ class ContextWindowExceededError(BadRequestError):
 
         # set after, to make it clear the raised error is a context window exceeded error
         self.message = f"litellm.ContextWindowExceededError: {self.message}"
+        self.code = CONTEXT_LENGTH_EXCEEDED_CODE
 
     def __str__(self):
         _message = self.message

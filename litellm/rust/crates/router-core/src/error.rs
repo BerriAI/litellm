@@ -44,7 +44,7 @@ pub enum Error {
     #[error("the attempt failed")]
     Attempt {
         #[source]
-        failure: AttemptError,
+        failure: Box<AttemptError>,
         raised_by: RaisedBy,
     },
     /// The host ended the call from inside an attempt ([`crate::AttemptFailure::Refused`]).
@@ -135,7 +135,7 @@ pub enum Error {
 impl From<AttemptError> for Error {
     fn from(failure: AttemptError) -> Self {
         Self::Attempt {
-            failure,
+            failure: Box::new(failure),
             raised_by: RaisedBy::Core,
         }
     }
@@ -150,6 +150,42 @@ impl Error {
                 ..
             } => Some(refused),
             _ => None,
+        }
+    }
+
+    /// A callback filter turned the group's candidates away: the group is served, so the failure
+    /// is the caller's answer and never a missing deployment.
+    pub fn is_callback_filter_refusal(&self) -> bool {
+        match self {
+            Self::Attempt { raised_by, .. } => match raised_by {
+                RaisedBy::CallbackFilter => true,
+                RaisedBy::Host(_) | RaisedBy::PreCallCheck(_) | RaisedBy::Core => false,
+            },
+            Self::Config(_)
+            | Self::Refused(_)
+            | Self::UnknownModel { .. }
+            | Self::NoHealthyDeployments { .. }
+            | Self::Cache(_)
+            | Self::Retired
+            | Self::Paused { .. }
+            | Self::NotPassThrough { .. }
+            | Self::NoPassThroughDeployments { .. }
+            | Self::OnlyMarkers { .. }
+            | Self::EndpointNotSupported { .. }
+            | Self::PtuReserved { .. }
+            | Self::MultipleTeams { .. }
+            | Self::MultipleModelGroups { .. }
+            | Self::Reserved { .. }
+            | Self::ContextWindowExceeded { .. }
+            | Self::UnsupportedParams { .. }
+            | Self::RoutingPluginsLeftNothing { .. }
+            | Self::InvalidRouterWeights
+            | Self::NonNumericWeight { .. }
+            | Self::RoutingPluginsNeedAsync
+            | Self::MissingRoutingGroup { .. }
+            | Self::DefaultDeploymentRaises { .. }
+            | Self::IndexOutOfRange { .. }
+            | Self::ModelInfo { .. } => false,
         }
     }
 
@@ -410,6 +446,9 @@ pub enum RaisedBy {
     /// (`async_routing_strategy_pre_call_checks`): the deployment cools down for the router's
     /// `cooldown_time` and nothing else is recorded.
     PreCallCheck(Box<Refused>),
+    /// A deployment filter callback (`async_filter_deployments`) refused the group's candidates,
+    /// before any deployment was picked.
+    CallbackFilter,
     /// The core with no host error behind it, or a failure handed in from outside the call.
     Core,
 }
@@ -420,6 +459,12 @@ pub struct Refused {
     pub deployment_id: String,
     /// How long until the limit's window starts over, the `retry-after` the caller is told.
     pub resets_in: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailedPod {
+    pub id: Arc<str>,
+    pub siblings: Arc<[String]>,
 }
 
 /// One failed attempt, as typed facts the retry, fallback and cooldown rules decide by.
@@ -436,8 +481,8 @@ pub struct AttemptError {
     /// `retry_skip_deployment_id`, then `failed_deployment_id`): an exception raised again keeps
     /// the id its first failure stamped, whichever deployment raised it now.
     pub failed_deployment_id: Option<String>,
-    /// The provider's error text, kept only for the cooldown record Python writes
-    /// (`exception_received`, masked past 50 characters).
+    /// The provider's error text, for the cooldown record Python writes (`exception_received`,
+    /// masked past 50 characters) and for telling a LiteLLM proxy's model denial from a provider 404.
     pub detail: Option<Arc<str>>,
     /// The exception's class names, most specific first (its `__mro__`), for the rules Python
     /// decides by `isinstance`. Empty when the host reports none; the kind then stands in.
@@ -465,6 +510,7 @@ pub struct AttemptError {
     /// One of `_should_run_cooldown_logic`'s per-caller exits holds (`_is_per_user_provider_request`
     /// or a per-user Copilot deployment): the failure is counted but never cools the deployment.
     pub caller_scoped: bool,
+    pub pod: Option<Arc<FailedPod>>,
     /// The exception has no `status_code` (Python's status `""`): `_is_cooldown_required` holds
     /// no cooldown for it, unlike a status the host could not read, which cools down as a 500.
     pub status_absent: bool,
@@ -490,6 +536,7 @@ impl AttemptError {
             create_may_exist: false,
             outside_deployment: false,
             caller_scoped: false,
+            pod: None,
             status_absent: false,
             uncounted_request: false,
             billed_response_tokens: 0,
@@ -519,18 +566,31 @@ impl AttemptError {
         self.class_names().contains(&name)
     }
 
+    /// A LiteLLM proxy's 404 for a model the caller may not use. It says nothing about the
+    /// deployment, so the router handles it as the 403 that proxy answered before.
+    pub fn is_proxy_model_access_denial(&self) -> bool {
+        self.status == Some(404)
+            && self
+                .detail
+                .as_deref()
+                .is_some_and(litellm_standard_logging::is_proxy_model_access_denial)
+    }
+
     pub fn is_retried_refusal(&self) -> bool {
         self.is_a("UnsupportedEndpointError") || self.is_a("DocumentFetchError")
     }
 
-    /// No retry can clear the failure: a failed agentic follow-up reruns every paid round, a
+    /// No retry can clear the failure: a guardrail block is the guardrail's answer to the caller,
+    /// a failed agentic follow-up reruns every paid round, a
     /// request alone over every deployment's tpm limit (`RequestOverDeploymentTpmError`) stays
     /// over it, a follow-up whose earlier turns cannot be found stays unanswerable, a request
     /// invalid as sent stays invalid, a queue rejection ends the request, and an image request the
     /// provider answered without an image is not sent again, since the provider bills each answer.
-    /// Its fallbacks still run, except a queue rejection's and those of a request invalid as sent.
+    /// Its fallbacks still run, except a guardrail block's, a queue rejection's and those of a
+    /// request invalid as sent.
     pub fn ends_retries(&self) -> bool {
-        self.agentic_followup
+        self.kind == FailureKind::GuardrailIntervention
+            || self.agentic_followup
             || self.is_a("RequestOverDeploymentTpmError")
             || self.is_a("UnresolvablePreviousResponseError")
             || self.is_a("ImageRefusalError")
@@ -539,11 +599,31 @@ impl AttemptError {
             || self.queue_rejected()
     }
 
-    /// The request itself is invalid as sent: a follow-up to a response no provider holds, or a
-    /// Responses message without a role, which OpenAI's API refuses too. A lenient deployment
-    /// would answer what the error refused, so neither a retry nor a fallback runs.
+    /// The request itself is invalid as sent: no deployment can answer it, or it carries signed
+    /// thinking from another conversation. A lenient deployment would answer what the error
+    /// refused, so the level that raised it neither retries nor falls back.
     pub fn invalid_as_sent(&self) -> bool {
+        self.invalid_on_every_deployment() || self.is_thinking_binding_mismatch()
+    }
+
+    /// A follow-up to a response no provider holds, or a Responses message without a role, which
+    /// OpenAI's API refuses too: a fallback hop that raises it ends the whole call with it. A
+    /// thinking binding mismatch is one deployment's verdict on a signature, so a hop that raises
+    /// it only fails that hop and the next fallback still runs.
+    pub fn invalid_on_every_deployment(&self) -> bool {
         self.is_a("UnknownPreviousResponseError") || self.is_a("MissingResponsesMessageRoleError")
+    }
+
+    /// Anthropic's 400 for a signed thinking block replayed under a different conversation
+    /// (`is_anthropic_thinking_binding_mismatch_error`): the caller gets it back to repair the
+    /// history, so a fallback must not answer the stale thinking on another group's spend.
+    fn is_thinking_binding_mismatch(&self) -> bool {
+        self.status == Some(400)
+            && self.kind == FailureKind::BadRequest
+            && self
+                .detail
+                .as_deref()
+                .is_some_and(litellm_standard_logging::is_thinking_binding_mismatch)
     }
 
     /// The dynamic queue refused the attempt: the request ends with this error and runs no fallback.
@@ -581,6 +661,53 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    const BINDING_MISMATCH: &str = "litellm.BadRequestError: AnthropicException - messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation.";
+
+    #[rstest]
+    #[case::a_binding_mismatch(FailureKind::BadRequest, 400, Some(BINDING_MISMATCH), true)]
+    #[case::another_bad_request(
+        FailureKind::BadRequest,
+        400,
+        Some("messages.1.content.0: Invalid `signature` in `thinking` block"),
+        false
+    )]
+    #[case::a_bad_request_echoing_the_phrase_from_a_tool_name(
+        FailureKind::BadRequest,
+        400,
+        Some(
+            "litellm.BadRequestError: AnthropicException - Tool 'bound to a different conversation' not found in provided tools"
+        ),
+        false
+    )]
+    #[case::a_bad_request_echoing_the_whole_sentence(
+        FailureKind::BadRequest,
+        400,
+        Some(
+            "litellm.BadRequestError: AnthropicException - thinking: Input tag 'messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation.' found using 'type' does not match any of the expected tags"
+        ),
+        false
+    )]
+    #[case::a_bad_request_without_text(FailureKind::BadRequest, 400, None, false)]
+    #[case::a_server_error_quoting_it(
+        FailureKind::InternalServer,
+        500,
+        Some(BINDING_MISMATCH),
+        false
+    )]
+    fn thinking_bound_to_another_conversation_is_invalid_as_sent(
+        #[case] kind: FailureKind,
+        #[case] status: u16,
+        #[case] detail: Option<&str>,
+        #[case] invalid: bool,
+    ) {
+        let mut failed = AttemptError::new(kind, Some(status));
+        failed.detail = detail.map(Into::into);
+        assert_eq!(
+            (failed.invalid_as_sent(), failed.ends_retries()),
+            (invalid, invalid)
+        );
+    }
 
     #[rstest]
     #[case::a_server_error(500, FailureKind::InternalServer)]

@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders } from "../../../tests/test-utils";
 import { toast } from "@/lib/toast";
+import { ApiError } from "@/lib/http/client";
 import type { KeyResponse, Team } from "../key_team_helpers/key_list";
 import { MAX_BULK_TEAM_MEMBER_BUDGET_UPDATES } from "./memberBudgetReset";
 import TeamInfoView, { type TeamData } from "./TeamInfo";
@@ -50,10 +51,10 @@ vi.mock("@/components/networking", () => ({
   getClaudeCodePluginsList: vi.fn().mockResolvedValue({ plugins: [], count: 0 }),
 }));
 
-const { bulkUpdatePOST } = vi.hoisted(() => ({ bulkUpdatePOST: vi.fn() }));
+const { bulkUpdatePOST, teamPATCH } = vi.hoisted(() => ({ bulkUpdatePOST: vi.fn(), teamPATCH: vi.fn() }));
 vi.mock("@/lib/http/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/http/api")>();
-  return { ...actual, fetchClient: { ...actual.fetchClient, POST: bulkUpdatePOST } };
+  return { ...actual, fetchClient: { ...actual.fetchClient, POST: bulkUpdatePOST, PATCH: teamPATCH } };
 });
 
 const can = vi.fn();
@@ -77,6 +78,10 @@ vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", () => ({
 vi.mock("@/app/(dashboard)/hooks/models/useModels", () => ({
   useAllProxyModels: vi.fn(),
   useModelAccessGroupNames: vi.fn(() => new Set<string>()),
+  useModelAccessGroupMembers: vi.fn(() => ({
+    data: { membersByGroup: new Map<string, ReadonlySet<string>>(), deployedModelNames: new Set<string>() },
+    isLoading: false,
+  })),
 }));
 
 vi.mock("@/app/(dashboard)/hooks/teams/useTeams", async (importOriginal) => ({
@@ -505,6 +510,27 @@ describe("TeamInfoView - member budget reset prompt", () => {
       expect.objectContaining({ teamID: "123", ownerUserID: "dev-example" }),
     );
     expect(networking.teamMemberUpdateCall).not.toHaveBeenCalled();
+  });
+
+  it("offers access-group models alongside the team's own models in a member's Allowed Models", async () => {
+    const user = userEvent.setup({ delay: null });
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(
+      createMockTeamData({
+        models: ["gpt-4o", "claude-haiku-4-5"],
+        access_group_models: ["claude-haiku-4-5", "gemini-2.5-pro"],
+      }) as TeamData,
+    );
+    renderWithProviders(<TeamInfoView {...props} />, { searchParams: { detail_tab: "members" } });
+
+    await user.click(await screen.findByRole("button", { name: "Edit dev@example.com" }));
+    await user.click(await screen.findByPlaceholderText("Leave empty to inherit all team models"));
+
+    expect(await screen.findByRole("option", { name: "gemini-2.5-pro" })).toBeInTheDocument();
+    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+      "gpt-4o",
+      "claude-haiku-4-5",
+      "gemini-2.5-pro",
+    ]);
   });
 
   it("holds the save behind the prompt when the default changes while a member has a custom budget", async () => {
@@ -1153,5 +1179,123 @@ describe("TeamInfoView - vector stores from access groups", () => {
     await waitFor(() =>
       expect(screen.getAllByTitle("Granted via access group kb-readers. Full ID: store-a")).toHaveLength(2),
     );
+  });
+});
+
+describe("TeamInfoView saving a team with masked secret manager credentials", () => {
+  const props = {
+    teamId: "123",
+    onUpdate: vi.fn(),
+    onClose: vi.fn(),
+    accessToken: "test-token",
+    is_team_admin: true,
+    is_proxy_admin: true,
+    userModels: ["gpt-4", "gpt-3.5-turbo"],
+    editTeam: false,
+    premiumUser: false,
+  };
+
+  beforeEach(() => {
+    seedDefaultMocks();
+    teamPATCH.mockResolvedValue({ data: {} });
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("patches only the change and keeps the masks out of the request", async () => {
+    const user = userEvent.setup({ delay: null });
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(
+      createMockTeamData({
+        metadata: {
+          secret_manager_settings: { aws_secret_access_key: "***REDACTED***", aws_region_name: "us-east-1" },
+        },
+      }),
+    );
+
+    renderWithProviders(<TeamInfoView {...props} premiumUser={true} />);
+    await user.click(await screen.findByRole("tab", { name: "Settings" }));
+    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+    fireEvent.change(await screen.findByLabelText("Team Name"), { target: { value: "Renamed Team" } });
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    await waitFor(() => expect(teamPATCH).toHaveBeenCalledTimes(1));
+    const [path, { params, body }] = teamPATCH.mock.calls[0];
+    expect(path).toBe("/team/{team_id}");
+    expect(params).toEqual({ path: { team_id: "123" } });
+    expect(body.team_alias).toBe("Renamed Team");
+    expect(JSON.stringify(body)).not.toContain("***REDACTED***");
+    expect(body.metadata).not.toHaveProperty("secret_manager_settings");
+    expect(networking.teamUpdateCall).not.toHaveBeenCalled();
+  });
+
+  it("shows the proxy's reason and keeps the editor open when the patch is rejected", async () => {
+    const user = userEvent.setup({ delay: null });
+    const reason = "Team max_budget (500) exceeds organization's max_budget (100)";
+    const wrapped = `{'error': "${reason}"}`;
+    teamPATCH.mockRejectedValue(new ApiError(wrapped, 400, { error: { message: wrapped } }));
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(
+      createMockTeamData({ metadata: { secret_manager_settings: { aws_secret_access_key: "***REDACTED***" } } }),
+    );
+
+    renderWithProviders(<TeamInfoView {...props} premiumUser={true} />);
+    await user.click(await screen.findByRole("tab", { name: "Settings" }));
+    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+    fireEvent.change(await screen.findByLabelText("Team Name"), { target: { value: "Renamed Team" } });
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    await waitFor(() => expect(toast.fromError).toHaveBeenCalledWith(`Failed to update team settings: ${reason}`));
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: /save changes/i })).toBeInTheDocument();
+  });
+
+  it("keeps a team admin on POST /team/update, since the patch route turns them away", async () => {
+    const user = userEvent.setup({ delay: null });
+    vi.mocked(networking.teamUpdateCall).mockResolvedValue({ data: createMockTeamData().team_info, team_id: "123" });
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(
+      createMockTeamData({
+        caller_edit_access: {
+          kind: "team_admin",
+          editable_fields: ["metadata"],
+          proxy_controlled_metadata_keys: ["secret_manager_settings"],
+        },
+        metadata: { region: "us", secret_manager_settings: { aws_secret_access_key: "***REDACTED***" } },
+      }),
+    );
+
+    renderWithProviders(<TeamInfoView {...props} is_proxy_admin={false} userModels={[]} />);
+    await user.click(await screen.findByRole("tab", { name: "Settings" }));
+    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+    fireEvent.change(await screen.findByDisplayValue("us"), { target: { value: "eu" } });
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    await waitFor(() => expect(networking.teamUpdateCall).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(networking.teamUpdateCall).mock.calls[0][1].metadata).toMatchObject({ region: "eu" });
+    expect(teamPATCH).not.toHaveBeenCalled();
+  });
+
+  it("sends nothing when a list edit would carry a mask", async () => {
+    const user = userEvent.setup({ delay: null });
+    const settings = { profiles: [{ aws_region_name: "us-east-1", aws_secret_access_key: "***REDACTED***" }] };
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(
+      createMockTeamData({ metadata: { secret_manager_settings: settings } }),
+    );
+
+    renderWithProviders(<TeamInfoView {...props} premiumUser={true} />);
+    await user.click(await screen.findByRole("tab", { name: "Settings" }));
+    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+    const box = await screen.findByPlaceholderText(
+      '{"namespace": "admin", "mount": "secret", "path_prefix": "litellm"}',
+    );
+    fireEvent.change(box, { target: { value: JSON.stringify(settings).replace("us-east-1", "eu-central-1") } });
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("Enter the credential again")),
+    );
+    expect(teamPATCH).not.toHaveBeenCalled();
+    expect(networking.teamUpdateCall).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: /save changes/i })).toBeInTheDocument();
   });
 });
