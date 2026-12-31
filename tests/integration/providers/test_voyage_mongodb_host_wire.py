@@ -365,9 +365,9 @@ def test_non_string_request_body_key_is_rejected_by_validation_before_any_dial(
     assert forward.targets() == ()
 
 
-def test_empty_request_body_key_falls_back_to_api_voyageai(isolated: Gateway, forward: ForwardProxy) -> None:
+def test_empty_request_body_key_keeps_the_deployments_mongodb_host(isolated: Gateway, forward: ForwardProxy) -> None:
     forward.drain()
-    _assert_dialed(forward, _embed(isolated, MONGODB_EMBEDDINGS, api_key=""), VOYAGE_HOST)
+    _assert_dialed(forward, _embed(isolated, MONGODB_EMBEDDINGS, api_key=""), MONGODB_HOST)
 
 
 def test_five_kilobyte_mongodb_request_body_key_dials_ai_mongodb(isolated: Gateway, forward: ForwardProxy) -> None:

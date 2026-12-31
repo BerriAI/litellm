@@ -12,8 +12,11 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-from collections.abc import Callable, Mapping
+import threading
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager
+from dataclasses import dataclass, field
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
@@ -24,9 +27,12 @@ from fastapi.testclient import TestClient
 
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.bedrock.common_utils import bedrock_chat_uses_native_structured_output
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.proxy import proxy_server
-from litellm.proxy._types import LiteLLM_ProxyModelTable, UserAPIKeyAuth
+from litellm.router_api import ChangeSet
+from litellm.types.router import Deployment
+from litellm.proxy._types import LiteLLM_ProxyModelTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish
 
 from .conftest import normalize, route_entry_points_to_stubs  # type: ignore[import-not-found]
@@ -258,6 +264,46 @@ async def test_openrouter_catalog_limits_reach_every_model_info_route(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("team_model_added_later", [False, True], ids=["configured-together", "team-model-added-later"])
+def test_a_team_model_leaves_another_groups_limits_on_its_backend_model_alone(
+    client: TestClient,
+    auth_as: Callable[[], AbstractContextManager[object]],
+    monkeypatch: pytest.MonkeyPatch,
+    team_model_added_later: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    backend: Final = {"model": "openai/gpt-6-astra-law", "api_key": "fake-key", "mock_response": "hi"}
+    admin_model: Final = {"model_name": "admin-astra", "litellm_params": backend, "model_info": {"id": "admin-astra-id"}}
+    team_model: Final = {
+        "model_name": "team-astra",
+        "litellm_params": backend,
+        "model_info": {"id": "team-astra-id", "team_id": "team-a", "tpm": 1234, "rpm": 56},
+    }
+    router: Final = litellm.Router(model_list=[admin_model] if team_model_added_later else [admin_model, team_model])
+    if team_model_added_later:
+        router.apply(ChangeSet(upsert=[Deployment(**team_model)]))
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", router.get_model_list())
+    monkeypatch.setattr(proxy_server, "user_model", None)
+
+    def group_limits(model_group: str) -> tuple[object, object]:
+        response: Final = client.get("/model_group/info", params={"model_group": model_group})
+        assert response.status_code == 200, response.text
+        group: Final = response.json()["data"][0]
+        return group["tpm"], group["rpm"]
+
+    team_group: Final = router.registry().group("team-astra")
+    assert team_group is not None and (team_group.tpm, team_group.rpm) == (1234, 56)
+    with auth_as():
+        assert group_limits("admin-astra") == (None, None)
+        chat: Final = client.post(
+            "/v1/chat/completions", json={"model": "admin-astra", "messages": [{"role": "user", "content": "hi"}]}
+        )
+    assert chat.status_code == 200, chat.text
+    assert {name for name in chat.headers if name.startswith("x-ratelimit-limit")} == set()
+    publish(litellm.model_cost)
+
+
 @pytest.fixture
 def empty_router(monkeypatch):
     router = route_entry_points_to_stubs(MagicMock())
@@ -407,6 +453,24 @@ def configured_router(monkeypatch):
 
 
 @pytest.mark.parametrize("path", ["/v1/model/info", "/model/info"])
+def test_a_proxy_started_on_one_model_lists_the_cost_map_prices_its_calls_bill(client, auth_as, monkeypatch, path):
+    monkeypatch.setattr(proxy_server, "user_model", "gpt-4o-mini")
+
+    with auth_as():
+        response = client.get(path)
+
+    assert response.status_code == 200, response.text
+    row = response.json()["data"]
+    pricing = row["runtime_pricing"]
+    assert pricing["billed_from"] == "cost_map"
+    assert pricing["cost_map_key"] == "gpt-4o-mini"
+    assert {price["source"] for price in pricing["prices"]} == {"cost_map"}
+    assert {price["field"]: price["value"] for price in pricing["prices"]}["input_cost_per_token"] == (
+        row["model_info"]["input_cost_per_token"]
+    )
+
+
+@pytest.mark.parametrize("path", ["/v1/model/info", "/model/info"])
 def test_v1_model_info_specific_id_happy(client, auth_as, configured_router, path):
     """Pins ``GET /v1/model/info`` and ``GET /model/info`` (happy: specific id).
 
@@ -449,6 +513,76 @@ def test_get_proxy_model_info_surfaces_supports_parallel_function_calling(local_
         }
     )
     assert enriched["model_info"]["supports_parallel_function_calling"] is True
+
+
+@pytest.mark.parametrize("limits", [(100, 25), ("100", "25")], ids=["numbers", "numeric-strings"])
+def test_model_info_derives_max_tokens_from_an_unmapped_deployments_own_limits(
+    monkeypatch: pytest.MonkeyPatch, limits: tuple[object, object]
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    max_input_tokens, max_output_tokens = limits
+    deployment: Final = {
+        "model_name": "unmapped-limits",
+        "litellm_params": {"model": "hosted_vllm/unmapped-limits-model", "api_base": "https://vllm.test/v1"},
+        "model_info": {
+            "id": "unmapped-limits-id",
+            "max_input_tokens": max_input_tokens,
+            "max_output_tokens": max_output_tokens,
+        },
+    }
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=[deployment]))
+
+    enriched: Final = proxy_server._get_proxy_model_info(model=deployment)["model_info"]
+
+    assert enriched["max_tokens"] == 25 and isinstance(enriched["max_tokens"], int)
+    publish(litellm.model_cost)
+
+
+@pytest.mark.parametrize("own_limit", ["max_output_tokens", "max_input_tokens"])
+def test_model_info_never_shows_an_own_limit_as_max_tokens_where_the_catalog_sets_that_limit(
+    monkeypatch: pytest.MonkeyPatch, own_limit: str
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    catalog_key: Final = "acme-namesake-routing-test-model"
+    litellm.register_model(
+        {
+            catalog_key: {
+                "litellm_provider": "openai",
+                "max_input_tokens": 128000,
+                "max_output_tokens": 16384,
+                "mode": "chat",
+            }
+        }
+    )
+    deployment: Final = {
+        "model_name": "namesake-own-limit",
+        "litellm_params": {"model": f"hosted_vllm/{catalog_key}", "api_base": "https://vllm.test/v1"},
+        "model_info": {"id": "namesake-own-limit-id", own_limit: 30},
+    }
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=[deployment]))
+
+    enriched: Final = proxy_server._get_proxy_model_info(model=deployment)["model_info"]
+
+    assert enriched["max_tokens"] in (None, 16384)
+    publish(litellm.model_cost)
+
+
+@pytest.mark.parametrize("own_output_limit", [0, -5], ids=["zero", "negative"])
+def test_model_info_never_derives_max_tokens_from_an_own_output_limit_the_clamp_ignores(
+    monkeypatch: pytest.MonkeyPatch, own_output_limit: int
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    deployment: Final = {
+        "model_name": "ignored-own-limit",
+        "litellm_params": {"model": "hosted_vllm/ignored-own-limit-model", "api_base": "https://vllm.test/v1"},
+        "model_info": {"id": "ignored-own-limit-id", "max_output_tokens": own_output_limit, "max_input_tokens": 8192},
+    }
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=[deployment]))
+
+    enriched: Final = proxy_server._get_proxy_model_info(model=deployment)["model_info"]
+
+    assert enriched.get("max_tokens") is None
+    publish(litellm.model_cost)
 
 
 def _enriched_model_info(monkeypatch, litellm_params: dict, model_info: dict) -> dict:
@@ -601,12 +735,25 @@ def test_model_info_reports_a_deployment_bedrock_native_output_opt_out(
 
 
 @pytest.mark.parametrize(
+    "by_default_key",
+    ["supports_bedrock_native_structured_output_by_default", "bedrock_supports_native_structured_output_by_default_v2"],
+    ids=["legacy-key", "v2-key"],
+)
+@pytest.mark.parametrize(
     ("model", "by_default"),
-    [("bedrock/us.anthropic.claude-opus-4-7", True), ("bedrock/us.anthropic.claude-sonnet-5", False)],
-    ids=["set-on-a-model-the-cost-map-leaves-on-the-json-tool", "unset-on-a-model-the-cost-map-makes-native"],
+    [
+        ("bedrock/us.anthropic.claude-opus-4-7", True),
+        ("bedrock/us.anthropic.claude-sonnet-5", False),
+        ("bedrock/us.anthropic.claude-opus-4-1-20250805-v1:0", True),
+    ],
+    ids=[
+        "set-on-a-model-the-cost-map-leaves-on-the-json-tool",
+        "unset-on-a-model-the-cost-map-makes-native",
+        "set-on-a-model-the-cost-map-gives-no-default",
+    ],
 )
 def test_model_info_ignores_a_deployment_by_default_key_the_router_reads_only_from_the_cost_map(
-    local_model_cost_map: None, model: str, by_default: bool
+    local_model_cost_map: None, model: str, by_default: bool, by_default_key: str
 ) -> None:
     def reported_native(deployment_model_info: dict[str, object]) -> object:
         return proxy_server._enrich_model_info_with_litellm_data(
@@ -617,8 +764,29 @@ def test_model_info_ignores_a_deployment_by_default_key_the_router_reads_only_fr
             }
         )["model_info"]["supports_native_structured_output"]
 
-    assert reported_native({"supports_bedrock_native_structured_output_by_default": by_default}) is reported_native(
-        {}
+    assert reported_native({by_default_key: by_default}) is reported_native({})
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["bedrock/us.anthropic.claude-sonnet-5", "bedrock/us-gov-west-1/anthropic.claude-opus-5"],
+    ids=["native-by-default", "json-tool-by-default"],
+)
+@pytest.mark.parametrize("deprecated_flag", [True, False], ids=["deprecated-opt-in", "deprecated-opt-out"])
+def test_model_info_reports_the_output_path_chat_takes_for_a_deprecated_deployment_flag(
+    local_model_cost_map: None, model: str, deprecated_flag: bool
+) -> None:
+    deployment_model_info: Final = {"supports_bedrock_native_structured_output": deprecated_flag}
+    info: Final = proxy_server._enrich_model_info_with_litellm_data(
+        {
+            "model_name": "claude",
+            "litellm_params": {"model": model},
+            "model_info": {"id": "claude-deployment", **deployment_model_info},
+        }
+    )["model_info"]
+
+    assert info["supports_native_structured_output"] is bedrock_chat_uses_native_structured_output(
+        model, "bedrock", deployment_model_info
     )
 
 
@@ -1856,6 +2024,124 @@ async def test_v1_model_info_caps_an_agent_key_with_no_model_list_to_its_access_
     assert allowed == expected
 
 
+@dataclass
+class ModelServers:
+    answer: Callable[[httpx.Request], httpx.Response] = field(default=lambda _: httpx.Response(404))
+    requests: list[httpx.Request] = field(default_factory=list)
+
+    def respond(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        return self.answer(request)
+
+
+@pytest.fixture
+def model_servers(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModelServers]:
+    """Every local model server, answering the lookups LiteLLM sends it with ``answer``."""
+    servers: Final = ModelServers()
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    with httpx.Client(transport=httpx.MockTransport(servers.respond), timeout=600) as client:
+        monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=client))
+        yield servers
+    publish(litellm.model_cost)
+
+
+def _serve(monkeypatch: pytest.MonkeyPatch, model_list: list[dict[str, object]]) -> None:
+    router: Final = litellm.Router(model_list=copy.deepcopy(model_list))
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", model_list)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "user_model", None)
+
+
+async def _listed_limits() -> list[object]:
+    response: Final = await proxy_server.model_info_v1(
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed", user_role=LitellmUserRoles.PROXY_ADMIN)
+    )
+    return [row["model_info"].get("max_input_tokens") for row in json.loads(response.body)["data"]]
+
+
+def _lemonade_deployment(server: str, name: str = "unlisted-lemonade-model") -> dict[str, object]:
+    return {
+        "model_name": name,
+        "litellm_params": {"model": f"lemonade/{name}", "api_base": f"http://{server}", "api_key": "none"},
+    }
+
+
+async def test_model_info_leaves_the_event_loop_free_and_asks_every_server_at_once(
+    monkeypatch: pytest.MonkeyPatch, model_servers: ModelServers
+) -> None:
+    """No server answers until all of them have been asked and the event loop has run something else."""
+    hosts: Final = ("one.test", "two.test", "three.test")
+    everyone: Final = threading.Barrier(len(hosts) + 1)
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        everyone.wait(timeout=5)
+        return httpx.Response(200, json={"max_input_tokens": 1000 + hosts.index(request.url.host)})
+
+    model_servers.answer = answer
+    _serve(monkeypatch, [_lemonade_deployment(host) for host in hosts])
+
+    listed, _ = await asyncio.gather(
+        _listed_limits(),
+        asyncio.to_thread(everyone.wait, timeout=5),
+        return_exceptions=True,
+    )
+
+    assert listed == [1000, 1001, 1002]
+
+
+async def test_model_info_asks_each_of_a_hundred_servers_once_and_remembers_the_answers(
+    monkeypatch: pytest.MonkeyPatch, model_servers: ModelServers
+) -> None:
+    hosts: Final = tuple(f"server-{number}.test" for number in range(100))
+    model_servers.answer = lambda request: httpx.Response(
+        200, json={"max_input_tokens": 1000 + hosts.index(request.url.host)}
+    )
+    _serve(monkeypatch, [_lemonade_deployment(host) for host in (*hosts, *hosts)])
+
+    loads: Final = [await _listed_limits() for _ in range(2)]
+
+    assert loads == [[1000 + number for number in (*range(100), *range(100))]] * 2
+    assert Counter(request.url.host for request in model_servers.requests) == dict.fromkeys(hosts, 1)
+
+
+@pytest.mark.parametrize(
+    ("own_params", "base_model"),
+    [
+        ({"model": "openai/unlisted-tune"}, "ollama/unlisted-tune"),
+        ({"model": "ollama/unlisted-tune"}, None),
+        ({"model": "ollama_chat/unlisted-tune"}, None),
+    ],
+)
+async def test_model_info_asks_ollama_once_when_the_deployment_uses_ollamas_openai_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    model_servers: ModelServers,
+    own_params: dict[str, str],
+    base_model: str | None,
+) -> None:
+    model_servers.answer = lambda request: (
+        httpx.Response(200, json={"model_info": {"llama.context_length": 8192}})
+        if request.url.path == "/api/show"
+        else httpx.Response(404)
+    )
+
+    _serve(
+        monkeypatch,
+        [
+            {
+                "model_name": "tune",
+                "litellm_params": {**own_params, "api_base": "http://ollama.test:11434/v1", "api_key": "none"},
+                "model_info": {"base_model": base_model},
+            }
+        ],
+    )
+
+    assert await _listed_limits() == [8192]
+    assert [str(request.url) for request in model_servers.requests if request.url.host == "ollama.test"] == [
+        "http://ollama.test:11434/api/show"
+    ]
+
+
 # ---------------------------------------------------------------------------
 # GET /model_group/info
 # ---------------------------------------------------------------------------
@@ -2560,6 +2846,60 @@ def test_v2_model_info_without_new_filters_returns_everything(client, auth_as, a
     payload = response.json()
     assert payload["total_count"] == 3
     assert len(payload["data"]) == 3
+
+
+@pytest.mark.parametrize(
+    ("params", "enriched_ids"),
+    [
+        ({"page": 2, "size": 1}, ["sales-wildcard"]),
+        ({"page": 2, "size": 1, "sortBy": "model_name"}, ["sales-1"]),
+        ({"page": 2, "size": 1, "sortBy": "costs"}, ["sales-1", "sales-wildcard", "plain-1"]),
+    ],
+)
+def test_v2_model_info_enriches_the_returned_page_unless_the_sort_reads_enriched_fields(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    access_group_router: None,
+    monkeypatch: pytest.MonkeyPatch,
+    params: Mapping[str, int | str],
+    enriched_ids: list[str],
+) -> None:
+    seen: Final[list[str]] = []
+
+    def enrich(model: Mapping[str, Mapping[str, str]], **kw: object) -> dict[str, object]:
+        seen.append(model["model_info"]["id"])
+        return {**model, "enriched": True}
+
+    monkeypatch.setattr(proxy_server, "_enrich_model_info_with_litellm_data", enrich)
+    with auth_as():
+        payload: Final[Mapping[str, list[dict[str, object]] | int]] = client.get("/v2/model/info", params=params).json()
+    rows: Final = payload["data"]
+    assert isinstance(rows, list)
+    assert [row.get("enriched") for row in rows] == [True], payload
+    assert payload["total_count"] == 3
+    assert seen == enriched_ids, "cost-map enrichment must run for the returned page only, not every deployment"
+
+
+def test_v2_model_info_debug_log_omits_credentials_of_rows_outside_the_page(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    access_group_router: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    header_value: Final = "-".join(["opaque", "upstream", "token"])
+    proxy_server.llm_model_list[0]["litellm_params"]["extra_headers"] = {"X-Auth-Token": header_value}
+    logged: Final[list[str]] = []
+
+    def record(msg: str, *args: object, **kw: object) -> None:
+        logged.append(msg % args)
+
+    monkeypatch.setattr(proxy_server.verbose_proxy_logger, "debug", record)
+    with auth_as():
+        payload: Final[dict[str, list[dict[str, dict[str, str]]]]] = client.get(
+            "/v2/model/info", params={"page": 2, "size": 1}
+        ).json()
+    assert [row["model_info"]["id"] for row in payload["data"]] == ["sales-wildcard"], payload
+    assert header_value not in "\n".join(logged), "rows left unmasked for a later page must not reach the debug log"
 
 
 def test_v2_model_info_access_group_filters_rows_and_total(client, auth_as, access_group_router):

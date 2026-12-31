@@ -67,7 +67,7 @@ def _as_proxy_exception(e: Exception, general_settings: Mapping[str, object] = E
         return ModelAccessDeniedProxyException(
             message=str(e.detail),
             internal_message=e.internal_message,
-            type=ProxyErrorTypes.auth_error,
+            type=e.error_type,
             param=None,
             code=e.status_code,
         )

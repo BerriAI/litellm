@@ -54,6 +54,10 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import OPENAI_LATE_SSE_FRAMING, ProxyBaseLLMRequestProcessing
+from litellm.proxy.middleware.billable_request_metrics_middleware import (
+    BillableCategory,
+    BillableRequestMetricsMiddleware,
+)
 from litellm.proxy.proxy_server import UserApiKeyCache
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     BaseOpenAIPassThroughHandler,
@@ -2179,6 +2183,44 @@ class TestBedrockPassthroughAwsErrors:
         assert response.headers["llm_provider-x-amzn-requestid"] == "req-1"
 
     @pytest.mark.asyncio
+    async def test_bedrock_signature_error_reaches_the_caller_without_the_proxys_signing_details(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(litellm, "callbacks", [])
+        session_token: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+        canonical_string: Final = (
+            "POST\n/model/m/converse\n\nhost:bedrock-runtime.us-east-1.amazonaws.com\n"
+            f"x-amz-security-token:{session_token}\n\nhost;x-amz-security-token\n{hashlib.sha256(b'{}').hexdigest()}"
+        )
+        string_to_sign: Final = (
+            "AWS4-HMAC-SHA256\n20261222T072030Z\n20261222/us-east-1/bedrock/aws4_request\n"
+            f"{hashlib.sha256(canonical_string.encode()).hexdigest()}"
+        )
+        error: Final = _bedrock_status_error(
+            403,
+            json.dumps(
+                {
+                    "message": "The request signature we calculated does not match the signature you provided."
+                    f"\n\nThe Canonical String for this request should have been\n'{canonical_string}'"
+                    f"\n\nThe String-to-Sign should have been\n'{string_to_sign}'\n"
+                }
+            ).encode(),
+            {
+                "x-amzn-errortype": "InvalidSignatureException:"
+                "http://internal.amazon.com/coral/com.amazon.coral.service/"
+            },
+        )
+
+        response: Final = await self._answer(error)
+
+        assert response.status_code == 403
+        assert response.headers["x-amzn-errortype"].startswith("InvalidSignatureException")
+        message: Final = json.loads(response.body)["message"]
+        assert message.startswith("The request signature we calculated does not match")
+        assert "should have been\nREDACTED" in message
+        assert not [detail for detail in (session_token, canonical_string, string_to_sign) if detail in message]
+
+    @pytest.mark.asyncio
     async def test_arn_model_error_reaches_the_caller_as_bedrock_sent_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(litellm, "callbacks", [])
         error: Final = _bedrock_status_error(
@@ -3004,6 +3046,95 @@ class TestVLLMProxyRoute:
 
         assert result == "factory_success"
         mock_factory_route.assert_awaited_once()
+
+
+def _serve_proxy_with_a_vllm_router_model(monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "router-model",
+                    "litellm_params": {
+                        "model": "hosted_vllm/Qwen/Qwen3-0.6B",
+                        "api_base": "http://vllm-upstream.test:8090/v1",
+                        "api_key": "synthetic",
+                    },
+                }
+            ],
+            num_retries=0,
+        ),
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    monkeypatch.setitem(
+        proxy_server.app.dependency_overrides, user_api_key_auth, lambda: UserAPIKeyAuth(api_key="sk-virtual")
+    )
+    return TestClient(proxy_server.app)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("status_code", [429, 503])
+def test_vllm_router_model_route_relays_the_error_status_the_deployment_answered_with(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, status_code: int, stream: bool
+) -> None:
+    upstream_body: Final = b'{"error":{"message":"unavailable","type":"service_unavailable"}}'
+    client: Final = _serve_proxy_with_a_vllm_router_model(monkeypatch)
+
+    with respx.mock(assert_all_called=True) as upstream:
+        upstream.post("http://vllm-upstream.test:8090/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                status_code, content=upstream_body, headers={"content-type": "application/json", "retry-after": "7"}
+            )
+        )
+        response: Final = client.post(
+            "/vllm/chat/completions",
+            json={"model": "router-model", "messages": [{"role": "user", "content": "hi"}], "stream": stream},
+        )
+
+    assert (response.status_code, response.content) == (status_code, upstream_body)
+    assert response.headers["retry-after"] == "7"
+    assert response.headers["content-type"] == "application/json"
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "LiteLLM Proxy" and record.levelname == "WARNING"
+    ] == [f"vLLM pass-through relayed status {status_code} from the deployment for chat/completions"]
+
+
+class _DeploymentHookThatRaises(CustomLogger):
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error: Final = error
+
+    async def async_pre_call_deployment_hook(
+        self, kwargs: dict[str, object], call_type: CallTypes | None
+    ) -> dict[str, object] | None:
+        raise self.error
+
+
+def test_vllm_router_model_route_does_not_relay_an_error_status_the_deployment_did_not_answer_with(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    error: Final = _status_error(
+        401,
+        b'{"detail":"guardrail service rejected its own credential"}',
+        {"content-type": "application/json"},
+        "https://guardrail-service.test/v1/scan",
+        httpx.Response.raise_for_status,
+    )
+    client: Final = _serve_proxy_with_a_vllm_router_model(monkeypatch)
+    monkeypatch.setattr(litellm, "callbacks", [_DeploymentHookThatRaises(error)])
+
+    with pytest.raises(httpx.HTTPStatusError) as raised:
+        client.post(
+            "/vllm/chat/completions", json={"model": "router-model", "messages": [{"role": "user", "content": "hi"}]}
+        )
+
+    assert raised.value is error
 
 
 @pytest.mark.parametrize(
@@ -6268,6 +6399,7 @@ class TestAzureProxyRouteCrossIndexAuthorization:
     async def test_authorizes_the_targeted_index(self):
         index_object = MagicMock()
         index_object.litellm_params.vector_store_name = "my-store"
+        index_object.litellm_params.vector_store_index = "my-real-index"
         vector_store = {"litellm_params": {"api_base": "https://svc.search.windows.net"}}
 
         with (
@@ -6354,6 +6486,173 @@ class TestAzureProxyRouteCrossIndexAuthorization:
             assert mock_handler.await_args.kwargs["custom_llm_provider"] == litellm.LlmProviders.AZURE
 
 
+@pytest.fixture
+def azure_ai_search_virtual_index_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[Callable[[UserAPIKeyAuth], TestClient]]:
+    from litellm.proxy import proxy_server
+    from litellm.types.vector_stores import IndexCreateLiteLLMParams, LiteLLM_ManagedVectorStoreIndex
+    from litellm.vector_stores.vector_store_registry import VectorStoreIndexRegistry, VectorStoreRegistry
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=[]))
+    monkeypatch.setattr(
+        litellm,
+        "vector_store_index_registry",
+        VectorStoreIndexRegistry(
+            vector_store_indexes=[
+                LiteLLM_ManagedVectorStoreIndex(
+                    id="idx-1",
+                    index_name="virtual-idx",
+                    litellm_params=IndexCreateLiteLLMParams(vector_store_index="real-idx", vector_store_name="search"),
+                )
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        litellm,
+        "vector_store_registry",
+        VectorStoreRegistry(
+            vector_stores=[
+                {
+                    "vector_store_id": "can-be-anything",
+                    "vector_store_name": "search",
+                    "custom_llm_provider": "azure_ai",
+                    "litellm_params": {
+                        "vector_store_name": "search",
+                        "api_base": "https://svc.search.windows.net",
+                        "api_key": "search-admin-key",
+                    },
+                }
+            ]
+        ),
+    )
+
+    def client_as(caller: UserAPIKeyAuth) -> TestClient:
+        monkeypatch.setitem(proxy_server.app.dependency_overrides, user_api_key_auth, lambda: caller)
+        return TestClient(proxy_server.app)
+
+    yield client_as
+
+
+DEVELOPER_KEY_ON_VIRTUAL_INDEX: Final = UserAPIKeyAuth(
+    api_key="sk-developer",
+    metadata={"allowed_vector_store_indexes": [{"index_name": "virtual-idx", "index_permissions": ["read", "write"]}]},
+)
+
+
+@pytest.mark.parametrize(
+    "method, path, body, upstream_path",
+    [
+        ("POST", "indexes/virtual-idx/docs/search", {"search": "refund"}, "/indexes/real-idx/docs/search"),
+        (
+            "POST",
+            "indexes/virtual-idx/docs/index",
+            {"value": [{"@search.action": "upload", "id": "1", "content": "refund policy"}]},
+            "/indexes/real-idx/docs/index",
+        ),
+        ("GET", "indexes/virtual-idx/docs/$count", None, "/indexes/real-idx/docs/$count"),
+        ("GET", "indexes/virtual-idx", None, "/indexes/real-idx"),
+        ("GET", "indexes/virtual-idx/docs/virtual-idx", None, "/indexes/real-idx/docs/virtual-idx"),
+        (
+            "POST",
+            "indexes/virtual-idx/docs/search",
+            {"search": "*", "name": "virtual-idx"},
+            "/indexes/real-idx/docs/search",
+        ),
+    ],
+)
+def test_azure_ai_search_virtual_index_reaches_azure_as_the_mapped_index(
+    azure_ai_search_virtual_index_client: Callable[[UserAPIKeyAuth], TestClient],
+    method: str,
+    path: str,
+    body: dict[str, object] | None,
+    upstream_path: str,
+) -> None:
+    client: Final = azure_ai_search_virtual_index_client(DEVELOPER_KEY_ON_VIRTUAL_INDEX)
+    with respx.mock(assert_all_called=True) as upstream:
+        azure: Final = upstream.route(host="svc.search.windows.net").mock(
+            return_value=httpx.Response(200, json={"value": []})
+        )
+        response: Final = client.request(method, f"/azure_ai/{path}?api-version=2024-07-01", json=body)
+
+        assert response.status_code == 200
+        sent: Final = azure.calls.last.request
+        assert (sent.method, sent.url.path, sent.url.params["api-version"]) == (method, upstream_path, "2024-07-01")
+        assert sent.headers["api-key"] == "search-admin-key"
+        assert json.loads(sent.content or b"null") == body
+
+
+@pytest.mark.parametrize(
+    "sent_name, upstream_name",
+    [("virtual-idx", "real-idx"), ("some-other-idx", "some-other-idx")],
+)
+def test_azure_ai_search_index_definition_put_names_the_mapped_index(
+    azure_ai_search_virtual_index_client: Callable[[UserAPIKeyAuth], TestClient], sent_name: str, upstream_name: str
+) -> None:
+    client: Final = azure_ai_search_virtual_index_client(
+        UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    )
+    fields: Final = [{"name": "id", "type": "Edm.String", "key": True}]
+    with respx.mock(assert_all_called=True) as upstream:
+        azure: Final = upstream.route(host="svc.search.windows.net").mock(
+            return_value=httpx.Response(201, json={"name": upstream_name})
+        )
+        response: Final = client.put(
+            "/azure_ai/indexes/virtual-idx?api-version=2024-07-01", json={"name": sent_name, "fields": fields}
+        )
+
+        assert response.status_code == 201
+        sent: Final = azure.calls.last.request
+        assert (sent.method, sent.url.path) == ("PUT", "/indexes/real-idx")
+        assert json.loads(sent.content) == {"name": upstream_name, "fields": fields}
+
+
+@pytest.mark.parametrize(
+    "sent_name, upstream_name",
+    [("virtual-idx", "real-idx"), ("some-other-idx", "some-other-idx")],
+)
+def test_azure_ai_search_index_definition_put_in_a_custom_body_names_the_mapped_index(
+    azure_ai_search_virtual_index_client: Callable[[UserAPIKeyAuth], TestClient], sent_name: str, upstream_name: str
+) -> None:
+    client: Final = azure_ai_search_virtual_index_client(
+        UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    )
+    fields: Final = [{"name": "id", "type": "Edm.String", "key": True}]
+    with respx.mock(assert_all_called=True) as upstream:
+        azure: Final = upstream.route(host="svc.search.windows.net").mock(
+            return_value=httpx.Response(201, json={"name": upstream_name})
+        )
+        response: Final = client.put(
+            "/azure_ai/indexes/virtual-idx?api-version=2024-07-01",
+            json={"custom_body": {"name": sent_name, "fields": fields}},
+        )
+
+        assert response.status_code == 201, response.text
+        sent: Final = azure.calls.last.request
+        assert (sent.method, sent.url.path) == ("PUT", "/indexes/real-idx")
+        assert json.loads(sent.content) == {"name": upstream_name, "fields": fields}
+
+
+def test_azure_ai_search_index_delete_on_the_virtual_index_deletes_the_mapped_index(
+    azure_ai_search_virtual_index_client: Callable[[UserAPIKeyAuth], TestClient],
+) -> None:
+    client: Final = azure_ai_search_virtual_index_client(
+        UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    )
+    with respx.mock(assert_all_called=True) as upstream:
+        azure: Final = upstream.route(host="svc.search.windows.net").mock(return_value=httpx.Response(204))
+        response: Final = client.delete("/azure_ai/indexes/virtual-idx?api-version=2024-07-01")
+
+        assert response.status_code == 204
+        sent: Final = azure.calls.last.request
+        assert (sent.method, sent.url.path, sent.headers["api-key"]) == (
+            "DELETE",
+            "/indexes/real-idx",
+            "search-admin-key",
+        )
+
+
 def _serve_proxy_with_vector_store_tables(
     monkeypatch: pytest.MonkeyPatch, index_rows: AsyncMock, store_rows: AsyncMock
 ) -> TestClient:
@@ -6403,7 +6702,7 @@ class TestManagedIndexCreatedOnAnotherReplica:
         client: Final = _serve_proxy_with_vector_store_tables(monkeypatch, index_rows, store_rows)
 
         with respx.mock(assert_all_called=True) as upstream:
-            search: Final = upstream.post("https://svc.search.windows.net/indexes/kb-new/docs/search").mock(
+            search: Final = upstream.post("https://svc.search.windows.net/indexes/physical-index/docs/search").mock(
                 return_value=httpx.Response(200, json={"value": [{"id": "doc-1"}]})
             )
             response: Final = client.post(
@@ -7160,6 +7459,94 @@ class TestTranscribeProxyRoute:
         from litellm.proxy._types import LiteLLMRoutes
 
         assert "/transcribe" in LiteLLMRoutes.mapped_pass_through_routes.value
+
+
+_AWS_SESSION_TOKEN: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+_BEDROCK_AGENT_RUNTIME_UPSTREAM: Final = "https://bedrock-agent-runtime.us-west-2.amazonaws.com/"
+
+
+def _canonical_request_of(request: httpx.Request) -> str:
+    return (
+        f"{request.method}\n{request.url.path}\n\nhost:{request.url.host}\n"
+        f"x-amz-security-token:{request.headers['x-amz-security-token']}\n\nhost;x-amz-security-token\n"
+        f"{hashlib.sha256(request.content).hexdigest()}"
+    )
+
+
+def _rejecting_the_signature(request: httpx.Request) -> httpx.Response:
+    canonical_request: Final = _canonical_request_of(request)
+    string_to_sign: Final = (
+        "AWS4-HMAC-SHA256\n20261222T072030Z\n20261222/us-west-2/service/aws4_request\n"
+        f"{hashlib.sha256(canonical_request.encode()).hexdigest()}"
+    )
+    return httpx.Response(
+        403,
+        json={
+            "__type": "InvalidSignatureException",
+            "message": "The request signature we calculated does not match the signature you provided."
+            f"\n\nThe Canonical String for this request should have been\n'{canonical_request}'"
+            f"\n\nThe String-to-Sign should have been\n'{string_to_sign}'\n",
+        },
+        headers={
+            "x-amzn-errortype": "InvalidSignatureException:http://internal.amazon.com/coral/com.amazon.coral.service/"
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("route", "body", "upstream_url"),
+    (
+        pytest.param(
+            "/transcribe/StartTranscriptionJob",
+            dict(TestTranscribeProxyRoute.START_JOB_BODY),
+            TRANSCRIBE_UPSTREAM,
+            id="transcribe",
+        ),
+        pytest.param(
+            "/comprehendmedical/DetectEntitiesV2",
+            {"Text": "Patient was prescribed 40mg atorvastatin daily."},
+            "https://comprehendmedical.us-west-2.amazonaws.com/",
+            id="comprehend-medical",
+        ),
+        pytest.param(
+            "/bedrock/knowledgebases/KB1234567/retrieve",
+            {"retrievalQuery": {"text": "hi"}},
+            f"{_BEDROCK_AGENT_RUNTIME_UPSTREAM}knowledgebases/KB1234567/retrieve",
+            id="bedrock-agent-runtime",
+        ),
+        pytest.param(
+            "/bedrock/agents/AGENT1/agentAliases/ALIAS1/sessions/stream-chat-42/text",
+            {"inputText": "hi"},
+            f"{_BEDROCK_AGENT_RUNTIME_UPSTREAM}agents/AGENT1/agentAliases/ALIAS1/sessions/stream-chat-42/text",
+            id="bedrock-agent-runtime-streamed",
+        ),
+    ),
+)
+def test_an_aws_signature_rejection_on_an_aws_pass_through_route_keeps_the_signing_details_out_of_the_reply(
+    transcribe_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    body: dict[str, object],
+    upstream_url: str,
+) -> None:
+    monkeypatch.setenv("AWS_SESSION_TOKEN", _AWS_SESSION_TOKEN)
+    with respx.mock(assert_all_called=True) as upstream:
+        aws_route: Final = upstream.post(upstream_url).mock(side_effect=_rejecting_the_signature)
+        response: Final = transcribe_client.post(route, json=body)
+
+    sent: Final = aws_route.calls[0].request
+    assert sent.headers["x-amz-security-token"] == _AWS_SESSION_TOKEN
+    assert response.status_code == 403
+    assert response.headers["x-amzn-errortype"].startswith("InvalidSignatureException")
+    reply: Final = response.json()
+    assert reply["__type"] == "InvalidSignatureException"
+    assert reply["message"].startswith("The request signature we calculated does not match")
+    assert "should have been\nREDACTED" in reply["message"]
+    assert not [
+        detail
+        for detail in (_AWS_SESSION_TOKEN, hashlib.sha256(sent.content).hexdigest(), "host;x-amz-security-token")
+        if detail in response.text
+    ]
 
 
 LIVE_RESOURCE_PATH = "projects/proj-db/locations/global/publishers/google/models/gemini-live-2.5-flash"
@@ -9050,6 +9437,75 @@ NIM_INFER_BODY = {
 }
 
 
+class _GatewayRequestRoutes:
+    def __init__(self) -> None:
+        self.routes: list[str] = []
+
+    def record(self, *, category: BillableCategory, route: str, status_code: int) -> None:
+        self.routes.append(route)
+
+
+def _metered_app(path: str, handler: Callable[[Request], Awaitable[Response]], sink: _GatewayRequestRoutes) -> FastAPI:
+    app: Final = FastAPI()
+    app.add_api_route(path, handler, methods=["POST"])
+    app.add_middleware(BillableRequestMetricsMiddleware, sink=sink)
+    return app
+
+
+def test_a_vllm_relay_to_a_model_group_named_like_a_file_api_still_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    class GroupRouter:
+        def get_model_names(self) -> list[str]:
+            return ["v1/files"]
+
+        async def allm_passthrough_route(self, **kwargs: object) -> httpx.Response:
+            return httpx.Response(200, json={"data": []})
+
+    monkeypatch.setattr(  # test-quality-ok: vllm_proxy_route reads the proxy's router global
+        "litellm.proxy.proxy_server.llm_router", route_entry_points_to_stubs(GroupRouter())
+    )
+
+    async def relay(request: Request) -> Response:
+        return await vllm_proxy_route(
+            endpoint=request.path_params["endpoint"],
+            request=request,
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
+        )
+
+    sink: Final = _GatewayRequestRoutes()
+    response: Final = TestClient(_metered_app("/vllm/{endpoint:path}", relay, sink)).post(
+        "/vllm/v1/files/v1/infer", json={"model": "v1/files", "input": "hello"}
+    )
+
+    assert response.status_code == 200
+    assert sink.routes == ["/vllm"]
+
+
+def test_a_gigachat_relay_to_a_model_group_named_like_a_file_api_still_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    router: Final = route_entry_points_to_stubs(MagicMock())
+    router.get_model_names = MagicMock(return_value=["v1/files"])
+    router.allm_passthrough_route = AsyncMock(return_value=httpx.Response(200, json={"data": []}))
+    monkeypatch.setattr(  # test-quality-ok: gigachat_proxy_route reads the proxy's router global
+        "litellm.proxy.proxy_server.llm_router", router
+    )
+
+    async def relay(request: Request) -> Response:
+        return await gigachat_proxy_route(
+            endpoint=request.path_params["endpoint"],
+            request=request,
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
+        )
+
+    sink: Final = _GatewayRequestRoutes()
+    response: Final = TestClient(_metered_app("/gigachat/{endpoint:path}", relay, sink)).post(
+        "/gigachat/v1/files/v1/infer", json={"model": "v1/files", "input": "hello"}
+    )
+
+    assert response.status_code == 200
+    assert sink.routes == ["/gigachat"]
+
+
 class TestNvidiaNimProxyRoute:
     def _request(self) -> MagicMock:
         request = MagicMock(spec=Request)
@@ -9108,6 +9564,29 @@ class TestNvidiaNimProxyRoute:
         assert result.status_code == 200
         assert json.loads(result.body) == {"data": [{"index": 0, "bounding_boxes": {}}]}
         assert result.headers["x-nim-request"] == "r1"
+
+    @pytest.mark.parametrize("model_group, counted_routes", [("v1/files", ["/nvidia_nim"]), ("nim-page", [])])
+    def test_a_relay_through_a_group_named_like_a_file_api_still_counts(
+        self, model_group: str, counted_routes: list[str]
+    ) -> None:
+        router: Final = self._recording_router([], {model_group: "nvidia_nim/nvidia/nemoretriever-page-elements-v2"})
+
+        async def relay(request: Request) -> Response:
+            return await relay_nvidia_nim_request(
+                llm_router=router,
+                endpoint=request.path_params["endpoint"],
+                request=request,
+                request_body=dict(NIM_INFER_BODY),
+                user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
+            )
+
+        sink: Final = _GatewayRequestRoutes()
+        client: Final = TestClient(
+            _metered_app("/nvidia_nim/{endpoint:path}", relay, sink), raise_server_exceptions=False
+        )
+        client.post("/nvidia_nim/v1/files/v1/infer", json=NIM_INFER_BODY)
+
+        assert sink.routes == counted_routes
 
     @pytest.mark.asyncio
     async def test_model_group_with_a_slash_is_matched_as_the_longest_leading_path(self):
@@ -12990,6 +13469,50 @@ class TestOpenSearchProxyRoute:
         assert response.status_code == status
         assert _verified_sigv4_scope(route.calls.last.request) == ("aoss", "us-east-1")
 
+    def test_an_aws_signature_rejection_keeps_the_signing_details_out_of_the_reply(
+        self, opensearch_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
+
+        _act_as(monkeypatch, _opensearch_caller("read"))
+        monkeypatch.setattr(
+            litellm,
+            "vector_store_registry",
+            VectorStoreRegistry(
+                [
+                    {
+                        "vector_store_id": "opensearch-store",
+                        "vector_store_name": "opensearch-store",
+                        "custom_llm_provider": "opensearch",
+                        "litellm_params": {
+                            "api_base": f"https://{OPENSEARCH_HOST}",
+                            "aws_access_key_id": OPENSEARCH_ACCESS_KEY,
+                            "aws_secret_access_key": OPENSEARCH_SECRET_KEY,
+                            "aws_session_token": _AWS_SESSION_TOKEN,
+                        },
+                    }
+                ]
+            ),
+        )
+        with respx.mock(assert_all_called=True) as upstream:
+            route: Final = upstream.post(f"{DOCS_UPSTREAM}/_search").mock(side_effect=_rejecting_the_signature)
+            response: Final = opensearch_client.post(
+                "/opensearch/docs/_search", content=self.SEARCH_BODY, headers={"Content-Type": JSON_TYPE}
+            )
+
+        sent: Final = route.calls.last.request
+        assert sent.headers["x-amz-security-token"] == _AWS_SESSION_TOKEN
+        assert response.status_code == 403
+        assert response.headers["x-amzn-errortype"].startswith("InvalidSignatureException")
+        message: Final = response.json()["message"]
+        assert message.startswith("The request signature we calculated does not match")
+        assert "should have been\nREDACTED" in message
+        assert not [
+            detail
+            for detail in (_AWS_SESSION_TOKEN, hashlib.sha256(sent.content).hexdigest(), "host;x-amz-security-token")
+            if detail in response.text
+        ]
+
     def test_a_proxy_admin_can_call_an_unlisted_api(
         self, opensearch_client: TestClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -13544,3 +14067,46 @@ class TestOpenSearchProxyRoute:
         policy: Final = json.loads(sts.assume_role_with_web_identity.call_args.kwargs["Policy"])
         granted: Final = frozenset(action for statement in policy["Statement"] for action in statement["Action"])
         assert (response.status_code, action in granted) == (200, True)
+
+
+def test_azure_ai_search_mapped_index_named_like_a_stream_is_relayed_as_a_plain_response(
+    azure_ai_search_virtual_index_client: Callable[[UserAPIKeyAuth], TestClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.types.vector_stores import IndexCreateLiteLLMParams, LiteLLM_ManagedVectorStoreIndex
+    from litellm.vector_stores.vector_store_registry import VectorStoreIndexRegistry
+
+    client: Final = azure_ai_search_virtual_index_client(
+        UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    )
+    monkeypatch.setattr(
+        litellm,
+        "vector_store_index_registry",
+        VectorStoreIndexRegistry(
+            vector_store_indexes=[
+                LiteLLM_ManagedVectorStoreIndex(
+                    id="idx-1",
+                    index_name="virtual-idx",
+                    litellm_params=IndexCreateLiteLLMParams(
+                        vector_store_index="downstream-docs", vector_store_name="search"
+                    ),
+                )
+            ]
+        ),
+    )
+    uploaded: Final = {"value": [{"key": "1", "status": True, "statusCode": 201}]}
+    with respx.mock(assert_all_called=True) as upstream:
+        upstream.route(host="svc.search.windows.net", path="/indexes/downstream-docs/docs/index").mock(
+            return_value=httpx.Response(200, json=uploaded)
+        )
+        response: Final = client.post(
+            "/azure_ai/indexes/virtual-idx/docs/index?api-version=2024-07-01",
+            json={"value": [{"@search.action": "upload", "id": "1"}]},
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == uploaded
+    assert response.headers["content-length"] == str(len(response.content))
+    assert (
+        response.headers["x-litellm-model-api-base"]
+        == "https://svc.search.windows.net/indexes/downstream-docs/docs/index"
+    )

@@ -148,7 +148,6 @@ def test_records_model_provider_and_cost_on_logging_details():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ("decisions", "evaluation"), ids=("decisions", "legacy-evaluation"))
 @pytest.mark.parametrize("guardrail_cost", [0.0, 0.25])
 @pytest.mark.parametrize("metadata_slot", ["metadata", "litellm_metadata"])
 @pytest.mark.parametrize(
@@ -167,7 +166,6 @@ async def test_oss_gateway_accounts_for_checkpoint_usage_and_registered_cost(
     guardrail_cost: float,
     provider: str,
     requested: str,
-    mode: Literal["decisions", "evaluation"],
 ) -> None:
     checkpoint: Final = routing_model or requested
     model: Final = f"{provider}/{checkpoint}"
@@ -177,7 +175,7 @@ async def test_oss_gateway_accounts_for_checkpoint_usage_and_registered_cost(
         "input_cost_per_token": input_rate,
         "output_cost_per_token": output_rate,
         "litellm_provider": provider,
-        "mode": mode,
+        "mode": "decisions",
     }
     monkeypatch.setitem(litellm.model_cost, model, pricing_row)
     start: Final = datetime.now()

@@ -98,6 +98,30 @@ def calculate_image_token_cost(
     return input_cost + output_cost
 
 
+def _image_cache_details(
+    cached_details: object,
+    cached_tokens: int,
+    prompt_tokens: int,
+    text_tokens: int | None,
+    image_tokens: int | None,
+    *,
+    infer_full_cache_split: bool,
+) -> CachedTokensDetails | None:
+    supplied: Final = (
+        None if cached_details is None else CachedTokensDetails.model_validate(cached_details, from_attributes=True)
+    )
+    split_is_complete: Final = (
+        supplied is not None and (supplied.text_tokens or 0) + (supplied.image_tokens or 0) == cached_tokens
+    )
+    if (
+        infer_full_cache_split
+        and not split_is_complete
+        and cached_tokens == prompt_tokens == (text_tokens or 0) + (image_tokens or 0)
+    ):
+        return CachedTokensDetails(text_tokens=text_tokens, image_tokens=image_tokens)
+    return supplied
+
+
 def calculate_image_response_cost_from_usage(
     model: str,
     image_response: ImageResponse,
@@ -107,6 +131,7 @@ def calculate_image_response_cost_from_usage(
     service_tier: str | None = None,
     *,
     report_token_cost: ImageTokenCostReporter | None = None,
+    infer_full_cache_split: bool = False,
 ) -> float | None:
     """
     Calculate image generation cost from usage metadata when available.
@@ -134,7 +159,9 @@ def calculate_image_response_cost_from_usage(
     if model_info is not None and not prices_tokens(model_info):
         return None
 
-    input_tokens_details: Final[object] = getattr(usage, "input_tokens_details", None)
+    input_tokens_details: Final[object] = getattr(usage, "input_tokens_details", None) or getattr(
+        usage, "prompt_tokens_details", None
+    )
     prompt_tokens_details: PromptTokensDetailsWrapper | None = None
     if input_tokens_details is not None:
         # input_tokens_details may be a dict (e.g. OpenAI image edit responses)
@@ -153,8 +180,13 @@ def calculate_image_response_cost_from_usage(
             text_tokens=input_text_tokens,
             image_tokens=input_image_tokens,
             cached_tokens=input_cached_tokens,
-            cached_tokens_details=(
-                CachedTokensDetails.model_validate(cached_details) if cached_details is not None else None
+            cached_tokens_details=_image_cache_details(
+                cached_details=cached_details,
+                cached_tokens=input_cached_tokens,
+                prompt_tokens=prompt_tokens,
+                text_tokens=input_text_tokens,
+                image_tokens=input_image_tokens,
+                infer_full_cache_split=infer_full_cache_split,
             ),
         )
 

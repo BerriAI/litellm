@@ -29,7 +29,7 @@ vi.mock("@/components/organisms/create_key_button", () => ({
 
 vi.mock("@/components/networking", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/components/networking")>()),
-  getGuardrailsList: vi.fn().mockResolvedValue({ guardrails: [{ guardrail_name: "pii-guard" }] }),
+  getUsableGuardrailsList: vi.fn().mockResolvedValue({ guardrails: [{ guardrail_name: "pii-guard" }] }),
 }));
 
 vi.mock("@/components/key_team_helpers/fetch_available_models_team_key", () => ({

@@ -443,7 +443,11 @@ def _billed_chat_cost(model_id: str) -> float:
 
 @pytest.mark.parametrize(
     ("deprecated_slug", "current_slug"),
-    (("deepseek-v4.1-flash-fast-fp4", "deepseek-v4.1-flash-fast"),),
+    (
+        ("glm-5.3-fp4", "glm-5.3-fast"),
+        ("glm-5.3", "glm-5.3-fast"),
+        ("deepseek-v4.1-flash-fast-fp4", "deepseek-v4.1-flash-fast"),
+    ),
 )
 def test_coralbricks_deprecated_slug_bills_like_its_current_slug(deprecated_slug: str, current_slug: str):
     current_cost: Final = _billed_chat_cost(current_slug)
@@ -451,42 +455,55 @@ def test_coralbricks_deprecated_slug_bills_like_its_current_slug(deprecated_slug
     assert _billed_chat_cost(deprecated_slug) == pytest.approx(current_cost)
 
 
-# USD per million tokens: (input, cached input, output), from https://www.coralbricks.ai/pricing, checked 2026-12-12
+# USD per million tokens: (input, cached input, output), from https://www.coralbricks.ai/pricing, checked 2026-12-31
 PUBLISHED_RATES: Final = {
-    "coralbricks/deepseek-v4.1-flash-fast": (0.45, 0.009, 1.80),
-    "coralbricks/deepseek-v4.1-flash-fast-fp4": (0.45, 0.009, 1.80),
+    "coralbricks/deepseek-v4.1-flash-fast": (0.325, 0.0065, 1.30),
+    "coralbricks/deepseek-v4.1-flash-fast-fp4": (0.325, 0.0065, 1.30),
     "coralbricks/deepseek-v4.1-flash": (0.19, 0.008, 0.60),
-    "coralbricks/deepseek-v4.1-flash-value": (0.005, 0.003, 0.57),
+    "coralbricks/deepseek-v4.1-flash-value": (0.005, 0.00225, 0.22),
     "coralbricks/deepseek-v4.1-flash-abliterated": (0.29, 0.029, 0.99),
-    "coralbricks/deepseek-v4.1-flash-abliterated-value": (0.10, 0.013, 0.40),
-    "coralbricks/amazon-ergo-1.0": (0.80, 0.024, 2.40),
-    "coralbricks/amazon-ergo-1.0-value": (0.30, 0.009, 0.90),
+    "coralbricks/deepseek-v4.1-flash-abliterated-value": (0.0938, 0.003, 0.375),
+    "coralbricks/deepseek-v4.1-flash-abliterated-fast": (0.60, 0.06, 1.99),
+    "coralbricks/qwen4-35b-a3b": (0.054, 0.0027, 0.324),
+    "coralbricks/qwen4-35b-a3b-value": (0.03, 0.0015, 0.18),
+    "coralbricks/qwen4-35b-a3b-fast": (0.105, 0.005, 0.63),
+    "coralbricks/qwen4-35b-a3b-abliterated": (0.04, 0.005, 0.15),
+    "coralbricks/qwen4-35b-a3b-abliterated-value": (0.03, 0.00375, 0.1125),
+    "coralbricks/qwen4-35b-a3b-abliterated-fast": (0.07, 0.00875, 0.2625),
+    "coralbricks/glm-5.4-value": (0.28, 0.052, 0.88),
+    "coralbricks/glm-5.4-abliterated-value": (0.40, 0.074, 1.26),
 }
-TEXT_ONLY: Final = frozenset({"coralbricks/amazon-ergo-1.0", "coralbricks/amazon-ergo-1.0-value"})
-# Output-token limit per model; every model reads up to 1M input tokens.
-MAX_OUTPUT_TOKENS: Final = {key: 393_216 for key in PUBLISHED_RATES} | {
-    key: 131_072
-    for key in (
-        "coralbricks/deepseek-v4.1-flash-abliterated",
-        "coralbricks/deepseek-v4.1-flash-abliterated-value",
-        *TEXT_ONLY,
-    )
-}
+# GLM 5.3 is retired. Its rows stay, marked deprecated, so past usage still prices.
+RETIRED: Final = frozenset({"coralbricks/glm-5.3", "coralbricks/glm-5.3-fast", "coralbricks/glm-5.3-fp4"})
 
 
-def test_coralbricks_cost_map_lists_only_served_models_at_published_rates():
+def _max_output_tokens(key: str) -> int:
+    is_plain_deepseek: Final = key.startswith("coralbricks/deepseek-") and "abliterated" not in key
+    return 393_216 if is_plain_deepseek else 131_072
+
+
+def test_coralbricks_cost_map_prices_every_served_model_at_published_rates():
     rows: Final = {key: row for key, row in litellm.model_cost.items() if key.startswith("coralbricks/")}
-    assert set(rows) == set(PUBLISHED_RATES)
+    assert set(rows) == set(PUBLISHED_RATES) | RETIRED
     for key, (input_rate, cached_rate, output_rate) in PUBLISHED_RATES.items():
         row = rows[key]
+        assert "deprecation_date" not in row, key
         assert row["input_cost_per_token"] * 1e6 == pytest.approx(input_rate), key
         assert row["cache_read_input_token_cost"] * 1e6 == pytest.approx(cached_rate), key
         assert row["output_cost_per_token"] * 1e6 == pytest.approx(output_rate), key
         # A cache write carries no surcharge: written tokens cost the input rate.
         assert row["cache_creation_input_token_cost"] == row["input_cost_per_token"], key
         assert row["max_input_tokens"] == 1_048_576, key
-        assert row["max_output_tokens"] == MAX_OUTPUT_TOKENS[key], key
-        assert row["supports_vision"] is (key not in TEXT_ONLY), key
+        assert row["max_output_tokens"] == _max_output_tokens(key), key
+        assert row["supports_vision"] is True, key
+        assert row.get("supports_video_input", False) is ("qwen4" in key), key
+
+
+@pytest.mark.parametrize("key", sorted(RETIRED))
+def test_coralbricks_retired_models_point_at_a_served_successor(key: str):
+    row: Final = litellm.model_cost[key]
+    assert row["deprecation_date"], key
+    assert row["successor_model"] in PUBLISHED_RATES, key
 
 
 def test_coralbricks_streaming_chat_cost_includes_cache_write_and_cached_read():

@@ -27,6 +27,7 @@ import styles from "./explore.module.css";
 import { toast } from "@/lib/toast";
 import { DEBOUNCE_WAIT_MS } from "@/utils/debounceConstants";
 
+import { ArtifactSettings } from "./ArtifactSettings";
 import { ArtifactShareDialog } from "./ArtifactShareDialog";
 import { ARTIFACT_PREVIEW_KEY } from "./ArtifactCover";
 import { ArtifactLibrary, LibraryGallery, libraryViews } from "./ArtifactLibrary";
@@ -277,6 +278,7 @@ export function ArtifactsView({ scope, enabled, section, isAdmin }: ArtifactsVie
             search={search}
             onSearch={(value) => void setSearch(value || null)}
             isAdmin={isAdmin}
+            settings={<ArtifactSettings isAdmin={isAdmin} page={firstPage} onSaved={invalidateList} />}
             recommendObjectStorage={shouldRecommendObjectStorage(firstPage, enabled, error)}
             onRefresh={() => {
               void invalidateList();
@@ -314,9 +316,9 @@ export function ArtifactsView({ scope, enabled, section, isAdmin }: ArtifactsVie
         allowSharingWithEveryone={Boolean(firstPage?.allow_sharing_with_everyone)}
         isSaving={shareMutation.isPending}
         onClose={() => setSharing(null)}
-        onSave={(nextVisibility, shareWith) => {
+        onSave={async (nextVisibility, shareWith) => {
           if (sharing) {
-            shareMutation.mutate({ artifact: sharing, visibility: nextVisibility, shareWith });
+            await shareMutation.mutateAsync({ artifact: sharing, visibility: nextVisibility, shareWith });
           }
         }}
       />

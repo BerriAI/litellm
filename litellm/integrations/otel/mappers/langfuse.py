@@ -102,9 +102,13 @@ class LangfuseMapper:
         "langfuse.observation.model.parameters": lambda d: json_if(
             collect(LangfuseMapper._MODEL_PARAMS, d.request_params)
         ),
-        LANGFUSE_OBSERVATION_INPUT: lambda d: _masked(serialize_messages(d.messages_in), d.trace.mask_input),
+        LANGFUSE_OBSERVATION_INPUT: lambda d: _masked(
+            serialize_messages(d.messages_in, ensure_ascii=False), d.trace.mask_input
+        ),
         LANGFUSE_OBSERVATION_OUTPUT: lambda d: _masked(
-            d.embedding_output.as_json() if d.embedding_output is not None else serialize_messages(output_messages(d)),
+            d.embedding_output.as_json()
+            if d.embedding_output is not None
+            else serialize_messages(output_messages(d), ensure_ascii=False),
             d.trace.mask_output,
         ),
         "langfuse.observation.usage_details": lambda d: json_if(collect(LangfuseMapper._USAGE_FIELDS, d.usage)),

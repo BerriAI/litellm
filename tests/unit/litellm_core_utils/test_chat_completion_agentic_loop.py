@@ -29,8 +29,10 @@ from contextlib import asynccontextmanager
 from typing import Any, ClassVar, Dict, Final, List, Optional, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 import pytest_asyncio
+import respx
 from openai._legacy_response import LegacyAPIResponse
 
 import litellm
@@ -801,6 +803,43 @@ async def test_acompletion_bills_the_first_call_on_the_failure_log_when_the_foll
     assert logging_obj.model_call_details["response_cost"] == pytest.approx(
         5 * price["input_cost_per_token"] + 3 * price["output_cost_per_token"]
     )
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_a_failing_follow_up_is_retried_as_litellm_num_retries_says(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "num_retries", 2)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            _GateOnlyLogger(
+                plan=AgenticLoopPlan(
+                    run_agentic_loop=True, request_patch=AgenticLoopRequestPatch(messages=_patched_messages())
+                ),
+                tool_calls={"tool_calls": [{"id": "call_abc"}]},
+            )
+        ],
+    )
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx.post("https://followups.test/v1/chat/completions").mock(
+        side_effect=[
+            httpx.Response(200, json=_tool_call_model_response().model_dump()),
+            *(httpx.Response(500, json={"error": {"message": "boom", "type": "server_error"}}) for _ in range(10)),
+        ]
+    )
+
+    with pytest.raises(litellm.InternalServerError):
+        await litellm.acompletion(
+            model="openai/gpt-4o-mini",
+            messages=[{"role": "user", "content": "what is 6*7?"}],
+            api_base="https://followups.test/v1",
+            api_key="unused",
+            max_retries=0,
+        )
+
+    assert upstream.call_count == 4, "the tool call turn is sent once and its follow-up gets 1 attempt plus 2 retries"
 
 
 async def _agentic_turn_with_follow_up(

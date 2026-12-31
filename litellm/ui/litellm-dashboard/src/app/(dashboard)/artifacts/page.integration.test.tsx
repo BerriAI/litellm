@@ -125,6 +125,122 @@ describe("Artifacts page", () => {
     );
   });
 
+  it("lets a gateway admin enable a specific data origin without changing links or images", async () => {
+    const user = userEvent.setup();
+    useAuthorizedMock.mockReturnValue({ userId: "admin", userRole: "Admin", accessToken: "test" });
+    const listing = {
+      artifacts: [],
+      has_more: false,
+      managed_viewer_fields: [],
+      viewer_policy: {
+        allowed_link_domains: ["*"],
+        allowed_image_domains: ["images.example.org"],
+        allowed_data_origins: [],
+      },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (request: Request) => (request.method === "GET" ? json(listing) : respond(request))),
+    );
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Artifact settings" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const control = dialog.getByRole("combobox", { name: "External data" });
+    expect(control).toHaveTextContent("Off");
+    await user.click(control);
+    expect(screen.queryByRole("option", { name: "Any HTTPS destination" })).not.toBeInTheDocument();
+    await user.click(await screen.findByRole("option", { name: "Specific HTTPS origins" }));
+    const input = dialog.getByRole("textbox", { name: "Data origins" });
+    const save = dialog.getByRole("button", { name: "Save changes" });
+    fireEvent.change(input, { target: { value: "https://*.example.org" } });
+    expect(save).toBeDisabled();
+    fireEvent.change(input, { target: { value: "https://Data.example.org:443/\nhttps://data.example.org" } });
+    await user.click(save);
+    await waitFor(() =>
+      expect(requests("PATCH")).toEqual([
+        {
+          method: "PATCH",
+          path: "/update/ui_settings",
+          body: { artifact_allowed_data_origins: ["https://data.example.org"] },
+        },
+      ]),
+    );
+  });
+
+  it("saves settings once when Save changes is clicked again right after the first click", async () => {
+    const user = userEvent.setup();
+    const listing = {
+      artifacts: [],
+      has_more: false,
+      managed_viewer_fields: [],
+      viewer_policy: { allowed_link_domains: [], allowed_image_domains: [], allowed_data_origins: [] },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (request: Request) => (request.method === "GET" ? json(listing) : respond(request))),
+    );
+    useAuthorizedMock.mockReturnValue({ userId: "admin", userRole: "Admin", accessToken: "test" });
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Artifact settings" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    await user.click(dialog.getByRole("combobox", { name: "External links" }));
+    await user.click(await screen.findByRole("option", { name: "Any HTTPS destination" }));
+    const save = dialog.getByRole("button", { name: "Save changes" });
+    fireEvent.click(save);
+    fireEvent.click(save);
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(requests("PATCH")).toHaveLength(1);
+  });
+
+  it("only lets admins edit the fields not managed by config and saves just the changed list", async () => {
+    const user = userEvent.setup();
+    const listing = {
+      artifacts: [],
+      has_more: false,
+      managed_viewer_fields: ["allowed_link_domains", "allowed_data_origins"],
+      viewer_policy: {
+        allowed_link_domains: ["*"],
+        allowed_image_domains: [],
+        allowed_data_origins: ["https://data.example.org"],
+      },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (request: Request) => (request.method === "GET" ? json(listing) : respond(request))),
+    );
+    const reader = renderPage();
+    await screen.findByText("No artifacts yet");
+    expect(screen.queryByRole("button", { name: "Artifact settings" })).not.toBeInTheDocument();
+    reader.unmount();
+    useAuthorizedMock.mockReturnValue({ userId: "admin", userRole: "Admin", accessToken: "test" });
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Artifact settings" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getAllByText("Managed by config")).toHaveLength(2);
+    expect(dialog.getByRole("combobox", { name: "External data" })).toBeDisabled();
+    expect(dialog.getByRole("textbox", { name: "Data origins" })).toBeDisabled();
+    expect(dialog.getByRole("combobox", { name: "External links" })).toBeDisabled();
+    await user.click(dialog.getByRole("combobox", { name: "External images" }));
+    expect(screen.queryByRole("option", { name: "Any HTTPS destination" })).not.toBeInTheDocument();
+    await user.click(await screen.findByRole("option", { name: "Specific domains" }));
+    const images = dialog.getByRole("textbox", { name: "Image domains" });
+    const save = dialog.getByRole("button", { name: "Save changes" });
+    fireEvent.change(images, { target: { value: "*" } });
+    expect(save).toBeDisabled();
+    fireEvent.change(images, { target: { value: "*.Images.Example.org" } });
+    await user.click(save);
+    await waitFor(() =>
+      expect(requests("PATCH")).toEqual([
+        {
+          method: "PATCH",
+          path: "/update/ui_settings",
+          body: { artifact_allowed_image_domains: ["*.images.example.org"] },
+        },
+      ]),
+    );
+  });
+
   it.each([
     ["Admin", true, true],
     ["Admin", false, false],
@@ -276,6 +392,19 @@ describe("Artifacts page", () => {
         },
       ]),
     );
+  });
+
+  it("saves sharing once when Save is clicked again right after the first click", async () => {
+    const user = userEvent.setup();
+    renderPage();
+
+    await openShareDialog(user);
+    const save = screen.getByRole("button", { name: "Save" });
+    fireEvent.click(save);
+    fireEvent.click(save);
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(requests("PATCH")).toHaveLength(1);
   });
 
   it("shows who is already invited and withdraws every invite when they are all removed", async () => {

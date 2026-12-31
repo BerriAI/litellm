@@ -98,7 +98,7 @@ RUST_PRICED_CALL_TYPES: Final = frozenset(
 RUST_PRICED_PROVIDERS: Final = frozenset({"anthropic", "bedrock", "vertex_ai", "azure_ai"})
 
 
-MCP_CALL_TYPE: Final = CallTypes.call_mcp_tool.value
+MCP_CALL_TYPES: Final = frozenset({CallTypes.call_mcp_tool.value, CallTypes.list_mcp_tools.value})
 
 
 class SupportsGet(Protocol):

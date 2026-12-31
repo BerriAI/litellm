@@ -5,6 +5,7 @@
 # +-------------------------------------------------------------+
 #  Thank you users! We ❤️ you! - Krrish & Ishaan
 
+import asyncio
 import fnmatch
 import os
 from collections.abc import Callable, Mapping, Sequence
@@ -14,6 +15,7 @@ import httpx
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from pydantic_core import PydanticSerializationError
 
+import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._version import version as litellm_version
 from litellm.exceptions import GuardrailRaisedException, Timeout
@@ -22,6 +24,14 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
+from litellm.litellm_core_utils.guardrail_token_map import RefusedTokenMap, token_maps_of
+from litellm.litellm_core_utils.url_utils import (
+    BlockedAddressError,
+    SSRFError,
+    hop_headers_for_request,
+    sni_hop_options,
+    validate_url,
+)
 from litellm.llms.base_llm.guardrail_translation.utils import message_without_speech_metadata
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -83,7 +93,7 @@ _HOP_BY_HOP_HEADERS: Final = frozenset(
 )
 
 # Placeholder for headers that exist but are not on the allowlist (we don't expose their value).
-_HEADER_PRESENT_PLACEHOLDER: Final = "[present]"
+HEADER_PRESENT_PLACEHOLDER: Final = "[present]"
 
 _AFTER_CONNECT_FAILURES: Final = (
     httpx.ReadTimeout,
@@ -177,7 +187,7 @@ def _sanitize_inbound_headers(
             except Exception:
                 continue
         else:
-            sanitized[key] = _HEADER_PRESENT_PLACEHOLDER
+            sanitized[key] = HEADER_PRESENT_PLACEHOLDER
 
     return sanitized or None
 
@@ -303,6 +313,13 @@ def _structured_rows_to_write_back(
     )
 
 
+def _without_token_map(response_json: object) -> object:
+    answer: Final = as_str_mapping(response_json)
+    if answer is None:
+        return "<not logged>" if "token_map" in str(response_json) else response_json
+    return {**answer, "token_map": "<not logged>"} if "token_map" in answer else response_json
+
+
 def _guardrail_response_from_json(response_json: object) -> GenericGuardrailAPIResponse:
     if isinstance(response_json, dict):
         return GenericGuardrailAPIResponse.from_dict(response_json)
@@ -349,6 +366,7 @@ class GenericGuardrailAPI(CustomGuardrail):
         streaming_sampling_rate: int | None = None,
         streaming_transform_mode: Literal["block_only", "incremental_diff"] | None = None,
         streaming_buffer_until_moderated: bool | None = None,
+        supports_token_map: bool | None = None,
         num_retries: int | None = None,
         async_handler: AsyncHTTPHandler | None = None,
         fresh_handler_factory: Callable[[], AsyncHTTPHandler] | None = None,
@@ -407,6 +425,9 @@ class GenericGuardrailAPI(CustomGuardrail):
         )
         if streaming_buffer_until_moderated is not None:
             self.streaming_buffer_until_moderated: bool = streaming_buffer_until_moderated
+
+        self._token_map_is_on: bool = supports_token_map is True
+        self._warned_of_an_ignored_token_map: bool = False
 
         # Set supported event hooks
         kwargs.setdefault("supported_event_hooks", list(self.get_supported_event_hooks()))
@@ -492,6 +513,44 @@ class GenericGuardrailAPI(CustomGuardrail):
         """Build HTTP headers for the guardrail API request."""
         return {"Content-Type": "application/json", **self.headers}
 
+    async def _post_to_callback(
+        self, handler: AsyncHTTPHandler, *, json: Mapping[str, object], headers: Mapping[str, str]
+    ) -> httpx.Response:
+        body: Final = dict(json)
+        if not (self.team_submitted and litellm.user_url_validation):
+            return await handler.post(url=self.api_base, json=body, headers=dict(headers), timeout=self.timeout)
+        configured_timeout: Final = self.timeout if self.timeout is not None else handler.timeout
+        # The address check resolves the name, so it runs inside the connect timeout as the transport's own lookup did
+        lookup_deadline: Final = (
+            configured_timeout.connect if isinstance(configured_timeout, httpx.Timeout) else configured_timeout
+        )
+        try:
+            url, host_header = await asyncio.wait_for(
+                asyncio.to_thread(validate_url, self.api_base), timeout=lookup_deadline
+            )
+        except BlockedAddressError:
+            raise
+        except asyncio.TimeoutError as e:  # wait_for raises this, not TimeoutError, on Python 3.10
+            raise httpx.ConnectTimeout(f"Callback address lookup timed out after {lookup_deadline}s") from e
+        except SSRFError as e:
+            # A name that does not resolve is an unreachable callback, as it was before the check
+            raise httpx.ConnectError(str(e)) from e
+        client: Final = handler.client
+        extensions, sni_rewritten = sni_hop_options(client, self.api_base, url, None)
+        pinned_headers: Final = hop_headers_for_request(headers, host_header, close_connection=sni_rewritten)
+        if extensions is None:
+            return await self.async_handler.post(
+                url=url, json=body, headers=pinned_headers, timeout=self.timeout, follow_redirects=False
+            )
+        return await client.post(
+            url,
+            json=body,
+            headers=pinned_headers,
+            timeout=configured_timeout,
+            follow_redirects=False,
+            extensions=extensions,
+        )
+
     def _request_body(
         self,
         guardrail_request: GenericGuardrailAPIRequest,
@@ -568,6 +627,15 @@ class GenericGuardrailAPI(CustomGuardrail):
         verbose_proxy_logger.error("Generic Guardrail API: failed to make request: %s", str(error))
         raise Exception(f"Generic Guardrail API failed: {error}")
 
+    def _accept_checked_inputs(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        checked: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        input_type: Literal["request", "response"],
+    ) -> GenericGuardrailAPIInputs:
+        return checked
+
     async def _post_check(
         self,
         payload: Mapping[str, object],
@@ -577,9 +645,7 @@ class GenericGuardrailAPI(CustomGuardrail):
     ) -> httpx.Response:
         handler: Final = self.fresh_handler_factory() if fresh else self.async_handler
         try:
-            return await handler.post(
-                url=self.api_base, json=dict(payload), headers=dict(headers), timeout=self.timeout
-            )
+            return await self._post_to_callback(handler, json=payload, headers=headers)
         except (Timeout, httpx.TransportError) as error:
             failure: Final = _after_connect_failure(error)
             if retries_left < 1 or failure is None:
@@ -680,7 +746,7 @@ class GenericGuardrailAPI(CustomGuardrail):
             response.raise_for_status()
             response_json: Final = _DECODED_JSON.validate_python(response.json())
 
-            verbose_proxy_logger.debug("Generic Guardrail API response: %s", response_json)
+            verbose_proxy_logger.debug("Generic Guardrail API response: %s", _without_token_map(response_json))
 
             guardrail_response: Final = _guardrail_response_from_json(response_json)
 
@@ -696,7 +762,19 @@ class GenericGuardrailAPI(CustomGuardrail):
                     blocked_content=True,
                 )
 
-            return self._build_guardrail_return_inputs(
+            token_maps: Final = token_maps_of(logging_obj)
+            returned_map: Final = guardrail_response.token_map if input_type == "request" else None
+            if returned_map and not self.supports_token_map():
+                self._warn_once_that_the_token_map_is_ignored()
+            token_map: Final = (
+                token_maps.merged(self.guardrail_name, returned_map)
+                if returned_map is not None and self.supports_token_map()
+                else None
+            )
+            if isinstance(token_map, str):
+                raise RefusedTokenMap(guardrail_name=self.guardrail_name, message=token_map)
+
+            checked: Final = self._build_guardrail_return_inputs(
                 texts=texts,
                 images=images,
                 tools=tools,
@@ -705,6 +783,7 @@ class GenericGuardrailAPI(CustomGuardrail):
                 sent_tool_calls=_SENT_TOOL_CALLS.validate_python(guardrail_request_body.get("tool_calls")),
                 guardrail_response=guardrail_response,
             )
+            accepted: Final = self._accept_checked_inputs(inputs, checked, request_data, input_type)
 
         except GuardrailRaisedException:
             raise
@@ -720,6 +799,23 @@ class GenericGuardrailAPI(CustomGuardrail):
             return self._handle_guardrail_request_error(e, inputs, input_type, logging_obj)
         except Exception as e:
             return self._handle_guardrail_request_error(e, inputs, input_type, logging_obj, is_unreachable=False)
+
+        if token_map is not None:
+            token_maps.keep(self.guardrail_name, token_map)
+        return accepted
+
+    def supports_token_map(self) -> bool:
+        return self._token_map_is_on
+
+    def _warn_once_that_the_token_map_is_ignored(self) -> None:
+        if self._warned_of_an_ignored_token_map:
+            return
+        self._warned_of_an_ignored_token_map = True
+        verbose_proxy_logger.warning(
+            "Guardrail '%s' returned a token_map, which is ignored. The proxy only puts the original values back in the "
+            "reply for a generic_guardrail_api guardrail with supports_token_map: true in its litellm_params.",
+            self.guardrail_name,
+        )
 
     @staticmethod
     def get_config_model() -> type["GuardrailConfigModel"] | None:

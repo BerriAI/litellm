@@ -24,6 +24,7 @@ IndexedKey: TypeAlias = tuple[str, int]
 _TOOL_ADAPTER: Final = TypeAdapter(dict[str, object])
 _DEFAULT_FUNCTION_FIELDS: Final = (("strict", False), ("description", ""))
 _CHAT_TOOL_TOP_LEVEL_KEYS: Final = frozenset({"type", "function"})
+_CUSTOM_TOOL_KEYS: Final = frozenset({"type", "name", "description", "defer_loading", "allowed_callers"})
 _MAX_SCORED_PAIRS: Final = 512
 _MAX_ORDER_CHECKS: Final = 1 << 18
 
@@ -428,6 +429,25 @@ def _rebuilt_namespace(
     return ({**original, "tools": list(rebuilt_members)},)
 
 
+def _rebuilt_custom_tool(original: Tool, flattened: Tool, guardrailed: Tool, converted: Tool) -> Tool | None:
+    function: Final = _function_fields(guardrailed)
+    edits_schema: Final = bool(function.get("strict")) or (
+        function.get("parameters") not in (None, _function_fields(flattened).get("parameters"))
+    )
+    fits_custom_tool: Final = not edits_schema and converted.keys() <= _CUSTOM_TOOL_KEYS | {"parameters", "strict"}
+    suffix: Final = custom_tool_grammar_suffix(original.get("format"))
+    description: Final = str(converted.get("description") or "")
+    if original.get("type") != "custom" or not fits_custom_tool:
+        return None
+    replaced_keys: Final = flattened.keys() | (() if suffix in description else ("format",))
+    return {
+        **{key: value for key, value in original.items() if key not in replaced_keys},
+        **{key: value for key, value in converted.items() if key in _CUSTOM_TOOL_KEYS},
+        "type": "custom",
+        "description": _member_description("description", description, prefix="", suffix=suffix),
+    }
+
+
 def _merged_original(
     original: Tool,
     flattened_group: Sequence[Tool],
@@ -445,9 +465,11 @@ def _merged_original(
         return _rebuilt_namespace(original, members, flattened_group, group_keys, guardrailed_by_key)
     if not guardrailed_group:
         return ()
-    return tuple(
+    converted: Final = tuple(
         LiteLLMCompletionResponsesConfig.transform_chat_completion_tool_params_to_responses_api_tools(guardrailed_group)
     )
+    custom_tool: Final = _rebuilt_custom_tool(original, flattened_group[0], guardrailed_group[0], converted[0])
+    return converted if custom_tool is None else (custom_tool,)
 
 
 def _rebuilds_from_chat_tools(original: Tool, group: Sequence[Tool]) -> bool:

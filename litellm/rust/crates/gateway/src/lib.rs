@@ -105,6 +105,8 @@ pub struct Inference {
 
 /// Whether a license is set at all is all the proxy asks before it honors a reserved priority.
 const LICENSE: &str = "LITELLM_LICENSE";
+/// The version of the Python proxy the gateway runs in front of, set by its supervisor.
+const VERSION: &str = "LITELLM_FORWARD_VERSION";
 
 /// The inference routes of `config` with the callbacks the gateway runs around their calls, in
 /// the order the proxy runs them: with a `spend_log`, the caller's budget checks first, as Python
@@ -211,7 +213,7 @@ pub(crate) async fn inference_over(
             .chain(spend_log.map(SpendLog::to_registered))
             .collect(),
     )?
-    .logging_over(router.clone())
+    .logging_over(router.clone(), resources.environment.get(VERSION))
     .recording_into(services.clone());
     let gateway = Gateway::new(
         resources.core.clone(),
@@ -342,6 +344,7 @@ mod tests {
             &Environment::default(),
             std::time::Duration::from_secs(10),
             crate::host::auth::keys::memory_cache(),
+            litellm_config::SpendSettings::default(),
         );
         let inference = build_inference(
             &config,
