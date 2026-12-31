@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from math import log
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Final
+from typing import TYPE_CHECKING, Annotated, Final, Literal
 
 import httpx
 from httpx._types import RequestFiles
@@ -70,6 +70,7 @@ class _TaskUsage(BaseModel, frozen=True):
     fps: int | None = None
     SR: int | None = None
     ratio: str | None = None
+    dynamic_range: str | None = None
 
 
 class _TaskResponse(BaseModel, frozen=True):
@@ -123,6 +124,7 @@ _INPUT_KEYS: Final = ("media", "negative_prompt", *_LEGACY_INPUT_KEYS)
 
 _REFERENCE_INPUT_FIELD: Final = "dashscope_video_reference_input"
 _MEDIA_REFERENCE_TYPES: Final = frozenset({"first_frame", "reference_image"})
+_DEFAULT_DURATION_FIELD: Final = "dashscope_video_default_duration"
 
 DASHSCOPE_DEFAULT_DURATION_SECONDS: Final = 5
 DASHSCOPE_DEFAULT_RESOLUTION: Final = "1080P"
@@ -136,6 +138,7 @@ _PARAMETER_KEYS: Final = (
     "seed",
     "prompt_extend",
     "watermark",
+    "dynamic_range",
 )
 
 # Rebuilt into the body by transform_video_create_request, consumed by the http handler, or stamped by the
@@ -159,15 +162,21 @@ _TIER_COST_FIELDS: Final = MappingProxyType(
         "480P": "output_cost_per_second_480p",
         "720P": "output_cost_per_second_720p",
         "1080P": "output_cost_per_second",
+        "4K": "output_cost_per_second_4k",
+        "4K HDR": "output_cost_per_second_4k_hdr",
     }
 )
 
-_RESOLUTION_TIERS: Final = MappingProxyType({480: "480p", 720: "720p", 1080: "1080p"})
+_RESOLUTION_TIERS: Final = MappingProxyType({480: "480p", 720: "720p", 1080: "1080p", 2160: "4k"})
 
 _RESOLUTION_HEIGHT_TIERS: Final[tuple[tuple[int, str], ...]] = (
     (600, "480p"),
     (900, "720p"),
+    (2000, "1080p"),
 )
+
+_RESOLUTION_TIER_ORDER: Final[tuple[str, ...]] = ("480P", "720P", "1080P", "4K")
+_RESOLUTION_TIER_RANK: Final = MappingProxyType({tier: rank for rank, tier in enumerate(_RESOLUTION_TIER_ORDER)})
 
 _SUPPORTED_RATIOS: Final[tuple[tuple[int, int], ...]] = ((16, 9), (9, 16), (1, 1), (4, 3), (3, 4))
 
@@ -182,6 +191,7 @@ class _KnownParameters(BaseModel, frozen=True):
     watermark: StrictBool | None = None
     resolution: StrictStr | None = None
     ratio: StrictStr | None = None
+    dynamic_range: Literal["sdr", "hdr"] | None = None
 
 
 def _video_error(raw_response: httpx.Response, status_code: int, message: str) -> DashScopeVideoError:
@@ -249,8 +259,19 @@ def _resolution_from_size(size: str) -> str | None:
     shortest_side: Final = min(dimensions)
     return next(
         (label.upper() for threshold, label in _RESOLUTION_HEIGHT_TIERS if shortest_side < threshold),
-        "1080P",
+        "4K",
     )
+
+
+def _priced_resolution(nominal: str, priced_tiers: tuple[str, ...]) -> str:
+    """A size above the highest tier the model is offered at bills at the highest tier it does offer."""
+    if nominal in priced_tiers:
+        return nominal
+    nominal_rank: Final = _RESOLUTION_TIER_RANK.get(nominal, len(_RESOLUTION_TIER_ORDER))
+    lower: Final = tuple(
+        (rank, tier) for tier, rank in _RESOLUTION_TIER_RANK.items() if tier in priced_tiers and rank < nominal_rank
+    )
+    return max(lower)[1] if lower else nominal
 
 
 def _duration_param(seconds: object) -> int | None:
@@ -289,7 +310,8 @@ def _duration_fields(seconds: object, model: str, drop_params: bool) -> Mapping[
 def _size_fields(size: object, model: str, drop_params: bool) -> Mapping[str, object]:
     if size is None:
         return _EMPTY_PARAMS
-    if not _priced_tiers(model):
+    priced_tiers: Final = _priced_tiers(model)
+    if not priced_tiers:
         if drop_params:
             return _EMPTY_PARAMS
         raise _unsupported_value(
@@ -302,7 +324,8 @@ def _size_fields(size: object, model: str, drop_params: bool) -> Mapping[str, ob
         if drop_params:
             return _EMPTY_PARAMS
         raise _unsupported_value(model, f"size must be WIDTHxHEIGHT or a WIDTH:HEIGHT ratio, got {size!r}")
-    resolution: Final = _resolution_from_size(size)
+    nominal: Final = _resolution_from_size(size)
+    resolution: Final = _priced_resolution(nominal, priced_tiers) if nominal is not None else None
     return MappingProxyType({"ratio": ratio} if resolution is None else {"ratio": ratio, "resolution": resolution})
 
 
@@ -384,8 +407,26 @@ def _priced_tiers(model: str) -> tuple[str, ...] | None:
     return tuple(tier for tier, cost_field in _TIER_COST_FIELDS.items() if info.get(cost_field) is not None)
 
 
-def _is_priced_tier(resolution: object, priced_tiers: tuple[str, ...]) -> bool:
-    return isinstance(resolution, str) and resolution.strip().upper() in priced_tiers
+def _is_priced_tier(tier: object, priced_tiers: tuple[str, ...]) -> bool:
+    return isinstance(tier, str) and tier.strip().upper() in priced_tiers
+
+
+def _is_hdr(dynamic_range: object) -> bool:
+    return isinstance(dynamic_range, str) and dynamic_range.strip().lower() == "hdr"
+
+
+def _requested_tier(resolution: object, dynamic_range: object) -> str | None:
+    if not isinstance(resolution, str) or not resolution.strip():
+        return None
+    tier: Final = resolution.strip().upper()
+    return f"{tier} HDR" if _is_hdr(dynamic_range) else tier
+
+
+def _default_duration_seconds(model: str) -> int:
+    info: Final = _dashscope_model_info(model)
+    provider_specific: Final = info.get("provider_specific_entry") if info is not None else None
+    value: Final = provider_specific.get(_DEFAULT_DURATION_FIELD) if isinstance(provider_specific, Mapping) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else DASHSCOPE_DEFAULT_DURATION_SECONDS
 
 
 def _media_reference_type(model: str) -> str | None:
@@ -398,13 +439,16 @@ def _media_reference_type(model: str) -> str | None:
     return value if isinstance(value, str) and value in _MEDIA_REFERENCE_TYPES else None
 
 
-def _resolution_label(usage: _TaskUsage | None, requested_resolution: object) -> str | None:
+def _resolution_label(
+    usage: _TaskUsage | None, requested_resolution: object, requested_dynamic_range: object
+) -> str | None:
     if usage is not None and isinstance(usage.SR, int) and not isinstance(usage.SR, bool):
         tier: Final = _RESOLUTION_TIERS.get(usage.SR)
         if tier is not None:
-            return tier
+            return f"{tier}_hdr" if _is_hdr(usage.dynamic_range) else tier
     if isinstance(requested_resolution, str) and requested_resolution.strip():
-        return requested_resolution.strip().lower()
+        label: Final = requested_resolution.strip().lower()
+        return f"{label}_hdr" if _is_hdr(requested_dynamic_range) else label
     return None
 
 
@@ -423,7 +467,7 @@ def _video_usage(usage: _TaskUsage | None, requested: Mapping[str, object]) -> M
         and requested_duration > 0
         else None
     )
-    resolution: Final = _resolution_label(usage, requested.get("resolution"))
+    resolution: Final = _resolution_label(usage, requested.get("resolution"), requested.get("dynamic_range"))
     return MappingProxyType(
         {
             key: value
@@ -550,6 +594,7 @@ class DashScopeVideoConfig(BaseVideoConfig):
             "watermark",
             "negative_prompt",
             "parameters",
+            "dynamic_range",
             *_LEGACY_INPUT_KEYS,
         ]
 
@@ -678,15 +723,6 @@ class DashScopeVideoConfig(BaseVideoConfig):
                 **(_object_fields(video_create_optional_request_params.get(_CALLER_PARAMETERS_FIELD)) or _EMPTY_PARAMS),
             }
         )
-        if requested_parameters.get("duration") == DASHSCOPE_SMART_DURATION:
-            raise UnsupportedParamsError(
-                message=(
-                    "Smart duration (duration=-1) is not supported through litellm: the video is billed when the task "
-                    "is created, before DashScope has picked its length. Pass an explicit duration in seconds."
-                ),
-                model=model,
-                llm_provider="dashscope",
-            )
         if _has_input_video(request_input.get("media")):
             raise UnsupportedParamsError(
                 message=(
@@ -701,15 +737,38 @@ class DashScopeVideoConfig(BaseVideoConfig):
         malformed: Final = _malformed_parameters(requested_parameters)
         if malformed and not drop_params:
             raise _unsupported_value(model, "; ".join(f"invalid {field}: {message}" for field, message in malformed))
-        resolution: Final = requested_parameters.get("resolution")
-        priced_tiers: Final = _priced_tiers(model) if resolution is not None else None
-        drops_resolution: Final = priced_tiers is not None and not _is_priced_tier(resolution, priced_tiers)
+        malformed_fields: Final = frozenset(field for field, _ in malformed)
+        accepted: Final = {key: value for key, value in requested_parameters.items() if key not in malformed_fields}
+        duration: Final = accepted.get("duration")
+        if duration == DASHSCOPE_SMART_DURATION or (
+            duration is None and _default_duration_seconds(model) == DASHSCOPE_SMART_DURATION
+        ):
+            raise UnsupportedParamsError(
+                message=(
+                    "Smart duration (duration=-1) is not supported through litellm: the video is billed when the task "
+                    "is created, before DashScope has picked its length. Pass an explicit duration in seconds."
+                ),
+                model=model,
+                llm_provider="dashscope",
+            )
+        resolution: Final = accepted.get("resolution")
+        tier: Final = _requested_tier(
+            resolution if resolution is not None else DASHSCOPE_DEFAULT_RESOLUTION,
+            accepted.get("dynamic_range"),
+        )
+        priced_tiers: Final = _priced_tiers(model)
+        drops_resolution: Final = priced_tiers is not None and not _is_priced_tier(tier, priced_tiers)
         if drops_resolution and not drop_params:
             raise _unsupported_value(
                 model,
-                f"{model} is not offered at resolution {resolution!r}, only at {', '.join(priced_tiers or ())}",
+                f"{model} is not offered at resolution {tier!r}, only at {', '.join(priced_tiers or ())}",
             )
-        dropped: Final = frozenset({*(field for field, _ in malformed), *(("resolution",) if drops_resolution else ())})
+        dropped: Final = frozenset(
+            {
+                *malformed_fields,
+                *(("resolution", "dynamic_range") if drops_resolution else ()),
+            }
+        )
         parameters: Final[dict[str, object]] = {  # mutable-ok: request body dict, JSON-serialized by the handler
             key: value for key, value in requested_parameters.items() if key not in dropped
         }
@@ -747,7 +806,7 @@ class DashScopeVideoConfig(BaseVideoConfig):
         request_data: dict[str, object] | None = None,  # mutable-ok: BaseVideoConfig contract
     ) -> VideoObject:
         task: Final = _parse_task_response(raw_response)
-        requested: Final = self._requested_parameters(request_data)
+        requested: Final = self._requested_parameters(request_data, model)
         video_obj: Final = _video_object_from_task(task, raw_response, model=model, requested=requested)
         if custom_llm_provider and video_obj.id:
             requested_model, served_model = routed_video_models(logging_obj) or (model, None)
@@ -757,7 +816,7 @@ class DashScopeVideoConfig(BaseVideoConfig):
         return video_obj
 
     @staticmethod
-    def _requested_parameters(request_data: Mapping[str, object] | None) -> Mapping[str, object]:
+    def _requested_parameters(request_data: Mapping[str, object] | None, model: str) -> Mapping[str, object]:
         """
         The create call is the only billed one, so an omitted duration or tier bills DashScope's defaults, not zero.
         """
@@ -767,7 +826,7 @@ class DashScopeVideoConfig(BaseVideoConfig):
         )
         return MappingProxyType(
             {
-                "duration": DASHSCOPE_DEFAULT_DURATION_SECONDS,
+                "duration": _default_duration_seconds(model),
                 "resolution": DASHSCOPE_DEFAULT_RESOLUTION,
                 **requested,
             }

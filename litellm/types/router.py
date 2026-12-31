@@ -967,6 +967,7 @@ class LiteLLMParamsTypedDict(TypedDict, total=False):
     output_cost_per_second_1080p: float | None
     output_cost_per_video_clip: ReadOnly[Mapping[str, Mapping[str, float]] | None]
     output_cost_per_second_4k: ReadOnly[float | None]
+    output_cost_per_second_4k_hdr: ReadOnly[float | None]
     num_retries: int | None
     ## MOCK RESPONSES ##
     mock_response: str | ModelResponse | Exception | None

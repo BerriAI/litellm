@@ -165,6 +165,7 @@ class TestDashScopeVideoCreateRequest:
             {"seed": "abc"},
             {"seed": -1},
             {"watermark": "no"},
+            {"dynamic_range": "HDR"},
             {"dashscope_parameters": {"prompt_extend": "yes"}},
             {"dashscope_parameters": {"duration": "5"}},
         ],
@@ -192,6 +193,128 @@ class TestDashScopeVideoCreateRequest:
         data, _, _ = _create({"resolution": "480P"}, model=model)
 
         assert data["parameters"] == {"resolution": "480P"}
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+class TestDashScopeHappyWan:
+    def test_the_smart_duration_default_requires_an_explicit_duration(self):
+        """HappyWan defaults to duration -1, which DashScope resolves after the
+        create call that litellm bills, so an omitted duration would record $0."""
+        with pytest.raises(UnsupportedParamsError, match="explicit duration") as raised:
+            _create({"resolution": "720P"}, model="happywan")
+
+        assert raised.value.status_code == 400
+
+        data, _, _ = _create({"resolution": "720P", "duration": 5}, model="happywan")
+
+        assert data["parameters"] == {"resolution": "720P", "duration": 5}
+
+    def test_smart_duration_requested_explicitly_is_rejected(self):
+        with pytest.raises(UnsupportedParamsError, match="explicit duration"):
+            _create({"duration": -1, "resolution": "720P"}, model="happywan-prime")
+
+    def test_a_malformed_duration_dropped_under_drop_params_still_hits_the_smart_default(self):
+        with pytest.raises(UnsupportedParamsError, match="explicit duration"):
+            DashScopeVideoConfig().transform_video_create_request(
+                model="happywan",
+                prompt="a cat on a roof",
+                api_base=API_BASE,
+                video_create_optional_request_params={"duration": "5", "resolution": "720P"},
+                litellm_params=GenericLiteLLMParams(drop_params=True),
+                headers={},
+            )
+
+    def test_4k_hdr_is_accepted_where_the_model_is_priced_for_it(self):
+        data, _, _ = _create({"duration": 5, "resolution": "4K", "dynamic_range": "hdr"}, model="happywan-prime")
+
+        assert data["parameters"] == {"duration": 5, "resolution": "4K", "dynamic_range": "hdr"}
+
+    @pytest.mark.parametrize(
+        "model,params,expected_tiers",
+        [
+            ("happywan", {"resolution": "4K"}, "480P, 720P, 1080P"),
+            ("happywan-prime", {"resolution": "1080P", "dynamic_range": "hdr"}, "480P, 720P, 1080P, 4K, 4K HDR"),
+        ],
+    )
+    def test_a_tier_the_model_is_not_offered_at_raises_unless_dropped(self, model, params, expected_tiers):
+        with pytest.raises(UnsupportedParamsError, match=expected_tiers) as raised:
+            _create({**params, "duration": 5}, model=model)
+
+        assert raised.value.status_code == 400
+
+        dropped, _, _ = DashScopeVideoConfig().transform_video_create_request(
+            model=model,
+            prompt="a cat on a roof",
+            api_base=API_BASE,
+            video_create_optional_request_params={**params, "duration": 5},
+            litellm_params=GenericLiteLLMParams(drop_params=True),
+            headers={},
+        )
+        assert dropped["parameters"] == {"duration": 5}
+
+    @pytest.mark.parametrize(
+        "model,expected_resolution",
+        [("happywan", "1080P"), ("happywan-prime", "4K")],
+    )
+    def test_a_size_above_the_models_top_tier_bills_at_its_top_tier(self, model, expected_resolution):
+        mapped = DashScopeVideoConfig().map_openai_params(
+            video_create_optional_params={"size": "3840x2160"}, model=model, drop_params=False
+        )
+
+        assert mapped == {"ratio": "16:9", "resolution": expected_resolution}
+
+    def test_queued_4k_hdr_video_reports_its_tier_for_billing(self):
+        video_obj = DashScopeVideoConfig().transform_video_create_response(
+            model="happywan-prime",
+            raw_response=_mock_response({"output": {"task_status": "PENDING", "task_id": "t1"}}),
+            logging_obj=None,
+            custom_llm_provider="dashscope",
+            request_data={"parameters": {"duration": 5, "resolution": "4K", "dynamic_range": "hdr"}},
+        )
+
+        assert video_obj.usage == {"duration_seconds": 5.0, "video_resolution": "4k_hdr"}
+
+    @pytest.mark.parametrize(
+        "dynamic_range,expected_resolution",
+        [("hdr", "4k_hdr"), ("sdr", "4k"), (None, "4k")],
+    )
+    def test_delivered_4k_reports_hdr_only_when_dashscope_says_so(self, dynamic_range, expected_resolution):
+        usage = {"duration": 4.0, "SR": 2160, "ratio": "16:9"}
+        if dynamic_range is not None:
+            usage["dynamic_range"] = dynamic_range
+        payload = {
+            "output": {"task_id": "t1", "task_status": "SUCCEEDED", "video_url": "https://x/v.mp4"},
+            "usage": usage,
+        }
+
+        video_obj = DashScopeVideoConfig().transform_video_status_retrieve_response(
+            raw_response=_mock_response(payload), logging_obj=None, custom_llm_provider="dashscope"
+        )
+
+        assert video_obj.usage == {"duration_seconds": 4.0, "video_resolution": expected_resolution}
+
+    def test_4k_hdr_usage_bills_at_the_4k_hdr_rate(self):
+        from litellm import get_model_info
+        from litellm.cost.video.pricing import video_generation_cost
+
+        payload = {
+            "output": {"task_id": "t1", "task_status": "SUCCEEDED", "video_url": "https://x/v.mp4"},
+            "usage": {"duration": 4.0, "SR": 2160, "dynamic_range": "hdr"},
+        }
+        video_obj = DashScopeVideoConfig().transform_video_status_retrieve_response(
+            raw_response=_mock_response(payload), logging_obj=None, custom_llm_provider="dashscope"
+        )
+        info = get_model_info(model="happywan-prime", custom_llm_provider="dashscope")
+
+        cost = video_generation_cost(
+            model="happywan-prime",
+            duration_seconds=video_obj.usage["duration_seconds"],
+            model_info=info,
+            video_resolution=video_obj.usage["video_resolution"],
+        )
+
+        assert cost == pytest.approx(4 * info["output_cost_per_second_4k_hdr"])
+        assert info["output_cost_per_second_4k_hdr"] > info["output_cost_per_second_4k"]
 
 
 class TestDashScopeVideoInputReference:
@@ -1279,6 +1402,9 @@ VIDEO_MODEL_TIERS: Final = (
     ("wan2.7-t2v", ("720p", "1080p")),
     ("wan2.7-i2v", ("720p", "1080p")),
     ("wan2.7-r2v", ("720p", "1080p")),
+    ("happywan", ("480p", "720p", "1080p")),
+    ("happywan-prime", ("480p", "720p", "1080p", "4k", "4k_hdr")),
+    ("happywan-prime-us", ("480p", "720p", "1080p", "4k", "4k_hdr")),
 )
 
 

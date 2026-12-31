@@ -8932,6 +8932,7 @@ def _look_up_model_info(
                 output_cost_per_second_768p=_model_info.get("output_cost_per_second_768p", None),
                 output_cost_per_second_2k=_model_info.get("output_cost_per_second_2k", None),
                 output_cost_per_second_4k=_model_info.get("output_cost_per_second_4k", None),
+                output_cost_per_second_4k_hdr=_model_info.get("output_cost_per_second_4k_hdr", None),
                 output_cost_per_video=_model_info.get("output_cost_per_video", None),
                 output_cost_per_video_per_second=_model_info.get("output_cost_per_video_per_second", None),
                 output_cost_per_image=_model_info.get("output_cost_per_image", None),

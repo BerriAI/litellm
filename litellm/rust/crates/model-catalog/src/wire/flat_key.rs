@@ -345,6 +345,14 @@ mod tests {
             None
         )
     )]
+    #[case::hdr_resolution(
+        "output_cost_per_second_4k_hdr",
+        key(
+            Meter::Output(OutputUnit::Second(Resolution::new("4k_hdr"))),
+            Band::Base,
+            None
+        )
+    )]
     #[case::video_interval(
         "input_cost_per_video_per_second_above_8s_interval",
         key(Meter::Input(InputUnit::VideoSecond { over_seconds: NonZeroU64::new(8) }), Band::Base, None)
