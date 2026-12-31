@@ -2435,12 +2435,13 @@ async def run_pre_body_auth_checks(
     request: Request, api_key: str | None, custom_litellm_key_header: str | None
 ) -> None:
     _ensure_parent_otel_span_on_request_state(request)
-    await _reject_from_headers_before_reading_body(
-        request=request,
-        api_key=api_key,
-        custom_litellm_key_header=custom_litellm_key_header,
-        route=get_request_route(request=request),
-    )
+    with request_handler_scope(request):
+        await _reject_from_headers_before_reading_body(
+            request=request,
+            api_key=api_key,
+            custom_litellm_key_header=custom_litellm_key_header,
+            route=get_request_route(request=request),
+        )
 
 
 async def _record_unparsable_body_failure(
