@@ -70,6 +70,7 @@ class _InteractionPayload(TypedDict, total=False):
     outputs: ReadOnly[list[_JsonObject] | None]
     steps: ReadOnly[list[_JsonObject] | None]
     usage: ReadOnly[_JsonObject | None]
+    service_tier: ReadOnly[str | None]
 
 
 class _CancelPayload(TypedDict, total=False):
@@ -147,6 +148,7 @@ class GoogleAIStudioInteractionsConfig(BaseInteractionsAPIConfig):
             "response_mime_type",
             "previous_interaction_id",
             "continuation_token",
+            "service_tier",
         ]
 
     def validate_environment(
@@ -227,6 +229,7 @@ class GoogleAIStudioInteractionsConfig(BaseInteractionsAPIConfig):
             "response_modalities",
             "previous_interaction_id",
             "continuation_token",
+            "service_tier",
         ]
         dropped_keys: Final[frozenset[str]] = (
             frozenset({"agent_config"})

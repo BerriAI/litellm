@@ -1263,3 +1263,78 @@ async def test_a_vertex_interaction_sent_to_the_global_endpoint_is_billed_withou
     assert recorder.cost.response_cost == pytest.approx(
         1000 * row["input_cost_per_token"] + 1000 * row["output_cost_per_token"]
     )
+
+
+_NEON_URL: Final = "https://aiplatform.googleapis.com/v1beta1/projects/tier-project/locations/global/interactions"
+_NEON_USAGE: Final = {
+    "total_input_tokens": 1000,
+    "total_cached_tokens": 400,
+    "total_output_tokens": 300,
+    "total_thought_tokens": 100,
+    "total_tokens": 1400,
+}
+
+
+async def _billed_neon_interaction(
+    respx_mock: MockRouter, monkeypatch: pytest.MonkeyPatch, request_tier: Mapping[str, object], served_tier: str | None
+) -> tuple[Mapping[str, object], object, _LoggedCost]:
+    recorder: Final = _CostRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    served: Final = {} if served_tier is None else {"service_tier": served_tier}
+    route: Final = respx_mock.post(_NEON_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "interaction-tier",
+                "object": "interaction",
+                "model": "gemini-4-neon",
+                "status": "completed",
+                "usage": _NEON_USAGE,
+                **served,
+            },
+        )
+    )
+    credentials: Final = {
+        "type": "authorized_user",
+        "client_id": "tier-client",
+        "client_secret": "tier-secret",
+        "refresh_token": "tier-refresh-token",
+    }
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as google_oauth:
+        google_oauth.post(
+            "https://oauth2.googleapis.com/token",
+            json={"access_token": "tier-token", "expires_in": 3600, "token_type": "Bearer"},
+        )
+        response: Final = await interactions.acreate(
+            model="vertex_ai/gemini-4-neon",
+            input="Summarize the attached report.",
+            background=True,
+            store=True,
+            vertex_project="tier-project",
+            vertex_location="global",
+            vertex_credentials=json.dumps(credentials),
+            **request_tier,
+        )
+        await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+    assert recorder.cost is not None
+    return _JSON_OBJECT.validate_python(json.loads(route.calls.last.request.content)), response, recorder.cost
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.asyncio
+async def test_a_vertex_interaction_sends_the_requested_service_tier_and_returns_the_one_google_served(
+    respx_mock: MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent, response, _ = await _billed_neon_interaction(
+        respx_mock, monkeypatch, {"service_tier": "deferred"}, served_tier="deferred"
+    )
+
+    assert sent == {
+        "model": "gemini-4-neon",
+        "input": "Summarize the attached report.",
+        "background": True,
+        "store": True,
+        "service_tier": "deferred",
+    }
+    assert getattr(response, "service_tier") == "deferred"

@@ -1107,6 +1107,7 @@ class InteractionsAPIResponse(BaseLiteLLMOpenAIResponseObject):
     steps: list[dict[str, builtins.object]] | None = None
     usage: dict[str, builtins.object] | None = None
     continuation_token: str | None = None
+    service_tier: str | None = None
 
     _hidden_params: dict = PrivateAttr(default_factory=dict)
 
