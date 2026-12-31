@@ -4098,6 +4098,57 @@ class TestResponsesWSFirstFrameModelAuth:
         ]
 
     @pytest.mark.asyncio
+    async def test_frame_guard_sends_the_raw_id_behind_an_item_id_the_key_holds_and_refuses_another_keys(
+        self, monkeypatch
+    ):
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.hooks.responses_id_security import ResponsesIDSecurity
+        from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
+        from litellm.responses.streaming_iterator import ResponsesWsFrameRejection
+        from litellm.types.llms.openai import ResponsesAPIResponse
+
+        signing_key = "websocket-unit-test-signing-key"
+        monkeypatch.setenv("LITELLM_SALT_KEY", signing_key)
+        raw_item_id = "msg_fabricatedwebsocketitemaaaaaaaaaaaaaa"
+        security = ResponsesIDSecurity(general_settings_reader=lambda: {}, signing_key_reader=lambda: signing_key)
+        owner = UserAPIKeyAuth(user_id="owner-user", team_id="owner-team")
+        stranger = UserAPIKeyAuth(user_id="stranger-user", team_id="owner-team")
+        answer = await security.async_post_call_success_hook(
+            data={},
+            user_api_key_dict=owner,
+            response=ResponsesAPIResponse(
+                id="resp_fabricatedwebsocketturn",
+                created_at=1234567890,
+                status="completed",
+                output=[{"type": "message", "id": raw_item_id, "role": "assistant", "content": []}],
+            ),
+        )
+        issued = answer.output[0]["id"]
+        proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
+        proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+
+        def guard_for(caller):
+            return _responses_ws_frame_guard(
+                {"model": "gpt-4o-mini", "litellm_metadata": {}},
+                caller,
+                proxy_logging_obj,
+                MagicMock(),
+                team_object=AsyncMock(return_value=None),
+                held_item_ids=security.held_input_item_ids,
+            )
+
+        def turn(item_id):
+            return json.dumps({"type": "response.create", "input": [{"type": "item_reference", "id": item_id}]})
+
+        held = await guard_for(owner)(turn(issued))
+        with pytest.raises(ResponsesWsFrameRejection) as refusal:
+            await guard_for(stranger)(turn(issued))
+
+        assert issued != raw_item_id
+        assert json.loads(held.frame)["input"] == [{"type": "item_reference", "id": raw_item_id}]
+        assert refusal.value.status_code == 403
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("outcome", ["blocked", "refused"])
     async def test_frame_guard_bills_a_blocked_or_refused_turn_as_its_own_failed_request(self, outcome: str):
         from datetime import datetime

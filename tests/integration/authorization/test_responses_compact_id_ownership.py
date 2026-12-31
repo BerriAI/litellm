@@ -107,10 +107,16 @@ def test_admin_compact_decodes_owned_ids_and_forwards_vendor_ids(gateway: Gatewa
         owned_text: Final = marker("admin_owned")
         foreign_text: Final = marker("admin_vendor")
         assert_compacted(
-            sdk_compact(gateway, gateway.key, "/v1", actors.model, owned_text, owned), actors.model, owned_text
+            sdk_compact(gateway, gateway.key, "/v1", actors.model, owned_text, owned),
+            actors.model,
+            owned_text,
+            tagged=False,
         )
         assert_compacted(
-            sdk_compact(gateway, gateway.key, "/v1", actors.model, foreign_text, foreign), actors.model, foreign_text
+            sdk_compact(gateway, gateway.key, "/v1", actors.model, foreign_text, foreign),
+            actors.model,
+            foreign_text,
+            tagged=False,
         )
         assert compacts(upstreamed(wire)) == (
             upstream_compact_body(owned_text, {"previous_response_id": minted_id(created)}),
@@ -175,7 +181,10 @@ def test_compact_without_previous_response_id_is_forwarded_unchanged(gateway: Ga
         texts: Final = tuple(marker(f"bare{index}") for index in range(3))
         for key, prefix, text in zip((actors.owner, actors.other_user, gateway.key), ALIASES, texts, strict=True):
             assert_compacted_reply(
-                compact_post(gateway, key, prefix, compact_body(actors.model, text, {}), text), actors.model, text
+                compact_post(gateway, key, prefix, compact_body(actors.model, text, {}), text),
+                actors.model,
+                text,
+                tagged=key != gateway.key,
             )
         assert compacts(upstreamed(wire)) == tuple(upstream_compact_body(text, {}) for text in texts)
         assert_compact_rows(actors.owner, frozenset({texts[0]}))
@@ -565,7 +574,7 @@ def test_concurrent_mixed_compact_burst_gives_every_caller_its_own_verdict(gatew
             if call.kind in _REFUSALS:
                 assert_refused(response, _REFUSALS[call.kind])
             else:
-                assert_compacted_reply(response, actors.model, call.text)
+                assert_compacted_reply(response, actors.model, call.text, tagged=call.kind != "admin_vendor")
         received: Final = upstreamed(wire)
         expected: Final[Mapping[str, Mapping[str, JsonValue]]] = {
             "owner": {"previous_response_id": minted_id(created)},
@@ -613,6 +622,7 @@ def test_allow_unmanaged_response_ids_still_scopes_proxy_issued_ids_on_compact(
                 ),
                 actors.model,
                 vendor_text,
+                tagged=False,
             )
             other_text: Final = marker("allowed_other_user")
             assert_refused(
@@ -636,6 +646,7 @@ def test_allow_unmanaged_response_ids_still_scopes_proxy_issued_ids_on_compact(
                 ),
                 actors.model,
                 owner_text,
+                tagged=False,
             )
             received: Final = upstreamed(wire)
     assert compacts(received) == (
@@ -674,6 +685,7 @@ def test_disable_responses_id_security_lets_any_key_compact_and_forwards_raw_ids
                     ),
                     actors.model,
                     text,
+                    tagged=False,
                 )
             received: Final = upstreamed(wire)
     assert compacts(received) == tuple(

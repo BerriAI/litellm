@@ -1780,6 +1780,11 @@ async def _with_managed_file_id_mapping(
     return caller_fields if mapping is None else {**caller_fields, MODEL_FILE_ID_MAPPING_FIELD: mapping}
 
 
+def _item_ids_the_key_holds(data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
+    security: Final = _proxy_response_id_security()
+    return data if security is None else security.held_input_item_ids(data, user_api_key_dict)
+
+
 def _with_authorized_response_and_item_ids(
     data: Mapping[str, object], security: ResponsesIDSecurity | None, user_api_key_dict: UserAPIKeyAuth
 ) -> Mapping[str, object]:
@@ -2570,6 +2575,7 @@ def _responses_ws_frame_guard(
         _refuse_vector_stores_the_key_may_not_use
     ),
     managed_files: Callable[[], _ManagedFileAccess | None] = _proxy_managed_files_hook,
+    held_item_ids: Callable[[Mapping[str, object], UserAPIKeyAuth], Mapping[str, object]] = _item_ids_the_key_holds,
 ) -> ResponsesWsFrameGuard:
     """Socket admission skips guardrails (the first frame's ``input`` is not part of the admitted request), so every
     ``response.create`` frame gets the pre_call and during_call guardrail walks the HTTP ``/v1/responses`` path runs on
@@ -2650,7 +2656,7 @@ def _responses_ws_frame_guard(
             )
             await _check_frame_may_modify_guardrails(selection_sources, user_api_key_dict, team_object)
             frame_data: Final = {
-                **turn_data,
+                **held_item_ids(turn_data, user_api_key_dict),
                 metadata_key: await _metadata_with_frame_guardrails(
                     bucket, selection_sources, model, metadata_key, user_api_key_dict
                 ),

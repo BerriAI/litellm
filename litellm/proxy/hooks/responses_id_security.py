@@ -8,11 +8,12 @@ instead of writing immediately on each request.
 import base64
 import hmac
 import json
+import re
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, TypeVar
+from typing import TYPE_CHECKING, Final, TypeAlias, TypeVar
 
 from fastapi import HTTPException
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -76,7 +77,7 @@ _PROXY_ADMIN_ROLES: Final = frozenset({LitellmUserRoles.PROXY_ADMIN, LitellmUser
 _ITEM_ID_TAG_SEPARATOR: Final = "."
 _ITEM_ID_TAG_KEY_SALT: Final = b"litellm_proxy:responses_api:item_id_tag:v1"
 _ITEM_ID_TAG_BYTES: Final = 16
-_ITEM_ID_TAG_LENGTH: Final = 22
+_ITEM_ID_TAG_PATTERN: Final = re.compile(r"[A-Za-z0-9_-]{22}")
 _BINDING_FLAGS: Final[Mapping[tuple[bool, bool], str]] = MappingProxyType(
     {(True, False): "1", (False, True): "2", (True, True): "3"}
 )
@@ -86,8 +87,11 @@ _ITEM_ID_BINDINGS: Final[Mapping[str, tuple[bool, bool]]] = MappingProxyType(
 _ITEM_ID_FIELDS: Final = ("id",)
 _APPROVAL_LINKED_ID_FIELDS: Final = ("id", "approval_request_id")
 _APPROVAL_LINKED_ITEM_TYPES: Final = frozenset({"mcp_approval_response", "mcp_call"})
+_APPROVAL_REFERENCE_ITEM_TYPE: Final = "mcp_approval_response"
+_APPROVAL_REQUEST_ID_FIELD: Final = "approval_request_id"
 _REFERENCE_ONLY_ITEM_KEYS: Final = frozenset({"id", "type"})
 _INPUT_ITEMS_ROUTE_SUFFIX: Final = "/input_items"
+_NATIVE_RESPONSES_ROUTES: Final = frozenset({*_RESPONSES_API_ROUTES, _RESPONSES_API_PROVIDER_PREFIX + "/v1/responses"})
 _INPUT_ITEMS_REQUEST_CURSORS: Final = ("after", "before")
 _INPUT_ITEMS_PAGE_CURSORS: Final = ("first_id", "last_id")
 
@@ -170,11 +174,10 @@ _NO_HELD_IDS: Final[Mapping[str, str]] = MappingProxyType({})
 
 
 def _lists_input_items(request_route: str | None) -> bool:
-    return (
-        isinstance(request_route, str)
-        and request_route.endswith(_INPUT_ITEMS_ROUTE_SUFFIX)
-        and _streams_response_ids(request_route.removesuffix(_INPUT_ITEMS_ROUTE_SUFFIX))
-    )
+    if not isinstance(request_route, str) or not request_route.endswith(_INPUT_ITEMS_ROUTE_SUFFIX):
+        return False
+    parent, _, response_id = request_route.removesuffix(_INPUT_ITEMS_ROUTE_SUFFIX).rpartition("/")
+    return parent in _NATIVE_RESPONSES_ROUTES and response_id != ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,7 +216,7 @@ def _tagged_item_id(item_id: str) -> _TaggedItemId | None:
     raw_id, _, suffix = item_id.rpartition(_ITEM_ID_TAG_SEPARATOR)
     binding: Final = _ITEM_ID_BINDINGS.get(suffix[:1])
     tag: Final = suffix[1:]
-    if not raw_id or binding is None or len(tag) != _ITEM_ID_TAG_LENGTH:
+    if not raw_id or binding is None or _ITEM_ID_TAG_PATTERN.fullmatch(tag) is None:
         return None
     binds_owner, binds_team = binding
     return _TaggedItemId(raw_id=raw_id, binds_owner=binds_owner, binds_team=binds_team, tag=tag)
@@ -224,7 +227,49 @@ def _item_id_fields(item_type: object) -> tuple[str, ...]:
 
 
 def _references_stored_item(fields: Mapping[str, object], id_field: str) -> bool:
-    return id_field != "id" or fields.get("type") == "item_reference" or fields.keys() <= _REFERENCE_ONLY_ITEM_KEYS
+    if id_field == _APPROVAL_REQUEST_ID_FIELD:
+        return fields.get("type") == _APPROVAL_REFERENCE_ITEM_TYPE
+    return fields.get("type") == "item_reference" or fields.keys() <= _REFERENCE_ONLY_ITEM_KEYS
+
+
+_ItemIdAuthorizer: TypeAlias = Callable[[str, bool], str | None]
+
+
+def _input_item_with(item: object, authorize: _ItemIdAuthorizer) -> object:
+    fields: Final = as_str_mapping(item)
+    if fields is None:
+        return item
+    authorized: Final = {
+        name: authorize(item_id, _references_stored_item(fields, name))
+        for name in _item_id_fields(fields.get("type"))
+        if isinstance(item_id := fields.get(name), str) and item_id
+    }
+    unchanged: Final = all(fields.get(name) == authorized_id for name, authorized_id in authorized.items())
+    if unchanged:
+        return item
+    dropped: Final = frozenset(name for name, authorized_id in authorized.items() if authorized_id is None)
+    return {name: authorized.get(name, value) for name, value in fields.items() if name not in dropped}
+
+
+def _input_with(request_input: object, authorize: _ItemIdAuthorizer) -> Sequence[object] | None:
+    items: Final = as_object_list(request_input)
+    if items is None:
+        return None
+    return [_input_item_with(item, authorize) for item in items]
+
+
+def _input_fields_with(data: Mapping[str, object], authorize: _ItemIdAuthorizer) -> Mapping[str, object]:
+    authorized_input: Final = _input_with(data.get("input"), authorize)
+    extra_body: Final = as_str_mapping(data.get("extra_body"))
+    authorized_extra_input: Final = None if extra_body is None else _input_with(extra_body.get("input"), authorize)
+    return {
+        **({} if authorized_input is None else {"input": authorized_input}),
+        **(
+            {}
+            if extra_body is None or authorized_extra_input is None
+            else {"extra_body": {**extra_body, "input": authorized_extra_input}}
+        ),
+    }
 
 
 def _managed_id_fields(read: Callable[[str], object], manage: Callable[[str], str]) -> Mapping[str, str]:
@@ -379,45 +424,24 @@ class ResponsesIDSecurity(CustomLogger):
     ) -> Mapping[str, object]:
         return {**data, **self._authorized_input_fields(data, user_api_key_dict)}
 
+    def held_input_item_ids(
+        self,
+        data: Mapping[str, object],
+        user_api_key_dict: "UserAPIKeyAuth",
+    ) -> Mapping[str, object]:
+        held: Final = _input_fields_with(
+            data, lambda item_id, references: self._held_item_id(item_id, references, user_api_key_dict)
+        )
+        return {**data, **held}
+
     def _authorized_input_fields(
         self,
         data: Mapping[str, object],
         user_api_key_dict: "UserAPIKeyAuth",
     ) -> Mapping[str, object]:
-        authorized_input: Final = self._authorized_input(data.get("input"), user_api_key_dict)
-        extra_body: Final = as_str_mapping(data.get("extra_body"))
-        authorized_extra_input: Final = (
-            None if extra_body is None else self._authorized_input(extra_body.get("input"), user_api_key_dict)
+        return _input_fields_with(
+            data, lambda item_id, references: self._authorize_item_id(item_id, references, user_api_key_dict)
         )
-        return {
-            **({} if authorized_input is None else {"input": authorized_input}),
-            **(
-                {}
-                if extra_body is None or authorized_extra_input is None
-                else {"extra_body": {**extra_body, "input": authorized_extra_input}}
-            ),
-        }
-
-    def _authorized_input(self, request_input: object, user_api_key_dict: "UserAPIKeyAuth") -> Sequence[object] | None:
-        items: Final = as_object_list(request_input)
-        if items is None:
-            return None
-        return [self._authorized_input_item(item, user_api_key_dict) for item in items]
-
-    def _authorized_input_item(self, item: object, user_api_key_dict: "UserAPIKeyAuth") -> object:
-        fields: Final = as_str_mapping(item)
-        if fields is None:
-            return item
-        authorized: Final = {
-            name: self._authorize_item_id(item_id, _references_stored_item(fields, name), user_api_key_dict)
-            for name in _item_id_fields(fields.get("type"))
-            if isinstance(item_id := fields.get(name), str) and item_id
-        }
-        unchanged: Final = all(fields.get(name) == authorized_id for name, authorized_id in authorized.items())
-        if unchanged:
-            return item
-        dropped: Final = frozenset(name for name, authorized_id in authorized.items() if authorized_id is None)
-        return {name: authorized.get(name, value) for name, value in fields.items() if name not in dropped}
 
     def _authorize_item_id(
         self,
@@ -426,18 +450,35 @@ class ResponsesIDSecurity(CustomLogger):
         user_api_key_dict: "UserAPIKeyAuth",
     ) -> str | None:
         tagged: Final = _tagged_item_id(item_id)
-        if tagged is not None and self._holds_item_id(tagged, user_api_key_dict):
-            return tagged.raw_id
-
-        if tagged is None and self._unmanaged_response_ids_allowed(user_api_key_dict):
+        if tagged is not None:
+            return self._resolved_tagged_item_id(tagged, references_stored_item, user_api_key_dict)
+        if self._unmanaged_response_ids_allowed(user_api_key_dict):
             return item_id
-
         if references_stored_item:
-            raise HTTPException(
-                status_code=403,
-                detail=_UNMANAGED_ITEM_ID_DETAIL if tagged is None else _FOREIGN_ITEM_ID_DETAIL,
-            )
+            raise HTTPException(status_code=403, detail=_UNMANAGED_ITEM_ID_DETAIL)
+        return None
 
+    def _held_item_id(
+        self,
+        item_id: str,
+        references_stored_item: bool,
+        user_api_key_dict: "UserAPIKeyAuth",
+    ) -> str | None:
+        tagged: Final = _tagged_item_id(item_id)
+        if tagged is None:
+            return item_id
+        return self._resolved_tagged_item_id(tagged, references_stored_item, user_api_key_dict)
+
+    def _resolved_tagged_item_id(
+        self,
+        tagged: _TaggedItemId,
+        references_stored_item: bool,
+        user_api_key_dict: "UserAPIKeyAuth",
+    ) -> str | None:
+        if self._holds_item_id(tagged, user_api_key_dict):
+            return tagged.raw_id
+        if references_stored_item:
+            raise HTTPException(status_code=403, detail=_FOREIGN_ITEM_ID_DETAIL)
         return None
 
     def _holds_item_id(self, tagged: _TaggedItemId, user_api_key_dict: "UserAPIKeyAuth") -> bool:
@@ -716,7 +757,7 @@ class ResponsesIDSecurity(CustomLogger):
         signing_key: Final = self._get_signing_key()
         owner: Final = _item_owner(user_api_key_dict)
         flag: Final = _BINDING_FLAGS.get((owner.owner_id is not None, owner.team_id is not None))
-        if user_api_key_dict.user_role in _PROXY_ADMIN_ROLES or signing_key is None or flag is None:
+        if signing_key is None or flag is None or self._unmanaged_response_ids_allowed(user_api_key_dict):
             return None
 
         def tag(raw_item_id: str) -> str:
@@ -726,8 +767,6 @@ class ResponsesIDSecurity(CustomLogger):
 
     def _streamed_item_id_tagger(self, user_api_key_dict: "UserAPIKeyAuth") -> Callable[[str], str] | None:
         if not _streams_response_ids(user_api_key_dict.request_route):
-            return None
-        if self._general_settings_reader().get("disable_responses_id_security", False):
             return None
         return self._item_id_tagger(user_api_key_dict)
 
