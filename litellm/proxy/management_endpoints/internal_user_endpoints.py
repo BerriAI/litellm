@@ -1918,7 +1918,7 @@ async def write_user_keeping_stored_tool_block(
 
 
 async def _batch_uncapped_user_update_keeping_stored_block(
-    prisma_client: "PrismaClient", user_id: str, data: Mapping[str, object]
+    prisma_client: "PrismaClient", user_id: str, data: Mapping[str, object], read_uncapped: bool
 ) -> "prisma_models.LiteLLM_UserTable | None":
     async with prisma_client.db.batch_() as batch:
         batch.litellm_usertable.update_many(
@@ -1931,7 +1931,7 @@ async def _batch_uncapped_user_update_keeping_stored_block(
             user_id,
         )
     row: Final = await UserRepository(prisma_client, use_writer=True).table.find_unique(where={"user_id": user_id})
-    return row if row is not None and row.rollover_max_budget is None else None
+    return row if read_uncapped and row is not None and row.rollover_max_budget is None else None
 
 
 async def _write_user_update(
@@ -1951,9 +1951,9 @@ async def _write_user_update(
             await prisma_client.update_data(user_id=user_id, data=data, table_name="user"),
         )
     read_uncapped: Final = original is None or original.rollover_max_budget is None
-    if data.keys() & ROLLOVER_BUDGET_FIELDS == {"max_budget"} and "budget_limits" not in data and read_uncapped:
+    if data.keys() & ROLLOVER_BUDGET_FIELDS == {"max_budget"} and "budget_limits" not in data:
         uncapped: Final = (
-            await _batch_uncapped_user_update_keeping_stored_block(prisma_client, user_id, data)
+            await _batch_uncapped_user_update_keeping_stored_block(prisma_client, user_id, data, read_uncapped)
             if keeps_stored_block
             else await _user_table(prisma_client).update(
                 where={"user_id": user_id, "rollover_max_budget": None}, data=prisma_client.jsonify_object(data)
