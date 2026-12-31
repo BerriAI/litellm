@@ -156,3 +156,27 @@ def test_maple_embedding_request():
     assert body["model"] == "qwen-embed-text"
     assert body["input"] == ["hello maple"]
     assert response.data[0]["embedding"] == [0.1, 0.2, 0.3]
+
+def test_maple_rounds_reasoning_effort_to_declared_levels(monkeypatch: pytest.MonkeyPatch):
+    from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+    from litellm.types.utils import LlmProviders
+    from litellm.utils import ProviderConfigManager
+
+    local_map = GetModelCostMap.load_local_model_cost_map()
+    assert "maple/gpt-oss-120b" in local_map
+    monkeypatch.setitem(litellm.model_cost, "maple/gpt-oss-120b", local_map["maple/gpt-oss-120b"])
+    monkeypatch.setattr(GetModelCostMap, "loaded_model_cost_map", classmethod(lambda cls: local_map))
+
+    config = ProviderConfigManager.get_provider_chat_config(
+        model="gpt-oss-120b",
+        provider=LlmProviders.MAPLE,
+    )
+    assert config is not None
+    # maple/gpt-oss-120b declares ["low", "medium", "high"], so "xhigh" should round to "high"
+    params = config.map_openai_params(
+        non_default_params={"reasoning_effort": "xhigh"},
+        optional_params={},
+        model="gpt-oss-120b",
+        drop_params=False,
+    )
+    assert params["reasoning_effort"] == "high"

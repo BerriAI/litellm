@@ -155902,5 +155902,104 @@
         "mode": "image_generation",
         "output_cost_per_billable_unit": 0.04,
         "source": "https://fal.ai/models/comfy-org/tatami/image-to-material"
+    },
+    "maple/deepseek-v4-1-flash": {
+        "litellm_provider": "maple",
+        "mode": "chat",
+        "supports_reasoning": true,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "high",
+            "xhigh",
+            "max"
+        ]
+    },
+    "maple/glm-5-3": {
+        "litellm_provider": "maple",
+        "mode": "chat",
+        "supports_reasoning": true,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ]
+    },
+    "maple/glm-5-3-flash": {
+        "litellm_provider": "maple",
+        "mode": "chat",
+        "supports_reasoning": true,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ]
+    },
+    "maple/kimi-k3-1-pro": {
+        "litellm_provider": "maple",
+        "mode": "chat",
+        "supports_reasoning": true,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ]
+    },
+    "maple/gpt-oss-120b": {
+        "litellm_provider": "maple",
+        "mode": "chat",
+        "supports_reasoning": true,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high"
+        ]
+    },
+    "maple/gpt-oss-safeguard-120b": {
+        "litellm_provider": "maple",
+        "mode": "chat",
+        "supports_reasoning": true,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "high"
+        ]
+    },
+    "maple/gemma4-31b": {
+        "litellm_provider": "maple",
+        "mode": "chat",
+        "supports_reasoning": true,
+        "reasoning_effort_levels": [
+            "medium",
+            "xhigh"
+        ]
+    },
+    "maple/inkling-2-small": {
+        "litellm_provider": "maple",
+        "mode": "chat",
+        "supports_reasoning": true,
+        "reasoning_effort_levels": [
+            "medium",
+            "xhigh"
+        ]
+    },
+    "maple/llama3-3-70b": {
+        "litellm_provider": "maple",
+        "mode": "chat",
+        "supports_reasoning": true,
+        "reasoning_effort_levels": [
+            "medium",
+            "xhigh"
+        ]
+    },
+    "maple/nomic-embed-text": {
+        "litellm_provider": "maple",
+        "mode": "embedding",
+        "output_vector_size": 768
+    },
+    "maple/qwen-embed-text": {
+        "litellm_provider": "maple",
+        "mode": "embedding",
+        "output_vector_size": 1024
     }
 }
