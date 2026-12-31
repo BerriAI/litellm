@@ -106,10 +106,10 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_utils import (
     body_skips_comma_batch,
-    carried_aws_fields,
+    carried_deployment_routed_fields,
     model_name_holds_a_newline,
     runs_as_comma_batch,
-    unopted_aws_field_error,
+    unopted_deployment_routed_field_error,
 )
 from litellm.proxy.auth.password_policy import MIN_ALLOWED_LENGTH
 from litellm.proxy.bug_report_config import build_proxy_bug_report
@@ -2744,8 +2744,8 @@ def _raise_malformed_listing_filter_return(error: MalformedListingFilterReturn) 
     )
 
 
-def _reject_caller_aws_fields_the_template_model_does_not_opt_in(
-    caller_aws_fields: tuple[tuple[str, object], ...],
+def _reject_caller_routed_fields_the_template_model_does_not_opt_in(
+    caller_routed_fields: tuple[tuple[str, object], ...],
     model_before_template: object,
     request_fields: Mapping[str, object],
     caller: UserAPIKeyAuth,
@@ -2755,8 +2755,8 @@ def _reject_caller_aws_fields_the_template_model_does_not_opt_in(
         return
     from litellm.proxy.proxy_server import current_general_settings, llm_router
 
-    error: Final = unopted_aws_field_error(
-        caller_aws_fields,
+    error: Final = unopted_deployment_routed_field_error(
+        caller_routed_fields,
         template_model,
         current_general_settings(),
         llm_router,
@@ -4409,7 +4409,7 @@ class ProxyLogging:
             from litellm.proxy.prompts.prompt_registry import parse_prompt_version
 
             request_fields: Final = cast("Mapping[str, object]", data)  # cast-ok: untyped request body, read with .get
-            caller_aws_fields: Final = carried_aws_fields(request_fields)
+            caller_routed_fields: Final = carried_deployment_routed_fields(request_fields)
             model_before_template: Final = request_fields.get("model")
             await self._process_prompt_template(
                 data=data,
@@ -4418,8 +4418,8 @@ class ProxyLogging:
                 prompt_version=parse_prompt_version(data.get("prompt_version", None)),
                 call_type=call_type,
             )
-            _reject_caller_aws_fields_the_template_model_does_not_opt_in(
-                caller_aws_fields, model_before_template, request_fields, user_api_key_dict
+            _reject_caller_routed_fields_the_template_model_does_not_opt_in(
+                caller_routed_fields, model_before_template, request_fields, user_api_key_dict
             )
 
         # Snapshotted here, before _maybe_execute_pipelines or any guardrail in

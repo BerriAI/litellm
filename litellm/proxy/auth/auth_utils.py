@@ -587,16 +587,20 @@ def _deployment_allows(param: str, request_body_value: object, litellm_params: L
 UnresolvedModel: TypeAlias = Literal["reads", "deferred"]
 
 
-def _model_group_reads_aws(
-    model: str, llm_router: Router | None, team_id: str | None, unresolved: UnresolvedModel
+def _served_group_reads(
+    reading_providers: frozenset[str],
+    model: str,
+    llm_router: Router | None,
+    team_id: str | None,
+    unresolved: UnresolvedModel,
 ) -> bool:
     deployments: Final = _model_group_deployments(model, llm_router, team_id) if llm_router is not None else ()
     if deployments:
         providers: Final = frozenset(_deployment_provider(deployment["litellm_params"]) for deployment in deployments)
-        return None in providers or bool(providers & _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS)
+        return None in providers or bool(providers & reading_providers)
     provider: Final = inferred_provider(model)
     if provider is not None:
-        return provider in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
+        return provider in reading_providers
     return llm_router is None or not model or unresolved == "reads"
 
 
@@ -1131,13 +1135,19 @@ def _resolve_opt_in_groups(
         vertex_target=tuple(
             group for group in every if _model_group_reads(_VERTEX_TARGET_READING_PROVIDERS, group, llm_router, team_id)
         ),
-        aws=tuple(group for group in served if _model_group_reads_aws(group, llm_router, team_id, unresolved))
+        aws=tuple(
+            group
+            for group in served
+            if _served_group_reads(
+                _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS, group, llm_router, team_id, unresolved
+            )
+        )
         if aws_fields_reach_provider
         else (),
         oci=tuple(
             group
-            for group in every
-            if _model_group_reads(_OCI_READING_OR_FORWARDING_PROVIDERS, group, llm_router, team_id)
+            for group in served
+            if _served_group_reads(_OCI_READING_OR_FORWARDING_PROVIDERS, group, llm_router, team_id, unresolved)
         ),
         team_id=team_id,
     )
@@ -1851,26 +1861,44 @@ def _mappings_in(value: object) -> tuple[Mapping[str, object], ...]:
     return tuple(mapping for entry in entries if (mapping := _coerce_metadata_to_dict(entry)) is not None)
 
 
-def carries_aws_credential_or_region(request_body: Mapping[str, object]) -> bool:
+def _bodies_with_fallback_targets(request_body: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
     fallback_targets: Final = tuple(
         target for target in iter_request_fallback_targets(request_body) if isinstance(target, Mapping)
     )
-    bodies: Final = (request_body, *_nested_configs(request_body), *fallback_targets)
-    return any(not _AWS_CREDENTIAL_AND_REGION_FIELDS.isdisjoint(body) for body in bodies)
+    return (
+        request_body,
+        *_nested_configs(request_body),
+        *fallback_targets,
+        *chain.from_iterable(_nested_configs(target) for target in fallback_targets),
+    )
 
 
-def _iter_carried_aws_fields(request_body: Mapping[str, object]) -> Iterator[tuple[str, object]]:
+def carries_aws_credential_or_region(request_body: Mapping[str, object]) -> bool:
+    return any(
+        not _AWS_CREDENTIAL_AND_REGION_FIELDS.isdisjoint(body) for body in _bodies_with_fallback_targets(request_body)
+    )
+
+
+def carries_oci_target_field(request_body: Mapping[str, object]) -> bool:
+    return any(not _OCI_FIELDS.isdisjoint(body) for body in _bodies_with_fallback_targets(request_body))
+
+
+def _iter_carried_deployment_routed_fields(request_body: Mapping[str, object]) -> Iterator[tuple[str, object]]:
+    extra_body: Final = _coerce_metadata_to_dict(request_body.get("extra_body")) or {}
     for body in (request_body, *_nested_configs(request_body)):
-        for param in AWS_CREDENTIAL_AND_REGION_PARAMS:
+        for param in (*AWS_CREDENTIAL_AND_REGION_PARAMS, *OCI_DEPLOYMENT_PARAMS):
             if param in body:
                 yield param, body[param]
+    for key in _OCI_WIRE_TARGET_KEYS:
+        if key in extra_body:
+            yield key, extra_body[key]
 
 
-def carried_aws_fields(request_body: Mapping[str, object]) -> tuple[tuple[str, object], ...]:
-    return tuple(_iter_carried_aws_fields(request_body))
+def carried_deployment_routed_fields(request_body: Mapping[str, object]) -> tuple[tuple[str, object], ...]:
+    return tuple(_iter_carried_deployment_routed_fields(request_body))
 
 
-def unopted_aws_field_error(
+def unopted_deployment_routed_field_error(
     fields: tuple[tuple[str, object], ...],
     served_model: str,
     general_settings: Mapping[str, object],
@@ -1881,16 +1909,14 @@ def unopted_aws_field_error(
 ) -> ValueError | None:
     if not fields or general_settings.get("allow_client_side_credentials") is True:
         return None
-    aws_groups: Final = _resolve_opt_in_groups(
-        (served_model,), (), llm_router, team_id, runs_as_batch=runs_as_batch
-    ).aws
+    groups: Final = _resolve_opt_in_groups((served_model,), (), llm_router, team_id, runs_as_batch=runs_as_batch)
     unopted: Final = next(
         (
             param
             for param, value in fields
             if not all(
                 _allow_model_level_clientside_configurable_parameters(group, param, value, llm_router, team_id)
-                for group in aws_groups
+                for group in groups.checked_for(param)
             )
         ),
         None,

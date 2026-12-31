@@ -3763,6 +3763,92 @@ async def test_body_aws_fields_are_checked_against_every_model_the_key_can_be_se
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "field, body_fields",
+    [
+        ("oci_serving_mode", {"oci_serving_mode": "DEDICATED"}),
+        ("servingMode", {"extra_body": {"servingMode": {"servingType": "DEDICATED", "endpointId": "caller-endpoint"}}}),
+    ],
+    ids=["oci_field", "oci_wire_key_in_extra_body"],
+)
+@pytest.mark.parametrize(
+    "key_fields, body_model, is_allowed",
+    [
+        ({}, "no-oci", True),
+        ({"aliases": {"key-alias": "no-oci"}}, "key-alias", True),
+        ({"aliases": {"no-oci": "pinned-oci"}}, "no-oci", False),
+        ({"team_model_aliases": {"no-oci": "pinned-oci"}}, "no-oci", False),
+        ({"router_settings": {"model_group_alias": {"no-oci": "pinned-oci"}}}, "no-oci", False),
+        ({"router_settings": {"fallbacks": [{"no-oci": ["pinned-oci"]}]}}, "no-oci", False),
+    ],
+    ids=[
+        "plain_group",
+        "key_alias_to_plain_group",
+        "key_alias_to_oci",
+        "team_alias_to_oci",
+        "router_settings_alias_to_oci",
+        "router_settings_fallback_to_oci",
+    ],
+)
+async def test_body_oci_target_fields_are_checked_against_every_model_the_key_can_be_served_by(
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    body_fields: Mapping[str, object],
+    key_fields: Mapping[str, object],
+    body_model: str,
+    is_allowed: bool,
+) -> None:
+    from litellm.proxy.utils import ProxyLogging
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER, **key_fields)
+
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "general_settings": {},
+        "llm_router": litellm.Router(
+            model_list=[
+                {"model_name": "no-oci", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "configured"}},
+                {
+                    "model_name": "pinned-oci",
+                    "litellm_params": {
+                        "model": "oci/meta.llama-3.3-70b-instruct",
+                        "oci_region": "us-chicago-1",
+                        "oci_compartment_id": "ocid1.compartment.oc1..adminpinned",
+                    },
+                },
+            ]
+        ),
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, attribute in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, attribute)
+    route: Final = "/v1/chat/completions"
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": route, "headers": [], "route": SimpleNamespace(path=route)},
+        receive=AsyncMock(
+            return_value={
+                "type": "http.request",
+                "more_body": False,
+                "body": json.dumps(
+                    {"model": body_model, "messages": [{"role": "user", "content": "hi"}], **body_fields}
+                ).encode(),
+            }
+        ),
+    )
+    if is_allowed:
+        assert (await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")).api_key is not None
+        return
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")
+    assert int(rejection.value.code) == 401
+    assert field in str(rejection.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "route, query_string, body_fields, body_model, is_allowed",
     [
         ("/v1/chat/completions", b"api_key=<API_KEY>", (), "openai/gpt-5.6,pinned-bedrock", False),

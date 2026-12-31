@@ -6810,9 +6810,9 @@ def test_body_aws_field_is_refused_on_a_mixed_provider_group_whose_aws_deploymen
 def test_a_saved_prompt_naming_a_deployments_provider_model_is_judged_by_that_deployment(
     deployment_params: Mapping[str, str], field: str, refused: str | None
 ) -> None:
-    from litellm.proxy.auth.auth_utils import unopted_aws_field_error
+    from litellm.proxy.auth.auth_utils import unopted_deployment_routed_field_error
 
-    error: Final = unopted_aws_field_error(
+    error: Final = unopted_deployment_routed_field_error(
         ((field, "caller-chosen"),),
         "bedrock/us.anthropic.claude-haiku-5-5",
         {},
@@ -6836,7 +6836,7 @@ def test_a_saved_prompt_naming_a_deployments_provider_model_is_judged_by_that_de
 def test_a_saved_prompt_naming_a_provider_model_is_not_judged_by_other_models_of_the_same_group(
     prompt_model: str, refused: str | None
 ) -> None:
-    from litellm.proxy.auth.auth_utils import unopted_aws_field_error
+    from litellm.proxy.auth.auth_utils import unopted_deployment_routed_field_error
 
     router: Final = Router(
         model_list=[
@@ -6847,12 +6847,58 @@ def test_a_saved_prompt_naming_a_provider_model_is_not_judged_by_other_models_of
             },
         ]
     )
-    error: Final = unopted_aws_field_error(
+    error: Final = unopted_deployment_routed_field_error(
         (("aws_region_name", "us-west-2"),), prompt_model, {}, router, None, runs_as_batch=True
     )
     assert (None if error is None else str(error).split(" is not allowed")[0]) == (
         None if refused is None else f"Rejected Request: {refused}"
     )
+
+
+@pytest.mark.parametrize(
+    ("caller_body", "opted_in", "refused"),
+    [
+        ({"oci_serving_mode": "DEDICATED"}, (), "oci_serving_mode"),
+        ({"extra_body": {"oci_endpoint_id": "caller-endpoint"}}, (), "oci_endpoint_id"),
+        ({"extra_body": {"servingMode": {"servingType": "DEDICATED"}}}, (), "servingMode"),
+        ({"compartmentId": "ocid1.compartment.oc1..callerchosen"}, (), None),
+        ({"oci_region": "us-sanjose-1"}, ("oci_region",), None),
+    ],
+    ids=["oci-field", "oci-field-in-extra-body", "wire-key-in-extra-body", "top-level-wire-key", "opted-in-field"],
+)
+def test_a_saved_prompt_that_switches_to_an_oci_group_is_judged_by_that_groups_opt_ins(
+    caller_body: Mapping[str, object], opted_in: tuple[str, ...], refused: str | None
+) -> None:
+    from litellm.proxy.auth.auth_utils import carried_deployment_routed_fields, unopted_deployment_routed_field_error
+
+    error: Final = unopted_deployment_routed_field_error(
+        carried_deployment_routed_fields({"model": "openai-group", **caller_body}),
+        "oci-group",
+        {},
+        _oci_router(opted_in),
+        None,
+        runs_as_batch=True,
+    )
+    assert (None if error is None else str(error).split(" is not allowed")[0]) == (
+        None if refused is None else f"Rejected Request: {refused}"
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"oci_region": "us-sanjose-1"},
+        {"extra_body": {"servingMode": "DEDICATED"}},
+        {"fallbacks": [{"model": "oci-group", "oci_endpoint_id": "caller-endpoint"}]},
+        {"fallbacks": [{"model": "oci-group", "extra_body": {"compartmentId": "ocid1.compartment.oc1..caller"}}]},
+    ],
+    ids=["top-level", "extra-body", "fallback-target", "fallback-target-extra-body"],
+)
+def test_carries_oci_target_field_finds_every_placement_the_body_check_rejects(body: Mapping[str, object]) -> None:
+    from litellm.proxy.auth.auth_utils import carries_oci_target_field
+
+    assert carries_oci_target_field({"model": "openai-group", **body}) is True
+    assert carries_oci_target_field({"model": "openai-group", "metadata": dict(body)}) is False
 
 
 @pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
