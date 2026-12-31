@@ -273,10 +273,14 @@ def _choices_carry_output(choices: object) -> bool:
     return any(_choice_carries_output(choice) for choice in as_object_list(choices) or ())
 
 
+def _as_tool_sequence(value: object) -> Sequence[object] | None:
+    return value if isinstance(value, (list, tuple)) else None  # pyright: ignore[reportUnknownVariableType]  # narrowed from object
+
+
 def _web_search_tool_types(tools: object) -> frozenset[str]:
     return frozenset(
         tool_type
-        for tool in as_object_list(tools) or ()
+        for tool in _as_tool_sequence(tools) or ()
         if isinstance(tool_type := (as_str_mapping(tool) or {}).get("type", getattr(tool, "type", None)), str)
         and tool_type.startswith("web_search")
     )

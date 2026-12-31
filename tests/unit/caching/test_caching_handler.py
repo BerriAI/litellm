@@ -4865,6 +4865,7 @@ def _answered_response(tools: list[dict[str, object]]) -> ResponsesAPIResponse:
             False,
             id="search dropped and function kept",
         ),
+        pytest.param(({"type": "web_search"},), True, [], False, id="search dropped from a tuple of tools"),
         pytest.param([{"type": "web_search"}], True, [{"type": "web_search"}], True, id="search kept"),
         pytest.param([{"type": "web_search"}], False, [], True, id="drop_params off"),
         pytest.param([{"type": "function", "name": "f"}], True, [], True, id="no search requested"),
@@ -4872,7 +4873,7 @@ def _answered_response(tools: list[dict[str, object]]) -> ResponsesAPIResponse:
 )
 @pytest.mark.parametrize("is_async", [True, False])
 async def test_response_answered_without_the_web_search_drop_params_dropped_is_never_cached(
-    requested_tools: list[dict[str, object]],
+    requested_tools: Sequence[dict[str, object]],
     drop_params: bool,
     answered_tools: list[dict[str, object]],
     stored: bool,
