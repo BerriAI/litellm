@@ -1522,6 +1522,82 @@ def test_an_extra_body_tool_mode_drops_integer_enums_only_when_the_declarations_
     )
 
 
+def _late_forcing_tool(name: str, properties: dict[str, object], required: Sequence[str] = ()) -> dict[str, object]:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "parameters": {"type": "object", "properties": properties, "required": list(required)},
+        },
+    }
+
+
+_PINNED_ENTRY_TOOLS: Final = [
+    _late_forcing_tool(
+        "pick_region", {"region": {"type": "string", "enum": [f"region-{n:03d}-zone-abcd" for n in range(30)]}}
+    ),
+    _late_forcing_tool(
+        "record_entry",
+        {
+            "mode": {"type": "string", "const": "fast"},
+            "count": {"type": "integer", "const": 5},
+            "entry": {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string", "enum": [f"c{n:06d}" for n in range(30)]},
+                    "kind": {"type": "string"},
+                },
+                "required": ["code", "kind"],
+                "anyOf": [{"properties": {"kind": {"const": "a"}}}, {"properties": {"kind": {"const": "b"}}}],
+            },
+        },
+        required=("mode", "count", "entry"),
+    ),
+    _late_forcing_tool("set_tier", {"tier": {"type": "integer", "enum": list(range(500000, 500250))}}),
+    _late_forcing_tool(
+        "assign_owner",
+        {
+            "owner": {
+                "type": ["string", "null"],
+                "anyOf": [{"enum": [f"h{n:05d}" for n in range(20)]}, {"pattern": "^user-[0-9]{4}$"}],
+            }
+        },
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "late_params",
+    [
+        {
+            "extra_body": {
+                "toolConfig": {"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["record_entry"]}}
+            }
+        },
+        {"extra_body": {"toolConfig": {"functionCallingConfig": {"mode": "ANY"}}}},
+    ],
+    ids=["extra-body-any-naming-the-tool", "extra-body-any"],
+)
+def test_a_late_forced_tool_keeps_the_pins_the_whole_request_count_keeps(late_params: dict[str, object]) -> None:
+    model: Final = "gemini-3.8-flash"
+    params: Final = VertexGeminiConfig().map_openai_params(
+        non_default_params={"tools": _PINNED_ENTRY_TOOLS}, optional_params={}, model=model, drop_params=False
+    )
+
+    body: Final = transformation.transform_request_body(
+        messages=[{"role": "user", "content": "Record an entry in mode slow"}],
+        model=model,
+        optional_params={**params, **late_params},
+        custom_llm_provider="vertex_ai",
+        litellm_params={},
+        cached_content=None,
+    )
+
+    record_entry: Final = body["tools"][0]["function_declarations"][1]
+    assert record_entry["name"] == "record_entry"
+    assert record_entry["parameters"]["properties"]["mode"] == {"type": "string", "enum": ["fast"]}
+
+
 _ANSWER_SCHEMA: Final = {"type": "object", "properties": {"answer": {"type": "string"}}}
 
 

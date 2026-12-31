@@ -1176,19 +1176,24 @@ def with_enums_that_fit(
     )
 
 
-def _whole_request_merge_choice(
+@dataclass(frozen=True, slots=True)
+class _EnumRewrites:
+    integer_enums: bool
+    pins: bool
+    copies_enums: bool
+
+
+def _whole_request_rewrites(
     build: Callable[[bool, bool, bool], tuple[_GeminiRequestPart, AnyOfMergeBudget]],
     send_integer_enums: bool,
     pin_consts: bool,
-) -> bool:
-    def merged_if_it_fits(integer_enums: bool, pins: bool) -> tuple[_GeminiRequestPart, bool]:
+) -> _EnumRewrites:
+    def merged_if_it_fits(integer_enums: bool, pins: bool) -> tuple[_GeminiRequestPart, _EnumRewrites]:
         copying, budget = build(integer_enums, pins, True)
         if not budget.copied_enums or enums_fit(whole_part(copying)):
-            return copying, True
-        return build(integer_enums, pins, False)[0], False
+            return copying, _EnumRewrites(integer_enums, pins, copies_enums=True)
+        return build(integer_enums, pins, False)[0], _EnumRewrites(integer_enums, pins, copies_enums=False)
 
-    if not build(send_integer_enums, pin_consts, True)[1].copied_enums:
-        return True
     return with_enums_that_fit(
         merged_if_it_fits, send_integer_enums, pin_consts, lambda built: whole_request_parts(built[0])
     )[1]
@@ -1201,13 +1206,16 @@ def with_enums_and_merges_that_fit(
     budget_parts: Callable[[_GeminiRequestPart], Sequence[JsonValue]],
 ) -> _GeminiRequestPart:
     built_once: Final = lru_cache(maxsize=None)(build)
-    copies_enums: Final = _whole_request_merge_choice(built_once, send_integer_enums, pin_consts)
-    return with_enums_that_fit(
-        lambda integer_enums, pins: built_once(integer_enums, pins, copies_enums)[0],
-        send_integer_enums,
-        pin_consts,
-        budget_parts,
+    whole_request: Final = _whole_request_rewrites(built_once, send_integer_enums, pin_consts)
+
+    def parts_with(integer_enums: bool, pins: bool) -> Sequence[JsonValue]:
+        return budget_parts(built_once(integer_enums, pins, whole_request.copies_enums)[0])
+
+    integer_enums: Final = whole_request.integer_enums or (
+        send_integer_enums and all(map(_integer_enums_fit, parts_with(True, whole_request.pins)))
     )
+    pins: Final = whole_request.pins or (pin_consts and all(map(enums_fit, parts_with(integer_enums, True))))
+    return built_once(integer_enums, pins, whole_request.copies_enums)[0]
 
 
 _KEYWORDS_OF_A_NON_STRING_NODE: Final = frozenset(
