@@ -266,7 +266,7 @@ def test_azure_prompt_shield_blocks_attack_in_responses_input(
     "prompt",
     [
         pytest.param("a" * 9941 + _GREEN_CIRCLE * 30, id="one-word-over-limit-only-in-utf16"),
-        pytest.param(("synthetic words " + _GREEN_CIRCLE + " ") * 700, id="many-words-with-emoji"),
+        pytest.param((("synthetic words " + _GREEN_CIRCLE + " ") * 700).rstrip(), id="many-words-with-emoji"),
         pytest.param(_GREEN_CIRCLE * 10000, id="all-emoji"),
     ],
 )
