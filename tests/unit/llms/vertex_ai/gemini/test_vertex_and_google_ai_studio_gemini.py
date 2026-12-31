@@ -5258,7 +5258,7 @@ def test_gemini_tool_enums_count_only_the_declarations_the_call_mode_constrains(
         {"type": "integer", "enum": ["1", "2", "5"]} if kept and sends_integer_enums else {"type": "integer"}
     )
     assert small["mode"] == ({"type": "string", "enum": ["fast"]} if kept else {"type": "string"})
-    assert ("status" in small["entry"]["anyOf"][0]["properties"]) is kept
+    assert "status" not in small["entry"]["anyOf"][0]["properties"]
 
 
 @pytest.mark.parametrize(
@@ -5367,6 +5367,33 @@ def test_gemini_anyof_choices_it_merges_count_against_the_enum_budget_on_calls_g
     declarations: Final = request_params["tools"][0]["function_declarations"]
     assert (names[-1] in json.dumps(declarations[0]["parameters"]["properties"]["item"])) is merged
     assert declarations[1]["parameters"]["properties"]["level"] == {"type": "integer", "enum": ["1", "2"]}
+
+
+@pytest.mark.parametrize(
+    "call_params",
+    [{}, {"tool_choice": {"type": "function", "function": {"name": "pick_handle"}}}],
+    ids=["no-tool-choice", "named-merged-tool"],
+)
+def test_gemini_anyof_merges_count_every_tool_since_a_late_or_named_force_cannot_undo_them(
+    call_params: dict[str, object],
+) -> None:
+    handles: Final = [f"h{n:03d}" for n in range(150)]
+    pick_handle: Final = _tool(
+        "pick_handle", {"handle": {"type": ["string", "null"], "anyOf": [{"enum": handles}, {"pattern": "^h-"}]}}
+    )
+
+    request_params: Final = VertexGeminiConfig().map_openai_params(
+        non_default_params={
+            "tools": [pick_handle, _tool("pick_region", _REGION_PROPERTIES_PAST_THE_ENUM_BUDGET)],
+            **call_params,
+        },
+        optional_params={},
+        model="gemini-3.8-flash",
+        drop_params=False,
+    )
+
+    declarations: Final = request_params["tools"][0]["function_declarations"]
+    assert handles[-1] not in json.dumps(declarations[0]["parameters"]["properties"]["handle"])
 
 
 def test_vertex_ai_transform_parts():

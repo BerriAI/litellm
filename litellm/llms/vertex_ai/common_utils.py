@@ -1148,10 +1148,9 @@ def with_pins_that_fit(
 
 def with_merges_that_fit(
     build: Callable[[bool], tuple[_GeminiRequestPart, AnyOfMergeBudget]],
-    budgeted_part: Callable[[_GeminiRequestPart], JsonValue] = whole_part,
 ) -> _GeminiRequestPart:
     copying, budget = build(True)
-    if not budget.copied_enums or enums_fit(budgeted_part(copying)):
+    if not budget.copied_enums or enums_fit(whole_part(copying)):
         return copying
     verbose_logger.debug(
         "Gemini anyOf merges that copy enum values skipped: the request's enum values exceed %s bytes",
@@ -1662,14 +1661,9 @@ def _with_forced_bare_root_unions_within(
 
 
 def with_forced_bare_root_unions_on_parameters(
-    tools: JsonValue,
-    tool_config: JsonValue,
-    send_integer_enums: bool,
-    budgeted_part: Callable[[JsonValue], JsonValue] = whole_part,
+    tools: JsonValue, tool_config: JsonValue, send_integer_enums: bool
 ) -> JsonValue:
-    return with_merges_that_fit(
-        partial(_with_forced_bare_root_unions_within, tools, tool_config, send_integer_enums), budgeted_part
-    )
+    return with_merges_that_fit(partial(_with_forced_bare_root_unions_within, tools, tool_config, send_integer_enums))
 
 
 def parameters_json_schema_for(

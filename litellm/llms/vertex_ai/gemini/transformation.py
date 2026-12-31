@@ -1856,7 +1856,6 @@ def tools_fit_for_the_sent_request(
             tools if send_integer_enums else without_integer_enums_in_parameters(tools),
             tool_config,
             send_integer_enums,
-            budgeted_part,
         ),
         gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider),
         budgeted_part,

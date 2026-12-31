@@ -1775,7 +1775,6 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 allow_parameters_json_schema=allow_parameters_json_schema,
                 outside_declarations=outside_declarations,
                 tool_choice=tool_choice,
-                budgeted_part=budgeted_part,
             ),
             has_const(cast(JsonValue, value)),  # cast-ok: tools are JSON request data
             budgeted_part,
@@ -1791,7 +1790,6 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         outside_declarations: JsonValue = None,
         tool_choice: object = None,
         keep_search_tools_with_functions: bool = False,
-        budgeted_part: Callable[[object], JsonValue] = whole_part,
         may_copy_enums: bool = True,
     ) -> list[Tools]:
         return with_merges_that_fit(
@@ -1806,7 +1804,6 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 keep_search_tools_with_functions,
                 copies_enums and may_copy_enums,
             ),
-            budgeted_part,
         )
 
     def _build_function_tools(
@@ -2505,7 +2502,6 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         allow_parameters_json_schema: bool,
         *,
         keep_search_tools_with_functions: bool,
-        budgeted_part: Callable[[object], JsonValue],
     ) -> Callable[[bool, bool], Sequence[Tools]]:
         return partial(
             self._build_function_tools_that_fit,
@@ -2517,7 +2513,6 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             ),
             tool_choice=_TOOL_CHOICE_PARAM.validate_python(request_params).get("tool_choice"),
             keep_search_tools_with_functions=keep_search_tools_with_functions,
-            budgeted_part=budgeted_part,
         )
 
     def function_tools_without_enum_rewrites(
@@ -2592,7 +2587,6 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     {},
                     allow_parameters_json_schema,
                     keep_search_tools_with_functions=keep_search_tools_with_functions,
-                    budgeted_part=budgeted_part,
                 ),
                 allow_integer_enums
                 and gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=self._route),
@@ -2729,7 +2723,6 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                         optional_params,
                         allow_parameters_json_schema,
                         keep_search_tools_with_functions=keeps_search_tools_with_functions,
-                        budgeted_part=budgeted_tools,
                     ),
                     allow_integer_enums
                     and gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=self._route),
