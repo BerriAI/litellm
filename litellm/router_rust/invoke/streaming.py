@@ -286,7 +286,7 @@ class StreamAttempt:
         logging_obj: Final = self.kwargs.get("litellm_logging_obj")
         if not isinstance(logging_obj, LiteLLMLogging) or _continues_client_output(sent):
             return
-        if not _first_token_predates_the_attempt(logging_obj):
+        if _first_token_is_from_this_call(logging_obj):
             logging_obj.clear_completion_start_time()
 
     async def fallback(self, trigger: BaseException, request: Mapping[str, object] | None = None) -> object:
@@ -1251,10 +1251,10 @@ def register_continuation_prefill_check(host: "PythonHost") -> None:
     host.callbacks.add_litellm_callback(ContinuationPrefillDeploymentCheck())
 
 
-def _first_token_predates_the_attempt(logging_obj: "LiteLLMLogging") -> bool:
+def _first_token_is_from_this_call(logging_obj: "LiteLLMLogging") -> bool:
     match (logging_obj.completion_start_time, logging_obj.model_call_details.get("api_call_start_time")):
         case (datetime() as first_token, datetime() as call_start):
-            return first_token.timestamp() < call_start.timestamp()
+            return first_token.timestamp() >= call_start.timestamp()
         case _:
             return False
 

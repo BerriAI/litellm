@@ -311,6 +311,7 @@ def _retried_first_token(attempt: StreamAttempt, cut: BaseException) -> object:
         (_retried_first_token, _RESPONSES_CONTINUATION, 0.5, True),
         (lambda attempt, cut: asyncio.run(attempt.fallback(cut)), _PRIMARY_REQUEST, 2.0, True),
         (_retried_first_token, _PRIMARY_REQUEST, 2.0, True),
+        (lambda attempt, cut: asyncio.run(attempt.fallback(cut)), _PRIMARY_REQUEST, None, True),
     ],
     ids=[
         "fallback",
@@ -321,12 +322,13 @@ def _retried_first_token(attempt: StreamAttempt, cut: BaseException) -> object:
         "retry_after_a_continuation",
         "fallback_after_an_earlier_stream_of_the_request_sent_text",
         "retry_after_an_earlier_stream_of_the_request_sent_text",
+        "fallback_from_a_provider_that_stamps_no_call_start",
     ],
 )
 def test_the_next_attempt_keeps_the_first_token_only_when_the_client_saw_it(
     recover: Callable[[StreamAttempt, BaseException], object],
     attempt_request: Mapping[str, object],
-    failed_call_started_seconds: float,
+    failed_call_started_seconds: float | None,
     client_saw_output: bool,
 ) -> None:
     request_start: Final = datetime(2026, 1, 1, 12, 0, 0)
@@ -341,9 +343,10 @@ def test_the_next_attempt_keeps_the_first_token_only_when_the_client_saw_it(
         function_id="f",
     )
     logging_obj.update_completion_start_time(first_token)
-    logging_obj.model_call_details["api_call_start_time"] = request_start + timedelta(
-        seconds=failed_call_started_seconds
-    )
+    if failed_call_started_seconds is not None:
+        logging_obj.model_call_details["api_call_start_time"] = request_start + timedelta(
+            seconds=failed_call_started_seconds
+        )
 
     class _NextAttempt:
         async def recover_stream(
@@ -415,6 +418,7 @@ async def test_a_timed_attempt_that_fails_before_text_keeps_the_first_token_only
         function_id="f",
     )
     logging_obj.update_completion_start_time(request_start)
+    logging_obj.model_call_details["api_call_start_time"] = request_start
 
     async def role_chunk_then_error() -> AsyncIterator[ModelResponseStream]:
         yield ModelResponseStream(choices=[StreamingChoices(delta=Delta(role="assistant"))])
@@ -451,6 +455,7 @@ async def test_a_timed_attempt_the_client_abandons_keeps_its_first_token(stream_
         litellm_call_id="abandoned-timed-attempt",
         function_id="f",
     )
+    logging_obj.model_call_details["api_call_start_time"] = request_start
 
     async def role_chunk_then_stall() -> AsyncIterator[ModelResponseStream]:
         yield ModelResponseStream(choices=[StreamingChoices(delta=Delta(role="assistant"))])
