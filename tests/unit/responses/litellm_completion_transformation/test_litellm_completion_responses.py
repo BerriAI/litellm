@@ -38,6 +38,7 @@ from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
     _tool_call_status,
 )
+from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_TOKEN_PREFIX
 from litellm.types.llms.base import HiddenParams
 from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams, ResponsesAPIResponse
 from litellm.types.responses.main import OutputToolSearchCall, OutputToolSearchOutput, build_web_search_call
@@ -6173,6 +6174,56 @@ def test_a_claude_search_result_from_anthropic_goes_back_as_text_to_claude_on_ve
             {"aws_region_name": "us-east-1", "aws_workspace_id": "workspace-b"},
             False,
         ),
+        (
+            "anthropic/claude-sonnet-5-5",
+            {"api_key": "key-a"},
+            "anthropic/claude-sonnet-5-5",
+            {"api_key": "key-a"},
+            True,
+        ),
+        (
+            "anthropic/claude-sonnet-5-5",
+            {"api_key": "key-a"},
+            "anthropic/claude-sonnet-5-5",
+            {"api_key": "key-b"},
+            False,
+        ),
+        (
+            "anthropic/claude-sonnet-5-5",
+            {
+                "anthropic_organization_id": "org-a",
+                "anthropic_federation_rule_id": "rule-a",
+                "anthropic_federation_workspace_id": "workspace-a",
+            },
+            "anthropic/claude-sonnet-5-5",
+            {
+                "anthropic_organization_id": "org-a",
+                "anthropic_federation_rule_id": "rule-a",
+                "anthropic_federation_workspace_id": "workspace-b",
+            },
+            False,
+        ),
+        (
+            "anthropic_google_cloud/claude-sonnet-5-5",
+            {"vertex_project": "project-a", "workspace_id": "workspace-a"},
+            "anthropic_google_cloud/claude-sonnet-5-5",
+            {"vertex_project": "project-a", "workspace_id": "workspace-a"},
+            True,
+        ),
+        (
+            "anthropic_google_cloud/claude-sonnet-5-5",
+            {"vertex_project": "project-a", "workspace_id": "workspace-a"},
+            "anthropic_google_cloud/claude-sonnet-5-5",
+            {"vertex_project": "project-a", "workspace_id": "workspace-b"},
+            False,
+        ),
+        (
+            "anthropic_google_cloud/claude-sonnet-5-5",
+            {"vertex_project": "project-a", "workspace_id": "workspace-a"},
+            "anthropic_google_cloud/claude-sonnet-5-5",
+            {"vertex_project": "project-b", "workspace_id": "workspace-a"},
+            False,
+        ),
     ],
     ids=[
         "same-vertex-project",
@@ -6184,6 +6235,12 @@ def test_a_claude_search_result_from_anthropic_goes_back_as_text_to_claude_on_ve
         "other-vertex-project-by-alias",
         "other-vertex-credentials",
         "other-claude-platform-workspace-by-alias",
+        "same-anthropic-api-key",
+        "other-anthropic-api-key",
+        "other-anthropic-federation-workspace",
+        "same-claude-on-google-cloud-workspace",
+        "other-claude-on-google-cloud-workspace",
+        "other-claude-on-google-cloud-project",
     ],
 )
 def test_a_claude_search_result_goes_back_as_its_block_only_to_the_deployment_that_returned_it(
@@ -6214,6 +6271,116 @@ def test_a_claude_search_result_goes_back_as_its_block_only_to_the_deployment_th
     assert any("Tokyo sister cities" in str(block.get("text", "")) for block in assistant_blocks) != replays_the_result
 
 
+@pytest.mark.parametrize(("next_user", "replays_the_result"), [("user-a", True), ("user-b", False)])
+def test_a_claude_search_result_goes_back_as_its_block_only_to_the_client_oauth_token_that_returned_it(
+    next_user: str, replays_the_result: bool
+) -> None:
+    def forwarded_headers(user: str) -> dict[str, object]:
+        return {"headers": {"Authorization": f"Bearer {ANTHROPIC_OAUTH_TOKEN_PREFIX}01-{user}"}}
+
+    response: Final = _anthropic_turn_on_responses(
+        _PAUSED_SEARCH_CHAIN,
+        stop_reason="pause_turn",
+        hosted_tool_results_origin=search_result_origin(
+            "anthropic/claude-sonnet-5-5", None, forwarded_headers("user-a")
+        ),
+    )
+
+    bridged: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="anthropic/claude-sonnet-5-5",
+        input=cast(ResponseInputParam, _resent_turn(response)),
+        responses_api_request=cast(ResponsesAPIOptionalRequestParams, {"tools": [{"type": "web_search"}]}),
+        names_non_string_fields=True,
+        **forwarded_headers(next_user),
+    )
+    assistant_blocks: Final = anthropic_messages_pt(
+        messages=bridged["messages"], model="claude-sonnet-5-5", llm_provider="anthropic"
+    )[1]["content"]
+
+    assert (_TOKYO_SEARCH_RESULT in assistant_blocks) == replays_the_result
+
+@pytest.mark.parametrize(
+    ("model", "environment", "next_deployment", "replays_the_result"),
+    [
+        ("vertex_ai/claude-sonnet-5-5", {"VERTEXAI_PROJECT": "project-a"}, {"vertex_project": "project-a"}, True),
+        ("vertex_ai/claude-sonnet-5-5", {"VERTEXAI_PROJECT": "project-a"}, {"vertex_project": "project-b"}, False),
+        (
+            "vertex_ai/claude-sonnet-5-5",
+            {"VERTEXAI_PROJECT": "project-a", "VERTEXAI_LOCATION": "global"},
+            {"vertex_location": "global"},
+            True,
+        ),
+        (
+            "vertex_ai/claude-sonnet-5-5",
+            {"VERTEXAI_PROJECT": "project-a", "VERTEXAI_CREDENTIALS": '{"project_id": "project-a"}'},
+            {"vertex_credentials": '{"project_id": "project-a"}'},
+            True,
+        ),
+        (
+            "bedrock/claude_platform/claude-sonnet-5-5",
+            {"AWS_REGION_NAME": "us-east-1"},
+            {"aws_region_name": "us-east-1"},
+            True,
+        ),
+        (
+            "bedrock/claude_platform/claude-sonnet-5-5",
+            {"AWS_REGION_NAME": "us-east-1"},
+            {"aws_region_name": "us-west-2"},
+            False,
+        ),
+        (
+            "anthropic/claude-sonnet-5-5",
+            {"ANTHROPIC_API_BASE": "https://claude-a.example"},
+            {"api_base": "https://claude-a.example"},
+            True,
+        ),
+        (
+            "anthropic/claude-sonnet-5-5",
+            {"ANTHROPIC_API_BASE": "https://claude-a.example"},
+            {"api_base": "https://claude-b.example"},
+            False,
+        ),
+    ],
+    ids=[
+        "vertex-project-from-the-environment-then-set",
+        "vertex-project-from-the-environment-then-another",
+        "vertex-location-from-the-environment-then-set",
+        "vertex-credentials-from-the-environment-then-set",
+        "claude-platform-region-from-the-environment-then-set",
+        "claude-platform-region-from-the-environment-then-another",
+        "anthropic-endpoint-from-the-environment-then-set",
+        "anthropic-endpoint-from-the-environment-then-another",
+    ],
+)
+def test_a_claude_search_result_keeps_its_block_when_the_resend_sets_what_the_first_turn_inherited(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    environment: dict[str, str],
+    next_deployment: dict[str, str],
+    replays_the_result: bool,
+) -> None:
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    response: Final = _anthropic_turn_on_responses(
+        _PAUSED_SEARCH_CHAIN,
+        stop_reason="pause_turn",
+        hosted_tool_results_origin=search_result_origin(model, None, {}),
+    )
+
+    bridged: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model=model,
+        input=cast(ResponseInputParam, _resent_turn(response)),
+        responses_api_request=cast(ResponsesAPIOptionalRequestParams, {"tools": [{"type": "web_search"}]}),
+        names_non_string_fields=True,
+        **next_deployment,
+    )
+    assistant_blocks: Final = anthropic_messages_pt(
+        messages=bridged["messages"], model="claude-sonnet-5-5", llm_provider="anthropic"
+    )[1]["content"]
+
+    assert (_TOKYO_SEARCH_RESULT in assistant_blocks) == replays_the_result
+
+
 def test_a_resent_claude_search_reaches_a_non_anthropic_model_as_text() -> None:
     response: Final = _anthropic_turn_on_responses(
         _PAUSED_SEARCH_CHAIN[:3], stop_reason="end_turn", hosted_tool_results_origin=_ANTHROPIC_RESULTS_ORIGIN
@@ -6227,6 +6394,60 @@ def test_a_resent_claude_search_reaches_a_non_anthropic_model_as_text() -> None:
     assert not any(
         message_field(message_field(message, "provider_specific_fields") or {}, "server_tool_calls")
         for message in bridged["messages"]
+    )
+
+
+
+_BEIJING_SEARCH_RESULT: Final = {
+    "type": "web_search_tool_result",
+    "tool_use_id": "srvtoolu_02Beijing",
+    "content": [
+        {
+            "type": "web_search_result",
+            "url": "https://example.com/beijing",
+            "title": "Beijing sister cities",
+            "encrypted_content": "EqoBCioIBhgCIiQ4",
+        }
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    ("model", "deployment"),
+    [
+        ("mistral/mistral-large-latest", {}),
+        ("gemini/gemini-3.8-flash", {}),
+        ("vertex_ai/claude-sonnet-5-5", {"vertex_project": "project-b"}),
+    ],
+    ids=["mistral", "gemini", "claude-on-another-deployment"],
+)
+def test_a_claude_search_result_the_target_cannot_take_leaves_the_resent_turn_as_it_was_without_it(
+    model: str, deployment: dict[str, str]
+) -> None:
+    response: Final = _anthropic_turn_on_responses(
+        (
+            {"type": "text", "text": "Let me look both up."},
+            _TOKYO_SEARCH,
+            _TOKYO_SEARCH_RESULT,
+            _BEIJING_SEARCH,
+            _BEIJING_SEARCH_RESULT,
+            {"type": "text", "text": "Tokyo and Beijing are sister cities."},
+        ),
+        stop_reason="end_turn",
+        hosted_tool_results_origin=_ANTHROPIC_RESULTS_ORIGIN,
+    )
+
+    def bridged_messages(history: list[dict[str, object]]) -> object:
+        return LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+            model=model,
+            input=cast(ResponseInputParam, history),
+            responses_api_request=cast(ResponsesAPIOptionalRequestParams, {"tools": [{"type": "web_search"}]}),
+            names_non_string_fields=True,
+            **deployment,
+        )["messages"]
+
+    assert bridged_messages(_resent_turn(response)) == bridged_messages(
+        _resent_turn(response, keep_reasoning_items=False)
     )
 
 

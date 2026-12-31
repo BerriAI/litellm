@@ -1,20 +1,29 @@
 import json
 from collections.abc import Mapping, Sequence
 from types import SimpleNamespace
-from typing import Final
+from typing import Final, cast
 from unittest.mock import patch
 
+import httpx
 import pytest
 from pydantic import JsonValue
 
+from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
 from litellm.litellm_core_utils.tool_fields import DropPolicy
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.responses.litellm_completion_transformation.count_request import (
     ChatCountBridgeError,
     ChatCountRequest,
     chat_count_request,
 )
-from litellm.responses.litellm_completion_transformation.transformation import ChatCompletionSession
+from litellm.responses.litellm_completion_transformation.tool_search import search_result_origin
+from litellm.responses.litellm_completion_transformation.transformation import (
+    ChatCompletionSession,
+    LiteLLMCompletionResponsesConfig,
+)
 from litellm.responses.utils import ResponsesAPIRequestUtils
+from litellm.types.llms.openai import AllMessageValues
+from litellm.types.utils import ModelResponse
 
 _MARK: Final[dict[str, JsonValue]] = {"type": "ephemeral"}
 _MARKED_RESPONSES_REQUEST: Final[dict[str, JsonValue]] = {
@@ -507,3 +516,99 @@ async def test_count_request_keeps_a_stored_blank_turn_as_sent_on_a_route_that_t
     blank_turn: Final = request.messages[2]
     assert blank_turn.get("role") == "user"
     assert "   " in str(blank_turn.get("content"))
+
+
+_TOKYO_SEARCH_RESULT: Final[dict[str, JsonValue]] = {
+    "type": "web_search_tool_result",
+    "tool_use_id": "srvtoolu_01Tokyo",
+    "content": [
+        {
+            "type": "web_search_result",
+            "url": "https://example.com/tokyo",
+            "title": "Tokyo sister cities",
+            "encrypted_content": "EqoBCioIBhgCIiQ3",
+        }
+    ],
+}
+
+
+def _paused_search_turn(hosted_tool_results_origin: str | None) -> list[JsonValue]:
+    anthropic_response: Final[dict[str, JsonValue]] = {
+        "id": "msg_01Tokyo",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-5-5",
+        "content": [
+            {
+                "type": "server_tool_use",
+                "id": "srvtoolu_01Tokyo",
+                "name": "web_search",
+                "input": {"query": "Tokyo sister cities"},
+            },
+            _TOKYO_SEARCH_RESULT,
+            {"type": "text", "text": "Tokyo leads to Beijing."},
+        ],
+        "stop_reason": "pause_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 100, "output_tokens": 50},
+    }
+    chat_response: Final = AnthropicConfig().transform_parsed_response(
+        completion_response=anthropic_response,
+        raw_response=httpx.Response(200, json=anthropic_response),
+        model_response=ModelResponse(),
+        json_mode=False,
+        prefix_prompt=None,
+    )
+    response: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="Play the sister city chain.",
+        responses_api_request={"tools": [{"type": "web_search"}]},
+        chat_completion_response=chat_response,
+        hosted_tool_results_origin=hosted_tool_results_origin,
+    )
+    return [
+        {"role": "user", "content": "Play the sister city chain."},
+        *(item.model_dump(mode="json", exclude_none=True) for item in response.output),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "api_base", "first_deployment", "next_deployment", "counts_the_result_block"),
+    [
+        ("vertex_ai", None, {"vertex_project": "project-a"}, {"vertex_project": "project-a"}, True),
+        ("vertex_ai", None, {"vertex_project": "project-a"}, {"vertex_project": "project-b"}, False),
+        (
+            "azure_ai",
+            "https://foundry-a.services.ai.azure.com/anthropic",
+            {"api_base": "https://foundry-a.services.ai.azure.com/anthropic"},
+            {},
+            True,
+        ),
+    ],
+    ids=["same-vertex-project", "other-vertex-project", "same-azure-foundry-endpoint"],
+)
+async def test_claude_count_request_counts_a_search_result_as_the_block_inference_resends(
+    provider: str,
+    api_base: str | None,
+    first_deployment: dict[str, str],
+    next_deployment: dict[str, str],
+    counts_the_result_block: bool,
+) -> None:
+    turn: Final = _paused_search_turn(search_result_origin("claude-sonnet-5-5", provider, first_deployment))
+
+    request: Final = await chat_count_request(
+        model="claude-sonnet-5-5",
+        custom_llm_provider=provider,
+        api_base=api_base,
+        responses_request={"model": "claude-sonnet-5-5", "input": turn, "tools": [{"type": "web_search"}]},
+        policy=DropPolicy(drop_params=False, additional_drop_params=frozenset()),
+        deployment_params=next_deployment,
+    )
+
+    assert isinstance(request, ChatCountRequest)
+    counted_assistant_blocks: Final = anthropic_messages_pt(
+        messages=cast(list[AllMessageValues], list(request.messages)),  # cast-ok: counted messages are chat messages
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )[1]["content"]
+    assert (_TOKYO_SEARCH_RESULT in counted_assistant_blocks) == counts_the_result_block

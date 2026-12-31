@@ -93,11 +93,10 @@ def decode_hosted_tool_results_from(encrypted_content: object, origin: str) -> t
 
 
 def decode_late_hosted_tool_results(encrypted_content: object) -> tuple[Mapping[str, object], ...]:
-    return tuple(
-        block
-        for block in map(_json_object, _json_members(encrypted_content))
-        if block is not None and is_hosted_tool_result(block)
-    )
+    members: Final = tuple(filter(None, map(_json_object, _json_members(encrypted_content))))
+    if any(member.get("type") == _HOSTED_TOOL_RESULT_ORIGIN_TYPE for member in members):
+        return ()
+    return tuple(filter(is_hosted_tool_result, members))
 
 
 def _minted_blob(encrypted_content: object) -> str | None:

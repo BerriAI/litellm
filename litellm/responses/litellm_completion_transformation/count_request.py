@@ -224,6 +224,7 @@ async def chat_count_request(
                 policy.drop_params,
                 caller_input=_caller_input(responses_request),
                 base_model=base_model,
+                deployment_params={**deployment_params, "api_base": api_base},
             ),
             model,
             custom_llm_provider,

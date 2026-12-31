@@ -17,9 +17,12 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.responses.litellm_completion_transformation.handler import (
     LiteLLMCompletionTransformationHandler,
 )
-from litellm.responses.litellm_completion_transformation.reasoning_items import decode_late_hosted_tool_results
+from litellm.responses.litellm_completion_transformation.reasoning_items import decode_hosted_tool_results_from
 from litellm.responses.litellm_completion_transformation.session_handler import StoredTurns
-from litellm.responses.litellm_completion_transformation.tool_search import anthropic_tool_search_chat_tool
+from litellm.responses.litellm_completion_transformation.tool_search import (
+    anthropic_tool_search_chat_tool,
+    search_result_origin,
+)
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
 )
@@ -2360,12 +2363,17 @@ def _search_calls(output: Sequence[BaseModel]) -> list[tuple[str, str, str]]:
     return [(item.type, item.status, item.action.query) for item in output if item.type == "web_search_call"]
 
 
+def _results_a_resend_to_the_same_deployment_replays(item: BaseModel) -> tuple[Mapping[str, object], ...]:
+    return decode_hosted_tool_results_from(
+        getattr(item, "encrypted_content", None),
+        search_result_origin(_MODEL, None, {"api_key": "mock_api_key"}) or "",
+    )
+
+
 def _carried_search_results(output: Sequence[BaseModel]) -> list[Mapping[str, object]]:
     return list(
         chain.from_iterable(
-            decode_late_hosted_tool_results(getattr(item, "encrypted_content", None))
-            for item in output
-            if item.type == "reasoning"
+            _results_a_resend_to_the_same_deployment_replays(item) for item in output if item.type == "reasoning"
         )
     )
 
@@ -2375,7 +2383,7 @@ def _reasoning_and_message_statuses(output: Sequence[BaseModel]) -> tuple[list[s
         [
             item.status
             for item in output
-            if item.type == "reasoning" and not decode_late_hosted_tool_results(getattr(item, "encrypted_content", None))
+            if item.type == "reasoning" and not _results_a_resend_to_the_same_deployment_replays(item)
         ],
         [item.status for item in output if item.type == "message"],
     )

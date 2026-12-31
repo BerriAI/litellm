@@ -16,6 +16,23 @@ def row_or_deployment_drop_params(openai_request_body: Mapping[str, object], dep
     return drops_unsupported_params(deployment_drop_params if row_drop_params is None else row_drop_params)
 
 
+_BRIDGE_ARGUMENTS: Final = frozenset(
+    {
+        "model",
+        "input",
+        "responses_api_request",
+        "custom_llm_provider",
+        "stream",
+        "extra_headers",
+        "drop_params",
+        "caller_input",
+        "names_non_string_fields",
+        "metadata",
+        "base_model",
+    }
+)
+
+
 @cache
 def responses_request_keys() -> frozenset[str]:
     return frozenset(get_type_hints(ResponsesAPIOptionalRequestParams))
@@ -28,6 +45,7 @@ def responses_batch_body_to_chat_body(
     *,
     caller_input: str | ResponseInputParam | None = None,
     base_model: str | None = None,
+    deployment_params: Mapping[str, object] = MappingProxyType({}),
 ) -> dict[str, object]:  # mutable-ok: provider transforms take the bridged chat body as a plain dict
     """
     Rewrite the body of an OpenAI `/v1/responses` batch record as a Chat Completions body.
@@ -69,10 +87,14 @@ def responses_batch_body_to_chat_body(
             input=chat_input,
             responses_api_request=responses_request,
             custom_llm_provider=custom_llm_provider,
+            stream=None,
+            extra_headers=None,
             drop_params=effective_drop_params,
             caller_input=caller_input,
+            names_non_string_fields=False,
             metadata=openai_request_body.get("metadata"),
             base_model=base_model,
+            **{key: value for key, value in deployment_params.items() if key not in _BRIDGE_ARGUMENTS},
         ),
     )
     return chat_body if row_drop_params is None else {**chat_body, "drop_params": row_drop_params}
