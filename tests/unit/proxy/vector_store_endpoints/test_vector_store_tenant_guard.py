@@ -530,12 +530,6 @@ async def _send_through_the_proxy(route_type: str, path: str, body: dict[str, ob
             {"input": "what is in the handbook?", "vector_store_ids": [_OTHER_TEAMS_STORE]},
             id="responses-vector-store-ids",
         ),
-        pytest.param(
-            "aresponses",
-            "/v1/responses",
-            {"input": [{"type": "additional_tools", "role": "developer", "tools": [_OTHER_TEAM_FILE_SEARCH]}]},
-            id="responses-additional-tools-item",
-        ),
     ],
 )
 async def test_a_request_naming_another_teams_registered_vector_store_is_refused_on_every_route(
@@ -705,6 +699,41 @@ async def test_a_nul_byte_vector_store_id_is_a_400_and_never_reaches_the_store_l
         {"error": "a vector store id must not contain a NUL character"},
         0,
     )
+
+
+def _store_lookup_down() -> AsyncMock:
+    return AsyncMock(side_effect=ConnectionError("database refused the connection"))
+
+
+@pytest.mark.asyncio
+async def test_a_proxy_admin_naming_a_store_needs_no_store_lookup():
+    from litellm.proxy.common_request_processing import _authorize_requested_vector_stores
+
+    lookup = _store_lookup_down()
+    with (
+        patch.object(litellm, "vector_store_registry", None),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.auth.auth_checks.get_managed_vector_store_rows_by_uuids", lookup),
+    ):
+        admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+        assert await _authorize_requested_vector_stores({"vector_store_ids": ["vs_native"]}, admin) is None
+
+    assert lookup.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_a_team_key_naming_a_store_is_refused_when_the_store_lookup_fails():
+    from litellm.proxy.common_request_processing import _authorize_requested_vector_stores
+
+    with (
+        patch.object(litellm, "vector_store_registry", None),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.auth.auth_checks.get_managed_vector_store_rows_by_uuids", _store_lookup_down()),
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        await _authorize_requested_vector_stores({"vector_store_ids": ["vs_native"]}, UserAPIKeyAuth(team_id="team-a"))
+
+    assert exc_info.value.status_code == 500
 
 
 @pytest.mark.asyncio

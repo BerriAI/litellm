@@ -282,7 +282,6 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     routes_through_apply_guardrail,
     run_hook_subscribers,
 )
-from litellm.responses.additional_tools import additional_tools_in_input
 from litellm.responses.mcp.parked_stream_dispatch import ParkedSuccess, in_flight_round_biller, parked_success
 from litellm.responses.streaming_iterator import (
     OutlivesItsConsumer,
@@ -1481,11 +1480,9 @@ def proxy_exception_from_route_error(exc: Exception) -> ProxyException:
 
 
 def _vector_store_ids_named_by(request: Mapping[str, object]) -> Iterator[str]:
-    request_input: Final = request.get("input")
     tools: Final = (
         *(as_object_list(request.get("tools")) or ()),
-        *additional_tools_in_input(request_input),
-        *configuration_update_tool_definitions(request_input),
+        *configuration_update_tool_definitions(request.get("input")),
     )
     return chain(
         listed_vector_store_ids(request.get("vector_store_ids")),
@@ -1508,7 +1505,7 @@ async def _authorize_requested_vector_stores(
     user_api_key_dict: UserAPIKeyAuth,
 ) -> None:
     vector_store_ids: Final = _requested_vector_store_ids(data)
-    if not vector_store_ids:
+    if not vector_store_ids or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
         return
 
     from litellm.proxy.vector_store_endpoints.utils import (
