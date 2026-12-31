@@ -83,9 +83,11 @@ from litellm.constants import (
     UNSAFE_PROXY_RESPONSE_HEADERS,
 )
 from litellm.cost.shared.guardrail_cost import (
+    distinct_guardrail_entries,
     guardrail_entries,
     guardrail_information_cost,
     is_str_keyed_dict,
+    new_guardrail_entries,
     object_items,
     object_mapping,
     proxy_recorded_entries,
@@ -259,6 +261,7 @@ from litellm.proxy.common_utils.sse_keepalive import (
 )
 from litellm.proxy.dd_span_tagger import DDSpanTagger
 from litellm.proxy.guardrails.auto_router_compression import arm_pre_call as _arm_auto_router_compression
+from litellm.proxy.guardrails.latency_added import CallBeside
 from litellm.proxy.hooks.model_capacity_native import NativeDynamicRateLimiter
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     ParallelRequestLimiterHook,
@@ -560,7 +563,7 @@ def _guardrail_entries_for_headers(
             if metadata is not None
         )
     )
-    return tuple(entry for index, entry in enumerate(entries) if entry not in entries[:index])
+    return distinct_guardrail_entries(entries)
 
 
 def _failed_finalization_guardrail_cost(
@@ -579,7 +582,7 @@ def _failed_finalization_guardrail_cost(
         raw: Final = (object_mapping(bucket) or {}).get("standard_logging_guardrail_information")
         entries: Final = guardrail_entries(raw) if include_custom else proxy_recorded_entries(raw)
         # Logging can mirror an entire bucket. Equal charges within one bucket are separate calls.
-        return billed + tuple(entry for entry in entries if entry not in billed)
+        return billed + new_guardrail_entries(billed, entries)
 
     billed: Final = reduce(append_bucket, buckets, ())
     return guardrail_information_cost(billed)
@@ -4868,11 +4871,12 @@ class ProxyBaseLLMRequestProcessing:
         if not streams:
             logging_obj.defer_async_logging = True
 
+        call_beside: Final = CallBeside()
         tasks: Final = []
         # Start the moderation check (during_call_hook) as early as possible
         # This gives it a head start to mask/validate input while the proxy handles routing
         tasks.append(
-            asyncio.create_task(
+            call_beside.start_during(
                 proxy_logging_obj.during_call_hook(
                     data=self.data,
                     user_api_key_dict=user_api_key_dict,
@@ -4899,7 +4903,9 @@ class ProxyBaseLLMRequestProcessing:
                     user_model=user_model,
                     user_api_key_dict=user_api_key_dict,
                 )
-                llm_call_task: Final = asyncio.create_task(with_proxy_compaction_executor(llm_call, request))
+                llm_call_task: Final = call_beside.watch(
+                    asyncio.create_task(with_proxy_compaction_executor(llm_call, request))
+                )
             try:
                 tasks.append(llm_call_task)
                 llm_responses: Final = asyncio.gather(*tasks)
@@ -4926,6 +4932,7 @@ class ProxyBaseLLMRequestProcessing:
                 del llm_call_task
         finally:
             await _cancel_pending_gather_tasks(tasks)
+            call_beside.record_latency_added()
             del tasks
 
         response = responses[1]
