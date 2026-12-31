@@ -153,11 +153,14 @@ def _json_array(value: object) -> Sequence[object] | None:
 def openai_strict_json_schema(schema: object) -> object:
     """New copy of a JSON schema where every object with properties forbids extra keys and requires all of them.
 
-    OpenAI strict structured outputs rejects any schema that leaves an object open or a property optional.
+    OpenAI strict structured outputs rejects any schema that leaves an object open or a property optional, and any
+    keyword next to a ``$ref``, such as the description the Anthropic SDK writes for a nested model. That ``$ref``
+    moves into an ``anyOf`` of one, which accepts the same values.
     """
-    source: Final = object_mapping(schema)
-    if source is None:
+    original: Final = object_mapping(schema)
+    if original is None:
         return copy.deepcopy(schema)
+    source: Final = _ref_under_any_of(original)
     properties: Final = object_mapping(source.get("properties"))
     closing: Final[Mapping[str, object]] = (
         {"required": list(properties), "additionalProperties": False}
@@ -165,6 +168,15 @@ def openai_strict_json_schema(schema: object) -> object:
         else {}
     )
     return {**{key: _strict_subschema(key, value) for key, value in source.items()}, **closing}
+
+
+def _ref_under_any_of(source: Mapping[str, object]) -> Mapping[str, object]:
+    if "$ref" not in source or "anyOf" in source:
+        return source
+    rest: Final = {key: value for key, value in source.items() if key != "$ref"}
+    if all(key in _SUBSCHEMA_MAP_KEYWORDS for key in rest):
+        return source
+    return {"anyOf": [{"$ref": source["$ref"]}], **rest}
 
 
 _OPENAI_STRICT_MODE_KEYWORDS: Final = frozenset(

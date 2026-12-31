@@ -367,6 +367,33 @@ class TestOutputConfigStructuredOutput:
             "additionalProperties": False,
         }
 
+    def test_chat_strict_schema_moves_a_ref_with_a_description_under_any_of(self):
+        """The Anthropic SDK sends a nested pydantic model with a field description as ``$ref`` plus ``description``,
+        and OpenAI strict mode returns a 400 for any keyword next to ``$ref``."""
+        described: Final = {"$ref": "#/$defs/Answer", "description": "The answer"}
+        schema: Final = {
+            "type": "object",
+            "properties": {"described": described, "bare": {"$ref": "#/$defs/Answer"}},
+            "$defs": {"Answer": self._ANSWER},
+        }
+        request: Final = _make_request(output_format={"type": "json_schema", "schema": schema})
+        chat, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
+
+        assert chat["response_format"]["json_schema"] == {
+            "name": "structured_output",
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "described": {"anyOf": [{"$ref": "#/$defs/Answer"}], "description": "The answer"},
+                    "bare": {"$ref": "#/$defs/Answer"},
+                },
+                "$defs": {"Answer": self._CLOSED_ANSWER},
+                "required": ["described", "bare"],
+                "additionalProperties": False,
+            },
+            "strict": True,
+        }
+
     def test_strict_schema_keeps_properties_named_like_schema_keywords(self):
         schema: Final = {
             "type": "object",
