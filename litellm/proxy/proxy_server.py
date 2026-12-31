@@ -16563,7 +16563,7 @@ async def live_sessions_websocket_endpoint(
 #     dependencies=[Depends(user_api_key_auth)],
 # )
 # async def get_available_routes(user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth)):
-from litellm.litellm_core_utils.tool_fields import DropPolicy, drop_policy
+from litellm.litellm_core_utils.tool_fields import DropPolicy, drop_policy, merged_additional_drop_params
 from litellm.llms.anthropic.count_tokens.token_counter import AnthropicTokenCounter
 from litellm.llms.anthropic.count_tokens.transformation import COUNT_TOKEN_OPTION_NAMES, without_dropped_paths
 from litellm.llms.anthropic_google_cloud.count_tokens import anthropic_google_cloud_token_counter
@@ -16789,7 +16789,11 @@ def _deployment_with_request_drop_settings(
         return deployment
     resolved_deployment: Final = deployment or {}
     litellm_params: Final = _DEPLOYMENT_LITELLM_PARAMS.validate_python(resolved_deployment.get("litellm_params") or {})
-    return {**resolved_deployment, "litellm_params": {**litellm_params, **overrides}}
+    merged_drop_params: Final = merged_additional_drop_params(
+        litellm_params.get("additional_drop_params"), overrides.get("additional_drop_params"), strict_last=True
+    )
+    drop_params: Final = {"additional_drop_params": merged_drop_params} if merged_drop_params is not None else {}
+    return {**resolved_deployment, "litellm_params": {**litellm_params, **overrides, **drop_params}}
 
 
 def _counted_request_messages(
@@ -17474,7 +17478,25 @@ def _count_context_management(
         )
     )
     sent_params: Final = tuple(
-        {**params, **router_defaults, **request_litellm_params} for params in deployment_params or ({},)
+        {
+            **params,
+            **router_defaults,
+            **request_litellm_params,
+            **(
+                {"additional_drop_params": merged}
+                if (
+                    merged := merged_additional_drop_params(
+                        params.get("additional_drop_params"),
+                        router_defaults.get("additional_drop_params"),
+                        request_litellm_params.get("additional_drop_params"),
+                        strict_last=True,
+                    )
+                )
+                is not None
+                else {}
+            ),
+        }
+        for params in deployment_params or ({},)
     )
     if any(context_management_explicitly_dropped(params.get("additional_drop_params")) for params in sent_params):
         return None
@@ -17634,7 +17656,15 @@ async def _caller_router_settings(caller: UserAPIKeyAuth | None) -> Mapping[str,
 def _inference_params(
     litellm_params: Mapping[str, object], responses_request: Mapping[str, object]
 ) -> Mapping[str, object]:
-    return {**litellm_params, **_router_default_litellm_params(llm_router), **responses_request}
+    router_defaults: Final = _router_default_litellm_params(llm_router)
+    merged_drop_params: Final = merged_additional_drop_params(
+        litellm_params.get("additional_drop_params"),
+        router_defaults.get("additional_drop_params"),
+        responses_request.get("additional_drop_params"),
+        strict_last=True,
+    )
+    drop_params: Final = {"additional_drop_params": merged_drop_params} if merged_drop_params is not None else {}
+    return {**litellm_params, **router_defaults, **responses_request, **drop_params}
 
 
 def _count_drop_policy(deployment: Mapping[str, object] | None, responses_request: Mapping[str, object]) -> DropPolicy:
@@ -18403,16 +18433,32 @@ async def _count_request_tokens(
         if _model is not None:
             model_to_use = _model
 
+    router_defaults: Final = _router_default_litellm_params(llm_router)
+    responses_drop_settings: Final = _responses_drop_settings(responses_request)
+    sent_drop_params: Final = merged_additional_drop_params(
+        router_defaults.get("additional_drop_params"),
+        responses_drop_settings.get("additional_drop_params"),
+        request_litellm_params.get("additional_drop_params"),
+        strict_last=True,
+    )
     sent_params: Final[Mapping[str, object]] = {
-        **_router_default_litellm_params(llm_router),
-        **_responses_drop_settings(responses_request),
+        **router_defaults,
+        **responses_drop_settings,
         **request_litellm_params,
+        **({"additional_drop_params": sent_drop_params} if sent_drop_params is not None else {}),
     }
     count_deployment: Final = _deployment_with_request_drop_settings(deployment, sent_params)
     count_litellm_params: Final = _DEPLOYMENT_LITELLM_PARAMS.validate_python(
         (count_deployment or {}).get("litellm_params") or {}
     )
-    deployment_defaults: Final = {**count_litellm_params, **_router_default_litellm_params(llm_router)}
+    deployment_drop_params: Final = merged_additional_drop_params(
+        count_litellm_params.get("additional_drop_params"), router_defaults.get("additional_drop_params")
+    )
+    deployment_defaults: Final = {
+        **count_litellm_params,
+        **router_defaults,
+        **({"additional_drop_params": deployment_drop_params} if deployment_drop_params is not None else {}),
+    }
     conversation_empty: Final = not messages and not contents
     if prompt and not conversation_empty and not deployment_drops_params(count_deployment):
         raise ProxyException(

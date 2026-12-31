@@ -17,6 +17,7 @@ from litellm.litellm_core_utils.core_helpers import apply_best_effort_alias
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
 from litellm.litellm_core_utils.routing_common_utils import without_router_only_kwargs
+from litellm.litellm_core_utils.tool_fields import merged_additional_drop_params
 
 # Request keys the router reads to route the call; the deployment call never receives them.
 ROUTING_KEYS: Final = frozenset(
@@ -168,6 +169,14 @@ def attempt_kwargs(
     call: Final = {key: value for key, value in request.items() if key not in ROUTING_KEYS}
     for key, value in default_litellm_params.items():
         call.setdefault(key, value)
+    merged_drop_params: Final = merged_additional_drop_params(
+        params.get("additional_drop_params"),
+        default_litellm_params.get("additional_drop_params"),
+        request.get("additional_drop_params"),
+        strict_last=True,
+    )
+    if merged_drop_params is not None:
+        call["additional_drop_params"] = merged_drop_params
     call[field] = metadata
     call["model_info"] = model_info
     if "timeout" not in call:

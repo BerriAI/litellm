@@ -1834,6 +1834,48 @@ def test_router_add_deployment_accepts_explicit_custom_provider_from_custom_prov
     assert router.get_model_list(model_name="onprem")[0]["litellm_params"]["model"] == "my-model"
 
 
+def test_request_additional_drop_params_merges_with_the_deployments(monkeypatch: pytest.MonkeyPatch):
+    from litellm import CustomLLM
+    from litellm.types.utils import ModelResponse
+
+    seen: list[dict] = []
+
+    class CapturingLLM(CustomLLM):
+        def completion(self, *args, **kwargs) -> ModelResponse:
+            seen.append(kwargs.get("optional_params") or {})
+            return ModelResponse(
+                id="capture", choices=[{"message": {"role": "assistant", "content": "hi"}}], model="my-model"
+            )
+
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "drop-capture-llm", "custom_handler": CapturingLLM()}]
+    )
+    monkeypatch.setattr(litellm, "provider_list", list(litellm.provider_list))
+    monkeypatch.setattr(litellm, "_custom_providers", list(litellm._custom_providers))
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "capture",
+                "litellm_params": {
+                    "model": "drop-capture-llm/my-model",
+                    "additional_drop_params": ["temperature"],
+                },
+            }
+        ]
+    )
+
+    router.completion(
+        model="capture",
+        messages=[{"role": "user", "content": "hi"}],
+        temperature=0,
+        tool_choice="auto",
+        additional_drop_params=["tool_choice", "temperature"],
+    )
+
+    assert "temperature" not in seen[0]
+    assert "tool_choice" not in seen[0]
+
+
 def test_router_get_model_access_groups_team_only_models():
     """
     Test that Router._core_get_model_access_groups returns the correct response for team-only models

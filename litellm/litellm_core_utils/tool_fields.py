@@ -301,6 +301,20 @@ def drop_policy(params: Mapping[str, object]) -> DropPolicy:
     )
 
 
+def _drop_param_entries(value: list[object] | tuple[object, ...]) -> tuple[str, ...]:
+    return tuple(name for name in value if isinstance(name, str))
+
+
+def merged_additional_drop_params(*values: object, strict_last: bool = False) -> list[str] | None:
+    if strict_last and values and isinstance(values[-1], (list, tuple)):
+        if any(not isinstance(name, str) for name in values[-1]):
+            return None
+    lists: Final = tuple(value for value in values if isinstance(value, (list, tuple)))
+    if not lists:
+        return None
+    return list(dict.fromkeys(chain.from_iterable(map(_drop_param_entries, lists))))
+
+
 def first_validation_error(e: ValidationError, prefix: tuple[str | int, ...] = ()) -> str:
     error: Final = e.errors(include_url=False)[0]
     return f"{'.'.join(str(part) for part in (*prefix, *error['loc']))}: {error['msg']}"

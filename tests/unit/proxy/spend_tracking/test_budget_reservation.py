@@ -2216,17 +2216,22 @@ def test_a_cap_named_in_additional_drop_params_cannot_lower_the_hold(
         (["max_tokens"], [], None),
     ],
 )
-def test_a_cap_counts_when_the_drop_list_the_router_sends_keeps_it(
+def test_an_empty_drop_list_elsewhere_does_not_undrop_a_cap(
     max_tokens: int,
     deployment_drops: list[str] | None,
     router_drops: list[str] | None,
     request_drops: list[str] | None,
 ) -> None:
     body: Final = {"model": "priced-model", "messages": [{"role": "user", "content": "hi"}], "max_tokens": max_tokens}
+    uncapped: Final = estimate_request_max_cost(
+        request_body={"model": "priced-model", "messages": body["messages"]},
+        route="/v1/chat/completions",
+        llm_router=_priced_router(("openai/gpt-5.6",)),
+    )
     plain: Final = estimate_request_max_cost(
         request_body=body, route="/v1/chat/completions", llm_router=_priced_router(("openai/gpt-5.6",))
     )
-    overridden: Final = estimate_request_max_cost(
+    merged: Final = estimate_request_max_cost(
         request_body=body if request_drops is None else {**body, "additional_drop_params": request_drops},
         route="/v1/chat/completions",
         llm_router=_priced_router(
@@ -2236,8 +2241,8 @@ def test_a_cap_counts_when_the_drop_list_the_router_sends_keeps_it(
         ),
     )
 
-    assert plain is not None
-    assert overridden == pytest.approx(plain)
+    assert uncapped is not None and plain is not None
+    assert merged == pytest.approx(max(plain, uncapped))
 
 
 def test_custom_handler_deployment_trusts_only_the_chat_cap_it_receives(monkeypatch: pytest.MonkeyPatch) -> None:

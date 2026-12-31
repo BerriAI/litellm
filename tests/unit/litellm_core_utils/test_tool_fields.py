@@ -489,7 +489,7 @@ async def test_a_router_call_drops_the_parameter_a_configured_list_with_a_non_na
 
 
 @pytest.mark.asyncio
-async def test_a_client_drop_list_replaces_a_configured_list_with_a_non_name_entry() -> None:
+async def test_a_client_drop_list_merges_with_a_configured_list_with_a_non_name_entry() -> None:
     upstream: Final = _Upstream("acompletion")
 
     await _call_upstream(
@@ -502,7 +502,7 @@ async def test_a_client_drop_list_replaces_a_configured_list_with_a_non_name_ent
     )
 
     (body,) = upstream.bodies
-    assert ("temperature" in body, "top_p" in body) == (True, False)
+    assert ("temperature" in body, "top_p" in body) == (False, False)
 
 
 @pytest.mark.asyncio

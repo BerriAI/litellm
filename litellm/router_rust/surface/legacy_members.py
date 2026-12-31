@@ -33,6 +33,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_parent_o
 from litellm.litellm_core_utils.coroutine_checker import coroutine_checker
 from litellm.litellm_core_utils.routing_groups import validate_routing_strategy
 from litellm.litellm_core_utils.token_counter import served_openai_models as _served_openai_models
+from litellm.litellm_core_utils.tool_fields import merged_additional_drop_params
 from litellm.redis.stores.router_cooldowns import ROUTER_COOLDOWNS_TARGET
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET, RouterUsage, UsageCounter
 from litellm.router_api import RoutingContext
@@ -529,7 +530,14 @@ class RustLegacyMembers(RustRegistryMembers, RustOptionalChecks):
         configured: Final = as_str_mapping(RoutingContext(self).settings().default_litellm_params)  # pyright: ignore[reportArgumentType, reportUnknownMemberType, reportUnknownArgumentType]  # the core's RoutingContext
         defaults: Final = {k: v for k, v in (configured or {}).items() if v is not None}
         tool_choice: Final = {"tool_choice": params["tool_choice"]} if params.get("tool_choice") is not None else {}
-        return MappingProxyType({**params, **defaults, **tool_choice, **request_kwargs})
+        merged_drop_params: Final = merged_additional_drop_params(
+            params.get("additional_drop_params"),
+            defaults.get("additional_drop_params"),
+            request_kwargs.get("additional_drop_params"),
+            strict_last=True,
+        )
+        drop_params: Final = {"additional_drop_params": merged_drop_params} if merged_drop_params is not None else {}
+        return MappingProxyType({**params, **defaults, **tool_choice, **request_kwargs, **drop_params})
 
 
 __all__ = ["RustLegacyMembers"]

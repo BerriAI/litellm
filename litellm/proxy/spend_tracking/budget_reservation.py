@@ -1847,14 +1847,10 @@ def _valid_output_token_caps(request_body: Mapping[str, object]) -> Mapping[str,
 
 
 def _caller_dropped_fields(request_body: Mapping[str, object], llm_router: Router | None) -> frozenset[str] | None:
-    if "additional_drop_params" in request_body:
-        return drop_policy(request_body).additional_drop_params
-    if llm_router is None:
+    router_defaults: Final = RoutingContext(llm_router).default_litellm_params() if llm_router is not None else {}
+    if "additional_drop_params" not in request_body and "additional_drop_params" not in router_defaults:
         return None
-    router_defaults: Final = RoutingContext(llm_router).default_litellm_params()
-    if "additional_drop_params" not in router_defaults:
-        return None
-    return drop_policy(router_defaults).additional_drop_params
+    return drop_policy(request_body).additional_drop_params | drop_policy(router_defaults).additional_drop_params
 
 
 def _honored_output_token_fields(
@@ -1873,7 +1869,7 @@ def _honored_output_token_fields(
 def _deployment_receives(
     field: str, surface: _OutputCapSurface, deployment: _ServingDeployment, caller_dropped: frozenset[str] | None
 ) -> bool:
-    dropped: Final = caller_dropped if caller_dropped is not None else _deployment_dropped_fields(deployment)
+    dropped: Final = (caller_dropped or frozenset()) | _deployment_dropped_fields(deployment)
     return field not in dropped and _deployment_honors(field, surface, deployment)
 
 
