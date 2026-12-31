@@ -2224,9 +2224,31 @@ def test_vertex_gemini_route_lists_only_the_catalog_ids_the_gemini_api_serves(ro
 
     assert "vertex_ai/gemini-route-model-g" in listed
     assert "vertex_ai/google/route-model-gm-maas" in listed
-    assert "vertex_ai/openai/route-model-oss-maas" in listed
     assert "vertex_ai/claude-route-model-c" not in listed
     assert "vertex_ai/route-publisher/route-model-p" not in listed
+
+
+@pytest.mark.parametrize(
+    ("route", "sends_the_model_garden_id_unchanged"),
+    [
+        ("gemini", True),
+        ("gemini/unknown-org-route-missing-org", False),
+        ("unknown-org-route-missing-org/gemini", False),
+    ],
+)
+@pytest.mark.parametrize("api_base", [None, "https://tenant-resource.example.test"])
+def test_vertex_gemini_route_lists_a_model_garden_id_only_where_the_call_sends_it_unchanged(
+    route: str, sends_the_model_garden_id_unchanged: bool, api_base: str | None
+) -> None:
+    from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
+    from litellm.types.router import LiteLLM_Params
+
+    with _registered_chat_models({"vertex_ai/openai/route-model-oss-maas": "vertex_ai-openai_models"}):
+        listed: Final = get_known_models_from_wildcard(
+            "vertex_ai/*", LiteLLM_Params(model=f"vertex_ai/{route}/*", api_base=api_base)
+        )
+
+    assert ("vertex_ai/openai/route-model-oss-maas" in listed) is sends_the_model_garden_id_unchanged
 
 
 @pytest.mark.parametrize(
@@ -2251,6 +2273,70 @@ def test_wildcard_behind_a_routing_prefix_lists_no_latest_alias_since_the_routed
     assert aliases & bare_listing
     assert routed_listing - aliases
     assert not aliases & routed_listing
+
+
+@pytest.mark.parametrize(
+    ("provider", "route", "keeps_the_aliases"),
+    [
+        ("bedrock", "responses", True),
+        ("vertex_ai", "responses", True),
+        ("bedrock", "responses/converse", False),
+    ],
+)
+def test_responses_routing_prefix_alone_keeps_the_latest_aliases_since_the_bridge_calls_the_bare_route(
+    provider: str, route: str, keeps_the_aliases: bool
+) -> None:
+    from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_aliases
+    from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
+    from litellm.types.router import LiteLLM_Params
+
+    aliases: Final = frozenset(f"{provider}/{alias}" for alias in get_model_latest_aliases()[provider])
+    bare_listing: Final = frozenset(
+        get_known_models_from_wildcard(f"{provider}/*", LiteLLM_Params(model=f"{provider}/*"))
+    )
+    routed_listing: Final = frozenset(
+        get_known_models_from_wildcard(f"{provider}/*", LiteLLM_Params(model=f"{provider}/{route}/*"))
+    )
+
+    assert aliases & bare_listing
+    assert routed_listing - aliases
+    assert (aliases & bare_listing <= routed_listing) is keeps_the_aliases
+    assert bool(aliases & routed_listing) is keeps_the_aliases
+
+
+@pytest.mark.parametrize(
+    ("provider", "route", "endpoint_fields", "endpoint_env_var"),
+    [
+        ("bedrock", "converse", {"aws_bedrock_runtime_endpoint": "https://gateway.example.test"}, None),
+        ("bedrock", "converse", {}, "AWS_BEDROCK_RUNTIME_ENDPOINT"),
+        ("vertex_ai", "model_garden", {}, "VERTEXAI_API_BASE"),
+    ],
+)
+def test_routed_wildcard_behind_a_gateway_set_by_a_provider_endpoint_setting_keeps_its_latest_aliases(
+    provider: str,
+    route: str,
+    endpoint_fields: Mapping[str, str],
+    endpoint_env_var: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_aliases
+    from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
+    from litellm.types.router import LiteLLM_Params
+
+    aliases: Final = frozenset(f"{provider}/{alias}" for alias in get_model_latest_aliases()[provider])
+    bare_listing: Final = frozenset(
+        get_known_models_from_wildcard(f"{provider}/*", LiteLLM_Params(model=f"{provider}/*"))
+    )
+    if endpoint_env_var is not None:
+        monkeypatch.setenv(endpoint_env_var, "https://gateway.example.test")
+    routed_listing: Final = frozenset(
+        get_known_models_from_wildcard(
+            f"{provider}/*", LiteLLM_Params(model=f"{provider}/{route}/*", **endpoint_fields)
+        )
+    )
+
+    assert aliases & bare_listing
+    assert aliases & bare_listing <= routed_listing
 
 
 @pytest.mark.parametrize(

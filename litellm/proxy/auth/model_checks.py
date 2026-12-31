@@ -42,7 +42,12 @@ from litellm.llms.bedrock.common_utils import (
 )
 from litellm.llms.fireworks_ai.common_utils import FIREROUTER
 from litellm.llms.ollama.common_utils import server_reported_model_info
-from litellm.llms.vertex_ai.common_utils import VertexAIModelRoute, get_vertex_ai_model_route, uses_vertex_gemini_api
+from litellm.llms.vertex_ai.common_utils import (
+    VertexAIModelRoute,
+    get_vertex_ai_model_route,
+    get_vertex_base_model_name,
+    uses_vertex_gemini_api,
+)
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 from litellm.proxy._types import SpecialModelNames, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import model_matches_any_wildcard_pattern_in_list
@@ -120,6 +125,8 @@ _PROVIDER_BASE_URL_ENV_VARS_NOT_NAMED_AFTER_THE_PROVIDER: Final = MappingProxyTy
         LlmProviders.XAI.value: ("XAI_OAUTH_API_BASE",),
         LlmProviders.GRADIENT_AI.value: ("GRADIENT_AI_AGENT_ENDPOINT",),
         LlmProviders.DATAROBOT.value: ("DATAROBOT_ENDPOINT",),
+        LlmProviders.BEDROCK.value: ("AWS_BEDROCK_RUNTIME_ENDPOINT",),
+        LlmProviders.VERTEX_AI.value: ("VERTEXAI_API_BASE",),
     }
 )
 _PROVIDERS_CHECKED_AGAINST_THE_CATALOG_BEHIND_AN_API_BASE: Final = frozenset(
@@ -981,8 +988,15 @@ class _DeploymentEndpoint:
     is_the_providers_own: bool
 
 
+def _deployment_api_base(provider: str, litellm_params: LiteLLM_Params) -> str | None:
+    bedrock_runtime_endpoint: Final = (
+        litellm_params.aws_bedrock_runtime_endpoint if provider == LlmProviders.BEDROCK.value else None
+    )
+    return configured_api_base(litellm_params) or bedrock_runtime_endpoint
+
+
 def _deployment_endpoint(provider: str, litellm_params: LiteLLM_Params | None) -> _DeploymentEndpoint:
-    deployment_api_base: Final = configured_api_base(litellm_params) if litellm_params is not None else None
+    deployment_api_base: Final = _deployment_api_base(provider, litellm_params) if litellm_params is not None else None
     is_the_providers_own: Final = not (
         deployment_api_base or litellm.api_base or _provider_base_url_is_set_in_env(provider)
     )
@@ -1090,12 +1104,15 @@ def _bedrock_ids_an_arn_route_can_reach(routing_prefix: str, provider_model_ids:
 _GOOGLE_PUBLISHER: Final = "google"
 
 
-def _names_a_model_the_gemini_route_serves(model_id: str) -> bool:
-    routed_model: Final = f"{VertexAIModelRoute.GEMINI.value}/{model_id}"
-    if get_vertex_ai_model_route(routed_model) is VertexAIModelRoute.MODEL_GARDEN:
-        return True
-    publisher, _, _ = model_id.rpartition("/")
-    return publisher == _GOOGLE_PUBLISHER if publisher else uses_vertex_gemini_api(model_id)
+def _names_a_model_the_gemini_route_serves(routing_prefix: str) -> Callable[[str], bool]:
+    def names_one(model_id: str) -> bool:
+        routed_model: Final = f"{routing_prefix}{model_id}"
+        if get_vertex_ai_model_route(routed_model) is VertexAIModelRoute.MODEL_GARDEN:
+            return get_vertex_base_model_name(routed_model) == model_id
+        publisher, _, _ = model_id.rpartition("/")
+        return publisher == _GOOGLE_PUBLISHER if publisher else uses_vertex_gemini_api(model_id)
+
+    return names_one
 
 
 _PROVIDERS_WHOSE_ROUTED_CALLS_SEND_A_LATEST_ALIAS_UNRESOLVED: Final = frozenset(
@@ -1107,7 +1124,7 @@ def _ids_a_routed_call_resolves(
     provider: str, routing_prefix: str, provider_model_ids: tuple[str, ...], endpoint: _DeploymentEndpoint
 ) -> tuple[str, ...]:
     if (
-        not routing_prefix
+        not strip_responses_routing_prefix(routing_prefix)
         or not endpoint.is_the_providers_own
         or provider not in _PROVIDERS_WHOSE_ROUTED_CALLS_SEND_A_LATEST_ALIAS_UNRESOLVED
     ):
@@ -1121,7 +1138,7 @@ def _model_ids_a_route_can_reach(
     if provider == LlmProviders.BEDROCK.value:
         return _bedrock_ids_an_arn_route_can_reach(routing_prefix, provider_model_ids)
     if provider == LlmProviders.VERTEX_AI.value and VertexGeminiConfig.is_model_gemini_spec_model(routing_prefix):
-        return tuple(filter(_names_a_model_the_gemini_route_serves, provider_model_ids))
+        return tuple(filter(_names_a_model_the_gemini_route_serves(routing_prefix), provider_model_ids))
     if not f"{provider}/{routing_prefix}".startswith(_FIREWORKS_ROUTER_ROUTES):
         return provider_model_ids
     return tuple(
