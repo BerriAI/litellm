@@ -306,15 +306,23 @@ def raise_batch_file_validation_failure(failure: BatchFileValidationFailure) -> 
                 param=key,
                 code=400,
             )
-        case BatchFileResponseIdRefused(line_number=line_number, detail=detail):
-            raise ProxyException(
-                message=(
-                    f"Batch input file line {line_number} names a response id this key may not use. {detail} "
-                    "The file was not forwarded to the provider."
-                ),
-                type="permission_error",
-                param="file",
-                code=403,
-            )
+        case BatchFileResponseIdRefused():
+            raise _response_id_refused(failure, "The file was not forwarded to the provider.")
         case _:
             assert_never(failure)
+
+
+def _response_id_refused(failure: BatchFileResponseIdRefused, outcome: str) -> ProxyException:
+    return ProxyException(
+        message=(
+            f"Batch input file line {failure.line_number} names a response id this key may not use. "
+            f"{failure.detail} {outcome}"
+        ),
+        type="permission_error",
+        param="file",
+        code=403,
+    )
+
+
+def raise_response_id_refused_at_batch_create(failure: BatchFileResponseIdRefused) -> NoReturn:
+    raise _response_id_refused(failure, "The batch was not created.")

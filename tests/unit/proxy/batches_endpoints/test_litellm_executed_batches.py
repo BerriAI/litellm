@@ -1801,6 +1801,7 @@ async def test_create_rejects_a_responses_row_naming_a_response_id_the_key_may_n
     assert raised.value.type == "permission_error"
     assert raised.value.message.startswith("Batch input file line 2 names a response id this key may not use.")
     assert "allow_unmanaged_response_ids" in raised.value.message
+    assert raised.value.message.endswith("The batch was not created.")
     assert harness.store.calls == []
     assert harness.router.aresponses.await_count == 0
 

@@ -47,7 +47,7 @@ from litellm.proxy.litellm_pre_call_utils import (
 )
 from litellm.proxy.openai_files_endpoints.batch_file_validation import (
     first_line_naming_a_refused_response_id,
-    raise_batch_file_validation_failure,
+    raise_response_id_refused_at_batch_create,
 )
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
@@ -553,10 +553,12 @@ class LiteLLMExecutedBatchRunner:
             raise batch_error(400, f"Invalid batch input file: {parsed.describe()}")
         refuse_response_id: Final = response_id_refuser(self.proxy_logging_obj, user_api_key_dict)
         refused_line: Final = (
-            None if refuse_response_id is None else first_line_naming_a_refused_response_id(content, refuse_response_id)
+            None
+            if refuse_response_id is None
+            else await asyncio.to_thread(first_line_naming_a_refused_response_id, content, refuse_response_id)
         )
         if refused_line is not None:
-            raise_batch_file_validation_failure(refused_line)
+            raise_response_id_refused_at_batch_create(refused_line)
         llm_batch_id: Final = f"{LITELLM_EXECUTED_BATCH_ID_PREFIX}{uuid_module.uuid4().hex}"
         model_id: Final = next(iter(self.llm_router.registry().names(model, kind="ids")), model)
         unified_batch_id: Final = self.managed_files.get_unified_batch_id(batch_id=llm_batch_id, model_id=model_id)
