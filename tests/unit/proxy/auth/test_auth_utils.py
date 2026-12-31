@@ -5656,72 +5656,18 @@ _CALLER_OCI_IDENTITY: Final[Mapping[str, str]] = MappingProxyType(
 
 
 @pytest.mark.parametrize(
-    "target_fields",
-    [{**_OCI_CALLER_VALUES}, {"extra_body": dict(_OCI_CALLER_WIRE_VALUES)}],
-    ids=["oci-fields", "wire-keys-in-extra-body"],
-)
-def test_a_caller_signing_with_its_own_oci_key_may_pick_its_own_target(target_fields: Mapping[str, object]) -> None:
-    assert (
-        is_request_body_safe(
-            request_body={"model": "oci-group", **_CALLER_OCI_IDENTITY, **target_fields},
-            general_settings={},
-            llm_router=_oci_router(),
-            model="oci-group",
-            route="/v1/chat/completions",
-        )
-        is True
-    )
-
-
-@pytest.mark.parametrize(
     ("caller_body", "refused"),
     [
-        ({**{k: v for k, v in _CALLER_OCI_IDENTITY.items() if k != "oci_key"}, "oci_region": "us-sanjose-1"}, "oci_region"),
-        ({**_CALLER_OCI_IDENTITY, "oci_key": "", "oci_region": "us-sanjose-1"}, "oci_region"),
-        (
-            {**_CALLER_OCI_IDENTITY, "fallbacks": [{"model": "oci-group", "oci_region": "us-sanjose-1"}]},
-            "oci_region",
-        ),
-        (
-            {"fallbacks": [{"model": "oci-group", "oci_key": "", "oci_compartment_id": "ocid1.compartment.oc1..x"}]},
-            "oci_compartment_id",
-        ),
+        ({**_CALLER_OCI_IDENTITY, "oci_region": "us-sanjose-1"}, "oci_region"),
+        ({**_CALLER_OCI_IDENTITY, "extra_body": {"servingMode": _OCI_DEDICATED_SERVING_MODE}}, "servingMode"),
+        ({"fallbacks": [{"model": "oci-group", **_CALLER_OCI_IDENTITY, "oci_compartment_id": "x"}]}, "oci_compartment_id"),
     ],
-    ids=["identity-without-key", "blank-key", "fallback-target-without-its-own-key", "fallback-target-blank-key"],
+    ids=["oci-field", "wire-key-in-extra-body", "fallback-entry"],
 )
-def test_oci_target_fields_stay_refused_when_the_deployments_key_would_sign(
-    caller_body: Mapping[str, object], refused: str
-) -> None:
+def test_a_callers_own_oci_key_does_not_unlock_the_target_fields(caller_body: Mapping[str, object], refused: str) -> None:
     with pytest.raises(ValueError, match=f"{refused} is not allowed in request body"):
         is_request_body_safe(
             request_body={"model": "oci-group", **caller_body},
-            general_settings={},
-            llm_router=_oci_router(),
-            model="oci-group",
-            route="/v1/chat/completions",
-        )
-
-
-def test_a_fallback_target_with_its_own_oci_key_may_pick_its_own_target() -> None:
-    assert (
-        is_request_body_safe(
-            request_body={
-                "model": "openai-group",
-                "fallbacks": [{"model": "oci-group", **_CALLER_OCI_IDENTITY, "oci_region": "us-sanjose-1"}],
-            },
-            general_settings={},
-            llm_router=_oci_router(),
-            model="openai-group",
-            route="/v1/chat/completions",
-        )
-        is True
-    )
-
-
-def test_an_oci_key_that_references_a_proxy_secret_earns_no_exemption() -> None:
-    with pytest.raises(ValueError, match="oci_key holds a secret reference"):
-        is_request_body_safe(
-            request_body={"model": "oci-group", "oci_key": "os.environ/OCI_KEY", "oci_region": "us-sanjose-1"},
             general_settings={},
             llm_router=_oci_router(),
             model="oci-group",
@@ -6995,7 +6941,7 @@ def test_a_saved_prompt_naming_a_provider_model_is_not_judged_by_other_models_of
         ({"extra_body": {"servingMode": {"servingType": "DEDICATED"}}}, (), "servingMode"),
         ({"compartmentId": "ocid1.compartment.oc1..callerchosen"}, (), None),
         ({"oci_region": "us-sanjose-1"}, ("oci_region",), None),
-        ({"oci_key": "caller-own-private-key", "oci_region": "us-sanjose-1"}, (), None),
+        ({"oci_key": "caller-own-private-key", "oci_region": "us-sanjose-1"}, (), "oci_region"),
     ],
     ids=[
         "oci-field",
@@ -7003,7 +6949,7 @@ def test_a_saved_prompt_naming_a_provider_model_is_not_judged_by_other_models_of
         "wire-key-in-extra-body",
         "top-level-wire-key",
         "opted-in-field",
-        "caller-signs-with-own-key",
+        "callers-own-key-unlocks-nothing",
     ],
 )
 def test_a_saved_prompt_that_switches_to_an_oci_group_is_judged_by_that_groups_opt_ins(
@@ -9734,12 +9680,12 @@ _PINNED_OCI_DEPLOYMENT: Final[Mapping[str, object]] = MappingProxyType(
         (
             _PINNED_OCI_DEPLOYMENT,
             {"oci_key": "caller-own-private-key", "oci_region": "us-sanjose-1"},
-            {"oci_key": "caller-own-private-key", "oci_region": "us-sanjose-1"},
+            {"oci_key": "caller-own-private-key"},
         ),
         (
             {"model": "oci/meta.llama-3.3-70b-instruct", "oci_region": "us-chicago-1"},
             {"oci_compartment_id": "ocid1.compartment.oc1..caller", "oci_region": "us-sanjose-1"},
-            {"oci_compartment_id": "ocid1.compartment.oc1..caller"},
+            {},
         ),
         ({"model": "openai/gpt-4o"}, {"oci_region": "us-sanjose-1"}, {"oci_region": "us-sanjose-1"}),
     ],
@@ -9747,8 +9693,8 @@ _PINNED_OCI_DEPLOYMENT: Final[Mapping[str, object]] = MappingProxyType(
         "pinned-region",
         "wire-key-in-extra-body",
         "opted-in-field-only",
-        "caller-signs-with-own-key",
-        "deployment-leaves-compartment-to-caller",
+        "callers-own-key-unlocks-nothing",
+        "deployment-without-a-compartment",
         "deployment-never-reads-oci",
     ],
 )
@@ -9772,18 +9718,8 @@ def test_routing_keeps_an_oci_field_the_caller_did_not_send() -> None:
     assert dict(without_unopted_aws_fields(body, _PINNED_OCI_DEPLOYMENT, {}, frozenset())) == body
 
 
-@pytest.mark.parametrize(
-    ("compartment_env", "refused"),
-    [(None, False), ("ocid1.compartment.oc1..fromenv", True)],
-    ids=["no-compartment-anywhere", "env-compartment"],
-)
-def test_a_caller_compartment_passes_only_when_the_deployment_leaves_it_unset(
-    monkeypatch: pytest.MonkeyPatch, compartment_env: str | None, refused: bool
-) -> None:
-    if compartment_env is None:
-        monkeypatch.delenv("OCI_COMPARTMENT_ID", raising=False)
-    else:
-        monkeypatch.setenv("OCI_COMPARTMENT_ID", compartment_env)
+def test_a_caller_compartment_is_refused_even_when_the_deployment_sets_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OCI_COMPARTMENT_ID", raising=False)
     router: Final = Router(
         model_list=[
             {
@@ -9792,21 +9728,14 @@ def test_a_caller_compartment_passes_only_when_the_deployment_leaves_it_unset(
             }
         ]
     )
-
-    def check() -> bool:
-        return is_request_body_safe(
+    with pytest.raises(ValueError, match="oci_compartment_id is not allowed in request body"):
+        is_request_body_safe(
             request_body={"model": "oci-open-compartment", "oci_compartment_id": "ocid1.compartment.oc1..caller"},
             general_settings={},
             llm_router=router,
             model="oci-open-compartment",
             route="/v1/chat/completions",
         )
-
-    if not refused:
-        assert check() is True
-        return
-    with pytest.raises(ValueError, match="oci_compartment_id is not allowed in request body"):
-        check()
 
 
 @pytest.mark.parametrize(
