@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import weakref
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
@@ -64,23 +63,17 @@ def _stored_entry(cache: Cache, kwargs: Mapping[str, object]) -> _StoredEntry:
     handler: Final = logging_obj.llm_caching_handler
     if isinstance(handler, LLMCachingHandler):
         return _StoredEntry(cache_key=handler.preset_cache_key, tiers=handler.dual_cache)
-    read_kwargs: Final = {**kwargs, "max_tokens": _UNCLAMPED.pop(logging_obj)} if logging_obj in _UNCLAMPED else kwargs
+    read_kwargs: Final = {**kwargs, "max_tokens": _UNCLAMPED[logging_obj]} if logging_obj in _UNCLAMPED else kwargs
     return _StoredEntry(cache_key=lookup_key(cache, read_kwargs), tiers=response_cache_tiers(cache))
 
 
 def _store_whole(cache: Cache, entry: Mapping[str, object], kwargs: Mapping[str, object]) -> None:
-    from litellm.caching.caching_handler import create_cache_write_task
+    from litellm.caching.caching_handler import create_cache_write_task, write_mutable_response
 
     stored: Final = _stored_entry(cache, kwargs)
-
-    async def write() -> None:
-        await cache.async_add_cache(  # pyright: ignore[reportUnknownMemberType]  # Cache.async_add_cache leaves its result untyped
-            copy.deepcopy(entry),
-            dynamic_cache_object=stored.tiers,
-            **stored.keyed(kwargs),  # pyright: ignore[reportArgumentType]  # the cache call's own keyword arguments, as Python passes them
-        )
-
-    create_cache_write_task(write)
+    create_cache_write_task(
+        lambda: write_mutable_response(cache, entry, stored.tiers, stored.cache_key, **stored.keyed(kwargs))
+    )
 
 
 def store_response(
@@ -197,7 +190,7 @@ async def lookup(
     return await _read(
         original_function,
         logging_obj,
-        {**kwargs, "max_tokens": _UNCLAMPED.pop(logging_obj)} if logging_obj in _UNCLAMPED else kwargs,
+        {**kwargs, "max_tokens": _UNCLAMPED[logging_obj]} if logging_obj in _UNCLAMPED else kwargs,
     )
 
 

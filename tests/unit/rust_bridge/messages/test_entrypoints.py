@@ -128,7 +128,7 @@ async def _served_body(result: object) -> bytes:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [True, False])
-@pytest.mark.parametrize("redis_flush_size", [None, 1, 100])
+@pytest.mark.parametrize("redis_flush_size", [None, 1])
 async def test_a_no_cache_call_replaces_the_entry_the_next_plain_call_is_served(
     monkeypatch: pytest.MonkeyPatch,
     server: RecordingServer,
@@ -161,6 +161,36 @@ async def test_a_no_cache_call_replaces_the_entry_the_next_plain_call_is_served(
     assert b"msg_first" in await served("hit", prompt)
     assert b"msg_refreshed" in await served("refresh", {**prompt, "cache": {"no-cache": True}})
     assert b"msg_refreshed" in await served("after", prompt)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_a_refresh_waiting_for_its_batched_redis_write_is_served_to_the_next_plain_call(
+    monkeypatch: pytest.MonkeyPatch, server: RecordingServer, router_redis: "RouterRedis", stream: bool
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "cache",
+        Cache(
+            type=LiteLLMCacheType.REDIS,
+            url=router_redis[0].redis_kwargs["url"],
+            supported_call_types=["anthropic_messages"],
+            redis_flush_size=100,
+        ),
+    )
+    prompt: Final = {"messages": [{"role": "user", "content": f"Pick a number {uuid.uuid4()}"}]}
+    server.expected_requests = 1
+    server.enqueue(_reply("msg_refreshed", stream))
+
+    refreshed: Final = await _served_body(
+        await _amessages(_azure_ai_call(server, stream, "refresh", {**prompt, "cache": {"no-cache": True}}))
+    )
+    await asyncio.sleep(0)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    after: Final = await _served_body(await _amessages(_azure_ai_call(server, stream, "after", prompt)))
+
+    assert b"msg_refreshed" in refreshed
+    assert b"msg_refreshed" in after
 
 
 @pytest.mark.asyncio

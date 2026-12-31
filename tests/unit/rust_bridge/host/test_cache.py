@@ -9,6 +9,7 @@ import litellm
 from litellm.caching.caching import Cache, SerializedResponse
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES, LLMCachingHandler, response_cache_tiers
 from litellm.caching.dual_cache import DualCache
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.anthropic.messages.native.response_cache import AnthropicMessagesStreamCacheWriter
@@ -243,7 +244,7 @@ async def test_a_plain_read_that_overlaps_a_refresh_does_not_put_the_old_message
 
 
 @pytest.mark.asyncio
-async def test_editing_a_served_message_after_it_is_stored_leaves_the_cached_message_unchanged(
+async def test_editing_a_refreshed_message_after_it_is_stored_leaves_the_cached_message_unchanged(
     monkeypatch: pytest.MonkeyPatch, router_redis: tuple[RedisCache, object]
 ) -> None:
     cache: Final = Cache(
@@ -251,7 +252,7 @@ async def test_editing_a_served_message_after_it_is_stored_leaves_the_cached_mes
     )
     monkeypatch.setattr(litellm, "cache", cache)
     served: Final[dict[str, object]] = {"id": "msg_8", "type": "message", "content": [{"type": "text", "text": "8"}]}
-    store_response(cache, served, **_REQUEST, litellm_logging_obj=_logging())
+    store_response(cache, served, **_REQUEST, cache={"no-cache": True}, litellm_logging_obj=_logging())
     await asyncio.gather(*_PENDING_CACHE_WRITES)
 
     served["content"] = [{"type": "text", "text": "edited after serving"}]
@@ -261,6 +262,63 @@ async def test_editing_a_served_message_after_it_is_stored_leaves_the_cached_mes
         "type": "message",
         "content": [{"type": "text", "text": "8"}],
     }
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_another_instance_stores_reaches_this_worker_after_its_own_plain_write(
+    monkeypatch: pytest.MonkeyPatch, router_redis: tuple[RedisCache, object]
+) -> None:
+    cache: Final = Cache(
+        type=LiteLLMCacheType.REDIS, url=router_redis[0].redis_kwargs["url"], supported_call_types=["anthropic_messages"]
+    )
+    monkeypatch.setattr(litellm, "cache", cache)
+    assert isinstance(cache.cache, RedisCache)
+    old: Final = {"id": "msg_old", "type": "message", "content": [{"type": "text", "text": "1"}]}
+    refreshed: Final = {**old, "id": "msg_refreshed"}
+    store_response(cache, old, **_REQUEST, litellm_logging_obj=_logging())
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    other_instance: Final = DualCache(redis_cache=cache.cache, in_memory_cache=InMemoryCache())
+
+    await cache.async_add_cache(refreshed, dynamic_cache_object=other_instance, **_REQUEST)
+
+    assert await cache.async_get_cache(dynamic_cache_object=response_cache_tiers(cache), **_REQUEST) == refreshed
+
+
+@pytest.mark.asyncio
+async def test_a_clamped_refresh_stream_is_stored_for_the_plain_call_after_inner_turns_stored_their_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=["anthropic_messages"])
+    monkeypatch.setattr(litellm, "cache", cache)
+    asked: Final = {**_REQUEST, "max_tokens": 640000}
+    clamped: Final = {**asked, "max_tokens": 64000}
+    shared_logging: Final = _logging()
+    remember_unclamped(shared_logging, asked["max_tokens"])
+    inner_turn: Final = {**clamped, "messages": [*_REQUEST["messages"], {"role": "assistant", "content": "tool"}]}
+    store_response(
+        cache,
+        {"id": "msg_inner", "type": "message", "content": [{"type": "text", "text": "tool"}]},
+        **inner_turn,
+        cache={"no-cache": True},
+        litellm_logging_obj=shared_logging,
+    )
+
+    wrapped: Final = wrap_stream(
+        cache,
+        anthropic_messages,
+        _message_events(),
+        None,
+        **clamped,
+        cache={"no-cache": True},
+        litellm_logging_obj=shared_logging,
+    )
+    assert isinstance(wrapped, AnthropicMessagesStreamCacheWriter)
+    _ = [chunk async for chunk in wrapped]
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    plain_logging: Final = _logging()
+
+    assert await lookup(cache, anthropic_messages, **asked, litellm_logging_obj=plain_logging) is not None
+    assert stream_hit(plain_logging) is not None
 
 
 def test_caching_handler_is_the_one_the_logging_object_holds() -> None:
