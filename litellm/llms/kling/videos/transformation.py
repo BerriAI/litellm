@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 import litellm
 from litellm.exceptions import UnsupportedParamsError
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.url_utils import async_safe_get, encode_url_path_segment, join_api_base, safe_get
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.videos.async_task_utils import (
@@ -140,14 +141,14 @@ def _frame_url(model: str, image: object) -> str:
     return url
 
 
-def _frames(model: str, params: Mapping[str, object]) -> tuple[Mapping[str, str], ...]:
+def _frames(model: str, params: Mapping[str, object], drop_params: bool) -> tuple[Mapping[str, str], ...]:
     reference: Final = params.get("input_reference")
     if reference is not None and "frame_images" not in params:
         return ({"type": "first_frame", "url": _frame_url(model, reference)},)
     if "frame_images" not in params:
         return ()
-    media: Final = video_image_params(params, model, "kling", False)
-    frames: Final = _FRAMES.validate_python(media["content"])
+    media: Final = video_image_params(params, model, "kling", drop_params)
+    frames: Final = _FRAMES.validate_python(media.get("content", ()))
     if not frames or frames[0].role != "first_frame":
         raise _invalid(model, "Kling requires a first_frame before an optional last_frame.")
     return tuple({"type": frame.role, "url": _frame_url(model, frame.image_url["url"])} for frame in frames)
@@ -286,7 +287,7 @@ class KlingVideoConfig(BaseVideoConfig):
         api_base: str | None,
         litellm_params: dict[str, object],  # mutable-ok: BaseVideoConfig contract
     ) -> str:
-        return api_base or _API_BASE
+        return (api_base or _API_BASE).rstrip("/")
 
     def transform_video_create_request(
         self,
@@ -299,12 +300,13 @@ class KlingVideoConfig(BaseVideoConfig):
     ) -> tuple[dict[str, object], RequestFiles, str]:  # mutable-ok: BaseVideoConfig contract
         merged: Final = video_create_optional_request_params
         unsupported: Final = tuple(key for key in merged if key in _UNSUPPORTED and merged[key] is not None)
-        if unsupported and not (litellm_params.drop_params or litellm.drop_params):
+        drop_params: Final = drops_unsupported_params(litellm_params.drop_params)
+        if unsupported and not drop_params:
             raise _invalid(model, f"Kling video generation does not support {', '.join(unsupported)}.")
         params: Final = {key: value for key, value in merged.items() if key not in _UNSUPPORTED}
         if not prompt.strip():
             raise _invalid(model, "Kling requires a prompt.")
-        frames: Final = _frames(model, params)
+        frames: Final = _frames(model, params, drop_params)
         settings: Final = _settings(model, params, bool(frames))
         endpoint: Final = "image-to-video" if frames else "text-to-video"
         url: Final = join_api_base(api_base, f"{endpoint}/{encode_url_path_segment(model, field_name='model')}")

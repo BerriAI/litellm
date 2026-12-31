@@ -217,8 +217,8 @@ def test_unsupported_inputs_do_not_turn_into_text_only_creates(field: str) -> No
         )
 
 
-@pytest.mark.parametrize("nested", [False, True], ids=["top-level", "extra-body"])
-def test_drop_params_keeps_the_same_supported_frame_when_ignoring_references(nested: bool) -> None:
+@pytest.mark.parametrize("conflict", ["top-level", "extra-body", "input-reference", "duplicate-frame"])
+def test_drop_params_keeps_the_first_supported_frame(conflict: str) -> None:
     def create(request: httpx.Request) -> httpx.Response:
         assert request.url.path == f"/image-to-video/{_MODEL}"
         assert json.loads(request.content)["contents"] == [
@@ -228,18 +228,28 @@ def test_drop_params_keeps_the_same_supported_frame_when_ignoring_references(nes
         return httpx.Response(200, json={"code": 0, "data": {"id": _TASK, "status": "submitted"}})
 
     references: Final = [{"type": "image_url", "image_url": {"url": "https://example.org/reference.png"}}]
+    duplicate: Final = {**_LAST, "frame_type": "first_frame"}
     with httpx.Client(transport=httpx.MockTransport(create)) as client:
         video: Final = litellm.video_generation(
             model=f"kling/{_MODEL}",
             prompt=_PROMPT,
             api_key=uuid4().hex,
             client=HTTPHandler(client=client),
-            frame_images=[_FIRST],
+            frame_images=[_FIRST, duplicate] if conflict == "duplicate-frame" else [_FIRST],
             drop_params=True,
-            input_references=None if nested else references,
-            extra_body={"input_references": references} if nested else None,
+            input_reference="https://example.org/other.png" if conflict == "input-reference" else None,
+            input_references=references if conflict == "top-level" else None,
+            extra_body={"input_references": references} if conflict == "extra-body" else None,
         )
         assert extract_original_video_id(video.id) == _TASK
+
+
+@pytest.mark.parametrize("frame", [_LAST, {"frame_type": "first_frame"}])
+def test_drop_params_still_requires_a_usable_first_frame(frame: Mapping[str, object]) -> None:
+    with pytest.raises(UnsupportedParamsError, match="first_frame"):
+        _CONFIG.transform_video_create_request(
+            _MODEL, _PROMPT, _BASE, {"frame_images": [frame]}, GenericLiteLLMParams(drop_params=True), {}
+        )
 
 
 @pytest.mark.parametrize("task", [{"status": "submitted"}, {"id": "new", "status": "unknown"}])
