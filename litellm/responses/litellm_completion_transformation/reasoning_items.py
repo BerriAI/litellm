@@ -99,6 +99,12 @@ def decode_late_hosted_tool_results(encrypted_content: object) -> tuple[Mapping[
     return tuple(filter(is_hosted_tool_result, members))
 
 
+def _carries_hosted_tool_result(encrypted_content: object) -> bool:
+    return any(
+        is_hosted_tool_result(member) for member in filter(None, map(_json_object, _json_members(encrypted_content)))
+    )
+
+
 def _minted_blob(encrypted_content: object) -> str | None:
     if not isinstance(encrypted_content, str):
         return None
@@ -153,7 +159,7 @@ def _is_minted(fields: Mapping[str, object]) -> bool:
     return (
         is_minted_reasoning_item_id(fields.get("id"))
         or decode_thinking_blocks(fields.get("encrypted_content")) is not None
-        or bool(decode_late_hosted_tool_results(fields.get("encrypted_content")))
+        or _carries_hosted_tool_result(fields.get("encrypted_content"))
     )
 
 

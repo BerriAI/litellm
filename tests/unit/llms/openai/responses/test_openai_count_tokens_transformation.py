@@ -11,6 +11,12 @@ from litellm.llms.openai.responses.count_tokens.transformation import (
     native_count_request,
 )
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
+from litellm.responses.litellm_completion_transformation.reasoning_items import (
+    encode_hosted_tool_result,
+    encode_thinking_blocks,
+    hosted_tool_result_item_id,
+    mint_reasoning_item_id,
+)
 from tests.unit.litellm_core_utils.attribute_forwarder import AttributeForwarder
 
 
@@ -906,6 +912,61 @@ def test_resent_gemini_web_searches_are_left_out_of_the_counted_input() -> None:
     body: Final = native_count_request(request, "gpt-5.6", policy)
 
     assert body["input"] == [question, openai_search]
+
+
+_CLAUDE_SEARCH_RESULT: Final = {
+    "type": "web_search_tool_result",
+    "tool_use_id": "srvtoolu_01",
+    "content": [{"type": "web_search_result", "url": "https://example.com/tokyo", "title": "Tokyo population"}],
+}
+_CLAUDE_SEARCH_RESULT_ITEM: Final = {
+    "type": "reasoning",
+    "status": "completed",
+    "role": "assistant",
+    "content": [],
+    "summary": [],
+    "encrypted_content": encode_hosted_tool_result(_CLAUDE_SEARCH_RESULT, "anthropic:0123456789abcdef"),
+}
+
+
+@pytest.mark.parametrize(
+    "minted_item",
+    [
+        pytest.param(
+            {"id": hosted_tool_result_item_id("srvtoolu_01"), **_CLAUDE_SEARCH_RESULT_ITEM}, id="search-result"
+        ),
+        pytest.param(_CLAUDE_SEARCH_RESULT_ITEM, id="search-result-resent-without-its-id"),
+        pytest.param(
+            {
+                "id": mint_reasoning_item_id(),
+                "type": "reasoning",
+                "summary": [],
+                "encrypted_content": encode_thinking_blocks(
+                    [{"type": "thinking", "thinking": "Check Tokyo first.", "signature": "sig-tokyo"}]
+                ),
+            },
+            id="claude-thinking",
+        ),
+    ],
+)
+def test_reasoning_litellm_minted_for_a_claude_turn_is_left_out_of_the_counted_input(
+    minted_item: dict[str, object],
+) -> None:
+    question: Final = {"role": "user", "content": "Search the web for the population of Tokyo"}
+    claude_search: Final = {
+        "id": "srvtoolu_01",
+        "type": "web_search_call",
+        "status": "completed",
+        "action": {"type": "search", "query": "Tokyo population 2026"},
+    }
+    answer: Final = {"role": "assistant", "content": "About 14 million people live in Tokyo."}
+    follow_up: Final = {"role": "user", "content": "Name the source"}
+    request: Final = {"model": "gpt-5.5", "input": [question, claude_search, minted_item, answer, follow_up]}
+    policy: Final = DropPolicy(drop_params=False, additional_drop_params=frozenset())
+
+    body: Final = native_count_request(request, "gpt-5.5", policy)
+
+    assert body["input"] == [question, claude_search, answer, follow_up]
 
 
 def test_a_text_input_is_counted_as_sent() -> None:
