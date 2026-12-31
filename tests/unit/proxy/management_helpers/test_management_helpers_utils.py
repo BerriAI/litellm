@@ -1964,3 +1964,20 @@ async def test_management_otel_span_keeps_deep_request_bodies_without_secret_man
     body: Final = {"key_alias": "qa-key", "metadata": nested(14)}
 
     assert await _otel_span_request_data(monkeypatch, body) == body
+
+
+@pytest.mark.asyncio
+async def test_management_otel_span_cuts_secret_manager_settings_nested_past_the_depth_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault_token: Final = f"vault-{uuid.uuid4().hex}"
+
+    def nested(levels: int) -> object:
+        if levels == 0:
+            return {"secret_manager_settings": {"vault_token": vault_token}}
+        return {f"level_{levels}": nested(levels - 1)}
+
+    shown: Final = json.dumps(await _otel_span_request_data(monkeypatch, {"key_alias": "qa-key", "metadata": nested(12)}))
+
+    assert vault_token not in shown
+    assert '"key_alias": "qa-key"' in shown

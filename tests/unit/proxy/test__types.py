@@ -986,20 +986,39 @@ def test_stored_audit_rows_are_shown_without_secret_manager_credentials(stored_r
     )
 
 
-def test_stored_audit_text_too_deep_to_parse_is_shown_without_secret_manager_credentials() -> None:
+def _nested(levels: int) -> object:
+    return {"leaf": "kept"} if levels == 0 else {"level": _nested(levels - 1)}
+
+
+@pytest.mark.parametrize(
+    "notes_json",
+    [
+        pytest.param(json.dumps(_nested(250)), id="nested-past-the-parser-depth-limit"),
+        pytest.param("9" * 5000, id="number-past-the-parser-digit-limit"),
+    ],
+)
+def test_stored_audit_text_too_large_to_parse_is_shown_without_secret_manager_credentials(notes_json: str) -> None:
     from litellm._uuid import uuid
     from litellm.proxy._types import masked_audit_log_value
     from litellm.proxy.common_utils.callback_config_validation import CALLBACK_VARS_REDACTED
 
-    def nested(levels: int) -> object:
-        return {"leaf": "kept"} if levels == 0 else {"level": nested(levels - 1)}
-
-    vault_token: Final = f"vault-{uuid.uuid4().hex}"
-    metadata_text: Final = json.dumps({"secret_manager_settings": {"vault_token": vault_token}, "notes": nested(250)})
+    settings_json: Final = json.dumps({"vault_token": f"vault-{uuid.uuid4().hex}"})
+    metadata_text: Final = f'{{"secret_manager_settings": {settings_json}, "notes": {notes_json}}}'
 
     shown: Final = masked_audit_log_value(json.dumps({"team_id": "team-1", "metadata": metadata_text}))
 
     assert shown == {"team_id": "team-1", "metadata": CALLBACK_VARS_REDACTED}
+
+
+def test_stored_audit_text_that_only_quotes_the_secret_manager_settings_key_is_shown_whole() -> None:
+    from litellm.proxy._types import masked_audit_log_value
+
+    stored_row: Final = {
+        "model_name": "qa-model",
+        "model_info": {"description": 'Set "secret_manager_settings": {"aws_region_name": ...} on each team'},
+    }
+
+    assert masked_audit_log_value(json.dumps(stored_row)) == stored_row
 
 
 def test_a_proxy_exception_keeps_the_aws_signing_details_out_of_what_it_reports() -> None:

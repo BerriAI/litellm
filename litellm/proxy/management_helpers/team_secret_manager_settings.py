@@ -73,13 +73,23 @@ def team_without_secrets(team: _RowT) -> _RowT:
     )
 
 
+def _is_malformed_json(text: str) -> bool:
+    try:
+        json.loads(text)
+    except json.JSONDecodeError:
+        return True
+    except (RecursionError, ValueError):
+        return False
+    return False
+
+
 def _json_text_without_secrets(text: str, depth: int) -> str:
     if SECRET_MANAGER_SETTINGS not in text:
         return text
     try:
         decoded: Final = _JSON_VALUE.validate_json(text)
     except ValidationError:
-        return CALLBACK_VARS_REDACTED if _SETTINGS_KEY.search(text) else text
+        return CALLBACK_VARS_REDACTED if _SETTINGS_KEY.search(text) and not _is_malformed_json(text) else text
     masked: Final = without_secret_manager_secrets(decoded, depth + 1)
     return text if masked == decoded else json.dumps(masked)
 
