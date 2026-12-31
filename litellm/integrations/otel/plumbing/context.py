@@ -473,9 +473,13 @@ def _outgoing_trace_context(parent_span: object) -> Context | None:
 def _propagated_context(headers: Mapping[str, str], request_context: Context) -> Context:
     """``request_context`` when it continues the trace ``headers`` already name, else the
     caller's own context, so an explicit upstream ``traceparent`` (``x-pass-traceparent``)
-    is never swapped for an unrelated trace and its ``tracestate`` survives."""
+    is never swapped for an unrelated trace and its ``tracestate`` survives. Always
+    ``request_context`` when the proxy ignores context propagation, so the upstream joins
+    the proxy's own trace even when a route forwards the caller's ``traceparent``."""
+    from litellm.integrations.otel.model.config import ignores_context_propagation
+
     caller: Final = extract_traceparent(headers)
-    if caller is None:
+    if caller is None or ignores_context_propagation():
         return request_context
     caller_span: Final = get_current_span(caller).get_span_context()
     request_span: Final = get_current_span(request_context).get_span_context()
@@ -490,7 +494,8 @@ def inject_trace_context(headers: Mapping[str, str], parent_span: object = None)
     Parent preference: ``parent_span`` (the request span auth stashed on the key), then
     the anchored request root span, then the ambient active span. Only trace context is
     injected, never Baggage. Unchanged when no valid span exists anywhere. A ``traceparent``
-    already in ``headers`` from a different trace is forwarded as-is instead of replaced.
+    already in ``headers`` from a different trace is forwarded as-is instead of replaced, unless the proxy ignores
+    context propagation.
     """
     context: Final = _outgoing_trace_context(parent_span)
     if context is None:

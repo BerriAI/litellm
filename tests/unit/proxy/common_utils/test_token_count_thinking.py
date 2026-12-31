@@ -1,5 +1,5 @@
 import itertools
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from typing import Final
 
 import pytest
@@ -246,6 +246,61 @@ def test_a_chat_count_copies_the_body_as_often_with_thousands_of_nested_drop_pat
 ) -> None:
     with_one_path: Final = _thinking_and_body_copies((*_UNMATCHED_NESTED_DROPS[:1], *matched_drops))
     with_thousands: Final = _thinking_and_body_copies((*_UNMATCHED_NESTED_DROPS, *matched_drops))
+
+    assert with_thousands[0] is expected
+    assert with_thousands == with_one_path
+
+
+_UNMATCHED_WILDCARD_DROPS: Final = tuple(f"extra_body.items[*].unused_{index}" for index in range(2_000))
+
+
+class _IterationCountingList(list[object]):
+    def __init__(self, items: Iterable[object], iterations: Iterator[int]) -> None:
+        super().__init__(items)
+        self._iterations: Final = iterations
+
+    def __deepcopy__(self, memo: dict[int, object]) -> "_IterationCountingList":
+        return self
+
+    def __iter__(self) -> Iterator[object]:
+        next(self._iterations)
+        return super().__iter__()
+
+
+def _thinking_and_array_walks(additional_drop_params: tuple[str, ...]) -> tuple[bool, int]:
+    iterations: Final = itertools.count()
+    deployment: Final = CountedDeployment(
+        model="deepseek-ai/DeepSeek-V4.1-Flash",
+        custom_llm_provider="together_ai",
+        params={},
+        model_info=None,
+        base_model=None,
+        model_group=None,
+        drop_params=True,
+        additional_drop_params=additional_drop_params,
+        allowed_openai_params=(),
+        thinks_by_default=True,
+        host_switches=ALL_THINKING_SWITCHES,
+        responses_host_switches=DEFAULT_RESPONSES_THINKING_SWITCHES,
+    )
+    request: Final = ChatCount(
+        params={
+            "extra_body": {
+                "chat_template_kwargs": {"thinking": False},
+                "items": _IterationCountingList(({"key": index} for index in range(3)), iterations),
+            }
+        }
+    )
+    counted_as_thinking: Final = thinks(request, deployment)
+    return counted_as_thinking, next(iterations)
+
+
+@pytest.mark.parametrize(("matched_drops", "expected"), [((), False), (("extra_body.chat_template_kwargs",), True)])
+def test_a_chat_count_walks_an_array_it_never_reads_as_often_with_thousands_of_wildcard_drop_paths_as_with_one(
+    matched_drops: tuple[str, ...], expected: bool
+) -> None:
+    with_one_path: Final = _thinking_and_array_walks((*_UNMATCHED_WILDCARD_DROPS[:1], *matched_drops))
+    with_thousands: Final = _thinking_and_array_walks((*_UNMATCHED_WILDCARD_DROPS, *matched_drops))
 
     assert with_thousands[0] is expected
     assert with_thousands == with_one_path
