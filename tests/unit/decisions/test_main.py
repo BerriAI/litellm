@@ -8873,3 +8873,50 @@ async def test_a_drop_params_resend_logs_and_bills_only_the_call_that_succeeded(
         _INPUT_TOKENS * _GPT_6_LUNA_DECISIONS_INPUT_RATE
     )
     assert response.usage is not None and response.usage.input_tokens == _INPUT_TOKENS
+
+
+_SYSTEMONE_SERVER_DEPLOYMENTS: Final[tuple[tuple[str, str], ...]] = (
+    ("ollama/llama-decider", "http://ollama.local:11434"),
+    ("lm_studio/local-decision", "http://lmstudio.local:1234"),
+    ("hosted_vllm/Qwen/Qwen3-0.6B", "http://vllm.local:8000"),
+    ("laya/english", "https://laya.example"),
+    ("bespoke/nimble", "https://bespoke.example"),
+    ("strands_decider/strands-decider-2B-hobson-v19", "https://strands.example"),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "api_base"), _SYSTEMONE_SERVER_DEPLOYMENTS, ids=tuple(m.split("/")[0] for m, _ in _SYSTEMONE_SERVER_DEPLOYMENTS)
+)
+async def test_newly_accepted_openai_shapes_reach_a_translated_provider_as_a_body_main_already_sent(
+    model: str, api_base: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    respx_mock.post(url__startswith=api_base).respond(status_code=400, json={"error": {"message": "stop"}})
+    user_message: Final = {"role": "user", "content": "The package arrived broken."}
+    new_shape: Final = {
+        "input": [user_message, {"type": "function_call", "call_id": "c1", "name": "lookup", "arguments": "{}"}],
+        "questions": [
+            {
+                "type": "predicate",
+                "name": "is_defect",
+                "instructions": [
+                    {"type": "input_text", "text": "Is this"},
+                    {"type": "input_text", "text": "a defect?"},
+                ],
+                "rubric": {"weight": 1},
+            }
+        ],
+    }
+    shape_main_sent: Final = {
+        "input": [user_message],
+        "questions": [{"type": "predicate", "name": "is_defect", "instructions": "Is this\n\na defect?"}],
+    }
+
+    for request in (new_shape, shape_main_sent):
+        with pytest.raises(litellm.BadRequestError):
+            await litellm.adecisions(model=model, api_base=api_base, drop_params=True, **request)
+
+    assert len(respx_mock.calls) == 2
+    assert json.loads(respx_mock.calls[0].request.content) == json.loads(respx_mock.calls[1].request.content)
