@@ -130,7 +130,7 @@ class _DataLakeFileClient(Protocol):
 class _DataLakeDirectoryClient(Protocol):
     async def exists(self) -> bool: ...
 
-    async def create_directory(self, *, match_condition: object = None) -> object: ...
+    async def create_directory(self) -> object: ...
 
     def get_file_client(self, file: str, /) -> _DataLakeFileClient: ...
 
@@ -329,7 +329,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             self._retries: asyncio.Task[None] | None = None
             self._retry_lock: Final = asyncio.Lock()
             self._uploads_in_flight: int = 0
-            self._temporary_files: Final = f"_litellm_retry/{uuid.uuid4().hex}"
+            self._temporary_files: Final = f"_litellm_retry_{uuid.uuid4().hex}"
             super().__init__(**kwargs, flush_lock=self.flush_lock)
         except Exception as e:
             verbose_logger.exception(
@@ -742,17 +742,14 @@ class AzureBlobStorageLogger(CustomBatchLogger):
 
                 # Execute the 3-step upload process
                 temporary_file: Final = _temporary_file_of_the_retry.get()
-                written_url: Final = (
-                    f"{self.azure_storage_dfs_endpoint}/{self.azure_storage_file_system}/{temporary_file}"
-                    if temporary_file
-                    else base_url
-                )
+                target: Final = base_url.replace("#", "%23").replace("?", "%3F") if temporary_file else base_url
+                written_url: Final = f"{target.rpartition('/')[0]}/{temporary_file}" if temporary_file else base_url
                 await self._create_file(async_client, written_url)
                 try:
                     await self._append_data(async_client, written_url, json_payload)
                     await self._flush_data(async_client, written_url, len(payload_bytes))
                     if temporary_file:
-                        await self._rename(async_client, temporary_file, base_url, "/" in filename)
+                        await self._rename(async_client, written_url, target)
                 except Exception:
                     if temporary_file:
                         with suppress(Exception):
@@ -819,24 +816,15 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             "Authorization": f"Bearer {self.azure_auth_token}",
         }
 
-    async def _rename(self, client: AsyncHTTPHandler, temporary_file: str, file_url: str, in_a_folder: bool) -> None:
-        """Stores a retried log in one step. A rename does not create the folder of its target, and storage
-        refuses the rename with 409 or 412 when another upload wrote the file since the first try. A `#` or `?` in
-        the name is percent-encoded, since the rename of a url cut there would store the log under another name"""
+    async def _rename(self, client: AsyncHTTPHandler, temporary_url: str, target: str) -> None:
+        """Stores a retried log in one step. Storage refuses the rename with 409 or 412 when another upload wrote
+        the file since the first try"""
         may_replace: Final = _file_a_retry_may_replace.get()
-        target: Final = file_url.replace("#", "%23").replace("?", "%3F")
-        if in_a_folder:
-            with suppress(httpx.HTTPStatusError):
-                folder: Final[httpx.Response] = await client.put(
-                    f"{target.rpartition('/')[0]}?resource=directory",
-                    headers={**self._request_headers(), "If-None-Match": "*"},
-                )
-                _ = folder.raise_for_status()
         renamed: Final[httpx.Response] = await client.put(
             target,
             headers={
                 **self._request_headers(),
-                "x-ms-rename-source": f"/{self.azure_storage_file_system}/{temporary_file}",
+                "x-ms-rename-source": httpx.URL(temporary_url).raw_path.decode(),
                 **({"If-None-Match": "*"} if may_replace == _ANY_FILE else {"If-Match": may_replace or ""}),
             },
         )
@@ -1018,32 +1006,25 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         service_client: Final = await self.get_service_client()
         file_system: Final = service_client.get_file_system_client(file_system=self.azure_storage_file_system)
         temporary_file: Final = _temporary_file_of_the_retry.get()
-        file_client: Final = file_system.get_file_client(temporary_file or file_path)
+        file_client: Final = file_system.get_file_client(
+            f"{file_path.rpartition('/')[0]}/{temporary_file}".lstrip("/") if temporary_file else file_path
+        )
         _ = _report_the_file_created((as_str_mapping(await file_client.create_file()) or {}).get("etag"))
         try:
             await file_client.append_data(data=content, offset=0, length=len(content))
             await file_client.flush_data(position=len(content), offset=0)
             if temporary_file:
-                await self._rename_with_account_key(file_system, file_client, file_path)
+                await self._rename_with_account_key(file_client, file_path)
         except Exception:
             if temporary_file:
                 with suppress(Exception):
                     _ = await file_client.delete_file()
             raise
 
-    async def _rename_with_account_key(
-        self, file_system: _DataLakeFileSystemClient, temporary_file: _DataLakeFileClient, file_path: str
-    ) -> None:
+    async def _rename_with_account_key(self, temporary_file: _DataLakeFileClient, file_path: str) -> None:
         from azure.core import MatchConditions
-        from azure.core.exceptions import ResourceExistsError
 
         may_replace: Final = _file_a_retry_may_replace.get()
-        folder: Final = file_path.rpartition("/")[0]
-        if folder:
-            with suppress(ResourceExistsError):
-                _ = await file_system.get_directory_client(folder).create_directory(
-                    match_condition=MatchConditions.IfMissing
-                )
         target: Final = f"{self.azure_storage_file_system}/{file_path}"
         _ = await (
             temporary_file.rename_file(target, match_condition=MatchConditions.IfMissing)

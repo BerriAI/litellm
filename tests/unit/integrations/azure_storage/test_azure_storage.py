@@ -854,6 +854,10 @@ async def test_background_cost_event_keeps_its_own_file_beside_the_create_with_a
     )
 
 
+def _is_temporary(file_path: str) -> bool:
+    return file_path.rpartition("/")[2].startswith("_litellm_retry_")
+
+
 def _file_a_url_names(url: str) -> str:
     """The file path the service reads from a url: the fragment is gone and the query is not part of it"""
     return httpx.URL(url).path.removeprefix("/test-container/")
@@ -885,15 +889,11 @@ class _DataLakeOverRest:
     async def put(self, url: str, headers: dict[str, str]) -> httpx.Response:
         file_path: Final = _file_a_url_names(url)
         request: Final = httpx.Request("PUT", url)
-        if url.endswith("?resource=directory"):
-            if file_path in self.folders:
-                return httpx.Response(409, request=request)
-            self.folders.add(file_path)
-            return httpx.Response(201, request=request)
-        source: Final = headers.get("x-ms-rename-source", "").removeprefix("/test-container/")
+        source: Final = unquote(headers.get("x-ms-rename-source", "")).removeprefix("/test-container/")
         if not source and httpx.URL(url).params.get("resource") != "file":
             return httpx.Response(400, request=request)
-        if not source and file_path.startswith("_litellm_retry/"):
+        if not source and _is_temporary(file_path):
+            self.folders.update(accumulate(file_path.split("/")[:-1], "{}/{}".format))
             self.temporary_files_created.append(file_path)
             self.files[file_path] = b""
             return httpx.Response(201, headers={"ETag": '"of-a-temporary-file"'}, request=request)
@@ -981,9 +981,6 @@ class _DataLakeOverSdk:
     def get_file_client(self, file_path: str) -> "_SdkFile":
         return _SdkFile(self, file_path)
 
-    def get_directory_client(self, folder: str) -> "_SdkFile":
-        return _SdkFile(self, folder)
-
     async def close(self) -> None:
         return None
 
@@ -993,12 +990,6 @@ class _SdkFile:
         self.store: Final = store
         self.files: Final = store.files
         self.file_path: Final = file_path
-
-    async def create_directory(self, *, match_condition: MatchConditions) -> None:
-        assert match_condition is MatchConditions.IfMissing
-        if self.file_path in self.store.folders:
-            raise ResourceExistsError(self.file_path)
-        self.store.folders.add(self.file_path)
 
     async def delete_file(self) -> None:
         _ = self.files.pop(self.file_path, None)
@@ -1018,7 +1009,8 @@ class _SdkFile:
         match_condition: MatchConditions | None = None,
         source: "_SdkFile | None" = None,
     ) -> dict[str, str]:
-        if source is None and self.file_path.startswith("_litellm_retry/"):
+        if source is None and _is_temporary(self.file_path):
+            self.store.folders.update(accumulate(self.file_path.split("/")[:-1], "{}/{}".format))
             self.store.temporary_files_created.append(self.file_path)
             self.files[self.file_path] = b""
             return {"etag": '"of-a-temporary-file"'}
@@ -1097,7 +1089,7 @@ async def _flush(logger: AzureBlobStorageLogger) -> None:
 
 def _logs_in(store: "_DataLakeOverRest | _DataLakeOverSdk") -> dict[str, bytes]:
     """The files of the log folders, without the temporary file a retry that is still running has written"""
-    return {path: content for path, content in store.files.items() if not path.startswith("_litellm_retry/")}
+    return {path: content for path, content in store.files.items() if not _is_temporary(path)}
 
 
 def _waiting(logger: AzureBlobStorageLogger) -> list[AzureStorageLogQueueItem]:
@@ -1839,6 +1831,7 @@ async def test_each_held_log_keeps_one_temporary_file_of_its_own_for_all_its_ret
 
     written: Final = data_lake.temporary_files_created
     assert len(written) > len(set(written)) == 2
+    assert {path.rpartition("/")[0] for path in written} == {path.rpartition("/")[0] for path in data_lake.files}
     assert _file_names(sorted(data_lake.files)) == ["chatcmpl-1.json", "chatcmpl-2.json"]
     assert _waiting(logger) == []
 
@@ -1903,7 +1896,7 @@ async def test_worker_stopped_during_a_retry_leaves_no_file_in_the_log_folders(d
     other_worker.log_queue.append(newer)
     await other_worker.flush_queue()
 
-    assert [path.startswith("_litellm_retry/") for path in left_by_the_stopped_worker] == [True]
+    assert [_is_temporary(path) for path in left_by_the_stopped_worker] == [True]
     assert [json.loads(content)["status"] for content in _logs_in(data_lake).values()] == ["success"]
 
 
@@ -3142,9 +3135,6 @@ class _AgingClient:
     def get_file_client(self, file_path: str) -> "_AgingFile":
         return _AgingFile(self, file_path)
 
-    def get_directory_client(self, folder: str) -> "_AgingFile":
-        return _AgingFile(self, folder)
-
     async def close(self) -> None:
         self.closed = True
         self.lake.close_started.set()
@@ -3162,9 +3152,6 @@ class _AgingFile:
             raise ValueError("HTTP transport has already been closed")
 
     async def create_file(self, **_: object) -> None:
-        self._open_transport()
-
-    async def create_directory(self, **_: object) -> None:
         self._open_transport()
 
     async def rename_file(self, new_name: str, **_: object) -> None:

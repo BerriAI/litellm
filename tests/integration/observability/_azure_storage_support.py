@@ -18,7 +18,13 @@ from integration._support.wire import Reply, Request
 
 ACCOUNT: Final = "litellmaudit"
 FILE_SYSTEM: Final = "litellm-logs"
-RETRY_FOLDER: Final = f"/{FILE_SYSTEM}/_litellm_retry/"
+
+
+def is_temporary(path: str) -> bool:
+    """A retry writes a log to `_litellm_retry_...` beside its file, then renames it onto the file"""
+    return path.rpartition("/")[2].startswith("_litellm_retry_")
+
+
 SINK_HOSTS: Final = (f"{ACCOUNT}.dfs.core.localhost", f"{ACCOUNT}.blob.core.localhost")
 ACCOUNT_KEY: Final = base64.b64encode(b"synthetic-account-key-for-integration-tests").decode()
 CONDITION_NOT_MET: Final = b'{"error":{"code":"ConditionNotMet","message":"The condition specified using HTTP conditional header(s) is not met."}}'
@@ -227,7 +233,7 @@ class RecordingDataLakeSink:
             return Reply(status=412, headers={"x-ms-error-code": "ConditionNotMet"}, body=CONDITION_NOT_MET)
         assert int(query["position"]) == len(self.pending[path]), request.target
         self.files[path] = bytes(self.pending.pop(path))
-        if path.startswith(RETRY_FOLDER):
+        if is_temporary(path):
             return Reply(status=200, headers=stamp, body=b"", content_type=empty)
         self.flush_count[path] = self.flush_count.get(path, 0) + 1
         self.etags[path] = f'"0x{self.attempt_count:X}"'
@@ -267,9 +273,7 @@ class RecordingDataLakeSink:
 
     def stored(self) -> Mapping[str, bytes]:
         with self.lock:
-            return MappingProxyType(
-                {path: body for path, body in self.files.items() if not path.startswith(RETRY_FOLDER)}
-            )
+            return MappingProxyType({path: body for path, body in self.files.items() if not is_temporary(path)})
 
     def payloads(self) -> Mapping[str, dict[str, JsonValue]]:
         return MappingProxyType({path: object_value(json.loads(body)) for path, body in self.stored().items()})
