@@ -7639,17 +7639,27 @@ def extra_body_request_fields_error(fields: tuple[str, ...]) -> str:
 
 
 def _request_fields_in_extra_body(
-    extra_body: object, request_fields: frozenset[str], additional_drop_params: Sequence[str] | None
+    extra_body: object, request_fields: frozenset[str], additional_drop_params: Sequence[object] | None
 ) -> tuple[str, ...]:
     extra_body_fields: Final = as_str_mapping(extra_body)
-    if extra_body_fields is None or _should_drop_param(k="extra_body", additional_drop_params=additional_drop_params):
+    drop_paths: Final = frozenset(filter(None, map(_drop_param_path, additional_drop_params or ())))
+    if extra_body_fields is None or "extra_body" in drop_paths:
         return ()
-    dropped_by_admin: Final = frozenset(param.removeprefix("extra_body.") for param in additional_drop_params or ())
+    dropped_by_admin: Final = frozenset(path.removeprefix("extra_body.") for path in drop_paths)
     return tuple(sorted(request_fields.intersection(extra_body_fields) - dropped_by_admin))
 
 
+def _drop_param_path(param: object) -> str | None:
+    if isinstance(param, str):
+        return param
+    segments: Final = as_object_list(param)
+    if not segments or not all(isinstance(segment, str) for segment in segments):
+        return None
+    return ".".join(str(segment) for segment in segments)
+
+
 def extra_body_request_fields(
-    extra_body: object, custom_api: bool, additional_drop_params: Sequence[str] | None
+    extra_body: object, custom_api: bool, additional_drop_params: Sequence[object] | None
 ) -> tuple[str, ...]:
     return _request_fields_in_extra_body(
         extra_body,

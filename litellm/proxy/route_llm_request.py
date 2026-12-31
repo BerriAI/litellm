@@ -191,7 +191,7 @@ _ConfigNode: TypeAlias = tuple[_ConfigPath, object]
 @dataclass(frozen=True, slots=True)
 class _UserConfigScope:
     custom_groups: frozenset[str]
-    shared_drop_lists: tuple[str, ...]
+    shared_drop_lists: tuple[object, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,8 +212,8 @@ def _user_config_extra_body_checked(
     scope: Final = _UserConfigScope(
         custom_groups=_custom_api_groups(config),
         shared_drop_lists=(
-            *_strings(request.get("additional_drop_params")),
-            *_strings(defaults.get("additional_drop_params")),
+            *_drop_entries(request.get("additional_drop_params")),
+            *_drop_entries(defaults.get("additional_drop_params")),
         ),
     )
     found: Final = tuple(
@@ -247,7 +247,7 @@ def _caller_extra_body(node: _ConfigNode, scope: _UserConfigScope) -> _CallerExt
     undropped: Final = extra_body_request_fields(
         params["extra_body"],
         custom_api,
-        (*_strings(params.get("additional_drop_params")), *scope.shared_drop_lists),
+        (*_drop_entries(params.get("additional_drop_params")), *scope.shared_drop_lists),
     )
     drops: Final = _drop_params_of(params) is True
     return _CallerExtraBody(path, params.get("model"), fields, undropped, drops) if fields else None
@@ -281,8 +281,8 @@ def _reaches_custom_api(params: Mapping[str, object], custom_groups: frozenset[s
     return _names_custom_api(params) or (model in custom_groups if isinstance(model, str) else bool(custom_groups))
 
 
-def _strings(value: object) -> tuple[str, ...]:
-    return tuple(item for item in as_object_list(value) or () if isinstance(item, str))
+def _drop_entries(value: object) -> tuple[object, ...]:
+    return tuple(as_object_list(value) or ())
 
 
 def _config_nodes(config: Mapping[str, object]) -> Iterator[_ConfigNode]:

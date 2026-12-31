@@ -4116,6 +4116,7 @@ def test_completion_answers_400_when_extra_body_sets_a_chat_request_field(
         (False, {"additional_drop_params": ["messages", "model"]}, {"top_k": 5}),
         (False, {"additional_drop_params": ["extra_body.messages", "extra_body.model"]}, {"top_k": 5}),
         (False, {"additional_drop_params": ["extra_body"]}, {}),
+        (False, {"additional_drop_params": [["extra_body", "messages"], ["extra_body", "model"]]}, {"top_k": 5}),
     ),
     ids=(
         "drop_params",
@@ -4123,6 +4124,7 @@ def test_completion_answers_400_when_extra_body_sets_a_chat_request_field(
         "additional_drop_params_fields",
         "additional_drop_params_nested_fields",
         "additional_drop_params_extra_body",
+        "additional_drop_params_nested_list_paths",
     ),
 )
 def test_completion_sends_the_scanned_messages_when_extra_body_chat_fields_are_dropped(
