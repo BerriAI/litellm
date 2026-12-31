@@ -129,11 +129,12 @@ def map_openai_size_to_gemini_image_config(
         return None
 
     width, height = dimensions
-    image_config: Final = {"aspectRatio": _map_dimensions_to_gemini_aspect_ratio(width, height, model, aspect_ratios)}
+    aspect_ratio: Final = _map_dimensions_to_gemini_aspect_ratio(width, height, model, aspect_ratios)
     image_size: Final = _map_dimensions_to_gemini_image_size(width, height, model, drop_params)
-    if supports_gemini_image_size(model):
-        image_config["imageSize"] = image_size
-    return image_config
+    return {
+        **({} if aspect_ratio is None else {"aspectRatio": aspect_ratio}),
+        **({"imageSize": image_size} if supports_gemini_image_size(model) else {}),
+    }
 
 
 def supports_gemini_image_size(model: str) -> bool:
@@ -289,12 +290,14 @@ def _parse_openai_image_size(size: str) -> tuple[int, int] | None:
 
 def _map_dimensions_to_gemini_aspect_ratio(
     width: int, height: int, model: str, listed_aspect_ratios: Sequence[str] | None
-) -> str:
-    aspect_ratios: Final = tuple(
-        ratio
-        for ratio in GEMINI_IMAGE_ASPECT_RATIOS
-        if (ratio in listed_aspect_ratios if listed_aspect_ratios else _is_named_model_aspect_ratio(ratio, model))
+) -> str | None:
+    aspect_ratios: Final = (
+        tuple(ratio for ratio in GEMINI_IMAGE_ASPECT_RATIOS if ratio in listed_aspect_ratios)
+        if listed_aspect_ratios is not None
+        else tuple(ratio for ratio in GEMINI_IMAGE_ASPECT_RATIOS if _is_named_model_aspect_ratio(ratio, model))
     )
+    if not aspect_ratios:
+        return None
     known_ratio: Final = GEMINI_IMAGE_SIZE_TO_ASPECT_RATIO.get((width, height))
     if known_ratio is not None and known_ratio in aspect_ratios:
         return known_ratio

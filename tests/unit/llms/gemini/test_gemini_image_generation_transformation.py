@@ -672,6 +672,19 @@ def test_gemini_image_generation_drops_a_setting_the_models_cost_map_row_does_no
     assert _sent_image_config("gemini/gemini-listed-image", **params) is not None
 
 
+@pytest.mark.parametrize("aspect_ratios", ((), ("2:1",)), ids=("empty", "only-unknown"))
+def test_gemini_image_generation_sends_no_aspect_ratio_a_models_row_does_not_list(
+    monkeypatch: pytest.MonkeyPatch, aspect_ratios: tuple[str, ...]
+) -> None:
+    _list_image_limits(monkeypatch, "gemini/gemini-listed-image", aspect_ratios)
+
+    assert (
+        _sent_image_config("gemini/gemini-listed-image", aspect_ratio="16:9", drop_params=True),
+        _sent_image_config("gemini/gemini-listed-image", size="1536x1024", image_size="1K", drop_params=True),
+        _sent_image_config("gemini/gemini-listed-image", aspect_ratio="16:9"),
+    ) == (None, {"imageSize": "1K"}, {"aspectRatio": "16:9"})
+
+
 def test_gemini_image_generation_reads_the_limits_of_the_route_it_serves(monkeypatch: pytest.MonkeyPatch) -> None:
     _list_image_limits(monkeypatch, "gemini/gemini-listed-image", ("1:1",))
     _list_image_limits(monkeypatch, "vertex_ai/gemini-listed-image", ("1:1", "1:8"))

@@ -84,9 +84,10 @@ def _size_image_config(
         return None
 
     width, height = map(int, size.lower().split("x"))
-    aspect_ratio: Final = image_config["aspectRatio"]
+    aspect_ratio: Final = image_config.get("aspectRatio")
     if (
-        not math.isclose(GEMINI_IMAGE_ASPECT_RATIOS[aspect_ratio], width / height)
+        aspect_ratio is not None
+        and not math.isclose(GEMINI_IMAGE_ASPECT_RATIOS[aspect_ratio], width / height)
         and GEMINI_IMAGE_SIZE_TO_ASPECT_RATIO.get((width, height)) != aspect_ratio
     ):
         verbose_logger.warning("Gemini image size %s is approximated with aspectRatio %s", size, aspect_ratio)
@@ -110,7 +111,8 @@ def _is_gemini_image_setting(field: str, value: object, row: Mapping[str, object
     if not isinstance(value, str):
         return False
     if field == "aspectRatio":
-        return value in (_listed(row, "gemini_image_aspect_ratios") or tuple(GEMINI_IMAGE_ASPECT_RATIOS))
+        listed_ratios: Final = _listed(row, "gemini_image_aspect_ratios")
+        return value in (listed_ratios if listed_ratios is not None else tuple(GEMINI_IMAGE_ASPECT_RATIOS))
     if _is_pixel_image_size(value):
         return row.get("gemini_supports_custom_image_size") is not False
     tier: Final = _GEMINI_IMAGE_SIZE_ALIASES.get(value.upper(), value.upper())
