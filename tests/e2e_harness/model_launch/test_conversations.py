@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 from types import MappingProxyType
 from typing import Final
 
+import anthropic
+import openai
 import pytest
 from model_launch.conversations import (
     GET_INVENTORY,
@@ -15,8 +20,11 @@ from model_launch.conversations import (
     ShapeNotProduced,
     Stock,
     Transcript,
+    Turn,
     assert_agent_finishes,
     cache_breakpoints,
+    hold_chat,
+    hold_messages,
     hold_shaped,
 )
 from model_launch.replies import Call, Reply, Text, Thinking
@@ -165,3 +173,81 @@ def test_a_reply_outline_names_each_block_in_written_order() -> None:
         (Thinking(False, True), Text("plan"), Thinking(True, False), Text(""), CALL), capped=True, cached_input_tokens=0
     )
     assert reply.outline() == "thinking text redacted text(empty) call(get_inventory) (cut)"
+
+
+CUT_CHAT_CHUNKS: Final[tuple[dict[str, object], ...]] = (
+    {
+        "id": "c1",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "m",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "one, two"}, "finish_reason": None}],
+    },
+    {
+        "id": "c1",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "m",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+    },
+)
+CUT_CHAT_STREAM: Final = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in CUT_CHAT_CHUNKS) + "data: [DONE]\n\n"
+
+CUT_MESSAGE: Final = {
+    "id": "msg_1",
+    "type": "message",
+    "role": "assistant",
+    "model": "m",
+    "content": [{"type": "text", "text": "one, two"}],
+    "stop_reason": "max_tokens",
+    "stop_sequence": None,
+    "usage": {"input_tokens": 5, "output_tokens": 64},
+}
+
+SMALL_CAP: Final = 64
+
+
+@contextmanager
+def _gateway_answering(body: str, content_type: str) -> Generator[str]:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread: Final = Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _cut_chat_stream(turn: Turn) -> Transcript:
+    with _gateway_answering(CUT_CHAT_STREAM, "text/event-stream") as url:
+        return hold_chat(openai.OpenAI(api_key="test", base_url=url), "m", (turn,), STOCK, stream=True)
+
+
+def _cut_message(turn: Turn) -> Transcript:
+    with _gateway_answering(json.dumps(CUT_MESSAGE), "application/json") as url:
+        return hold_messages(anthropic.Anthropic(api_key="test", base_url=url), "m", (turn,), STOCK, stream=False)
+
+
+@pytest.mark.parametrize("hold", [_cut_chat_stream, _cut_message], ids=["chat-stream", "messages"])
+def test_a_reply_cut_at_the_default_output_limit_fails(hold: Callable[[Turn], Transcript]) -> None:
+    with pytest.raises(AssertionError, match="stopped at the 16000-token output limit"):
+        hold(Turn("Count to three hundred.", tools=()))
+
+
+@pytest.mark.parametrize("hold", [_cut_chat_stream, _cut_message], ids=["chat-stream", "messages"])
+def test_a_reply_cut_on_a_turn_that_set_a_small_cap_is_kept(hold: Callable[[Turn], Transcript]) -> None:
+    transcript: Final = hold(Turn("Count to three hundred.", tools=(), max_output_tokens=SMALL_CAP))
+    assert transcript.turns[0][-1].capped

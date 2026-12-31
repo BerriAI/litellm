@@ -28,9 +28,10 @@ class LaunchModels(BaseModel):
                 if only is None or route in only:
                     yield model, route
 
-    def family(self, model: str) -> Family:
-        """The API the model's own maker serves it on, read from the first-party route the model is listed on.
-        bedrock counts as Anthropic's, since `deployment_params` sends every bedrock launch to `us.anthropic.`"""
+    def family(self, model: str) -> Family | None:
+        """The API the model's own maker serves it on, read from the first-party route the model is listed on, or None
+        for a model listed on none, which then runs only the cases every route runs. bedrock counts as Anthropic's,
+        since `deployment_params` sends every bedrock launch to `us.anthropic.`"""
         routes: Final = frozenset(self.models[model])
         if routes & {"anthropic", "bedrock"}:
             return "anthropic"
@@ -38,7 +39,7 @@ class LaunchModels(BaseModel):
             return "gemini"
         if "openai" in routes:
             return "openai"
-        raise ValueError(f"{model} is listed on no first-party route, so its family is unknown: {sorted(routes)}")
+        return None
 
 
 LAUNCH_MODELS: Final = LaunchModels.model_validate_json(LAUNCH_MODELS_PATH.read_text())

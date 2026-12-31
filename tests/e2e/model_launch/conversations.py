@@ -78,10 +78,14 @@ class Stock:
     def result(self, call: Call) -> str:
         if call.name == LIST_WAREHOUSES.name:
             return json.dumps({"warehouses": list(WAREHOUSES), "report_code": self.code})
-        named: Final = tuple(warehouse for warehouse in WAREHOUSES if warehouse.lower() in call.arguments.lower())
-        if not named:
+        named: Final = warehouse_named(call)
+        if named is None:
             return json.dumps({"error": f"unknown warehouse, use one of {', '.join(WAREHOUSES)}"})
-        return json.dumps({"units": self.units[named[0]]})
+        return json.dumps({"units": self.units[named]})
+
+
+def warehouse_named(call: Call) -> str | None:
+    return next((warehouse for warehouse in WAREHOUSES if warehouse.lower() in call.arguments.lower()), None)
 
 
 def _fresh_code() -> str:
@@ -400,6 +404,12 @@ def _chat_completion(
             raise ModelRefused(str(refusal)) from refusal
 
 
+def _within_cap(turn: Turn, reply: Reply) -> None:
+    assert turn.capped or not reply.capped, (
+        f"the reply stopped at the {turn.max_output_tokens}-token output limit: {reply.outline()}"
+    )
+
+
 def _chat_sent(
     history: Sequence[ChatCompletionMessageParam], chat_client: ChatClient
 ) -> Sequence[ChatCompletionMessageParam]:
@@ -429,6 +439,7 @@ def hold_chat(
                 client, model, turn, _chat_sent(history, chat_client), chat_client, stream=stream
             )
             reply = chat_reply(completion)
+            _within_cap(turn, reply)
             history = (
                 *history,
                 *chat_client.rebuild(completion.choices[0].message),
@@ -555,6 +566,7 @@ def hold_messages(
             if message.stop_reason == "refusal":
                 raise ModelRefused(repr(message))
             reply = messages_reply(message)
+            _within_cap(turn, reply)
             history = (
                 *history,
                 cast(

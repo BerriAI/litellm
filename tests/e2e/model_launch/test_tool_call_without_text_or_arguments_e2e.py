@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import Final
 
 import pytest
+from pydantic import TypeAdapter, ValidationError
 from lifecycle import ResourceManager
 from llm_translation.sdk_clients import SdkClients
 from model_launch.conversations import (
@@ -48,11 +49,29 @@ TURNS: Final = (
 )
 
 
+_ARGUMENTS: Final = TypeAdapter(dict[str, object])
+
+
+def _no_arguments(arguments: str) -> bool:
+    if not arguments.strip():
+        return True
+    try:
+        return not _ARGUMENTS.validate_json(arguments)
+    except ValidationError:
+        return False
+
+
 def _called_without_text(transcript: Transcript) -> str | None:
     calling: Final = tuple(reply for reply in transcript.turns[0] if reply.calls)
-    names: Final = frozenset(call.name for reply in calling for call in reply.calls)
+    calls: Final = tuple(call for reply in calling for call in reply.calls)
+    names: Final = frozenset(call.name for call in calls)
     if names != frozenset({LIST_WAREHOUSES.name, GET_INVENTORY.name}):
         return f"turn 1 called {sorted(names)}, not list_warehouses and get_inventory"
+    given: Final = tuple(
+        call.arguments for call in calls if call.name == LIST_WAREHOUSES.name and not _no_arguments(call.arguments)
+    )
+    if given:
+        return f"the model gave list_warehouses arguments it does not take: {given!r}"
     texts: Final = tuple(text for reply in calling if (text := reply.text_before_first_call().strip()))
     return None if not texts else f"the model wrote text before a call: {texts!r}"
 

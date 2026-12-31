@@ -34,7 +34,7 @@ def test_a_known_bug_explains_only_a_rejection_that_carries_every_phrase_of_its_
     assert not bug.explains("Your credit balance is too low")
 
 
-def test_a_model_family_comes_from_its_first_party_route() -> None:
+def test_a_model_family_comes_from_its_first_party_route_and_a_model_on_none_has_no_family() -> None:
     launch_list: Final = LaunchModels.model_validate(
         {
             "models": {
@@ -51,5 +51,4 @@ def test_a_model_family_comes_from_its_first_party_route() -> None:
         "gemini",
         "openai",
     )
-    with pytest.raises(ValueError, match="no first-party route"):
-        launch_list.family("v")
+    assert launch_list.family("v") is None

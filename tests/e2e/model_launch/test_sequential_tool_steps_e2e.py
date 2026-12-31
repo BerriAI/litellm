@@ -1,7 +1,7 @@
 """Live e2e launch case: two tool calls one after the other in one user turn, with thinking between them.
 
 Each step is its own assistant message, so Gemini must get every step's signature back and Claude every step's
-thinking."""
+thinking. A leg whose endpoint returns no reasoning to the client, like chat on openai/, can only show the two steps."""
 
 from __future__ import annotations
 
@@ -48,9 +48,14 @@ TURNS: Final = (
 THINKING_BETWEEN_TOOLS: Final = MessagesClient(thinking="between_tools")
 
 
-def _called_one_after_the_other(transcript: Transcript) -> str | None:
-    steps: Final = sum(1 for reply in transcript.turns[0] if reply.calls)
-    return None if steps >= 2 else f"turn 1 called tools in {steps} step, not one step after the other"
+def _thought_between_calls(transcript: Transcript) -> str | None:
+    calling: Final = tuple(reply for reply in transcript.turns[0] if reply.calls)
+    if len(calling) < 2:
+        return f"turn 1 called tools in {len(calling)} step, not one step after the other"
+    reasoning_shown: Final = any(reply.thinking for reply in transcript.turns[0])
+    if not reasoning_shown or any(reply.thinking for reply in calling[1:]):
+        return None
+    return "turn 1 wrote no thinking in the steps after its first call, so none sat between the calls"
 
 
 def _between_tools(model: str, provider_route: LaunchRoute) -> bool:
@@ -69,7 +74,7 @@ def _holds_sequential_steps(
     deployment: Final = launch(proxy, resources, sdk, model, provider_route)
     transcript: Final = hold_shaped(
         lambda: deployment.hold(leg, TURNS, Stock.distinct(), messages_client=messages_client),
-        _called_one_after_the_other,
+        _thought_between_calls,
     )
     assert_recalls(transcript, transcript.stock.units["Linz"], turn=0)
     assert_recalls(transcript, transcript.stock.units["Graz"], turn=0)

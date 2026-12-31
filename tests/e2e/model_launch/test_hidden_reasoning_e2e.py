@@ -30,9 +30,10 @@ pytestmark = pytest.mark.e2e
 
 
 def _unsummarized_reasoning(transcript: Transcript) -> str | None:
-    thinking: Final = tuple(block for replies in transcript.turns for reply in replies for block in reply.thinking)
-    if not thinking:
-        return "the model returned no reasoning"
+    replies: Final = tuple(reply for turn in transcript.turns for reply in turn)
+    thinking: Final = tuple(block for reply in replies for block in reply.thinking)
+    if not any(reply.thinking for reply in replies[:-1]):
+        return "the model returned no reasoning before its last reply, so none was sent back"
     summarized: Final = sum(1 for block in thinking if block.summarized)
     return None if not summarized else f"{summarized} of {len(thinking)} reasoning blocks carried summary text"
 

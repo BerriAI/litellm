@@ -31,15 +31,20 @@ pytestmark = pytest.mark.e2e
 
 CAPABILITIES: Final = (Capability.FUNCTION_CALLING, Capability.PROMPT_CACHING, Capability.REASONING)
 
-UNCACHED_ROUTES: Final = MappingProxyType[LaunchRoute, str](
+UNREAD_CACHE_ROUTES: Final = MappingProxyType[LaunchRoute, str](
     {
-        "vertex_ai": "Vertex AI wrote no prompt cache for these breakpoints on Claude 5.6 on chat or /v1/messages, while "
-        "Azure AI and Bedrock read the same conversation back on turn 4 (2026-12-30, cause not yet known)"
+        "vertex_ai": "Vertex AI wrote the prompt cache on every request of Claude 5.6 on chat and /v1/messages but read "
+        "none of it back on turn 4 on some runs, while Azure AI and Bedrock read the same conversation back every time "
+        "(2026-12-30, cause not yet known)"
     }
 )
 
 CACHING_CHAT_CLIENT: Final = ChatClient(cache_control=True)
 CACHING_MESSAGES_CLIENT: Final = MessagesClient(cache_control=True)
+
+
+def _wrote_the_cache(transcript: Transcript) -> bool:
+    return any(reply.cache_write_tokens for replies in transcript.turns for reply in replies)
 
 
 def _read_the_cache(transcript: Transcript) -> str | None:
@@ -72,8 +77,8 @@ def _holds_cached_conversation(
     if LAUNCH_MODELS.family(model) != "anthropic":
         return
     missing: Final = _read_the_cache(transcript)
-    if missing is not None and provider_route in UNCACHED_ROUTES:
-        pytest.xfail(f"{UNCACHED_ROUTES[provider_route]}: {missing}")
+    if missing is not None and provider_route in UNREAD_CACHE_ROUTES and _wrote_the_cache(transcript):
+        pytest.xfail(f"{UNREAD_CACHE_ROUTES[provider_route]}: {missing}")
     assert missing is None, f"{missing}, so the breakpoints never reached Anthropic's cache"
 
 
