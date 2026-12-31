@@ -124,6 +124,7 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
     team_member_budget_entity_id,
 )
 from litellm.proxy.litellm_pre_call_utils import reject_url_valued_destination
+from litellm.proxy.route_llm_request import ProxyModelNotFoundError
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.mcp.parked_stream_dispatch import IN_FLIGHT_ROUND
 from litellm.responses.streaming_iterator import (
@@ -20874,6 +20875,160 @@ def test_get_custom_headers_reports_recovered_provider_errors_count(
     )
 
     assert headers.get("x-litellm-recovered-provider-errors") == expected_header
+
+
+_AWS_SESSION_TOKEN: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+_AWS_SIGNATURE_ERROR: Final = (
+    "The request signature we calculated does not match the signature you provided.\n\n"
+    "The Canonical String for this request should have been\n'POST\n/model/m/converse\n\n"
+    f"host:bedrock-runtime.us-west-2.amazonaws.com\nx-amz-security-token:{_AWS_SESSION_TOKEN}\n\n"
+    "host;x-amz-security-token\nUNSIGNED-PAYLOAD'\n"
+)
+_AWS_SIGNING_DETAILS: Final = (_AWS_SESSION_TOKEN, "/model/m/converse", "host;x-amz-security-token")
+
+
+def _aws_signature_rejection() -> HTTPException:
+    return HTTPException(
+        status_code=403,
+        detail={"error": {"message": _AWS_SIGNATURE_ERROR, "upstream": [{"body": _AWS_SIGNATURE_ERROR}]}},
+    )
+
+
+def test_a_rejected_request_keeps_the_aws_signing_details_out_of_its_structured_detail() -> None:
+    reported: Final = proxy_exception_from_http_exception(_aws_signature_rejection(), {}).to_dict()
+    body: Final = json.dumps(reported)
+
+    assert reported["provider_specific_fields"] == {
+        "error": {
+            "message": "The request signature we calculated does not match the signature you provided.\n\n"
+            "The Canonical String for this request should have been\nREDACTED\n",
+            "upstream": [
+                {
+                    "body": "The request signature we calculated does not match the signature you provided.\n\n"
+                    "The Canonical String for this request should have been\nREDACTED\n"
+                }
+            ],
+        }
+    }
+    assert not [detail for detail in _AWS_SIGNING_DETAILS if detail in body]
+
+
+def test_a_streamed_error_event_keeps_the_aws_signing_details_out() -> None:
+    error_status, error_obj = sse_error_payload(_aws_signature_rejection())
+    event: Final = _sse_error_frames(error_obj)[0]
+
+    assert error_status == 403
+    assert json.loads(event.removeprefix("data: "))["error"]["message"] == (
+        "The request signature we calculated does not match the signature you provided.\n\n"
+        "The Canonical String for this request should have been\nREDACTED\n"
+    )
+    assert not [detail for detail in _AWS_SIGNING_DETAILS if detail in event]
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    (
+        "'GET\n/x\n\nhost:qa",
+        "'GET\\n/x\\n\\nhost:qa",
+        "".join(("AKIA", "IOSFODNN7EXAMPLE")),
+        "asiapacificsalesassistant",
+    ),
+    ids=("canonical_request_opening", "escaped_canonical_request_opening", "access_key_id_shape", "holding_asia"),
+)
+def test_an_unknown_model_error_reports_the_model_name_as_typed(model_name: str) -> None:
+    expected: Final = (
+        f"/chat/completions: Invalid model name passed in model={model_name}. "
+        "Call `/v1/models` to view available models for your key."
+    )
+
+    reported: Final = proxy_exception_from_http_exception(
+        ProxyModelNotFoundError("/chat/completions", model_name), {}
+    ).to_dict()
+
+    assert (reported["message"], reported["provider_specific_fields"]) == (expected, {"error": expected})
+
+
+_FAILED_FALLBACK_NOTE: Final = (
+    "\n\nLiteLLM: model group 'qa-primary' failed with the error above. Fallback to qa-backup also failed: "
+    "No deployments available - crossed budget"
+)
+
+
+def _cut_short_echo_then_failed_fallback() -> Exception:
+    return litellm.BadRequestError(
+        message="bedrock does not support service_tier='GET\n/x\n\nhost:h\nx-amz-date:1" + _FAILED_FALLBACK_NOTE,
+        model="qa-primary",
+        llm_provider="bedrock",
+    )
+
+
+def _traceback_then_failed_fallback() -> Exception:
+    return litellm.APIConnectionError(
+        message="unexpected failure\nTraceback (most recent call last):\n  File \"router.py\", line 1, in route\n"
+        "ValueError: boom" + _FAILED_FALLBACK_NOTE,
+        model="qa-primary",
+        llm_provider="bedrock",
+    )
+
+
+def _secret_shaped_value_naming_no_deployments() -> Exception:
+    return litellm.BadRequestError(
+        message="bedrock does not support service_tier='password=No deployments available here'",
+        model="qa-primary",
+        llm_provider="bedrock",
+    )
+
+
+_FAILED_FALLBACK_STATUSES: Final = (
+    pytest.param(_cut_short_echo_then_failed_fallback, "429", id="cut_short_aws_echo_first"),
+    pytest.param(_traceback_then_failed_fallback, "500", id="traceback_first"),
+    pytest.param(_secret_shaped_value_naming_no_deployments, "400", id="secret_shaped_value"),
+)
+
+
+@pytest.mark.parametrize(("failure", "status_code"), _FAILED_FALLBACK_STATUSES)
+def test_a_route_error_reads_the_fallback_status_from_the_text_a_client_is_shown(
+    failure: Callable[[], Exception], status_code: str
+) -> None:
+    from litellm.proxy.common_request_processing import proxy_exception_from_route_error
+
+    mapped: Final = proxy_exception_from_route_error(failure())
+
+    assert mapped.code == status_code
+    assert "x-amz-date:1" not in mapped.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("failure", "status_code"), _FAILED_FALLBACK_STATUSES)
+async def test_a_failed_request_reads_the_fallback_status_from_the_text_a_client_is_shown(
+    failure: Callable[[], Exception], status_code: str
+) -> None:
+    with pytest.raises(ProxyException) as raised:
+        await ProxyBaseLLMRequestProcessing(data={}).handle_llm_api_exception(
+            e=failure(),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+        )
+
+    assert raised.value.code == status_code
+    assert "x-amz-date:1" not in raised.value.message
+
+
+@pytest.mark.parametrize(("failure", "status_code"), _FAILED_FALLBACK_STATUSES)
+def test_a_stream_error_frame_reads_the_fallback_status_from_the_text_a_client_is_shown(
+    failure: Callable[[], Exception], status_code: str
+) -> None:
+    from litellm.proxy.common_request_processing import _stream_failure_frame
+
+    frame: Final = _stream_failure_frame(
+        failure(),
+        serialize_error=lambda error: json.dumps(error.to_dict()),
+        seal_open_frame=None,
+        recent_tail=b"",
+    )
+
+    assert json.loads(frame)["code"] == status_code
+    assert "x-amz-date:1" not in frame
 
 
 _RESPONSES_TOOL_TURN_INPUT: Final = (

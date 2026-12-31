@@ -1232,15 +1232,15 @@ class ToolPermissionGuardrail(CustomGuardrail):
             if not values:
                 return (
                     False,
-                    f"Missing value for path '{path}' required by rule '{rule.id}'",
+                    f"Missing value for path '{path}' required by rule '{rule.id}'"
+                    f" for tool '{tool_name or 'unknown_tool'}'",
                 )
-            for raw_value in values:
-                if not compiled_pattern.fullmatch(str(raw_value)):
-                    return (
-                        False,
-                        f"Value '{raw_value}' for path '{path}' does not match allowed pattern"
-                        f" '{compiled_pattern.pattern}' for tool '{tool_name or 'unknown_tool'}'",
-                    )
+            if not all(compiled_pattern.fullmatch(str(value)) for value in values):
+                return (
+                    False,
+                    f"Value for path '{path}' does not match the allowed pattern of rule '{rule.id}'"
+                    f" for tool '{tool_name or 'unknown_tool'}'",
+                )
 
         return True, None
 
@@ -1254,7 +1254,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
 
         tool_identifier: Final = tool_name or tool_type or "unknown_tool"
 
-        last_pattern_failure_msg: str | None = None
+        last_allow_rule_failure: str | None = None
 
         for rule in self.rules:
             matches, should_check_params = self._rule_matches_tool(
@@ -1288,7 +1288,8 @@ class ToolPermissionGuardrail(CustomGuardrail):
                     tool_name=tool_name,
                 )
                 if not patterns_match:
-                    last_pattern_failure_msg = failure_message
+                    if rule.decision == "allow":
+                        last_allow_rule_failure = failure_message
                     continue
 
             is_allowed = rule.decision == "allow"
@@ -1301,8 +1302,8 @@ class ToolPermissionGuardrail(CustomGuardrail):
 
         is_allowed = self.default_action == "allow"
         default_message = (
-            last_pattern_failure_msg
-            if (last_pattern_failure_msg and not is_allowed)
+            last_allow_rule_failure
+            if (last_allow_rule_failure and not is_allowed)
             else f"Tool '{tool_identifier}' {'allowed' if is_allowed else 'denied'} by default action"
         )
         message = self.render_violation_message(

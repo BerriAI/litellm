@@ -902,6 +902,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     sanitize_for_log,
     should_auto_drop_params_for_agentic_cli,
     strip_queued_request_callback_credentials,
+    with_masked_user_config,
 )
 from litellm.proxy.logging_endpoints.callback_logs_endpoints import (
     rust_control_plane_router,
@@ -18122,6 +18123,17 @@ async def _first_caller_allowed_deployment(
     return next((d for d in team_usable if d in tag_allowed), None)
 
 
+async def caller_tags_allow_deployment(model: str, deployment: Mapping[str, object], caller: UserAPIKeyAuth) -> bool:
+    settings: Final = await _caller_router_settings(caller)
+    select_request: Final = {
+        "model": model,
+        **_router_settings_kwargs(settings),
+        **_caller_routing_kwargs(caller, MappingProxyType({})),
+    }
+    group: Final = tuple(member for member in _routable_deployments(model, select_request) if member != deployment)
+    return await _first_caller_allowed_deployment(model, select_request, (deployment, *group)) == deployment
+
+
 async def _caller_served_count_model(model: str, caller: UserAPIKeyAuth | None, settings: Mapping[str, object]) -> str:
     if caller is None:
         return model
@@ -22092,7 +22104,7 @@ async def async_queue_request(
             "url": str(request.url),
             "method": request.method,
             "headers": safe_get_request_headers(request).copy(),
-            "body": copy.copy(data),  # use copy instead of deepcopy
+            "body": with_masked_user_config(data),
             "caller_credential_fields": caller_credential_fields(data),
         }
 
