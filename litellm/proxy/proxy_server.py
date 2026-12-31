@@ -18721,7 +18721,11 @@ async def _count_request_tokens(
             estimates_on_any_failure=provider_counter.estimates_on_any_failure,
             falls_back_to_estimate=_count_model_counter(settings) is None
             and is_bedrock_mantle_deployment(count_litellm_params),
-            sends_user_profile_id=bool(counted_user_profile_id),
+            sends_user_profile_id=bool(counted_user_profile_id)
+            and (
+                not isinstance(provider_counter, BedrockTokenCounter)
+                or is_bedrock_mantle_deployment(count_litellm_params)
+            ),
         )
     )
     if isinstance(ladder, TokenCountResponse):

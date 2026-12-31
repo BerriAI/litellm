@@ -14218,6 +14218,30 @@ async def test_a_bedrock_mantle_claude_count_answers_the_400_mantle_gives_the_us
 
 @pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
 @pytest.mark.asyncio
+async def test_a_bedrock_runtime_count_that_sends_no_profile_id_keeps_its_framed_estimate_on_a_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, sent = await _count_on_one_bedrock_deployment(
+        monkeypatch,
+        {
+            **_AWS_TEST_CREDENTIALS,
+            "model": "bedrock/us.anthropic.claude-opus-5-5",
+            "aws_region_name": "us-east-1",
+            "extra_headers": {ANTHROPIC_USER_PROFILE_ID_HEADER: "uprof_malformed"},
+        },
+        {"messages": [_PARIS_WEATHER_TURN]},
+        {"message": "The provided model identifier is invalid."},
+        model_info={"token_count_framing": 7},
+        peer_status=400,
+    )
+
+    assert [json.loads(request.content).get("user_profile_id") for request in sent] == [None] * len(sent)
+    assert isinstance(response, dict)
+    assert response["litellm_count_source"] == "local_estimate"
+
+
+@pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("timeout_params", "expected_read_timeout"),
     [({}, 30.0), ({"timeout": 5}, 5.0)],
