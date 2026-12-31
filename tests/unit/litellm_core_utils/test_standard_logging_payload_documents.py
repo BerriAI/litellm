@@ -144,5 +144,8 @@ def test_the_builder_logs_the_document_the_rust_payload_is_pinned_to(
     fixture: str, build: Callable[[], StandardLoggingPayload | None]
 ) -> None:
     path: Final = FIXTURES / fixture
-    rendered: Final = json.dumps(build(), indent=2, sort_keys=True) + "\n"
+    payload: Final = build()
+    assert payload is not None
+    masked: Final = {key: "<version>" if key == "litellm_version" else value for key, value in payload.items()}
+    rendered: Final = json.dumps(masked, indent=2, sort_keys=True) + "\n"
     assert rendered == path.read_text(), f"regenerate {path} from {build.__name__}()"

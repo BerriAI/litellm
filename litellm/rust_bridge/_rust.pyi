@@ -2065,6 +2065,7 @@ class RustAuth:
     def agent_failure(self, failure: _AgentFailure | None = None) -> None: ...
     def registered_agent(self, agent: _RegisteredAgent | None = None) -> None: ...
 
+__version__: Final[str]
 JWT_ID_JAG_TYP: Final[str]
 BOUND_DEFAULT_MAX_OUTPUT_TOKENS: Final[int]
 
