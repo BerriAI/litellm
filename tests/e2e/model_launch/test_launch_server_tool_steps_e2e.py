@@ -105,10 +105,13 @@ CLAUDE_CODE_INTERPRETER_BUG: Final = KnownBug(
     says="Unsupported tool type: code_interpreter",
 )
 MCP_RESPONSES_BUG: Final = KnownBug(
-    reason="/v1/responses drops Claude's MCP connector call and its result, so no mcp_call item comes back (open fix #55244)",
+    reason=(
+        "/v1/responses drops Claude's MCP connector call and its result, so no mcp_call item comes back, or Claude "
+        "answers 400 for the thinking block written after the call (open fix #55244)"
+    ),
     error=ShapeNotProduced,
     says="'mcp_call']",
-)
+).also_seen_as(openai.BadRequestError, "bound to a different conversation")
 
 
 def _turns(

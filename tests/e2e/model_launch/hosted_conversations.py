@@ -90,15 +90,27 @@ class KnownBugHit(Exception):
 class KnownBug:
     """An open LiteLLM bug that breaks a leg. On a leg it breaks every run, the leg is a strict xfail that expects only
     this error. On a leg it breaks on some runs only, because the model writes the triggering shape only sometimes,
-    the leg is skipped, since a strict xfail there would fail on every run the model avoided it."""
+    the leg is skipped, since a strict xfail there would fail on every run the model avoided it. A bug that shows up as
+    more than one error lists each other one with `also_seen_as`."""
 
     reason: str
     error: type[Exception]
     says: str
     every_run: bool = True
+    other_signs: tuple[tuple[type[Exception], str], ...] = ()
 
     def on_some_runs(self) -> KnownBug:
         return dataclasses.replace(self, every_run=False)
+
+    def also_seen_as(self, error: type[Exception], says: str) -> KnownBug:
+        return dataclasses.replace(self, other_signs=(*self.other_signs, (error, says)))
+
+    def errors(self) -> tuple[type[Exception], ...]:
+        return (self.error, *(error for error, _ in self.other_signs))
+
+    def matches(self, error: Exception) -> bool:
+        signs: Final = ((self.error, self.says), *self.other_signs)
+        return any(isinstance(error, kind) and says in str(error) for kind, says in signs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,8 +234,8 @@ def _expecting(bug: KnownBug | None, hold: Callable[[], Recall]) -> Recall:
         return hold()
     try:
         return hold()
-    except bug.error as error:
-        if bug.says not in str(error):
+    except bug.errors() as error:
+        if not bug.matches(error):
             raise
         raise KnownBugHit(f"{bug.reason}: {error}") from error
 

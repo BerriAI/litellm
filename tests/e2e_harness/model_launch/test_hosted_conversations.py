@@ -128,6 +128,14 @@ def test_a_known_bug_seen_as_a_missing_shape_is_still_tried_every_time_first() -
     assert held() == MODEL_CHOICE_ATTEMPTS
 
 
+def test_a_known_bug_seen_as_its_other_error_still_raises_known_bug_hit() -> None:
+    bug: Final = SHAPE_BUG.also_seen_as(ProviderRejected, "bound to a different conversation")
+    hold, held = _conversations(ProviderRejected("400 thinking block bound to a different conversation"))
+    with pytest.raises(KnownBugHit, match="drops the compaction item"):
+        assert_case_holds(hold, bug)
+    assert held() == 1
+
+
 def test_another_error_of_the_known_bugs_type_fails_the_leg_instead_of_matching_its_xfail() -> None:
     hold, _ = _conversations(ConversationStalled("the proxy answered 500"))
     with pytest.raises(ConversationStalled, match="answered 500"):
