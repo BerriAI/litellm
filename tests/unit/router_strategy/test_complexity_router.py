@@ -10657,12 +10657,29 @@ class TestRedactedLoggingDropsPromptText:
         assert decision["routed_model"] == "gpt-4o"
 
     @pytest.mark.asyncio
-    async def test_a_request_that_keeps_its_messages_keeps_the_quoted_prompt_text(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        ("off_proxy_wide", "request_kwargs"),
+        [
+            pytest.param(True, {"turn_off_message_logging": False}, id="request_over_proxy_wide"),
+            pytest.param(True, {"turn_off_message_logging": "False"}, id="key_or_team_over_proxy_wide"),
+            pytest.param(
+                False,
+                {
+                    "turn_off_message_logging": "False",
+                    "metadata": {"headers": {"x-litellm-enable-message-redaction": True}},
+                },
+                id="key_or_team_over_redaction_header",
+            ),
+        ],
+    )
+    async def test_turning_message_logging_back_on_does_not_bring_back_the_quoted_prompt_text(
+        self, monkeypatch: pytest.MonkeyPatch, off_proxy_wide: bool, request_kwargs: dict[str, object]
     ) -> None:
-        monkeypatch.setattr(litellm, "turn_off_message_logging", True)
-        decision = await self._decision({"turn_off_message_logging": False})
-        assert decision["matched_keyword"] == "deploy to k8s"
+        monkeypatch.setattr(litellm, "turn_off_message_logging", off_proxy_wide)
+        decision = await self._decision(request_kwargs)
+        for field in ("signals", "matched_keyword", "escalation_keyword"):
+            assert field not in decision, f"{field} quotes the prompt and must be dropped"
+        assert decision["cause"] == "literal_keyword_match"
 
     @pytest.mark.asyncio
     async def test_a_no_log_request_that_redact_mode_logs_drops_quoted_prompt_text(

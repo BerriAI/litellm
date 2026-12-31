@@ -801,11 +801,11 @@ def _redact_prompt_text_if_needed(
     )
     from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call, should_redact_message_logging
 
-    if not is_redacted_no_log_call(request_kwargs) and not should_redact_message_logging(
-        {
-            "litellm_params": request_kwargs,
-            "standard_callback_dynamic_params": initialize_standard_callback_dynamic_params(dict(request_kwargs)),
-        }
+    if not is_redacted_no_log_call(request_kwargs) and not any(
+        should_redact_message_logging(
+            {"litellm_params": request_kwargs, "standard_callback_dynamic_params": own_settings}
+        )
+        for own_settings in (None, initialize_standard_callback_dynamic_params(dict(request_kwargs)))
     ):
         return routing_decision
     kept: Final = without(routing_decision, *PROMPT_QUOTING_ROUTING_DECISION_FIELDS)
