@@ -2526,7 +2526,7 @@ def test_azure_ai_moves_no_user_turn_for_a_tool_result_text_file():
     assert [message["role"] for message in request["messages"]] == ["user", "assistant", "tool"]
 
 
-def test_azure_ai_reference_only_tool_result_is_sent_as_empty_text():
+def test_azure_ai_tool_result_names_the_tools_a_tool_search_loaded():
     messages: Final = [
         {"role": "user", "content": "load the WebFetch tool"},
         {
@@ -2544,12 +2544,16 @@ def test_azure_ai_reference_only_tool_result_is_sent_as_empty_text():
     request: Final = AzureAIStudioConfig().transform_request(
         model="fw-glm-5.2",
         messages=messages,
-        optional_params={},
+        optional_params={"tools": [{"type": "function", "function": {"name": "WebFetch"}}]},
         litellm_params={},
         headers={},
     )
 
-    assert request["messages"][2] == {"role": "tool", "tool_call_id": "call_1", "content": ""}
+    assert request["messages"][2] == {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": "Loaded tool WebFetch.",
+    }
 
 
 @pytest.mark.parametrize(

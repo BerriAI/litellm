@@ -30,7 +30,6 @@ from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response impo
     should_convert_tool_call_to_json_mode,
 )
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
-    drop_tool_reference_parts_from_tool_messages,
     fill_empty_content_on_reasoning_only_assistant_messages,
     get_tool_call_names,
     hoist_images_from_tool_messages,
@@ -39,6 +38,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     strip_litellm_response_only_fields,
     strip_replayed_tool_call_response_only_fields,
     system_messages_first,
+    tool_references_as_text_in_tool_messages,
     with_text_offsets_beside_thinking_blocks,
 )
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
@@ -643,7 +643,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         self, messages: list[AllMessageValues], model: str, is_async: bool = False
     ) -> list[AllMessageValues] | Coroutine[object, object, list[AllMessageValues]]:
         """OpenAI no longer supports image_url as a string, so we need to convert it to a dict"""
-        stripped_messages: Final = drop_tool_reference_parts_from_tool_messages(messages)
+        stripped_messages: Final = tool_references_as_text_in_tool_messages(messages, tools=None)
         filled_messages: Final = fill_empty_content_on_reasoning_only_assistant_messages(stripped_messages)
         hoisted_messages: Final = hoist_images_from_tool_messages(filled_messages)
 
@@ -921,13 +921,16 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         api_base: Final = _litellm_params_str(request_litellm_params, "api_base")
         endpoint_messages: Final = list(_messages_for_endpoint(messages, custom_llm_provider, api_base, model))
         raw_transformed_messages: Final = self._transform_messages(
-            messages=list(
-                self._prompt_cache_breakpoints_as_cache_control(
-                    model,
-                    self._prompt_cache_ordered_messages(endpoint_messages, request_litellm_params),
-                    request_params,
-                    request_litellm_params,
-                )
+            messages=tool_references_as_text_in_tool_messages(
+                list(
+                    self._prompt_cache_breakpoints_as_cache_control(
+                        model,
+                        self._prompt_cache_ordered_messages(endpoint_messages, request_litellm_params),
+                        request_params,
+                        request_litellm_params,
+                    )
+                ),
+                tools=request_params.get("tools"),
             ),
             model=model,
         )
