@@ -22,6 +22,11 @@ from litellm.litellm_core_utils.guardrail_token_map import (
 )
 from litellm.litellm_core_utils.internal_call_metadata import is_background_response
 from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
+from litellm.llms.openai.responses.guardrail_translation.citation_offsets import (
+    Position,
+    completed_positions,
+    positions_at_end,
+)
 from litellm.responses.additional_tools import with_additional_tools_hoisted
 
 
@@ -38,11 +43,32 @@ def rejects_responses_token_map(request: Mapping[str, object]) -> bool:
     return any(executes_or_hides_tool_calls(tool) for tool in offered if tool.get("type") == "namespace")
 
 
+
 def _with_field(item: object, field: str, value: object) -> object:
     if isinstance(item, BaseModel):
         return item.model_copy(update={field: value})
     fields: Final = as_str_mapping(item)
     return {**fields, field: value} if fields is not None else item
+
+
+def _restored_annotation(annotation: object, position: Position) -> object | None:
+    kind: Final = stream_item_field(annotation, "type")
+    if kind == "file_citation":
+        index: Final = stream_item_field(annotation, "index")
+        if isinstance(index, int):
+            target: Final = position(index, right=True)
+            return _with_field(annotation, "index", target) if target is not None else None
+    if kind not in ("url_citation", "container_file_citation"):
+        return annotation
+    start: Final = stream_item_field(annotation, "start_index")
+    end: Final = stream_item_field(annotation, "end_index")
+    if not isinstance(start, int) or not isinstance(end, int):
+        return annotation
+    left: Final = position(start, right=False)
+    right: Final = position(end, right=True)
+    if left is None or right is None:
+        return None
+    return _with_field(_with_field(annotation, "start_index", left), "end_index", right)
 
 
 def _with_children(item: object, field: str, restore: Callable[[object], object]) -> object:
@@ -101,12 +127,21 @@ class _Event:
     def delta(self, text: str) -> None:
         self.value = _with_field(self.value, "delta", text)
 
+    def resolve_annotation(self, position: Position) -> None:
+        annotation: Final = stream_item_field(self.value, "annotation")
+        mapped: Final = _restored_annotation(annotation, position)
+        if mapped is not None:
+            self.value = _with_field(self.value, "annotation", mapped)
+        self.ready = True
+
 
 class _DeltaStream:
     """Retain the last unsettled event so finishing its field preserves the provider's event order and IDs."""
 
-    def __init__(self, token_map: TokenMap, document: Callable[[str], str] | None, *, structured_text: bool) -> None:
-        self.cursor: Final = StreamingTokenText(token_map, as_json=structured_text)
+    def __init__(
+        self, token_map: TokenMap, document: Callable[[str], str] | None, *, structured_text: bool, output_text: bool
+    ) -> None:
+        self.cursor: Final = StreamingTokenText(token_map, as_json=structured_text, track_offsets=output_text)
         self.buffer_document = document is not None and not structured_text
         self.released = 0
         self.document: Final = document
@@ -138,6 +173,7 @@ class _DeltaStream:
         )
         self.last.delta(f"{previous}{suffix}")
         self.last.ready = True
+        self.last = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,10 +204,21 @@ class ResponsesTokenRestorer:
             return lambda text: restored_json_reply(text, self.token_map)
         return None
 
+    def _output_part(self, part: object) -> object:
+        changed: Final = self.restore_string(part, "text", self.document("response.output_text"))
+        if changed is part or not stream_item_items(part, "annotations"):
+            return changed
+        raw: Final = stream_item_field(part, "text")
+        visible: Final = stream_item_field(changed, "text")
+        if not isinstance(raw, str) or not isinstance(visible, str):
+            return changed
+        positions: Final = completed_positions(raw, visible, self.token_map, structured=self.json_output)
+        return _with_children(changed, "annotations", lambda a: _restored_annotation(a, positions) or a)
+
     def _part(self, part: object) -> object:
         match stream_item_field(part, "type"):
             case "output_text":
-                return self.restore_string(part, "text", self.document("response.output_text"))
+                return self._output_part(part)
             case "refusal":
                 return self.restore_string(part, "refusal")
             case "summary_text":
@@ -224,20 +271,111 @@ def restored_client_response(
     return ResponsesTokenRestorer.for_request(token_map, request_data, logging_obj).reply(response)
 
 
+def _indexed(item: object, field: str, index: object) -> object | None:
+    entries: Final = stream_item_items(item, field)
+    return entries[index] if isinstance(index, int) and 0 <= index < len(entries) else None
+
+
+def _cited_part(event: object, event_type: object, key: _ChannelKey) -> object | None:
+    if event_type == "response.content_part.done":
+        return stream_item_field(event, "part") if _channel(event, key.kind) == key else None
+    if event_type == "response.output_item.done" and stream_item_field(event, "output_index") == key.output:
+        return _indexed(stream_item_field(event, "item"), "content", key.part)
+    if event_type in ("response.completed", "response.incomplete", "response.failed"):
+        item: Final = _indexed(stream_item_field(event, "response"), "output", key.output)
+        return _indexed(item, "content", key.part)
+    return None
+
+
 class _OrderedEvents:
     def __init__(self, restorer: ResponsesTokenRestorer) -> None:
         self.restorer: Final = restorer
         self.pending: Final = deque[_Event]()
         self.channels: Final = dict[_ChannelKey, _DeltaStream]()
+        self.annotations: Final = dict[_ChannelKey, list[_Event]]()
+        self.finished_text: Final = dict[_ChannelKey, Position]()
+
+    def _annotation(self, event: object) -> _Event:
+        key: Final = _channel(event, "response.output_text")
+        channel: Final = self.channels.get(key)
+        known: Final = self.finished_text.get(key)
+        position: Final = known or (
+            channel.cursor.position if channel is not None and not channel.buffer_document else None
+        )
+        annotation: Final = stream_item_field(event, "annotation")
+        if stream_item_field(annotation, "type") not in ("url_citation", "container_file_citation", "file_citation"):
+            return _Event(event)
+        mapped: Final = _restored_annotation(annotation, position) if position is not None else None
+        if mapped is not None:
+            return _Event(_with_field(event, "annotation", mapped))
+        holder: Final = _Event(event, ready=False)
+        self.annotations.setdefault(key, []).append(holder)
+        return holder
+
+    def _finish_annotations(self, key: _ChannelKey, position: Position) -> None:
+        self.finished_text[key] = position
+        for holder in self.annotations.pop(key, []):
+            holder.resolve_annotation(position)
+
+    def _resolve_snapshots(self, event: object, event_type: object) -> None:
+        def resolve(key: _ChannelKey) -> None:
+            part: Final = _cited_part(event, event_type, key)
+            raw: Final = stream_item_field(part, "text")
+            if not isinstance(raw, str):
+                return
+            changed: Final = self.restorer.restore_string(part, "text", self.restorer.document("response.output_text"))
+            visible: Final = stream_item_field(changed, "text")
+            if isinstance(visible, str):
+                self._finish_annotations(
+                    key, positions_at_end(raw, visible, self.restorer.token_map, structured=self.restorer.json_output)
+                )
+
+        for key in tuple(self.annotations):
+            resolve(key)
+
+    def _text_done(self, event: object, changed: object, ended: _DeltaStream | None) -> None:
+        raw: Final = stream_item_field(event, "text")
+        visible: Final = stream_item_field(changed, "text")
+        if not isinstance(raw, str) or not isinstance(visible, str):
+            return
+        key: Final = _channel(event, "response.output_text")
+        if (
+            ended is not None
+            and not ended.buffer_document
+            and ended.cursor.position(len(raw), right=True) == len(visible)
+        ):
+            self._finish_annotations(key, ended.cursor.position)
+        else:
+            self._finish_annotations(
+                key, positions_at_end(raw, visible, self.restorer.token_map, structured=self.restorer.json_output)
+            )
+
+    def _close_channel(self, key: _ChannelKey, channel: _DeltaStream) -> None:
+        channel.finish()
+        if key.kind != "response.output_text":
+            return
+        if channel.buffer_document and channel.document is not None:
+            if key not in self.annotations:
+                return
+            raw: Final = channel.parts.getvalue()
+            position: Final = positions_at_end(raw, channel.document(raw), self.restorer.token_map, structured=True)
+            self._finish_annotations(key, position)
+        else:
+            self._finish_annotations(key, channel.cursor.position)
 
     def _release(self) -> Iterator[object]:
         while self.pending and self.pending[0].ready:
             yield self.pending.popleft().value
 
     def finish(self) -> Iterator[object]:
-        for channel in self.channels.values():
-            channel.finish()
+        for key, channel in self.channels.items():
+            self._close_channel(key, channel)
         self.channels.clear()
+        for waiting in self.annotations.values():
+            for holder in waiting:
+                holder.ready = True
+        self.annotations.clear()
+        self.finished_text.clear()
         return self._release()
 
     def _finish_item(self, event: object, event_type: object) -> None:
@@ -245,15 +383,18 @@ class _OrderedEvents:
         part: Final = stream_item_field(
             event, "summary_index" if event_type == "response.reasoning_summary_part.done" else "content_index"
         )
-        ending: Final = tuple(
-            key
-            for key in self.channels
-            if key.output == output and (event_type == "response.output_item.done" or key.part == part)
-        )
-        for key in ending:
-            self.channels.pop(key).finish()
+
+        def ends(key: _ChannelKey) -> bool:
+            return key.output == output and (event_type == "response.output_item.done" or key.part == part)
+
+        for key in tuple(filter(ends, self.channels)):
+            self._close_channel(key, self.channels.pop(key))
+        for key in tuple(filter(ends, self.finished_text)):
+            del self.finished_text[key]
 
     def _stage(self, event: object, event_type: object) -> _Event:
+        if event_type == "response.output_text.annotation.added":
+            return self._annotation(event)
         kind, _, phase = event_type.rpartition(".") if isinstance(event_type, str) else ("", "", "")
         field: Final = _DELTA_FIELDS.get(kind)
         if field is not None and phase == "delta" and isinstance(delta := stream_item_field(event, "delta"), str):
@@ -263,13 +404,17 @@ class _OrderedEvents:
                     self.restorer.token_map,
                     self.restorer.document(kind),
                     structured_text=kind == "response.output_text" and self.restorer.json_output,
+                    output_text=kind == "response.output_text",
                 )
             return self.channels[key].append(event, delta)
         if field is not None and phase == "done":
             ended: Final = self.channels.pop(_channel(event, kind), None)
             if ended is not None:
                 ended.finish()
-            return _Event(self.restorer.restore_string(event, field, self.restorer.document(kind)))
+            changed: Final = self.restorer.restore_string(event, field, self.restorer.document(kind))
+            if kind == "response.output_text":
+                self._text_done(event, changed, ended)
+            return _Event(changed)
         if event_type in (
             "response.output_item.done",
             "response.content_part.done",
@@ -280,6 +425,8 @@ class _OrderedEvents:
 
     def accept(self, event: object) -> Iterator[object]:
         event_type: Final = stream_item_field(event, "type")
+        if self.annotations and event_type in (*_SNAPSHOTS, *_ITEM_EVENTS, *_PART_EVENTS):
+            self._resolve_snapshots(event, event_type)
         self.pending.append(self._stage(event, event_type))
         if event_type in ("response.completed", "response.failed", "response.incomplete", "error"):
             return self.finish()

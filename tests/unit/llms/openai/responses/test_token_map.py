@@ -174,3 +174,91 @@ async def test_stream_snapshots_restore_the_same_visible_fields_as_the_complete_
         == _RESTORER.reply(response)
         == {"output": [{**reasoning, "summary": [summary]}, expected_call, opaque]}
     )
+
+
+@pytest.mark.asyncio
+async def test_citations_still_select_the_same_words_in_the_reply_and_event_stream() -> None:
+    raw: Final = f"📎 {_TOKEN} Report"
+    visible: Final = f"📎 {_VALUE} Report"
+    start: Final = raw.index("Report")
+    url: Final = {"type": "url_citation", "start_index": start, "end_index": len(raw), "url": "https://example.org"}
+    file: Final = {"type": "file_citation", "index": start, "file_id": "report"}
+    path: Final = {"type": "file_path", "index": 2, "file_id": "report"}
+    part: Final = {"type": "output_text", "text": raw, "annotations": [url, file, path]}
+    msg: Final = {"type": "message", "content": [part]}
+    corrected: Final = {**url, "start_index": visible.index("Report"), "end_index": len(visible)}
+    expected: Final = {
+        **part,
+        "text": visible,
+        "annotations": [corrected, {**file, "index": visible.index("Report")}, path],
+    }
+    assert _RESTORER.reply({"output": [msg]}) == {"output": [{**msg, "content": [expected]}]}
+    location: Final = {"item_id": "item_0", "content_index": 0, "output_index": 0}
+    added: Final = {
+        "type": "response.output_text.annotation.added",
+        **location,
+        "annotation_index": 0,
+        "annotation": url,
+    }
+    done: Final = {"type": "response.output_text.done", **location, "text": raw}
+    part_done: Final = {"type": "response.content_part.done", **location, "part": part}
+    inputs: Final = (_delta("output_text", raw[:4], 0), _delta("output_text", raw[4:], 0), done, added, part_done)
+    result: Final = tuple([event async for event in _RESTORER.stream(_events(inputs))])
+    assert result[-2:] == ({**added, "annotation": corrected}, {**part_done, "part": expected})
+
+
+@pytest.mark.asyncio
+async def test_annotation_after_a_split_alias_is_released_without_waiting_for_the_next_chunk() -> None:
+    key: Final = {"item_id": "item_0", "output_index": 0, "content_index": 0}
+    citation: Final = {"type": "file_citation", "index": len(_TOKEN), "file_id": "test"}
+    added: Final = {
+        "type": "response.output_text.annotation.added",
+        **key,
+        "annotation_index": 0,
+        "annotation": citation,
+    }
+
+    async def source() -> AsyncIterator[object]:
+        yield _delta("output_text", _TOKEN[:2], 0)
+        yield _delta("output_text", _TOKEN[2:], 0)
+        yield added
+        pytest.fail("The stream waited after a settled citation")
+
+    served: Final = _RESTORER.stream(source())
+    _ = await anext(served)
+    _ = await anext(served)
+    assert await anext(served) == {**added, "annotation": {**citation, "index": len(_VALUE)}}
+    await served.aclose()
+
+
+@pytest.mark.asyncio
+async def test_early_citation_is_resolved_from_its_own_authoritative_part() -> None:
+    raw: Final = f"X {_TOKEN} Y"
+    visible: Final = f"X {_VALUE} Y"
+    key: Final = {"item_id": "item_0", "output_index": 0, "content_index": 0}
+    citation: Final = {"type": "url_citation", "start_index": 2, "end_index": 2 + len(_TOKEN)}
+    added: Final = {
+        "type": "response.output_text.annotation.added",
+        **key,
+        "annotation_index": 0,
+        "annotation": citation,
+    }
+    done: Final = {"type": "response.content_part.done", **key, "part": {"type": "output_text", "text": raw}}
+    result: Final = tuple([event async for event in _RESTORER.stream(_events((added, done)))])
+    assert result == (
+        {**added, "annotation": {**citation, "end_index": 2 + len(_VALUE)}},
+        {**done, "part": {"type": "output_text", "text": visible}},
+    )
+
+
+def test_citation_in_structured_output_tracks_escaping_inside_an_embedded_json_string() -> None:
+    raw: Final = json.dumps({"body": json.dumps({"contact": _TOKEN}), "source": "Report"})
+    restored: Final = json.dumps({"body": json.dumps({"contact": _VALUE}), "source": "Report"})
+    start: Final = raw.index("Report")
+    annotation: Final = {"type": "container_file_citation", "start_index": start, "end_index": start + len("Report")}
+    part: Final = {"type": "output_text", "text": raw, "annotations": [annotation]}
+    client: Final = ResponsesTokenRestorer(_RESTORER.token_map, True)
+    expected: Final = {**annotation, "start_index": restored.index("Report"), "end_index": restored.index("Report") + 6}
+    assert client.reply({"output": [{"type": "message", "content": [part]}]}) == {
+        "output": [{"type": "message", "content": [{**part, "text": restored, "annotations": [expected]}]}]
+    }
