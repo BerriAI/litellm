@@ -7,7 +7,7 @@ from litellm.cost.shared.constants import (
     A2A_CALL_TYPES,
     AREALTIME_CALL_TYPE,
     IMAGE_CALL_TYPES,
-    MCP_CALL_TYPE,
+    MCP_CALL_TYPES,
     RERANK_CALL_TYPES,
     SEARCH_CALL_TYPES,
     SPEECH_CALL_TYPES,
@@ -94,7 +94,7 @@ _TOKEN: Final = TokenRoute()
 def cost_route(call_type: str) -> CostRoute:
     if call_type in A2A_CALL_TYPES:
         return _A2A
-    if call_type == MCP_CALL_TYPE:
+    if call_type in MCP_CALL_TYPES:
         return _MCP
     if call_type in SEARCH_CALL_TYPES:
         return _SEARCH
