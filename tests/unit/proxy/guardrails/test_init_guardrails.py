@@ -658,8 +658,8 @@ def test_init_guardrails_v2_joins_failures_whose_errors_end_with_a_period_into_r
 def test_init_guardrails_v2_logs_a_skipped_guardrail_before_a_later_guardrail_stops_startup(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    monkeypatch.delenv("APORIO_API_KEY", raising=False)
-    monkeypatch.delenv("APORIO_API_BASE", raising=False)
+    for name in ("APORIA_API_KEY", "APORIA_API_BASE", "APORIO_API_KEY", "APORIO_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
     guardrails: Final = (
         {"guardrail_name": "unknown-kind", "litellm_params": {"guardrail": "not-a-guardrail", "mode": "pre_call"}},
         {
@@ -723,8 +723,8 @@ def test_init_guardrails_v2_loads_a_blank_stream_scope_with_the_default_scope_wh
 def test_init_guardrails_v2_names_a_guardrail_whose_setup_raises_any_error_only_when_failing_on_invalid_guardrails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("APORIO_API_KEY", raising=False)
-    monkeypatch.delenv("APORIO_API_BASE", raising=False)
+    for name in ("APORIA_API_KEY", "APORIA_API_BASE", "APORIO_API_KEY", "APORIO_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
     aporia: Final = {
         "guardrail_name": "aporia-check",
         "litellm_params": {"guardrail": SupportedGuardrailIntegrations.APORIA.value, "mode": "pre_call"},

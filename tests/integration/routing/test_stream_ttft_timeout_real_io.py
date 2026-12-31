@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import importlib
 import itertools
 import json
 import queue
@@ -39,6 +40,15 @@ from integration._support.tls import write_self_signed_cert
 from litellm.types.utils import ModelResponseStream, TextCompletionResponse
 from tests.test_litellm_rust.support.recording_server import ResponseSpec, recording_service
 from tests.unit.test_router.core.streaming_helpers import request_logging
+
+
+@pytest.fixture
+def _logging_modules_are_imported_before_the_first_output_deadline_starts() -> None:
+    for module in (
+        "litellm.litellm_core_utils.custom_logger_registry",
+        "litellm.integrations.shadow_eval_logger",
+    ):
+        _ = importlib.import_module(module)
 
 
 class _AttemptLog(CustomLogger):
@@ -227,6 +237,7 @@ def test_a_sync_chat_stream_held_by_pings_past_its_first_output_deadline_is_serv
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("_logging_modules_are_imported_before_the_first_output_deadline_starts")
 async def test_a_text_completion_stream_held_by_pings_past_its_first_output_deadline_is_served_by_the_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -263,6 +274,53 @@ async def test_a_text_completion_stream_held_by_pings_past_its_first_output_dead
         f"the primary's first output comes 3s after its 1s stream_ttft_timeout, got {text!r} from {models}"
     )
     assert attempt_log.failures == (("ttft-primary", "Timeout"),)
+
+
+@pytest.mark.parametrize("status", (401, 404))
+@pytest.mark.asyncio
+async def test_a_text_completion_stream_refused_by_its_provider_does_not_cool_down_a_deployment_with_a_first_output_deadline(
+    status: int,
+) -> None:
+    refusal: Final = {"error": {"message": f"refused with {status}", "type": "invalid_request_error"}}
+    answer: Final = {
+        "id": "cmpl-1",
+        "object": "text_completion",
+        "model": "ttft-only",
+        "choices": [{"index": 0, "text": "served"}],
+    }
+    with recording_service() as server:
+        server.expected_requests = 2
+        server.enqueue(ResponseSpec(body=refusal, status=status))
+        server.enqueue(ResponseSpec(body=None, events=(("message", answer),), chunked=True))
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "only",
+                    "litellm_params": {
+                        "model": "text-completion-openai/ttft-only",
+                        "api_key": "fake",
+                        "api_base": server.base_url,
+                        "stream_ttft_timeout": 5,
+                    },
+                    "model_info": {"id": "ttft-only"},
+                }
+            ],
+            num_retries=0,
+        )
+        running_before: Final = asyncio.all_tasks()
+        with pytest.raises((litellm.AuthenticationError, litellm.NotFoundError)) as refused:
+            _ = await router.atext_completion(
+                model="only", prompt="hi", max_tokens=10, stream=True, litellm_logging_obj=request_logging("only")
+            )
+        await GLOBAL_LOGGING_WORKER.flush()
+        recording: Final = asyncio.all_tasks() - running_before - {asyncio.current_task()}
+        if recording:
+            _ = await asyncio.wait(recording, timeout=10)
+        stream: Final = await router.atext_completion(model="only", prompt="hi", max_tokens=10, stream=True)
+        text: Final = "".join([chunk.choices[0].text or "" async for chunk in stream])
+    assert (refused.value.status_code, text) == (status, "served"), (
+        f"one {status} before the first chunk must not cool the deployment down, got {refused.value!r} then {text!r}"
+    )
 
 
 def test_a_sync_chat_stream_cut_at_its_first_output_deadline_logs_one_primary_timeout_and_the_fallback_success(

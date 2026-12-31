@@ -162,6 +162,38 @@ async def test_http_response_preserves_body_and_classifies_json(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("arguments,sent", [
+    ({"item_id": 7, "in_stock": True, "max_price": 1}, "/items/7?in_stock=true&max_price=1"),
+    ({"item_id": 7, "in_stock": False, "max_price": 0}, "/items/7?in_stock=false&max_price=0"),
+    ({"item_id": 7, "max_price": 0.0}, "/items/7?max_price=0.0"),
+    ({"item_id": 0}, "/items/0"),
+    ({"item_id": 7}, "/items/7"),
+    ({"item_id": 7, "in_stock": None, "max_price": ""}, "/items/7"),
+    ({"item_id": 7, "in_stock": [], "max_price": {}}, "/items/7"),
+])
+async def test_false_and_zero_arguments_reach_the_upstream(
+    respx_mock: MockRouter, monkeypatch: pytest.MonkeyPatch, arguments: dict[str, object], sent: str,
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    respx_mock.get(url__startswith="https://upstream.example/").respond(200, text="ok")
+    tool: Final = create_tool_function(
+        "/items/{item_id}",
+        "get",
+        {
+            "parameters": [
+                {"name": "item_id", "in": "path", "required": True, "schema": {"type": "integer"}},
+                {"name": "in_stock", "in": "query", "schema": {"type": "boolean"}},
+                {"name": "max_price", "in": "query", "schema": {"type": "number"}},
+            ]
+        },
+        "https://upstream.example",
+    )
+
+    assert await tool(**arguments) == TextResult("ok")
+    assert str(respx_mock.calls.last.request.url) == f"https://upstream.example{sent}"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("auth_type,value,accepted", [
     (MCPAuth.api_key, "Bearer Bearer", False), (MCPAuth.api_key, "ApiKey ApiKey", False),
     (MCPAuth.api_key, "token token", False), (MCPAuth.api_key, "bEaReR   BEARER", False),

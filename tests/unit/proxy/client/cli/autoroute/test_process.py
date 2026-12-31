@@ -1,10 +1,19 @@
+import locale
 import os
 import signal
 import socket
-from typing import Optional
+import sys
+import threading
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Final, Optional
 from unittest.mock import patch
 
+import click
 import pytest
+import requests
+from dotenv import dotenv_values, find_dotenv
+from pydantic import TypeAdapter
 
 from litellm.proxy.client.cli.commands.autoroute import process as process_module
 from litellm.proxy.client.cli.commands.autoroute.process import (
@@ -21,6 +30,43 @@ from litellm.proxy.client.cli.commands.autoroute.process import (
     terminate,
     write_pid_record,
 )
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home: Final = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
+    monkeypatch.delenv("LITELLM_MODE", raising=False)
+    return home
+
+
+def _write_home_dotenv(home: Path, monkeypatch: pytest.MonkeyPatch, settings: Mapping[str, str | Path]) -> None:
+    (home / ".env").write_text("".join(f"{name}={value}\n" for name, value in settings.items()))
+    for name in settings:
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+
+
+def _serve_once_shown(pipe: Path, content: str, shown: threading.Event) -> None:
+    shown.wait(timeout=30)
+    pipe.write_text(content)
+
+
+_ENVIRONMENT: Final = TypeAdapter(dict[str, str])
+_FOLDER: Final = TypeAdapter(Path)
+
+
+def _settings_the_proxy_runs_with(
+    popen_kwargs: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> Mapping[str, str | None]:
+    environment: Final = _ENVIRONMENT.validate_python(popen_kwargs.get("env") or os.environ)
+    monkeypatch.chdir(_FOLDER.validate_python(popen_kwargs["cwd"]))
+    if environment.get("LITELLM_MODE", "DEV") != "DEV":
+        return dict(environment)
+    return {**dotenv_values(find_dotenv(usecwd=True)), **environment}
 
 
 class FakeProcess:
@@ -65,6 +111,411 @@ class TestLaunchProxy:
         args = mock_popen.call_args[0][0]
         assert "--host" in args
         assert args[args.index("--host") + 1] == "127.0.0.1"
+
+    def test_folders_the_proxy_puts_on_its_import_path_stay_inside_lites_folder(self, tmp_path, monkeypatch):
+        start_folder = tmp_path / "home" / "project"
+        start_folder.mkdir(parents=True)
+        monkeypatch.chdir(start_folder)
+        lite_folder = tmp_path / "home" / ".litellm" / "autorouter"
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(lite_folder / "config.yaml", 12345, lite_folder / "proxy.log")
+
+        proxy_folder = mock_popen.call_args.kwargs["cwd"]
+        import_path_folders = (proxy_folder.resolve(), (proxy_folder / ".." / "..").resolve())
+        assert all(folder.is_relative_to(lite_folder.resolve()) for folder in import_path_folders)
+
+    def test_relative_tls_paths_the_caller_exported_still_open_the_callers_files(self, tmp_path, monkeypatch):
+        start_folder = tmp_path / "project"
+        (start_folder / "certs").mkdir(parents=True)
+        (start_folder / "corp-ca.pem").write_text("caller's bundle")
+        monkeypatch.chdir(start_folder)
+        monkeypatch.setenv("SSL_CERT_FILE", "corp-ca.pem")
+        monkeypatch.setenv("REQUESTS_CA_BUNDLE", "./corp-ca.pem")
+        monkeypatch.setenv("SSL_CERT_DIR", "certs")
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(tmp_path / "lite" / "config.yaml", 12345, tmp_path / "lite" / "proxy.log")
+
+        proxy_folder = mock_popen.call_args.kwargs["cwd"]
+        proxy_environment = mock_popen.call_args.kwargs.get("env", os.environ)
+        assert (proxy_folder / proxy_environment["SSL_CERT_FILE"]).read_text() == "caller's bundle"
+        assert (proxy_folder / proxy_environment["REQUESTS_CA_BUNDLE"]).read_text() == "caller's bundle"
+        assert (proxy_folder / proxy_environment["SSL_CERT_DIR"]).samefile(start_folder / "certs")
+
+    def test_relative_paths_in_other_settings_point_into_the_callers_folder_even_before_they_exist(
+        self, tmp_path, monkeypatch
+    ):
+        start_folder = tmp_path / "project"
+        start_folder.mkdir()
+        (start_folder / "service-account.json").write_text("caller's credentials")
+        monkeypatch.chdir(start_folder)
+        monkeypatch.setenv("CUSTOM_TIKTOKEN_CACHE_DIR", "./tiktoken-cache")
+        monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", "service-account.json")
+        monkeypatch.setenv("VERTEX_CREDENTIALS", "service-account.json")
+        monkeypatch.setenv("GCS_PATH_SERVICE_ACCOUNT", "./service-account.json")
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(tmp_path / "lite" / "config.yaml", 12345, tmp_path / "lite" / "proxy.log")
+
+        proxy_folder = mock_popen.call_args.kwargs["cwd"]
+        proxy_environment = mock_popen.call_args.kwargs.get("env", os.environ)
+        cache_folder = proxy_folder / proxy_environment["CUSTOM_TIKTOKEN_CACHE_DIR"]
+        assert os.path.normpath(cache_folder) == os.path.normpath(start_folder / "tiktoken-cache")
+        credentials_file = proxy_folder / proxy_environment["GOOGLE_APPLICATION_CREDENTIALS"]
+        assert credentials_file.read_text() == "caller's credentials"
+        assert (proxy_folder / proxy_environment["VERTEX_CREDENTIALS"]).read_text() == "caller's credentials"
+        assert (proxy_folder / proxy_environment["GCS_PATH_SERVICE_ACCOUNT"]).read_text() == "caller's credentials"
+
+    @pytest.mark.parametrize(
+        "setting",
+        [
+            "AZURE_CLIENT_CERTIFICATE_PATH",
+            "CLOUDSDK_CONFIG",
+            "CLOUDSDK_CONTEXT_AWARE_CERTIFICATE_CONFIG_FILE_PATH",
+            "OCI_KEY_FILE",
+            "AICORE_CONFIG",
+            "AICORE_HOME",
+            "AICORE_CERT_FILE_PATH",
+            "AICORE_KEY_FILE_PATH",
+            "REDIS_GCP_SSL_CA_CERTS",
+            "DATABASE_SSLROOTCERT",
+            "OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE",
+            "OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY",
+            "NETRC",
+            "SSLKEYLOGFILE",
+            "HF_HOME",
+        ],
+    )
+    def test_relative_credential_paths_still_point_into_the_callers_folder(self, tmp_path, monkeypatch, setting):
+        start_folder = tmp_path / "project"
+        start_folder.mkdir()
+        monkeypatch.chdir(start_folder)
+        monkeypatch.setenv(setting, "credentials/key")
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(tmp_path / "lite" / "config.yaml", 12345, tmp_path / "lite" / "proxy.log")
+
+        proxy_folder = mock_popen.call_args.kwargs["cwd"]
+        proxy_environment = mock_popen.call_args.kwargs.get("env", os.environ)
+        assert os.path.normpath(proxy_folder / proxy_environment[setting]) == os.path.normpath(
+            start_folder / "credentials" / "key"
+        )
+
+    def test_relative_config_and_log_paths_still_point_into_the_callers_folder(self, tmp_path, monkeypatch):
+        start_folder = tmp_path / "project"
+        (start_folder / "lite").mkdir(parents=True)
+        (start_folder / "lite" / "config.yaml").write_text("caller's config")
+        monkeypatch.chdir(start_folder)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(Path("lite") / "config.yaml", 12345, Path("lite") / "proxy.log")
+
+        proxy_folder = mock_popen.call_args.kwargs["cwd"]
+        proxy_arguments = mock_popen.call_args.args[0]
+        config_argument = proxy_arguments[proxy_arguments.index("--config") + 1]
+        assert (proxy_folder / config_argument).read_text() == "caller's config"
+        assert Path(mock_popen.call_args.kwargs["stdout"].name).samefile(start_folder / "lite" / "proxy.log")
+
+    @pytest.mark.parametrize("setting", ["SSL_CERT_DIR", "AWS_DATA_PATH", "PYTHONPATH"])
+    def test_every_relative_folder_in_a_path_list_still_points_into_the_callers_folder(
+        self, tmp_path, monkeypatch, setting
+    ):
+        start_folder = tmp_path / "project"
+        start_folder.mkdir()
+        monkeypatch.chdir(start_folder)
+        monkeypatch.setenv(setting, os.pathsep.join(("certs", str(tmp_path / "shared"), "more/certs")))
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(tmp_path / "lite" / "config.yaml", 12345, tmp_path / "lite" / "proxy.log")
+
+        proxy_folder = mock_popen.call_args.kwargs["cwd"]
+        proxy_environment = mock_popen.call_args.kwargs.get("env", os.environ)
+        assert [
+            os.path.normpath(proxy_folder / entry) for entry in proxy_environment[setting].split(os.pathsep)
+        ] == [
+            os.path.normpath(start_folder / "certs"),
+            os.path.normpath(tmp_path / "shared"),
+            os.path.normpath(start_folder / "more" / "certs"),
+        ]
+
+    def test_settings_that_are_not_relative_paths_in_the_callers_folder_pass_through_unchanged(
+        self, tmp_path, monkeypatch
+    ):
+        (tmp_path / "DEBUG").write_text("")
+        monkeypatch.chdir(tmp_path)
+        unchanged = {
+            "SSL_VERIFY": "False",
+            "SSL_CERT_FILE": "",
+            "SSL_CERTIFICATE": "/etc/ssl/client.pem",
+            "AWS_SHARED_CREDENTIALS_FILE": "~/.aws/credentials",
+            "VERTEX_CREDENTIALS": '{"type": "service_account"}',
+            "GCS_PATH_SERVICE_ACCOUNT": '{"type": "service_account"}',
+            "FOCUS_GCS_PATH_SERVICE_ACCOUNT": '{"type": "service_account"}',
+            "UI_LOGO_PATH": "https://example.com/logo.png",
+            "LITELLM_LOG": "DEBUG",
+        }
+        for name, value in unchanged.items():
+            monkeypatch.setenv(name, value)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(tmp_path / "config.yaml", 12345, tmp_path / "proxy.log")
+
+        proxy_environment = mock_popen.call_args.kwargs.get("env", os.environ)
+        assert {name: proxy_environment[name] for name in unchanged} == unchanged
+
+    @pytest.mark.parametrize(
+        ("start_folder_parts", "other_dotenv_parts", "home_dotenv_reaches_proxy"),
+        [
+            (("home", "project"), ("unrelated",), True),
+            (("outside", "project"), ("unrelated",), False),
+            (("home", "project"), ("home", "project"), False),
+        ],
+        ids=["start_inside_home", "start_outside_home", "start_below_its_own_dotenv"],
+    )
+    def test_home_dotenv_reaches_the_proxy_only_when_the_callers_folder_would_have_found_it(
+        self, tmp_path, monkeypatch, home, start_folder_parts, other_dotenv_parts, home_dotenv_reaches_proxy
+    ):
+        start_folder = tmp_path.joinpath(*start_folder_parts)
+        other_dotenv_folder = tmp_path.joinpath(*other_dotenv_parts)
+        start_folder.mkdir(parents=True)
+        other_dotenv_folder.mkdir(parents=True, exist_ok=True)
+        _write_home_dotenv(home, monkeypatch, {"FROM_HOME_DOTENV": "home"})
+        (other_dotenv_folder / ".env").write_text("FROM_OTHER_DOTENV=other\n")
+        monkeypatch.chdir(start_folder)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        assert proxy_settings.get("FROM_HOME_DOTENV") == ("home" if home_dotenv_reaches_proxy else None)
+        assert "FROM_OTHER_DOTENV" not in proxy_settings
+
+    def test_relative_paths_in_home_dotenv_still_open_the_callers_files(self, monkeypatch, home):
+        (home / "corp-ca.pem").write_text("caller's bundle")
+        _write_home_dotenv(home, monkeypatch, {"SSL_CERT_FILE": "corp-ca.pem"})
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        proxy_folder = mock_popen.call_args.kwargs["cwd"]
+        proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        assert (proxy_folder / proxy_settings["SSL_CERT_FILE"]).read_text() == "caller's bundle"
+
+    @pytest.mark.skipif(os.name == "nt", reason="symlinks need extra rights on Windows")
+    def test_home_dotenv_still_reaches_the_proxy_when_lites_folder_is_a_symlink(self, tmp_path, monkeypatch, home):
+        (tmp_path / "elsewhere").mkdir()
+        (home / ".litellm").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+        _write_home_dotenv(home, monkeypatch, {"FROM_HOME_DOTENV": "home"})
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        assert proxy_settings.get("FROM_HOME_DOTENV") == "home"
+
+    @pytest.mark.parametrize(
+        ("setting", "value"),
+        [("LITELLM_MODE", "PRODUCTION"), ("PYTHON_DOTENV_DISABLED", "True")],
+        ids=["outside_dev_mode", "dotenv_loading_disabled"],
+    )
+    def test_home_dotenv_stays_out_of_the_proxy_when_the_caller_turned_it_off(self, monkeypatch, home, setting, value):
+        _write_home_dotenv(home, monkeypatch, {"FROM_HOME_DOTENV": "home"})
+        monkeypatch.setenv(setting, value)
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        assert "FROM_HOME_DOTENV" not in proxy_settings
+
+    @pytest.mark.skipif(sys.flags.utf8_mode, reason="UTF-8 mode reads every file as UTF-8 whatever the locale says")
+    def test_non_ascii_home_dotenv_reaches_the_proxy_under_a_non_utf8_locale(self, monkeypatch, home):
+        (home / ".env").write_text("# 東京\nCITY=café\n", encoding="utf-8")
+        monkeypatch.delenv("CITY", raising=False)
+        monkeypatch.chdir(home)
+        previous_locale = locale.setlocale(locale.LC_CTYPE)
+        locale.setlocale(locale.LC_CTYPE, "C")
+        try:
+            with patch.object(process_module.subprocess, "Popen") as mock_popen:
+                launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+        finally:
+            locale.setlocale(locale.LC_CTYPE, previous_locale)
+
+        proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        assert proxy_settings.get("CITY") == "café"
+
+    def test_settings_the_caller_exported_win_over_home_dotenv(self, monkeypatch, home):
+        _write_home_dotenv(home, monkeypatch, {"LITELLM_LOG": "DEBUG"})
+        monkeypatch.setenv("LITELLM_LOG", "INFO")
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        assert proxy_settings["LITELLM_LOG"] == "INFO"
+
+    def test_references_in_home_dotenv_read_the_callers_exported_value_first(self, monkeypatch, home):
+        _write_home_dotenv(home, monkeypatch, {"DOCS_FLAG": "True", "NO_DOCS": "${DOCS_FLAG}"})
+        monkeypatch.setenv("DOCS_FLAG", "False")
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        assert proxy_settings["NO_DOCS"] == "False"
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes need a POSIX system")
+    def test_a_home_dotenv_served_through_a_named_pipe_still_reaches_the_proxy(self, monkeypatch, home):
+        monkeypatch.delenv("FROM_HOME_DOTENV", raising=False)
+        os.mkfifo(home / ".env")
+        threading.Thread(
+            target=(home / ".env").write_text, args=("FROM_HOME_DOTENV=home\n",), daemon=True
+        ).start()
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        assert proxy_settings.get("FROM_HOME_DOTENV") == "home"
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes need a POSIX system")
+    def test_start_says_it_is_waiting_while_nothing_serves_a_home_dotenv_pipe(self, monkeypatch, home, capfd):
+        monkeypatch.delenv("FROM_HOME_DOTENV", raising=False)
+        monkeypatch.setattr(process_module, "_SLOW_DOTENV_NOTICE_SECONDS", 0)
+        os.mkfifo(home / ".env")
+        notice_shown: Final = threading.Event()
+        show: Final = process_module.click.echo
+
+        def show_and_flag(*args: object, **kwargs: object) -> None:
+            show(*args, **kwargs)
+            notice_shown.set()
+
+        monkeypatch.setattr(process_module.click, "echo", show_and_flag)
+        threading.Thread(
+            target=_serve_once_shown, args=(home / ".env", "FROM_HOME_DOTENV=home\n", notice_shown), daemon=True
+        ).start()
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        assert f"Still reading {home / '.env'}" in capfd.readouterr().err
+        proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        assert proxy_settings.get("FROM_HOME_DOTENV") == "home"
+
+    def test_a_proxy_server_in_home_dotenv_reaches_the_proxy_but_not_lites_health_check(self, monkeypatch, home):
+        for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
+            monkeypatch.delenv(name, raising=False)
+        _write_home_dotenv(home, monkeypatch, {"HTTP_PROXY": "http://proxy.invalid:3128"})
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        proxy_settings = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        health_check_proxies = requests.utils.get_environ_proxies("http://127.0.0.1:12345/health/liveliness")
+        assert proxy_settings["HTTP_PROXY"] == "http://proxy.invalid:3128"
+        assert health_check_proxies.get("http") != "http://proxy.invalid:3128"
+
+    @pytest.mark.parametrize(
+        "setting",
+        [
+            "PYTHONPATH",
+            "LC_ALL",
+            "LANG",
+            "LANGUAGE",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "MALLOC_ARENA_MAX",
+            "GLIBC_TUNABLES",
+        ],
+    )
+    def test_settings_that_shape_how_a_process_starts_stay_out_of_the_proxys_start(
+        self, tmp_path, monkeypatch, home, setting
+    ):
+        _write_home_dotenv(
+            home,
+            monkeypatch,
+            {setting: tmp_path / "planted", "FROM_HOME_DOTENV": "home", "LANGFUSE_HOST": "http://langfuse.invalid"},
+        )
+        with (home / ".env").open("a") as home_dotenv:
+            home_dotenv.write("SETTING_WITHOUT_A_VALUE\n")
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        proxy_settings: Final = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        assert setting not in proxy_settings
+        assert "SETTING_WITHOUT_A_VALUE" not in proxy_settings
+        assert proxy_settings["FROM_HOME_DOTENV"] == "home"
+        assert proxy_settings["LANGFUSE_HOST"] == "http://langfuse.invalid"
+
+    @pytest.mark.parametrize(
+        ("setting", "value"),
+        [("PYTHON_GC_THRESHOLD", "12345,11,12"), ("PYTHONASYNCIODEBUG", "1"), ("PYTHONBREAKPOINT", "0")],
+    )
+    def test_python_settings_read_after_start_in_home_dotenv_still_reach_the_proxy(
+        self, monkeypatch, home, setting, value
+    ):
+        _write_home_dotenv(home, monkeypatch, {setting: value})
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        proxy_settings: Final = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        assert proxy_settings[setting] == value
+
+    @pytest.mark.parametrize(
+        ("setting", "value"),
+        [("HF_HOME", "$HOME/hf-cache"), ("HF_HOME", "%USERPROFILE%/hf-cache"), ("AWS_DATA_PATH", "$HOME/aws-data")],
+    )
+    def test_paths_in_home_dotenv_that_start_from_a_variable_reach_the_proxy_unchanged(
+        self, monkeypatch, home, setting, value
+    ):
+        _write_home_dotenv(home, monkeypatch, {setting: value})
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        proxy_settings: Final = _settings_the_proxy_runs_with(mock_popen.call_args.kwargs, monkeypatch)
+        assert proxy_settings[setting] == value
+
+    def test_an_unreadable_home_dotenv_stops_start_with_an_error_naming_it(self, monkeypatch, home):
+        (home / ".env").write_bytes(b"FROM_HOME_DOTENV=caf\xe9\n")
+        monkeypatch.chdir(home)
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            with pytest.raises(click.ClickException, match=r"\.env"):
+                launch_proxy(home / ".litellm" / "config.yaml", 12345, home / ".litellm" / "proxy.log")
+
+        mock_popen.assert_not_called()
+
+    @pytest.mark.skipif(os.name == "nt", reason="Windows cannot remove the current folder")
+    def test_starting_from_a_deleted_folder_still_launches_the_proxy_with_the_callers_settings(
+        self, tmp_path, monkeypatch
+    ):
+        deleted_folder = tmp_path / "deleted"
+        deleted_folder.mkdir()
+        monkeypatch.chdir(deleted_folder)
+        deleted_folder.rmdir()
+        monkeypatch.setenv("SSL_CERT_FILE", "corp-ca.pem")
+
+        with patch.object(process_module.subprocess, "Popen") as mock_popen:
+            launch_proxy(tmp_path / "lite" / "config.yaml", 12345, tmp_path / "lite" / "proxy.log")
+
+        assert mock_popen.call_args.kwargs["cwd"].is_dir()
+        proxy_environment = mock_popen.call_args.kwargs.get("env") or os.environ
+        assert proxy_environment["SSL_CERT_FILE"] == "corp-ca.pem"
 
 
 def _raise_process_lookup(_pid: int) -> int:

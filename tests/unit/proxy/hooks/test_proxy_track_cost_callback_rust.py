@@ -2,7 +2,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Final
 
 import pytest
@@ -17,7 +17,9 @@ from litellm.cost.shared.guardrail_cost import proxy_recorded
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_logger_v2.field_sources import HookArgs
 from litellm.integrations.custom_logger_v2.rust import RustLogger
+from litellm.models.tag import LiteLLM_TagTable
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.auth import auth_checks
 from litellm.proxy.db.native_database import ServiceLoggingEvents
 from litellm.proxy.db.rust_spend_log_writer import install_rust_spend_log_writer, uninstall_rust_spend_log_writer
 from litellm.proxy.hooks.rust_spend_logger import (
@@ -151,6 +153,31 @@ async def test_a_priced_completion_queues_one_ledger_row_and_runs_the_post_write
     assert call["payload"]["request_id"] == rows[0]["request_id"]  # pyright: ignore[reportIndexIssue]  # the recorded payload dict
     assert call["payload"]["startTime"] == rows[0]["startTime"]  # pyright: ignore[reportIndexIssue]  # the recorded payload dict
     assert "T" in call["payload"]["startTime"]  # pyright: ignore[reportIndexIssue, reportOperatorIssue]  # the tool usage date takes the text before T
+
+
+@pytest.mark.asyncio
+async def test_a_tag_created_after_the_request_finished_is_not_charged_for_it(
+    proxy: Proxy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now: Final = datetime.now(timezone.utc)
+
+    async def rows(*_: object) -> Mapping[str, LiteLLM_TagTable]:
+        return {
+            "earlier": LiteLLM_TagTable(tag_name="earlier", created_at=now - timedelta(hours=1)),
+            "later": LiteLLM_TagTable(tag_name="later", created_at=now + timedelta(hours=1)),
+        }
+
+    monkeypatch.setattr(auth_checks, "read_tag_objects_batch", rows)
+
+    await _complete({**_KEYED, "tags": ["earlier", "later"]})
+
+    written: Final = await proxy.rows()
+    for _ in range(300):
+        if ps.spend_counter_store.handle.get_local("spend:tag:earlier") is not None:
+            break
+        await asyncio.sleep(0.01)
+    assert ps.spend_counter_store.handle.get_local("spend:tag:earlier") == written[0]["spend"]
+    assert ps.spend_counter_store.handle.get_local("spend:tag:later") is None
 
 
 @pytest.mark.asyncio

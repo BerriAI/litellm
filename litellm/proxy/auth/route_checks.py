@@ -6,6 +6,7 @@ from typing import Final, cast
 
 import httpx
 from fastapi import HTTPException, Request, status
+from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -22,6 +23,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
 from litellm.rust_bridge._rust import (
     auth_allowed_routes_grant,
     auth_first_denied_route,
@@ -85,6 +87,11 @@ _PROXY_ADMIN_VIEW_ONLY_BLOCKED_ROUTES: Final = frozenset(
 # paths directly because the request route carries the resolved key id.
 _PROXY_ADMIN_VIEW_ONLY_BLOCKED_KEY_SUFFIXES: Final = ("/regenerate", "/reset_spend")
 
+_CHANGE_DECISIONS: Final = (
+    "/v1/change_requests/{change_id}/decide",
+    "/v1/change_requests/{change_id}/withdraw",
+    "/v1/agents/{agent_id}/rollback",
+)
 _LLM_API_ROUTE_GROUPS: Final = frozenset(("llm_api_routes", "llm_api_routes_without_mcp"))
 _EU_JEV_DECISION_ROUTE: Final = "/eu_jev/v1/systemone"
 _AUTH_ENFORCED_PASS_THROUGH_ROUTE_GROUPS: Final = frozenset(("openai_routes", *_LLM_API_ROUTE_GROUPS))
@@ -106,8 +113,10 @@ because everything else that reads that table, the JWT route lists included, mat
 # name like "user_connections" without also opening the admin CRUD handlers.
 _SELF_SCOPED_CREDENTIAL_ROUTES: Final = (
     ("GET", "/credentials/user_connections"),
+    ("POST", "/credentials/{credential_name:path}/user_connection/claude_code"),
     ("POST", "/credentials/{credential_name:path}/user_connection/start"),
     ("POST", "/credentials/{credential_name:path}/user_connection/poll"),
+    ("POST", "/credentials/{credential_name:path}/user_connection"),
     ("DELETE", "/credentials/{credential_name:path}/user_connection"),
     ("POST", "/v1/mcp/server/oauth/{server_id}/register"),
     ("POST", "/v1/mcp/server/{server_id}/oauth-user-credential"),
@@ -133,8 +142,14 @@ _UNBILLED_ROUTES: Final[frozenset[str]] = frozenset(
 )
 _TOKEN_COUNTING_SEGMENTS: Final[frozenset[str]] = frozenset({"count_tokens", "count-tokens"})
 _TOKEN_COUNTING_ACTION: Final = "countTokens"
+GEMINI_V1_ACTION_ROUTE: Final = re.compile(r"^/v1/models/(.*):(?:countTokens|generateContent|streamGenerateContent)$")
+_V1_ROOT: Final = "/v1/"
+_GEMINI_V1_ACTION_TEMPLATES: Final = frozenset(
+    template for template in LiteLLMRoutes.google_routes.value if GEMINI_V1_ACTION_ROUTE.match(template)
+)
 
 
+_KEY_ROUTE_GRANTS: Final = TypeAdapter(tuple[str, ...])
 _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES: Final = ("/watsonx", "/langfuse", "/fal_ai")
 _MAX_PASS_THROUGH_PATH_DECODE_ROUNDS: Final = 8
 
@@ -237,8 +252,10 @@ class RouteChecks:
 
         denied_auth_enforced_pass_through_route = False
 
+        route_grants: Final = RouteChecks.grants_reaching_route(route=route, allowed_routes=valid_token.allowed_routes)
+
         # explicit check for allowed routes (exact match or prefix match)
-        for allowed_route in valid_token.allowed_routes:
+        for allowed_route in route_grants:
             if RouteChecks._route_matches_allowed_route(route=route, allowed_route=allowed_route):
                 return True
             if allowed_route in _METHOD_SCOPED_ROUTE_GROUPS and RouteChecks._is_method_scoped_route(
@@ -254,7 +271,9 @@ class RouteChecks:
                         route=route
                     ) and RouteChecks.check_route_access(
                         route=route,
-                        allowed_routes=LiteLLMRoutes[allowed_route].value,
+                        allowed_routes=RouteChecks.grants_reaching_route(
+                            route=route, allowed_routes=LiteLLMRoutes[allowed_route].value
+                        ),
                     ):
                         if (
                             allowed_route in _AUTH_ENFORCED_PASS_THROUGH_ROUTE_GROUPS
@@ -322,7 +341,7 @@ class RouteChecks:
                             return True
 
         # check if wildcard pattern is allowed
-        for allowed_route in valid_token.allowed_routes:
+        for allowed_route in route_grants:
             if RouteChecks.route_matches_wildcard_pattern(route=route, pattern=allowed_route):
                 return True
 
@@ -415,6 +434,8 @@ class RouteChecks:
         RouteChecks.custom_admin_only_route_check(
             route=route,
         )
+        if _user_role == LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value:
+            RouteChecks._hide_change_decision(route)
 
         if RouteChecks.is_auth_enforced_pass_through_route(
             route=route,
@@ -424,6 +445,15 @@ class RouteChecks:
                 route=route,
                 valid_token=valid_token,
                 jwt_team_allowed_routes=RouteChecks._jwt_team_allowed_routes(valid_token=valid_token),
+            )
+        elif RouteChecks._served_by_pass_through_without_auth_opt_out(route=route, request=request):
+            RouteChecks._configured_pass_through_access_check(
+                user_obj=user_obj,
+                _user_role=_user_role,
+                route=route,
+                request=request,
+                valid_token=valid_token,
+                request_data=request_data,
             )
         elif RouteChecks.is_llm_api_route(route=route):
             pass
@@ -495,18 +525,7 @@ class RouteChecks:
         ):
             pass
         elif valid_token.allowed_routes:
-            # check if route is in allowed_routes (exact match or prefix match)
-            route_allowed = False
-            for allowed_route in valid_token.allowed_routes:
-                if RouteChecks._route_matches_allowed_route(route=route, allowed_route=allowed_route):
-                    route_allowed = True
-                    break
-
-                if RouteChecks.route_matches_wildcard_pattern(route=route, pattern=allowed_route):
-                    route_allowed = True
-                    break
-
-            if not route_allowed:
+            if not RouteChecks._key_allowed_routes_reach(route=route, valid_token=valid_token):
                 RouteChecks._raise_admin_only_route_exception(user_obj=user_obj, route=route)
         elif litellm.beta_memory_features_enabled and valid_token.user_id and re.match(r"^/v1/memory(?:/|$)", route):
             request.state.scoped_memory_only = True  # rebind-ok: request-local grant for scoped handlers
@@ -625,6 +644,70 @@ class RouteChecks:
         return RouteChecks.is_builtin_eu_jev_decision_route(route=route)
 
     @staticmethod
+    def _dispatched_to_configured_pass_through(request: Request | None) -> bool:
+        from .auth_utils import request_dispatched_to_pass_through_endpoint  # noqa: PLC0415  # import cycle
+
+        return request_dispatched_to_pass_through_endpoint(request)
+
+    @staticmethod
+    def _serves_builtin_llm_api_route(route: str, request: Request | None) -> bool:
+        return not RouteChecks._dispatched_to_configured_pass_through(request) and RouteChecks.is_llm_api_route(
+            route=route
+        )
+
+    @staticmethod
+    def _key_allowed_routes_reach(route: str, valid_token: UserAPIKeyAuth) -> bool:
+        return any(
+            RouteChecks._route_matches_allowed_route(route=route, allowed_route=allowed_route)
+            or RouteChecks.route_matches_wildcard_pattern(route=route, pattern=allowed_route)
+            for allowed_route in _KEY_ROUTE_GRANTS.validate_python(valid_token.allowed_routes or ())
+        )
+
+    @staticmethod
+    def _configured_pass_through_access_check(
+        user_obj: LiteLLM_UserTable | None,
+        _user_role: LitellmUserRoles | None,
+        route: str,
+        request: Request,
+        valid_token: UserAPIKeyAuth,
+        request_data: Mapping[str, object],
+    ) -> None:
+        RouteChecks._raise_if_passthrough_route_denied(route=route, valid_token=valid_token)
+        if RouteChecks._granted_configured_pass_through(route=route, valid_token=valid_token):
+            return
+        if _user_role == LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value:
+            RouteChecks._check_proxy_admin_viewer_access(
+                route=route, _user_role=_user_role, request_data=request_data, request=request
+            )
+            return
+        RouteChecks._raise_admin_only_route_exception(user_obj=user_obj, route=route)
+
+    @staticmethod
+    def _granted_configured_pass_through(route: str, valid_token: UserAPIKeyAuth) -> bool:
+        forwarded: Final = RouteChecks.forwarded_pass_through_routes(route)
+        return (
+            RouteChecks.check_passthrough_route_access(route=route, user_api_key_dict=valid_token)
+            or RouteChecks.jwt_team_routes_grant_pass_through(
+                route=route, team_allowed_routes=RouteChecks._jwt_team_allowed_routes(valid_token=valid_token)
+            )
+            or bool(forwarded)
+            and all(RouteChecks._key_allowed_routes_reach(route=path, valid_token=valid_token) for path in forwarded)
+        )
+
+    @staticmethod
+    def _served_by_pass_through_without_auth_opt_out(route: str, request: Request) -> bool:
+        if not RouteChecks._dispatched_to_configured_pass_through(request):
+            return False
+        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass_through_endpoints imports the auth stack
+            InitPassThroughEndpointHelpers,
+        )
+
+        forwarding: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(
+            route=route, method=RouteChecks.get_request_method(request=request)
+        )
+        return forwarding is None or forwarding.get("auth_opt_out") is not True
+
+    @staticmethod
     def is_builtin_eu_jev_decision_route(route: str) -> bool:
         if route.rstrip("/") != _EU_JEV_DECISION_ROUTE:
             return False
@@ -639,9 +722,10 @@ class RouteChecks:
     @staticmethod
     def _is_get_mcp_server_discovery_route(route: str, request: Request | None) -> bool:
         """
-        Returns True if `request` is a GET against one of the two read-only
+        Returns True if `request` is a GET against one of the read-only
         MCP-server discovery paths:
 
+        - GET `/v1/mcp/discover`             (curated MCP catalog)
         - GET `/v1/mcp/server`               (list)
         - GET `/v1/mcp/server/{server_id}`   (single server, single segment)
 
@@ -651,7 +735,7 @@ class RouteChecks:
         """
         if request is None or request.method.upper() != "GET":
             return False
-        if route == "/v1/mcp/server":
+        if route in ("/v1/mcp/discover", "/v1/mcp/server"):
             return True
         prefix: Final = "/v1/mcp/server/"
         if not route.startswith(prefix):
@@ -757,6 +841,19 @@ class RouteChecks:
     def route_matches_wildcard_pattern(route: str, pattern: str) -> bool:
         """A trailing `*` matches by prefix, anything else exactly."""
         return auth_route_matches_wildcard(route, pattern)
+
+    @staticmethod
+    def grants_reaching_route(route: str, allowed_routes: Collection[str]) -> Collection[str]:
+        if GEMINI_V1_ACTION_ROUTE.match(route) is None:
+            return allowed_routes
+        return tuple(
+            allowed_route
+            for allowed_route in allowed_routes
+            if allowed_route == route
+            or allowed_route in _GEMINI_V1_ACTION_TEMPLATES
+            or allowed_route.rstrip("*") == _V1_ROOT
+            or not allowed_route.startswith(_V1_ROOT)
+        )
 
     @staticmethod
     def _route_matches_allowed_route(route: str, allowed_route: str) -> bool:
@@ -1075,6 +1172,12 @@ class RouteChecks:
     )
 
     @staticmethod
+    def _hide_change_decision(route: str) -> None:
+        """A viewer learns nothing about a change it cannot decide or withdraw, not even that it exists."""
+        if change_requests_enabled() and RouteChecks.check_route_access(route=route, allowed_routes=_CHANGE_DECISIONS):
+            raise ProxyException(message="Not Found", type=ProxyErrorTypes.auth_error, param="change_request", code=404)
+
+    @staticmethod
     def _check_proxy_admin_viewer_access(
         route: str,
         _user_role: str,
@@ -1103,7 +1206,7 @@ class RouteChecks:
                global_spend_tracking_routes (legacy explicit-allow set).
              - Else 403.
         """
-        if RouteChecks.is_llm_api_route(route=route):
+        if RouteChecks._serves_builtin_llm_api_route(route=route, request=request):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"user not allowed to access this OpenAI routes, role= {_user_role}",
@@ -1137,6 +1240,8 @@ class RouteChecks:
         # ── Safe HTTP method: default-allow ──────────────────────────────
         if is_safe_method:
             return
+
+        RouteChecks._hide_change_decision(route)
 
         # ── Unsafe HTTP method: explicit checks ──────────────────────────
         # Allow `/user/update` for self-service email change.

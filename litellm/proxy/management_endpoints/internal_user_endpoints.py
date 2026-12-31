@@ -47,6 +47,7 @@ from litellm.proxy.auth.auth_utils import (
     enforce_budget_throttle_metadata_is_admin_only,
     enforce_vector_store_index_grants_are_admin_only,
 )
+from litellm.proxy.auth.litellm_license import LicenseCheck
 from litellm.proxy.auth.password_policy import (
     validate_password_not_breached,
     validate_password_policy,
@@ -120,7 +121,6 @@ from litellm.repositories.budget_limits_repository import (
     rebase_budget_limits_update,
 )
 from litellm.repositories.chunked_in import find_many_in, update_many_in
-from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import (
     OrganizationMembershipRepository,
@@ -219,15 +219,6 @@ def _organization_membership_table(
         OrganizationMembershipRepository(prisma_client).table
     )
     return membership_table
-
-
-def _organization_table(
-    prisma_client: "PrismaClient | None",
-) -> "TableActions[prisma_models.LiteLLM_OrganizationTable]":
-    organization_table: Final[TableActions[prisma_models.LiteLLM_OrganizationTable]] = OrganizationRepository(
-        prisma_client
-    ).table
-    return organization_table
 
 
 async def _hash_password_in_dict(
@@ -572,6 +563,13 @@ def enforce_user_semantic_cache_admin(caller: UserAPIKeyAuth, requested: object,
     validate_semantic_cache_metadata(requested, stored)
 
 
+async def _license_blocks_new_user(license_check: LicenseCheck, prisma_client: "PrismaClient") -> bool:
+    if license_check.user_seat_limit() is None:
+        return False
+    billable_users: Final = await UserRepository(prisma_client).count_billable_users()
+    return billable_users > 0 and license_check.is_over_limit(total_users=billable_users)
+
+
 @router.post(
     "/user/new",
     tags=["Internal User management"],
@@ -625,7 +623,7 @@ async def new_user(
     - duration: Optional[str] - Duration for the key auto-created on `/user/new`. Default is None.
     - key_alias: Optional[str] - Alias for the key auto-created on `/user/new`. Default is None.
     - sso_user_id: Optional[str] - The id of the user in the SSO provider.
-    - object_permission: Optional[LiteLLM_ObjectPermissionBase] - internal user-specific object permission. Example - {"vector_stores": ["vector_store_1"], "mcp_servers": ["github"], "mcp_tool_permissions": {"github": ["list_issues"]}}. The MCP grants act as a ceiling on every key this user holds. IF null or {} then no object permission.
+    - object_permission: Optional[LiteLLM_ObjectPermissionBase] - internal user-specific object permission. Example - {"vector_stores": ["vector_store_1"], "mcp_servers": ["github"], "mcp_tool_permissions": {"github": ["list_issues"]}}. The MCP grants act as a ceiling on every key this user holds, or only add access when `mcp_user_permissions_mode` is `additive`. IF null or {} then no object permission.
     - prompts: Optional[List[str]] - List of allowed prompts for the user. If specified, the user will only be able to use these specific prompts.
     - organizations: List[str] - List of organization id's the user is a member of
     - budget_limits: Optional[list] - Budget windows the user carries at the same time. Each window has a budget_duration and a max_budget, and whichever window runs out first blocks the user. Example - [{"budget_duration": "1h", "max_budget": 1.0}, {"budget_duration": "1mo", "max_budget": 100.0}].
@@ -665,8 +663,7 @@ async def new_user(
         await _check_duplicate_user_email(data.user_email, prisma_client)
 
         # Check if license is over limit
-        billable_users: Final = await UserRepository(prisma_client).count_billable_users()
-        if billable_users and _license_check.is_over_limit(total_users=billable_users):
+        if await _license_blocks_new_user(_license_check, prisma_client):
             raise HTTPException(
                 status_code=403,
                 detail="License is over limit. Please contact support@berri.ai to upgrade your license.",
@@ -900,6 +897,54 @@ def _normalize_user_info_user_id(request: Request, user_id: str | None) -> str |
     return user_id
 
 
+def _resolve_user_info_user_id_candidates(request: Request, user_id: str | None) -> tuple[str | None, str | None]:
+    normalized_user_id: Final = _normalize_user_info_user_id(request=request, user_id=user_id)
+    if normalized_user_id is not None and user_id is not None and normalized_user_id != user_id:
+        return normalized_user_id, user_id
+    return normalized_user_id, None
+
+
+def _can_access_user_info_target(target_user_id: str | None, user_api_key_dict: UserAPIKeyAuth) -> bool:
+    return user_api_key_has_admin_view(user_api_key_dict) or target_user_id == user_api_key_dict.user_id
+
+
+def _resolve_user_info_v1_candidates(
+    request: Request,
+    user_id: str | None,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> tuple[str | None, str | None]:
+    candidates: Final = _resolve_user_info_user_id_candidates(request=request, user_id=user_id)
+    primary_user_id: Final = candidates[0]
+    fallback_user_id: Final = candidates[1]
+    if fallback_user_id is None:
+        _enforce_user_info_access(user_id=primary_user_id, user_api_key_dict=user_api_key_dict)
+        return primary_user_id, None
+    if _can_access_user_info_target(target_user_id=primary_user_id, user_api_key_dict=user_api_key_dict):
+        return primary_user_id, fallback_user_id
+    _enforce_user_info_access(user_id=fallback_user_id, user_api_key_dict=user_api_key_dict)
+    return fallback_user_id, None
+
+
+async def _lookup_user_info_v2_row(
+    primary_user_id: str,
+    fallback_user_id: str | None,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> tuple[str, "prisma_models.LiteLLM_UserTable | None"]:
+    primary_row: Final = await _check_user_info_v2_access(
+        user_api_key_dict=user_api_key_dict,
+        target_user_id=primary_user_id,
+    )
+    if primary_row is not None or fallback_user_id is None:
+        return primary_user_id, primary_row
+    fallback_row: Final = await _check_user_info_v2_access(
+        user_api_key_dict=user_api_key_dict,
+        target_user_id=fallback_user_id,
+    )
+    if fallback_row is not None:
+        return fallback_user_id, fallback_row
+    return primary_user_id, None
+
+
 def _enforce_user_info_access(user_id: str | None, user_api_key_dict: UserAPIKeyAuth) -> None:
     """Re-validate that the caller may read the resolved ``user_id`` after
     URL-decoding has been finalized.
@@ -958,6 +1003,23 @@ async def _get_user_info_row(
     user_id: str,
 ) -> "prisma_models.LiteLLM_UserTable | None":
     return await prisma_client.get_data(user_id=user_id)
+
+
+async def _lookup_user_info_v1_row(
+    prisma_client: _UserInfoDataClient,
+    primary_user_id: str | None,
+    fallback_user_id: str | None,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> tuple[str | None, "prisma_models.LiteLLM_UserTable | None"]:
+    primary_info: Final = None if primary_user_id is None else await _get_user_info_row(prisma_client, primary_user_id)
+    if primary_info is not None or fallback_user_id is None:
+        return primary_user_id, primary_info
+    if not _can_access_user_info_target(target_user_id=fallback_user_id, user_api_key_dict=user_api_key_dict):
+        return primary_user_id, None
+    fallback_info: Final = await _get_user_info_row(prisma_client, fallback_user_id)
+    if fallback_info is not None:
+        return fallback_user_id, fallback_info
+    return primary_user_id, None
 
 
 async def _get_user_info_keys(
@@ -1135,8 +1197,13 @@ async def user_info(
     from litellm.proxy.proxy_server import model_max_budget_limiter, prisma_client
 
     try:
-        user_id = _normalize_user_info_user_id(request=request, user_id=user_id)
-        _enforce_user_info_access(user_id=user_id, user_api_key_dict=user_api_key_dict)
+        candidates: Final = _resolve_user_info_v1_candidates(
+            request=request,
+            user_id=user_id,
+            user_api_key_dict=user_api_key_dict,
+        )
+        primary_user_id: Final = candidates[0]
+        fallback_user_id: Final = candidates[1]
 
         from litellm.proxy.admin_mcp import get_admin_mcp_permissions
 
@@ -1150,7 +1217,7 @@ async def user_info(
             raise Exception(
                 "Database not connected. Connect a database to your proxy - https://docs.litellm.ai/docs/simple_proxy#managing-auth---virtual-keys"
             )
-        if user_id is None and user_api_key_has_admin_view(user_api_key_dict):
+        if primary_user_id is None and user_api_key_has_admin_view(user_api_key_dict):
             if mcp_permissions is not None:
                 return UserInfoResponse(
                     user_id=user_api_key_dict.user_id,
@@ -1160,43 +1227,50 @@ async def user_info(
                     admin_mcp_permissions=mcp_permissions,
                 )
             return await _get_user_info_for_proxy_admin(user_api_key_dict=user_api_key_dict)
-        elif user_id is None:
-            user_id = user_api_key_dict.user_id
+
+        effective_user_id: Final = user_api_key_dict.user_id if primary_user_id is None else primary_user_id
         ## GET USER ROW ##
 
-        user_info = None
-        if user_id is not None:
-            user_info = await _get_user_info_row(prisma_client, user_id)
+        lookup_result: Final = await _lookup_user_info_v1_row(
+            prisma_client=prisma_client,
+            primary_user_id=effective_user_id,
+            fallback_user_id=fallback_user_id,
+            user_api_key_dict=user_api_key_dict,
+        )
+        resolved_user_id: Final = lookup_result[0]
+        user_info: Final = lookup_result[1]
 
         if user_info is None:
             raise HTTPException(
                 status_code=404,
-                detail=f"User {user_id} not found",
+                detail=f"User {resolved_user_id} not found",
             )
 
         team_list, teams_1 = await _get_user_info_teams(
             prisma_client=prisma_client,
-            user_id=user_id,
+            user_id=resolved_user_id,
             user_info=user_info,
             user_api_key_dict=user_api_key_dict,
         )
 
         ## GET ALL KEYS ##
-        keys: Final = await _get_user_info_keys(prisma_client, user_id)
+        keys: Final = await _get_user_info_keys(prisma_client, resolved_user_id)
 
         response_data: Final = _build_user_info_response(
-            user_id=user_id,
+            user_id=resolved_user_id,
             user_info=user_info,
             keys=keys,
             team_list=team_list,
             teams_1=teams_1,
             model_max_budget_usage=await build_model_max_budget_usage(
                 entity_type=Litellm_EntityType.USER,
-                entity_id=user_id,
+                entity_id=resolved_user_id,
                 model_max_budget=getattr(user_info, "model_max_budget", None),
                 cache=model_max_budget_limiter.dual_cache,
             ),
-            budget_limits_usage=await _user_budget_limits_usage(user_id, getattr(user_info, "budget_limits", None)),
+            budget_limits_usage=await _user_budget_limits_usage(
+                resolved_user_id, getattr(user_info, "budget_limits", None)
+            ),
         )
 
         return (
@@ -1348,37 +1422,34 @@ async def user_info_v2(
                 detail=CommonProxyErrors.db_not_connected_error.value,
             )
 
-        # Handle URL encoding for + characters
-        if user_id is not None and " " in user_id:
-            user_id = get_user_id_from_request(request=request)
+        candidates: Final = _resolve_user_info_user_id_candidates(request=request, user_id=user_id)
+        primary_user_id: Final = candidates[0]
+        fallback_user_id: Final = candidates[1]
+        target_user_id: Final = user_api_key_dict.user_id if primary_user_id is None else primary_user_id
 
-        # Default to self-lookup if no user_id provided
-        if user_id is None:
-            user_id = user_api_key_dict.user_id
-
-        if user_id is None:
+        if target_user_id is None:
             raise HTTPException(
                 status_code=400,
                 detail="user_id is required. Either pass it as a query parameter or authenticate with a user-bound key.",
             )
 
-        # Check access — returns the user row if allowed, None otherwise.
-        # This avoids a redundant DB fetch since the access check already
-        # loads the target user for team-admin verification.
-        user_row: Final = await _check_user_info_v2_access(
+        lookup_result: Final = await _lookup_user_info_v2_row(
+            primary_user_id=target_user_id,
+            fallback_user_id=fallback_user_id,
             user_api_key_dict=user_api_key_dict,
-            target_user_id=user_id,
         )
+        resolved_user_id: Final = lookup_result[0]
+        user_row: Final = lookup_result[1]
 
         if user_row is None:
             raise HTTPException(
                 status_code=404,
-                detail=f"User not found: {user_id}",
+                detail=f"User not found: {resolved_user_id}",
             )
 
         user_dump: Final = user_row.model_dump()
         user_data: Final = require_get(user_dump)
-        row_user_id: Final = user_data.get("user_id", user_id)
+        row_user_id: Final = user_data.get("user_id", resolved_user_id)
         row_user_key: Final = None if row_user_id is None else f"{row_user_id}"
         rollover_user: Final = (
             LiteLLM_UserTable.model_validate(user_dump) if user_data.get("rollover_max_budget") is not None else None
@@ -2119,7 +2190,7 @@ async def user_update(
         - team_id: Optional[str] - [DEPRECATED PARAM] The team id of the user. Default is None.
         - duration: Optional[str] - [NOT IMPLEMENTED].
         - key_alias: Optional[str] - [NOT IMPLEMENTED].
-        - object_permission: Optional[LiteLLM_ObjectPermissionBase] - internal user-specific object permission. Example - {"vector_stores": ["vector_store_1"], "mcp_servers": ["github"], "mcp_tool_permissions": {"github": ["list_issues"]}}. The MCP grants act as a ceiling on every key this user holds. IF null or {} then no object permission.
+        - object_permission: Optional[LiteLLM_ObjectPermissionBase] - internal user-specific object permission. Example - {"vector_stores": ["vector_store_1"], "mcp_servers": ["github"], "mcp_tool_permissions": {"github": ["list_issues"]}}. The MCP grants act as a ceiling on every key this user holds, or only add access when `mcp_user_permissions_mode` is `additive`. IF null or {} then no object permission.
         - prompts: Optional[List[str]] - List of allowed prompts for the user. If specified, the user will only be able to use these specific prompts.
         - budget_limits: Optional[list] - Budget windows the user carries at the same time. Each window has a budget_duration and a max_budget, and whichever window runs out first blocks the user. Example - [{"budget_duration": "1h", "max_budget": 1.0}, {"budget_duration": "1mo", "max_budget": 100.0}].
 
@@ -2594,7 +2665,7 @@ async def get_user_key_counts(
     user_ids: list[str] | None = None,
 ) -> Mapping[str, int]:
     """
-    Helper function to get the count of keys for each user using Prisma's count method.
+    Helper function to get the count of keys for each user in one grouped query.
 
     Args:
         prisma_client: The Prisma client instance
@@ -2608,29 +2679,28 @@ async def get_user_key_counts(
     if not user_ids or len(user_ids) == 0:
         return {}
 
-    result: Final[dict[str, int]] = {}
-
-    # Get count for each user_id individually
-    for user_id in user_ids:
-        count = await _verification_token_table(prisma_client).count(
+    grouped: Final = cast(  # cast-ok: prisma group_by returns one row per `by` key with `count=` nested under "_count"
+        "Sequence[Mapping[str, Mapping[str, int]]]",
+        await _verification_token_table(prisma_client).group_by(
+            by=["user_id"],
             where={
-                "user_id": user_id,
+                # bounded-ok: the only caller passes one /user/list page, capped at 100 by the route
+                "user_id": {"in": user_ids},
                 "OR": [
                     {"team_id": None},
                     {"team_id": {"not": UI_SESSION_TOKEN_TEAM_ID}},
                 ],
-            }
-        )
-        result[user_id] = count
-
-    return result
+            },
+            count={"user_id": True},
+        ),
+    )
+    counted: Final = {str(row["user_id"]): row.get("_count", {}).get("user_id", 0) for row in grouped}
+    return {user_id: counted.get(user_id, 0) for user_id in user_ids}
 
 
 def _validate_sort_params(
     sort_by: str | None, sort_order: str
 ) -> Mapping[str, object] | Sequence[Mapping[str, object]] | None:
-    order_by: Final[dict[str, str]] = {}
-
     if sort_by is None:
         return None
     # Validate sort_by is a valid column
@@ -2665,9 +2735,9 @@ def _validate_sort_params(
     if sort_by in {"max_budget", "updated_at", "sso_user_id"}:
         nulls: Final = "first" if sort_by == "max_budget" and sort_order.lower() == "desc" else "last"
         return ({sort_by: {"sort": sort_order.lower(), "nulls": nulls}}, {"user_id": "asc"})
-    order_by[sort_by] = sort_order.lower()
-
-    return order_by
+    if sort_by == "user_id":
+        return {"user_id": sort_order.lower()}
+    return ({sort_by: sort_order.lower()}, {"user_id": "asc"})
 
 
 async def _authorize_user_list_request(
@@ -2913,7 +2983,7 @@ async def get_users(
         where={"AND": (where, {"user_id": {"in": sorted_ids}})} if computed_sort else where,
         skip=0 if computed_sort else skip,
         take=page_size,
-        order=order_by if order_by else {"created_at": "desc"},
+        order=order_by if order_by else ({"created_at": "desc"}, {"user_id": "asc"}),
     )
     positions: Final = {user_id: index for index, user_id in enumerate(sorted_ids)}
     users: Final = sorted(page_users, key=lambda user: positions[user.user_id]) if computed_sort else page_users
@@ -3092,52 +3162,6 @@ async def delete_user(
                 )
             )
     return deleted_users
-
-
-async def add_internal_user_to_organization(
-    user_id: str,
-    organization_id: str,
-    user_role: LitellmUserRoles,
-) -> "prisma_models.LiteLLM_OrganizationMembership":
-    """
-    Helper function to add an internal user to an organization
-
-    Adds the user to LiteLLM_OrganizationMembership table
-
-    - Checks if organization_id exists
-
-    Raises:
-    - Exception if database not connected
-    - Exception if user_id or organization_id not found
-    """
-    from litellm.proxy.proxy_server import prisma_client
-
-    if prisma_client is None:
-        raise Exception("Database not connected")
-
-    try:
-        # Check if organization_id exists
-        organization_row: Final = await _organization_table(prisma_client).find_unique(
-            where={"organization_id": organization_id}
-        )
-        if organization_row is None:
-            raise Exception(f"Organization not found, passed organization_id={organization_id}")
-
-        # Create a new organization membership entry
-        new_membership: Final[prisma_models.LiteLLM_OrganizationMembership] = await OrganizationMembershipRepository(
-            prisma_client
-        ).table.create(
-            data={
-                "user_id": user_id,
-                "organization_id": organization_id,
-                "user_role": user_role,
-                # Note: You can also set budget within an organization if needed
-            }
-        )
-
-        return new_membership
-    except Exception as e:
-        raise Exception(f"Failed to add user to organization: {e}")
 
 
 async def _resolve_org_filter_for_user_search(
@@ -3337,7 +3361,7 @@ async def ui_view_users(
             where=where,
             skip=skip,
             take=page_size,
-            order={"created_at": "desc"},
+            order=({"created_at": "desc"}, {"user_id": "asc"}),
         )
 
         if not users:
