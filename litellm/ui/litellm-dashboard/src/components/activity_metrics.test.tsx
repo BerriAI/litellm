@@ -500,11 +500,11 @@ describe("ActivityMetrics", () => {
       },
     };
 
-    const { container } = render(<ActivityMetrics modelMetrics={internalCallOnlyModel} />);
+    render(<ActivityMetrics modelMetrics={internalCallOnlyModel} />);
 
     expect(screen.getAllByText("727").length).toBeGreaterThan(0);
     expect(screen.queryByText(/per successful request/)).not.toBeInTheDocument();
-    expect(container.textContent).not.toMatch(/Infinity|NaN/);
+    expect(screen.queryByText(/Infinity|NaN/)).not.toBeInTheDocument();
   });
 
   it("should display prompt caching token counts when visible", () => {
