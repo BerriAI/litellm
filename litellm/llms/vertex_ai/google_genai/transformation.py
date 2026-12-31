@@ -7,6 +7,7 @@ from typing import Final, Literal
 
 from litellm.llms.gemini.google_genai.transformation import GoogleGenAIConfig
 from litellm.llms.vertex_ai.common_utils import vertex_top_level_request_fields
+from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import gemini_with_supported_output
 from litellm.llms.vertex_ai.request_labels import without_caller_labels_header
 from litellm.types.router import GenericLiteLLMParams
 
@@ -61,6 +62,8 @@ class VertexAIGoogleGenAIConfig(GoogleGenAIConfig):
         self,
         generate_content_config_dict: Mapping[str, object],
         model: str,
+        *,
+        drop_params: bool = False,
     ) -> dict[str, object]:
         """
         Map Google GenAI parameters to provider-specific format.
@@ -75,7 +78,9 @@ class VertexAIGoogleGenAIConfig(GoogleGenAIConfig):
 
         _generate_content_config_dict: Final[dict[str, object]] = {}
 
-        for param, value in generate_content_config_dict.items():
+        for param, value in gemini_with_supported_output(
+            model, generate_content_config_dict, drop_params, self.custom_llm_provider
+        ).items():
             camel_case_key = self._camel_to_snake(param)
             _generate_content_config_dict[camel_case_key] = value
         return _generate_content_config_dict

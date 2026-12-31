@@ -24,6 +24,7 @@ from litellm.cost.shared.guardrail_cost import object_items, object_mapping
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import (
+    allowed_openai_param_names,
     as_object_list,
     as_str_mapping,
     drops_unsupported_params,
@@ -2038,14 +2039,19 @@ def sync_transform_request_body(
     )
 
     return _with_default_output_budget(
-        transform_request_body(
-            messages=messages,
-            model=model,
-            custom_llm_provider=custom_llm_provider,
-            litellm_params=litellm_params,
-            cached_content=cached_content,
-            optional_params=optional_params,
-            stream=stream,
+        _with_supported_output(
+            transform_request_body(
+                messages=messages,
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                litellm_params=litellm_params,
+                cached_content=cached_content,
+                optional_params=optional_params,
+                stream=stream,
+            ),
+            model,
+            custom_llm_provider,
+            litellm_params,
         ),
         model,
         custom_llm_provider,
@@ -2099,6 +2105,27 @@ def _text_chat_model_max_output_tokens(
     if not _answers_text(info["key"]):
         return None
     return _catalog_capped_output_limit(info["key"], deployment_model_info or info)
+
+
+def _with_supported_output(
+    request_body: RequestBody, model: str, custom_llm_provider: str, litellm_params: Mapping[str, object]
+) -> RequestBody:
+    from .vertex_and_google_ai_studio_gemini import gemini_with_supported_output
+
+    generation_config: Final = request_body.get("generationConfig")
+    if not generation_config:
+        return request_body
+    supported: Final = gemini_with_supported_output(
+        model,
+        cast(Mapping[str, object], generation_config),  # cast-ok: GenerationConfig is a str-keyed JSON object
+        drops_unsupported_params(litellm_params.get("drop_params")),
+        custom_llm_provider,
+        forwarded_as_sent=frozenset(allowed_openai_param_names(litellm_params.get("allowed_openai_params"))),
+        count_param="n" if "candidate_count" in generation_config else None,
+    )
+    if supported is generation_config:
+        return request_body
+    return cast(RequestBody, {**request_body, "generationConfig": supported})  # cast-ok: only generationConfig changed
 
 
 def _with_default_output_budget(
@@ -2206,7 +2233,7 @@ async def async_transform_request_body(
         else transform()
     )
     return _with_default_output_budget(
-        request_body,
+        _with_supported_output(request_body, model, custom_llm_provider, litellm_params),
         model,
         custom_llm_provider,
         litellm_params.get("model_info"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # litellm_params is an untyped dict

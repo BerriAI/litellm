@@ -11,6 +11,7 @@ from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.gemini.google_genai.transformation import GoogleGenAIConfig
 from litellm.llms.opencode.chat.transformation import OpenCodeGeminiChatConfig, OpenCodeGoGeminiChatConfig
 from litellm.llms.opencode.common_utils import OPENCODE_GO_PROVIDER, OPENCODE_PROVIDER, opencode_headers
+from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import gemini_with_supported_output
 from litellm.types.router import GenericLiteLLMParams
 
 _FUNCTION_CALL_KEYS: Final = ("functionCall", "function_call")
@@ -172,8 +173,10 @@ class OpenCodeGoogleGenAIConfig(GoogleGenAIConfig):
         self,
         generate_content_config_dict: Mapping[str, object],
         model: str,
+        *,
+        drop_params: bool = False,
     ) -> dict[str, object]:  # mutable-ok: mirrors override contract
-        return dict(generate_content_config_dict)
+        return dict(gemini_with_supported_output(model, generate_content_config_dict, drop_params, self.llm_provider))
 
     def validate_environment(
         self,

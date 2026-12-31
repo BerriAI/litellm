@@ -20,6 +20,7 @@ from litellm.llms.opencode.audio_transcription.transformation import OpenCodeAud
 from litellm.llms.opencode.chat.transformation import OpenCodeGoChatConfig
 from litellm.llms.opencode.common_utils import opencode_api_base
 from litellm.llms.opencode.decisions.transformation import OpenCodeDecisionsConfig, OpenCodeGoDecisionsConfig
+from litellm.llms.opencode.google_genai.transformation import OpenCodeGoGoogleGenAIConfig, OpenCodeGoogleGenAIConfig
 from litellm.proxy.litellm_pre_call_utils import add_provider_specific_headers_to_request
 from litellm.types.utils import LlmProviders
 from litellm.utils import ProviderConfigManager
@@ -1608,6 +1609,25 @@ def _native_gemini_call_args(provider: str) -> Mapping[str, object]:
         "systemInstruction": NATIVE_GEMINI_REQUEST["systemInstruction"],
         "api_key": "console-key",
     }
+
+
+@pytest.mark.parametrize("config", [OpenCodeGoogleGenAIConfig(), OpenCodeGoGoogleGenAIConfig()])
+def test_native_generate_content_drops_a_candidate_count_opencode_gemini_refuses_under_drop_params(
+    config: OpenCodeGoogleGenAIConfig,
+) -> None:
+    assert config.map_generate_content_optional_params(
+        {"candidateCount": 2, "temperature": 0.5}, "gemini-3.8-flash", drop_params=True
+    ) == {"temperature": 0.5}
+
+
+@pytest.mark.parametrize("config", [OpenCodeGoogleGenAIConfig(), OpenCodeGoGoogleGenAIConfig()])
+def test_native_generate_content_with_a_candidate_count_opencode_gemini_refuses_answers_a_400(
+    config: OpenCodeGoogleGenAIConfig,
+) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
+        config.map_generate_content_optional_params({"candidateCount": 2}, "gemini-3.8-flash")
+
+    assert "candidateCount=2 is not supported" in excinfo.value.message
 
 
 @pytest.mark.asyncio

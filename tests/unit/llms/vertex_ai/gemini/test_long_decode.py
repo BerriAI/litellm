@@ -519,7 +519,10 @@ async def test_unary_answer_cut_at_the_callers_cap_is_returned_with_its_token_in
 
 @pytest.mark.parametrize(
     "choice_count_request",
-    [{"max_tokens": 100_000, "n": 2}, {"extra_body": {"generationConfig": {"candidateCount": 2}}}],
+    [
+        {"max_tokens": 100_000, "n": 2, "allowed_openai_params": ["n"]},
+        {"extra_body": {"generationConfig": {"candidateCount": 2}}, "allowed_openai_params": ["candidateCount"]},
+    ],
 )
 @pytest.mark.parametrize("is_async", [True, False])
 @pytest.mark.asyncio
@@ -738,6 +741,7 @@ async def _stream_chunks(
         "api_base": api_base,
         "continuation_token": continuation_token,
         "n": n,
+        "allowed_openai_params": ["n"] if n else None,
         "timeout": timeout,
     }
     if is_async:

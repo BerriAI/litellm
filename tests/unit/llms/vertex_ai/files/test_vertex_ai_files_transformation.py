@@ -4835,11 +4835,34 @@ def test_drop_params_drops_n_from_a_batch_row_asking_for_image_candidates(
     row_params: Mapping[str, object],
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", globally)
-    entry: Final = dict(_chat_entry("gemini-2.5-flash", {"modalities": ["image", "text"], "n": 2, **row_params}))
+    entry: Final = dict(
+        _chat_entry("gemini-3.1-flash-image", {"modalities": ["image", "text"], "n": 2, **row_params})
+    )
 
     (row,) = _uploaded_rows(config, {**_GEMINI_DEPLOYMENT, **deployment_params}, [entry])
 
     assert "candidate_count" not in _generation_config_of(row)
+
+
+def test_drop_params_drops_only_what_each_vertex_model_refuses_from_batch_rows(
+    config: VertexAIFilesConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    (text_model_row, image_model_row) = _uploaded_rows(
+        config,
+        _GEMINI_DEPLOYMENT,
+        [
+            dict(_chat_entry("gemini-2.5-flash", {"modalities": ["image", "text"], "n": 2})),
+            dict(_chat_entry("gemini-3.1-flash-image", {"modalities": ["text"], "n": 2})),
+        ],
+    )
+
+    assert _generation_config_of(text_model_row) == {
+        "max_output_tokens": 5,
+        "responseModalities": ["TEXT"],
+        "candidate_count": 2,
+    }
+    assert _generation_config_of(image_model_row) == {"max_output_tokens": 5}
 
 
 _SYSTEM_VIDEO_MESSAGES: Final = (

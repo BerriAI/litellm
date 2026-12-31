@@ -4,7 +4,7 @@ from typing import Final
 import httpx
 import pytest
 from pydantic import JsonValue, TypeAdapter
-from respx import MockRouter
+from respx import MockRouter, Route
 
 import litellm
 from litellm.google_genai import agenerate_content_stream
@@ -331,6 +331,228 @@ def test_normalize_response_schema_drops_integer_enums_past_the_enum_budget(
         if integer_enum_sent
         else {"type": "integer"}
     )
+
+
+_ONE_CANDIDATE_MODEL: Final = "gemini-litellm-test-one-candidate"
+_IMAGE_OUTPUT_MODEL: Final = "gemini-litellm-test-image-output"
+_TEXT_OUTPUT_MODEL: Final = "gemini-litellm-test-text-output"
+
+
+@pytest.fixture
+def candidate_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    for route, provider in (("gemini", "gemini"), ("vertex_ai", "vertex_ai-language-models")):
+        monkeypatch.setitem(
+            litellm.model_cost,
+            f"{route}/{_ONE_CANDIDATE_MODEL}",
+            {"litellm_provider": provider, "mode": "chat", "supports_multiple_candidates": False},
+        )
+        monkeypatch.setitem(
+            litellm.model_cost,
+            f"{route}/{_IMAGE_OUTPUT_MODEL}",
+            {"litellm_provider": provider, "mode": "image_generation", "supports_multiple_candidates": True},
+        )
+        monkeypatch.setitem(
+            litellm.model_cost,
+            f"{route}/{_TEXT_OUTPUT_MODEL}",
+            {
+                "litellm_provider": provider,
+                "mode": "chat",
+                "supported_output_modalities": ["text"],
+                "supports_multiple_candidates": True,
+            },
+        )
+
+
+def _native_config(route: str) -> GoogleGenAIConfig:
+    from litellm.llms.vertex_ai.google_genai.transformation import VertexAIGoogleGenAIConfig
+
+    return VertexAIGoogleGenAIConfig() if route == "vertex_ai" else GoogleGenAIConfig()
+
+
+@pytest.mark.usefixtures("candidate_rows")
+@pytest.mark.parametrize("route", ["vertex_ai", "gemini"])
+@pytest.mark.parametrize(
+    ("model", "config", "names"),
+    [
+        pytest.param(_ONE_CANDIDATE_MODEL, {"candidateCount": 2}, "one candidate per request", id="one_candidate"),
+        pytest.param(
+            _IMAGE_OUTPUT_MODEL,
+            {"candidateCount": 2, "responseModalities": ["TEXT", "IMAGE"]},
+            "only when responseModalities is left out",
+            id="image_model_with_response_modalities",
+        ),
+        pytest.param(
+            _IMAGE_OUTPUT_MODEL,
+            {"candidate_count": 2, "response_modalities": ["IMAGE"]},
+            "only when responseModalities is left out",
+            id="snake_case_keys",
+        ),
+    ],
+)
+def test_native_candidate_count_the_model_cannot_return_answers_a_400_naming_it(
+    route: str, model: str, config: dict[str, object], names: str
+) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
+        _native_config(route).map_generate_content_optional_params(config, model)
+
+    assert excinfo.value.status_code == 400
+    assert f"{next(iter(config))}=2 " in excinfo.value.message
+    assert names in excinfo.value.message
+    assert "drop_params" in excinfo.value.message
+
+
+@pytest.mark.usefixtures("candidate_rows")
+@pytest.mark.parametrize("route", ["vertex_ai", "gemini"])
+@pytest.mark.parametrize(
+    ("model", "config", "drop_params", "sends_candidate_count"),
+    [
+        pytest.param(_ONE_CANDIDATE_MODEL, {"candidateCount": 2}, True, False, id="drop_params_drops_it"),
+        pytest.param(
+            _IMAGE_OUTPUT_MODEL,
+            {"candidateCount": 2, "responseModalities": ["IMAGE"]},
+            True,
+            False,
+            id="drop_params_drops_it_next_to_response_modalities",
+        ),
+        pytest.param(_IMAGE_OUTPUT_MODEL, {"candidateCount": 2}, False, True, id="image_model_without_modalities"),
+        pytest.param(
+            _IMAGE_OUTPUT_MODEL,
+            {"candidateCount": 2, "responseModalities": []},
+            False,
+            True,
+            id="image_model_with_empty_response_modalities",
+        ),
+        pytest.param(_ONE_CANDIDATE_MODEL, {"candidateCount": 1}, False, True, id="one_candidate"),
+    ],
+)
+def test_native_candidate_count_reaches_gemini_only_when_the_model_can_return_it(
+    route: str, model: str, config: dict[str, object], drop_params: bool, sends_candidate_count: bool
+) -> None:
+    mapped: Final = _native_config(route).map_generate_content_optional_params(config, model, drop_params=drop_params)
+
+    assert bool({"candidateCount", "candidate_count"} & set(mapped)) is sends_candidate_count
+    assert len(mapped) == len(config) - (not sends_candidate_count)
+
+
+@pytest.mark.usefixtures("candidate_rows")
+def test_native_image_output_a_vertex_model_cannot_give_answers_a_400_naming_it() -> None:
+    with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
+        _native_config("vertex_ai").map_generate_content_optional_params(
+            {"responseModalities": ["TEXT", "IMAGE"]}, _TEXT_OUTPUT_MODEL
+        )
+
+    assert excinfo.value.status_code == 400
+    assert "does not output images" in excinfo.value.message
+
+
+@pytest.mark.usefixtures("candidate_rows")
+def test_native_image_output_on_an_ai_studio_text_model_reaches_gemini() -> None:
+    mapped: Final = _native_config("gemini").map_generate_content_optional_params(
+        {"responseModalities": ["TEXT", "IMAGE"]}, _TEXT_OUTPUT_MODEL
+    )
+
+    assert mapped == {"responseModalities": ["TEXT", "IMAGE"]}
+
+
+@pytest.mark.usefixtures("candidate_rows")
+@pytest.mark.parametrize(
+    ("modalities", "kept"),
+    [pytest.param(["TEXT", "IMAGE"], ("TEXT",), id="keeps_text"), pytest.param(["IMAGE"], None, id="leaves_it_out")],
+)
+def test_native_drop_params_drops_image_output_a_vertex_model_cannot_give_and_keeps_its_candidates(
+    modalities: list[str], kept: tuple[str, ...] | None
+) -> None:
+    mapped: Final = _native_config("vertex_ai").map_generate_content_optional_params(
+        {"candidateCount": 2, "responseModalities": modalities}, _TEXT_OUTPUT_MODEL, drop_params=True
+    )
+
+    assert next((mapped[key] for key in ("responseModalities", "response_modalities") if key in mapped), None) == kept
+    assert 2 in mapped.values()
+
+
+@pytest.mark.usefixtures("candidate_rows")
+def test_native_response_modalities_without_image_on_a_vertex_image_model_answer_a_400() -> None:
+    with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
+        _native_config("vertex_ai").map_generate_content_optional_params(
+            {"responseModalities": ["TEXT"]}, _IMAGE_OUTPUT_MODEL
+        )
+
+    assert "always returns images" in excinfo.value.message
+
+
+@pytest.mark.usefixtures("candidate_rows")
+def test_native_several_candidates_with_response_modalities_without_image_on_a_vertex_image_model_say_leave_it_out() -> (
+    None
+):
+    with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
+        _native_config("vertex_ai").map_generate_content_optional_params(
+            {"candidateCount": 2, "responseModalities": ["TEXT"]}, _IMAGE_OUTPUT_MODEL
+        )
+
+    assert "Leave responseModalities out" in excinfo.value.message
+
+
+@pytest.mark.usefixtures("candidate_rows")
+def test_native_drop_params_leaves_response_modalities_without_image_out_on_a_vertex_image_model() -> None:
+    mapped: Final = _native_config("vertex_ai").map_generate_content_optional_params(
+        {"candidateCount": 2, "responseModalities": ["TEXT"], "temperature": 0.5},
+        _IMAGE_OUTPUT_MODEL,
+        drop_params=True,
+    )
+
+    assert mapped == {"temperature": 0.5}
+
+
+def _one_candidate_route(respx_mock: MockRouter) -> Route:
+    return respx_mock.post(
+        url__regex=rf"https://generativelanguage\.googleapis\.com/v1\w+/models/{_ONE_CANDIDATE_MODEL}:generateContent"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "Hi"}]}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 1, "totalTokenCount": 4},
+            },
+        )
+    )
+
+
+@pytest.mark.usefixtures("candidate_rows")
+@pytest.mark.respx(assert_all_called=False)
+def test_generate_content_with_several_candidates_on_a_one_candidate_model_answers_a_400_before_calling_gemini(
+    respx_mock: MockRouter,
+) -> None:
+    from litellm.google_genai import generate_content
+
+    route: Final = _one_candidate_route(respx_mock)
+
+    with pytest.raises(litellm.UnsupportedParamsError):
+        generate_content(
+            model=f"gemini/{_ONE_CANDIDATE_MODEL}",
+            contents=_CONTENTS,
+            config={"candidateCount": 2},
+            api_key="gemini-offline",
+        )
+
+    assert not route.calls
+
+
+@pytest.mark.usefixtures("candidate_rows")
+def test_generate_content_drop_params_sends_one_candidate_model_no_candidate_count(respx_mock: MockRouter) -> None:
+    from litellm.google_genai import generate_content
+
+    route: Final = _one_candidate_route(respx_mock)
+
+    generate_content(
+        model=f"gemini/{_ONE_CANDIDATE_MODEL}",
+        contents=_CONTENTS,
+        config={"candidateCount": 2, "temperature": 0.5},
+        api_key="gemini-offline",
+        drop_params=True,
+    )
+
+    assert _JSON_OBJECT.validate_json(route.calls.last.request.content)["generationConfig"] == {"temperature": 0.5}
 
 
 _REQUIRED_NAME_IN_BRANCHES: Final = {
