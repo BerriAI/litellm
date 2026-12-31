@@ -18,6 +18,7 @@ OATHBREAKER_MODELS: Final = (
     "oathbreaker-kimi-k3.1-pro",
     "oathbreaker-qwen4-35b-a3b",
     "oathbreaker-hy4.1-flash",
+    "oathbreaker-muse-glimmer-1.5",
 )
 
 

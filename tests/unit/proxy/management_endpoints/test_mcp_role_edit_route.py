@@ -13,12 +13,14 @@ from hypothesis import HealthCheck, assume, example, given, settings
 from hypothesis import strategies as st
 from pydantic import ValidationError
 
+from litellm.constants import LITELLM_PROXY_ADMIN_NAME
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_MCPServerTable, LitellmUserRoles, UpdateMCPServerRequest, UserAPIKeyAuth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.management_endpoints import mcp_management_endpoints as endpoints
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from litellm.types.mcp_server.mcp_toolset import MCPToolset, NewMCPToolsetRequest
 
 _Test = TypeVar("_Test", bound=Callable[..., None])
 SALT: Final = "unit-test-salt"
@@ -348,3 +350,62 @@ def test_limits_and_texts_of_such_a_server_are_still_a_roles_to_change(sent: dic
     status_code, body = _save(_row_of("aaa", _GATEWAYS_OWN[1]), sent, WRITES)
 
     assert status_code == 202, body
+
+
+def _writer(user_id: str | None, team_id: str | None, role: LitellmUserRoles) -> UserAPIKeyAuth:
+    granted: Final = frozenset() if role == LitellmUserRoles.PROXY_ADMIN else WRITES | {Permission.MCP_TOOLSET_CREATE}
+    return UserAPIKeyAuth(user_id=user_id, team_id=team_id, key_alias="ci-bot", user_role=role).with_role_permissions(
+        granted
+    )
+
+
+AUTHORS: Final = (
+    ("u", "t", LitellmUserRoles.INTERNAL_USER, "u"),
+    (None, "t", LitellmUserRoles.INTERNAL_USER, "t"),
+    (None, None, LitellmUserRoles.INTERNAL_USER, "key:ci-bot"),
+    (None, "t", LitellmUserRoles.PROXY_ADMIN, LITELLM_PROXY_ADMIN_NAME),
+)
+
+
+@pytest.mark.parametrize("user_id, team_id, role, author", AUTHORS)
+def test_a_server_save_records_who_made_it(
+    user_id: str | None, team_id: str | None, role: LitellmUserRoles, author: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row: Final = _row_of("aaa", {})
+    monkeypatch.setenv("LITELLM_SALT_KEY", SALT)
+    monkeypatch.setattr(proxy_server, "prisma_client", _Database(row))
+    monkeypatch.setitem(endpoints.global_mcp_server_manager.registry, "s", _discovered(str(row["issuer"])))
+
+    asyncio.run(
+        endpoints.edit_mcp_server(
+            payload=UpdateMCPServerRequest.model_validate({"server_id": "s", "description": "new"}),
+            user_api_key_dict=_writer(user_id, team_id, role),
+            litellm_changed_by=None,
+        )
+    )
+
+    assert row["updated_by"] == author
+
+
+@pytest.mark.parametrize("user_id, team_id, role, author", AUTHORS)
+def test_a_new_toolset_records_who_made_it(
+    user_id: str | None, team_id: str | None, role: LitellmUserRoles, author: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorded: Final[list[str]] = []
+
+    async def create(_client: object, payload: NewMCPToolsetRequest, touched_by: str) -> MCPToolset:
+        recorded.append(touched_by)
+        return MCPToolset(toolset_id="t", toolset_name=payload.toolset_name, tools=[], created_at=NOW)
+
+    monkeypatch.setattr(proxy_server, "prisma_client", _Database(_row_of("aaa", {})))
+    monkeypatch.setattr(endpoints, "create_mcp_toolset", create)
+
+    asyncio.run(
+        endpoints.add_mcp_toolset(
+            payload=NewMCPToolsetRequest(toolset_name="mine", tools=[]),
+            user_api_key_dict=_writer(user_id, team_id, role),
+            litellm_changed_by=None,
+        )
+    )
+
+    assert recorded == [author]
