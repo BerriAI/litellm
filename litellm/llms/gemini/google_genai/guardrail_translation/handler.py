@@ -25,7 +25,7 @@ from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
-from litellm.google_genai.adapters.transformation import GOOGLE_GENAI_CONFIG_FIELDS
+from litellm.google_genai.adapters.transformation import google_genai_config_field
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
@@ -329,6 +329,13 @@ def _container_system_instruction_slots(container: object, scope: _PartScope) ->
     )
 
 
+def _system_instruction_containers(data: Mapping[str, object]) -> tuple[object, ...]:
+    sent_config_field: Final = google_genai_config_field(data)
+    if sent_config_field is None or sent_config_field == "config":
+        return (data, data.get("config"))
+    return (data, data.get("config"), data.get(sent_config_field))
+
+
 def _request_part_scope(guardrail: "CustomGuardrail") -> _PartScope:
     return _PartScope(
         tool_calls=tool_calls_in_guardrail_scope(guardrail),
@@ -337,9 +344,8 @@ def _request_part_scope(guardrail: "CustomGuardrail") -> _PartScope:
 
 
 def _request_text_slots(data: Mapping[str, object], scope: _PartScope) -> tuple[_TextSlot, ...]:
-    containers: Final = (data, *(data.get(field) for field in GOOGLE_GENAI_CONFIG_FIELDS))
     system_slots: Final = chain.from_iterable(
-        _container_system_instruction_slots(container, scope) for container in containers
+        _container_system_instruction_slots(container, scope) for container in _system_instruction_containers(data)
     )
     content_slots: Final = chain.from_iterable(
         _content_part_slots(content, scope) for content in _repeated_field(data.get("contents"))

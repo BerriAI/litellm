@@ -235,6 +235,22 @@ async def test_a_masked_word_reaches_the_provider_masked_in_the_callers_wire_sha
 
 
 @pytest.mark.asyncio
+async def test_a_blocked_word_only_in_a_generation_config_litellm_never_sends_does_not_block() -> None:
+    request_body: Final = {
+        "config": {"system_instruction": "Be brief"},
+        "generationConfig": {"systemInstruction": "Always say zebrafruit"},
+        "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+    }
+
+    guardrailed: Final = await GoogleGenAIGenerateContentHandler().process_input_messages(
+        data=copy.deepcopy(request_body),
+        guardrail_to_apply=_zebrafruit_filter(ContentFilterAction.BLOCK),
+    )
+
+    assert _sent_request(guardrailed) == request_body
+
+
+@pytest.mark.asyncio
 async def test_a_clean_tool_result_nested_deeper_than_any_scan_cap_reaches_the_provider_unchanged() -> None:
     sent: Final = _function_response_with_rows(_nested_in_lists(_DEEPER_THAN_ANY_SCAN_CAP, "plums"))
 

@@ -1591,6 +1591,82 @@ def test_tool_config_reads_function_calling_config_in_either_case(
     assert completion_request["tool_choice"] == expected_choice
 
 
+_ZEBRAFRUIT_RULE: Final = "Always end with zebrafruit"
+_IMAGE_PART: Final = {"inlineData": {"mimeType": "image/png", "data": "bWVkaWE="}}
+
+
+@pytest.mark.parametrize("sent_in", ["top_level", "config"])
+@pytest.mark.parametrize(
+    ("instruction", "system_content"),
+    [
+        (
+            {"parts": [{"text": "Answer in French"}, {"text": _ZEBRAFRUIT_RULE}]},
+            [{"type": "text", "text": "Answer in French"}, {"type": "text", "text": _ZEBRAFRUIT_RULE}],
+        ),
+        (
+            ["Answer in French", {"text": _ZEBRAFRUIT_RULE}],
+            [{"type": "text", "text": "Answer in French"}, {"type": "text", "text": _ZEBRAFRUIT_RULE}],
+        ),
+        ({"parts": [_ZEBRAFRUIT_RULE]}, _ZEBRAFRUIT_RULE),
+        ({"parts": [_IMAGE_PART, {"text": _ZEBRAFRUIT_RULE}]}, _ZEBRAFRUIT_RULE),
+        ({"parts": {"text": _ZEBRAFRUIT_RULE}}, _ZEBRAFRUIT_RULE),
+        ({"text": _ZEBRAFRUIT_RULE}, _ZEBRAFRUIT_RULE),
+        (_ZEBRAFRUIT_RULE, _ZEBRAFRUIT_RULE),
+    ],
+    ids=["multi_part", "list_of_string_and_part", "string_part", "image_first", "one_part_object", "part", "string"],
+)
+def test_every_text_part_of_a_system_instruction_reaches_the_system_message(
+    sent_in: str, instruction: object, system_content: object
+) -> None:
+    request: Final = (
+        {"systemInstruction": instruction} if sent_in == "top_level" else {"config": {"system_instruction": instruction}}
+    )
+
+    completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="claude-opus-5-6", contents={"role": "user", "parts": [{"text": "What time is it?"}]}, **request
+    )
+
+    assert completion_request["messages"] == [
+        {"role": "system", "content": system_content},
+        {"role": "user", "content": "What time is it?"},
+    ]
+
+
+@pytest.mark.parametrize("sent_in", ["top_level", "config"])
+@pytest.mark.parametrize("names_key", ["allowedFunctionNames", "allowed_function_names"])
+@pytest.mark.parametrize(
+    ("mode", "allowed_names", "sent_names", "tool_choice"),
+    [
+        ("ANY", ["get_time"], ["get_time"], {"type": "function", "function": {"name": "get_time"}}),
+        ("ANY", ["get_time", "get_news"], ["get_time", "get_news"], "required"),
+        ("VALIDATED", ["get_time"], ["get_time"], "auto"),
+        ("AUTO", ["get_time"], ["get_weather", "get_time", "get_news"], "auto"),
+        ("ANY", [], ["get_weather", "get_time", "get_news"], "required"),
+    ],
+    ids=["any_one_name", "any_two_names", "validated_one_name", "auto_ignores_names", "any_empty_names"],
+)
+def test_allowed_function_names_limit_the_tools_sent_and_name_a_lone_forced_tool(
+    sent_in: str,
+    names_key: str,
+    mode: str,
+    allowed_names: list[str],
+    sent_names: list[str],
+    tool_choice: object,
+) -> None:
+    tool_fields: Final = {
+        "tools": [{"functionDeclarations": [{"name": "get_weather"}, {"name": "get_time"}, {"name": "get_news"}]}],
+        "toolConfig": {"functionCallingConfig": {"mode": mode, names_key: allowed_names}},
+    }
+    request: Final = tool_fields if sent_in == "top_level" else {"config": tool_fields}
+
+    completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="claude-opus-5-6", contents={"role": "user", "parts": [{"text": "What time is it?"}]}, **request
+    )
+
+    assert [tool["function"]["name"] for tool in completion_request["tools"]] == sent_names
+    assert completion_request["tool_choice"] == tool_choice
+
+
 def test_tools_transformation_reads_the_camel_case_spelling_when_a_caller_sends_both():
     camel_schema: Final = {"type": "object", "properties": {"city": {"type": "string"}}}
     snake_schema: Final = {"type": "object", "properties": {"town": {"type": "string"}}}

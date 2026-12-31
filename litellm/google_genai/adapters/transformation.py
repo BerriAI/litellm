@@ -21,7 +21,7 @@ from typing_extensions import ReadOnly, Required, TypedDict
 
 from litellm import verbose_logger
 from litellm.exceptions import BadRequestError
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, iter_items
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, camel_case, iter_items
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
 from litellm.litellm_core_utils.hidden_params import PricedAtStreamEnd
@@ -38,6 +38,8 @@ from litellm.types.llms.openai import (
     ChatCompletionSystemMessage,
     ChatCompletionTextObject,
     ChatCompletionToolCallFunctionChunk,
+    ChatCompletionToolChoiceFunctionParam,
+    ChatCompletionToolChoiceObjectParam,
     ChatCompletionToolChoiceValues,
     ChatCompletionToolMessage,
     ChatCompletionToolParam,
@@ -106,16 +108,14 @@ class _GenAIFileData(TypedDict, total=False):
     mimeType: ReadOnly[str]
 
 
-class _GenAISystemInstruction(TypedDict, total=False):
-    parts: ReadOnly[Sequence[Mapping[str, str]]]
-
-
 _EMPTY_STR_MAPPING: Final[Mapping[str, str]] = MappingProxyType({})
 _RESPONSE_MIME_TYPE_KEYS: Final = ("responseMimeType", "response_mime_type")
 _RESPONSE_SCHEMA_KEYS: Final = ("responseJsonSchema", "response_json_schema", "responseSchema", "response_schema")
 _TOOL_PARAMETERS_KEYS: Final = ("parametersJsonSchema", "parameters_json_schema", "parameters")
 _FUNCTION_DECLARATIONS_KEYS: Final = ("functionDeclarations", "function_declarations")
 _FUNCTION_CALLING_CONFIG_KEYS: Final = ("functionCallingConfig", "function_calling_config")
+_ALLOWED_FUNCTION_NAMES_KEYS: Final = ("allowedFunctionNames", "allowed_function_names")
+_ALLOWED_FUNCTION_NAMES_MODES: Final = frozenset({"ANY", "VALIDATED"})
 _TOOL_CHOICE_BY_MODE: Final[Mapping[str, ChatCompletionToolChoiceValues]] = MappingProxyType(
     {"AUTO": "auto", "ANY": "required", "NONE": "none"}
 )
@@ -182,11 +182,23 @@ def config_system_instruction(value: object) -> object:
     return {"parts": [{"text": part} if isinstance(part, str) else part for part in parts]}
 
 
-def _config_system_instruction(config: Mapping[str, object]) -> _GenAISystemInstruction | None:
-    content: Final = as_str_mapping(config_system_instruction(_first_present(config, _SYSTEM_INSTRUCTION_KEYS)))
-    parts: Final = _genai_message_parts(content.get("parts")) if content is not None else ()
-    texts: Final = tuple({"text": part["text"]} for part in parts if part["type"] == "text")
-    return _GenAISystemInstruction(parts=texts) if texts else None
+def _system_instruction_texts(value: object) -> tuple[str, ...]:
+    content: Final = as_str_mapping(config_system_instruction(value))
+    parts: Final = _genai_message_parts(_genai_content_parts(content.get("parts"))) if content is not None else ()
+    return tuple(part["text"] for part in parts if part["type"] == "text")
+
+
+def _system_messages(system_instruction: object) -> tuple[ChatCompletionSystemMessage, ...]:
+    texts: Final = _system_instruction_texts(system_instruction)
+    if not texts:
+        return ()
+    if len(texts) == 1:
+        return (ChatCompletionSystemMessage(role="system", content=texts[0]),)
+    return (
+        ChatCompletionSystemMessage(
+            role="system", content=[ChatCompletionTextObject(type="text", text=text) for text in texts]
+        ),
+    )
 
 
 def _function_declarations(tool: object) -> tuple[Mapping[str, object], ...]:
@@ -197,12 +209,41 @@ def _function_declarations(tool: object) -> tuple[Mapping[str, object], ...]:
     return tuple(mapping for item in items if (mapping := as_str_mapping(item)) is not None)
 
 
-def _tool_choice(tool_config: object) -> ChatCompletionToolChoiceValues:
+def _function_calling_config(tool_config: object) -> Mapping[str, object]:
     calling_config: Final = as_str_mapping(
         _first_present(as_str_mapping(tool_config) or _EMPTY_STR_MAPPING, _FUNCTION_CALLING_CONFIG_KEYS)
     )
-    mode: Final = calling_config.get("mode") if calling_config is not None else None
-    return _TOOL_CHOICE_BY_MODE.get(mode, "auto") if isinstance(mode, str) else "auto"
+    return calling_config if calling_config is not None else _EMPTY_STR_MAPPING
+
+
+def _function_calling_mode(tool_config: object) -> str | None:
+    mode: Final = _function_calling_config(tool_config).get("mode")
+    return mode if isinstance(mode, str) else None
+
+
+def _allowed_function_names(tool_config: object) -> frozenset[str]:
+    if _function_calling_mode(tool_config) not in _ALLOWED_FUNCTION_NAMES_MODES:
+        return frozenset()
+    names: Final = _validated(
+        _GENAI_CONTENT_PARTS, _first_present(_function_calling_config(tool_config), _ALLOWED_FUNCTION_NAMES_KEYS)
+    )
+    return frozenset(name for name in names or () if isinstance(name, str))
+
+
+def _tool_choice(tool_config: object) -> ChatCompletionToolChoiceValues:
+    mode: Final = _function_calling_mode(tool_config)
+    allowed_names: Final = _allowed_function_names(tool_config)
+    if mode == "ANY" and len(allowed_names) == 1:
+        return ChatCompletionToolChoiceObjectParam(
+            type="function", function=ChatCompletionToolChoiceFunctionParam(name=next(iter(allowed_names)))
+        )
+    return _TOOL_CHOICE_BY_MODE.get(mode, "auto") if mode is not None else "auto"
+
+
+def _allowed_tools(
+    tools: Sequence[ChatCompletionToolParam], allowed_names: frozenset[str]
+) -> tuple[ChatCompletionToolParam, ...]:
+    return tuple(tool for tool in tools if not allowed_names or tool["function"]["name"] in allowed_names)
 
 
 GOOGLE_GENAI_CONFIG_FIELDS: Final = ("config", "generationConfig", "generation_config")
@@ -213,6 +254,25 @@ def google_genai_config_field(data: object) -> str | None:
     if fields is None:
         return None
     return next((field for field in GOOGLE_GENAI_CONFIG_FIELDS if fields.get(field)), None)
+
+
+def _config_fields_of(config: object) -> Mapping[str, object]:
+    fields: Final = as_str_mapping(config)
+    if fields is not None:
+        return fields
+    return _validated(_CONFIG_FIELDS, attribute_or_none(config, "__dict__")) or _EMPTY_STR_MAPPING
+
+
+def google_genai_sent_config(data: object) -> tuple[str, Mapping[str, object]] | None:
+    fields: Final = as_str_mapping(data)
+    config_field: Final = google_genai_config_field(fields)
+    if fields is None or config_field is None:
+        return None
+    set_at_top_level: Final = frozenset(camel_case(key) for key, value in fields.items() if value)
+    config: Final = _config_fields_of(fields[config_field])
+    return config_field, MappingProxyType(
+        {key: value for key, value in config.items() if camel_case(key) not in set_at_top_level}
+    )
 
 
 def google_genai_request_config(data: object) -> object:
@@ -661,7 +721,7 @@ class GoogleGenAIAdapter:
         contents: object,
         config: Mapping[str, object] | None = None,
         litellm_params: GenericLiteLLMParams | None = None,
-        **kwargs,
+        **kwargs: object,
     ) -> _GenAICompletionRequest:
         """
         Transform generate_content request to litellm completion format
@@ -680,12 +740,13 @@ class GoogleGenAIAdapter:
         system_instruction: Final = (
             kwargs.get("systemInstruction")
             or kwargs.get("system_instruction")
-            or _config_system_instruction(config_fields)
+            or _first_present(config_fields, _SYSTEM_INSTRUCTION_KEYS)
         )
         tools: Final = kwargs.get("tools") or config_fields.get("tools")
         tool_config: Final = (
             kwargs.get("toolConfig") or kwargs.get("tool_config") or _first_present(config_fields, _TOOL_CONFIG_KEYS)
         )
+        allowed_function_names: Final = _allowed_function_names(tool_config)
 
         # Normalize contents to list format
         contents_list: Final = [contents] if _is_single_content(contents) else contents
@@ -723,10 +784,12 @@ class GoogleGenAIAdapter:
             # Check if tools are already in OpenAI format or Google GenAI format
             if isinstance(tools, list) and len(tools) > 0:
                 # Tools are in Google GenAI format, transform them
-                openai_tools: Final = self._transform_google_genai_tools_to_openai(tools)
+                openai_tools: Final = _allowed_tools(
+                    self._transform_google_genai_tools_to_openai(tools), allowed_function_names
+                )
 
                 if openai_tools:
-                    completion_request["tools"] = openai_tools
+                    completion_request["tools"] = list(openai_tools)
 
         # Handle tool_config (tool choice)
         if tool_config:
@@ -810,17 +873,11 @@ class GoogleGenAIAdapter:
     def _transform_contents_to_messages(
         self,
         contents: object,
-        system_instruction: _GenAISystemInstruction | None = None,
+        system_instruction: object = None,
     ) -> list[AllMessageValues]:
         """Transform Google GenAI contents to OpenAI messages format"""
-        system_parts: Final = system_instruction.get("parts", ()) if system_instruction else ()
-        system_messages: Final = (
-            (ChatCompletionSystemMessage(role="system", content=system_parts[0]["text"]),)
-            if system_parts and "text" in system_parts[0]
-            else ()
-        )
         return [
-            *system_messages,
+            *_system_messages(system_instruction),
             *chain.from_iterable(_genai_content_messages(content) for content in iter_items(contents)),
         ]
 
