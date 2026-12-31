@@ -35,6 +35,7 @@ from litellm.constants import (
     CURSOR_CLI_PASS_THROUGH_ROUTE_PREFIX,
     DEFAULT_ACCESS_GROUP_CACHE_TTL,
     DEFAULT_IN_MEMORY_TTL,
+    DEFAULT_MANAGEMENT_OBJECT_IN_MEMORY_CACHE_TTL,
     DEFAULT_MAX_RECURSE_DEPTH,
     EMAIL_BUDGET_ALERT_MAX_SPEND_ALERT_PERCENTAGE,
     END_USER_RESTRICTED_REGISTRY_MAX_SIZE,
@@ -5283,7 +5284,7 @@ def check_model_access_helper(
         or "*" in shared_models
         or SpecialModelNames.all_proxy_models.value in shared_models
     )
-    if model in filtered_models or all_model_access:
+    if model in shared_models or all_model_access:
         return True
     return (
         team_model_wildcards_reach == "own_deployments"
@@ -6223,7 +6224,9 @@ async def can_team_access_model(
     1. First checks native team-level model permissions (current implementation)
     2. If not allowed natively, falls back to access_group_ids on the team
     """
-    team_model_names: Final = await _team_model_public_names(team_object) if team_object else frozenset[str]()
+    team_model_names: Final = (
+        await _team_model_public_names(team_object, llm_router) if team_object else frozenset[str]()
+    )
     try:
         return can_object_call_model(
             model=model,
@@ -6259,29 +6262,33 @@ async def can_team_access_model(
         raise
 
 
-class _TeamModelNamesByWildcards(Protocol):
-    def get(self, key: tuple[str, frozenset[str]], /) -> frozenset[str] | None: ...
-
-    def __setitem__(self, key: tuple[str, frozenset[str]], value: frozenset[str], /) -> None: ...
+_TeamModelNamesKey: TypeAlias = tuple[str, frozenset[str], int]
 
 
-def _team_model_names_cache() -> _TeamModelNamesByWildcards:
+class _TeamModelNamesReads(Protocol):
+    def get(self, key: _TeamModelNamesKey, /) -> tuple[frozenset[str], float] | None: ...
+
+    def __setitem__(self, key: _TeamModelNamesKey, value: tuple[frozenset[str], float], /) -> None: ...
+
+
+def _team_model_names_cache() -> _TeamModelNamesReads:
     return LimitedSizeOrderedDict(max_size=1000)
 
 
-_team_model_public_names_by_wildcards: Final = _team_model_names_cache()
+_team_model_public_names_reads: Final = _team_model_names_cache()
 
 
-async def _team_model_public_names(team_object: LiteLLM_TeamTable) -> frozenset[str]:
+async def _team_model_public_names(team_object: LiteLLM_TeamTable, llm_router: RegistryReader | None) -> frozenset[str]:
     from litellm.proxy.proxy_server import prisma_client
 
     wildcards: Final = frozenset(filter(_is_wildcard_pattern, team_object.models))
     if prisma_client is None or not wildcards:
         return frozenset[str]()
-    key: Final = (team_object.team_id, wildcards)
-    cached: Final = _team_model_public_names_by_wildcards.get(key)
-    if cached is not None:
-        return cached
+    key: Final = (team_object.team_id, wildcards, llm_router.registry().version if llm_router is not None else 0)
+    cached: Final = _team_model_public_names_reads.get(key)
+    started: Final = time.monotonic()
+    if cached is not None and started - cached[1] < _team_model_names_ttl(wildcards, cached[0]):
+        return cached[0]
     from litellm.proxy.management_endpoints.model_management_endpoints import team_model_public_names
 
     try:
@@ -6289,8 +6296,14 @@ async def _team_model_public_names(team_object: LiteLLM_TeamTable) -> frozenset[
     except Exception as e:  # noqa: BLE001  # a failed read leaves the loaded team models to decide, retried next request
         verbose_proxy_logger.warning("Team %s team model names could not be read: %s", team_object.team_id, e)
         return frozenset[str]()
-    _team_model_public_names_by_wildcards[key] = names
+    latest: Final = _team_model_public_names_reads.get(key)
+    if latest is None or latest[1] <= started:
+        _team_model_public_names_reads[key] = (names, started)
     return names
+
+
+def _team_model_names_ttl(wildcards: frozenset[str], names: frozenset[str]) -> int:
+    return DEFAULT_MANAGEMENT_OBJECT_IN_MEMORY_CACHE_TTL if wildcards <= names else DEFAULT_IN_MEMORY_TTL
 
 
 def _group_grants_key(
