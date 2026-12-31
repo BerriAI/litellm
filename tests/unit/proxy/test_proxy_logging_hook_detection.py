@@ -1863,7 +1863,26 @@ class _ReadsMessageContent(CustomGuardrail):
         return response
 
 
-def _paused_chat_answer():
+class _MasksMessageContent(CustomGuardrail):
+    def __init__(self, **kwargs):
+        super().__init__(guardrail_name="masks_message_content", **kwargs)
+
+    async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+        for choice in response.choices:
+            choice.message.content = choice.message.content.replace("alice@example.com", "[MASKED]")
+        return response
+
+
+class _AddsResponseHeader(CustomLogger):
+    async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+        response._hidden_params["additional_headers"] = {"x-checked": "yes"}
+        return response
+
+
+_PAUSED_STOP_DETAILS: Final = {"type": "max_tokens", "resumption": {"type": "available", "token": "state"}}
+
+
+def _paused_chat_answer(content="Step one.", cut_off_blocks=None):
     from litellm.types.utils import Choices, Message, ModelResponse
 
     return ModelResponse(
@@ -1872,11 +1891,12 @@ def _paused_chat_answer():
                 finish_reason="length",
                 message=Message(
                     role="assistant",
-                    content="Step one.",
+                    content=content,
                     provider_specific_fields={
                         "stop_reason": "max_tokens",
-                        "stop_details": {"type": "max_tokens", "resumption": {"type": "available", "token": "state"}},
-                        "incomplete_content": [{"type": "incomplete_text", "text": " Then mail alice@example.com"}],
+                        "stop_details": copy.deepcopy(_PAUSED_STOP_DETAILS),
+                        "incomplete_content": cut_off_blocks
+                        or [{"type": "incomplete_text", "text": " Then mail alice@example.com"}],
                     },
                 ),
             )
@@ -1884,26 +1904,86 @@ def _paused_chat_answer():
     )
 
 
-async def _guarded_paused_chat_answer(monkeypatch, guardrail):
-    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+async def _checked_paused_answer(monkeypatch, callbacks, response=None):
+    monkeypatch.setattr(litellm, "callbacks", callbacks)
     return await ProxyLogging(user_api_key_cache=DualCache()).post_call_success_hook(
         data={"messages": [{"role": "user", "content": "hi"}]},
-        response=_paused_chat_answer(),
+        response=response or _paused_chat_answer(),
         user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876"),
     )
 
 
+def _assert_paused_answer_kept(answer):
+    message = answer.choices[0].message
+    assert message.content == "Step one."
+    assert message.provider_specific_fields["incomplete_content"] == [
+        {"type": "incomplete_text", "text": " Then mail alice@example.com"}
+    ]
+    assert message.provider_specific_fields["stop_details"] == _PAUSED_STOP_DETAILS
+
+
 @pytest.mark.asyncio
-async def test_a_guardrail_reading_only_message_content_checks_a_paused_answer_as_an_ordinary_cut_off_answer(
+async def test_a_logger_check_on_message_content_blocks_a_banned_word_in_a_paused_answers_cut_off_text(monkeypatch):
+    from litellm.enterprise.enterprise_hooks.banned_keywords import ENTERPRISE_BannedKeywords
+
+    monkeypatch.setattr("litellm.banned_keywords_list", ["alice@example.com"], raising=False)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _checked_paused_answer(monkeypatch, [ENTERPRISE_BannedKeywords()])
+
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_reading_message_content_sees_the_cut_off_text_and_the_client_keeps_the_paused_answer(
     monkeypatch,
 ):
     guardrail = _ReadsMessageContent(event_hook=GuardrailEventHooks.post_call, default_on=True)
 
-    guarded = await _guarded_paused_chat_answer(monkeypatch, guardrail)
+    answer = await _checked_paused_answer(monkeypatch, [guardrail])
 
     assert guardrail.seen_contents == ["Step one. Then mail alice@example.com"]
-    assert guarded.choices[0].message.content == "Step one. Then mail alice@example.com"
-    assert guarded.choices[0].message.provider_specific_fields == {
+    _assert_paused_answer_kept(answer)
+
+
+@pytest.mark.asyncio
+async def test_a_paused_answer_keeps_its_token_and_the_header_a_logger_added_when_no_hook_changes_the_answer(
+    monkeypatch,
+):
+    answer = await _checked_paused_answer(monkeypatch, [_AddsResponseHeader()])
+
+    _assert_paused_answer_kept(answer)
+    assert answer._hidden_params["additional_headers"] == {"x-checked": "yes"}
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_that_masks_message_content_turns_a_paused_answer_into_an_ordinary_cut_off_answer(
+    monkeypatch,
+):
+    answer = await _checked_paused_answer(
+        monkeypatch,
+        [_MasksMessageContent(event_hook=GuardrailEventHooks.post_call, default_on=True)],
+        _paused_chat_answer(
+            content="Mail alice@example.com.",
+            cut_off_blocks=[
+                {"type": "incomplete_thinking", "thinking": "The user wants"},
+                {
+                    "type": "incomplete_tool_use",
+                    "tool_use_id": "toolu_1",
+                    "name": "send_mail",
+                    "partial_json": '{"to": "bo',
+                },
+            ],
+        ),
+    )
+
+    message = answer.choices[0].message
+    assert message.content == "Mail [MASKED]."
+    assert message.reasoning_content == "The user wants"
+    assert [(call.id, call.function.name, call.function.arguments) for call in message.tool_calls] == [
+        ("toolu_1", "send_mail", '{"to": "bo')
+    ]
+    assert message.provider_specific_fields == {
         "stop_reason": "max_tokens",
         "stop_details": {"type": "max_tokens", "resumption": {"type": "unavailable"}},
     }
@@ -1917,17 +1997,29 @@ async def test_a_guardrail_reading_only_message_content_checks_a_paused_answer_a
         pytest.param(_ReadsMessageContent(event_hook=GuardrailEventHooks.post_call, default_on=False), id="not_run"),
     ],
 )
-async def test_a_paused_answer_keeps_its_cut_off_text_and_token_when_no_content_only_guardrail_checks_it(
+async def test_a_paused_answer_keeps_its_cut_off_text_and_token_when_no_content_only_hook_checks_it(
     monkeypatch, guardrail
 ):
-    guarded = await _guarded_paused_chat_answer(monkeypatch, guardrail)
+    _assert_paused_answer_kept(await _checked_paused_answer(monkeypatch, [guardrail]))
 
-    message = guarded.choices[0].message
-    assert message.content == "Step one."
-    assert message.provider_specific_fields["incomplete_content"] == [
-        {"type": "incomplete_text", "text": " Then mail alice@example.com"}
-    ]
-    assert message.provider_specific_fields["stop_details"]["resumption"] == {"type": "available", "token": "state"}
+
+@pytest.mark.asyncio
+async def test_a_paused_responses_api_answer_drops_its_cut_off_text_when_a_post_call_hook_runs(monkeypatch):
+    from litellm.types.llms.openai import ResponsesAPIResponse
+
+    response = ResponsesAPIResponse(
+        id="resp_1", created_at=0, output=[], status="incomplete", object="response", model="claude"
+    )
+    response.provider_specific_fields = {
+        "stop_details": copy.deepcopy(_PAUSED_STOP_DETAILS),
+        "incomplete_content": [{"type": "incomplete_text", "text": " Then mail alice@example.com"}],
+    }
+
+    answer = await _checked_paused_answer(monkeypatch, [_AddsResponseHeader()], response)
+
+    assert answer.provider_specific_fields == {
+        "stop_details": {"type": "max_tokens", "resumption": {"type": "unavailable"}}
+    }
 
 
 def test_callback_capabilities_excludes_opted_out_guardrail_from_iterator_overrides(monkeypatch):

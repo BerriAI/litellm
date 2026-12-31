@@ -3295,7 +3295,10 @@ class TestIncompleteContentText:
             )
 
     @pytest.mark.asyncio
-    async def test_a_masking_guardrail_masks_a_cut_off_tool_call_and_cut_off_thinking(self) -> None:
+    async def test_a_masking_guardrail_masks_a_cut_off_tool_call_and_skips_cut_off_thinking_like_finished_thinking(
+        self,
+    ) -> None:
+        guardrail: Final = _RecordingEmailMaskingGuardrail()
         response: Final = self._paused_response(
             content=None,
             cut_off_blocks=(
@@ -3309,12 +3312,11 @@ class TestIncompleteContentText:
             ),
         )
 
-        await OpenAIChatCompletionsHandler().process_output_response(
-            response=response, guardrail_to_apply=_EmailMaskingGuardrail(guardrail_name="mask")
-        )
+        await OpenAIChatCompletionsHandler().process_output_response(response=response, guardrail_to_apply=guardrail)
 
+        assert guardrail.seen_texts == ['{"to": "alice@example.com", "bo']
         assert self._cut_off_blocks(response) == [
-            {"type": "incomplete_thinking", "thinking": "Ask <EMAIL>"},
+            {"type": "incomplete_thinking", "thinking": "Ask alice@example.com"},
             {
                 "type": "incomplete_tool_use",
                 "tool_use_id": "toolu_1",

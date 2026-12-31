@@ -283,9 +283,11 @@ from litellm.litellm_core_utils.total_deadline import TotalTimeoutExpired
 from litellm.llms import load_guardrail_translation_mappings
 from litellm.llms.base_llm.guardrail_translation.utils import (
     as_ordinary_cut_off_answer,
+    chat_answer,
     has_cut_off_content,
     stream_item_field,
     stream_item_items,
+    with_paused_answer_restored,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.custom_httpx.stream_close import aclose_if_supported
@@ -2721,8 +2723,13 @@ def routes_through_apply_guardrail(callback: CustomGuardrail) -> bool:
 _GUARDRAIL_DATA: Final = TypeAdapter(dict[str, object])
 
 
-def _a_post_call_guardrail_reads_only_finished_content(data: Mapping[str, object], llm_router: Router | None) -> bool:
-    guardrail_callbacks, _ = _partition_post_call_callbacks()
+def _runs_a_post_call_hook_outside_apply_guardrail(data: Mapping[str, object], llm_router: Router | None) -> bool:
+    guardrail_callbacks, other_callbacks = _partition_post_call_callbacks()
+    if any(
+        _overrides_hook(callback, "async_post_call_success_hook") or isinstance(callback, CustomLoggerV2)
+        for callback in other_callbacks
+    ):
+        return True
     pipeline_managed: Final = pipeline_managed_guardrail_names(data, "post_call")
     guardrail_data: Final = _GUARDRAIL_DATA.validate_python(
         check_and_merge_model_level_guardrails(data=dict(data), llm_router=llm_router)
@@ -5996,16 +6003,25 @@ class ProxyLogging:
     ) -> LLMResponseTypes:
         from litellm.proxy.proxy_server import llm_router
 
-        checked: Final = (
-            as_ordinary_cut_off_answer(response)
-            if has_cut_off_content(response) and _a_post_call_guardrail_reads_only_finished_content(data, llm_router)
-            else response
-        )
-        run: Final[HookRun[LLMResponseTypes]] = HookRun(response=checked)
+        if not (has_cut_off_content(response) and _runs_a_post_call_hook_outside_apply_guardrail(data, llm_router)):
+            return await self._post_call_success_hooks(data, response, user_api_key_dict, llm_router)
+        checked: Final = as_ordinary_cut_off_answer(response)
+        checked_answer: Final = chat_answer(checked)
+        hooked: Final = await self._post_call_success_hooks(data, checked, user_api_key_dict, llm_router)
+        return with_paused_answer_restored(hooked, response, checked_answer)
+
+    async def _post_call_success_hooks(
+        self,
+        data: dict[str, object],  # mutable-ok: guardrail_to_apply is written into the live request
+        response: LLMResponseTypes,
+        user_api_key_dict: UserAPIKeyAuth,
+        llm_router: Router | None,
+    ) -> LLMResponseTypes:
+        run: Final[HookRun[LLMResponseTypes]] = HookRun(response=response)
         pipeline_response: Final = await self._run_post_call_pipelines(
             data=data,
             user_api_key_dict=user_api_key_dict,
-            response=checked,
+            response=response,
         )
         run.adopt(pipeline_response)
 
