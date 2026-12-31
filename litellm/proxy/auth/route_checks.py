@@ -307,7 +307,7 @@ class RouteChecks:
         route_grants: Final = RouteChecks.grants_reaching_route(route=route, allowed_routes=valid_token.allowed_routes)
 
         if RouteChecks._key_route_entries_cover(
-            forwarded_routes=RouteChecks.forwarded_pass_through_routes(route), allowed_routes=route_grants
+            forwarded_routes=RouteChecks._routes_a_key_grant_must_cover(route), allowed_routes=route_grants
         ):
             return True
 
@@ -414,8 +414,24 @@ class RouteChecks:
         )
 
     @staticmethod
+    def _routes_a_key_grant_must_cover(route: str) -> tuple[str, ...]:
+        """
+        A pass-through may forward ``route`` upstream in any decoded or resolved form, so a key's own route entries
+        must cover each of them. Any other route is served as it arrived, so its own form is the only one.
+        """
+        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass-through endpoints import this module
+            InitPassThroughEndpointHelpers,
+        )
+
+        if RouteChecks.check_route_access(
+            route=route, allowed_routes=LiteLLMRoutes.passthrough_routes_wildcard.value
+        ) or InitPassThroughEndpointHelpers.is_registered_pass_through_route(route=route):
+            return RouteChecks.forwarded_pass_through_routes(route)
+        return (route,)
+
+    @staticmethod
     def _key_route_entries_cover(forwarded_routes: Iterable[str], allowed_routes: Collection[str]) -> bool:
-        """Every route a pass-through may forward the request as falls under one of the key's own route entries."""
+        """Every route the request may reach falls under one of the key's own route entries."""
         return all(
             any(
                 RouteChecks._route_matches_allowed_route(route=forwarded, allowed_route=allowed_route)
