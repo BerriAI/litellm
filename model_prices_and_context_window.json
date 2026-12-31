@@ -108600,7 +108600,6 @@
         "supports_reasoning": true,
         "supports_prompt_caching": true,
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/deepseek-v4-flash-0731"
     },
     "empiriolabs/deepseek-v4-flash-0731:variant1": {
@@ -108874,7 +108873,6 @@
         },
         "supports_prompt_caching": true,
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/glm-4-6v-flashx"
     },
     "empiriolabs/glm-4-7-flashx": {
@@ -108895,7 +108893,6 @@
         },
         "supports_prompt_caching": true,
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/glm-4-7-flashx"
     },
     "empiriolabs/glm-5-1": {
@@ -108913,7 +108910,6 @@
         "supports_reasoning": true,
         "supports_prompt_caching": true,
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/glm-5-1"
     },
     "empiriolabs/glm-5-2": {
@@ -108934,7 +108930,6 @@
         },
         "supports_prompt_caching": true,
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/glm-5-2"
     },
     "empiriolabs/glm-5-2:variant1": {
@@ -108997,7 +108992,6 @@
         },
         "supports_prompt_caching": true,
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/glm-5-3"
     },
     "empiriolabs/glm-5-3-flash": {
@@ -109019,7 +109013,6 @@
         },
         "supports_prompt_caching": true,
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/glm-5-3-flash"
     },
     "empiriolabs/glm-5-4": {
@@ -109082,28 +109075,6 @@
         "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/kimi-k2-7-code"
     },
-    "empiriolabs/kimi-k2-7-code-highspeed": {
-        "litellm_provider": "empiriolabs",
-        "mode": "chat",
-        "max_input_tokens": 262144,
-        "max_output_tokens": 131072,
-        "input_cost_per_token": 1.9e-06,
-        "output_cost_per_token": 8e-06,
-        "cache_read_input_token_cost": 4.4e-07,
-        "supports_system_messages": true,
-        "supports_vision": true,
-        "supports_reasoning": true,
-        "supports_web_search": true,
-        "search_context_cost_per_query": {
-            "search_context_size_low": 0.015,
-            "search_context_size_medium": 0.015,
-            "search_context_size_high": 0.015
-        },
-        "supports_prompt_caching": true,
-        "supports_function_calling": true,
-        "supports_response_schema": true,
-        "source": "https://empiriolabs.ai/models/kimi-k2-7-code-highspeed"
-    },
     "empiriolabs/kimi-k2-7-code:variant1": {
         "litellm_provider": "empiriolabs",
         "mode": "chat",
@@ -109123,7 +109094,6 @@
         },
         "supports_prompt_caching": true,
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/kimi-k2-7-code"
     },
     "empiriolabs/kimi-k3": {
@@ -109654,7 +109624,6 @@
             "search_context_size_high": 0.01
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-5-122b-a10b"
     },
     "empiriolabs/qwen3-5-27b": {
@@ -109676,7 +109645,6 @@
             "search_context_size_high": 0.01
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-5-27b"
     },
     "empiriolabs/qwen3-5-35b-a3b": {
@@ -109698,7 +109666,6 @@
             "search_context_size_high": 0.01
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-5-35b-a3b"
     },
     "empiriolabs/qwen3-5-397b-a17b": {
@@ -109720,7 +109687,6 @@
             "search_context_size_high": 0.01
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-5-397b-a17b"
     },
     "empiriolabs/qwen3-5-4b": {
@@ -109772,7 +109738,6 @@
             "search_context_size_high": 0.015
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-5-flash"
     },
     "empiriolabs/qwen3-5-flash:variant1": {
@@ -109796,7 +109761,6 @@
             "search_context_size_high": 0.01
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-5-flash"
     },
     "empiriolabs/qwen3-5-omni-flash": {
@@ -109834,7 +109798,6 @@
             "search_context_size_high": 0.015
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "supports_audio_input": true,
         "source": "https://empiriolabs.ai/models/qwen3-5-omni-plus"
     },
@@ -109857,7 +109820,6 @@
             "search_context_size_high": 0.015
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-5-plus"
     },
     "empiriolabs/qwen3-5-plus:variant1": {
@@ -109881,7 +109843,6 @@
             "search_context_size_high": 0.01
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-5-plus"
     },
     "empiriolabs/qwen3-6-27b": {
@@ -109901,7 +109862,6 @@
             "search_context_size_high": 0.01
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-6-27b"
     },
     "empiriolabs/qwen3-6-35b-a3b": {
@@ -109938,7 +109898,6 @@
             "search_context_size_high": 0.02
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-6-flash"
     },
     "empiriolabs/qwen3-6-flash:variant1": {
@@ -109960,7 +109919,6 @@
             "search_context_size_high": 0.01
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-6-flash"
     },
     "empiriolabs/qwen3-6-plus": {
@@ -109982,7 +109940,6 @@
             "search_context_size_high": 0.026
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-6-plus"
     },
     "empiriolabs/qwen3-6-plus:variant1": {
@@ -110004,7 +109961,6 @@
             "search_context_size_high": 0.01
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-6-plus"
     },
     "empiriolabs/qwen3-7-flash": {
@@ -110480,7 +110436,6 @@
         },
         "supports_prompt_caching": true,
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/step-3-7-flash"
     },
     "empiriolabs/step-5": {
@@ -110516,7 +110471,6 @@
         },
         "supports_prompt_caching": true,
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "supports_audio_input": true,
         "source": "https://empiriolabs.ai/models/stepaudio-2-5-chat"
     },
@@ -110532,7 +110486,6 @@
         "supports_reasoning": true,
         "supports_prompt_caching": true,
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "supports_audio_input": true,
         "source": "https://empiriolabs.ai/models/stepaudio-3-chat"
     },
