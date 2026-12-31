@@ -4,8 +4,8 @@ Seeds the growing tables with 100,000 and then 1,000,000 rows of other traffic b
 calls each path in a fresh process through the proxy app against that database, as the proxy admin or as a team member
 with a virtual key, and reads the work its statements did from pg_stat_statements and pg_stat_user_tables. Each path
 asks for the probe rows only, so its rows read and shared buffers must stay within the growth budget between the two
-sizes. A path that is over budget on main stays green only through its OVER_BUDGET entry naming the open ticket that
-fixes it, and an entry whose path fits the budget fails so the fix deletes it.
+sizes. A path that is over budget on main stays green only through its OVER_BUDGET entry, which names the open ticket
+that fixes it and the most growth allowed until then. An entry whose path fits the budget fails so the fix deletes it.
 
 Usage: python sql_work_budget.py            (needs DATABASE_URL pointing at a migrated, empty database)
        python sql_work_budget.py measure <anchor>    (one size, called by the run above)
@@ -44,11 +44,19 @@ REPO_ROOT: Final = Path(__file__).resolve().parents[3]
 RUST_QUERY: Final = "litellm/rust/crates/repositories/src/end_user/queries/find_restricted_end_user_ids.sql"
 MEMBER_KEY_ENV: Final = "SQL_WORK_BUDGET_MEMBER_KEY"
 
-OVER_BUDGET: Final[Mapping[str, str]] = MappingProxyType(
+
+@dataclass(frozen=True, slots=True)
+class Allowance:
+    ticket: str
+    rows_read: int
+    buffers: int
+
+
+OVER_BUDGET: Final[Mapping[str, Allowance]] = MappingProxyType(
     {
-        "GET /spend/logs/ui?group_by_session=true": "LIT-11536",
-        "GET /spend/logs/ui as a team member": "LIT-11536",
-        "GET /spend/logs/ui?group_by_session=true as a team member": "LIT-11536",
+        "GET /spend/logs/ui?group_by_session=true": Allowance("LIT-11536", ROW_GROWTH_BUDGET, 28_500),
+        "GET /spend/logs/ui as a team member": Allowance("LIT-11536", 320_000, 20_500),
+        "GET /spend/logs/ui?group_by_session=true as a team member": Allowance("LIT-11536", 305_000, 9_500),
     }
 )
 
@@ -475,10 +483,12 @@ def seed(anchor: datetime, first: int, last: int) -> None:
     )
 
 
+def grew_within(small: Work, large: Work, rows_read: int, buffers: int) -> bool:
+    return large.rows_read <= small.rows_read + rows_read and large.buffers <= small.buffers + buffers
+
+
 def within_budget(small: Work, large: Work) -> bool:
-    return (
-        large.rows_read <= small.rows_read + ROW_GROWTH_BUDGET and large.buffers <= small.buffers + BUFFER_GROWTH_BUDGET
-    )
+    return grew_within(small, large, ROW_GROWTH_BUDGET, BUFFER_GROWTH_BUDGET)
 
 
 def grown_statements(small: Work, large: Work) -> tuple[str, ...]:
@@ -491,32 +501,40 @@ def grown_statements(small: Work, large: Work) -> tuple[str, ...]:
     )
 
 
-def report(name: str, small: Work, large: Work, over_budget: Mapping[str, str]) -> tuple[bool, str]:
+def report(name: str, small: Work, large: Work, over_budget: Mapping[str, Allowance]) -> tuple[bool, str]:
     fits: Final = within_budget(small, large)
-    ticket: Final = over_budget.get(name)
+    allowance: Final = over_budget.get(name)
     sizes: Final = (
         f"{name}\n  {SIZES[0]:,}: rows read {small.rows_read:,}, shared buffers {small.buffers:,}\n"
         f"  {SIZES[1]:,}: rows read {large.rows_read:,}, shared buffers {large.buffers:,}"
     )
-    if fits and ticket is None:
+    if fits and allowance is None:
         return True, sizes
     if fits:
-        return False, f"{sizes}\n  fits the budget now, so delete its OVER_BUDGET entry ({ticket})"
+        return False, f"{sizes}\n  fits the budget now, so delete its OVER_BUDGET entry ({allowance.ticket})"
     grown: Final = "\n".join(grown_statements(small, large))
-    if ticket is not None:
-        return True, f"{sizes}\n  over budget, allowed until {ticket} is fixed\n{grown}"
+    if allowance is not None and grew_within(small, large, allowance.rows_read, allowance.buffers):
+        return True, f"{sizes}\n  over budget, allowed until {allowance.ticket} is fixed\n{grown}"
+    if allowance is not None:
+        return False, (
+            f"{sizes}\n  grew past its OVER_BUDGET allowance of {allowance.rows_read:,} rows read and "
+            f"{allowance.buffers:,} shared buffers while {allowance.ticket} is open, so this change makes it worse\n"
+            f"{grown}"
+        )
     return False, (
         f"{sizes}\n  grew past the budget of {ROW_GROWTH_BUDGET} rows read and {BUFFER_GROWTH_BUDGET} shared buffers. "
         f"Bound the read with a LIMIT or an indexed filter, or add an index\n{grown}"
     )
 
 
-def unknown_allowlist_entries(over_budget: Mapping[str, str], measured: Iterable[str]) -> str | None:
+def unknown_allowlist_entries(over_budget: Mapping[str, Allowance], measured: Iterable[str]) -> str | None:
     unknown: Final = sorted(set(over_budget) - set(measured))
     return f"OVER_BUDGET names paths this job does not measure: {', '.join(unknown)}" if unknown else None
 
 
-def verdict(small: Mapping[str, Work], large: Mapping[str, Work], over_budget: Mapping[str, str]) -> tuple[bool, str]:
+def verdict(
+    small: Mapping[str, Work], large: Mapping[str, Work], over_budget: Mapping[str, Allowance]
+) -> tuple[bool, str]:
     results: Final = tuple(report(name, small[name], work, over_budget) for name, work in large.items())
     return all(passed for passed, _ in results), "\n".join(text for _, text in results)
 

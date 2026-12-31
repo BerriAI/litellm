@@ -41,6 +41,10 @@ SMALL: Final = _work(SMALL_ROWS, SMALL_BUFFERS)
 AT_BUDGET: Final = _work(SMALL_ROWS + budget.ROW_GROWTH_BUDGET, SMALL_BUFFERS + budget.BUFFER_GROWTH_BUDGET)
 ROWS_OVER: Final = _work(SMALL_ROWS + budget.ROW_GROWTH_BUDGET + 1, SMALL_BUFFERS)
 BUFFERS_OVER: Final = _work(SMALL_ROWS, SMALL_BUFFERS + budget.BUFFER_GROWTH_BUDGET + 1)
+ALLOWED_BUFFERS: Final = budget.BUFFER_GROWTH_BUDGET * 10
+ALLOWANCE: Final = budget.Allowance("LIT-1", budget.ROW_GROWTH_BUDGET, ALLOWED_BUFFERS)
+AT_ALLOWANCE: Final = _work(SMALL_ROWS, SMALL_BUFFERS + ALLOWED_BUFFERS)
+PAST_ALLOWANCE: Final = _work(SMALL_ROWS, SMALL_BUFFERS + ALLOWED_BUFFERS + 1)
 
 
 def test_a_path_that_grows_by_exactly_the_budget_passes() -> None:
@@ -71,29 +75,43 @@ def test_an_over_budget_path_names_the_statement_that_grew() -> None:
     assert STEADY_QUERY not in text
 
 
-def test_an_allowlisted_path_still_over_budget_passes() -> None:
-    passed, text = budget.verdict({PATH: SMALL}, {PATH: BUFFERS_OVER}, {PATH: "LIT-1"})
+@pytest.mark.parametrize("large", [BUFFERS_OVER, AT_ALLOWANCE], ids=["just_over_budget", "at_allowance"])
+def test_an_allowlisted_path_over_budget_but_within_its_allowance_passes(large: object) -> None:
+    passed, text = budget.verdict({PATH: SMALL}, {PATH: large}, {PATH: ALLOWANCE})
 
     assert passed, text
     assert "over budget, allowed until LIT-1 is fixed" in text
     assert GROWING_QUERY in text
 
 
+@pytest.mark.parametrize(
+    "large",
+    [PAST_ALLOWANCE, _work(SMALL_ROWS + budget.ROW_GROWTH_BUDGET + 1, SMALL_BUFFERS + ALLOWED_BUFFERS)],
+    ids=["shared_buffers", "rows_read"],
+)
+def test_an_allowlisted_path_that_grows_past_its_allowance_fails(large: object) -> None:
+    passed, text = budget.verdict({PATH: SMALL}, {PATH: large}, {PATH: ALLOWANCE})
+
+    assert not passed, text
+    assert "grew past its OVER_BUDGET allowance" in text
+    assert GROWING_QUERY in text
+
+
 def test_an_allowlisted_path_that_fits_again_fails_and_asks_for_the_entry_to_be_deleted() -> None:
-    passed, text = budget.verdict({PATH: SMALL}, {PATH: AT_BUDGET}, {PATH: "LIT-1"})
+    passed, text = budget.verdict({PATH: SMALL}, {PATH: AT_BUDGET}, {PATH: ALLOWANCE})
 
     assert not passed, text
     assert "fits the budget now, so delete its OVER_BUDGET entry (LIT-1)" in text
 
 
 def test_an_allowlist_entry_for_a_path_the_job_does_not_measure_fails() -> None:
-    problem: Final = budget.unknown_allowlist_entries({PATH: "LIT-1", "GET /gone": "LIT-2"}, (PATH,))
+    problem: Final = budget.unknown_allowlist_entries({PATH: ALLOWANCE, "GET /gone": ALLOWANCE}, (PATH,))
 
     assert problem == "OVER_BUDGET names paths this job does not measure: GET /gone"
 
 
 def test_an_allowlist_that_names_only_measured_paths_passes() -> None:
-    assert budget.unknown_allowlist_entries({PATH: "LIT-1"}, (PATH, OTHER_PATH)) is None
+    assert budget.unknown_allowlist_entries({PATH: ALLOWANCE}, (PATH, OTHER_PATH)) is None
 
 
 def test_the_committed_allowlist_names_only_paths_the_job_measures() -> None:
