@@ -360,7 +360,7 @@ async def _owner_admits(
     return user_can_access_resource_owner(owner, user_api_key_dict)
 
 
-def _explicit_container_id(tool: object) -> str | None:
+def _code_interpreter_container_id(tool: object) -> str | None:
     fields: Final = as_str_mapping(tool)
     if fields is None or fields.get("type") != "code_interpreter":
         return None
@@ -368,8 +368,25 @@ def _explicit_container_id(tool: object) -> str | None:
     return container if isinstance(container, str) else None
 
 
-def _container_ids_in(tools: Iterable[object]) -> frozenset[str]:
-    return frozenset(container_id for container_id in map(_explicit_container_id, tools) if container_id is not None)
+def _referenced_container_id(environment: object) -> str | None:
+    fields: Final = as_str_mapping(environment)
+    if fields is None or fields.get("type") != "container_reference":
+        return None
+    container_id: Final = fields.get("container_id")
+    return container_id if isinstance(container_id, str) else None
+
+
+def _shell_container_id(tool: object) -> str | None:
+    fields: Final = as_str_mapping(tool)
+    return _referenced_container_id(fields.get("environment")) if fields and fields.get("type") == "shell" else None
+
+
+def _tool_container_id(tool: object) -> str | None:
+    return _code_interpreter_container_id(tool) or _shell_container_id(tool)
+
+
+def _present(container_ids: Iterable[str | None]) -> frozenset[str]:
+    return frozenset(container_id for container_id in container_ids if container_id is not None)
 
 
 def _tools_no_sandbox_replaces(data: Mapping[str, object]) -> tuple[object, ...]:
@@ -382,17 +399,21 @@ def _tools_no_sandbox_replaces(data: Mapping[str, object]) -> tuple[object, ...]
 
 
 def _replayed_container_id(item: object) -> str | None:
-    fields: Final = as_str_mapping(item)
-    if fields is None or fields.get("type") != "code_interpreter_call":
-        return None
-    container_id: Final = fields.get("container_id")
-    return container_id if isinstance(container_id, str) else None
+    fields: Final = as_str_mapping(item) or {}
+    match fields.get("type"):
+        case "code_interpreter_call":
+            container_id: Final = fields.get("container_id")
+            return container_id if isinstance(container_id, str) else None
+        case "shell_call":
+            return _referenced_container_id(fields.get("environment"))
+        case _:
+            return None
 
 
 def _replayed_container_ids(data: Mapping[str, object]) -> frozenset[str]:
     extra_body: Final = as_str_mapping(data.get("extra_body")) or {}
     items: Final = (*(as_object_list(data.get("input")) or ()), *(as_object_list(extra_body.get("input")) or ()))
-    return frozenset(container_id for container_id in map(_replayed_container_id, items) if container_id is not None)
+    return _present(map(_replayed_container_id, items))
 
 
 def _deployment_provider(deployment: Mapping[str, object]) -> str | None:
@@ -446,13 +467,18 @@ async def refuse_code_interpreter_containers_the_key_may_not_use(
 ) -> None:
     fallback_targets: Final = tuple(iter_request_fallback_targets(data))
     bodies: Final = (data, *(target for target in fallback_targets if isinstance(target, Mapping)))
-    top_level_tools: Final = (
-        () if top_level_tools_sandboxed else (as_object_list(body.get("tools")) or () for body in bodies)
+    top_level_tools: Final = tuple(chain.from_iterable(as_object_list(body.get("tools")) or () for body in bodies))
+    sandboxable_ids: Final = (
+        frozenset[str]()
+        if top_level_tools_sandboxed
+        else _present(map(_code_interpreter_container_id, top_level_tools))
     )
-    checked_ids: Final = _container_ids_in(
-        chain(chain.from_iterable(top_level_tools), chain.from_iterable(map(_tools_no_sandbox_replaces, bodies)))
+    checked_ids: Final = (
+        sandboxable_ids
+        | _present(map(_shell_container_id, top_level_tools))
+        | _present(map(_tool_container_id, chain.from_iterable(map(_tools_no_sandbox_replaces, bodies))))
     ).union(*map(_replayed_container_ids, bodies))
-    if not checked_ids or is_proxy_admin(user_api_key_dict):
+    if not checked_ids or is_proxy_admin(user_api_key_dict) or await _get_prisma_client() is None:
         return
     providers: Final = _container_provider_candidates(
         (data.get("model"), *map(fallback_target_model_name, fallback_targets)), user_api_key_dict.team_id, llm_router
@@ -464,8 +490,8 @@ async def refuse_code_interpreter_containers_the_key_may_not_use(
 
 def _container_refusal_message(container_id: str) -> str:
     return (
-        f"This key cannot use code_interpreter container '{container_id}'. Only the key that created it through "
-        "this proxy (or its team, when the container is shared) or a proxy admin can use it."
+        f"This key cannot use container '{container_id}'. Only its owner (the user, or the team when the container "
+        "is shared, that created it through this proxy) or a proxy admin can use it."
     )
 
 

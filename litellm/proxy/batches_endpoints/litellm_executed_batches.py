@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, runtime_checkable
 
 import httpx
+from fastapi import HTTPException
 from openai.types.batch import Errors
 from openai.types.batch_error import BatchError
 from openai.types.batch_request_counts import BatchRequestCounts
@@ -444,9 +445,8 @@ def _error_body(error: Exception) -> _ErrorBody:
             "error": {"message": error.message, "type": error.type, "param": error.param, "code": error.code}
         }
         return proxy_body
-    body: Final[_ErrorBody] = {
-        "error": {"message": str(error), "type": type(error).__name__, "param": None, "code": None}
-    }
+    message: Final = str(error.detail) if isinstance(error, HTTPException) else str(error)
+    body: Final[_ErrorBody] = {"error": {"message": message, "type": type(error).__name__, "param": None, "code": None}}
     return body
 
 

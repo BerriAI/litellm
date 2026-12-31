@@ -4696,7 +4696,7 @@ class TestResponsesWSFirstFrameModelAuth:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("sandboxed", [False, True], ids=["no-sandbox", "sandbox-for-every-provider"])
-    @pytest.mark.parametrize("carrier", ["tools", "extra_body", "replayed_call"])
+    @pytest.mark.parametrize("carrier", ["tools", "extra_body", "replayed_call", "shell"])
     @pytest.mark.parametrize("nested", [True, False])
     async def test_frame_guard_refuses_a_code_interpreter_container_of_another_user(
         self,
@@ -4722,6 +4722,11 @@ class TestResponsesWSFirstFrameModelAuth:
             "replayed_call": {
                 "input": [dict(_REPLAYED_CONTAINER_CALL), {"role": "user", "content": "write a file"}],
                 "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+            },
+            "shell": {
+                "tools": [
+                    {"type": "shell", "environment": {"type": "container_reference", "container_id": "cntr_owned_by_a"}}
+                ]
             },
         }[carrier]
         body: Final = {"input": "list /mnt/data", **carried}

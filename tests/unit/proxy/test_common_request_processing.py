@@ -21086,8 +21086,8 @@ _CONTAINER_STRANGER: Final = ProxyUserAPIKeyAuth(api_key="key-b", user_id="user-
 _CONTAINER_PROVIDER_BASE: Final = "https://container-provider.example/v1"
 _FOREIGN_CONTAINER_TOOLS: Final = ({"type": "code_interpreter", "container": "cntr_owned_by_a"},)
 _CONTAINER_REFUSAL: Final = (
-    "This key cannot use code_interpreter container 'cntr_owned_by_a'. Only the key that created it through this "
-    "proxy (or its team, when the container is shared) or a proxy admin can use it."
+    "This key cannot use container 'cntr_owned_by_a'. Only its owner (the user, or the team when the container is "
+    "shared, that created it through this proxy) or a proxy admin can use it."
 )
 
 
@@ -21099,6 +21099,11 @@ _CONTAINER_CARRIERS: Final = (
     "replayed_call",
     "extra_body.replayed_call",
     "fallbacks.replayed_call",
+    "shell",
+    "replayed_shell_call",
+)
+_SHELL_CONTAINER_TOOL: Final = MappingProxyType(
+    {"type": "shell", "environment": {"type": "container_reference", "container_id": "cntr_owned_by_a"}}
 )
 _REPLAYED_CONTAINER_CALL: Final = MappingProxyType(
     {
@@ -21131,6 +21136,23 @@ def _carried_container_tools(carrier: str) -> dict[str, object]:
         return {"extra_body": replay}
     if carrier == "fallbacks.replayed_call":
         return {"fallbacks": [{"model": "container-model", **replay}]}
+    if carrier == "shell":
+        return {"tools": [dict(_SHELL_CONTAINER_TOOL)]}
+    if carrier == "replayed_shell_call":
+        return {
+            "input": [
+                {
+                    "type": "shell_call",
+                    "id": "sh_replayed",
+                    "call_id": "call_replayed",
+                    "action": {"commands": ["ls /mnt/data"]},
+                    "environment": dict(_SHELL_CONTAINER_TOOL)["environment"],
+                    "status": "completed",
+                },
+                {"role": "user", "content": "write a file"},
+            ],
+            "tools": [{"type": "shell", "environment": {"type": "container_auto"}}],
+        }
     return {
         "extra_body": {
             "input": [{"type": "configuration_update", "tools": {"add": [{"definition": tool} for tool in tools]}}]
@@ -21288,6 +21310,31 @@ async def test_pre_call_skips_top_level_containers_only_when_the_sandbox_replace
     assert await outcome(_container_turn(path)) == (None if skipped else 403)
     assert await outcome(_container_turn(path, carrier="extra_body.tools")) == 403
     assert await outcome(_container_turn(path, carrier="extra_body.input")) == 403
+    assert await outcome(_container_turn(path, carrier="shell")) == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_database", [False, True], ids=["no-database", "database"])
+async def test_pre_call_checks_named_containers_only_when_the_proxy_can_record_owners(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, has_database: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    if has_database:
+        await request.getfixturevalue("container_owners").record("cntr_owned_by_a", _CONTAINER_OWNER)
+
+    async def outcome(carrier: str) -> int | None:
+        try:
+            await _container_pre_call(
+                _container_turn("/v1/responses", carrier=carrier), _CONTAINER_STRANGER, "aresponses", "/v1/responses"
+            )
+        except HTTPException as refusal:
+            return refusal.status_code
+        return None
+
+    assert await outcome("tools") == (403 if has_database else None)
+    assert await outcome("shell") == (403 if has_database else None)
 
 
 @pytest.mark.asyncio
@@ -21336,6 +21383,7 @@ async def test_pre_call_checks_a_raw_container_under_the_provider_the_model_rout
         ("/v1/chat/completions", "fallbacks"),
         ("/v1/messages", "extra_body.tools"),
         ("/v1/responses", "replayed_call"),
+        ("/v1/responses", "shell"),
     ],
 )
 async def test_a_key_naming_another_users_code_interpreter_container_never_reaches_the_provider(

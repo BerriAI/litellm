@@ -23,8 +23,8 @@ CONTAINER: Final = "cntr_owned_by_a"
 def _refused(container_id: str = CONTAINER) -> tuple[int, str]:
     return (
         403,
-        f"This key cannot use code_interpreter container '{container_id}'. Only the key that created it through "
-        "this proxy (or its team, when the container is shared) or a proxy admin can use it.",
+        f"This key cannot use container '{container_id}'. Only its owner (the user, or the team when the container "
+        "is shared, that created it through this proxy) or a proxy admin can use it.",
     )
 
 
@@ -419,6 +419,77 @@ async def test_a_refusal_reads_the_same_for_a_foreign_and_an_untracked_container
 
     assert foreign == _refused(CONTAINER)
     assert untracked == _refused("cntr_untracked")
+
+
+def _shell_naming(container_id: str) -> dict[str, object]:
+    return {"type": "shell", "environment": {"type": "container_reference", "container_id": container_id}}
+
+
+def _replayed_shell_call(container_id: str) -> dict[str, object]:
+    return {
+        "type": "shell_call",
+        "id": "sh_replayed",
+        "call_id": "call_replayed",
+        "action": {"commands": ["ls /mnt/data"]},
+        "environment": {"type": "container_reference", "container_id": container_id},
+        "status": "completed",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sandboxed", [False, True], ids=["no-sandbox", "sandbox-for-every-provider"])
+@pytest.mark.parametrize(
+    "request_shape",
+    [
+        {"tools": [_shell_naming(CONTAINER)]},
+        {"extra_body": {"tools": [_shell_naming(CONTAINER)]}},
+        {"input": [{"type": "configuration_update", "tools": {"add": [{"definition": _shell_naming(CONTAINER)}]}}]},
+        {"fallbacks": [{"model": "gpt-4o", "tools": [_shell_naming(CONTAINER)]}]},
+        {"input": [_replayed_shell_call(CONTAINER), {"role": "user", "content": "write a file"}]},
+        {"extra_body": {"input": [_replayed_shell_call(CONTAINER)]}},
+    ],
+    ids=[
+        "shell-tool",
+        "extra-body-shell-tool",
+        "configuration-update-shell-tool",
+        "fallback-shell-tool",
+        "replayed-shell-call",
+        "extra-body-replayed-shell-call",
+    ],
+)
+async def test_a_shell_tool_or_call_naming_a_container_is_checked_like_code_interpreter(
+    container_owners: ContainerOwners, request_shape: Mapping[str, object], sandboxed: bool
+) -> None:
+    await container_owners.record(CONTAINER, OWNER)
+    turn: Final = {"model": "gpt-4o", "input": "run it", **request_shape}
+
+    assert await _refusal(turn, OTHER, None, sandboxed) == _refused()
+    assert await _refusal(turn, OWNER, None, sandboxed) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "environment",
+    [{"type": "container_auto"}, {"type": "local"}, None, {"type": "container_reference"}],
+    ids=["auto", "local", "none", "reference-without-an-id"],
+)
+async def test_a_shell_tool_that_names_no_existing_container_is_admitted_without_a_lookup(
+    container_owners: ContainerOwners, environment: object
+) -> None:
+    assert await _refusal({"model": "gpt-4o", "tools": [{"type": "shell", "environment": environment}]}, OTHER) is None
+    assert container_owners.table.lookups == []
+
+
+@pytest.mark.asyncio
+async def test_without_a_database_a_key_may_name_any_container_as_it_could_before(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+
+    assert await _refusal(_naming("cntr_untracked"), OTHER) is None
+    assert await _refusal({"model": "gpt-4o", "tools": [_shell_naming("cntr_untracked")]}, OTHER) is None
 
 
 @pytest.mark.asyncio

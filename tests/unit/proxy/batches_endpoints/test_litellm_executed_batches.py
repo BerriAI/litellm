@@ -1412,7 +1412,7 @@ async def test_responses_row_cannot_claim_another_keys_semantic_cache_scope() ->
     ],
 )
 @pytest.mark.parametrize("sandboxed", [False, True], ids=["no-sandbox", "sandbox-for-every-provider"])
-@pytest.mark.parametrize("carrier", ["tools", "extra_body", "replayed_call"])
+@pytest.mark.parametrize("carrier", ["tools", "extra_body", "replayed_call", "shell"])
 async def test_a_row_naming_another_users_code_interpreter_container_fails_without_a_provider_call(
     monkeypatch: pytest.MonkeyPatch,
     container_owners: ContainerOwners,
@@ -1450,6 +1450,14 @@ async def test_a_row_naming_another_users_code_interpreter_container_fails_witho
                     ],
                     "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
                 },
+                "shell": {
+                    "tools": [
+                        {
+                            "type": "shell",
+                            "environment": {"type": "container_reference", "container_id": "cntr_owned_by_a"},
+                        }
+                    ]
+                },
             }[carrier],
         },
     }
@@ -1463,6 +1471,10 @@ async def test_a_row_naming_another_users_code_interpreter_container_fails_witho
     error_response: Final = stranger.uploads.calls[0].lines()["a"]["response"]
     assert isinstance(error_response, dict)
     assert error_response["status_code"] == 403
+    assert error_response["body"]["error"]["message"] == (
+        "This key cannot use container 'cntr_owned_by_a'. Only its owner (the user, or the team when the container is "
+        "shared, that created it through this proxy) or a proxy admin can use it."
+    )
     assert getattr(stranger.router, method).await_count == 0
     assert admitted.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
     assert getattr(owned.router, method).await_count == 1
