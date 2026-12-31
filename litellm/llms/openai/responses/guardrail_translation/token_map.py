@@ -66,13 +66,14 @@ def _restored_annotation(annotation: object, position: Position) -> object | Non
         return annotation
     start: Final = stream_item_field(annotation, "start_index")
     end: Final = stream_item_field(annotation, "end_index")
-    if not isinstance(start, int) or not isinstance(end, int):
+    if not isinstance(start, int) or not isinstance(end, int) or not 0 <= start <= end:
         return annotation
     left: Final = position(start, right=False)
-    right: Final = position(end, right=True)
+    inclusive: Final = kind == "container_file_citation"
+    right: Final = position(end + int(inclusive), right=True)
     if left is None or right is None:
         return None
-    return _with_field(_with_field(annotation, "start_index", left), "end_index", right)
+    return _with_field(_with_field(annotation, "start_index", left), "end_index", right - int(inclusive))
 
 
 def _with_children(item: object, field: str, restore: Callable[[object], object]) -> object:

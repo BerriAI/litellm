@@ -258,10 +258,10 @@ def test_citation_in_structured_output_tracks_escaping_inside_an_embedded_json_s
     raw: Final = json.dumps({"body": json.dumps({"contact": _TOKEN}), "source": "Report"})
     restored: Final = json.dumps({"body": json.dumps({"contact": _VALUE}), "source": "Report"})
     start: Final = raw.index("Report")
-    annotation: Final = {"type": "container_file_citation", "start_index": start, "end_index": start + len("Report")}
+    annotation: Final = {"type": "container_file_citation", "start_index": start, "end_index": start + len("Report") - 1}
     part: Final = {"type": "output_text", "text": raw, "annotations": [annotation]}
     client: Final = ResponsesTokenRestorer(_RESTORER.token_map, True)
-    expected: Final = {**annotation, "start_index": restored.index("Report"), "end_index": restored.index("Report") + 6}
+    expected: Final = {**annotation, "start_index": restored.index("Report"), "end_index": restored.index("Report") + 5}
     assert client.reply({"output": [{"type": "message", "content": [part]}]}) == {
         "output": [{"type": "message", "content": [{**part, "text": restored, "annotations": [expected]}]}]
     }

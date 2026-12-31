@@ -329,6 +329,20 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
                     "title": "Report",
                 },
             )(request)
+        if request.target == "/v1/responses" and "cite the file" in sent:
+            return responses_backend(
+                "container",
+                stream=body.get("stream") is True,
+                text=f"{EMAIL_PLACEHOLDER} Report",
+                citation={
+                    "type": "container_file_citation",
+                    "start_index": 0,
+                    "end_index": len(EMAIL_PLACEHOLDER) - 2,
+                    "file_id": "file_report",
+                    "container_id": "container_report",
+                    "filename": "report.txt",
+                },
+            )(request)
         if request.target == "/v1/responses" and "cite the report" in sent:
             cited_text: Final = f"{EMAIL_PLACEHOLDER} Report"
             return responses_backend(
@@ -1146,11 +1160,12 @@ def test_a_guardrail_that_returned_a_token_map_can_still_block_the_reply(rig: Ri
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
-def test_responses_citation_points_at_the_report_in_the_restored_client_text(rig: Rig, stream: bool) -> None:
+@pytest.mark.parametrize("source", ["report", "file"])
+def test_responses_citation_points_at_the_cited_restored_text(rig: Rig, stream: bool, source: str) -> None:
     response: Final = rig.gateway.request(
         "POST",
         "/v1/responses",
-        {"model": MODEL, "input": f"Email {EMAIL} and cite the report", "guardrails": [TOKEN_MAP], "stream": stream},
+        {"model": MODEL, "input": f"Email {EMAIL} and cite the {source}", "guardrails": [TOKEN_MAP], "stream": stream},
     )
     assert response.status_code == 200, response.text
     events: Final = _payloads(response.text, stream)
@@ -1159,9 +1174,13 @@ def test_responses_citation_points_at_the_report_in_the_restored_client_text(rig
     (part,) = list_value(object_value(message)["content"])
     text: Final = ResponseOutputText.model_validate(part)
     (citation,) = text.annotations
-    assert citation.type == "url_citation"
     assert text.text == f"{EMAIL} Report"
-    assert text.text[citation.start_index : citation.end_index] == "Report"
+    if source == "file":
+        assert citation.type == "container_file_citation"
+        assert text.text[citation.start_index : citation.end_index + 1] == EMAIL
+    else:
+        assert citation.type == "url_citation"
+        assert text.text[citation.start_index : citation.end_index] == "Report"
     if stream:
         (added,) = (e for e in events if e["type"] == "response.output_text.annotation.added")
         native: Final = object_value(added["annotation"])
