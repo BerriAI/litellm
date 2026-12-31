@@ -5809,13 +5809,9 @@ def _guardrail_entry_names(entry: object) -> tuple[str, ...]:
 
 
 def _guardrail_names(bucket: object) -> frozenset[str]:
-    if not isinstance(bucket, Mapping):
-        return frozenset()
-    guardrails: Final = cast("Mapping[str, object]", bucket).get("guardrails")  # cast-ok: request buckets are str-keyed
-    if not isinstance(guardrails, list):
-        return frozenset()
-    entries: Final = cast("list[object]", guardrails)  # cast-ok: entries are narrowed one by one
-    return frozenset(itertools.chain.from_iterable(_guardrail_entry_names(entry) for entry in entries))
+    fields: Final = as_str_mapping(bucket)
+    entries: Final = as_object_list(fields.get("guardrails")) if fields is not None else None
+    return frozenset(itertools.chain.from_iterable(_guardrail_entry_names(entry) for entry in entries or ()))
 
 
 def _directly_enabled_guardrail_names(data: Mapping[str, object]) -> frozenset[str]:
