@@ -2502,10 +2502,12 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 return _with_managed_background_marker(create_request)
         elif call_type in _GENERATE_CONTENT_CALL_TYPES:
             await self.check_file_ids_access(
-                _generate_content_file_ids(data), user_api_key_dict, include_gemini_files_api_uris=True
+                _generate_content_file_ids(_REQUEST_FIELDS.validate_python(data)),
+                user_api_key_dict,
+                include_gemini_files_api_uris=True,
             )
         elif call_type == CallTypes.acreate_interaction.value:
-            interaction_input: Final = data.get("input")
+            interaction_input: Final = _REQUEST_FIELDS.validate_python(data).get("input")
             responses_input: Final[list[dict[str, object]]] = [
                 {"role": "user", "content": list(_interaction_parts(interaction_input))}
             ]
@@ -2520,7 +2522,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             )
         elif call_type == CallTypes.anthropic_messages.value:
             await self.check_file_ids_access(
-                _anthropic_messages_file_ids(data.get("messages")),
+                _anthropic_messages_file_ids(_REQUEST_FIELDS.validate_python(data).get("messages")),
                 user_api_key_dict,
                 include_gemini_files_api_uris=True,
             )
