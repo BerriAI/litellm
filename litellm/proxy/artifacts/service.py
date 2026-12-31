@@ -63,11 +63,12 @@ _STORED_CONTENT_TYPE: Final = "application/octet-stream"
 _WITH_SHARES: Final = {"owner": True, "shares": {"include": {"user": True}}}
 _ARTIFACT_ID: Final = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _UserId: TypeAlias = Annotated[str, StringConstraints(min_length=1, max_length=256)]
+_MAX_TAG_LENGTH: Final = 64
 _ArtifactTag: TypeAlias = Annotated[
     str,
-    StringConstraints(
-        strip_whitespace=True, to_lower=True, min_length=1, max_length=64, pattern=r"^[^\x00-\x1f\x7f]+$"
-    ),
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=_MAX_TAG_LENGTH, pattern=r"^[^\x00-\x1f\x7f]+$"),
+    AfterValidator(str.casefold),
+    Field(max_length=_MAX_TAG_LENGTH),
 ]
 
 

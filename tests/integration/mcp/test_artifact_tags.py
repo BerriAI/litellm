@@ -36,27 +36,27 @@ def test_mcp_publishes_and_finds_artifacts_with_all_requested_tags(artifact_gate
         assert _artifact_ids(_artifact_result(caller, "litellm_find_artifacts", search)) == (old["artifact_id"],)
 
         daily: Final = _artifact_result(caller, "litellm_publish_artifact", {**page, "tags": ["sweep"]})
-        urgent: Final = _artifact_result(
-            caller, "litellm_publish_artifact", {**page, "tags": [" Sweep ", "sweep", "Urgent"]}
+        two_tags: Final = _artifact_result(
+            caller, "litellm_publish_artifact", {**page, "tags": [" Sweep ", "sweep", "Straße", "STRASSE"]}
         )
-        urgent_id: Final = string_value(urgent["artifact_id"])
-        assert _artifact_tags(urgent) == ("sweep", "urgent")
+        two_tag_id: Final = string_value(two_tags["artifact_id"])
+        assert _artifact_tags(two_tags) == ("strasse", "sweep")
         for tool in ("litellm_list_artifacts", "litellm_find_artifacts"):
             criteria: Final = search if tool == "litellm_find_artifacts" else {}
-            matches: Final = _artifact_result(caller, tool, {**criteria, "tags": ["SWEEP", "urgent"]})
-            assert _artifact_ids(matches) == (urgent_id,)
+            matches: Final = _artifact_result(caller, tool, {**criteria, "tags": ["SWEEP", "straße"]})
+            assert _artifact_ids(matches) == (two_tag_id,)
             (result,) = list_value(matches["artifacts"])
-            assert _artifact_tags(object_value(result)) == ("sweep", "urgent")
+            assert _artifact_tags(object_value(result)) == ("strasse", "sweep")
             sweep: Final = _artifact_result(caller, tool, {**criteria, "tags": ["sweep"]})
-            assert set(_artifact_ids(sweep)) == {daily["artifact_id"], urgent_id}
+            assert set(_artifact_ids(sweep)) == {daily["artifact_id"], two_tag_id}
 
-        republished: Final = _artifact_result(caller, "litellm_publish_artifact", {**page, "artifact_id": urgent_id})
-        assert republished["tags"] == urgent["tags"]
+        republished: Final = _artifact_result(caller, "litellm_publish_artifact", {**page, "artifact_id": two_tag_id})
+        assert republished["tags"] == two_tags["tags"]
         cleared: Final = _artifact_result(
-            caller, "litellm_publish_artifact", {**page, "artifact_id": urgent_id, "tags": []}
+            caller, "litellm_publish_artifact", {**page, "artifact_id": two_tag_id, "tags": []}
         )
         assert cleared["tags"] == []
-        assert _artifact_ids(_artifact_result(caller, "litellm_find_artifacts", {**search, "tags": ["urgent"]})) == ()
+        assert _artifact_ids(_artifact_result(caller, "litellm_find_artifacts", {**search, "tags": ["strasse"]})) == ()
 
 
 def test_rest_tag_edits_respect_visibility_and_filter_before_offset(artifact_gateway: Gateway) -> None:
