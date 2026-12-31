@@ -26,7 +26,6 @@ from litellm.integrations.custom_guardrail import (
 )
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, keyword_arguments
-from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.prompt_templates.factory import becomes_anthropic_container_upload
 from litellm.litellm_core_utils.tool_fields import (
     BridgedTool,
@@ -68,6 +67,7 @@ from litellm.responses.litellm_completion_transformation.claude_hosted_tools imp
     routed_base_model,
 )
 from litellm.responses.litellm_completion_transformation.tool_search import provider_builds_anthropic_request
+from litellm.responses.main import dispatched_model_name
 from litellm.types.guardrails import GuardrailEventHooks, LitellmParams
 from litellm.types.llms.anthropic import (
     ANTHROPIC_HOSTED_TOOLS,
@@ -388,7 +388,7 @@ def _claude_computer_tool_type(data: Mapping[str, object]) -> str:
     provider: Final = data.get("custom_llm_provider")
     if not isinstance(model, str):
         return CLAUDE_COMPUTER_TOOLSET_TYPE
-    provider_model, _ = resolve_model_and_provider_for_metadata(model, provider if isinstance(provider, str) else None)
+    provider_model: Final = dispatched_model_name(model, provider if isinstance(provider, str) else None)
     return claude_computer_use_tool_type(provider_model, routed_base_model(data)) or CLAUDE_COMPUTER_TOOLSET_TYPE
 
 

@@ -2584,8 +2584,9 @@ class TestToolPermissionGuardrailContainerUploads:
             ("anthropic/claude-opus-5-6", {"tool_name": r"^computer$"}),
             ("anthropic/claude-sonnet-4-6", {"tool_type": r"^computer_2\d+$"}),
             ("anthropic/claude-sonnet-4-6", {"tool_name": r"^computer$"}),
+            ("anthropic/responses/claude-sonnet-4-6", {"tool_type": r"^computer_2\d+$"}),
         ],
-        ids=["toolset-type", "toolset-name", "native-type", "native-name"],
+        ids=["toolset-type", "toolset-name", "native-type", "native-name", "native-type-responses-route"],
     )
     @pytest.mark.parametrize("call_type", [CallTypes.aresponses, CallTypes.responses])
     async def test_block_mode_rejects_computer_use_preview_by_the_rule_on_the_computer_tool_claude_gets(
@@ -2598,6 +2599,19 @@ class TestToolPermissionGuardrailContainerUploads:
 
         assert excinfo.value.status_code == 400
         assert "'deny_computer'" in excinfo.value.detail["detection_message"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", ["anthropic/claude-sonnet-4-6", "anthropic/responses/claude-sonnet-4-6"])
+    async def test_a_rule_on_the_toolset_type_lets_through_the_native_computer_tool_claude_4_gets(
+        self, model: str
+    ) -> None:
+        request: Final = self._computer_use_request(model)
+
+        sent: Final = await self._deployment_call(
+            self._rule_guardrail({"tool_type": r"^computer_toolset_.*$"}, "block"), request, CallTypes.aresponses
+        )
+
+        assert sent == request
 
     @pytest.mark.asyncio
     async def test_rewrite_mode_removes_only_the_denied_hosted_tool_when_claude_gets_both(self) -> None:
