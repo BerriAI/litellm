@@ -39,7 +39,11 @@ const submittedPayload = (): Record<string, unknown> =>
 describe("RegenerateKeyModal submit payload", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    const dateNow = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-06-06T12:00:00Z"));
     mockRegenerateKeyCall.mockResolvedValue({ key: "sk-new-regenerated-key", token: "new-token-hash" });
+    return () => {
+      dateNow.mockRestore();
+    };
   });
 
   it("sends the seeded key fields untouched, with grace_period blank and no unchanged budget", async () => {

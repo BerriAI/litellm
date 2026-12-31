@@ -3307,7 +3307,7 @@ if MCP_AVAILABLE:
 
     @router.get(
         "/server/{server_id}/oauth-user-credential/status",
-        openapi_extra=route_category(RouteCategory.AUTH),
+        openapi_extra={**route_category(RouteCategory.AUTH), "x-litellm-admin-mcp": True},
         description="Check whether the calling user has a stored OAuth2 credential for this MCP server",
         dependencies=[Depends(user_api_key_auth)],
         response_model=MCPOAuthUserCredentialStatus,
@@ -3348,7 +3348,7 @@ if MCP_AVAILABLE:
 
     @router.get(
         "/user-credentials",
-        openapi_extra=route_category(RouteCategory.USER_CREDENTIALS),
+        openapi_extra={**route_category(RouteCategory.USER_CREDENTIALS), "x-litellm-admin-mcp": True},
         description="List all OAuth2 MCP credentials stored for the calling user",
         dependencies=[Depends(user_api_key_auth)],
         response_model=list[MCPUserCredentialListItem],

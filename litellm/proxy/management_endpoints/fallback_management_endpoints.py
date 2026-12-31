@@ -194,6 +194,7 @@ async def _write_rules(
 @router.post(
     "/fallback",
     tags=["Fallback Management"],
+    openapi_extra={"x-litellm-admin-mcp": True},
     dependencies=[Depends(user_api_key_auth)],
     response_model=FallbackResponse,
     status_code=status.HTTP_200_OK,
@@ -338,6 +339,7 @@ def _fallback_chain_for(rules: Sequence[object], model: str) -> object:
 @router.get(
     "/fallback/{model:path}",
     tags=["Fallback Management"],
+    openapi_extra={"x-litellm-admin-mcp": True},
     dependencies=[Depends(user_api_key_auth)],
     response_model=FallbackGetResponse,
 )
@@ -403,6 +405,7 @@ async def get_fallback(
 @router.delete(
     "/fallback/{model:path}",
     tags=["Fallback Management"],
+    openapi_extra={"x-litellm-admin-mcp": True},
     dependencies=[Depends(user_api_key_auth)],
     response_model=FallbackDeleteResponse,
 )

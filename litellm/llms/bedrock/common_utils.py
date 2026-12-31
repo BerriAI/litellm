@@ -36,12 +36,14 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm import verbose_logger
+from litellm._logging import redact_aws_sigv4_echoes
 from litellm.constants import (
     DEFAULT_CHAT_COMPLETION_PARAM_VALUES,
     DROP_UNSUPPORTED_PARAMS_HINT,
     OPENAI_CHAT_COMPLETION_PARAMS,
 )
 from litellm.cost.row_configs import with_row_configs
+from litellm.exceptions import without_aws_sigv4_echoes
 from litellm.litellm_core_utils.aws_partition import (
     get_aws_dns_suffix,
     get_bedrock_arn_region,
@@ -176,10 +178,10 @@ class BedrockError(BaseLLMException):
         )
         super().__init__(
             status_code=status_code,
-            message=message,
+            message=redact_aws_sigv4_echoes(message),
             headers=headers,
             request=error_request,
-            response=error_response,
+            response=error_response if error_response is None else without_aws_sigv4_echoes(error_response),
             body=body,
             status_code_is_synthesized=status_code_is_synthesized,
         )
@@ -684,6 +686,33 @@ def bedrock_batch_record_takes_native_output(
         or schema_property_count(schema) <= BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES
         or _bedrock_map_flag(model, "supports_bedrock_native_structured_output_by_default") is not True
     )
+
+
+_SYSTEM_PROFILE_GEOS_BY_REGION_PREFIX: Final = MappingProxyType({"us": "us", "eu": "eu", "ca": "ca", "ap": "apac"})
+
+
+def _region_turns_native_output_off(region: str, model: str) -> bool:
+    in_region: Final = f"{region}/{model}"
+    legacy: Final = _bedrock_map_flag(in_region, "supports_bedrock_native_structured_output_by_default")
+    current: Final = (
+        legacy
+        if legacy is not None
+        else _bedrock_map_flag(in_region, "bedrock_supports_native_structured_output_by_default_v2")
+    )
+    return current is False
+
+
+def bedrock_batch_structured_output_model(profile_arn: str, model_behind_profile: str) -> str:
+    arn_fields: Final = strip_bedrock_routing_prefix(profile_arn).split(":")
+    region: Final = arn_fields[3] if len(arn_fields) > 3 else ""
+    model: Final = strip_bedrock_routing_prefix(model_behind_profile)
+    geo: Final = (
+        "us-gov" if region.startswith("us-gov-") else _SYSTEM_PROFILE_GEOS_BY_REGION_PREFIX.get(region.split("-")[0])
+    )
+    system_profile: Final = f"{geo}.{model}" if geo is not None else None
+    if system_profile is None or _region_turns_native_output_off(region, model):
+        return model
+    return system_profile if _model_cost_row_as_read(system_profile) is not None else model
 
 
 def bedrock_cleaned_output_schema(

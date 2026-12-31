@@ -211,6 +211,8 @@ DEFAULT_MAX_RETRIES: Final = get_env_int("DEFAULT_MAX_RETRIES", 2)
 # radius: each record fans out to spend logs + every callback integration.
 MAX_CALLBACK_LOG_RECORDS: Final = 1000
 DEFAULT_MAX_RECURSE_DEPTH: Final = get_env_int("DEFAULT_MAX_RECURSE_DEPTH", 100)
+# Prisma refuses a JSON column nested 128 levels deep, and a cut at depth N stores N + 1 levels
+MAX_SPEND_LOG_JSON_DEPTH: Final = min(DEFAULT_MAX_RECURSE_DEPTH, 126)
 GUARDRAIL_ROTATION_ATTEMPTS: Final = 3
 DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER = get_env_int("DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER", 10)
 DEFAULT_FAILURE_THRESHOLD_PERCENT: Final = get_env_float(
@@ -2624,6 +2626,8 @@ PTU_ROLLUP_JOB_ID: Final[str] = "ptu_flat_cost_rollup_job"
 PTU_ROLLUP_LOCK_TTL_SECONDS: Final[int] = 900
 USAGE_TOP_API_KEYS_DEFAULT: Final[int] = 100
 USAGE_TOP_API_KEYS_MAX: Final[int] = 1000
+USAGE_TOP_ENTITIES_MAX: Final[int] = 5000
+USAGE_TOP_TAGS_MAX: Final[int] = 5000
 USAGE_AGGREGATE_PAGE_DAYS: Final[int] = 7
 USAGE_AGGREGATE_PAGE_MAX_DAYS: Final[int] = 31
 USAGE_KEY_PAGE_DEFAULT: Final[int] = 50
