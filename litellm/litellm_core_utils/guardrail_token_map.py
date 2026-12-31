@@ -127,22 +127,55 @@ def _could_grow_into_a_placeholder(ending: str, ordered: tuple[str, ...]) -> boo
     return following < len(ordered) and ordered[following].startswith(ending)
 
 
-def _with_one_answer_undone(so_far: RestoredText, lookup: _Lookup) -> RestoredText:
-    text: Final = so_far.text
-    settled: Final = len(text) - so_far.unsettled
-
-    def value(match: re.Match[str]) -> str:
-        return lookup.values[match.group()]
-
+def _unsettled_start(text: str, settled: int, lookup: _Lookup) -> int:
     window: Final = range(max(0, settled - lookup.longest + 1), settled)
     starts: Final = (at for at in window if _could_grow_into_a_placeholder(text[at:settled], lookup.ordered))
     growing: Final = next(starts, settled)
     if growing == len(text):
-        return RestoredText(lookup.pattern.sub(value, text), 0)
-    matches: Final = lookup.pattern.finditer(text)
-    cut: Final = next((match.start() for match in matches if match.start() < growing < match.end()), growing)
-    ending: Final = lookup.pattern.sub(value, text[cut:])
-    return RestoredText(lookup.pattern.sub(value, text[:cut]) + ending, len(ending))
+        return growing
+    return next((m.start() for m in lookup.pattern.finditer(text) if m.start() < growing < m.end()), growing)
+
+
+def _substitute(text: str, lookup: _Lookup) -> str:
+    return lookup.pattern.sub(lambda match: lookup.values[match.group()], text)
+
+
+def _with_one_answer_undone(so_far: RestoredText, lookup: _Lookup) -> RestoredText:
+    text: Final = so_far.text
+    cut: Final = _unsettled_start(text, len(text) - so_far.unsettled, lookup)
+    if cut == len(text):
+        return RestoredText(_substitute(text, lookup), 0)
+    ending: Final = _substitute(text[cut:], lookup)
+    return RestoredText(_substitute(text[:cut], lookup) + ending, len(ending))
+
+
+class _StreamingLookup:
+    def __init__(self, lookup: _Lookup) -> None:
+        self.lookup: Final = lookup
+        self.pending: str = ""
+
+    def take(self, fragment: str, *, final: bool) -> str:
+        raw: Final = self.pending + fragment
+        cut: Final = len(raw) if final else _unsettled_start(raw, len(raw), self.lookup)
+        self.pending = raw[cut:]
+        return _substitute(raw[:cut], self.lookup)
+
+
+class StreamingTokenText:
+    """A stream field keeps each guardrail's original ambiguous suffix until the next fragment settles it."""
+
+    def __init__(self, token_map: TokenMap, *, as_json: bool = False) -> None:
+        self._lookups: Final = tuple(map(_StreamingLookup, token_map.in_json if as_json else token_map.in_text))
+
+    @property
+    def has_pending(self) -> bool:
+        return any(lookup.pending for lookup in self._lookups)
+
+    def append(self, text: str) -> str:
+        return reduce(lambda piece, lookup: lookup.take(piece, final=False), self._lookups, text)
+
+    def finish(self) -> str:
+        return reduce(lambda piece, lookup: lookup.take(piece, final=True), self._lookups, "")
 
 
 def restored_text(text: str, token_map: TokenMap, *, as_json: bool = False) -> RestoredText:
