@@ -42,7 +42,7 @@ class ENTERPRISE_OpenAI_Moderation(CustomLogger):
 
         from litellm.proxy.proxy_server import llm_router
 
-        if llm_router is None or not text:
+        if llm_router is None or not text or call_type in ("moderation", "amoderation"):
             return
 
         moderation_response = await llm_router.amoderation(
