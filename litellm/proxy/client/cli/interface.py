@@ -150,6 +150,18 @@ def execute_command(path: ShellScope, ctx: click.Context, cli: click.Group) -> N
         click.echo(f"Error executing command: {e}")
 
 
+def _newer_lite_installed(installed: Callable[[], str | None]) -> str | None:
+    on_disk: Final = installed()
+    return None if on_disk in (None, litellm_version) else on_disk
+
+
+def _say_start_lite_again(upgraded_to: str) -> None:
+    click.echo(
+        f"lite {upgraded_to} is installed, and this console still runs {litellm_version}. "
+        "Type 'quit' and start lite again to use it."
+    )
+
+
 def run_shell_line(
     user_input: str,
     scope: ShellScope,
@@ -157,13 +169,18 @@ def run_shell_line(
     cli: click.Group,
     installed: Callable[[], str | None] = installed_version,
 ) -> ShellScope:
-    """Run one line typed at the prompt and return the scope the next prompt starts in."""
+    """Run one line typed at the prompt and return the scope the next prompt starts in. Once an upgrade has replaced
+    the files this console loaded, a command it imports now would mix two releases, so it runs nothing and says so"""
     try:
         words: Final = split_shell_line(user_input)
     except ValueError as e:
         click.echo(f"Could not read that command: {e}")
         return scope
     if not words:
+        return scope
+    upgraded_meanwhile: Final = _newer_lite_installed(installed)
+    if upgraded_meanwhile is not None:
+        _say_start_lite_again(upgraded_meanwhile)
         return scope
 
     path: Final = resolve_command_path(words, scope, cli)
@@ -176,12 +193,9 @@ def run_shell_line(
         return scope
 
     execute_command(path, ctx, cli)
-    upgraded_to: Final = installed() if path[0] == "update" else None
-    if upgraded_to not in (None, litellm_version):
-        click.echo(
-            f"lite {upgraded_to} is installed, and this console still runs {litellm_version}. "
-            "Type 'quit' and start lite again to use it."
-        )
+    upgraded_by_it: Final = _newer_lite_installed(installed) if path[0] == "update" else None
+    if upgraded_by_it is not None:
+        _say_start_lite_again(upgraded_by_it)
     return scope_after(path, scope, cli)
 
 

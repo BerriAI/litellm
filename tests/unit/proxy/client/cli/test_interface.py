@@ -243,6 +243,28 @@ def test_a_line_splits_on_spaces_and_unwraps_quotes_that_open_a_word_or_follow_a
     ]
 
 
+def test_a_console_runs_no_command_once_an_upgrade_has_installed_a_newer_lite(capsys):
+    ran: Final[list[str]] = []
+
+    @click.group()
+    def root() -> None:
+        pass
+
+    @root.command()
+    def models() -> None:
+        ran.append("models")
+
+    ctx: Final = click.Context(root, info_name="lite", obj={})
+
+    run_shell_line("models", (), ctx, root, installed=lambda: litellm_version)
+    assert ran == ["models"]
+    assert "start lite again" not in capsys.readouterr().out
+
+    run_shell_line("models", (), ctx, root, installed=lambda: "99.0.0")
+    assert ran == ["models"]
+    assert f"lite 99.0.0 is installed, and this console still runs {litellm_version}" in capsys.readouterr().out
+
+
 def test_update_in_the_console_says_to_start_lite_again_only_once_a_newer_lite_is_installed(capsys):
     @click.group()
     def root() -> None:
