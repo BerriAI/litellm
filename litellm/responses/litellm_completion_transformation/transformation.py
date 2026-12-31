@@ -2666,6 +2666,7 @@ class LiteLLMCompletionResponsesConfig:
             | ChatCompletionResponseMessage
         ] = []
 
+        inspected_reasoning_row_ids: Final[set[int]] = set()  # mutable-ok: filled as the loop emits each row
         if isinstance(input, str):
             messages.append(ChatCompletionUserMessage(role="user", content=input))
         elif isinstance(input, list):
@@ -2709,6 +2710,8 @@ class LiteLLMCompletionResponsesConfig:
                         use_tool_call_cache=use_tool_call_cache,
                     )
                 )
+                if not replay_reasoning and _input.get("type") == "reasoning":
+                    inspected_reasoning_row_ids.update(map(id, chat_completion_messages))
 
                 sits_in_a_turn_with_an_unreplayed_tool_step = turn in turns_with_an_unreplayed_tool_step and (
                     _input.get("type") == "reasoning" or _is_unreplayed_tool_step(_input)
@@ -2830,7 +2833,12 @@ class LiteLLMCompletionResponsesConfig:
 
                 messages.extend(chat_completion_messages)
         if not replay_reasoning:
-            return messages
+            return [
+                cast(GenericChatCompletionMessage, {**message, "role": "assistant"})  # cast-ok: reasoning rows
+                if isinstance(message, dict) and id(message) in inspected_reasoning_row_ids
+                else message
+                for message in messages
+            ]
         return LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(messages)
 
     @staticmethod
@@ -3611,7 +3619,7 @@ class LiteLLMCompletionResponsesConfig:
                     return []
                 return [
                     GenericChatCompletionMessage(
-                        role="assistant",
+                        role=_input_item_role(input_item),
                         content=LiteLLMCompletionResponsesConfig._transform_responses_api_content_to_chat_completion_content(
                             inspectable
                         ),

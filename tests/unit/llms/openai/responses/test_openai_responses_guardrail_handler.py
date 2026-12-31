@@ -1800,6 +1800,76 @@ class TestResentReasoningItemsReachTextsGuardrails:
             {"type": "summary_text", "text": "Answer"},
         ]
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "neighbor",
+        [
+            {
+                "type": "web_search_call",
+                "id": "ws_1",
+                "status": "completed",
+                "action": {"type": "search", "query": "paris weather"},
+            },
+            {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{}"},
+        ],
+        ids=["hosted_web_search_after_reasoning", "function_call_before_reasoning"],
+    )
+    async def test_a_row_rewrite_keeps_a_resent_reasoning_item_beside_a_tool_step(
+        self, neighbor: dict[str, object]
+    ) -> None:
+        reasoning: Final = _resent_reasoning("Looking up the weather first.")
+        tool_items: Final = (
+            [reasoning, neighbor]
+            if neighbor["type"] == "web_search_call"
+            else [neighbor, reasoning, {"type": "function_call_output", "call_id": "call_1", "output": "Sunny"}]
+        )
+        request_input: Final = [
+            {"role": "user", "content": "What is the weather in Paris?"},
+            *tool_items,
+            {"role": "user", "content": "Summarize it."},
+        ]
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            {"model": "gpt-5.6", "input": copy.deepcopy(request_input)}, StructuredRewriteGuardrail()
+        )
+
+        assert result["input"] == [
+            {"role": "user", "content": COMPRESSED_MARKER},
+            *tool_items,
+            {"role": "user", "content": "Summarize it."},
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "empty_part_item",
+        [
+            {
+                "role": "user",
+                "content": [{"type": "input_text", "text": ""}, {"type": "input_text", "text": "jane@example.com"}],
+            },
+            _resent_reasoning("", "jane@example.com"),
+        ],
+        ids=["user_text_part", "reasoning_summary_part"],
+    )
+    async def test_bedrock_masking_keeps_its_place_across_an_empty_text_part(
+        self, empty_part_item: dict[str, object]
+    ) -> None:
+        sent_texts: Final[list[list[str]]] = []
+        guardrail: Final = _bedrock_guardrail("bedrock-pre", _bedrock_masking_emails(sent_texts))
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            {
+                "model": "gpt-5.6",
+                "input": [copy.deepcopy(empty_part_item), {"role": "user", "content": "Mail jane@example.com."}],
+            },
+            guardrail,
+        )
+
+        assert sent_texts == [["", "jane@example.com", "Mail jane@example.com."]]
+        masked_parts: Final = result["input"][0].get("summary") or result["input"][0]["content"]
+        assert [part["text"] for part in masked_parts] == ["", "{EMAIL}"]
+        assert result["input"][1]["content"] == "Mail {EMAIL}."
+
 
 class TestOpenAIResponsesHandlerOutputProcessing:
     """Test output processing functionality"""
