@@ -88,7 +88,7 @@ from litellm.google_genai.streaming_iterator import (
     AsyncCustomGenerateContentStreamingIterator,
     BaseGoogleGenAIGenerateContentStreamingIterator,
 )
-from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
+from litellm.integrations.custom_guardrail import GUARDRAIL_REFUSAL_ERRORS, CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import subclass_overrides_hook
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
 from litellm.integrations.custom_logger_v2.legacy import hook_subscribers
@@ -104,6 +104,7 @@ from litellm.litellm_core_utils.bug_report import (
     should_report_bug,
     strip_bug_report_notice,
 )
+from litellm.litellm_core_utils.clientside_credential_handler import with_fallback_entry_holdings
 from litellm.litellm_core_utils.cloud_storage_security import (
     file_id_embeds_s3_uri_matching,
     is_managed_s3_uri,
@@ -1647,13 +1648,13 @@ def _local_rate_limit_fallback_target(
     original_model: str,
     user_api_key_dict: UserAPIKeyAuth,
     group_alias: object,
-) -> tuple[str, str, Mapping[str, object]] | None:
+) -> tuple[str, str, Mapping[str, object], Mapping[str, object]] | None:
     model: Final = fallback_target_name(target)
     if model is None or model == original_model:
         return None
     served_model: Final = pre_call_served_model(model, user_api_key_dict, group_alias)
     if not isinstance(target, Mapping):
-        return model, served_model, request_data
+        return model, served_model, request_data, MappingProxyType({})
     if served_model == original_model:
         return None
     overrides: Final = _REQUEST_FIELDS.validate_python(target)
@@ -1669,7 +1670,7 @@ def _local_rate_limit_fallback_target(
         )
     except ValueError:
         return None
-    return model, served_model, {**request_data, **overrides}
+    return model, served_model, {**request_data, **overrides}, overrides
 
 
 def _request_model(data: Mapping[str, object]) -> str | list[str] | None:
@@ -4376,6 +4377,7 @@ class ProxyBaseLLMRequestProcessing:
             requested_groups: Final = user_api_key_dict.matched_model_access_groups
             try:
                 pristine_fields: Final = _REQUEST_FIELDS.validate_python(pristine)
+                caller_request: Final = _REQUEST_FIELDS.validate_python(rate_limited_data)
                 for fallback_target in fallback_models or ():
                     if (
                         target := _local_rate_limit_fallback_target(
@@ -4390,7 +4392,7 @@ class ProxyBaseLLMRequestProcessing:
                         )
                     ) is None:
                         continue
-                    fallback_model, served_model, fallback_data = target
+                    fallback_model, served_model, fallback_data, entry = target
                     if (
                         grant := await _fallback_grant(
                             served_model,
@@ -4456,7 +4458,9 @@ class ProxyBaseLLMRequestProcessing:
                         admitted_data, admitted_logging_obj = admitted
                         stamped: dict = dict(  # mutable-ok: caller-defined request-payload shape
                             with_rate_limit_fallback(
-                                admitted_data,
+                                with_fallback_entry_holdings(
+                                    _REQUEST_FIELDS.validate_python(admitted_data), entry, caller_request
+                                ),
                                 get_metadata_variable_name(request, admitted_data),
                                 RateLimitFallback(
                                     original_model_group=original_model,
@@ -6283,7 +6287,9 @@ class ProxyBaseLLMRequestProcessing:
             raise failure
 
         if isinstance(failure, HTTPException):
-            raise _with_notice_when_created(proxy_exception_from_http_exception(failure, response_headers), e, created)
+            raise _with_notice_when_created(
+                proxy_exception_from_http_exception(failure, response_headers), e, created
+            ) from failure
         elif isinstance(failure, httpx.HTTPStatusError):
             # Handle httpx.HTTPStatusError - extract actual error from response
             # This matches the original behavior before the refactor in commit 511d435f6f
@@ -6512,6 +6518,7 @@ class ProxyBaseLLMRequestProcessing:
         *,
         serialize_chunk: StreamChunkSerializer,
         serialize_error: StreamErrorSerializer,
+        serialize_guardrail_error: StreamErrorSerializer | None = None,
         request: Request | None = None,
         flush_tail: Callable[[], bytes] | None = None,
         seal_open_frame: Callable[[bytes], str] | None = None,
@@ -6684,7 +6691,16 @@ class ProxyBaseLLMRequestProcessing:
                 raise failure from e
             stream_completed = True
             for frame in _after_open_frame_seal(block_frames, seal_open_frame, recent_tail) or (
-                _stream_failure_frame(failure, serialize_error, seal_open_frame, recent_tail),
+                _stream_failure_frame(
+                    failure,
+                    (
+                        serialize_guardrail_error
+                        if serialize_guardrail_error is not None and isinstance(failure, GUARDRAIL_REFUSAL_ERRORS)
+                        else serialize_error
+                    ),
+                    seal_open_frame,
+                    recent_tail,
+                ),
             ):
                 yield frame
         finally:
