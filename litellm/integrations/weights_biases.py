@@ -1,6 +1,9 @@
+import datetime
+from collections.abc import Callable, Mapping
 from typing import Final
 
 from litellm.litellm_core_utils.core_helpers import iter_items, subscript
+from litellm.litellm_core_utils.logging_utils import logged_call_details
 
 imported_openAIResponse = True
 try:
@@ -165,7 +168,7 @@ import traceback
 
 class WeightsBiasesLogger:
     # Class variables or attributes
-    def __init__(self):
+    def __init__(self) -> None:
         try:
             pass
         except Exception:
@@ -174,7 +177,14 @@ class WeightsBiasesLogger:
             raise Exception("\033[91m wandb not installed, try running 'pip install wandb' to fix this error\033[0m")
         self.resolver = OpenAIRequestResponseResolver()
 
-    def log_event(self, kwargs, response_obj, start_time, end_time, print_verbose):
+    def log_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj,
+        start_time: datetime.datetime,
+        end_time: datetime.datetime,
+        print_verbose: Callable[[object], object],
+    ) -> None:
         # Method definition
         import wandb
 
@@ -183,7 +193,9 @@ class WeightsBiasesLogger:
             run: Final = wandb.init()
             print_verbose(response_obj)
 
-            trace: Final = self.resolver(kwargs, response_obj, (end_time - start_time).total_seconds())
+            trace: Final = self.resolver(
+                logged_call_details(dict(kwargs)), response_obj, (end_time - start_time).total_seconds()
+            )
 
             if trace is not None and run is not None:
                 run.log({"trace": trace})

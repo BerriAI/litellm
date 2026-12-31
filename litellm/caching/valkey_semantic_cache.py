@@ -32,8 +32,10 @@ from litellm._logging import print_verbose
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import float_of, set_item
 from litellm.llms.valkey.common_utils import build_valkey_url, pack_vector
+from litellm.types.semantic_cache import semantic_similarity_override
 
 from ._embedding_router import resolve_embedding_timeout
+from .base_cache import semantic_cache_entry_text
 from .redis_semantic_cache import RedisSemanticCache
 
 _OPAQUE_SEARCH_FIELD: Final = TypeAdapter(object)
@@ -64,9 +66,9 @@ class ValkeySemanticCache(RedisSemanticCache):
         embedding_model: str = "text-embedding-ada-002",
         index_name: str | None = None,
         ssl: bool = False,
-        startup_nodes: list | None = None,
-        sync_client: Redis | None = None,
-        async_client: AsyncRedis | None = None,
+        startup_nodes: Sequence[object] | None = None,
+        sync_client: "Redis[bytes] | Redis[str] | None" = None,
+        async_client: "AsyncRedis[bytes] | AsyncRedis[str] | None" = None,
         embedding_max_input_tokens: int | None = None,
         embedding_timeout: float | None = None,
         **kwargs: object,
@@ -159,7 +161,7 @@ class ValkeySemanticCache(RedisSemanticCache):
                     return int(flat[i + 1])
         return None
 
-    def _assert_dim_matches(self, info: dict, dim: int) -> None:
+    def _assert_dim_matches(self, info: dict[str, object], dim: int) -> None:
         existing_dim: Final = self._extract_index_dim(info)
         if existing_dim is not None and existing_dim != dim:
             raise ValueError(
@@ -255,7 +257,8 @@ class ValkeySemanticCache(RedisSemanticCache):
         similarity: Final = 1 - hit.distance
         self._record_similarity(kwargs, similarity)
 
-        if similarity < self.similarity_threshold:
+        threshold: Final = semantic_similarity_override(kwargs.get("cache"))
+        if similarity < (self.similarity_threshold if threshold is None else threshold):
             return None
         return self._get_cache_logic(cached_response=hit.response)
 
@@ -271,7 +274,9 @@ class ValkeySemanticCache(RedisSemanticCache):
             self._ensure_index_sync(len(embedding))
 
             doc_key: Final = self._doc_key(key)
-            self.sync_client.hset(doc_key, mapping=self._doc_mapping(key, prompt, str(value), embedding))
+            self.sync_client.hset(
+                doc_key, mapping=self._doc_mapping(key, prompt, semantic_cache_entry_text(value), embedding)
+            )
             ttl: Final = self._get_ttl(**kwargs)
             if ttl is not None:
                 self.sync_client.expire(doc_key, ttl)
@@ -310,7 +315,9 @@ class ValkeySemanticCache(RedisSemanticCache):
             await self._ensure_index_async(len(embedding))
 
             doc_key: Final = self._doc_key(key)
-            await self.async_client.hset(doc_key, mapping=self._doc_mapping(key, prompt, str(value), embedding))
+            await self.async_client.hset(
+                doc_key, mapping=self._doc_mapping(key, prompt, semantic_cache_entry_text(value), embedding)
+            )
             ttl: Final = self._get_ttl(**kwargs)
             if ttl is not None:
                 await self.async_client.expire(doc_key, ttl)

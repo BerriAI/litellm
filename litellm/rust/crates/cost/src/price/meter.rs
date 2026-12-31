@@ -77,6 +77,8 @@ pub enum Feature {
     GoogleMapsGroundingQuery,
     OcrCredit,
     OcrPage,
+    OcrAddOnPage,
+    OcrQueryFieldsPage,
     /// `browser_open_cost_per_request`, Groq `browser.open`
     BrowserOpen,
     /// `cost_per_additional_result`, Parallel AI results past the ones the query price includes
@@ -84,6 +86,11 @@ pub enum Feature {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Deserialize),
+    serde(rename_all = "lowercase")
+)]
 pub enum SearchContextSize {
     Low,
     Medium,
@@ -101,43 +108,20 @@ pub struct Resolution(Box<str>);
 
 impl Meter {
     pub(crate) const TEXT_INPUT: Self = Self::Input(InputUnit::Token(TokenKind::Text));
-
-    pub(crate) fn sets_prompt_band(&self) -> bool {
-        matches!(
-            self,
-            Self::Input(InputUnit::Token(TokenKind::Text))
-                | Self::Output(OutputUnit::Token(TokenKind::Text))
-                | Self::CacheRead {
-                    kind: TokenKind::Text,
-                    mode: CacheReadMode::Implicit,
-                }
-                | Self::CacheWrite {
-                    kind: TokenKind::Text,
-                    ..
-                }
-        )
-    }
-
-    pub(crate) fn fallback(&self) -> Option<Self> {
-        match self {
-            Self::CacheRead {
-                kind: TokenKind::Text,
-                mode: CacheReadMode::Implicit,
-            }
-            | Self::CacheWrite {
-                kind: TokenKind::Text,
-                ttl: CacheTtl::Default,
-            } => Some(Self::TEXT_INPUT),
-            Self::CacheWrite {
-                kind: TokenKind::Text,
-                ttl: CacheTtl::OneHour | CacheTtl::TwelveHours,
-            } => Some(Self::CacheWrite {
-                kind: TokenKind::Text,
-                ttl: CacheTtl::Default,
-            }),
-            _ => None,
-        }
-    }
+    pub(crate) const TEXT_OUTPUT: Self = Self::Output(OutputUnit::Token(TokenKind::Text));
+    pub(crate) const REASONING: Self = Self::Output(OutputUnit::ReasoningToken);
+    pub(crate) const CACHE_READ: Self = Self::CacheRead {
+        kind: TokenKind::Text,
+        mode: CacheReadMode::Implicit,
+    };
+    pub(crate) const EXPLICIT_CACHE_READ: Self = Self::CacheRead {
+        kind: TokenKind::Text,
+        mode: CacheReadMode::Explicit,
+    };
+    pub(crate) const CACHE_WRITE: Self = Self::CacheWrite {
+        kind: TokenKind::Text,
+        ttl: CacheTtl::Default,
+    };
 }
 
 impl GuardrailUnit {
@@ -151,7 +135,7 @@ impl GuardrailUnit {
 
 impl ImageSize {
     pub fn new(label: &str) -> Option<Self> {
-        let number = label.strip_suffix('K').unwrap_or(label);
+        let number = label.strip_suffix(['K', 'k']).unwrap_or(label);
         let (whole, fraction) = number.split_once('.').unwrap_or((number, "0"));
         (is_digits(whole) && is_digits(fraction)).then(|| Self(label.into()))
     }
@@ -183,6 +167,7 @@ mod tests {
     #[rstest]
     #[case::kilo("1K", true)]
     #[case::half_kilo("0.5K", true)]
+    #[case::lowercase_kilo("2k", true)]
     #[case::pixels("1024", true)]
     #[case::word("big", false)]
     #[case::bare_suffix("K", false)]

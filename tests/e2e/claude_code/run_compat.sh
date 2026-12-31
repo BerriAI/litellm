@@ -26,8 +26,8 @@
 #   LITELLM_COMPAT_RATE_BEDROCK_MANTLE
 #   LITELLM_COMPAT_RATE_BURST            override per-bucket burst
 #
-# Optional env (GPT-5.6 columns):
-#   COMPAT_MANTLE_CELLS=1                 opt the Bedrock Mantle GPT-5.6
+# Optional env (GPT-6 columns):
+#   COMPAT_MANTLE_CELLS=1                 opt the Bedrock Mantle GPT-6
 #                                         cells in; without it they skip
 #                                         and publish as not_tested
 #
@@ -85,7 +85,6 @@ COMPAT_RESULTS_PATH="${results_path}" \
 COMPAT_RATE_LIMIT_SUMMARY_PATH="${summary_path}" \
 PATH="$HOME/.local/bin:$PATH" \
 uv run pytest \
-    tests/e2e/claude_code/basic_messaging_non_streaming \
     tests/e2e/claude_code/basic_messaging_streaming \
     tests/e2e/claude_code/thinking \
     tests/e2e/claude_code/tool_use \

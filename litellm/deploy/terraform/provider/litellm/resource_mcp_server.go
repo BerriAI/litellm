@@ -16,6 +16,28 @@ func resourceLiteLLMMCPServer() *schema.Resource {
 		},
 
 		Schema: map[string]*schema.Schema{
+			"issuer":                                   {Type: schema.TypeString, Optional: true, Computed: true},
+			"authorization_url":                        {Type: schema.TypeString, Optional: true, Computed: true},
+			"token_url":                                {Type: schema.TypeString, Optional: true, Computed: true},
+			"registration_url":                         {Type: schema.TypeString, Optional: true, Computed: true},
+			"oauth2_flow":                              {Type: schema.TypeString, Optional: true, Computed: true, ValidateFunc: validation.StringInSlice([]string{"client_credentials", "authorization_code"}, false)},
+			"token_exchange_endpoint":                  {Type: schema.TypeString, Optional: true, Computed: true},
+			"audience":                                 {Type: schema.TypeString, Optional: true, Computed: true},
+			"subject_token_type":                       {Type: schema.TypeString, Optional: true, Computed: true},
+			"token_exchange_profile":                   {Type: schema.TypeString, Optional: true, Computed: true},
+			"token_endpoint_auth_method":               {Type: schema.TypeString, Optional: true, ValidateFunc: validation.StringInSlice([]string{"client_secret_basic", "client_secret_post"}, false)},
+			"upstream_resource":                        {Type: schema.TypeString, Optional: true, Computed: true},
+			"client_private_key_id":                    {Type: schema.TypeString, Optional: true},
+			"client_assertion_signing_alg":             {Type: schema.TypeString, Optional: true},
+			"id_jag_resource_token_endpoint":           {Type: schema.TypeString, Optional: true},
+			"id_jag_resource":                          {Type: schema.TypeString, Optional: true},
+			"id_jag_resource_client_id":                {Type: schema.TypeString, Optional: true},
+			"id_jag_subject_source":                    {Type: schema.TypeString, Optional: true},
+			"scopes":                                   {Type: schema.TypeList, Optional: true, Computed: true, Elem: &schema.Schema{Type: schema.TypeString}},
+			"client_private_key_wo":                    {Type: schema.TypeString, Optional: true, WriteOnly: true, Sensitive: true, RequiredWith: []string{"client_private_key_wo_version"}},
+			"client_private_key_wo_version":            {Type: schema.TypeInt, Optional: true, RequiredWith: []string{"client_private_key_wo"}},
+			"id_jag_resource_client_secret_wo":         {Type: schema.TypeString, Optional: true, WriteOnly: true, Sensitive: true, RequiredWith: []string{"id_jag_resource_client_secret_wo_version"}},
+			"id_jag_resource_client_secret_wo_version": {Type: schema.TypeInt, Optional: true, RequiredWith: []string{"id_jag_resource_client_secret_wo"}},
 			"server_name": {
 				Type:        schema.TypeString,
 				Required:    true,
@@ -113,11 +135,89 @@ func resourceLiteLLMMCPServer() *schema.Resource {
 				RequiredWith: []string{"client_secret_wo"},
 				Description:  "Version of client_secret_wo. Change it whenever client_secret_wo changes to trigger an update.",
 			},
+			"aws_access_key_id": {
+				Type:        schema.TypeString,
+				Optional:    true,
+				Sensitive:   true,
+				Description: "AWS access key ID for aws_sigv4 authentication",
+			},
+			"aws_secret_access_key_wo": {
+				Type:         schema.TypeString,
+				Optional:     true,
+				WriteOnly:    true,
+				Sensitive:    true,
+				RequiredWith: []string{"aws_secret_access_key_wo_version"},
+				Description: "Write-only AWS secret access key for aws_sigv4 authentication. Sent on creation, when switching " +
+					"to aws_sigv4, or when aws_secret_access_key_wo_version changes. Never written to plan or state. " +
+					"Requires Terraform 1.11 or later.",
+			},
+			"aws_secret_access_key_wo_version": {
+				Type:         schema.TypeInt,
+				Optional:     true,
+				RequiredWith: []string{"aws_secret_access_key_wo"},
+				Description:  "Version of aws_secret_access_key_wo. Change it whenever aws_secret_access_key_wo changes to trigger an update.",
+			},
+			"aws_session_token_wo": {
+				Type:         schema.TypeString,
+				Optional:     true,
+				WriteOnly:    true,
+				Sensitive:    true,
+				RequiredWith: []string{"aws_session_token_wo_version"},
+				Description: "Write-only AWS session token for temporary aws_sigv4 credentials. Sent on creation, when switching " +
+					"to aws_sigv4, or when aws_session_token_wo_version changes. Never written to plan or state. " +
+					"Requires Terraform 1.11 or later.",
+			},
+			"aws_session_token_wo_version": {
+				Type:         schema.TypeInt,
+				Optional:     true,
+				RequiredWith: []string{"aws_session_token_wo"},
+				Description:  "Version of aws_session_token_wo. Change it whenever aws_session_token_wo changes to trigger an update.",
+			},
+			"aws_region_name": {
+				Type:        schema.TypeString,
+				Optional:    true,
+				Description: "AWS region name used for aws_sigv4 request signing",
+			},
+			"aws_service_name": {
+				Type:        schema.TypeString,
+				Optional:    true,
+				Description: "AWS service name used for aws_sigv4 request signing",
+			},
+			"aws_role_name": {
+				Type:        schema.TypeString,
+				Optional:    true,
+				Description: "AWS IAM role ARN to assume via STS for aws_sigv4 authentication",
+			},
+			"aws_session_name": {
+				Type:        schema.TypeString,
+				Optional:    true,
+				Description: "Session name passed to STS AssumeRole when aws_role_name is set",
+			},
 			"mcp_access_groups": {
 				Type:        schema.TypeList,
 				Optional:    true,
 				Elem:        &schema.Schema{Type: schema.TypeString},
 				Description: "List of access groups for the MCP server",
+			},
+			"allowed_tools": {
+				Type:        schema.TypeList,
+				Optional:    true,
+				Computed:    true,
+				Elem:        &schema.Schema{Type: schema.TypeString},
+				Description: "List of tool names allowed to be called on this MCP server",
+			},
+			"extra_headers": {
+				Type:        schema.TypeList,
+				Optional:    true,
+				Computed:    true,
+				Elem:        &schema.Schema{Type: schema.TypeString},
+				Description: "List of client request header names forwarded to this MCP server",
+			},
+			"allow_all_keys": {
+				Type:        schema.TypeBool,
+				Optional:    true,
+				Computed:    true,
+				Description: "Whether all virtual keys are allowed to access this MCP server without explicit MCP grants",
 			},
 			"command": {
 				Type:        schema.TypeString,

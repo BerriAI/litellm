@@ -7,7 +7,7 @@ use url::{Host, Url};
 
 use crate::{
     Error, Expected,
-    params::{Params, SslModeText},
+    query::{Key, Query, SslModeText},
 };
 
 pub const WRITER_URL: &str = "DATABASE_URL";
@@ -25,7 +25,7 @@ pub(crate) struct Location {
     pub username: String,
     pub password: Option<SecretValue>,
     pub database: String,
-    pub params: Params,
+    pub query: Query,
 }
 
 impl Location {
@@ -38,18 +38,19 @@ impl Location {
                 scheme: url.scheme().to_owned(),
             });
         }
-        let params = Params::from_url(source, &url)?;
+        let query = Query::from_url(&url);
         let host = match url.host() {
             Some(Host::Domain(name)) => name.to_lowercase(),
             Some(Host::Ipv4(address)) => address.to_string(),
             Some(Host::Ipv6(address)) => address.to_string(),
             None => String::new(),
         };
-        let username = decoded(url.username());
-        if ((hostless || host.is_empty()) && params.host.is_none()) || username.is_empty() {
+        let username = percent_decode(url.username());
+        if ((hostless || host.is_empty()) && query.get(Key::Host).is_none()) || username.is_empty()
+        {
             return Err(Error::Incomplete { setting: source });
         }
-        let database = decoded(url.path().trim_start_matches('/'));
+        let database = percent_decode(url.path().trim_start_matches('/'));
         Ok(Self {
             source,
             host: if host.is_empty() {
@@ -61,7 +62,7 @@ impl Location {
             username,
             password: url
                 .password()
-                .map(decoded)
+                .map(percent_decode)
                 .filter(|password| !password.is_empty())
                 .map(SecretValue::new),
             database: if database.is_empty() {
@@ -69,7 +70,7 @@ impl Location {
             } else {
                 database
             },
-            params,
+            query,
         })
     }
 }
@@ -89,7 +90,7 @@ fn with_a_host(text: &str) -> (Cow<'_, str>, bool) {
     }
 }
 
-fn decoded(text: &str) -> String {
+fn percent_decode(text: &str) -> String {
     percent_decode_str(text).decode_utf8_lossy().into_owned()
 }
 
@@ -176,12 +177,14 @@ impl Fields {
             username,
             password: self.password.map(SecretValue::new),
             database,
-            params: Params {
-                schema: self.schema,
-                sslmode,
-                sslrootcert: self.sslrootcert,
-                ..Params::default()
-            },
+            query: [
+                (Key::Schema, self.schema),
+                (Key::Sslmode, sslmode),
+                (Key::Sslrootcert, self.sslrootcert),
+            ]
+            .into_iter()
+            .filter_map(|(key, value)| value.map(|value| (key, value)))
+            .collect(),
         }))
     }
 }

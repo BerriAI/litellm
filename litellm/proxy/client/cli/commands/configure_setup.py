@@ -14,7 +14,8 @@ from InquirerPy import inquirer
 from InquirerPy.base.control import Choice
 from pydantic import TypeAdapter, ValidationError
 
-from litellm.constants import CLAUDE_CODE_CLIENT, CLAUDE_CODE_PICKER_PATTERN, GATEWAY_CLIENT_HEADER
+from litellm.constants import CLAUDE_CODE_CLIENT, GATEWAY_CLIENT_HEADER
+from litellm.rust_bridge import _rust
 from litellm.types.llms.base_model import LiteLLMBaseModel
 
 from .agents import codex_config_path
@@ -118,19 +119,24 @@ def _listing_error(base_url: str, error: PiSyncError, target: str) -> str:
         return (
             f"Could not connect. Is the proxy at {base_url} running, and is --base-url (or LITELLM_PROXY_URL) correct?"
         )
-    if error.kind is ListingFailure.EMPTY:
+    if error.kind in (ListingFailure.EMPTY, ListingFailure.UNNAMED):
         name: Final = "Claude Code" if target == _CLAUDE_TARGET else "Codex"
         return f"{error.message} {name} would have nothing to run; give the key access to at least one model."
     return f"The proxy at {base_url} answered, so check that it is a LiteLLM proxy and is healthy."
 
 
 def _fetch_models(base_url: str, key: str, target: Target) -> tuple[ListedModel, ...] | PiSyncError:
-    return fetch_model_listing(
+    """The models the key lists. Claude Code runs on its own default model, so a key that lists only the
+    unrestricted access label still configures it, with no proxy model to pin."""
+    listed: Final = fetch_model_listing(
         base_url,
         key,
         get=partial(requests.get, allow_redirects=False),
         headers=_CLAUDE_CODE_VIEW if target == _CLAUDE_TARGET else MappingProxyType({}),
     )
+    if isinstance(listed, PiSyncError) and listed.kind is ListingFailure.UNNAMED and target == _CLAUDE_TARGET:
+        return ()
+    return listed
 
 
 def _connection_listing(
@@ -188,7 +194,7 @@ def _apply_claude(base_url: str, credential: StaticToken, listing: _Listing, mod
         )
     except ClaudeSettingsError as e:
         raise click.ClickException(str(e))
-    in_picker: Final = sum(1 for listed_model in listed if CLAUDE_CODE_PICKER_PATTERN.search(listed_model))
+    in_picker: Final = sum(1 for listed_model in listed if _rust.claude_code_picker_accepts(listed_model))
     click.echo(f"Configured Claude Code: {settings_path} now routes through {base_url}.")
 
     click.echo("Credential: your virtual key, stored in the file as ANTHROPIC_AUTH_TOKEN.")
@@ -200,7 +206,10 @@ def _apply_claude(base_url: str, credential: StaticToken, listing: _Listing, mod
         "recorded, which behind a raw-model auto-router is the tier model."
     )
     click.echo(
-        f"/model will list all {len(listed)} of the proxy's models."
+        "This key lists no models by name, so /model shows only Claude Code's own; pass --model to start on a proxy "
+        "model."
+        if not listed
+        else f"/model will list all {len(listed)} of the proxy's models."
         if in_picker == len(listed)
         else f"/model will list {in_picker} of the proxy's {len(listed)} models: Claude Code shows only ids containing "
         "'claude' or 'anthropic', and this proxy does not list the rest under such names."

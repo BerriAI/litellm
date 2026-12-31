@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from itertools import chain
 from types import MappingProxyType
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 logger: Final = logging.getLogger(__name__)
 _DeploymentT = TypeVar("_DeploymentT", bound=Mapping[str, object])
+_ResultT = TypeVar("_ResultT")
 from litellm.constants import (
     BACKGROUND_HEALTH_CHECK_MAX_TOKENS,
     BACKGROUND_HEALTH_CHECK_MAX_TOKENS_REASONING,
@@ -29,7 +30,10 @@ from litellm.constants import (
     HEALTH_CHECK_TIMEOUT_SECONDS,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
-from litellm.litellm_core_utils.health_check_helpers import native_health_check_mode
+from litellm.litellm_core_utils.health_check_helpers import (
+    interactions_health_check_mode,
+    provider_family_health_check_mode,
+)
 from litellm.litellm_core_utils.routing_common_utils import deployment_model_id_pin, is_model_capability_field
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     StrategyRouterDependency,
@@ -83,14 +87,25 @@ HEALTH_DISPLAY_PARAMS: Final = (
 _MAX_TOKEN_SUPPORT_MODES: Final[frozenset[str]] = frozenset({"chat", "completion", "responses", "anthropic_messages"})
 
 
-def _native_health_check_mode(model: str, provider_param: object) -> str | None:
+def _resolved_model_and_provider(model: str, provider_param: object) -> tuple[str, str] | None:
     try:
         resolved_model, custom_llm_provider, _, _ = litellm.get_llm_provider(
             model=model, custom_llm_provider=provider_param if isinstance(provider_param, str) else None
         )
     except Exception:
         return None
-    return native_health_check_mode(model=resolved_model, custom_llm_provider=custom_llm_provider)
+    return resolved_model, custom_llm_provider
+
+
+def _native_health_check_mode(model: str, health_check_model: str | None, provider_param: object) -> str | None:
+    deployment: Final = _resolved_model_and_provider(model, provider_param)
+    family_mode: Final = provider_family_health_check_mode(*deployment) if deployment is not None else None
+    if family_mode is not None:
+        return family_mode
+    probe: Final = (
+        deployment if health_check_model is None else _resolved_model_and_provider(health_check_model, provider_param)
+    )
+    return interactions_health_check_mode(*probe) if probe is not None else None
 
 
 def resolve_health_check_mode(model_info: Mapping[str, object], litellm_params: Mapping[str, object]) -> str | None:
@@ -98,7 +113,9 @@ def resolve_health_check_mode(model_info: Mapping[str, object], litellm_params: 
     Effective mode for a deployment's health-check probe.
 
     Prefers operator-set `model_info.mode`; then the mode the provider requires for
-    that model family (Bedrock Mantle serves Claude ids on the Messages API only);
+    that model family (Bedrock Mantle serves Claude ids on the Messages API only), or
+    Interactions when the model the probe calls (`model_info.health_check_model` when set)
+    serves only Interactions, as Gemini Omni does;
     otherwise resolves it from the model cost map, which understands `bedrock/` and
     cross-region inference-profile prefixes (`us.`, `eu.`, `apac.`). Without this,
     non-chat Bedrock deployments (e.g. embeddings) are probed as chat, so
@@ -110,7 +127,12 @@ def resolve_health_check_mode(model_info: Mapping[str, object], litellm_params: 
     model: Final = litellm_params.get("model")
     if not isinstance(model, str):
         return None
-    native_mode: Final = _native_health_check_mode(model, litellm_params.get("custom_llm_provider"))
+    health_check_model: Final = model_info.get("health_check_model")
+    native_mode: Final = _native_health_check_mode(
+        model,
+        health_check_model if isinstance(health_check_model, str) else None,
+        litellm_params.get("custom_llm_provider"),
+    )
     if native_mode is not None:
         return native_mode
     try:
@@ -228,8 +250,8 @@ _clean_endpoint_data: Final = clean_endpoint_data
 
 
 def health_check_filter_kwargs_from_general_settings(
-    general_settings: dict | None,
-) -> dict:
+    general_settings: Mapping[str, object] | None,
+) -> dict[str, bool]:
     """
     Build kwargs for ``perform_health_check`` from ``general_settings``.
 
@@ -279,9 +301,9 @@ def filter_deployments_to_model_groups(
 
 def filter_deployments_by_id(
     model_list: Sequence[Mapping[str, object]],
-) -> list:
-    seen_ids: Final = set()
-    filtered_deployments: Final = []
+) -> list[Mapping[str, object]]:
+    seen_ids: Final[set[object]] = set()
+    filtered_deployments: Final[list[Mapping[str, object]]] = []
 
     for deployment in model_list:
         _model_info = deployment.get("model_info") or {}
@@ -296,7 +318,9 @@ def filter_deployments_by_id(
     return filtered_deployments
 
 
-async def run_with_timeout(task, timeout):
+async def run_with_timeout(
+    task: Awaitable[_ResultT], timeout: float | None
+) -> _ResultT | dict[str, str | litellm.Timeout]:
     try:
         return await asyncio.wait_for(task, timeout)
     except asyncio.TimeoutError:
@@ -433,9 +457,11 @@ def _as_mapping(value: object) -> Mapping[str, object]:
         return MappingProxyType({})
 
 
-def _wildcard_child(public_name: str, wildcard_id: str, row: Mapping[str, object]) -> Mapping[str, object]:
+def _wildcard_child(
+    public_name: str, wildcard_id: str, row: Mapping[str, object], configured: Mapping[str, object]
+) -> Mapping[str, object]:
     """``row`` checked as ``public_name``, its id stable per wildcard and routed model across pods and cycles."""
-    params: Final = _as_mapping(row.get("litellm_params"))
+    params: Final = {**_as_mapping(row.get("litellm_params")), **configured}
     info: Final = _as_mapping(row.get("model_info"))
     child_id: Final = uuid.uuid5(_WILDCARD_CHILD_ID_NAMESPACE, f"{wildcard_id}|{params.get('model')}")
     return {
@@ -444,6 +470,11 @@ def _wildcard_child(public_name: str, wildcard_id: str, row: Mapping[str, object
         "litellm_params": dict(params),
         "model_info": {**{k: v for k, v in info.items() if not _is_probe_tuning(k)}, "id": str(child_id)},
     }
+
+
+def _configured_params(router: "Router", wildcard_id: str) -> Mapping[str, object]:
+    stored: Final = _as_mapping(router.registry().deployment_dict(wildcard_id))
+    return {key: value for key, value in _as_mapping(stored.get("litellm_params")).items() if key != "model"}
 
 
 def _in_model_groups(public_name: str, row: Mapping[str, object], model_groups: AbstractSet[str] | None) -> bool:
@@ -462,7 +493,7 @@ def _wildcard_children_for(
         (row, wildcard_id) for row, wildcard_id in zip(rows, ids) if wildcard_id and not _skips_health_checks(row)
     )
     return tuple(
-        _wildcard_child(public_name, wildcard_id, row)
+        _wildcard_child(public_name, wildcard_id, row, _configured_params(router, wildcard_id))
         for row, wildcard_id in eligible
         if _in_model_groups(public_name, row, model_groups)
     )
@@ -706,12 +737,12 @@ async def _run_model_health_check(model: dict):
     )
 
 
-async def _run_health_checks_with_bounded_concurrency(models: list, concurrency_limit: int) -> tuple[list, int]:
+async def _run_health_checks_with_bounded_concurrency(models: list, concurrency_limit: int) -> tuple[list[object], int]:
     """
     Run health checks with at most `concurrency_limit` active tasks.
     Preserves result ordering to match `models`.
     """
-    results: Final[list] = [None] * len(models)
+    results: Final[list[object]] = [None] * len(models)
     tasks_to_index: Final[dict[asyncio.Task, int]] = {}
     model_iter: Final = iter(enumerate(models))
     peak_in_flight = 0
@@ -750,7 +781,7 @@ async def _perform_health_check(
     model_list: list,
     details: bool | None = True,
     max_concurrency: int | None = None,
-    instrumentation_context: dict | None = None,
+    instrumentation_context: Mapping[str, object] | None = None,
 ):
     """
     Perform a health check for each model in the list.
@@ -826,8 +857,8 @@ async def _perform_health_check(
 
 
 def build_deployment_health_states(
-    healthy_endpoints: list,
-    unhealthy_endpoints: list,
+    healthy_endpoints: Sequence[Mapping[str, object]],
+    unhealthy_endpoints: Sequence[Mapping[str, object]],
 ) -> dict:
     """
     Build a dict mapping deployment_id -> DeploymentHealthStateValue from
@@ -872,11 +903,11 @@ def _deployment_model_string_for_health_check(litellm_params: dict) -> str:
     return litellm_params.get("model") or ""
 
 
-def _health_check_deployment_is_wildcard(litellm_params: dict) -> bool:
+def _health_check_deployment_is_wildcard(litellm_params: dict[str, object]) -> bool:
     return "*" in _deployment_model_string_for_health_check(litellm_params)
 
 
-def _resolve_health_check_max_tokens(model_info: dict, litellm_params: dict) -> int | None:
+def _resolve_health_check_max_tokens(model_info: dict, litellm_params: dict[str, object]) -> int | None:
     """
     Pick max_tokens for the health check request.
 
@@ -945,7 +976,7 @@ def _same_health_check_model(deployment_model: str | None, probe_params: Mapping
 
 def update_litellm_params_for_health_check(
     model_info: dict, litellm_params: dict, deployment_model: str | None = None
-) -> dict:
+) -> dict[str, object]:
     """
     Update the litellm params for health check.
 
@@ -1076,13 +1107,13 @@ _update_litellm_params_for_health_check: Final = update_litellm_params_for_healt
 
 
 async def perform_health_check(
-    model_list: list,
+    model_list: Sequence[Mapping[str, object]],
     model: str | None = None,
     cli_model: str | None = None,
     details: bool | None = True,
     model_id: str | None = None,
     max_concurrency: int | None = None,
-    instrumentation_context: dict | None = None,
+    instrumentation_context: Mapping[str, object] | None = None,
     health_check_skip_disabled_background_models: bool = False,
     router: "Router | None" = None,
     team_id: str | None = None,

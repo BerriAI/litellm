@@ -7,8 +7,10 @@ surface and the server-span + shared-provider behavior it produces.
 
 import asyncio
 import contextvars
+import sys
 from contextlib import nullcontext
 from datetime import datetime, timezone
+from types import ModuleType
 from typing import Final
 
 import pytest
@@ -19,10 +21,11 @@ pytest.importorskip("opentelemetry.instrumentation.fastapi")
 fastapi = pytest.importorskip("fastapi")
 
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
-from fastapi import FastAPI, HTTPException, Request, Response  # noqa: E402  # optional dependencies are skipped first
+from fastapi import APIRouter, FastAPI, HTTPException, Request, Response  # noqa: E402  # optional dependencies are skipped first
 from fastapi.responses import StreamingResponse  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from starlette.routing import Route  # noqa: E402
+from starlette.types import ASGIApp, Receive, Scope, Send  # noqa: E402
 import httpx  # noqa: E402
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor  # noqa: E402
 from opentelemetry.instrumentation.propagators import (  # noqa: E402
@@ -37,7 +40,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: E4
 )
 from opentelemetry import trace  # noqa: E402
 from opentelemetry.sdk.trace.sampling import ALWAYS_OFF  # noqa: E402
-from opentelemetry.trace import SpanKind  # noqa: E402
+from opentelemetry.trace import SpanKind, StatusCode  # noqa: E402
 
 from litellm.constants import LITELLM_UI_ALLOW_HEADERS  # noqa: E402
 from litellm.types.services import ServiceLoggerPayload, ServiceTypes  # noqa: E402  # optional dependencies are skipped first
@@ -54,6 +57,7 @@ from litellm.integrations.otel.mount import (  # noqa: E402
     trace_response_expose_headers,
     trace_response_headers,
 )
+from litellm.proxy._lazy_features import LazyFeature, attach_lazy_features  # noqa: E402  # optional dependencies are skipped first
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: E402
     HttpPassThroughEndpointHelpers,
 )
@@ -374,6 +378,102 @@ def _server_spans_by_route(exporter):
     return {(s.attributes or {})["http.route"]: s for s in exporter.get_finished_spans() if s.kind is SpanKind.SERVER}
 
 
+class _OuterTracer:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+        self.paths: Final[list[str]] = []
+        self.ran_inside_a_server_span: Final[list[bool]] = []
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            self.paths.append(scope["path"])
+            self.ran_inside_a_server_span.append(trace.get_current_span().get_span_context().is_valid)
+        await self.app(scope, receive, send)
+
+
+class _AppWrappedByAnotherTracer(FastAPI):
+    def build_middleware_stack(self) -> ASGIApp:
+        self.outer_tracer = _OuterTracer(super().build_middleware_stack())
+        return self.outer_tracer
+
+
+class _AppWrappedByAnOpaqueCallable(FastAPI):
+    def build_middleware_stack(self) -> ASGIApp:
+        stack: Final = super().build_middleware_stack()
+
+        async def opaque(scope: Scope, receive: Receive, send: Send) -> None:
+            await stack(scope, receive, send)
+
+        return opaque
+
+
+def _app_with_error_handler(
+    monkeypatch: pytest.MonkeyPatch, app: FastAPI, provider: TracerProvider
+) -> tuple[TestClient, list[str]]:
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    is_otel_v2_enabled.cache_clear()
+    handled: Final[list[str]] = []
+
+    async def on_error(request: Request, exc: Exception) -> Response:
+        handled.append(request.url.path)
+        return Response(status_code=500)
+
+    app.add_exception_handler(Exception, on_error)
+
+    @app.get("/ok")
+    async def ok() -> dict[str, bool]:
+        return {"ok": True}
+
+    @app.get("/crash")
+    async def crash() -> None:
+        raise RuntimeError("unhandled")
+
+    instrument_fastapi_app(app, tracer_provider=provider)
+    return TestClient(app, raise_server_exceptions=False), handled
+
+
+def test_server_spans_survive_another_tracer_wrapping_the_middleware_stack(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider, exporter = _exporting_provider()
+    app: Final = _AppWrappedByAnotherTracer()
+    client, handled = _app_with_error_handler(monkeypatch, app, provider)
+
+    assert client.get("/ok").status_code == 200
+    assert client.get("/crash").status_code == 500
+
+    server_spans: Final = [span for span in exporter.get_finished_spans() if span.kind is SpanKind.SERVER]
+    assert sorted((span.attributes or {})["http.route"] for span in server_spans) == ["/crash", "/ok"]
+    crashed: Final = _server_spans_by_route(exporter)["/crash"]
+    assert crashed.status.status_code is StatusCode.ERROR
+    assert [event.name for event in crashed.events] == ["exception"]
+    assert app.outer_tracer.paths == ["/ok", "/crash"]
+    assert app.outer_tracer.ran_inside_a_server_span == [False, False]
+    assert handled == ["/crash"]
+
+
+def test_a_wrapper_that_hides_the_middleware_stack_keeps_serving_without_server_spans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider, exporter = _exporting_provider()
+    client, handled = _app_with_error_handler(monkeypatch, _AppWrappedByAnOpaqueCallable(), provider)
+
+    assert client.get("/ok").status_code == 200
+    assert client.get("/crash").status_code == 500
+
+    assert [span for span in exporter.get_finished_spans() if span.kind is SpanKind.SERVER] == []
+    assert handled == ["/crash"]
+
+
+def test_an_unhandled_error_is_recorded_on_the_server_span_of_an_unwrapped_app(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider, exporter = _exporting_provider()
+    client, handled = _app_with_error_handler(monkeypatch, FastAPI(), provider)
+
+    assert client.get("/crash").status_code == 500
+
+    crashed: Final = _server_spans_by_route(exporter)["/crash"]
+    assert [event.name for event in crashed.events] == ["exception"]
+    assert handled == ["/crash"]
+
+
 def test_every_traced_response_names_its_own_server_span(monkeypatch):
     provider, exporter = _exporting_provider()
     client = TestClient(_traced_app(monkeypatch, provider), raise_server_exceptions=False)
@@ -689,3 +789,102 @@ def test_url_exclusions_cover_unhandled_error_handlers_after_repeated_mount(
     assert tuple(span.name for span in exporter.get_finished_spans()) == (
         () if path == "/excluded" else ("auth", "error SDK span", "error handler", "GET /included")
     )
+
+
+class _HoldUntilRouted:
+    """Keeps a request that asks for it out of the inner stack until another request finished, as a queue would."""
+
+    def __init__(self, app: ASGIApp, routed: asyncio.Event) -> None:
+        self.app: Final = app
+        self.routed: Final = routed
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("query_string") == b"held":
+            await self.routed.wait()
+        await self.app(scope, receive, send)
+        self.routed.set()
+
+
+def _lazy_app(
+    monkeypatch: pytest.MonkeyPatch, provider: TracerProvider, routed: asyncio.Event | None = None
+) -> FastAPI:
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    monkeypatch.delenv("LITELLM_DISABLE_LAZY_ROUTES", raising=False)
+    router: Final = APIRouter()
+
+    @router.get("/late/{item}")
+    async def answer(item: str) -> dict[str, str]:
+        return {"item": item}
+
+    @router.websocket("/late/{item}")
+    async def answer_websocket(websocket: fastapi.WebSocket) -> None:
+        await websocket.accept()
+        await websocket.close()
+
+    module: Final = ModuleType("tests.unit.integrations.otel.lazy_fixture_late")
+    module.router = router  # pyright: ignore[reportAttributeAccessIssue]  # fixture module built at test time
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    app: Final = FastAPI()
+    instrument_fastapi_app(app, tracer_provider=provider)
+    attach_lazy_features(app, (LazyFeature(name="late", module_path=module.__name__, path_prefixes=("/late",)),))
+    if routed is not None:
+        app.add_middleware(_HoldUntilRouted, routed=routed)
+    return app
+
+
+def _named_server_spans(exporter: InMemorySpanExporter) -> list[tuple[str, object]]:
+    return [
+        (span.name, (span.attributes or {}).get("http.route"))
+        for span in exporter.get_finished_spans()
+        if span.kind is SpanKind.SERVER
+    ]
+
+
+def test_the_first_request_to_a_lazy_route_names_its_server_span_like_the_second(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider, exporter = _exporting_provider()
+    client: Final = TestClient(_lazy_app(monkeypatch, provider))
+
+    assert [client.get(f"/late/{item}").json() for item in ("a", "b")] == [{"item": "a"}, {"item": "b"}]
+
+    assert _named_server_spans(exporter) == [("GET /late/{item}", "/late/{item}")] * 2
+
+
+def test_the_first_websocket_to_a_lazy_route_names_its_server_span_like_the_second(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider, exporter = _exporting_provider()
+    client: Final = TestClient(_lazy_app(monkeypatch, provider))
+
+    for item in ("a", "b"):
+        with client.websocket_connect(f"/late/{item}"):
+            pass
+
+    first, second = _named_server_spans(exporter)
+    assert first == second
+    assert first[1] == "/late/{item}"
+
+
+async def test_a_request_queued_while_another_one_loads_its_lazy_route_still_names_its_server_span(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider, exporter = _exporting_provider()
+    app: Final = _lazy_app(monkeypatch, provider, routed=asyncio.Event())
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy") as client:
+        held: Final = asyncio.create_task(client.get("/late/a?held"))
+        await asyncio.sleep(0)
+        answers: Final = (await client.get("/late/b"), await asyncio.wait_for(held, timeout=10))
+
+    assert [answer.status_code for answer in answers] == [200, 200]
+    assert _named_server_spans(exporter) == [("GET /late/{item}", "/late/{item}")] * 2
+
+
+def test_a_request_no_lazy_route_answers_keeps_its_server_span_without_a_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider, exporter = _exporting_provider()
+    client: Final = TestClient(_lazy_app(monkeypatch, provider))
+
+    assert client.get("/late/a/missing").status_code == 404
+
+    assert _named_server_spans(exporter) == [("GET", None)]

@@ -19,7 +19,7 @@ import litellm.proxy.proxy_server as ps
 from litellm.redis.store_settings import RedisStoreSettings
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
-from litellm.rust_bridge._native import NativeRedisClient, NativeSpendCounters
+from litellm.rust_bridge._rust import RedisClient, SpendCounters
 from litellm.rust_bridge.host import redis_events
 from tests.unit.proxy.spend_tracking.native_budgets_replica import RespRedis
 
@@ -137,7 +137,7 @@ def rust_redis_store(
     port: Final = _port(server)
     timeout: Final[Mapping[str, float]] = {} if socket_timeout is None else {"socket_timeout": socket_timeout}
     try:
-        client: Final = NativeRedisClient.connect(
+        client: Final = RedisClient.connect(
             RedisStoreSettings(
                 redis_kwargs={"host": "127.0.0.1", "port": port, **timeout},
                 namespace=None,
@@ -146,7 +146,7 @@ def rust_redis_store(
             )
         )
         assert client is not None
-        store: Final = SpendCounterStore(NativeSpendCounters(client))
+        store: Final = SpendCounterStore(SpendCounters(client))
         monkeypatch.setattr(ps, "spend_counter_store", store)
         yield store
     finally:

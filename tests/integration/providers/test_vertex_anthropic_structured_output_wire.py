@@ -47,7 +47,8 @@ _THINKING_BY_DEFAULT_NATIVE_MODEL: Final = "claude-haiku-5-5"
 _THINKING_OFF_TOOL_MODEL: Final = "claude-opus-4-8"
 _UNMAPPED_MODEL: Final = "claude-scripted-9"
 _BEDROCK_INVOKE_MODEL: Final = "anthropic.claude-sonnet-5"
-_BEDROCK_TOOL_PATH_MODEL: Final = "anthropic.claude-opus-4-8"
+_BEDROCK_TOOL_PATH_MODEL: Final = "anthropic.claude-sonnet-4-20250514-v1:0"
+_MANTLE_TOOL_PATH_MODEL: Final = "anthropic.claude-opus-4-7"
 _BEDROCK_JSON_TOOL_MODEL: Final = "us.anthropic.claude-opus-4-7"
 _THINKING_SIGNATURE: Final = "c2NyaXB0ZWQtc2lnbmF0dXJl"
 _PROJECT: Final = "scripted-project"
@@ -219,7 +220,6 @@ _PASS_THROUGH_ROUTES: Final = (
     "cohere",
     "vllm",
     "mistral",
-    "typesafe",
     "openrouter",
     "azure",
     "openai",
@@ -844,10 +844,11 @@ def _family_deployment(gateway: Gateway, scenario: Scenario, api_base: str, memb
             return _bedrock_invoke_deployment(scenario, api_base, _BEDROCK_TOOL_PATH_MODEL)
         case "bedrock_mantle":
             return scenario.model(
-                model=f"bedrock_mantle/{_BEDROCK_TOOL_PATH_MODEL}",
+                model=f"bedrock_mantle/{_MANTLE_TOOL_PATH_MODEL}",
                 api_base=api_base,
                 api_key=_MANTLE_KEY,
                 aws_region_name="us-east-1",
+                model_info={"supports_native_structured_output": False},
             )
         case "claude_platform_unmapped":
             return scenario.model(
@@ -980,8 +981,6 @@ def _pass_through_call(route: str, marker: str, key: str) -> _PassThroughCall:
             return _PassThroughCall("/vllm/v1/chat/completions", chat, "/v1/chat/completions", bearer)
         case "mistral":
             return _PassThroughCall("/mistral/v1/chat/completions", chat, "/v1/chat/completions", bearer)
-        case "typesafe":
-            return _PassThroughCall("/typesafe/v1/chat/completions", chat, "/v1/chat/completions", bearer)
         case "openrouter":
             return _PassThroughCall("/openrouter/v1/chat/completions", chat, "/v1/chat/completions", bearer)
         case "azure":

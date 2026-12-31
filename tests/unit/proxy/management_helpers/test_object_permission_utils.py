@@ -1,5 +1,5 @@
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -116,6 +116,64 @@ async def test_set_object_permission_persists_mcp_tool_search_enabled():
 
     created_data = mock_prisma_client.db.litellm_objectpermissiontable.create.call_args.kwargs["data"]
     assert created_data["mcp_tool_search_enabled"] is True
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("mcp_tool_search_ranking", "Keyword"),
+        ("mcp_tool_search_embedding_model", ""),
+        ("mcp_tool_search_embedding_model", "   "),
+    ],
+    ids=["ranking_typo", "empty_embedding_model", "blank_embedding_model"],
+)
+def test_a_bad_mcp_tool_search_ranking_is_refused_at_write(field: str, value: str) -> None:
+    from pydantic import ValidationError
+
+    from litellm.types.proxy.management_endpoints.request_base import LiteLLM_ObjectPermissionBase
+
+    with pytest.raises(ValidationError) as exc_info:
+        LiteLLM_ObjectPermissionBase.model_validate({field: value})
+
+    assert [error["loc"] for error in exc_info.value.errors()] == [(field,)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sent, stored",
+    [
+        (
+            {"mcp_tool_search_ranking": "embedding", "mcp_tool_search_embedding_model": "team-emb"},
+            {"mcp_tool_search_ranking": "embedding", "mcp_tool_search_embedding_model": "team-emb"},
+        ),
+        (
+            {"mcp_tool_search_ranking": None},
+            {"mcp_tool_search_ranking": None, "mcp_tool_search_embedding_model": "key-emb"},
+        ),
+    ],
+    ids=["set", "ranking_cleared_to_inherit"],
+)
+async def test_mcp_tool_search_ranking_merges_over_the_stored_row(
+    sent: Mapping[str, str | None], stored: Mapping[str, str | None]
+) -> None:
+    from litellm.types.proxy.management_endpoints.request_base import LiteLLM_ObjectPermissionBase
+
+    existing_row: Final = MagicMock()
+    existing_row.model_dump.return_value = {
+        "object_permission_id": "perm-id",
+        "mcp_tool_search_ranking": "keyword",
+        "mcp_tool_search_embedding_model": "key-emb",
+    }
+    mock_prisma: Final = MagicMock()
+    mock_prisma.db.litellm_objectpermissiontable.find_unique = AsyncMock(return_value=existing_row)
+
+    upsert: Final = await prepare_object_permission_upsert(
+        new_object_permission=LiteLLM_ObjectPermissionBase.model_validate(sent).model_dump(exclude_unset=True),
+        existing_object_permission_id="perm-id",
+        prisma_client=mock_prisma,
+    )
+
+    assert {field: upsert.record[field] for field in stored} == stored
 
 
 @pytest.mark.asyncio

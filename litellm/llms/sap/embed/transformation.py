@@ -2,7 +2,7 @@
 Translates from OpenAI's `/v1/embeddings` to IBM's `/text/embeddings` route.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from functools import cached_property
 from typing import Final, Literal
 
@@ -17,11 +17,11 @@ from litellm.llms.base_llm.embedding.transformation import (
 )
 from litellm.llms.sap.chat.models import MaskingModuleConfig
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.llms.openai import AllEmbeddingInputValues
+from litellm.types.llms.openai import AllEmbeddingInputValues, AllMessageValues
 from litellm.types.utils import EmbeddingResponse
 
 from ..chat.handler import GenAIHubOrchestrationError
-from ..credentials import get_token_creator
+from ..credentials import OAuthTokenCache, get_token_creator, service_key_has_credentials
 
 _DECODED_JSON: Final = TypeAdapter(object)
 
@@ -35,18 +35,6 @@ class EmbeddingItem(LiteLLMBaseModel):
     object: Literal["embedding"]
     embedding: list[float] = Field(..., description="Vector of floats (length varies by model).")
     index: int
-
-
-class FinalResult(LiteLLMBaseModel):
-    object: Literal["list"]
-    data: list[EmbeddingItem]
-    model: str
-    usage: Usage
-
-
-class EmbeddingsResponse(LiteLLMBaseModel):
-    request_id: str
-    final_result: FinalResult
 
 
 class EmbeddingModel(LiteLLMBaseModel):
@@ -80,7 +68,7 @@ class EmbeddingRequest(LiteLLMBaseModel):
     input: EmbeddingInput
 
 
-def validate_dict(data: dict, model) -> dict:
+def validate_dict(data: Mapping[str, object], model: type[LiteLLMBaseModel]) -> dict[str, object]:
     return model(**data).model_dump(exclude_unset=True, by_alias=True)
 
 
@@ -88,8 +76,30 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
     def __init__(self):
         super().__init__()
         self._access_token_data = {}
-        self.token_creator, self.base_url, self.resource_group = get_token_creator()
+        self._credentials: tuple[OAuthTokenCache, str, str] | None = None
         self._request_authorization: str | None = None
+
+    def run_env_setup(self, service_key: str | None = None) -> tuple[OAuthTokenCache, str, str]:
+        try:
+            self._credentials = get_token_creator(service_key if service_key_has_credentials(service_key) else None)
+        except ValueError as err:
+            raise GenAIHubOrchestrationError(status_code=400, message=str(err)) from err
+        return self._credentials
+
+    def _current_credentials(self) -> tuple[OAuthTokenCache, str, str]:
+        return self._credentials if self._credentials is not None else self.run_env_setup()
+
+    @property
+    def token_creator(self) -> OAuthTokenCache:
+        return self._current_credentials()[0]
+
+    @property
+    def base_url(self) -> str:
+        return self._current_credentials()[1]
+
+    @property
+    def resource_group(self) -> str:
+        return self._current_credentials()[2]
 
     @property
     def headers(self) -> dict[str, str]:
@@ -137,12 +147,12 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
                         )
             return sorted(valid_deployments, key=lambda x: x[1], reverse=True)[0][0]
 
-    def get_error_class(self, error_message, status_code, headers):
+    def get_error_class(self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers):
         if status_code == 401 and self._request_authorization is not None:
             self.token_creator.invalidate(self._request_authorization)
         return GenAIHubOrchestrationError(status_code, error_message)
 
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         if "text-embedding-3" in model:
             return ["encoding_format", "dimensions"]
         else:
@@ -152,14 +162,24 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: Mapping[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         return optional_params
 
-    def validate_environment(self, headers: dict, *args, **kwargs) -> dict:
+    def validate_environment(
+        self,
+        headers: Mapping[str, object],
+        model: str,
+        messages: Sequence[AllMessageValues],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+    ) -> dict[str, str]:
+        self.run_env_setup(api_key)
         return self.headers
 
     def sign_request(
@@ -182,8 +202,8 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
         api_base: str | None,
         api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
         url: Final = join_api_base(self.deployment_url, "v2/embeddings")
@@ -193,10 +213,10 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
         self,
         model: str,
         input: AllEmbeddingInputValues,
-        optional_params: dict,
-        headers: dict,
-    ) -> dict:
-        model_dict: Final = {}
+        optional_params: Mapping[str, object],
+        headers: Mapping[str, object],
+    ) -> dict[str, object]:
+        model_dict: Final[dict[str, object]] = {}
         model_dict["name"] = model
         model_dict["version"] = optional_params.get("version", "latest")
         model_dict["params"] = optional_params.get("parameters", {})
@@ -206,7 +226,7 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
         max_retries: Final = optional_params.get("max_retries", None)
         if max_retries is not None:
             model_dict["max_retries"] = max_retries
-        input_dict: Final = {"text": input}
+        input_dict: Final[dict[str, object]] = {"text": input}
         input_type: Final = optional_params.get("type")
         if input_type is not None:
             input_dict["type"] = input_type
@@ -226,8 +246,8 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
         model_response: EmbeddingResponse,
         logging_obj: LiteLLMLoggingObj,
         api_key: str | None,
-        request_data: dict,
-        optional_params: dict,
-        litellm_params: dict,
+        request_data: Mapping[str, object],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
     ) -> EmbeddingResponse:
         return EmbeddingResponse.model_validate(raw_response.json()["final_result"])

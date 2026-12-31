@@ -39,12 +39,15 @@ class XAIRealtime(OpenAIRealtime):
         """xAI bills realtime audio per second and text per client message."""
         return XAIRealtimeUsageMeter()
 
+    def _forwards_prompt_variables(self) -> bool:
+        return False
+
     def _get_additional_headers(
         self,
         api_key: str,
         *,
         openai_beta_realtime: bool = False,
-    ) -> dict:
+    ) -> dict[str, str]:
         """
         xAI does NOT require the OpenAI-Beta header.
         Only send Authorization header.

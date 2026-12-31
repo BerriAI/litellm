@@ -11,13 +11,16 @@ import litellm
 import litellm.proxy.proxy_server as ps
 from litellm.caching.dual_cache import DualCache
 from litellm.models.budget import BudgetLimit
-from litellm.proxy._types import JWTIssuerConfig, LiteLLM_JWTAuth, ProxyException
+from litellm.proxy._types import JWTIssuerConfig, LiteLLM_JWTAuth, ProxyException, UserAPIKeyAuth
+from litellm.proxy.auth.auth_checks import can_key_call_resolved_model, teamless_caller_auth
 from litellm.proxy.auth.customer_hierarchy_auth import (
     CUSTOMER_MEMBER_ID_HEADER,
     CUSTOMER_ORG_ALIAS_HEADER,
     CUSTOMER_TEAM_ID_HEADER,
     AmbiguousOrganizationAlias,
+    CustomerBudgetExceededError,
     CustomerIdentityHeaderNames,
+    check_customer_hierarchy_access,
     check_customer_hierarchy_budget,
     check_customer_hierarchy_key_scope,
     check_customer_hierarchy_model_access,
@@ -357,6 +360,72 @@ def test_model_access_requires_every_level_with_an_allowlist_to_permit_the_model
 
     unrestricted: Final = customer_hierarchy_from_member_row(_row(template={"max_budget": 1.0}), NOW)
     check_customer_hierarchy_model_access(unrestricted, "anything", llm_router=None)
+
+
+def _router_with_a_team_deployment_in_a_shared_group() -> litellm.Router:
+    def deployment(model_name: str, model_id: str, team_id: str | None = None) -> dict[str, object]:
+        team_info: Final = {} if team_id is None else {"team_id": team_id, "team_public_model_name": "nova"}
+        return {
+            "model_name": model_name,
+            "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "k"},
+            "model_info": {"id": model_id, "access_groups": ["nova-group"], **team_info},
+        }
+
+    return litellm.Router(
+        model_list=[deployment("nova", "nova-global"), deployment("model_name_team-b_1234", "nova-team-b", "team-b")]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_id", "model", "allowed"),
+    [(None, "nova", True), (None, "model_name_team-b_1234", False), ("team-b", "model_name_team-b_1234", True)],
+)
+async def test_a_customer_levels_access_group_grants_another_teams_deployment_only_to_that_team(
+    team_id: str | None, model: str, allowed: bool
+) -> None:
+    key: Final = UserAPIKeyAuth(
+        api_key="hashed-key",
+        models=[],
+        team_id=team_id,
+        customer_hierarchy=customer_hierarchy_from_member_row(_row(template={"allowed_models": ["nova-group"]}), NOW),
+    )
+    router: Final = _router_with_a_team_deployment_in_a_shared_group()
+
+    if allowed:
+        await can_key_call_resolved_model(model=model, llm_model_list=None, valid_token=key, llm_router=router)
+        return
+    with pytest.raises(ProxyException) as exc:
+        await can_key_call_resolved_model(model=model, llm_model_list=None, valid_token=key, llm_router=router)
+    assert exc.value.code == "403"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_id", "model", "allowed"),
+    [(None, "nova", True), (None, "model_name_team-b_1234", False), ("team-b", "model_name_team-b_1234", True)],
+)
+async def test_customer_admission_lets_an_access_group_reach_another_teams_deployment_only_for_that_team(
+    team_id: str | None, model: str, allowed: bool
+) -> None:
+    hierarchy: Final = customer_hierarchy_from_member_row(_row(template={"allowed_models": ["nova-group"]}), NOW)
+    key: Final = UserAPIKeyAuth(api_key="hashed-key", models=[], team_id=team_id)
+
+    async def admit() -> None:
+        await check_customer_hierarchy_access(
+            hierarchy,
+            _router_with_a_team_deployment_in_a_shared_group(),
+            model,
+            "/v1/chat/completions",
+            teamless_caller=teamless_caller_auth(key),
+        )
+
+    if allowed:
+        await admit()
+        return
+    with pytest.raises(ProxyException) as exc:
+        await admit()
+    assert exc.value.code == "403"
 
 
 @pytest.mark.parametrize(
@@ -728,9 +797,7 @@ def test_configured_customer_header_does_not_fall_back_to_the_standard_header() 
 def test_an_issuer_specific_customer_mapping_alone_stops_header_fallback() -> None:
     settings: Final = LiteLLM_JWTAuth(
         issuers=[
-            JWTIssuerConfig(
-                issuer="https://issuer.test", audience="litellm", customer_member_id_jwt_field="member"
-            )
+            JWTIssuerConfig(issuer="https://issuer.test", audience="litellm", customer_member_id_jwt_field="member")
         ]
     )
     assert (
@@ -1040,6 +1107,80 @@ async def test_either_customer_cap_blocks_while_the_other_has_capacity(exhausted
     assert error.value.entity_id == member.entity_id
     assert error.value.current_cost == exhausted.max_budget
     assert exhausted_duration in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_an_exhausted_window_is_rejected_with_the_reading_of_every_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hierarchy: Final = customer_hierarchy_from_member_row(
+        _row(
+            template={
+                "budget_limits": [
+                    {"budget_duration": "1mo", "max_budget": 10},
+                    {"budget_duration": "12mo", "max_budget": 100},
+                ]
+            }
+        ),
+        NOW,
+    )
+    store: Final = FakeSpendCounters().store()
+    monkeypatch.setattr(ps, "spend_counter_store", store)
+    monkeypatch.setattr(ps, "prisma_client", None)
+    member: Final = hierarchy.scopes[-1]
+    monthly, yearly = customer_window_counters(member.key, member.entity_id, member.budget_limits, now=NOW)
+    await store.set(monthly.counter_key, 10.0)
+    await store.set(yearly.counter_key, 25.0)
+
+    with pytest.raises(CustomerBudgetExceededError) as rejected:
+        await check_customer_hierarchy_access(hierarchy, None, None, "/v1/chat/completions", now=NOW)
+
+    assert [
+        (window.budget_duration, window.spend, window.max_budget, window.reset_at)
+        for window in rejected.value.customer_hierarchy.scopes[-1].budget_window_usage
+    ] == [("1mo", 10.0, 10.0, monthly.reset_at), ("12mo", 25.0, 100.0, yearly.reset_at)]
+    assert monthly.reset_at is not None and yearly.reset_at is not None
+
+    await store.set(monthly.counter_key, 3.0)
+    admitted: Final = await check_customer_hierarchy_access(hierarchy, None, None, "/v1/chat/completions", now=NOW)
+    assert [(window.budget_duration, window.spend) for window in admitted.scopes[-1].budget_window_usage] == [
+        ("1mo", 3.0),
+        ("12mo", 25.0),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_exhausted_cap_is_refused_as_a_budget_error_when_a_later_window_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hierarchy: Final = customer_hierarchy_from_member_row(
+        _row(
+            template={
+                "budget_limits": [
+                    {"budget_duration": "1mo", "max_budget": 10},
+                    {"budget_duration": "12mo", "max_budget": 100},
+                ]
+            }
+        ),
+        NOW,
+    )
+    store: Final = FakeSpendCounters().store()
+    monkeypatch.setattr(ps, "spend_counter_store", store)
+    monkeypatch.setattr(ps, "prisma_client", None)
+    member: Final = hierarchy.scopes[-1]
+    monthly, _ = customer_window_counters(member.key, member.entity_id, member.budget_limits, now=NOW)
+    await store.set(monthly.counter_key, 10.0)
+
+    with pytest.raises(CustomerBudgetExceededError) as rejected:
+        await check_customer_hierarchy_access(hierarchy, None, None, "/v1/chat/completions", now=NOW)
+    assert [window.budget_duration for window in rejected.value.customer_hierarchy.scopes[-1].budget_window_usage] == [
+        "1mo"
+    ]
+
+    await store.set(monthly.counter_key, 3.0)
+    with pytest.raises(ProxyException) as unavailable:
+        await check_customer_hierarchy_access(hierarchy, None, None, "/v1/chat/completions", now=NOW)
+    assert unavailable.value.code == "503"
 
 
 @pytest.mark.asyncio

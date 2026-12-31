@@ -67,11 +67,17 @@ async def spawn_subprocess(spec: ChildSpec) -> asyncio.subprocess.Process:
     )
 
 
-async def run(platform: Platform, binary: str, command: Sequence[str], server: PythonServer) -> int | SpawnFailed:
+async def run(
+    platform: Platform,
+    binary: str,
+    command: Sequence[str],
+    server: PythonServer,
+    prometheus_multiproc_dir: str | None = None,
+) -> int | SpawnFailed:
     with platform.private_listener() as private:
         specs: Final = MappingProxyType(
             {
-                Child.PYTHON: python_spec(platform, command, private, server),
+                Child.PYTHON: python_spec(platform, command, private, server, prometheus_multiproc_dir),
                 Child.RUST: rust_spec(platform, binary, private.port, server),
             }
         )

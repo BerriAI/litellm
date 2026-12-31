@@ -7,13 +7,21 @@ use serde_json::Value;
 use crate::{
     Error, ErrorDetail,
     anthropic::beta_headers::{BetaPolicy, on_loaded_config},
-    base_llm::{auth::Headers, messages::context::MessagesModelCapabilities},
+    base_llm::{
+        auth::Headers,
+        messages::context::{MessagesModelCapabilities, MessagesTransformContext},
+    },
 };
 
 use super::request::{Body, InvokeRequestSettings};
 
 const PER_TURN_CONTROL: &str = "per-turn-control-2026-07-01";
+const THINKING_TOKEN_COUNT: &str = "thinking-token-count-2026-05-13";
+const SERVER_SIDE_FALLBACK: &str = "server-side-fallback-2026-06-01";
+const FALLBACK_CREDIT_2026_06_01: &str = "fallback-credit-2026-06-01";
+const FALLBACK_CREDIT_2026_07_01: &str = "fallback-credit-2026-07-01";
 const DANGEROUS_TOOL_USE: &str = "dangerous-tool-use-2026-09-03";
+const TASK_BUDGETS: &str = "task-budgets-2026-03-13";
 const TOOL_SEARCH_TOOL: &str = "tool-search-tool-2025-10-19";
 const ADVANCED_TOOL_USE: &str = "advanced-tool-use-2025-11-20";
 const TOOL_EXAMPLES: &str = "tool-examples-2025-10-29";
@@ -52,11 +60,22 @@ fn on_provider(beta: &str, provider: BetaProvider) -> Option<String> {
 fn model_specific_anthropic_betas(
     capabilities: &MessagesModelCapabilities,
 ) -> BTreeSet<&'static str> {
-    if capabilities.bedrock.supports_per_turn_control {
-        BTreeSet::from([PER_TURN_CONTROL])
-    } else {
-        BTreeSet::new()
-    }
+    let bedrock = &capabilities.bedrock;
+    [
+        (PER_TURN_CONTROL, bedrock.supports_per_turn_control),
+        (THINKING_TOKEN_COUNT, bedrock.supports_thinking_token_count),
+        (
+            FALLBACK_CREDIT_2026_06_01,
+            bedrock.supports_server_side_fallback,
+        ),
+        (
+            FALLBACK_CREDIT_2026_07_01,
+            bedrock.supports_server_side_fallback,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(beta, supported)| supported.then_some(beta))
+    .collect()
 }
 
 fn header_value<'a>(headers: &'a Headers, name: &str) -> Option<&'a str> {
@@ -337,17 +356,29 @@ fn get_tool_search_beta_header_for_bedrock(
     }
 }
 
+/// Bedrock answers 400 "invalid beta flag" to the task budgets beta on a Claude that has no task
+/// budgets, so the beta is kept only next to the `output_config.task_budget` it unlocks.
+fn carries_task_budget(body: &Body) -> bool {
+    body.get("output_config")
+        .and_then(|output_config| output_config.get("task_budget"))
+        .is_some_and(|task_budget| !task_budget.is_null())
+}
+
 /// Port of Python's `_get_bedrock_invoke_anthropic_beta_headers`.
 pub(super) fn get_bedrock_invoke_anthropic_beta_headers(
     body: &mut Body,
     params: &Body,
     headers: Headers,
     model: &str,
-    capabilities: &MessagesModelCapabilities,
+    context: &MessagesTransformContext,
     injected_thinking: bool,
     settings: &InvokeRequestSettings,
 ) -> Result<(Vec<String>, Headers), Error> {
-    let keep = model_specific_anthropic_betas(capabilities);
+    let capabilities = &context.thinking.capabilities;
+    let mut keep = model_specific_anthropic_betas(capabilities);
+    if settings.keeps_task_budgets_beta_with_a_task_budget && carries_task_budget(body) {
+        keep.insert(TASK_BUDGETS);
+    }
     let headers = if settings.filters_caller_betas {
         update_headers_with_filtered_beta(headers, &keep)
     } else {
@@ -365,7 +396,7 @@ pub(super) fn get_bedrock_invoke_anthropic_beta_headers(
         &outgoing_tools,
         &messages,
     ));
-    if injected_thinking {
+    if injected_thinking && settings.adds_interleaved_beta_for_injected_thinking {
         betas.insert("interleaved-thinking-2025-05-14".into());
     }
     if eager_input_streaming_used(&outgoing_tools)? {
@@ -416,7 +447,36 @@ pub(super) fn get_bedrock_invoke_anthropic_beta_headers(
             "Bedrock Invoke: dropping unsupported anthropic-beta values from client headers: {dropped:?}. Bedrock has no mapping entry for these; forwarding them would cause a 400."
         );
     }
-    Ok((filtered.into_iter().collect(), headers))
+    Ok((
+        without_unsupported_server_side_fallback(filtered, model, context)
+            .into_iter()
+            .collect(),
+        headers,
+    ))
+}
+
+fn without_unsupported_server_side_fallback(
+    betas: BTreeSet<String>,
+    model: &str,
+    context: &MessagesTransformContext,
+) -> BTreeSet<String> {
+    if !betas.contains(SERVER_SIDE_FALLBACK)
+        || !context.drops_unsupported_params
+        || context
+            .thinking
+            .capabilities
+            .bedrock
+            .supports_server_side_fallback
+    {
+        return betas;
+    }
+    tracing::warn!(
+        "Dropping the {SERVER_SIDE_FALLBACK} beta for model={model} (drop_params=True): neither its model_info nor the model cost map lists server-side fallback support for it. Set model_info.supports_server_side_fallback: true on a deployment whose model supports it."
+    );
+    betas
+        .into_iter()
+        .filter(|beta| beta != SERVER_SIDE_FALLBACK)
+        .collect()
 }
 
 #[cfg(test)]
@@ -488,7 +548,7 @@ mod tests {
     #[case::unknown_beta_dropped("not-a-real-beta-2099-01-01", Value::Null)]
     #[case::dangerous_tool_use_dropped_without_safeguards(
         "dangerous-tool-use-2026-09-03,interleaved-thinking-2025-05-14",
-        Value::Null
+        json!(["interleaved-thinking-2025-05-14"])
     )]
     fn user_betas_go_through_the_bedrock_column(#[case] header: &str, #[case] expected: Value) {
         assert_eq!(
@@ -499,6 +559,69 @@ mod tests {
             ),
             expected
         );
+    }
+
+    #[rstest]
+    #[case::sent_with_the_budget(
+        json!({"output_config": {"task_budget": {"type": "tokens", "total": 20000}}}),
+        json!(["task-budgets-2026-03-13"])
+    )]
+    #[case::dropped_without_the_budget(
+        json!({"output_config": {"effort": "low"}}),
+        Value::Null
+    )]
+    #[case::dropped_without_output_config(json!({}), Value::Null)]
+    fn task_budgets_beta_goes_out_only_with_a_task_budget(
+        #[case] params: Value,
+        #[case] expected: Value,
+    ) {
+        assert_eq!(
+            betas(
+                params,
+                bedrock(BedrockCapabilities {
+                    supports_output_config: true,
+                    ..BedrockCapabilities::default()
+                }),
+                Some("task-budgets-2026-03-13")
+            ),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::with_tool_changes_beta(
+        "mid-conversation-tool-changes-2026-07-01,inline-tools-2026-09-15"
+    )]
+    #[case::inline_tools_beta_alone("inline-tools-2026-09-15")]
+    fn inline_tool_definitions_reach_bedrock_with_the_inline_tools_beta(#[case] header: &str) {
+        let tool_definition = json!({
+            "type": "tool_addition",
+            "tool": {
+                "type": "tool_definition",
+                "definition": {"name": "lookup", "input_schema": {"type": "object"}}
+            }
+        });
+        let (body, _) = sent(
+            json!({"messages": [
+                {"role": "user", "content": [{"type": "text", "text": "Hello"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]},
+                {"role": "system", "content": [tool_definition.clone()]},
+                {"role": "user", "content": [{"type": "text", "text": "Use lookup"}]},
+            ]}),
+            MessagesModelCapabilities {
+                supports_mid_conversation_system: true,
+                ..MessagesModelCapabilities::default()
+            },
+            Some(header),
+            true,
+        );
+        assert!(
+            body["anthropic_beta"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("inline-tools-2026-09-15"))
+        );
+        assert_eq!(body["messages"][2]["content"][0], tool_definition);
     }
 
     #[rstest]
@@ -513,9 +636,80 @@ mod tests {
         );
         assert_eq!(
             body["anthropic_beta"],
-            json!(["dangerous-tool-use-2026-09-03"])
+            json!([
+                "dangerous-tool-use-2026-09-03",
+                "interleaved-thinking-2025-05-14"
+            ])
         );
         assert_eq!(body["safeguards"], json!({"mode": "block"}));
+    }
+
+    #[rstest]
+    #[case::flagged(
+        true,
+        json!(["thinking-token-count-2026-05-13"]),
+        Some("thinking-token-count-2026-05-13")
+    )]
+    #[case::not_flagged(false, Value::Null, None)]
+    fn thinking_token_count_is_kept_only_where_the_model_flags_it(
+        #[case] supports_thinking_token_count: bool,
+        #[case] expected: Value,
+        #[case] header: Option<&str>,
+    ) {
+        let (body, headers) = sent(
+            json!({}),
+            bedrock(BedrockCapabilities {
+                supports_thinking_token_count,
+                ..BedrockCapabilities::default()
+            }),
+            Some("thinking-token-count-2026-05-13"),
+            false,
+        );
+        assert_eq!(
+            body.get("anthropic_beta").cloned().unwrap_or(Value::Null),
+            expected
+        );
+        assert_eq!(
+            headers
+                .iter()
+                .find(|(name, _)| name == "anthropic-beta")
+                .map(|(_, value)| value.as_str()),
+            header
+        );
+    }
+
+    #[rstest]
+    #[case::supported(
+        true,
+        json!(["fallback-credit-2026-06-01", "fallback-credit-2026-07-01"]),
+        Some("fallback-credit-2026-06-01,fallback-credit-2026-07-01")
+    )]
+    #[case::unsupported(false, Value::Null, None)]
+    fn fallback_credit_betas_are_kept_only_where_the_model_takes_fallback_betas(
+        #[case] supports_server_side_fallback: bool,
+        #[case] expected: Value,
+        #[case] header: Option<&str>,
+    ) {
+        let (body, headers) = sent(
+            json!({}),
+            bedrock(BedrockCapabilities {
+                supports_server_side_fallback,
+                ..BedrockCapabilities::default()
+            }),
+            Some("fallback-credit-2026-06-01,fallback-credit-2026-07-01"),
+            false,
+        );
+        assert_eq!(
+            body.get("anthropic_beta").cloned().unwrap_or(Value::Null),
+            expected
+        );
+        assert_eq!(
+            headers
+                .iter()
+                .find(|(name, _)| name == "anthropic-beta")
+                .map(|(_, value)| value.as_str()),
+            header
+        );
     }
 
     #[rstest]
@@ -545,6 +739,30 @@ mod tests {
                 .find(|(name, _)| name == "anthropic-beta")
                 .map(|(_, value)| value.as_str()),
             header
+        );
+    }
+
+    #[rstest]
+    #[case::unsupported_under_drop_params(false, true, Value::Null)]
+    #[case::unsupported_without_drop_params(false, false, json!(["server-side-fallback-2026-06-01"]))]
+    #[case::supported_under_drop_params(true, true, json!(["server-side-fallback-2026-06-01"]))]
+    fn server_side_fallback_beta_is_dropped_under_drop_params_only_where_the_model_lacks_it(
+        #[case] supports_server_side_fallback: bool,
+        #[case] drop_params: bool,
+        #[case] expected: Value,
+    ) {
+        let (body, _) = sent(
+            json!({}),
+            bedrock(BedrockCapabilities {
+                supports_server_side_fallback,
+                ..BedrockCapabilities::default()
+            }),
+            Some("server-side-fallback-2026-06-01"),
+            drop_params,
+        );
+        assert_eq!(
+            body.get("anthropic_beta").cloned().unwrap_or(Value::Null),
+            expected
         );
     }
 
@@ -628,8 +846,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn mid_conversation_output_config_keeps_its_auto_added_beta() {
+    #[rstest]
+    #[case::model_with_per_turn_effort(true, json!({"effort": "high"}))]
+    #[case::model_without_per_turn_effort(false, Value::Null)]
+    fn mid_conversation_output_config_is_sent_only_to_a_model_with_per_turn_effort(
+        #[case] supports_per_turn_effort: bool,
+        #[case] sent_output_config: Value,
+    ) {
         let (body, _) = sent(
             json!({"messages": [
                 {"role": "user", "content": [{"type": "text", "text": "Hello"}]},
@@ -639,6 +862,10 @@ mod tests {
             ]}),
             MessagesModelCapabilities {
                 supports_mid_conversation_system: true,
+                bedrock: BedrockCapabilities {
+                    supports_per_turn_effort,
+                    ..BedrockCapabilities::default()
+                },
                 ..MessagesModelCapabilities::default()
             },
             None,
@@ -649,8 +876,11 @@ mod tests {
             json!(["mid-conversation-output-config-2026-07-01"])
         );
         assert_eq!(
-            body["messages"][2]["output_config"],
-            json!({"effort": "high"})
+            (
+                &body["messages"][2]["output_config"],
+                &body["messages"][2]["content"]
+            ),
+            (&sent_output_config, &json!("Answer briefly"))
         );
     }
 

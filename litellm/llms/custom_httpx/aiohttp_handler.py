@@ -1,6 +1,7 @@
+import codecs
 import ssl
-from collections.abc import AsyncIterable, Callable, Iterable
-from typing import TYPE_CHECKING, Any, Final, cast
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast, runtime_checkable
 
 import aiohttp
 import httpx
@@ -10,6 +11,14 @@ import litellm
 import litellm.litellm_core_utils
 import litellm.types
 import litellm.types.utils
+from litellm.litellm_core_utils.core_helpers import attribute_or_none, dict_from_pairs
+from litellm.litellm_core_utils.recovered_provider_errors import (
+    build_recovered_provider_error_from_exception,
+    copy_request_for_retry,
+    log_recovered_provider_error_retry,
+    record_recovered_provider_errors_safely,
+    snapshot_original_request_before_retry,
+)
 from litellm.llms.base_llm.chat.transformation import BaseConfig
 from litellm.llms.base_llm.image_variations.transformation import (
     BaseImageVariationConfig,
@@ -22,9 +31,14 @@ from litellm.llms.custom_httpx.http_handler import (
     get_httpx_client,
     get_ssl_configuration,
 )
-from litellm.llms.custom_httpx.sse_lines import iter_sse_lines
-from litellm.types.llms.openai import FileTypes
-from litellm.types.utils import HttpHandlerRequestFields, ImageResponse, LlmProviders
+from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
+from litellm.types.llms.openai import AllMessageValues, FileTypes
+from litellm.types.utils import (
+    HttpHandlerRequestFields,
+    ImageResponse,
+    LlmProviders,
+    StandardLoggingRecoveredProviderError,
+)
 from litellm.utils import CustomStreamWrapper, ModelResponse, ProviderConfigManager
 
 if TYPE_CHECKING:
@@ -36,6 +50,36 @@ else:
     LiteLLMLoggingObj = Any
 
 DEFAULT_TIMEOUT: Final = 600
+
+
+async def _aiter_text_then_close(response: aiohttp.ClientResponse) -> AsyncIterator[str]:
+    decoder: Final = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    try:
+        async for chunk in response.content.iter_any():
+            yield decoder.decode(chunk)
+        yield decoder.decode(b"", final=True)
+    finally:
+        response.close()
+
+
+@runtime_checkable
+class _AsyncChunks(Protocol):
+    def __aiter__(self) -> AsyncIterator[object]: ...
+
+
+class _ChunksThatCloseTheirResponse:
+    def __init__(self, chunks: _AsyncChunks, response: aiohttp.ClientResponse) -> None:
+        self._chunks: Final = chunks.__aiter__()
+        self._response: Final = response
+
+    def __aiter__(self) -> "_ChunksThatCloseTheirResponse":
+        return self
+
+    async def __anext__(self) -> object:
+        return await self._chunks.__anext__()
+
+    async def aclose(self) -> None:
+        self._response.close()
 
 
 class BaseLLMAIOHTTPHandler:
@@ -163,10 +207,10 @@ class BaseLLMAIOHTTPHandler:
         async_client_session: ClientSession | None,
         provider_config: BaseConfig,
         api_base: str,
-        headers: dict,
-        data: dict | None,
+        headers: Mapping[str, str],
+        data: dict[str, object] | None,
         timeout: float | httpx.Timeout,
-        litellm_params: dict,
+        litellm_params: Mapping[str, object],
         form_data: FormData | None = None,
         stream: bool = False,
     ) -> aiohttp.ClientResponse:
@@ -207,25 +251,29 @@ class BaseLLMAIOHTTPHandler:
         sync_httpx_client: HTTPHandler,
         provider_config: BaseConfig,
         api_base: str,
-        headers: dict,
-        data: dict,
+        headers: dict[str, object],  # mutable-ok: dict-typed callees take it
+        data: dict[str, object],
         timeout: float | httpx.Timeout | None,
         litellm_params: dict,
         stream: bool = False,
         files: dict | None = None,
         content: str | bytes | Iterable[bytes] | AsyncIterable[bytes] | None = None,
-        params: dict | None = None,
+        params: dict[str, object] | None = None,  # mutable-ok: dict-typed callees take it
+        logging_obj: LiteLLMLoggingObj | None = None,
     ) -> httpx.Response:
         max_retry_on_unprocessable_entity_error: Final = provider_config.max_retry_on_unprocessable_entity_error
+        max_attempts: Final = max(max_retry_on_unprocessable_entity_error, 1)
 
         response: httpx.Response | None = None
+        request_data = data  # rebind-ok: retry transforms a copy of the request payload
+        recovered_records: tuple[StandardLoggingRecoveredProviderError, ...] = ()  # rebind-ok: per-attempt records
 
-        for i in range(max(max_retry_on_unprocessable_entity_error, 1)):
+        for i in range(max_attempts):
             try:
                 response = sync_httpx_client.post(
                     url=api_base,
                     headers=headers,
-                    data=data,  # do not json dump the data here. let the individual endpoint handle this.
+                    data=request_data,  # do not json dump the data here. let the individual endpoint handle this.
                     timeout=timeout,
                     stream=stream,
                     files=files,
@@ -238,7 +286,39 @@ class BaseLLMAIOHTTPHandler:
                     e=e, litellm_params=litellm_params
                 )
                 if should_retry and not hit_max_retry:
-                    data = provider_config.transform_request_on_unprocessable_entity_error(e=e, request_data=data)
+                    failed_attempt = len(recovered_records) + 1
+                    if failed_attempt == 1:
+                        if logging_obj is not None:
+                            snapshot_original_request_before_retry(logging_obj, request_data)
+                        request_data = copy_request_for_retry(request_data)
+                    trigger = provider_config.get_http_error_retry_trigger(e=e)
+                    record = build_recovered_provider_error_from_exception(
+                        error=e,
+                        attempt=failed_attempt,
+                        trigger=trigger,
+                    )
+                    recovered_records = (*recovered_records, record)
+                    model_val = request_data.get("model")
+                    model_name = (
+                        model_val
+                        if isinstance(model_val, str)
+                        else (logging_obj.model if logging_obj is not None else None)
+                    )
+                    log_recovered_provider_error_retry(
+                        handler_name="HTTP chat handler",
+                        status_code=record["status_code"],
+                        trigger=trigger,
+                        model=model_name,
+                        next_attempt=failed_attempt + 1,
+                        max_attempts=max_attempts,
+                    )
+                    request_data = provider_config.transform_request_on_unprocessable_entity_error(
+                        e=e, request_data=request_data
+                    )
+                    if logging_obj is not None:
+                        record_recovered_provider_errors_safely(
+                            logging_obj, recovered_records, retried_request_body=request_data
+                        )
                     continue
                 else:
                     raise self._handle_error(e=e, provider_config=provider_config)
@@ -260,7 +340,7 @@ class BaseLLMAIOHTTPHandler:
         custom_llm_provider: str,
         provider_config: BaseConfig,
         api_base: str,
-        headers: dict,
+        headers: Mapping[str, str],
         data: dict,
         timeout: float | httpx.Timeout,
         model: str,
@@ -297,10 +377,53 @@ class BaseLLMAIOHTTPHandler:
         )
         return _transformed_response
 
+    async def async_streaming(
+        self,
+        custom_llm_provider: str,
+        provider_config: BaseConfig,
+        api_base: str,
+        headers: Mapping[str, str],
+        data: Mapping[str, object],
+        timeout: float | httpx.Timeout,
+        model: str,
+        logging_obj: LiteLLMLoggingObj,
+        messages: Sequence[object],
+        litellm_params: Mapping[str, object],
+        client: ClientSession | None = None,
+    ) -> CustomStreamWrapper:
+        response: Final = await self._make_common_async_call(
+            async_client_session=client,
+            provider_config=provider_config,
+            api_base=api_base,
+            headers=headers,
+            data={**data},
+            timeout=timeout,
+            litellm_params=litellm_params,
+            stream=True,
+        )
+        chunks: Final = provider_config.get_model_response_iterator(
+            streaming_response=aiter_sse_lines(_aiter_text_then_close(response)), sync_stream=False
+        )
+        if not isinstance(chunks, _AsyncChunks):
+            response.close()
+            raise TypeError(f"{custom_llm_provider} returned a stream iterator that is not async")
+        logging_obj.post_call(
+            input=messages,
+            api_key="",
+            original_response="first stream response received",
+            additional_args={"complete_input_dict": data},
+        )
+        return CustomStreamWrapper(
+            completion_stream=_ChunksThatCloseTheirResponse(chunks, response),
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            logging_obj=logging_obj,
+        )
+
     def completion(
         self,
         model: str,
-        messages: list,
+        messages: list[AllMessageValues],
         api_base: str,
         custom_llm_provider: str,
         model_response: ModelResponse,
@@ -308,7 +431,7 @@ class BaseLLMAIOHTTPHandler:
         logging_obj: LiteLLMLoggingObj,
         optional_params: dict,
         timeout: float | httpx.Timeout,
-        litellm_params: dict,
+        litellm_params: dict[str, object],
         acompletion: bool,
         stream: bool | None = False,
         fake_stream: bool = False,
@@ -341,7 +464,7 @@ class BaseLLMAIOHTTPHandler:
             stream=stream,
         )
 
-        data: Final = provider_config.transform_request(
+        data: Final[dict[str, object]] = provider_config.transform_request(  # mutable-ok: the callee's own dict
             model=model,
             messages=messages,
             optional_params=optional_params,
@@ -359,6 +482,21 @@ class BaseLLMAIOHTTPHandler:
                 "headers": headers,
             },
         )
+
+        if acompletion is True and stream is True:
+            return self.async_streaming(
+                custom_llm_provider=custom_llm_provider,
+                provider_config=provider_config,
+                api_base=api_base,
+                headers=headers,
+                data={**data, "stream": True},
+                timeout=timeout,
+                model=model,
+                logging_obj=logging_obj,
+                messages=messages,
+                litellm_params=litellm_params,
+                client=(client if client is not None and isinstance(client, ClientSession) else None),
+            )
 
         if acompletion is True:
             return self.async_completion(
@@ -415,6 +553,7 @@ class BaseLLMAIOHTTPHandler:
             timeout=timeout,
             litellm_params=litellm_params,
             data=data,
+            logging_obj=logging_obj,
         )
         return provider_config.transform_response(
             model=model,
@@ -433,8 +572,8 @@ class BaseLLMAIOHTTPHandler:
         self,
         provider_config: BaseConfig,
         api_base: str,
-        headers: dict,
-        data: dict,
+        headers: dict[str, object],
+        data: dict[str, object],
         model: str,
         messages: list,
         logging_obj: LiteLLMLoggingObj,
@@ -442,7 +581,7 @@ class BaseLLMAIOHTTPHandler:
         timeout: float | httpx.Timeout,
         fake_stream: bool = False,
         client: HTTPHandler | None = None,
-    ) -> tuple[object, dict]:
+    ) -> tuple[object, dict[str, object]]:
         if client is None or not isinstance(client, HTTPHandler):
             sync_httpx_client = get_httpx_client()
         else:
@@ -460,6 +599,7 @@ class BaseLLMAIOHTTPHandler:
             timeout=timeout,
             litellm_params=litellm_params,
             stream=stream,
+            logging_obj=logging_obj,
         )
 
         if fake_stream is True:
@@ -486,7 +626,7 @@ class BaseLLMAIOHTTPHandler:
         client: ClientSession | None,
         provider_config: BaseImageVariationConfig,
         api_base: str,
-        headers: dict,
+        headers: Mapping[str, str],
         data: HttpHandlerRequestFields,
         timeout: float,
         litellm_params: dict,
@@ -560,7 +700,7 @@ class BaseLLMAIOHTTPHandler:
         logger_fn: object = None,
         client=None,
         organization: str | None = None,
-        headers: dict | None = None,
+        headers: dict[str, object] | None = None,
     ) -> ImageResponse:
         provider_config: Final = ProviderConfigManager.get_provider_image_variation_config(
             model=model or "",
@@ -640,6 +780,7 @@ class BaseLLMAIOHTTPHandler:
             files=data.get("files"),
             content=data.get("content"),
             params=data.get("params"),
+            logging_obj=logging_obj,
         )
 
         ## LOGGING
@@ -668,15 +809,15 @@ class BaseLLMAIOHTTPHandler:
 
     def _handle_error(self, e: Exception, provider_config: BaseConfig):
         status_code: Final = getattr(e, "status_code", 500)
-        error_headers = getattr(e, "headers", None)
+        error_headers = attribute_or_none(e, "headers")
         error_text = getattr(e, "text", str(e))
         error_response: Final[object] = getattr(e, "response", None)
         if error_headers is None and error_response:
-            error_headers = getattr(error_response, "headers", None)
+            error_headers = attribute_or_none(error_response, "headers")
         if error_response and hasattr(error_response, "text"):
             error_text = getattr(error_response, "text", error_text)
         if error_headers:
-            error_headers = dict(error_headers)
+            error_headers = dict(dict_from_pairs(error_headers))
         else:
             error_headers = {}
         raise provider_config.get_error_class(

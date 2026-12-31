@@ -3,17 +3,19 @@ import datetime
 import hashlib
 from collections.abc import Awaitable, Callable
 from typing import ClassVar, Final, TypeAlias
+from unittest.mock import MagicMock
 
 import pytest
 from pydantic import BaseModel, model_validator
 
 from litellm.caching.redis_batch import request_redis_batch_scope
 from litellm.constants import DEFAULT_MANAGEMENT_OBJECT_IN_MEMORY_CACHE_TTL
+from litellm.models.team import Member
 from litellm.proxy._types import LiteLLM_TeamTableCachedObj, LiteLLM_UserTable, UserAPIKeyAuth
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, get_management_object_ttl
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, cache_audit, get_management_object_ttl
 from litellm.proxy.proxy_server import UserAPIKeyCacheTTLEnum
 from litellm.redis.stores.auth_cache import AuthCacheSettings, AuthCacheStore, AuthObject
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 from tests.unit.caching.redis_batch_double import FakeNatives, FakeRedisCache, fake_send
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 
@@ -31,6 +33,57 @@ class _Refusing(FakeAuthCache):
 
 
 class TestReadsAndWrites:
+    @pytest.mark.asyncio
+    async def test_team_auth_reads_isolate_the_matching_member_and_preserve_the_full_roster(self) -> None:
+        cache: Final = UserApiKeyCache()
+        key: Final = AuthObject.team("engineering")
+        roster: Final = [
+            Member(user_id="member", role="admin"),
+            Member(user_id="member", role="user"),
+            Member(user_id="peer", role="user"),
+        ]
+        team: Final = LiteLLM_TeamTableCachedObj(
+            team_id="engineering", members_with_roles=roster, metadata={"routes": ["original"]}, spend=4.0
+        )
+        await cache.async_set_cache(key, team, model_type=LiteLLM_TeamTableCachedObj)
+
+        matched: Final = await cache.get_auth_team(key, "member")
+        assert matched is not None and matched.metadata is not None
+        assert matched.members_with_roles == roster[:1]
+        matched.metadata["routes"].append("changed")
+        matched.members_with_roles[0].role = "user"
+        cache.add_local_spend(key, 0.5)
+
+        next_read: Final = await cache.get_auth_team(key, "member")
+        full: Final = await cache.async_get_cache(key, model_type=LiteLLM_TeamTableCachedObj)
+        assert next_read is not None and full is not None
+        assert (next_read.members_with_roles, next_read.metadata, next_read.spend) == (
+            roster[:1],
+            {"routes": ["original"]},
+            4.5,
+        )
+        assert (full.members_with_roles, full.spend) == (roster, 4.5)
+        cache.delete_local(key.key)
+        cache.add_local_spend(key, 1.0)
+        assert await cache.get_auth_team(key, "member") is None
+
+    @pytest.mark.asyncio
+    async def test_team_auth_reads_do_not_hide_a_malformed_member_elsewhere_in_the_roster(self) -> None:
+        cache: Final = UserApiKeyCache()
+        key: Final = AuthObject.team("engineering")
+        await cache.async_set_cache(
+            key,
+            {
+                "team_id": "engineering",
+                "members_with_roles": [
+                    {"user_id": "member", "role": "admin"},
+                    {"user_id": "other", "role": "invalid"},
+                ],
+            },
+        )
+
+        assert await cache.get_auth_team(key, "member") is None
+
     @pytest.mark.asyncio
     async def test_a_write_without_a_ttl_takes_the_default_in_memory_ttl(self):
         cache: Final = UserApiKeyCache(default_in_memory_ttl=0.05)
@@ -112,7 +165,7 @@ class TestReadsAndWrites:
 
     @pytest.mark.asyncio
     async def test_a_failed_read_is_a_miss_and_a_failed_write_keeps_the_request_going(self):
-        cache, fake = shared_cache(FakeAuthCache(fail=NativeRedisStoreError("transport", "redis down")))
+        cache, fake = shared_cache(FakeAuthCache(fail=RedisStoreError("transport", "redis down")))
 
         assert await cache.async_get_cache(AuthObject.team("t1")) is None
         await cache.async_set_cache(AuthObject.team("t1"), {"team_id": "t1"}, ttl=5)
@@ -328,9 +381,9 @@ class TestKeyObjectPartition:
         Redis failure is still raised for the caller to report."""
         cache, fake = shared_cache()
         await cache.async_set_cache(AuthObject.end_user("u1"), {"user_id": "u1"})
-        fake.fail = NativeRedisStoreError("transport", "redis unavailable")
+        fake.fail = RedisStoreError("transport", "redis unavailable")
 
-        with pytest.raises(NativeRedisStoreError):
+        with pytest.raises(RedisStoreError):
             await cache.async_delete_cache_keys([HASHED_TOKEN, "end_user_id:u1"])
 
         assert cache.get_local(AuthObject.end_user("u1")) is None
@@ -704,3 +757,62 @@ async def test_one_entry_read_as_two_models_returns_each_model() -> None:
 
     assert type(as_team) is LiteLLM_TeamTableCachedObj
     assert as_counted == _CountedValidation(spend=1.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_cache", [_memory_only, _with_redis_auth_cache])
+async def test_an_audit_sees_each_payload_its_context_writes_as_memory_holds_it(new_cache: _NewCache) -> None:
+    cache: Final = new_cache()
+    audit: Final = MagicMock()
+    await cache.async_set_cache(AuthObject.customer_member("before"), {"spend": 1.0})
+    auditing: Final = cache_audit.set(audit)
+    try:
+        await cache.async_set_cache(AuthObject.customer_member("a"), {"spend": 2.0})
+        cache.set_cache(AuthObject.customer_member("s"), {"spend": 3.0})
+        assert await cache.async_set_leased(await cache.lease(_MEMBER), {"spend": 4.0}, ttl=60) is True
+    finally:
+        cache_audit.reset(auditing)
+    await cache.async_set_cache(AuthObject.customer_member("after"), {"spend": 5.0})
+    seen: Final = tuple(written.args for written in audit.wrote.call_args_list)
+    assert [wire_key for wire_key, _ in seen] == [AuthObject.customer_member(name).key for name in ("a", "s", "m")]
+    assert [payload for _, payload in seen] == [cache.get_local_by_key(wire_key) for wire_key, _ in seen]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new_cache", [_memory_only, _with_redis_auth_cache])
+async def test_a_read_the_audit_refuses_is_a_miss(new_cache: _NewCache) -> None:
+    cache: Final = new_cache()
+    refused: Final = AuthObject.customer_member("refused")
+    served: Final = AuthObject.customer_member("served")
+    await cache.async_set_cache(refused, {"spend": 1.0})
+    await cache.async_set_cache(served, {"spend": 2.0})
+    audit: Final = MagicMock()
+    audit.serves.side_effect = lambda wire_key, _payload: wire_key == served.key
+    auditing: Final = cache_audit.set(audit)
+    try:
+        reads: Final = (
+            await cache.async_get_cache(refused),
+            cache.get_cache(refused),
+            await cache.async_get_cache(served),
+            cache.get_cache(served),
+        )
+    finally:
+        cache_audit.reset(auditing)
+    assert reads == (None, None, {"spend": 2.0}, {"spend": 2.0})
+    assert audit.serves.call_args_list[0].args == (refused.key, {"spend": 1.0})
+    assert await cache.async_get_cache(refused) == {"spend": 1.0}
+
+
+@pytest.mark.asyncio
+async def test_an_audit_sees_no_payload_the_store_failed_to_write() -> None:
+    cache: Final = UserApiKeyCache(auth_cache=lambda _settings: AuthCacheStore(_Refusing()))
+    audit: Final = MagicMock()
+    auditing: Final = cache_audit.set(audit)
+    try:
+        await cache.async_set_cache(AuthObject.customer_member("a"), {"spend": 1.0})
+        await cache.async_set_cache(AuthObject.customer_member("al"), {"spend": 2.0}, local_only=True)
+        cache.set_cache(AuthObject.customer_member("s"), {"spend": 3.0})
+        cache.set_cache(AuthObject.customer_member("sl"), {"spend": 4.0}, local_only=True)
+    finally:
+        cache_audit.reset(auditing)
+    assert audit.wrote.call_args_list == []

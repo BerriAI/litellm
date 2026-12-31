@@ -349,9 +349,9 @@ impl BaseConfig for AmazonConverseConfig {
 fn has_model_specific_token_and_stop_rules(model: &str) -> bool {
     model.contains("xai.grok-")
         || model.contains("moonshotai.kimi-k3")
-        || model.match_indices("openai.gpt-").any(|(index, prefix)| {
-            model[index + prefix.len()..].starts_with(|next: char| next.is_ascii_digit())
-        })
+        || model
+            .match_indices("openai.gpt-")
+            .any(|(index, prefix)| !model[index + prefix.len()..].starts_with("oss"))
 }
 
 fn stop_sequences(stop: Value) -> Option<Value> {
@@ -583,6 +583,7 @@ mod tests {
     #[case::gpt_before_5_6_stop("openai.gpt-5.4", json!({"stop": "5"}))]
     #[case::grok_stop("xai.grok-4-6", json!({"stop": ["5"]}))]
     #[case::kimi_max_completion_tokens("moonshotai.kimi-k3", json!({"max_completion_tokens": 16}))]
+    #[case::gpt_daybreak_blue_max_tokens("us.openai.gpt-daybreak-blue-6-luna", json!({"max_tokens": 1}))]
     fn declines_max_tokens_and_stop_on_models_python_rewrites_them_for(
         #[case] model: &str,
         #[case] openai: Value,
@@ -1039,7 +1040,7 @@ mod tests {
     }
 
     #[test]
-    fn folds_converse_cache_tokens_into_prompt_tokens() {
+    fn reports_converse_cache_tokens_the_way_python_transform_usage_does() {
         let response = transform_response(json!({
             "output": {"message": {"content": [{"text": "x"}]}},
             "stopReason": "end_turn",
@@ -1047,17 +1048,20 @@ mod tests {
                 "inputTokens": 10,
                 "outputTokens": 2,
                 "cacheReadInputTokens": 5,
-                "cacheWriteInputTokens": 3
+                "cacheWriteInputTokens": 3,
+                "totalTokens": 20
             }
         }))
         .expect("response transforms");
-        assert_eq!(response.usage.prompt_tokens, 18);
-        assert_eq!(response.usage.prompt_tokens_details.cached_tokens, 5);
         assert_eq!(
-            response.usage.prompt_tokens_details.cache_creation_tokens,
-            3
+            serde_json::to_value(response.usage).unwrap(),
+            json!({
+                "completion_tokens": 2, "prompt_tokens": 18, "total_tokens": 20,
+                "completion_tokens_details": {"reasoning_tokens": 0, "text_tokens": 2},
+                "prompt_tokens_details": {"cached_tokens": 5, "text_tokens": 10, "cache_write_tokens": 3, "cache_creation_tokens": 3},
+                "cache_creation_input_tokens": 3, "cache_read_input_tokens": 5
+            })
         );
-        assert_eq!(response.usage.prompt_tokens_details.text_tokens, 10);
     }
 
     #[test]

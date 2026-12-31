@@ -3,7 +3,6 @@ import pytest
 from litellm.proxy.utils import (
     get_docs_url,
     get_openapi_url,
-    get_redoc_url,
     get_custom_url,
     get_proxy_base_url,
     get_server_root_path,
@@ -18,8 +17,6 @@ def normalize(value):
 
 def _clear_url_env(monkeypatch):
     for var in (
-        "REDOC_URL",
-        "NO_REDOC",
         "DOCS_URL",
         "NO_DOCS",
         "OPENAPI_URL",
@@ -28,41 +25,6 @@ def _clear_url_env(monkeypatch):
         "SERVER_ROOT_PATH",
     ):
         monkeypatch.delenv(var, raising=False)
-
-
-def test_get_redoc_url_default(monkeypatch):
-    _clear_url_env(monkeypatch)
-    summary = {
-        "result": get_redoc_url(),
-        "redoc_url_env": None,
-        "no_redoc_env": None,
-    }
-    assert summary == {
-        "result": "/redoc",
-        "redoc_url_env": None,
-        "no_redoc_env": None,
-    }
-
-
-def test_get_redoc_url_custom_env(monkeypatch):
-    _clear_url_env(monkeypatch)
-    monkeypatch.setenv("REDOC_URL", "/custom-redoc")
-    summary = {
-        "result": get_redoc_url(),
-        "redoc_url_env": "/custom-redoc",
-        "default_overridden": True,
-    }
-    assert summary == {
-        "result": "/custom-redoc",
-        "redoc_url_env": "/custom-redoc",
-        "default_overridden": True,
-    }
-
-
-def test_get_redoc_url_disabled_returns_none_error_path(monkeypatch):
-    _clear_url_env(monkeypatch)
-    monkeypatch.setenv("NO_REDOC", "True")
-    assert get_redoc_url() is None
 
 
 def test_get_docs_url_default(monkeypatch):
@@ -253,6 +215,20 @@ def test_get_custom_url_falls_back_to_request_base(monkeypatch):
         "root_path": "",
         "route": "/v1/chat",
     }
+
+
+def test_get_custom_url_treats_an_empty_proxy_base_url_as_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_url_env(monkeypatch)
+    monkeypatch.setenv("PROXY_BASE_URL", "")
+
+    assert get_custom_url("https://request.example.com", "/ui") == "https://request.example.com/ui"
+
+
+def test_get_custom_url_adds_a_root_path_with_a_trailing_slash_only_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_url_env(monkeypatch)
+    monkeypatch.setenv("SERVER_ROOT_PATH", "/proxy/")
+
+    assert get_custom_url("https://request.example.com/proxy/", "/ui") == "https://request.example.com/proxy/ui"
 
 
 def test_get_custom_url_no_route_uses_root_path(monkeypatch):

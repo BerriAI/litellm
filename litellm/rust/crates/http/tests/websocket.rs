@@ -14,7 +14,7 @@ use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair}
 use rstest::{Context, rstest};
 use rustls::{
     RootCertStore, ServerConfig,
-    crypto::ring,
+    crypto::aws_lc_rs,
     pki_types::{CertificateDer, PrivateKeyDer},
     server::WebPkiClientVerifier,
 };
@@ -73,7 +73,7 @@ impl Pki {
     }
 
     fn acceptor(&self, require_client_certificate: bool) -> TlsAcceptor {
-        let provider = Arc::new(ring::default_provider());
+        let provider = Arc::new(aws_lc_rs::default_provider());
         let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .unwrap();
@@ -268,7 +268,7 @@ async fn wss_honors_ssl_verify(#[case] verify: fn(&Pki) -> Verify, #[case] trust
 
     match result {
         Ok(mut socket) if trusted => round_trip(&mut socket).await,
-        Err(error) if !trusted && !error.dispatched() => {}
+        Err(error) if !trusted && !error.may_have_reached_provider() => {}
         other => panic!("unexpected handshake outcome: {:?}", other.map(drop)),
     }
 }
@@ -425,7 +425,9 @@ async fn upgrade_with_a_wrong_accept_key_is_rejected() {
     )
     .await;
 
-    assert!(matches!(result, Err(error) if error.dispatched() && !error.is_request()));
+    assert!(
+        matches!(result, Err(error) if error.may_have_reached_provider() && !error.is_request())
+    );
 }
 
 #[rstest]
@@ -435,7 +437,9 @@ async fn upgrade_with_a_wrong_accept_key_is_rejected() {
 async fn invalid_url_is_rejected_before_dispatch(#[case] url: &str) {
     let result = open(&config(Verify::BuiltInRoots), url, HeaderMap::new()).await;
 
-    assert!(matches!(result, Err(error) if !error.dispatched() && error.is_request()));
+    assert!(
+        matches!(result, Err(error) if !error.may_have_reached_provider() && error.is_request())
+    );
 }
 
 #[rstest]
@@ -527,7 +531,7 @@ async fn upgrade_validates_headers_and_negotiated_protocol(
 
     match result {
         Ok(mut socket) if accepted => round_trip(&mut socket).await,
-        Err(error) if !accepted && error.dispatched() => {}
+        Err(error) if !accepted && error.may_have_reached_provider() => {}
         other => panic!("unexpected handshake outcome: {:?}", other.map(drop)),
     }
 }
@@ -556,5 +560,5 @@ async fn a_handshake_that_never_answers_times_out_as_dispatched() {
     .map(drop)
     .unwrap_err();
 
-    assert!(error.dispatched());
+    assert!(error.may_have_reached_provider());
 }

@@ -78,7 +78,7 @@ def is_managed_cloud_storage_uri(file_id: str) -> bool:
 
 _S3_SCHEME: Final = "s3://"
 _S3_MEDIA_PART_TYPES: Final = frozenset(
-    {"image_url", "file", "input_image", "input_file", "computer_screenshot", "image", "document"}
+    {"image_url", "file", "input_image", "input_file", "input_audio", "computer_screenshot", "image", "document"}
 )
 _GEMINI_MEDIA_PART_KEYS: Final = frozenset({"file_data", "fileData"})
 _MEDIA_URI_KEYS: Final = frozenset({"url", "image_url", "file_id", "file_url", "file_data", "file_uri", "fileUri"})
@@ -275,11 +275,10 @@ def sanitize_cloud_object_path(value: str | None, fallback: str = "file") -> str
     if not isinstance(value, str):
         return fallback
 
-    segments: Final = []
-    for segment in value.replace("\\", "/").split("/"):
-        sanitized_segment = sanitize_cloud_object_component(segment, fallback="")
-        if sanitized_segment:
-            segments.append(sanitized_segment)
+    sanitized_segments: Final = (
+        sanitize_cloud_object_component(segment, fallback="") for segment in value.replace("\\", "/").split("/")
+    )
+    segments: Final = tuple(sanitized_segment for sanitized_segment in sanitized_segments if sanitized_segment)
 
     if not segments:
         return fallback

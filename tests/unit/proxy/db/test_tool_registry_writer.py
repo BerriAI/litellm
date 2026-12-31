@@ -4,13 +4,17 @@ that exposes litellm_tooltable.upsert / find_many / find_unique.
 """
 
 import json
+from collections.abc import Sequence
 from datetime import datetime, timezone
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
-from prisma.errors import PrismaError, RawQueryError
+from prisma.errors import DataError, PrismaError, RawQueryError
 
 from litellm.constants import DB_SPEND_UPDATE_JOB_NAME, REDIS_TOOL_DISCOVERY_BUFFER_KEY, TOOL_DISCOVERY_COMMIT_JOB_NAME
+from litellm.proxy.db import tool_table_bulk_upsert
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
 from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdateBuffer
 from litellm.proxy.db.db_transaction_queue.tool_discovery_queue import ToolDiscoveryQueue
@@ -24,7 +28,6 @@ from litellm.proxy.db.tool_registry_writer import (
     list_tools,
     update_tool_policy,
 )
-from litellm.types.caching import RedisPipelineLpopOperation, RedisPipelineRpushOperation
 
 
 def _mock_row(**kwargs):
@@ -112,6 +115,30 @@ async def test_batch_upsert_tools_skips_empty_names():
     items = [{"tool_name": "", "origin": None}, {"tool_name": None}]  # type: ignore[list-item]
     await batch_upsert_tools(prisma, items)
     prisma.db.execute_raw.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_batch_upsert_tools_drops_oversized_names_but_writes_healthy_rows() -> None:
+    prisma = _make_prisma()
+    valid_name: Final = "é" * 256
+    await batch_upsert_tools(
+        prisma,
+        [{"tool_name": valid_name + "a", "key_alias": "customer"}, {"tool_name": valid_name}],
+    )
+
+    _, params = _statement(prisma)
+    assert params[1:] == (valid_name, "user_defined", 1, "system", "system", None, None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_batch_upsert_tools_splits_batches_before_the_bind_limit() -> None:
+    prisma = _make_prisma()
+    names: Final = tuple(f"tool_{i}" for i in range(3277))
+    await batch_upsert_tools(prisma, [{"tool_name": name} for name in names])
+
+    params: Final = tuple(call.args[1:] for call in prisma.db.execute_raw.await_args_list)
+    assert tuple(map(len, params)) == (32_760, 10)
+    assert tuple(name for statement in params for name in statement[1::10]) == names
 
 
 @pytest.mark.asyncio
@@ -443,13 +470,18 @@ class _InMemoryRedis:
     async def async_delete_cache(self, key: str) -> int:
         return 1 if self.store.pop(key, None) is not None else 0
 
-    async def async_rpush_pipeline(self, rpush_list: list[RedisPipelineRpushOperation]) -> list[int]:
-        for op in rpush_list:
-            self.lists.setdefault(op["key"], []).extend(op["values"])
-        return [len(self.lists[op["key"]]) for op in rpush_list]
+    async def push_all(self, entries: Sequence[tuple[str, Sequence[str]]], max_len: int = 0, ttl: int = 0) -> list[int]:
+        lengths: list[int] = []
+        for queue, values in entries:
+            stored = self.lists.setdefault(queue, [])
+            stored.extend(values)
+            lengths.append(len(stored))
+            if max_len > 0:
+                del stored[:-max_len]
+        return lengths
 
-    async def async_lpop_pipeline(self, lpop_list: list[RedisPipelineLpopOperation]) -> list[list[object] | None]:
-        return [self.lists.pop(op["key"], None) for op in lpop_list]
+    async def pop_all(self, takes: Sequence[tuple[str, int]]) -> list[list[object]]:
+        return [self.lists.pop(queue, []) for queue, _count in takes]
 
 
 def _postgres_rejection(sqlstate: str) -> RawQueryError:
@@ -473,7 +505,7 @@ async def test_commit_with_redis_writes_every_workers_tools_in_one_statement_fro
     other_worker = ToolDiscoveryQueue()
     other_worker.add_update({"tool_name": "get_weather", "origin": "mcp_server"})
     other_worker.add_update({"tool_name": "search", "origin": "user_defined"})
-    await RedisUpdateBuffer(redis_cache=redis).store_tool_discoveries_in_redis(other_worker)
+    await RedisUpdateBuffer(buffer=redis).store_tool_discoveries_in_redis(other_worker)
 
     queue = ToolDiscoveryQueue()
     queue.add_update({"tool_name": "get_weather", "origin": "user_defined"})
@@ -485,7 +517,7 @@ async def test_commit_with_redis_writes_every_workers_tools_in_one_statement_fro
     await commit_tool_discoveries(
         prisma_client=prisma_client,
         tool_discovery_queue=queue,
-        redis_update_buffer=RedisUpdateBuffer(redis_cache=redis),
+        redis_update_buffer=RedisUpdateBuffer(buffer=redis),
         pod_lock_manager=PodLockManager(redis_cache=redis),
         use_redis_buffer=True,
     )
@@ -517,7 +549,7 @@ async def test_commit_without_redis_writes_only_this_workers_tools_in_one_statem
     await commit_tool_discoveries(
         prisma_client=prisma_client,
         tool_discovery_queue=queue,
-        redis_update_buffer=RedisUpdateBuffer(redis_cache=redis),
+        redis_update_buffer=RedisUpdateBuffer(buffer=redis),
         pod_lock_manager=PodLockManager(redis_cache=redis),
         use_redis_buffer=False,
     )
@@ -535,10 +567,12 @@ async def test_commit_without_redis_writes_only_this_workers_tools_in_one_statem
 @pytest.mark.parametrize(
     ("failure", "requeued"),
     [
-        (Exception("connection reset"), True),
+        (httpx.ConnectError("connection refused"), True),
+        (httpx.ReadTimeout("reply timed out"), False),
         (_postgres_rejection("23502"), False),
+        (_postgres_rejection("54000"), False),
     ],
-    ids=["connection_error_goes_back_to_redis", "rejected_row_is_dropped"],
+    ids=["connection_error_goes_back_to_redis", "ambiguous_write_drops", "rejected_row_drops", "limit_rejection_drops"],
 )
 async def test_failed_tool_table_write_requeues_the_rows_only_when_they_provably_did_not_apply(
     failure: Exception, requeued: bool
@@ -552,7 +586,7 @@ async def test_failed_tool_table_write_requeues_the_rows_only_when_they_provably
     await commit_tool_discoveries(
         prisma_client=prisma_client,
         tool_discovery_queue=queue,
-        redis_update_buffer=RedisUpdateBuffer(redis_cache=redis),
+        redis_update_buffer=RedisUpdateBuffer(buffer=redis),
         pod_lock_manager=PodLockManager(redis_cache=redis),
         use_redis_buffer=True,
     )
@@ -561,6 +595,71 @@ async def test_failed_tool_table_write_requeues_the_rows_only_when_they_provably
     left_in_redis = [json.loads(entry) for entry in redis.lists.get(REDIS_TOOL_DISCOVERY_BUFFER_KEY, [])]
     expected = [[{"tool_name": "get_weather", "origin": "user_defined", "call_count": 1}]] if requeued else []
     assert left_in_redis == expected, f"requeued={requeued} but redis holds {left_in_redis}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "retried"),
+    [
+        (httpx.ConnectError("connection refused"), True),
+        (_postgres_rejection("25006"), True),
+        (_postgres_rejection("40001"), True),
+        (_postgres_rejection("40P01"), True),
+        (
+            DataError(
+                data={"user_facing_error": {"error_code": "P1017", "message": "Server has closed the connection."}}
+            ),
+            False,
+        ),
+        (
+            RawQueryError(
+                data={
+                    "user_facing_error": {
+                        "error_code": "P2010",
+                        "meta": {"code": "N/A", "message": "connection reset by peer"},
+                    }
+                }
+            ),
+            False,
+        ),
+        (_postgres_rejection("57P01"), False),
+        (_postgres_rejection("54000"), False),
+    ],
+    ids=[
+        "connection_failure_retries_only_failed_chunk",
+        "read_only_failover_retries_only_failed_chunk",
+        "serialization_failure_retries_only_failed_chunk",
+        "deadlock_retries_only_failed_chunk",
+        "connection_closed_drops_only_failed_chunk",
+        "raw_transport_error_drops_only_failed_chunk",
+        "session_termination_drops_only_failed_chunk",
+        "limit_rejection_drops_only_failed_chunk",
+    ],
+)
+async def test_redis_drain_continues_after_a_failed_chunk_without_replaying_successful_chunks(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception, retried: bool
+) -> None:
+    monkeypatch.setattr(tool_table_bulk_upsert, "_ROWS_PER_UPSERT", 1)
+    redis = _InMemoryRedis()
+    queue = ToolDiscoveryQueue()
+    for name in ("first", "middle", "last"):
+        queue.add_update({"tool_name": name})
+    prisma = _make_prisma()
+    prisma.db.execute_raw.side_effect = (1, failure, 1, 1)
+
+    buffer: Final = RedisUpdateBuffer(buffer=redis)
+    lock: Final = PodLockManager(redis)
+    await commit_tool_discoveries(prisma, queue, buffer, lock, True)
+
+    restored: Final = [json.loads(entry) for entry in redis.lists.get(REDIS_TOOL_DISCOVERY_BUFFER_KEY, [])]
+    expected: Final = [[{"tool_name": "middle", "call_count": 1}]] if retried else []
+    assert restored == expected
+
+    await commit_tool_discoveries(prisma, queue, buffer, lock, True)
+
+    attempted: Final = tuple(call.args[2] for call in prisma.db.execute_raw.await_args_list)
+    assert attempted == (("first", "middle", "last", "middle") if retried else ("first", "middle", "last"))
+    assert REDIS_TOOL_DISCOVERY_BUFFER_KEY not in redis.lists
 
 
 @pytest.mark.asyncio
@@ -592,7 +691,7 @@ async def test_failed_write_without_redis_keeps_the_rows_in_the_queue_only_when_
     await commit_tool_discoveries(
         prisma_client=prisma_client,
         tool_discovery_queue=queue,
-        redis_update_buffer=RedisUpdateBuffer(redis_cache=_InMemoryRedis()),
+        redis_update_buffer=RedisUpdateBuffer(buffer=_InMemoryRedis()),
         pod_lock_manager=PodLockManager(redis_cache=_InMemoryRedis()),
         use_redis_buffer=False,
     )

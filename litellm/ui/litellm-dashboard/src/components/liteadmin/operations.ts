@@ -1,3 +1,4 @@
+import { USAGE_TOP_TAGS_LIMIT } from "@/lib/usageTagLimit";
 import { zodFunction } from "openai/helpers/zod";
 import { z } from "zod";
 import { v4 as uuidv4 } from "uuid";
@@ -8,6 +9,7 @@ import type { components } from "@/lib/http/schema";
 import { generatedKey, projectToolResult, type ResultKind } from "./toolResults";
 import {
   buildUsageChart,
+  formatUsageChartToolContext,
   usageChartRequestSchema,
   usageChartSource,
   type UsageChart,
@@ -145,7 +147,7 @@ export function createLiteAdminOperations(context: OperationContext) {
       if (!chart)
         return { success: false, message: "No recorded data is available for this chart. Explain that in text." };
       context.onChart(chart);
-      return { success: true, chart };
+      return { success: true, chart: { ...chart, ...formatUsageChartToolContext(chart) } };
     },
   };
   const renderChart = zodFunction(chartDefinition);
@@ -212,9 +214,9 @@ export function createLiteAdminOperations(context: OperationContext) {
           const key = name === "key_create" || name === "user_create" ? generatedKey(outcome.value) : undefined;
           if (action) context.onResult(action, { status: "completed", ...(key ? { key } : {}) });
           const result = projectToolResult(kind, outcome.value, [context.accessToken, ...(key ? [key] : [])]);
-          let reportScope: "Gateway usage" | "All teams" | "All tags" = "Gateway usage";
-          if (name === "get_team_usage_data") reportScope = "All teams";
-          if (name === "get_tag_usage_data") reportScope = "All tags";
+          let reportScope: "gateway" | "allTeams" | "allTags" = "gateway";
+          if (name === "get_team_usage_data") reportScope = "allTeams";
+          if (name === "get_tag_usage_data") reportScope = "allTags";
           const source = kind === "usage" ? usageChartSource(result, args, context.access, reportScope) : undefined;
           const sourceId = source ? uuidv4() : undefined;
           if (source && sourceId) usageSources.set(sourceId, source);
@@ -280,7 +282,11 @@ export function createLiteAdminOperations(context: OperationContext) {
       "get_tag_usage_data",
       "View dated usage by tag, including model and provider breakdowns with prompt, completion, cache-read and cache-creation token counts when available. Do not add cache counts to total_tokens. Omit tags for all tags",
       dated({ tags: optionalText }),
-      (a) => apiClient.get<unknown>("/tag/daily/activity/aggregated", { ...auth, query: { ...a, api_key_limit: 20 } }),
+      (a) =>
+        apiClient.get<unknown>("/tag/daily/activity/aggregated", {
+          ...auth,
+          query: { ...a, api_key_limit: 20, entity_limit: USAGE_TOP_TAGS_LIMIT },
+        }),
     ),
   ];
   if (context.access.mode === "usage") return usageOperations;

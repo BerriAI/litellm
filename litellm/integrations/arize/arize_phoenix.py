@@ -1,7 +1,8 @@
 import os
 import threading
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final
 
 from litellm._logging import verbose_logger
@@ -11,7 +12,6 @@ from litellm.types.integrations.arize_phoenix import ArizePhoenixConfig
 
 if TYPE_CHECKING:
     from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.export import SpanProcessor
     from opentelemetry.trace import Span as _Span
     from opentelemetry.trace import SpanKind, Tracer
 
@@ -33,7 +33,6 @@ else:
     Tracer = Any
     TracerProvider = Any
     SpanKind = Any
-    SpanProcessor = Any
     try:
         from litellm.integrations.opentelemetry import (
             LITELLM_TRACER_NAME,
@@ -91,36 +90,6 @@ class ArizePhoenixLogger(OpenTelemetry):
             self.config.exporter,
         )
 
-    def flush_tracer_providers(self) -> None:
-        """
-        Flush all cached per-project providers and the shared span processor.
-
-        Call on graceful proxy shutdown. Do not call on LRU eviction — in-flight
-        spans may still reference evicted providers.
-        """
-        if getattr(self, "_use_injected_tracer_provider", False):
-            return
-
-        shared_processor: Final[SpanProcessor | None] = getattr(self, "_shared_span_processor", None)
-        if shared_processor is not None:
-            try:
-                shared_processor.force_flush()
-            except Exception as e:
-                verbose_logger.debug(
-                    "ArizePhoenixLogger: shared span processor force_flush failed: %s",
-                    e,
-                )
-
-        with getattr(self, "_project_providers_lock", threading.Lock()):
-            project_providers: Final[Mapping[str, TracerProvider]] = getattr(self, "_project_providers", {})
-            providers: Final = list(project_providers.values())
-
-        for provider in providers:
-            try:
-                provider.force_flush()
-            except Exception as e:
-                verbose_logger.debug("ArizePhoenixLogger: TracerProvider force_flush failed: %s", e)
-
     def _get_litellm_resource_for_project(self, project_name: str):
         """
         Build an OTEL Resource with project routing attrs that win over env detector.
@@ -177,12 +146,12 @@ class ArizePhoenixLogger(OpenTelemetry):
             self._project_providers[project_name] = new_provider
             return new_provider.get_tracer(LITELLM_TRACER_NAME)
 
-    def _resolve_tracer_for_kwargs(self, kwargs: dict) -> tuple[str, Tracer]:
+    def _resolve_tracer_for_kwargs(self, kwargs: Mapping[str, object]) -> tuple[str, Tracer]:
         """Resolve project name once and return the matching tracer."""
         project_name: Final = self._resolve_project_name(kwargs)
         return project_name, self._get_tracer_for(project_name)
 
-    def get_tracer_to_use_for_request(self, kwargs: dict) -> Tracer:
+    def get_tracer_to_use_for_request(self, kwargs: Mapping[str, object]) -> Tracer:
         """Route guardrail/raw-request spans to the same per-project tracer as the request."""
         if getattr(self, "_use_injected_tracer_provider", False):
             return self.tracer
@@ -195,22 +164,22 @@ class ArizePhoenixLogger(OpenTelemetry):
         primary ``otel`` callback which handles proxy-level parent spans.
         """
 
-    def set_attributes(self, span: Span, kwargs, response_obj: object):
+    def set_attributes(self, span: Span, kwargs: object, response_obj: object):
         ArizePhoenixLogger.set_arize_phoenix_attributes(span, kwargs, response_obj)
 
     @staticmethod
-    def set_arize_phoenix_attributes(span: Span, kwargs, response_obj):
+    def set_arize_phoenix_attributes(span: Span, kwargs: object, response_obj: object):
         _utils.set_attributes(span, kwargs, response_obj, ArizeOTELAttributes)
 
     @staticmethod
-    def _normalize_project_name(name: str | None) -> str | None:
+    def _normalize_project_name(name: object) -> str | None:
         if name is None:
             return None
         normalized: Final = str(name).strip()
         return normalized if normalized else None
 
     @staticmethod
-    def _iter_metadata_dicts_from_kwargs(kwargs: dict):
+    def _iter_metadata_dicts_from_kwargs(kwargs: Mapping[str, object]) -> Iterator[Mapping[object, object]]:
         """Yield request metadata dicts; standard_logging_object before litellm_params."""
         for key in ("standard_logging_object", "litellm_params"):
             found_key = kwargs.get(key)
@@ -221,7 +190,7 @@ class ArizePhoenixLogger(OpenTelemetry):
                 yield metadata
 
     @staticmethod
-    def _is_proxy_request(kwargs: dict) -> bool:
+    def _is_proxy_request(kwargs: Mapping[str, object]) -> bool:
         """True when the call is routed through the LiteLLM proxy.
 
         Proxy mode is determined solely by the server-set ``proxy_server_request``
@@ -234,7 +203,9 @@ class ArizePhoenixLogger(OpenTelemetry):
         return isinstance(litellm_params, dict) and bool(litellm_params.get("proxy_server_request"))
 
     @staticmethod
-    def _project_from_metadata_dict(metadata: dict, metadata_key: str, *, proxy_mode: bool) -> str | None:
+    def _project_from_metadata_dict(
+        metadata: Mapping[object, object], metadata_key: str, *, proxy_mode: bool
+    ) -> str | None:
         """
         Read a Phoenix project field from proxy/SDK metadata.
 
@@ -253,7 +224,7 @@ class ArizePhoenixLogger(OpenTelemetry):
         return None
 
     @staticmethod
-    def _metadata_project_from_kwargs(kwargs: dict, metadata_key: str) -> str | None:
+    def _metadata_project_from_kwargs(kwargs: Mapping[str, object], metadata_key: str) -> str | None:
         proxy_mode: Final = ArizePhoenixLogger._is_proxy_request(kwargs)
         for metadata in ArizePhoenixLogger._iter_metadata_dicts_from_kwargs(kwargs):
             project = ArizePhoenixLogger._project_from_metadata_dict(metadata, metadata_key, proxy_mode=proxy_mode)
@@ -262,7 +233,7 @@ class ArizePhoenixLogger(OpenTelemetry):
         return None
 
     @staticmethod
-    def _resolve_project_name(kwargs: dict) -> str:
+    def _resolve_project_name(kwargs: Mapping[str, object]) -> str:
         """
         Resolve the target Phoenix/Arize project for this request.
 
@@ -327,18 +298,30 @@ class ArizePhoenixLogger(OpenTelemetry):
 
         return traceparent_ctx, None
 
-    def _handle_success(self, kwargs, response_obj, start_time, end_time):
+    def _handle_success(
+        self,
+        kwargs: object,
+        response_obj: object,
+        start_time: datetime | float | None,
+        end_time: datetime | float | None,
+    ):
         self._handle_phoenix_trace(kwargs, response_obj, start_time, end_time, success=True)
 
-    def _handle_failure(self, kwargs, response_obj, start_time, end_time):
+    def _handle_failure(
+        self,
+        kwargs: object,
+        response_obj: object,
+        start_time: datetime | float | None,
+        end_time: datetime | float | None,
+    ):
         self._handle_phoenix_trace(kwargs, response_obj, start_time, end_time, success=False)
 
     def _handle_phoenix_trace(
         self,
         kwargs,
-        response_obj,
-        start_time,
-        end_time,
+        response_obj: object,
+        start_time: datetime | float | None,
+        end_time: datetime | float | None,
         *,
         success: bool,
     ):

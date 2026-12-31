@@ -19,6 +19,7 @@ from litellm.anthropic_beta_headers_manager import reload_beta_headers_config
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils import model_cost_table
 from litellm.llms.bedrock.base_aws_llm import AwsAuthError
+from litellm.llms.bedrock_mantle.common_utils import BedrockMantleAuthError
 from tests.test_litellm_rust.messages.data import MESSAGES, MESSAGES_EVENTS, MESSAGES_RESPONSE, RATE_LIMITED
 from tests.test_litellm_rust.support.isolation import rebound
 from tests.test_litellm_rust.support.recording_server import RecordedRequest, RecordingServer, ResponseSpec, relaxed
@@ -147,6 +148,191 @@ async def test_bedrock_invoke_drops_a_thread_under_drop_params_as_python_does(se
     assert_served_natively(server)
 
 
+_TTL_PROBE: Final = "anthropic.claude-ttl-probe-9"
+_HOUR: Final = {"type": "ephemeral", "ttl": "1h"}
+_FIVE_MINUTES: Final = {"type": "ephemeral", "ttl": "5m"}
+_UNTIMED: Final = {"type": "ephemeral"}
+_HOUR_PRICE: Final = {"cache_creation_input_token_cost_above_1hr": 6e-06}
+_TTL_FLAG: Final = "bedrock_supports_prompt_cache_ttl"
+
+
+@pytest.fixture
+def map_ttl_rows(monkeypatch: pytest.MonkeyPatch) -> Callable[[Mapping[str, Mapping[str, object]]], None]:
+    def write(rows: Mapping[str, Mapping[str, object]]) -> None:
+        for model_cost_key, fields in rows.items():
+            monkeypatch.setitem(
+                litellm.model_cost, model_cost_key, {"litellm_provider": "bedrock", "mode": "chat", **fields}
+            )
+        model_cost_table.changed_in_place()
+
+    return write
+
+
+def _content(block: object) -> tuple[object, ...]:
+    return _BLOCKS.validate_python(_OBJECT.validate_python(block)["content"])
+
+
+def _sent_cache_controls(body: object) -> tuple[object, ...]:
+    sent: Final = _OBJECT.validate_python(body)
+    messages: Final = _BLOCKS.validate_python(sent["messages"])
+    [tool_result] = _content(messages[2])
+    blocks: Final = (
+        *_BLOCKS.validate_python(sent["tools"]),
+        *_BLOCKS.validate_python(sent["system"]),
+        *_content(messages[0]),
+        tool_result,
+        *_content(tool_result),
+    )
+    return tuple(_OBJECT.validate_python(block).get("cache_control") for block in blocks)
+
+
+_BLOCKS: Final = TypeAdapter(tuple[object, ...])
+_KEPT_TTLS: Final = (_HOUR, _HOUR, _FIVE_MINUTES, _UNTIMED, _UNTIMED, _HOUR, _HOUR)
+_STRIPPED_TTLS: Final = (_UNTIMED,) * 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_info", "map_row", "sent"),
+    (
+        pytest.param(_HOUR_PRICE, None, _STRIPPED_TTLS, id="deployment-hour-price-alone"),
+        pytest.param({_TTL_FLAG: True}, None, _KEPT_TTLS, id="deployment-declares-support"),
+        pytest.param({_TTL_FLAG: False, **_HOUR_PRICE}, _HOUR_PRICE, _STRIPPED_TTLS, id="deployment-declares-none"),
+        pytest.param(None, _HOUR_PRICE, _KEPT_TTLS, id="map-prices-the-hour"),
+        pytest.param(None, {_TTL_FLAG: True}, _KEPT_TTLS, id="map-flag-without-price"),
+        pytest.param(None, {_TTL_FLAG: False, **_HOUR_PRICE}, _STRIPPED_TTLS, id="map-flag-off-over-its-price"),
+        pytest.param(None, None, _STRIPPED_TTLS, id="neither"),
+    ),
+)
+async def test_bedrock_invoke_keeps_cache_ttls_where_the_deployment_or_the_map_supports_them(
+    server: RecordingServer,
+    map_ttl_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+    model_info: Mapping[str, object] | None,
+    map_row: Mapping[str, object] | None,
+    sent: tuple[object, ...],
+) -> None:
+    if map_row is not None:
+        map_ttl_rows({_TTL_PROBE: map_row})
+    server.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
+
+    await _rust(
+        server,
+        model=f"bedrock/invoke/us.{_TTL_PROBE}",
+        model_info=None if model_info is None else dict(model_info),
+        tools=[{"name": "lookup", "input_schema": {"type": "object"}, "cache_control": {**_HOUR, "scope": "global"}}],
+        system=[{"type": "text", "text": "You are terse.", "cache_control": dict(_HOUR)}],
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Hello", "cache_control": dict(_FIVE_MINUTES)},
+                    {"type": "text", "text": "again", "cache_control": dict(_UNTIMED)},
+                    {"type": "text", "text": "later", "cache_control": {"type": "ephemeral", "ttl": "2h"}},
+                ],
+            },
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}}]},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "cache_control": dict(_HOUR),
+                        "content": [{"type": "text", "text": "Sunny", "cache_control": {**_HOUR, "scope": "global"}}],
+                    }
+                ],
+            },
+        ],
+    )
+
+    [rust_sent] = server.requests
+    assert _sent_cache_controls(rust_sent.body) == sent
+    assert_served_natively(server)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("map_rows", "sent"),
+    (
+        pytest.param({f"us.{_TTL_PROBE}": {_TTL_FLAG: True}}, _HOUR, id="regional-flag-on-without-a-base-row"),
+        pytest.param(
+            {f"us.{_TTL_PROBE}": {_TTL_FLAG: False}, _TTL_PROBE: _HOUR_PRICE},
+            _UNTIMED,
+            id="regional-flag-off-over-the-base-hour-price",
+        ),
+        pytest.param({f"us.{_TTL_PROBE}": _HOUR_PRICE}, _HOUR, id="regional-hour-price-alone"),
+    ),
+)
+async def test_bedrock_invoke_reads_the_regional_row_before_the_base_row(
+    server: RecordingServer,
+    map_ttl_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+    map_rows: Mapping[str, Mapping[str, object]],
+    sent: Mapping[str, object],
+) -> None:
+    map_ttl_rows(map_rows)
+    server.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
+
+    await _rust(
+        server,
+        model=f"bedrock/invoke/us.{_TTL_PROBE}",
+        system=[{"type": "text", "text": "You are terse.", "cache_control": dict(_HOUR)}],
+        messages=[{"role": "user", "content": [{"type": "text", "text": "Hello", "cache_control": dict(_HOUR)}]}],
+    )
+
+    [rust_sent] = server.requests
+    body: Final = _OBJECT.validate_python(rust_sent.body)
+    [system] = _BLOCKS.validate_python(body["system"])
+    [message] = _BLOCKS.validate_python(body["messages"])
+    [text] = _content(message)
+    assert (_OBJECT.validate_python(system)["cache_control"], _OBJECT.validate_python(text)["cache_control"]) == (
+        sent,
+        sent,
+    )
+    assert_served_natively(server)
+
+
+def _sent_tool_and_system_cache_controls(request: RecordedRequest) -> tuple[object, object]:
+    body: Final = _OBJECT.validate_python(request.body)
+    [tool] = _BLOCKS.validate_python(body["tools"])
+    [system] = _BLOCKS.validate_python(body["system"])
+    return _OBJECT.validate_python(tool)["cache_control"], _OBJECT.validate_python(system)["cache_control"]
+
+
+@pytest.mark.asyncio
+async def test_a_router_retry_on_a_bedrock_deployment_that_takes_ttls_sends_the_callers_ttls_after_one_that_drops_them(
+    server: RecordingServer, map_ttl_rows: Callable[[Mapping[str, Mapping[str, object]]], None]
+) -> None:
+    map_ttl_rows({_TTL_PROBE: {}, f"us.{_TTL_PROBE}": {}})
+    server.enqueue(ResponseSpec(body=RATE_LIMITED, status=429))
+    server.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
+    deployment: Final = {"model": f"bedrock/invoke/us.{_TTL_PROBE}", "api_base": server.base_url, **AWS}
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "claude-ttl", "litellm_params": {**deployment, "order": 1}, "model_info": {"id": "drops"}},
+            {
+                "model_name": "claude-ttl",
+                "litellm_params": {**deployment, "order": 2},
+                "model_info": {"id": "keeps", _TTL_FLAG: True},
+            },
+        ],
+        num_retries=0,
+    )
+    tools: Final = [{"name": "lookup", "input_schema": {"type": "object"}, "cache_control": dict(_HOUR)}]
+    system: Final = [{"type": "text", "text": "You are terse.", "cache_control": dict(_HOUR)}]
+    sent: Final = json.loads(json.dumps((tools, system)))
+
+    await router.aanthropic_messages(
+        model="claude-ttl", messages=list(MESSAGES), system=system, tools=tools, max_tokens=64
+    )
+
+    assert [_sent_tool_and_system_cache_controls(request) for request in server.requests] == [
+        (_UNTIMED, _UNTIMED),
+        (_HOUR, _HOUR),
+    ]
+    assert [tools, system] == sent
+    assert_served_natively(server, count=2)
+
+
 class _GuardrailBilling(CustomLogger):
     def __init__(self) -> None:
         super().__init__()  # pyright: ignore[reportUnknownMemberType]  # CustomLogger's untyped init
@@ -259,25 +445,31 @@ def no_aws_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("no_aws_credentials")
 @pytest.mark.parametrize(
-    ("credentials", "raised", "status"),
+    ("credentials", "raised", "status", "cause"),
     (
-        pytest.param({}, NoCredentialsError, None, id="no-credentials"),
+        pytest.param({}, litellm.AuthenticationError, 401, NoCredentialsError, id="no-credentials"),
         pytest.param(
             {"aws_web_identity_token": "os.environ/AWS_WEB_IDENTITY_TOKEN"},
             AwsAuthError,
             400,
+            None,
             id="environment-reference",
         ),
         pytest.param(
             {"aws_web_identity_token": "bedrock-web-identity-token-not-set"},
             AwsAuthError,
             401,
+            None,
             id="unresolved-token",
         ),
     ),
 )
 async def test_bedrock_invoke_credential_failure_raises_what_python_raises(
-    server: RecordingServer, credentials: Mapping[str, str], raised: type[Exception], status: int | None
+    server: RecordingServer,
+    credentials: Mapping[str, str],
+    raised: type[Exception],
+    status: int | None,
+    cause: type[Exception] | None,
 ) -> None:
     web_identity: Final = (
         {"aws_role_name": "arn:aws:iam::123456789012:role/bedrock", "aws_session_name": "litellm-session"}
@@ -291,6 +483,8 @@ async def test_bedrock_invoke_credential_failure_raises_what_python_raises(
 
     assert type(rust_raised.value) is raised
     assert getattr(rust_raised.value, "status_code", None) == status
+    if cause is not None:
+        assert type(rust_raised.value.__context__) is cause
     assert server.requests == []
 
 
@@ -302,10 +496,11 @@ async def test_bedrock_invoke_access_key_without_its_secret_raises_what_python_r
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
     unsigned: Final = {"aws_access_key_id": None, "aws_secret_access_key": None}
 
-    with pytest.raises(PartialCredentialsError) as rust_raised:
+    with pytest.raises(litellm.AuthenticationError) as rust_raised:
         await _rust(server, **unsigned)
 
-    assert type(rust_raised.value) is PartialCredentialsError
+    assert rust_raised.value.status_code == 401
+    assert type(rust_raised.value.__context__) is PartialCredentialsError
     assert server.requests == []
 
 
@@ -1159,19 +1354,32 @@ async def test_bedrock_mantle_invalid_region_raises_what_python_raises(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("no_aws_credentials")
 @pytest.mark.parametrize(
-    ("route", "raised"),
+    ("route", "raised", "status", "cause"),
     (
-        pytest.param({}, ValueError, id="bedrock-mantle"),
+        pytest.param({}, litellm.AuthenticationError, 401, BedrockMantleAuthError, id="bedrock-mantle"),
         pytest.param(
             {"aws_web_identity_token": "os.environ/AWS_WEB_IDENTITY_TOKEN"},
             AwsAuthError,
+            400,
+            None,
             id="bedrock-mantle-web-identity",
         ),
-        pytest.param({"model": "bedrock/mantle/anthropic.claude-opus-4-8"}, NoCredentialsError, id="mantle-route"),
+        pytest.param(
+            {"model": "bedrock/mantle/anthropic.claude-opus-4-8"},
+            litellm.AuthenticationError,
+            401,
+            NoCredentialsError,
+            id="mantle-route",
+        ),
     ),
 )
 async def test_bedrock_mantle_credential_failure_raises_what_python_raises(
-    server: RecordingServer, monkeypatch: pytest.MonkeyPatch, route: Mapping[str, object], raised: type[Exception]
+    server: RecordingServer,
+    monkeypatch: pytest.MonkeyPatch,
+    route: Mapping[str, object],
+    raised: type[Exception],
+    status: int,
+    cause: type[Exception] | None,
 ) -> None:
     monkeypatch.delenv("BEDROCK_MANTLE_API_KEY", raising=False)
     identity: Final = (
@@ -1185,7 +1393,9 @@ async def test_bedrock_mantle_credential_failure_raises_what_python_raises(
         await _mantle(_RUST_ENTRY, server, **unsigned)
 
     assert type(rust_raised.value) is raised
-    assert getattr(rust_raised.value, "status_code", None) == (400 if raised is AwsAuthError else None)
+    assert getattr(rust_raised.value, "status_code", None) == status
+    if cause is not None:
+        assert type(rust_raised.value.__context__) is cause
     assert server.requests == []
 
 
@@ -1194,34 +1404,39 @@ async def test_bedrock_mantle_credential_failure_raises_what_python_raises(
 async def test_bedrock_invoke_missing_profile_raises_what_python_raises(server: RecordingServer) -> None:
     unsigned: Final = {"aws_access_key_id": None, "aws_secret_access_key": None, "aws_profile_name": "absent-profile"}
 
-    with pytest.raises(ProfileNotFound) as rust_raised:
+    with pytest.raises(litellm.AuthenticationError) as rust_raised:
         await _rust(server, **unsigned)
 
-    assert rust_raised.value.kwargs == {"profile": "absent-profile"}
+    assert rust_raised.value.status_code == 401
+    profile_not_found: Final = rust_raised.value.__context__
+    assert isinstance(profile_not_found, ProfileNotFound)
+    assert profile_not_found.kwargs == {"profile": "absent-profile"}
     assert server.requests == []
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("no_aws_credentials")
 @pytest.mark.parametrize(
-    ("route", "raised"),
+    ("route", "cause"),
     (
-        pytest.param({}, ValueError, id="bedrock-mantle"),
+        pytest.param({}, BedrockMantleAuthError, id="bedrock-mantle"),
         pytest.param({"model": "bedrock/mantle/anthropic.claude-opus-4-8"}, ProfileNotFound, id="mantle-route"),
     ),
 )
 async def test_bedrock_mantle_missing_profile_raises_what_python_raises(
-    server: RecordingServer, monkeypatch: pytest.MonkeyPatch, route: Mapping[str, object], raised: type[Exception]
+    server: RecordingServer, monkeypatch: pytest.MonkeyPatch, route: Mapping[str, object], cause: type[Exception]
 ) -> None:
     monkeypatch.delenv("BEDROCK_MANTLE_API_KEY", raising=False)
     unsigned: Final = {"api_key": None, "aws_region_name": "us-east-1", "aws_profile_name": "absent-profile", **route}
 
-    with pytest.raises(raised) as rust_raised:
+    with pytest.raises(litellm.AuthenticationError) as rust_raised:
         await _mantle(_RUST_ENTRY, server, **unsigned)
 
-    assert type(rust_raised.value) is raised
-    if raised is ProfileNotFound:
-        assert rust_raised.value.kwargs == {"profile": "absent-profile"}
+    assert rust_raised.value.status_code == 401
+    underlying: Final = rust_raised.value.__context__
+    assert type(underlying) is cause
+    if isinstance(underlying, ProfileNotFound):
+        assert underlying.kwargs == {"profile": "absent-profile"}
     assert server.requests == []
 
 
@@ -1566,6 +1781,73 @@ async def test_claude_platform_bills_the_claude_platform_row(server: RecordingSe
     assert billed["custom_llm_provider"] == "bedrock"
     assert math.isclose(float(str(billed["response_cost"])), prompt_cost + completion_cost)
     assert prompt_cost + completion_cost > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_platform_env")
+@pytest.mark.parametrize("stream", (False, True), ids=("message", "stream"))
+async def test_claude_platform_bills_its_own_row_over_a_bedrock_row_for_its_region(
+    server: RecordingServer, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "bedrock/us-east-1/claude_platform/claude-sonnet-4-5",
+        {"litellm_provider": "bedrock", "mode": "chat"},
+    )
+    model_cost_table.changed_in_place()
+    server.default_response = ResponseSpec(body=MESSAGES_RESPONSE, events=MESSAGES_EVENTS if stream else ())
+    billing: Final = _Billing()
+
+    with rebound(litellm, "callbacks", [billing]):
+        response: Final = await _platform(server, api_key="k", aws_region_name="us-east-1", stream=stream)
+        if stream:
+            await _drain(response)
+        await billing.wait_for(1)
+
+    [billed] = billing.billed
+    prompt_cost, completion_cost = litellm.cost_per_token(
+        model="claude_platform/claude-sonnet-4-5",
+        custom_llm_provider="bedrock",
+        prompt_tokens=int(str(billed["prompt_tokens"])),
+        completion_tokens=int(str(billed["completion_tokens"])),
+    )
+    assert_served_natively(server)
+    assert prompt_cost + completion_cost > 0
+    assert math.isclose(float(str(billed["response_cost"])), prompt_cost + completion_cost)
+
+
+@pytest.mark.asyncio
+async def test_bedrock_invoke_bills_the_bedrock_row_for_its_region(
+    server: RecordingServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    invoked: Final = BEDROCK_MODEL.removeprefix("bedrock/")
+    regional_input_cost: Final = 7e-06
+    regional_output_cost: Final = 3e-05
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"bedrock/us-east-1/{invoked}",
+        {
+            **litellm.model_cost[invoked],
+            "input_cost_per_token": regional_input_cost,
+            "output_cost_per_token": regional_output_cost,
+        },
+    )
+    model_cost_table.changed_in_place()
+    server.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
+    billing: Final = _Billing()
+
+    with rebound(litellm, "callbacks", [billing]):
+        await _rust(server)
+        await billing.wait_for(1)
+
+    [billed] = billing.billed
+    expected: Final = (
+        int(str(billed["prompt_tokens"])) * regional_input_cost
+        + int(str(billed["completion_tokens"])) * regional_output_cost
+    )
+    assert_served_natively(server)
+    assert expected > 0
+    assert math.isclose(float(str(billed["response_cost"])), expected)
 
 
 @pytest.mark.asyncio

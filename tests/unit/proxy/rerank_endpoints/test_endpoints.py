@@ -15,9 +15,13 @@ import respx
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.testclient import TestClient
 
+import litellm
 import litellm.proxy.common_request_processing as common_request_processing_mod
 import litellm.proxy.proxy_server as proxy_server_mod
 from litellm._logging import verbose_proxy_logger
+from litellm.caching.dual_cache import DualCache
+from litellm.exceptions import ServiceUnavailableError
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.rerank_endpoints.endpoints import rerank
 from litellm.types.utils import RerankResponse
@@ -59,7 +63,9 @@ def _build_request(headers: tuple[tuple[bytes, bytes], ...] = ()) -> Request:
 
 
 async def _call_rerank(
-    hidden_params: dict = HIDDEN_PARAMS, general_settings: Mapping[str, object] = MappingProxyType({})
+    hidden_params: dict = HIDDEN_PARAMS,
+    general_settings: Mapping[str, object] = MappingProxyType({}),
+    request: Request | None = None,
 ) -> Response:
     response = RerankResponse(id="rerank-1", results=[{"index": 0, "relevance_score": 0.9}])
     response._hidden_params = dict(hidden_params)
@@ -87,12 +93,28 @@ async def _call_rerank(
         patch.object(proxy_server_mod, "general_settings", general_settings),  # test-quality-ok: the rerank route reads these proxy_server module globals; no injection seam on the FastAPI handler
     ):
         await rerank(
-            request=_build_request(headers=((b"x-litellm-call-id", b"call-123"),)),
+            request=request if request is not None else _build_request(headers=((b"x-litellm-call-id", b"call-123"),)),
             fastapi_response=fastapi_response,
             user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
         )
 
     return fastapi_response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parse_like_route", (True, False))
+async def test_rerank_uses_the_body_cached_by_authorization(monkeypatch, parse_like_route):
+    from litellm.proxy.common_utils.http_parsing_utils import safe_set_request_parsed_body
+
+    monkeypatch.setitem(proxy_server_mod.general_settings, "parse_request_body_like_route", parse_like_route)
+    request = _build_request()
+    safe_set_request_parsed_body(request, {"model": "authorized-model", "query": "q", "documents": ["a"]})
+    async def body_already_read():
+        raise AssertionError("rerank reread the body after authorization")
+
+    monkeypatch.setattr(request, "body", body_already_read)
+    response = await _call_rerank(request=request)
+    assert response.status_code == 200
 
 
 @pytest.mark.asyncio
@@ -219,6 +241,75 @@ async def test_a_model_the_router_cannot_serve_answers_an_openai_typed_error(mon
     error = await _rerank_failure(failure, raised_before_routing=False, monkeypatch=monkeypatch)
 
     assert (error.type, error.param, error.code) == ("invalid_request_error", None, "404")
+
+
+@pytest.mark.asyncio
+async def test_a_guardrails_retry_after_reaches_the_client_under_the_proxys_headers(monkeypatch: pytest.MonkeyPatch):
+    busy: Final = HTTPException(
+        status_code=429,
+        detail="busy, retry later",
+        headers={"Retry-After": "3", "Authorization": "<GUARDRAIL_CREDENTIAL>", "X-Litellm-Call-Id": "raised"},
+    )
+
+    error: Final = await _rerank_failure(
+        busy, raised_before_routing=True, monkeypatch=monkeypatch, headers=((b"x-litellm-call-id", b"call-1"),)
+    )
+
+    assert error.code == "429"
+    assert error.headers == {"Retry-After": "3", "x-litellm-call-id": "call-1"}
+
+
+@pytest.mark.asyncio
+async def test_a_routing_callbacks_proxy_exception_keeps_its_retry_after(monkeypatch: pytest.MonkeyPatch):
+    refusal: Final = ProxyException(
+        message="capacity_limit",
+        type="throttling_error",
+        param=None,
+        code=429,
+        headers={"Retry-After": "17", "X-Test-Reason": "capacity_limit", "Authorization": "<CALLBACK_CREDENTIAL>"},
+    )
+
+    error: Final = await _rerank_failure(
+        refusal, raised_before_routing=False, monkeypatch=monkeypatch, headers=((b"x-litellm-call-id", b"call-1"),)
+    )
+
+    assert error.code == "429"
+    assert error.headers == {"Retry-After": "17", "X-Test-Reason": "capacity_limit", "x-litellm-call-id": "call-1"}
+
+
+class _RejectsBeforeTheCall(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        rejection: Final = ServiceUnavailableError(message="budget reached", llm_provider="", model="")
+        rejection.headers = {"Retry-After": "17", "X-Check": "kept", "Set-Cookie": "session=1", "Content-Length": "1"}
+        raise rejection
+
+
+def test_rerank_keeps_the_safe_headers_of_a_litellm_error_a_callback_raised(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.rerank_endpoints.endpoints import router as rerank_router
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setattr(proxy_server_mod, "llm_router", MagicMock())
+    monkeypatch.setattr(proxy_server_mod, "proxy_logging_obj", ProxyLogging(user_api_key_cache=MagicMock()))
+    monkeypatch.setattr(litellm, "callbacks", [_RejectsBeforeTheCall()])
+    app: Final = FastAPI()
+    app.include_router(rerank_router)
+    app.add_exception_handler(ProxyException, proxy_server_mod.openai_exception_handler)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth()
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response: Final = client.post(
+            "/v1/rerank",
+            json={"model": "rerank-model", "query": "q", "documents": ["a", "b"]},
+            headers={"x-litellm-call-id": "call-1"},
+        )
+
+    assert response.status_code == 503, response.text
+    relayed: Final = {name: response.headers.get(name) for name in ("retry-after", "x-check", "set-cookie")}
+    assert relayed == {"retry-after": "17", "x-check": "kept", "set-cookie": None}, response.headers
+    assert response.headers.get_list("x-litellm-call-id") == ["call-1"]
 
 
 @pytest.mark.asyncio
@@ -349,3 +440,46 @@ def test_failed_rerank_spend_row_records_arerank(
         end_time=db_call["end_time"],
     )
     assert (payload["status"], payload["call_type"]) == ("failure", "arerank")
+
+
+@pytest.mark.parametrize("path", ["/v2/rerank", "/v1/rerank", "/rerank"])
+@pytest.mark.parametrize(
+    ("content_type", "body"),
+    [
+        (
+            "application/x-www-form-urlencoded",
+            json.dumps({"model": "rerank-model", "query": "q", "documents": ["a"]}).encode(),
+        ),
+        (
+            "multipart/form-data; boundary=abc",
+            b'--abc\r\nContent-Disposition: form-data; name="query"\r\n\r\nq\r\n--abc--\r\n',
+        ),
+    ],
+)
+def test_a_form_labelled_body_auth_already_read_answers_a_415_naming_the_json_header(
+    monkeypatch: pytest.MonkeyPatch, path: str, content_type: str, body: bytes
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.common_utils.http_parsing_utils import read_request_body
+    from litellm.proxy.rerank_endpoints.endpoints import router as rerank_router
+
+    async def auth_that_reads_the_body(request: Request) -> UserAPIKeyAuth:
+        await read_request_body(request)
+        return UserAPIKeyAuth()
+
+    monkeypatch.setattr(proxy_server_mod, "proxy_logging_obj", MagicMock(post_call_failure_hook=AsyncMock()))
+    app: Final = FastAPI()
+    app.include_router(rerank_router)
+    app.add_exception_handler(ProxyException, proxy_server_mod.openai_exception_handler)
+    app.dependency_overrides[user_api_key_auth] = auth_that_reads_the_body
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response: Final = client.post(path, content=body, headers={"content-type": content_type})
+
+    assert response.status_code == 415, response.text
+    assert response.json()["error"] == {
+        "message": "Send the request body as JSON with the header 'Content-Type: application/json'",
+        "type": "invalid_request_error",
+        "param": "content-type",
+        "code": "415",
+    }

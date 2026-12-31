@@ -227,6 +227,24 @@ async def test_exchange_rejects_expired_code(monkeypatch: pytest.MonkeyPatch) ->
 
 
 @pytest.mark.asyncio
+async def test_connect_code_is_signed_and_checked_with_openssls_one_shot_hmac(monkeypatch: pytest.MonkeyPatch) -> None:
+    import hmac as hmac_mod
+    from litellm.proxy import proxy_server
+    from litellm.proxy.moyai_endpoints import _sign_connect_code
+
+    env: Final = await _exchange_env(monkeypatch)
+    digest_spy: Final = MagicMock(wraps=hmac_mod.digest)
+    monkeypatch.setattr(hmac_mod, "digest", digest_spy)
+    code: Final = _sign_connect_code(proxy_server.master_key, "https://moyai.example.com", "admin-user")
+
+    await _exchange_call(code, "https://moyai.example.com")
+
+    mint_calls: Final = env[1]
+    assert len(mint_calls) == 1
+    assert [call.args[2] for call in digest_spy.call_args_list] == ["sha256", "sha256"]
+
+
+@pytest.mark.asyncio
 async def test_exchange_rejects_origin_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
     from fastapi import HTTPException
     from litellm.proxy.moyai_endpoints import _sign_connect_code
@@ -324,3 +342,35 @@ async def test_exchange_replay_survives_fresh_worker_cache(monkeypatch: pytest.M
         await _exchange_call(code, "https://moyai.example.com")
     assert exc.value.status_code == 400
     assert len(mint_calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("proxy_base_url", "expected"),
+    [
+        ("https://gateway.example", "https://gateway.example/platform/litellm"),
+        ("https://gateway.example/platform/litellm/", "https://gateway.example/platform/litellm"),
+        ("", "http://localhost:4000/platform/litellm"),
+    ],
+)
+async def test_connect_hands_moyai_the_gateway_address_with_its_path_prefix(
+    monkeypatch: pytest.MonkeyPatch, proxy_base_url: str, expected: str
+) -> None:
+    from urllib.parse import parse_qs, urlparse
+
+    from litellm.proxy.moyai_endpoints import MoyaiConnectStartRequest, moyai_connect_start
+
+    await _exchange_env(monkeypatch)
+    monkeypatch.setenv("PROXY_BASE_URL", proxy_base_url)
+    monkeypatch.setenv("SERVER_ROOT_PATH", "/platform/litellm")
+
+    started: Final = await moyai_connect_start(
+        _request(),
+        MoyaiConnectStartRequest(moyai_url="https://moyai.example.com", return_to="http://localhost:3000/ui/moyai"),
+        _admin(),
+    )
+    params: Final = parse_qs(urlparse(started.connect_url).query)
+    exchanged: Final = await _exchange_call(params["code"][0], "https://moyai.example.com")
+
+    assert params["gateway_url"] == [expected]
+    assert exchanged.api_base == expected

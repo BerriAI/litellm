@@ -15,6 +15,7 @@ from collections.abc import Callable, Generator, Mapping
 from typing import Final
 
 import pytest
+import tiktoken
 
 import litellm
 from litellm.router_core import RouterCore
@@ -338,6 +339,68 @@ async def test_an_embedding_input_over_the_smaller_window_in_bytes_but_not_in_to
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("as_batch", [False, True], ids=["string", "batch"])
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_embedding_calls_use_exact_text_tokens_at_the_context_window(as_batch: bool, asynchronous: bool) -> None:
+    text: Final = "quarterly revenue guidance margin inventory semiconductor channel demand pricing " * 500
+    encoding: Final = tiktoken.encoding_for_model(OPENAI_EMBEDDER)
+    limit: Final = len(encoding.encode_ordinary(text))
+    longer: Final = f"{text}word word"
+    longer_count: Final = len(encoding.encode_ordinary(longer))
+    assert longer_count == limit + 1
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "embed",
+                "litellm_params": {"model": f"openai/{OPENAI_EMBEDDER}", "mock_response": [0.1, 0.2]},
+                "model_info": {"mode": "embedding", "max_input_tokens": limit},
+            }
+        ],
+        enable_pre_call_checks=True,
+        num_retries=0,
+    )
+
+    async def embed(value: str) -> litellm.EmbeddingResponse:
+        embedding_input: Final[str | list[object]] = ["short", value] if as_batch else value
+        if asynchronous:
+            return await router.aembedding(model="embed", input=embedding_input)
+        return router.embedding(model="embed", input=embedding_input)
+
+    try:
+        assert isinstance(await embed(text), litellm.EmbeddingResponse)
+        with pytest.raises(litellm.ContextWindowExceededError) as raised:
+            await embed(longer)
+        assert set(re.findall(r"Got=(\d+)", str(raised.value))) == {str(longer_count)}
+    finally:
+        router.retire_routing_state()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_an_embedding_string_still_checks_the_window_without_an_openai_tokenizer(asynchronous: bool) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "embed",
+                "litellm_params": {"model": "mistral/mistral-embed", "mock_response": [0.1, 0.2]},
+                "model_info": {"mode": "embedding", "max_input_tokens": 5},
+            }
+        ],
+        enable_pre_call_checks=True,
+        num_retries=0,
+    )
+    try:
+        if asynchronous:
+            with pytest.raises(litellm.ContextWindowExceededError):
+                await router.aembedding(model="embed", input="hello world " * 12)
+        else:
+            with pytest.raises(litellm.ContextWindowExceededError):
+                router.embedding(model="embed", input="hello world " * 12)
+    finally:
+        router.retire_routing_state()
+
+
+@pytest.mark.asyncio
 async def test_an_embedding_input_that_fits_the_window_in_characters_but_not_in_tokens_is_counted(
     make_core: MakeCore,
 ) -> None:
@@ -402,9 +465,9 @@ async def test_an_anthropic_system_block_is_counted_against_the_context_window(m
 
 
 @pytest.mark.asyncio
-async def test_a_deployment_context_window_is_written_into_the_process_cost_map(make_core: MakeCore) -> None:
-    """Oddity: for a model the catalog does not map, a deployment's declared ``max_input_tokens`` lands on
-    the model's process-wide entry, so it outlives the router and narrows another router's deployment."""
+async def test_a_deployment_context_window_stays_off_an_unmapped_models_process_entry(make_core: MakeCore) -> None:
+    """For a model the catalog does not map, a deployment's declared ``max_input_tokens`` binds its own
+    deployment only, so it never outlives the router to narrow another router's deployment."""
     first: Final = make_core(
         model_list=[deployment("g", "declares-five", model=UNMAPPED_MODEL, model_info={"max_input_tokens": 5})]
     )
@@ -414,8 +477,7 @@ async def test_a_deployment_context_window_is_written_into_the_process_cost_map(
         model_list=[deployment("g", "declares-nothing", model=UNMAPPED_MODEL)],
         enable_pre_call_checks=True,
     )
-    with pytest.raises(litellm.ContextWindowExceededError, match="Max Input Tokens=5"):
-        await other.select("g", messages=SHORT)
+    assert await _picked(other, messages=LONG) == {"declares-nothing"}
     other.retire()
 
 

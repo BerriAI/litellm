@@ -303,15 +303,6 @@ class PolicyRegistry:
         """
         return self._policies.copy()
 
-    def get_policy_names(self) -> list[str]:
-        """
-        Get list of all policy names.
-
-        Returns:
-            List of policy names
-        """
-        return list(self._policies.keys())
-
     def has_policy(self, policy_name: str) -> bool:
         """
         Check if a policy exists.
@@ -749,7 +740,7 @@ class PolicyRegistry:
             policies: Final = await self.get_all_policies_from_db(prisma_client, version_status="production")
 
             # Build a temporary in-memory map for resolution
-            temp_policies: Final = {}
+            temp_policies: Final[dict[str, Policy]] = {}
             for policy_response in policies:
                 policy = self.parse_policy(
                     policy_response.policy_name,

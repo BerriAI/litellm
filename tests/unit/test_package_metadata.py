@@ -1,6 +1,9 @@
 import sys
+from importlib import import_module
+from modulefinder import ModuleFinder
 from pathlib import Path
 from typing import Final
+from unittest.mock import patch
 
 import pytest
 from packaging.requirements import Requirement
@@ -56,7 +59,9 @@ def _requirement_names(requirements: list[str]) -> frozenset[NormalizedName]:
     return frozenset(canonicalize_name(Requirement(requirement).name) for requirement in requirements)
 
 
-def _proxy_requirements_installed_on(sys_platform: str, platform_system: str, os_name: str) -> frozenset[NormalizedName]:
+def _proxy_requirements_installed_on(
+    sys_platform: str, platform_system: str, os_name: str
+) -> frozenset[NormalizedName]:
     environment: Final = {
         "sys_platform": sys_platform,
         "platform_system": platform_system,
@@ -76,11 +81,64 @@ def test_importing_litellm_reports_the_declared_release_version() -> None:
     assert litellm._version.version == PYPROJECT["project"]["version"]
 
 
+def test_runtime_repair_excludes_incompatible_local_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm._version import version
+
+    local: Final = f"{Version(version).public}+local.1"
+    runtime: Final = tmp_path / "litellm_runtime"
+    runtime.mkdir()
+    (runtime / "__init__.py").touch()
+    (runtime / "_rust.py").write_text(f"__version__ = {local!r}\n")
+    dist: Final = tmp_path / f"litellm_runtime-{version}.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text(f"Metadata-Version: 2.4\nName: litellm-runtime\nVersion: {version}\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with patch.dict(sys.modules):
+        for module in ("litellm_runtime", "litellm_runtime._rust", "litellm.rust_bridge", "litellm.rust_bridge._rust"):
+            sys.modules.pop(module, None)
+        with pytest.raises(ImportError, match="Incompatible litellm-runtime") as error:
+            import_module("litellm.rust_bridge")
+        assert "litellm.rust_bridge._rust" not in sys.modules
+    assert local in str(error.value)
+    repair: Final = Requirement(str(error.value).split("pip install --force-reinstall ", 1)[1].split("'", 1)[0])
+    assert repair.name == "litellm-runtime"
+    assert version in repair.specifier
+    assert local not in repair.specifier
+
+
+def test_a_bundler_scanning_source_imports_collects_the_native_runtime() -> None:
+    import litellm.rust_bridge as bridge
+
+    native: Final = Path(bridge._rust.__file__)
+    finder: Final = ModuleFinder(path=[str(native.parents[1])], excludes=["litellm"])
+    finder.load_package(bridge.__name__, str(Path(bridge.__file__).parent))
+
+    collected: Final = finder.modules.get(bridge._rust.__name__)
+    assert collected is not None and Path(collected.__file__) == native
+
+
 def test_gateway_binary_package_ships_at_the_litellm_release_version() -> None:
     manifest: Final = tomllib.loads((PROJECT_ROOT / "litellm/packaging/litellm-proxy/pyproject.toml").read_text())
 
     assert manifest["project"]["version"] == PYPROJECT["project"]["version"]
     assert _locked_package("litellm-proxy")["version"] == PYPROJECT["project"]["version"]
+
+
+def test_native_runtime_ships_at_the_litellm_release_version() -> None:
+    manifest: Final = tomllib.loads((PROJECT_ROOT / "litellm/packaging/litellm-runtime/pyproject.toml").read_text())
+    version: Final = PYPROJECT["project"]["version"]
+    assert manifest["project"]["version"] == version
+    assert _locked_package("litellm-runtime")["version"] == version
+
+
+@pytest.mark.parametrize("manifest", ["pyproject.toml", "litellm/packaging/litellm-core/pyproject.toml"])
+def test_sdk_requires_its_own_runtime_release(manifest: str) -> None:
+    project: Final = tomllib.loads((PROJECT_ROOT / manifest).read_text())["project"]
+    requirements: Final = tuple(
+        req for req in map(Requirement, project["dependencies"]) if canonicalize_name(req.name) == "litellm-runtime"
+    )
+    assert project["version"] == PYPROJECT["project"]["version"]
+    assert requirements == (Requirement(f"litellm-runtime=={project['version']}"),)
 
 
 def test_every_declared_extra_is_locked_with_its_requirements() -> None:
@@ -145,3 +203,14 @@ def test_declared_anyio_floor_is_at_or_above_stranded_lock_waiter_fix() -> None:
         specifier.operator == ">=" and Version(specifier.version) >= ANYIO_STRANDED_LOCK_WAITER_FIX
         for specifier in declared[0].specifier
     ), ANYIO_STRANDED_LOCK_WAITER_SOURCE
+
+
+def test_semantic_cache_supported_redisvl_range_matches_the_declared_proxy_extra() -> None:
+    from litellm.caching.redis_semantic_cache import SUPPORTED_REDISVL_VERSIONS
+
+    declared: Final = tuple(
+        Requirement(requirement).specifier
+        for requirement in OPTIONAL_DEPENDENCIES["extra_proxy"]
+        if canonicalize_name(Requirement(requirement).name) == "redisvl"
+    )
+    assert declared == (SpecifierSet(SUPPORTED_REDISVL_VERSIONS),)

@@ -8,13 +8,15 @@ Router cooldown handlers
 
 import asyncio
 import math
-from collections.abc import Collection, Mapping, Sequence
+import os
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
 from pydantic import TypeAdapter, ValidationError
+from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_router_logger
@@ -25,11 +27,18 @@ from litellm.constants import (
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     SINGLE_DEPLOYMENT_TRAFFIC_FAILURE_THRESHOLD,
 )
-from litellm.exceptions import MidStreamFallbackError, MissingMessageRoleError
+from litellm.exceptions import (
+    MidStreamFallbackError,
+    MissingMessageRoleError,
+    UnresolvablePreviousResponseError,
+    is_stream_ttft_expiry,
+)
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
-from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider, inferred_provider
 from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
+from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.router_deprecated import renamed_router_param
 from litellm.router_utils.cooldown_cache import CooldownCacheValue
 from litellm.router_utils.cooldown_callbacks import router_cooldown_event_callback
@@ -141,9 +150,16 @@ def mark_deployment_selection_failure(exception: BaseException) -> None:
 def is_failure_outside_selected_deployment(exception: BaseException | None) -> bool:
     return (
         is_advisor_orchestration_failure(exception)
-        or isinstance(exception, MissingMessageRoleError)
+        or isinstance(exception, (MissingMessageRoleError, UnresolvablePreviousResponseError))
+        or is_previous_response_rejected(exception)
+        or is_answer_without_an_image(exception)
         or bool(getattr(exception, _DEPLOYMENT_SELECTION_FAILURE_ATTR, False))
     )
+
+
+def is_previous_response_rejected(exception: BaseException | None) -> bool:
+    rejected_param: Final[object] = getattr(exception, "param", None)
+    return rejected_param == "previous_response_id"
 
 
 _BACKGROUND_RESPONSE_POLL_CALL_ORIGINS: Final[frozenset[InternalCallOrigin]] = frozenset(
@@ -219,6 +235,11 @@ def _first_present(*sources: Mapping[str, object] | None, key: str) -> int | flo
     return None
 
 
+class _CooldownPolicyModelInfo(TypedDict, total=False):
+    allowed_fails_policy: ReadOnly[object]
+    allowed_fails: ReadOnly[int | None]
+
+
 def _get_deployment_cooldown_policy(
     ctx: "RoutingContext",
     deployment: str,
@@ -235,7 +256,7 @@ def _get_deployment_cooldown_policy(
     dep: Final = ctx.registry().deployment_dict(deployment)
     if dep is None:
         return None, None
-    mi: Final[Mapping[str, Any]] = dep.get("model_info") or MappingProxyType({})
+    mi: Final[_CooldownPolicyModelInfo] = dep.get("model_info") or _CooldownPolicyModelInfo()
     raw: Final = mi.get("allowed_fails_policy")
     policy: Final[Mapping[str, int] | None] = raw if isinstance(raw, dict) else None
     allowed: Final[int | None] = mi.get("allowed_fails")
@@ -434,7 +455,10 @@ def _should_run_cooldown_logic(
         )
         return False
 
-    if isinstance(original_exception, (litellm.MalformedRequestFieldError, litellm.UnsupportedEndpointError)):
+    if isinstance(
+        original_exception,
+        (litellm.MalformedRequestFieldError, litellm.UnsupportedEndpointError, litellm.DocumentFetchError),
+    ):
         verbose_router_logger.debug(
             "Should Not Run Cooldown Logic: litellm rejected the request before calling the deployment"
         )
@@ -638,8 +662,6 @@ def _should_cooldown_deployment(
             deployment=deployment,
             original_exception=original_exception,
         )
-
-    return False
 
 
 @renamed_router_param("litellm_router_instance")
@@ -898,17 +920,36 @@ def cast_exception_status_to_int(exception_status: object) -> int:
     return exception_status
 
 
+def is_deployment_stream_ttft_expiry(exception: BaseException | None) -> bool:
+    """The router's TTFT timer fired on a deadline the deployment configured, not one the caller chose."""
+    expiry: Final = (
+        exception.original_exception
+        if isinstance(exception, MidStreamFallbackError) and exception.original_exception is not None
+        else exception
+    )
+    return is_stream_ttft_expiry(expiry) and getattr(expiry, "stream_ttft_client_side", None) is not True
+
+
 def is_caller_timeout_408(
-    model_call_details: Mapping[str, object], exception_status: str | int, ended: datetime | None = None
+    model_call_details: Mapping[str, object],
+    exception_status: str | int,
+    ended: datetime | None = None,
+    *,
+    exception: BaseException | None = None,
 ) -> bool:
-    """A 408 that arrives before the caller-set timeout could have fired came from the provider.
+    """A 408 is caller-controlled when the caller's timeout elapsed or the router's caller-selected TTFT timer fired.
 
     ``ended`` overrides ``model_call_details["end_time"]`` for callers that run before the
-    failure logger has stamped the current API call's end time."""
+    failure logger has stamped the current API call's end time.
+    """
     if cast_exception_status_to_int(exception_status) != 408:
         return False
-    litellm_params: Final = model_call_details.get("litellm_params")
-    if not isinstance(litellm_params, Mapping) or not litellm_params.get("client_side_timeout"):
+    litellm_params: Final = as_str_mapping(model_call_details.get("litellm_params"))
+    if litellm_params is None:
+        return False
+    if litellm_params.get("client_side_stream_ttft_timeout") and is_stream_ttft_expiry(exception):
+        return True
+    if not litellm_params.get("client_side_timeout"):
         return False
     timeout: Final = litellm_params.get("timeout")
     started: Final = model_call_details.get("api_call_start_time") or model_call_details.get("start_time")
@@ -919,7 +960,11 @@ def is_caller_timeout_408(
 
 
 def is_stream_stall(exception: BaseException) -> bool:
-    return isinstance(exception, litellm.Timeout) and isinstance(exception.__cause__, MidStreamFallbackError)
+    return (
+        isinstance(exception, litellm.Timeout)
+        and isinstance(exception.__cause__, MidStreamFallbackError)
+        and not is_deployment_stream_ttft_expiry(exception)
+    )
 
 
 def is_caller_entra_credential_failure(
@@ -947,6 +992,65 @@ def is_caller_entra_credential_failure(
         != (_first_configured(configured_by_precedence, key) or environment.get(key))
         for key in AZURE_ENTRA_LITELLM_PARAM_KEYS
     )
+
+
+def is_missing_caller_api_key_failure(
+    deployment: Deployment | None,
+    router_defaults: Mapping[str, object],
+    model_call_details: Mapping[str, object],
+    exception_status: object,
+) -> bool:
+    """The deployment takes its ``api_key`` from callers and holds none of its own, and this caller sent none."""
+    if deployment is None or cast_exception_status_to_int(exception_status) not in (401, 403):
+        return False
+    if "api_key" not in (deployment.litellm_params.configurable_clientside_auth_params or ()):
+        return False
+    if _call_credential_values(model_call_details).get("api_key"):
+        return False
+    if _first_configured(_configured_by_precedence(deployment, router_defaults), "api_key"):
+        return False
+    return not _has_shared_provider_key(deployment)
+
+
+def _has_shared_provider_key(deployment: Deployment) -> bool:
+    """Whether a keyless call to the deployment still authenticates with a key the process holds for everyone:
+    a global litellm key, or a key one of the provider's own lookups resolves from the environment."""
+    model: Final = deployment.litellm_params.model
+    provider: Final = deployment.litellm_params.custom_llm_provider or inferred_provider(model)
+    if litellm.api_key:
+        return True
+    if provider is None:
+        return False
+    from litellm.utils import (
+        _ALTERNATE_KEY_ENV_VARS,  # pyright: ignore[reportPrivateUsage]  # the names validate_environment accepts
+    )
+
+    variable: Final = f"{provider.upper()}_API_KEY"
+    if getattr(litellm, f"{provider}_key", None) or any(
+        os.environ.get(name) for name in (variable, *_ALTERNATE_KEY_ENV_VARS.get(variable, ()))
+    ):
+        return True
+    return any(_resolves_a_key(lookup, model, provider) for lookup in (_routing_key, _model_info_key))
+
+
+def _resolves_a_key(lookup: Callable[[str, str], object], model: str, provider: str) -> bool:
+    try:
+        return bool(lookup(model, provider))
+    except Exception:  # noqa: BLE001  # a provider the lookup does not know resolves no key
+        return False
+
+
+def _routing_key(model: str, provider: str) -> object:
+    return get_llm_provider(model=model, custom_llm_provider=provider)[2]
+
+
+def _model_info_key(model: str, provider: str) -> object:
+    from litellm.types.utils import LlmProviders
+    from litellm.utils import ProviderConfigManager
+
+    info: Final = ProviderConfigManager.get_provider_model_info(model=model, provider=LlmProviders(provider))
+    # A lookup the provider inherits reads another provider's variable (OpenCode's reads ``OPENAI_API_KEY``).
+    return info.get_api_key(None) if info is not None and "get_api_key" in vars(type(info)) else None
 
 
 def is_caller_credential_failure(

@@ -30,6 +30,9 @@ IC_NOT_ALLOWED: Final = (
 )
 PASS_IN_HINT: Final = "pass in via `litellm.embedding(..., model_id={InferenceComponentName})`"
 REMOVE_HINT: Final = "remove `model_id` from this deployment, the endpoint has no inference components"
+JUMPSTART_KEYS: Final = ("text_inputs", "top_k", "corpus", "queries", "mode", "return_text")
+JUMPSTART_MISSING_MODE: Final = "The input payload must contain mode"
+TEXT_EMBEDDING_KEYS: Final = ("text_inputs", "normalize")
 
 
 def endpoint(scenario: str) -> str:
@@ -42,6 +45,22 @@ def openai_route(scenario: str) -> str:
 
 def plain_route(scenario: str) -> str:
     return f"sagemaker/{endpoint(scenario)}"
+
+
+def jumpstart_route(scenario: str) -> str:
+    return f"sagemaker/jumpstart/{endpoint(scenario)}"
+
+
+def jumpstart_invalid_key(key: str) -> str:
+    return f"Input payload contains an invalid key '{key}'. Valid keys are {list(JUMPSTART_KEYS)}."
+
+
+def text_embedding_undocumented(keys: tuple[str, ...]) -> str:
+    listed: Final = ", ".join(repr(key) for key in keys)
+    return (
+        f"Input payload contains an undocumented parameters {{{listed}}}. "
+        f"Documented parameters include {list(TEXT_EMBEDDING_KEYS)}."
+    )
 
 
 def invocations_target(name: str) -> str:
@@ -104,6 +123,42 @@ def aws_error(status: int, code: str, message: str, **fields: JsonValue) -> Repl
     )
 
 
+def jumpstart_rejection(message: str) -> Reply:
+    return aws_error(
+        424,
+        "ModelError",
+        f'Received client error (400) from primary with message "{message}".',
+        OriginalStatusCode=400,
+        OriginalMessage=message,
+    )
+
+
+def jumpstart_reply(body: Mapping[str, JsonValue]) -> Reply:
+    invalid: Final = next((key for key in body if key not in JUMPSTART_KEYS), None)
+    if invalid is not None:
+        return jumpstart_rejection(jumpstart_invalid_key(invalid))
+    if "mode" not in body:
+        return jumpstart_rejection(JUMPSTART_MISSING_MODE)
+    if body["mode"] != "embedding":
+        return jumpstart_rejection(f"This emulator serves only mode 'embedding', got {body['mode']!r}")
+    text_inputs: Final = body.get("text_inputs")
+    if isinstance(text_inputs, str):
+        return json_reply({"embedding": vector(0)})
+    if isinstance(text_inputs, list):
+        return json_reply({"embedding": [vector(index) for index in range(len(text_inputs))]})
+    return jumpstart_rejection(f"text_inputs must be a string or a list of strings, got {text_inputs!r}")
+
+
+def text_embedding_reply(body: Mapping[str, JsonValue]) -> Reply:
+    undocumented: Final = tuple(sorted(key for key in body if key not in TEXT_EMBEDDING_KEYS))
+    if undocumented:
+        return jumpstart_rejection(text_embedding_undocumented(undocumented))
+    text_inputs: Final = body.get("text_inputs")
+    if not isinstance(text_inputs, list) or not text_inputs:
+        return jumpstart_rejection("Input payload must contain a 'text_inputs' key containing a list of strings.")
+    return json_reply({"embedding": [vector(index) for index in range(len(text_inputs))]})
+
+
 def endpoint_name_of(request: Request) -> str:
     parts: Final = request.target.split("/")
     return unquote(parts[2]) if len(parts) > 2 else ""
@@ -131,6 +186,10 @@ def respond(request: Request) -> Reply:
             if COMPONENT_HEADER in request.headers:
                 return aws_error(400, "ValidationError", IC_NOT_ALLOWED)
             return json_reply([vector(index) for index in range(len(inputs(body)))])
+        case "jumpstart":
+            return jumpstart_reply(body)
+        case "textembed":
+            return text_embedding_reply(body)
         case "hfdict":
             return json_reply({"embedding": [vector(index) for index in range(len(inputs(body)))]})
         case "voyage":

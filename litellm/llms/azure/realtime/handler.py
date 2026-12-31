@@ -31,25 +31,6 @@ from ..azure import AzureChatCompletion
 # BACKEND_WS_URL = "ws://localhost:8080/v1/realtime?model=gpt-4o-realtime-preview-2024-10-01"
 
 
-class _RealtimeTextSource(Protocol):
-    async def recv(self) -> str: ...
-
-
-class _RealtimeTextSink(Protocol):
-    async def send_text(self, data: str) -> None: ...
-
-
-async def forward_messages(client_ws: _RealtimeTextSink, backend_ws: _RealtimeTextSource):
-    import websockets
-
-    try:
-        while True:
-            message = await backend_ws.recv()
-            await client_ws.send_text(message)
-    except websockets.exceptions.ConnectionClosed:
-        pass
-
-
 def azure_realtime_requires_ga(model: str) -> bool:
     try:
         azure_model_info: Final = litellm.get_model_info(model=model, custom_llm_provider="azure")
@@ -219,7 +200,7 @@ class AzureOpenAIRealtime(AzureChatCompletion):
         realtime_protocol: str | None = None,
         query_params: RealtimeQueryParams | None = None,
         user_api_key_dict: object | None = None,
-        litellm_metadata: dict | None = None,
+        litellm_metadata: Mapping[str, object] | None = None,
         realtime_mode: str = "realtime",
         bridges_beta_client_to_ga: bool = False,
         drop_params: bool = False,
@@ -241,6 +222,7 @@ class AzureOpenAIRealtime(AzureChatCompletion):
             query_params=query_params,
             realtime_mode=realtime_mode,
         )
+        call_id: Final = (query_params or {}).get("call_id")
 
         auth_headers: Final = self.get_auth_headers(api_key=api_key, azure_ad_token=azure_ad_token)
 
@@ -266,7 +248,7 @@ class AzureOpenAIRealtime(AzureChatCompletion):
                     translation_session=realtime_mode == "translation",
                     bridges_beta_client_to_ga=bridges_beta_client_to_ga,
                     drop_params=drop_params,
-                    listens_only=bool((query_params or {}).get("call_id")),
+                    listens_only=bool(call_id),
                 )
                 await realtime_streaming.bidirectional_forward()
 
@@ -274,7 +256,9 @@ class AzureOpenAIRealtime(AzureChatCompletion):
             verbose_proxy_logger.warning("Azure refused the realtime handshake with HTTP %s", e.response.status_code)
             await close_after_upstream_handshake_refusal(websocket, e.response.status_code)
         except Exception:
-            verbose_proxy_logger.exception("Error in AzureOpenAIRealtime.async_realtime")
+            verbose_proxy_logger.exception(
+                "Error in AzureOpenAIRealtime.async_realtime%s", f" for call_id={call_id}" if call_id else ""
+            )
             try:
                 await websocket.send_text(realtime_error_event("Internal server error", error_type="server_error"))
             except Exception:  # noqa: BLE001  # best-effort notice: a dead client socket must not skip the close below

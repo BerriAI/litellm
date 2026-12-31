@@ -2,9 +2,11 @@
 
 import asyncio
 import datetime
+import json
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
+from functools import partial
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -363,6 +365,30 @@ async def test_acheck_copilot_seat_passes_when_models_are_usable(per_user_creden
         COPILOT_USER_URL,
         "https://api.githubcopilot.com/models",
     ]
+
+
+@pytest.mark.asyncio
+async def test_acheck_copilot_seat_checks_with_the_configured_client_headers(
+    per_user_credential, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GITHUB_COPILOT_USER_AGENT", "configured-client/2.0")
+    monkeypatch.setenv("GITHUB_COPILOT_EDITOR_VERSION", "")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == COPILOT_USER_URL:
+            return httpx.Response(200, json=_user_payload(), request=request)
+        if str(request.url) == "https://api.githubcopilot.com/models":
+            return httpx.Response(200, json={"data": []}, request=request)
+        pytest.fail(f"unexpected request to {request.url}")
+
+    with github_http(respond) as requests:
+        _ = await acheck_copilot_seat("user-a", "gh-token", "copilot-cred", _GITHUB_ENDPOINTS)
+
+    models_check: Final = requests[-1].headers
+    assert (models_check.get_list("user-agent"), "editor-version" in models_check) == (
+        ["configured-client/2.0"],
+        False,
+    ), models_check
 
 
 @pytest.mark.asyncio
@@ -976,6 +1002,36 @@ async def test_e2e_anthropic_messages_per_user_caller_authorization_cannot_overr
     _assert_session_token_on_the_wire(requests)
 
 
+@pytest.mark.parametrize(
+    ("call", "payload"),
+    (
+        (
+            partial(litellm.embedding, model="github_copilot/text-embedding-3-small", input=["hi"]),
+            _embedding_response_payload(),
+        ),
+        (
+            partial(litellm.responses, model="github_copilot/gpt-5.3-codex", input=[{"role": "user", "content": "hi"}]),
+            _responses_payload(),
+        ),
+    ),
+    ids=("embeddings", "responses"),
+)
+def test_e2e_per_user_requests_carry_the_configured_client_headers(
+    per_user_credential,
+    monkeypatch: pytest.MonkeyPatch,
+    call: Callable[..., object],
+    payload: dict[str, object],
+) -> None:
+    monkeypatch.setenv("GITHUB_COPILOT_USER_AGENT", "configured-client/2.0")
+    monkeypatch.setenv("GITHUB_COPILOT_EDITOR_VERSION", "")
+
+    with github_http(_copilot_surface_responder(payload)) as requests, _no_authenticator():
+        _ = call(litellm_credential_name="copilot-cred", secret_fields=_secret_fields("user-a", "gho_a"))
+
+    upstream: Final = next(r for r in requests if r.url.host.endswith("githubcopilot.com")).headers
+    assert (upstream.get_list("user-agent"), "editor-version" in upstream) == (["configured-client/2.0"], False), upstream
+
+
 def test_e2e_embedding_per_user_credential(per_user_credential):
     with (
         github_http(_copilot_surface_responder(_embedding_response_payload())) as requests,
@@ -1006,6 +1062,50 @@ def test_e2e_responses_per_user_credential(per_user_credential):
     _assert_user_lookup_then_model_call(requests, "gho_a")
     assert requests[-1].url.path == "/responses"
     assert response.usage.total_tokens == 6
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streaming"])
+@pytest.mark.asyncio
+async def test_chat_bridged_to_responses_uses_per_user_credential(per_user_credential, is_async, stream):
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path != "/responses" or not stream:
+            return _copilot_surface_responder(_responses_payload())(request)
+        events: Final = (
+            {
+                "type": "response.output_text.delta",
+                "item_id": "m1",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "hi",
+            },
+            {"type": "response.completed", "response": _responses_payload()},
+        )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="".join(f"data: {json.dumps(event)}\n\n" for event in events),
+        )
+
+    with github_http(respond) as requests:
+        params: Final = {
+            "model": "github_copilot/gpt-5.3-codex",
+            "messages": [{"role": "user", "content": "hi"}],
+            "litellm_credential_name": "copilot-cred",
+            "secret_fields": _secret_fields("user-a", "gho_a"),
+            "stream": stream,
+        }
+        response: Final = await litellm.acompletion(**params) if is_async else litellm.completion(**params)
+        chunks: Final = (tuple([chunk async for chunk in response]) if is_async else tuple(response)) if stream else ()
+        text: Final = (
+            "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices)
+            if stream
+            else response.choices[0].message.content
+        )
+
+    assert text == "hi"
+    _assert_user_lookup_then_model_call(requests, "gho_a")
+    assert requests[-1].url.path == "/responses"
 
 
 @pytest.mark.asyncio

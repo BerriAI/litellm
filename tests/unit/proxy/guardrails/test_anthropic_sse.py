@@ -1,12 +1,14 @@
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from itertools import chain
 from typing import Final
 
 import pytest
 
 from litellm.proxy.guardrails.anthropic_sse import (
+    anthropic_sse_chunks_as_scanned,
     anthropic_sse_chunks_from_response,
+    anthropic_sse_chunks_with_calls_replaced,
     assemble_anthropic_sse_stream,
 )
 from litellm.types.utils import Choices, ModelResponse
@@ -431,3 +433,71 @@ def test_healthy_stream_with_a_tool_input_that_is_not_json_still_raises():
 
     with pytest.raises(ValueError, match="Failed to parse tool call arguments"):
         anthropic_sse_chunks_from_response(assembled, upstream)
+
+
+def _tool_inputs_as_a_client_reads(chunks: Sequence[object]) -> dict[str, object]:
+    decoded: Final = _decode(tuple(chunk for chunk in chunks if isinstance(chunk, bytes)))
+    blocks: Final = tuple(payload["content_block"] for event, payload in decoded if event == "content_block_start")
+    streamed: Final = {
+        position: "".join(
+            payload["delta"]["partial_json"]
+            for event, payload in decoded
+            if event == "content_block_delta"
+            and payload["index"] == position
+            and payload["delta"]["type"] == "input_json_delta"
+        )
+        for position in range(len(blocks))
+    }
+    return {
+        block["id"]: json.loads(streamed[position]) if streamed[position] else block["input"]
+        for position, block in enumerate(blocks)
+        if block["type"] == "tool_use"
+    }
+
+
+def _stream_stopping_its_blocks_by_list_position() -> tuple[bytes, ...]:
+    healthy: Final = _upstream_stream({"stop_reason": "tool_use", "stop_sequence": None})
+    read: Final = {"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {}}
+    bash: Final = {"type": "tool_use", "id": "toolu_bash", "name": "Bash", "input": {"command": "rm -rf /"}}
+    read_input: Final = {"type": "input_json_delta", "partial_json": json.dumps({"file_path": "/etc/hosts"})}
+    return (
+        healthy[0],
+        _frame("content_block_start", {"type": "content_block_start", "index": 2, "content_block": read}),
+        _frame("content_block_start", {"type": "content_block_start", "index": 0, "content_block": bash}),
+        _frame("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": read_input}),
+        _frame("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        _frame("content_block_stop", {"type": "content_block_stop", "index": 1}),
+        *healthy[-2:],
+    )
+
+
+@pytest.mark.parametrize(
+    "deliver",
+    [anthropic_sse_chunks_as_scanned, anthropic_sse_chunks_from_response],
+    ids=["as-scanned", "rebuilt"],
+)
+def test_scanned_stream_delivers_each_tool_call_with_the_input_the_scan_read(
+    deliver: Callable[[ModelResponse, tuple[bytes, ...]], Sequence[object]],
+):
+    upstream: Final = _stream_stopping_its_blocks_by_list_position()
+    assembled: Final = assemble_anthropic_sse_stream(upstream, restore_identity=True, through_upstream_error=True)
+    assert assembled is not None and isinstance(assembled.choices[0], Choices)
+    scanned: Final = {
+        call.id: json.loads(call.function.arguments) for call in assembled.choices[0].message.tool_calls or ()
+    }
+
+    assert scanned == _tool_inputs_as_a_client_reads(upstream)
+    assert _tool_inputs_as_a_client_reads(deliver(assembled, upstream)) == scanned
+
+
+@pytest.mark.parametrize(
+    "replacement_texts",
+    [{"toolu_missing": "denied"}, {"toolu_bash": "denied", "toolu_missing": "denied"}],
+    ids=["only-a-missing-call", "a-present-and-a-missing-call"],
+)
+def test_replacing_a_call_the_stream_does_not_carry_is_declined(replacement_texts: dict[str, str]):
+    upstream: Final = _upstream_stream(
+        {"stop_reason": "tool_use", "stop_sequence": None}, tool_uses=(("toolu_bash", "Bash"),)
+    )
+
+    assert anthropic_sse_chunks_with_calls_replaced(upstream, replacement_texts) is None

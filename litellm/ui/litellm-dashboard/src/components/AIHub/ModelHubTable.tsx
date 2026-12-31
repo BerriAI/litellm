@@ -1,6 +1,7 @@
+import { displayTimestamp } from "@/i18n/displayDate";
 import { useTerminology } from "@/contexts/TerminologyContext";
-import { Page, PageContent } from "@/components/shared/Page";
-import { PageHeader, PageHeaderTitle, PageHeaderDescription, PageHeaderControls } from "@/components/shared/PageHeader";
+import { Page } from "@/components/shared/Page";
+import { PageHeader, PageHeaderTitle, PageHeaderDescription } from "@/components/shared/PageHeader";
 import i18n from "@/i18n/i18n";
 import { AgentHubData, getAgentHubTableColumns } from "@/components/AIHub/AgentHubTableColumns";
 import MakeAgentPublicForm from "@/components/AIHub/forms/MakeAgentPublicForm";
@@ -51,13 +52,7 @@ import { checkTokenValidity } from "@/utils/jwtUtils";
 import { getCookie } from "@/utils/cookieUtils";
 import { getLoginUrl } from "@/utils/returnUrlUtils";
 import { uiHref } from "@/utils/uiHref";
-import {
-  DECISIONS_DOCS_URL,
-  DECISIONS_MODE,
-  SYSTEM_ONE_PLAYGROUND_ROUTE,
-  displayMode,
-  isDecisionMode,
-} from "@/lib/decisionModels";
+import { DECISIONS_DOCS_URL, DECISIONS_MODE, SYSTEM_ONE_PLAYGROUND_ROUTE, isDecisionMode } from "@/lib/decisionModels";
 import DecisionModelGarden from "@/components/AIHub/DecisionModelGarden";
 import { DeploymentPricingBreakdown } from "@/components/molecules/models/DeploymentPricingBreakdown";
 import { ModelCustomMetadata } from "./ModelCustomMetadata";
@@ -81,7 +76,7 @@ function modelTableEmptyState(
   showsDecisionGarden: boolean,
   selectedMode: string,
 ): { title: string; body: string } {
-  if (showsDecisionGarden && selectedMode === DECISIONS_MODE && !models.some((model) => isDecisionMode(model.mode))) {
+  if (showsDecisionGarden && isDecisionMode(selectedMode) && !models.some((model) => isDecisionMode(model.mode))) {
     return {
       title: i18n.t("aiHub.modelHubTable.models.empty.decisionsTitle"),
       body: i18n.t("aiHub.modelHubTable.models.empty.decisionsBody"),
@@ -120,7 +115,7 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
   variant = "dashboard",
 }) => {
   const term = useTerminology();
-  const { t } = useTranslation();
+  const { t, i18n: locale } = useTranslation();
   const syntaxTheme = useSyntaxTheme(prism);
   const isChat = variant === "chat";
   // Admin Viewer follows the read-parity rule: see the AI Hub catalog, but
@@ -136,7 +131,7 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
   const [selectedMode, setSelectedMode] = useState<string>("");
   const [selectedProvider, setSelectedProvider] = useState("");
   const isDashboardCatalog = !isChat && !publicPage;
-  const showDecisionGarden = isDashboardCatalog && (selectedMode === "" || selectedMode === DECISIONS_MODE);
+  const showDecisionGarden = isDashboardCatalog && (selectedMode === "" || isDecisionMode(selectedMode));
   const [isMakePublicModalVisible, setIsMakePublicModalVisible] = useState(false);
   // Agent Hub state
   const [agentHubData, setAgentHubData] = useState<AgentHubData[] | null>(null);
@@ -346,15 +341,6 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
     setIsMakeMcpPublicModalVisible(true);
   };
 
-  const handleOk = () => {
-    setIsModalVisible(false);
-    setSelectedModel(null);
-    setIsAgentModalVisible(false);
-    setSelectedAgent(null);
-    setIsMcpModalVisible(false);
-    setSelectedMcpServer(null);
-  };
-
   const handleCancel = () => {
     setIsModalVisible(false);
     setSelectedModel(null);
@@ -464,7 +450,7 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
   }
 
   const HubPage = isChat ? "div" : Page;
-  const HubContent = isChat ? React.Fragment : PageContent;
+  const HubContent = isChat ? React.Fragment : "div";
 
   return (
     <div data-slot="model-hub" className={isChat ? "chat-model-hub-catalog" : undefined}>
@@ -472,7 +458,24 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
         <HubPage className={isChat ? "chat-model-hub-content" : undefined}>
           <HubContent>
             {!isChat && (
-              <PageHeader>
+              <PageHeader
+                className="mb-6"
+                aside={
+                  <div className="flex min-w-0 items-center gap-4">
+                    <p>{t("aiHub.modelHubTable.hubUrlLabel")}</p>
+                    <div className="flex min-w-0 items-center bg-border px-2 py-1 rounded-sm">
+                      <p className="mr-2 break-all">{getUiPageUrl(`${getProxyBaseUrl()}/ui/model_hub_table`)}</p>
+                      <button
+                        onClick={() => void copyToClipboard(getUiPageUrl(`${getProxyBaseUrl()}/ui/model_hub_table`))}
+                        className="shrink-0 p-1 hover:bg-accent rounded-sm transition-colors"
+                        title={t("aiHub.modelHubTable.copyUrl")}
+                      >
+                        <Copy size={16} className="text-muted-foreground" />
+                      </button>
+                    </div>
+                  </div>
+                }
+              >
                 <PageHeaderTitle>
                   <LayoutGrid />
                   {term(t("aiHub.modelHubTable.title"))}
@@ -482,49 +485,37 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
                 ) : (
                   <PageHeaderDescription>{t("aiHub.modelHubTable.userDescription")}</PageHeaderDescription>
                 )}
-                <PageHeaderControls className="flex-wrap">
-                  <p>{t("aiHub.modelHubTable.hubUrlLabel")}</p>
-                  <div className="flex min-w-0 items-center bg-border px-2 py-1 rounded-sm">
-                    <p className="mr-2 break-all">{getUiPageUrl(`${getProxyBaseUrl()}/ui/model_hub_table`)}</p>
-                    <button
-                      onClick={() => void copyToClipboard(getUiPageUrl(`${getProxyBaseUrl()}/ui/model_hub_table`))}
-                      className="shrink-0 p-1 hover:bg-accent rounded-sm transition-colors"
-                      title={t("aiHub.modelHubTable.copyUrl")}
-                    >
-                      <Copy size={16} className="text-muted-foreground" />
-                    </button>
-                  </div>
-                </PageHeaderControls>
               </PageHeader>
             )}
 
             {/* Useful Links Management Section for Admins */}
             {canModify && (
-              <div>
+              <div className="mt-8 mb-2">
                 <UsefulLinksManagement accessToken={accessToken} userRole={userRole} />
               </div>
             )}
 
             {/* Tab System for Model Hub, Agent Hub, MCP Hub, and Plugin Marketplace */}
-            <Tabs defaultValue="models" className={isChat ? undefined : "gap-6"}>
+            <Tabs defaultValue="models">
               {!isChat && (
-                <TabsList
-                  variant="line"
-                  className="h-auto w-full justify-start overflow-x-auto rounded-none border-b p-0"
-                >
-                  <TabsTrigger value="models" className="flex-none rounded-none px-4 py-2">
-                    {t("aiHub.modelHubTable.tabs.models")}
-                  </TabsTrigger>
-                  <TabsTrigger value="agents" className="flex-none rounded-none px-4 py-2">
-                    {t("aiHub.modelHubTable.tabs.agents")}
-                  </TabsTrigger>
-                  <TabsTrigger value="mcp" className="flex-none rounded-none px-4 py-2">
-                    {t("aiHub.modelHubTable.tabs.mcp")}
-                  </TabsTrigger>
-                  <TabsTrigger value="skills" className="flex-none rounded-none px-4 py-2">
-                    {t("aiHub.modelHubTable.tabs.skills")}
-                  </TabsTrigger>
-                </TabsList>
+                <div className="mb-4 border-b">
+                  <div className="-mb-1.5 overflow-x-auto pb-1.5">
+                    <TabsList variant="line" className="h-auto w-full justify-start rounded-none p-0">
+                      <TabsTrigger value="models" className="flex-none rounded-none px-4 py-2">
+                        {t("aiHub.modelHubTable.tabs.models")}
+                      </TabsTrigger>
+                      <TabsTrigger value="agents" className="flex-none rounded-none px-4 py-2">
+                        {t("aiHub.modelHubTable.tabs.agents")}
+                      </TabsTrigger>
+                      <TabsTrigger value="mcp" className="flex-none rounded-none px-4 py-2">
+                        {t("aiHub.modelHubTable.tabs.mcp")}
+                      </TabsTrigger>
+                      <TabsTrigger value="skills" className="flex-none rounded-none px-4 py-2">
+                        {t("aiHub.modelHubTable.tabs.skills")}
+                      </TabsTrigger>
+                    </TabsList>
+                  </div>
+                </div>
               )}
 
               <div>
@@ -772,7 +763,7 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
                   </div>
                   <div>
                     <p className="font-medium">{t("aiHub.modelHubTable.modelDialog.mode")}</p>
-                    <p>{displayMode(selectedModel.mode) ?? t("aiHub.modelHubTable.modelDialog.notSpecified")}</p>
+                    <p>{selectedModel.mode ?? t("aiHub.modelHubTable.modelDialog.notSpecified")}</p>
                   </div>
                   <div>
                     <p className="font-medium">{t("aiHub.modelHubTable.modelDialog.providers")}</p>
@@ -1206,16 +1197,22 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
                   </div>
                   <div>
                     <p className="font-medium">{t("aiHub.modelHubTable.mcpDialog.createdAt")}</p>
-                    <p className="text-sm">{new Date(selectedMcpServer.created_at).toLocaleString()}</p>
+                    <p className="text-sm">
+                      {displayTimestamp(new Date(selectedMcpServer.created_at), locale.language)}
+                    </p>
                   </div>
                   <div>
                     <p className="font-medium">{t("aiHub.modelHubTable.mcpDialog.updatedAt")}</p>
-                    <p className="text-sm">{new Date(selectedMcpServer.updated_at).toLocaleString()}</p>
+                    <p className="text-sm">
+                      {displayTimestamp(new Date(selectedMcpServer.updated_at), locale.language)}
+                    </p>
                   </div>
                   {selectedMcpServer.last_health_check && (
                     <div>
                       <p className="font-medium">{t("aiHub.modelHubTable.mcpDialog.lastHealthCheck")}</p>
-                      <p className="text-sm">{new Date(selectedMcpServer.last_health_check).toLocaleString()}</p>
+                      <p className="text-sm">
+                        {displayTimestamp(new Date(selectedMcpServer.last_health_check), locale.language)}
+                      </p>
                     </div>
                   )}
                 </div>
