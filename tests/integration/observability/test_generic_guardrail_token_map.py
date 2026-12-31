@@ -279,8 +279,7 @@ def _complete(identity: str, text: str, call: ToolCall | None, choices: int) -> 
     )
 
 
-def _native_messages(identity: str, text: str, placeholders: list[str], stream: bool) -> Reply:
-    block_input: Final[dict[str, JsonValue]] = {"who": [*placeholders]}
+def _native_messages(identity: str, text: str, block_input: dict[str, JsonValue], stream: bool) -> Reply:
     tool: Final[dict[str, JsonValue]] = {
         "type": "tool_use",
         "id": "tool_1",
@@ -335,7 +334,9 @@ def _schema_reply(sent: str, placeholders: Sequence[str]) -> str:
     if "numeric-prose" in sent:
         return "[42] is missing"
     if "numbered-json" in sent:
-        return json.dumps({"name": "42", "count": 42, "nested": json.dumps({"42": "42", "count": 42})})
+        return json.dumps(
+            {"name": "42", "count": 42, "nested": json.dumps({"42": "first", NAME: "second", "value": "42"})}
+        )
     return json.dumps({"recipients": placeholders})
 
 
@@ -361,7 +362,10 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
             else "Writing to " + " and ".join(placeholders) + "."
         )
         if request.target.partition("?")[0].endswith("/messages"):
-            return _native_messages(identity, text, placeholders, bool(body.get("stream")))
+            block_input: Final[dict[str, JsonValue]] = (
+                {"body": text} if "numbered-json" in sent else {"who": [*placeholders]}
+            )
+            return _native_messages(identity, text, block_input, bool(body.get("stream")))
         split_name: Final = ToolCall("send_", json.dumps({"who": placeholders}), rest_of_name="email")
         logs_next: Final = ToolCall("log_", json.dumps({"to": placeholders}), "call_2", rest_of_name="email")
         call: Final = (
@@ -839,7 +843,11 @@ def test_messages_restores_a_numeric_alias_only_in_strings(rig: Rig, stream: boo
     text: Final = "".join(part.text for part in reply.content if part.type == "text")
     fields: Final = _JSON.validate_json(text)
     assert fields["name"] == NAME and fields["count"] == 42
-    assert _JSON.validate_json(str(fields["nested"])) == {NAME: NAME, "count": 42}
+    (tool,) = (part for part in reply.content if part.type == "tool_use")
+    body: Final = _JSON.validate_json(str(object_value(tool.input)["body"]))
+    expected: Final = {"42": "first", NAME: "second", "value": NAME}
+    assert _JSON.validate_json(str(body["nested"])) == expected
+    assert _JSON.validate_json(str(fields["nested"])) == expected
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])

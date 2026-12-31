@@ -80,7 +80,7 @@ async def test_schema_text_releases_settled_fields_and_restores_a_nested_json_st
     maps.keep("privacy", {"<V>": 'A "B"\\C\n'})
     structured: Final = {"output_config": {"format": {"type": "json_schema"}}}
     nested: Final = json.dumps({"contact": "<V>"})
-    opening: Final = '{"title":"first",'
+    opening: Final = json.dumps({"title": 'first\nline and "quote"'})[:-1] + ","
     rest: Final = '"body":' + json.dumps(nested) + "}"
     stop: Final = 'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
 
