@@ -5135,6 +5135,29 @@ async def test_a_key_allowed_one_deployment_of_a_group_by_its_id_uses_that_deplo
     assert _bearer_tokens(upstream_requests) == ["second-deployment-key"]
 
 
+@pytest.mark.asyncio
+async def test_a_provider_wildcard_key_reaches_a_deployment_whose_model_names_no_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="hashed-provider-wildcard-key", models=["openai/*"]),
+        "GET",
+        "/v1/vector_stores",
+        None,
+        model_list=(
+            {"model_name": "house-gpt", "litellm_params": {"model": "gpt-5.5", "api_key": "house-gpt-key"}},
+            {
+                "model_name": "claude-qa",
+                "litellm_params": {"model": "anthropic/claude-haiku-4-5", "api_key": "anthropic-deployment-key"},
+            },
+        ),
+    )
+
+    assert response.status_code == 200, response.text
+    assert _bearer_tokens(upstream_requests) == ["house-gpt-key"]
+
+
 _TEAM_MEMBER: Final = "qa-team-member"
 
 
