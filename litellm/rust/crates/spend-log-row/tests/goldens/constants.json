@@ -84,6 +84,7 @@
   "instructions",
   "query_image",
   "images",
+  "inputs",
   "retrievalQuery",
   "retrieval_query"
  ],
@@ -98,6 +99,9 @@
   "sources",
   "instruction",
   "task"
+ ],
+ "_REDACTED_SEARCH_REQUEST_FIELDS": [
+  "query"
  ],
  "_NESTED_REQUEST_FIELDS": [
   "extra_body",
@@ -168,6 +172,12 @@
  "_RERANK_CALL_TYPES": [
   "arerank",
   "rerank"
+ ],
+ "_SEARCH_CALL_TYPES": [
+  "asearch",
+  "avector_store_search",
+  "search",
+  "vector_store_search"
  ],
  "BATCH_COST_REQUEST_ID_SUFFIX": [
   "_batch_cost"
@@ -272,6 +282,7 @@
   "customer_member_id",
   "customer_org_id",
   "customer_team_id",
+  "endTime",
   "end_user",
   "mcp_namespaced_tool_name",
   "model",

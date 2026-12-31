@@ -4,6 +4,7 @@ import { useWatch } from "react-hook-form";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { toast } from "@/lib/toast";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
+import { extractProxyErrorMessage } from "@/lib/http/client";
 import { Logo } from "@/components/molecules/logo/Logo";
 import { Bot, Check, CircleCheck, Key, LayoutGrid } from "lucide-react";
 import { Trans, useTranslation } from "react-i18next";
@@ -134,23 +135,37 @@ const StepProgress: React.FC<{ current: number }> = ({ current }) => (
   </ol>
 );
 
+type InitialAgent = { agentType: string; values: AgentFormValues };
+
+const openingState = ({ agentType, values }: InitialAgent = { agentType: "a2a", values: {} }) => ({
+  agentType,
+  values: { ...buildInitialValues(agentType), ...values },
+});
+
+// A given type has no fields, so no required checks, until its metadata loads.
+const awaitingTypeFields = (step: number, agentType: string, info: AgentCreateInfo | undefined): boolean =>
+  step === 0 && agentType !== "a2a" && agentType !== CUSTOM_AGENT_TYPE && !info;
+
 interface AddAgentFormProps {
   visible: boolean;
   onClose: () => void;
   accessToken: string | null;
   onSuccess: () => void;
   teams?: Team[] | null;
+  /** The type and field values the form opens with. Read once, when it mounts. */
+  initial?: InitialAgent;
 }
 
-const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessToken, onSuccess, teams }) => {
+const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessToken, onSuccess, teams, initial }) => {
   const { t } = useTranslation();
   const { userId, userRole } = useAuthorized();
   const { schema, registerRules } = useAgentFormSchema();
-  const form = useZodForm(schema, { defaultValues: buildInitialValues("a2a") });
+  const opening = openingState(initial);
+  const form = useZodForm(schema, { defaultValues: opening.values });
   const panels = useCollapsiblePanels([AGENT_FORM_CONFIG.basic.key]);
   const [currentStep, setCurrentStep] = useState(0);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [agentType, setAgentType] = useState<string>("a2a");
+  const [agentType, setAgentType] = useState<string>(opening.agentType);
   const [agentTypeMetadata, setAgentTypeMetadata] = useState<AgentCreateInfo[]>([]);
 
   // Step 3: key assignment state
@@ -376,7 +391,7 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
       onSuccess();
     } catch (error) {
       console.error("Error creating agent:", error);
-      const errorMessage = error instanceof Error ? error.message : String(error);
+      const errorMessage = extractProxyErrorMessage(error);
       toast.error(
         errorMessage
           ? t("agents.addForm.toasts.createFailedWithError", { error: errorMessage })
@@ -1095,7 +1110,14 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
                     {t("agents.addForm.dialog.cancel")}
                   </Button>
                 )}
-                {currentStep < 3 && <Button onClick={handleNext}>{t("agents.addForm.dialog.next")}</Button>}
+                {currentStep < 3 && (
+                  <Button
+                    disabled={awaitingTypeFields(currentStep, agentType, selectedAgentTypeInfo)}
+                    onClick={handleNext}
+                  >
+                    {t("agents.addForm.dialog.next")}
+                  </Button>
+                )}
                 {currentStep === 3 && (
                   <Button disabled={isSubmitting} aria-busy={isSubmitting} onClick={handleCreateAgent}>
                     {isSubmitting && <UiLoadingSpinner className="size-4" />}

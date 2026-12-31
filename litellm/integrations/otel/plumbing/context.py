@@ -229,11 +229,6 @@ def set_request_baggage(values: Mapping[str, str], context: Context | None = Non
     return ctx if ctx is not None else (context or get_current())
 
 
-def get_baggage_attributes(context: Context | None = None) -> dict[str, str]:
-    """All Baggage entries on ``context`` as strings."""
-    return {key: str(value) for key, value in baggage.get_all(context).items()}
-
-
 def context_from_span(span: Span, context: Context | None = None) -> Context:
     """A context with ``span`` as the active span (for explicit parenting)."""
     return set_span_in_context(span, context=context)
@@ -478,9 +473,13 @@ def _outgoing_trace_context(parent_span: object) -> Context | None:
 def _propagated_context(headers: Mapping[str, str], request_context: Context) -> Context:
     """``request_context`` when it continues the trace ``headers`` already name, else the
     caller's own context, so an explicit upstream ``traceparent`` (``x-pass-traceparent``)
-    is never swapped for an unrelated trace and its ``tracestate`` survives."""
+    is never swapped for an unrelated trace and its ``tracestate`` survives. Always
+    ``request_context`` when the proxy ignores context propagation, so the upstream joins
+    the proxy's own trace even when a route forwards the caller's ``traceparent``."""
+    from litellm.integrations.otel.model.config import ignores_context_propagation
+
     caller: Final = extract_traceparent(headers)
-    if caller is None:
+    if caller is None or ignores_context_propagation():
         return request_context
     caller_span: Final = get_current_span(caller).get_span_context()
     request_span: Final = get_current_span(request_context).get_span_context()
@@ -495,7 +494,8 @@ def inject_trace_context(headers: Mapping[str, str], parent_span: object = None)
     Parent preference: ``parent_span`` (the request span auth stashed on the key), then
     the anchored request root span, then the ambient active span. Only trace context is
     injected, never Baggage. Unchanged when no valid span exists anywhere. A ``traceparent``
-    already in ``headers`` from a different trace is forwarded as-is instead of replaced.
+    already in ``headers`` from a different trace is forwarded as-is instead of replaced, unless the proxy ignores
+    context propagation.
     """
     context: Final = _outgoing_trace_context(parent_span)
     if context is None:
@@ -516,9 +516,35 @@ _request_destinations: Final['ContextVar[tuple["OtelDestination", ...]]'] = Cont
 )
 
 
+#: The trace whose sampling was decided when its request arrived, and the anchored
+#: destinations whose rates drop that trace whether or not a span of it fails.
+_NOTHING_SAMPLED_OUT: Final['tuple[int, tuple["OtelDestination", ...]]'] = (0, ())
+_request_sampled_out: Final['ContextVar[tuple[int, tuple["OtelDestination", ...]]]'] = ContextVar(
+    "litellm_otel_request_sampled_out", default=_NOTHING_SAMPLED_OUT
+)
+
+
 def set_request_destinations(destinations: 'tuple["OtelDestination", ...]') -> "Token[tuple[OtelDestination, ...]]":
-    """Anchor the destinations this request exports to and return a reset token."""
+    """Anchor the destinations this request exports to and return a reset token. A
+    sampling decision made for an earlier anchoring does not carry over."""
+    _request_sampled_out.set(_NOTHING_SAMPLED_OUT)
     return _request_destinations.set(destinations)
+
+
+def set_request_sampled_out(trace_id: int, destinations: 'tuple["OtelDestination", ...]') -> None:
+    """Record the anchored destinations that will drop every span of ``trace_id``."""
+    _request_sampled_out.set((trace_id, destinations) if trace_id and destinations else _NOTHING_SAMPLED_OUT)
+
+
+def exporting_request_destinations(trace_id: int) -> 'tuple["OtelDestination", ...]':
+    """The anchored destinations a span of ``trace_id`` can still be exported to: all of
+    them, less the ones already known to drop that trace. The dropped ones stay anchored,
+    so the operator's exporter keeps standing down for their backend."""
+    anchored: Final = _request_destinations.get()
+    decided_trace, dropped = _request_sampled_out.get()
+    if not dropped or trace_id != decided_trace:
+        return anchored
+    return tuple(destination for destination in anchored if not any(destination is gone for gone in dropped))
 
 
 def reset_request_destinations(token: "Token[tuple[OtelDestination, ...]]") -> None:

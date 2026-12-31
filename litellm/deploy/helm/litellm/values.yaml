@@ -397,7 +397,8 @@ gateway:
   # workers' PROMETHEUS_MULTIPROC_DIR samples over a shared emptyDir, so a
   # scrape never runs on an inference worker. Adds a `metrics` port to the pod
   # and a dedicated ClusterIP `<gateway>-metrics` Service; point your scrape
-  # config at it. The port has no virtual-key auth: keep it off public ingress.
+  # config at it. A name over 63 characters is shortened and gets a hash
+  # (`helm template` prints it). The port has no virtual-key auth: keep it off public ingress.
   metricsServer:
     enabled: false
     port: 4001

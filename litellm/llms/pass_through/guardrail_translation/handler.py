@@ -41,6 +41,10 @@ def _forwarded_client_params(
     )
 
 
+_INTERNAL_PAYLOAD_KEYS: Final = frozenset({"metadata", "litellm_metadata", "litellm_logging_obj"})
+_REQUEST_INTERNAL_PAYLOAD_KEYS: Final = _INTERNAL_PAYLOAD_KEYS | {"proxy_server_request"}
+
+
 class PassThroughEndpointHandler(BaseTranslation):
     """
     Handler for processing passthrough endpoint requests with guardrails.
@@ -75,6 +79,7 @@ class PassThroughEndpointHandler(BaseTranslation):
         data: dict[str, object],
         field_expressions: list[str] | None,
         litellm_logging_obj: Optional["LiteLLMLoggingObj"] = None,
+        internal_keys: frozenset[str] = _INTERNAL_PAYLOAD_KEYS,
     ) -> str:
         """
         Extract text from data for guardrail processing.
@@ -105,7 +110,7 @@ class PassThroughEndpointHandler(BaseTranslation):
             **{
                 k: v
                 for k, v in without_server_streaming_classification(data).items()
-                if not k.startswith("_") and k not in ("metadata", "litellm_metadata", "litellm_logging_obj")
+                if not k.startswith("_") and k not in internal_keys
             },
             **forwarded_client_params,
         }
@@ -132,7 +137,9 @@ class PassThroughEndpointHandler(BaseTranslation):
         field_expressions: Final = settings.request_fields if settings else None
 
         # Extract text to check
-        text_to_check: Final = self._extract_text_for_guardrail(data, field_expressions, litellm_logging_obj)
+        text_to_check: Final = self._extract_text_for_guardrail(
+            data, field_expressions, litellm_logging_obj, _REQUEST_INTERNAL_PAYLOAD_KEYS
+        )
 
         if not text_to_check:
             verbose_proxy_logger.debug("PassThroughEndpointHandler: No text to check, skipping guardrail")

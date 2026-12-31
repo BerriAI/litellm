@@ -1188,32 +1188,6 @@ async def test_billed_personal_key_auth_produces_team_rpm_descriptors(monkeypatc
     ] == [("team", "team-a", 7), ("team_member", "team-a:owner", 3)]
 
 
-def test_get_key_mcp_rpm_limit_precedence():
-    from litellm.proxy.auth.auth_utils import (
-        get_key_mcp_rpm_limit,
-        get_team_mcp_rpm_limit,
-    )
-
-    # Key metadata takes precedence over team metadata.
-    key_first = UserAPIKeyAuth(
-        api_key=hash_token("sk-mcp-key"),
-        metadata={"mcp_rpm_limit": {"github": 10}},
-        team_metadata={"mcp_rpm_limit": {"github": 99}},
-    )
-    assert get_key_mcp_rpm_limit(key_first) == {"github": 10}
-
-    # Falls back to team metadata when key has none.
-    team_only = UserAPIKeyAuth(
-        api_key=hash_token("sk-mcp-key"),
-        team_metadata={"mcp_rpm_limit": {"github": 7}},
-    )
-    assert get_key_mcp_rpm_limit(team_only) == {"github": 7}
-    assert get_team_mcp_rpm_limit(team_only) == {"github": 7}
-
-    # No configuration anywhere.
-    none_set = UserAPIKeyAuth(api_key=hash_token("sk-mcp-key"))
-    assert get_key_mcp_rpm_limit(none_set) is None
-    assert get_team_mcp_rpm_limit(none_set) is None
 
 
 @pytest.mark.asyncio

@@ -100,7 +100,7 @@ jobs:
 
       - name: Install Python dependencies
         working-directory: .
-        run: uv sync --frozen --extra extra-proxy --no-install-project
+        run: uv sync --frozen --extra extra-proxy --no-install-project --no-install-package litellm-runtime
 
       - name: Deploy Prisma migrations
         working-directory: .

@@ -312,6 +312,8 @@ async fn a_failure_reason_drops_url_credentials() {
     "<unparseable URL>"
 )]
 #[case::s3_without_a_key("s3://prices", "s3://prices")]
+#[case::file_on_another_host("file://fileserver/cost.json", "file://fileserver/cost.json")]
+#[case::relative_file("file:cost.json", "file:cost.json")]
 #[tokio::test]
 async fn an_unfetchable_url_fails_without_a_request(#[case] url: &str, #[case] shown: &str) {
     let failed = fetched(url, POLICY).await.unwrap_err();
@@ -780,4 +782,191 @@ async fn a_body_of_exactly_100_mib_is_fetched() {
     ))]);
     let fetched = fetched(&upstream.url(), POLICY).await.unwrap();
     assert_eq!(fetched.body.len(), 100 * 1024 * 1024);
+}
+
+fn file_url(path: &std::path::Path) -> String {
+    url::Url::from_file_path(path).unwrap().into()
+}
+
+#[cfg(unix)]
+fn fifo_in(directory: &std::path::Path) -> std::path::PathBuf {
+    let fifo = directory.join("cost.json");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fifo
+}
+
+#[cfg(unix)]
+fn release_the_reader(fifo: &std::path::Path) {
+    drop(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(fifo)
+            .unwrap(),
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_file_url_reads_the_local_file_without_an_etag() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("cost map.json");
+    std::fs::write(&path, br#"{"pinned": {"litellm_provider": "openai"}}"#).unwrap();
+    let fetched = fetched(&file_url(&path), POLICY).await.unwrap();
+    assert_eq!(
+        fetched,
+        Fetched {
+            body: br#"{"pinned": {"litellm_provider": "openai"}}"#.to_vec(),
+            etag: None,
+        }
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_missing_file_fails_once_with_the_io_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let url = file_url(&directory.path().join("missing.json"));
+    let failed = fetched(&url, POLICY).await.unwrap_err();
+    assert!(
+        failed.reason.starts_with(&format!(
+            "error fetching {url}: could not read the cost map file: "
+        )),
+        "{}",
+        failed.reason
+    );
+    assert!(!failed.reason.contains("attempts"), "{}", failed.reason);
+    assert!(!failed.retryable);
+}
+
+#[cfg(unix)]
+#[rstest]
+fn a_file_read_that_never_returns_fails_at_the_fetch_timeout_without_holding_up_shutdown() {
+    let directory = tempfile::tempdir().unwrap();
+    let fifo = fifo_in(directory.path());
+    let url = file_url(&fifo);
+    let policy = RetryPolicy {
+        timeout: Duration::from_millis(200),
+        ..POLICY
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let outcome = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), fetched(&url, policy)).await
+    });
+    let (dropped, shutdown) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(runtime);
+        dropped.send(())
+    });
+    let shut_down = shutdown.recv_timeout(Duration::from_secs(5));
+    release_the_reader(&fifo);
+    let failed = outcome
+        .expect("the read outlived the fetch timeout")
+        .unwrap_err();
+    assert_eq!(
+        failed.reason,
+        format!("error fetching {url}: could not read the cost map file: timed out")
+    );
+    assert!(!failed.retryable);
+    assert!(
+        shut_down.is_ok(),
+        "runtime shutdown waited on the stuck file read"
+    );
+}
+
+#[cfg(unix)]
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_read_slower_than_a_second_loads_within_a_longer_fetch_timeout() {
+    let directory = tempfile::tempdir().unwrap();
+    let fifo = fifo_in(directory.path());
+    let url = file_url(&fifo);
+    let policy = RetryPolicy {
+        timeout: Duration::from_secs(10),
+        ..POLICY
+    };
+    let path = fifo.clone();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        std::fs::write(path, br#"{"pinned": {"litellm_provider": "openai"}}"#)
+    });
+    let outcome = fetched(&url, policy).await;
+    writer.join().unwrap().unwrap();
+    assert_eq!(
+        outcome.unwrap().body,
+        br#"{"pinned": {"litellm_provider": "openai"}}"#
+    );
+}
+
+#[cfg(unix)]
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_an_earlier_read_is_still_stuck_on_fails_at_once_until_that_read_returns() {
+    let directory = tempfile::tempdir().unwrap();
+    let fifo = fifo_in(directory.path());
+    let url = file_url(&fifo);
+    let policy = RetryPolicy {
+        timeout: Duration::from_millis(200),
+        ..POLICY
+    };
+    fetched(&url, policy).await.unwrap_err();
+    let failed = fetched(&url, policy).await.unwrap_err();
+    assert_eq!(
+        failed.reason,
+        format!("error fetching {url}: an earlier read of the cost map file has not returned")
+    );
+    assert!(!failed.retryable);
+    release_the_reader(&fifo);
+    std::fs::remove_file(&fifo).unwrap();
+    std::fs::write(&fifo, b"{}").unwrap();
+    let read_again = async {
+        loop {
+            if let Ok(fetched) = fetched(&url, policy).await {
+                return fetched;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let fetched = tokio::time::timeout(Duration::from_secs(5), read_again)
+        .await
+        .expect("the file stayed refused after the stuck read returned");
+    assert_eq!(fetched.body, b"{}");
+}
+
+fn file_of(length: u64) -> tempfile::NamedTempFile {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    file.as_file().set_len(length).unwrap();
+    file
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_file_of_exactly_100_mib_is_read() {
+    let file = file_of(100 * 1024 * 1024);
+    let fetched = fetched(&file_url(file.path()), POLICY).await.unwrap();
+    assert_eq!(fetched.body.len(), 100 * 1024 * 1024);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_file_over_100_mib_fails_without_a_retry() {
+    let file = file_of(100 * 1024 * 1024 + 1);
+    let failed = fetched(&file_url(file.path()), POLICY).await.unwrap_err();
+    assert!(
+        failed
+            .reason
+            .contains("the cost map file is over the 104857600 byte limit"),
+        "{}",
+        failed.reason
+    );
+    assert!(!failed.retryable);
 }

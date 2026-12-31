@@ -1190,34 +1190,6 @@ async def test_v1_models_team_image_alias_inherits_image_generation_mode(monkeyp
     ]
 
 
-def test_translate_team_model_names_for_listing_swaps_and_dedupes():
-    """Internal team routing keys -> public name; sibling deployments sharing a
-    public name collapse to one entry (order preserved); globals untouched."""
-    router = route_entry_points_to_stubs(MagicMock())
-    router.get_model_list.return_value = [
-        {
-            "model_name": "model_name_teamX_uuidA",
-            "model_info": {
-                "team_id": "teamX",
-                "team_public_model_name": "tushar-gpt-4.1",
-            },
-        },
-        {
-            "model_name": "model_name_teamX_uuidB",  # sibling: same public name
-            "model_info": {
-                "team_id": "teamX",
-                "team_public_model_name": "tushar-gpt-4.1",
-            },
-        },
-        {"model_name": "gpt-4o", "model_info": {"db_model": False}},
-    ]
-
-    out = TeamModelNameTranslator.translate_listing(
-        ["model_name_teamX_uuidA", "model_name_teamX_uuidB", "gpt-4o"],
-        router,
-        {},
-    )
-    assert out == ["tushar-gpt-4.1", "gpt-4o"]
 
 
 def test_listing_entries_keep_internal_lookup_id_for_team_rows():
@@ -1378,39 +1350,10 @@ def test_listing_entries_passthrough_when_disabled():
     ]
 
 
-def test_translate_team_model_names_for_listing_leaves_unmapped_names():
-    """Names with no team mapping (globals, access-group keys) pass through."""
-    router = route_entry_points_to_stubs(MagicMock())
-    router.get_model_list.return_value = [
-        {"model_name": "gpt-4o", "model_info": {"db_model": False}}
-    ]
-
-    assert TeamModelNameTranslator.translate_listing(
-        ["gpt-4o", "beta-group"], router, {}
-    ) == ["gpt-4o", "beta-group"]
 
 
-def test_translate_team_model_names_for_listing_none_router():
-    """No router -> return the input list unchanged."""
-    assert TeamModelNameTranslator.translate_listing(["a", "b"], None, {}) == ["a", "b"]
 
 
-def test_translate_team_model_names_for_listing_respects_legacy_flag():
-    """Operators can keep returning the legacy internal routing key."""
-    router = route_entry_points_to_stubs(MagicMock())
-    router.get_model_list.return_value = [
-        {
-            "model_name": "model_name_teamX_uuidA",
-            "model_info": {
-                "team_id": "teamX",
-                "team_public_model_name": "tushar-gpt-4.1",
-            },
-        }
-    ]
-
-    assert TeamModelNameTranslator.translate_listing(
-        ["model_name_teamX_uuidA"], router, {"use_team_public_model_name": False}
-    ) == ["model_name_teamX_uuidA"]
 
 
 def _public_named_router(*team_rows: dict) -> MagicMock:

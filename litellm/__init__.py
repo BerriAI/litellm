@@ -58,6 +58,7 @@ import re
 from litellm.constants import (
     DEFAULT_BATCH_SIZE,
     DEFAULT_FLUSH_INTERVAL_SECONDS,
+    DEFAULT_MODEL_COST_MAP_URL,
     ROUTER_MAX_FALLBACKS,
     DEFAULT_MAX_RETRIES,
     DEFAULT_REPLICATE_POLLING_RETRIES,
@@ -434,7 +435,7 @@ aclient_session: Optional[Union[httpx.AsyncClient, DefaultAsyncHttpxClient]] = N
 model_fallbacks: Optional[List] = None  # Deprecated for 'litellm.fallbacks'
 model_cost_map_url: str = os.getenv(
     "LITELLM_MODEL_COST_MAP_URL",
-    "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+    DEFAULT_MODEL_COST_MAP_URL,
 )
 blog_posts_url: str = os.getenv(
     "LITELLM_BLOG_POSTS_URL",
@@ -740,6 +741,7 @@ qwen_ai_platform_models: Set[str] = set()
 moonshot_models: Set[str] = set()
 publicai_models: Set[str] = set()
 darkbloom_models: Set[str] = set()
+cysuo_models: Final[set[str]] = set()  # mutable-ok: price reloads update the provider registry in place
 openinfer_models: Final[Set[str]] = set()
 kyma_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 streamlake_models: Final[Set[str]] = set()
@@ -752,6 +754,7 @@ zerogpu_models: Final[Set[str]] = set()
 v0_models: Set[str] = set()
 vispark_models: Final[Set[str]] = set()
 morph_models: Set[str] = set()
+opencode_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 opencode_go_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 lambda_ai_models: Set[str] = set()
 inception_models: Set[str] = set()
@@ -917,7 +920,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "scaledown": scaledown_models,
             "sambanova-embedding-models": sambanova_embedding_models,
             "novita": novita_models,
-            "nebius-chat-models": nebius_models,
+            "nebius": nebius_models,
             "nebius-embedding-models": nebius_embedding_models,
             "aiml": aiml_models,
             "assemblyai": assemblyai_models,
@@ -936,6 +939,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "moonshot": moonshot_models,
             "publicai": publicai_models,
             "darkbloom": darkbloom_models,
+            "cysuo": cysuo_models,
             "openinfer": openinfer_models,
             "kyma": kyma_models,
             "streamlake": streamlake_models,
@@ -948,6 +952,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "v0": v0_models,
             "vispark": vispark_models,
             "morph": morph_models,
+            "opencode": opencode_models,
             "opencode_go": opencode_go_models,
             "lambda_ai": lambda_ai_models,
             "inception": inception_models,
@@ -1285,6 +1290,7 @@ def _known_models() -> frozenset[str]:
         | moonshot_models
         | publicai_models
         | darkbloom_models
+        | cysuo_models
         | openinfer_models
         | kyma_models
         | streamlake_models
@@ -1297,6 +1303,7 @@ def _known_models() -> frozenset[str]:
         | v0_models
         | vispark_models
         | morph_models
+        | opencode_models
         | opencode_go_models
         | lambda_ai_models
         | inception_models
@@ -1439,6 +1446,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "moonshot": moonshot_models,
         "publicai": publicai_models,
         "darkbloom": darkbloom_models,
+        "cysuo": cysuo_models,
         "openinfer": openinfer_models,
         "kyma": kyma_models,
         "streamlake": streamlake_models,
@@ -1451,6 +1459,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "v0": v0_models,
         "vispark": vispark_models,
         "morph": morph_models,
+        "opencode": opencode_models,
         "opencode_go": opencode_go_models,
         "lambda_ai": lambda_ai_models,
         "inception": inception_models,
@@ -1766,9 +1775,7 @@ disable_hf_tokenizer_download: Optional[bool] = (
     None  # disable huggingface tokenizer download. Defaults to openai clk100
 )
 global_disable_no_log_param: bool = False
-
-### CLI UTILITIES ###
-from litellm.litellm_core_utils.cli_token_utils import get_litellm_gateway_api_key
+no_log_mode: Literal["skip", "redact"] = "skip"
 
 ### PASSTHROUGH ###
 from .passthrough import allm_passthrough_route, llm_passthrough_route
@@ -1797,6 +1804,7 @@ def set_global_gitlab_config(config: Mapping[str, object]) -> None:
 
 if TYPE_CHECKING:
     from . import fine_tuning as fine_tuning
+    from .litellm_core_utils.cli_token_utils import get_litellm_gateway_api_key as get_litellm_gateway_api_key
     from .router import Router as Router
     from . import anthropic_interface as anthropic
     from . import anthropic_interface as anthropic_interface
@@ -2042,6 +2050,10 @@ if TYPE_CHECKING:
     )
     from .llms.vercel_ai_gateway.decisions.transformation import (
         VercelAIGatewayDecisionsConfig as VercelAIGatewayDecisionsConfig,
+    )
+    from .llms.opencode.decisions.transformation import (
+        OpenCodeDecisionsConfig as OpenCodeDecisionsConfig,
+        OpenCodeGoDecisionsConfig as OpenCodeGoDecisionsConfig,
     )
     from .llms.nvidia_nim.rerank.transformation import (
         NvidiaNimRerankConfig as NvidiaNimRerankConfig,

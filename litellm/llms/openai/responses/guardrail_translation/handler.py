@@ -389,18 +389,6 @@ class ResponseOutputEnvelope(TypedDict, total=False):
     model: ReadOnly[str | None]
 
 
-class ResponsesStreamChunk(TypedDict, total=False):
-    """Responses API streaming event, as far as the accumulated-stream helpers read it."""
-
-    type: ReadOnly[str]
-    text: ReadOnly[str]
-    delta: ReadOnly[str]
-    item_id: ReadOnly[str]
-    output_index: ReadOnly[int]
-    content_index: ReadOnly[int]
-    summary_index: ReadOnly[int]
-
-
 class _StreamEventFields(Protocol):
     def get(self, key: str, /) -> object: ...
 
