@@ -631,7 +631,6 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "_router_weights",
     "_encrypted_content_affinity_pinned",
     "fallback_depth",
-    "enable_tag_filtering",
     "_target_order",
     "attempted_targets",
     "_excluded_deployment_ids",
@@ -1048,10 +1047,14 @@ def _key_or_team_allows_client_mock_response(
     )
 
 
+def is_user_api_key_field(key: str) -> bool:
+    return key.startswith("user_api_key_")
+
+
 def drop_client_set_user_api_key_fields(
     fields: MutableMapping[str, object],  # mutable-ok: strips the request dict later hooks and logging share
 ) -> None:
-    user_api_key_fields: Final = tuple(key for key in fields if key.startswith("user_api_key_"))
+    user_api_key_fields: Final = tuple(key for key in fields if is_user_api_key_field(key))
     for key in user_api_key_fields:
         fields.pop(key)
 

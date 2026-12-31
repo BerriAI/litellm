@@ -42,6 +42,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     client_pricing_fields_stripped_for,
     client_pricing_metadata_fields_stripped_for,
     client_timeout_markers,
+    is_user_api_key_field,
     metadata_variable_name_for_route,
     normalized_metadata_object,
     untrusted_root_fields_stripped_for,
@@ -157,9 +158,12 @@ def _without_fields(fields: Mapping[str, object], dropped: frozenset[str]) -> Ma
     return {key: value for key, value in fields.items() if key not in dropped}
 
 
+_DIRECT_ROUTING_ONLY_FIELDS: Final = frozenset(("enable_tag_filtering", "router_settings_override"))
+
+
 def _without_untrusted_root_fields(body: Mapping[str, object], user: UserAPIKeyAuth) -> Mapping[str, object]:
-    stripped: Final = untrusted_root_fields_stripped_for(user)
-    return {key: value for key, value in body.items() if key not in stripped and not key.startswith("user_api_key_")}
+    stripped: Final = untrusted_root_fields_stripped_for(user) | _DIRECT_ROUTING_ONLY_FIELDS
+    return {key: value for key, value in body.items() if key not in stripped and not is_user_api_key_field(key)}
 
 
 def _without_client_pricing(body: Mapping[str, object], user: UserAPIKeyAuth) -> Mapping[str, object]:

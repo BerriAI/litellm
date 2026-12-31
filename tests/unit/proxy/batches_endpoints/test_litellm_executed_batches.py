@@ -1429,8 +1429,17 @@ async def test_rows_price_by_the_deployment_unless_the_key_allows_client_pricing
         {"callbacks": ["langfuse"]},
         {"mock_response": "canned"},
         {"user_api_key_hash": "another-key"},
+        {"router_settings_override": {"enable_tag_filtering": True}},
     ],
-    ids=["proxy-server-request", "tag-filtering", "secret-fields", "callbacks", "mock-response", "user-api-key"],
+    ids=[
+        "proxy-server-request",
+        "tag-filtering",
+        "secret-fields",
+        "callbacks",
+        "mock-response",
+        "user-api-key",
+        "router-settings-override",
+    ],
 )
 async def test_rows_never_hand_the_router_a_field_a_direct_call_takes_only_from_the_proxy(
     endpoint: str, row: Mapping[str, object], router_method: str, claimed: Mapping[str, object]
