@@ -4916,8 +4916,46 @@ async def test_proxy_v1_models_per_user_github_copilot_isolation_and_graceful_de
 
 
 @pytest.mark.asyncio
-async def test_team_scoped_per_user_github_copilot_wildcard_lists_the_members_copilot_models(
+@pytest.mark.parametrize(
+    ("deployment", "team_id", "team_models", "expected"),
+    [
+        pytest.param(
+            {
+                "model_name": "model_name_team-a_0001",
+                "litellm_params": {
+                    "model": "github_copilot/*",
+                    "litellm_credential_name": "copilot-per-user",
+                    "check_provider_endpoint": True,
+                },
+                "model_info": {"id": "team-copilot", "team_id": "team-a", "team_public_model_name": "copilot-user/*"},
+            },
+            "team-a",
+            ["copilot-user/*"],
+            "copilot-user/claude-opus-4",
+            id="team model",
+        ),
+        pytest.param(
+            {
+                "model_name": "copilot/*",
+                "litellm_params": {
+                    "model": "github_copilot/gpt-4.1",
+                    "litellm_credential_name": "copilot-per-user",
+                    "check_provider_endpoint": True,
+                },
+            },
+            None,
+            [],
+            "copilot/claude-opus-4",
+            id="public wildcard on a fixed backend",
+        ),
+    ],
+)
+async def test_per_user_github_copilot_wildcard_lists_the_callers_copilot_models(
     monkeypatch: pytest.MonkeyPatch,
+    deployment: dict[str, object],
+    team_id: str | None,
+    team_models: list[str],
+    expected: str,
 ) -> None:
     from functools import partial
     from unittest.mock import AsyncMock
@@ -4963,30 +5001,18 @@ async def test_team_scoped_per_user_github_copilot_wildcard_lists_the_members_co
         "aget_user_provider_credentials",
         AsyncMock(return_value={"copilot-per-user": {"access_token": "token-a", "github_host": "github.com"}}),
     )
-    router: Final = Router(
-        model_list=[
-            {
-                "model_name": "model_name_team-a_0001",
-                "litellm_params": {
-                    "model": "github_copilot/*",
-                    "litellm_credential_name": "copilot-per-user",
-                    "check_provider_endpoint": True,
-                },
-                "model_info": {"id": "team-copilot", "team_id": "team-a", "team_public_model_name": "copilot-user/*"},
-            }
-        ]
-    )
+    router: Final = Router(model_list=[deployment])
 
     listed: Final = await run_model_listing(
         partial(
             get_complete_model_list,
             key_models=[],
-            team_models=["copilot-user/*"],
-            proxy_model_list=router.registry().names(team_id="team-a"),
+            team_models=team_models,
+            proxy_model_list=router.registry().names(team_id=team_id),
             user_model=None,
             infer_model_from_keys=False,
             llm_router=router,
-            team_id="team-a",
+            team_id=team_id,
         ),
         user_id="user-a",
         llm_router=router,
@@ -4994,7 +5020,7 @@ async def test_team_scoped_per_user_github_copilot_wildcard_lists_the_members_co
         user_api_key_cache=object(),
     )
 
-    assert "copilot-user/claude-opus-4" in listed
+    assert expected in listed
 
 
 @pytest.mark.asyncio
