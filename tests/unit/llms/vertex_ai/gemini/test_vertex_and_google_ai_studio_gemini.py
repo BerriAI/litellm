@@ -37,6 +37,7 @@ from litellm.cost.shared.token_details import parse_prompt_tokens_details
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+from litellm.litellm_core_utils.litellm_logging import BilledRoundsSpend
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.llms.anthropic.messages.native import handler as anthropic_messages_handler
@@ -62,7 +63,7 @@ from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.main import vertex_chat_completion
 from litellm.types.llms.base import CachedTokensDetails
 from litellm.types.llms.vertex_ai import RequestBody, UsageMetadata
-from litellm.types.utils import ModelInfo, ModelResponseStream, StreamingChoices, Usage
+from litellm.types.utils import CostBreakdown, ModelInfo, ModelResponseStream, StreamingChoices, Usage
 from litellm.utils import CustomStreamWrapper
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
@@ -15729,6 +15730,55 @@ async def test_gemini_streamed_malformed_finish_with_no_output_bills_the_tokens_
     assert capture.failures[0]["completion_tokens"] == 381
     assert capture.failures[0]["prompt_tokens"] == 9098
     assert cast(float, capture.failures[0]["response_cost"]) > 0
+
+
+async def _streamed_failure_cost(
+    frames: Sequence[Mapping[str, object]], earlier: BilledRoundsSpend | None, capture: _FailureCapture
+) -> float:
+    logged_before: Final = len(capture.failures)
+    stream: Final = await litellm.acompletion(
+        model="gemini/gemini-4-carbon",
+        messages=[{"role": "user", "content": "What is the weather in Oslo?"}],
+        stream=True,
+        api_key="test-api-key",
+        client=AsyncHTTPHandler(transport=_gemini_4_carbon_transport(*frames)),
+    )
+    if earlier is not None:
+        stream.bill_failure_after_earlier_rounds(earlier)
+    with pytest.raises(litellm.exceptions.MidStreamFallbackError):
+        _ = [chunk async for chunk in stream]
+    await asyncio.sleep(0)
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10.0)
+    assert len(capture.failures) == logged_before + 1
+    return cast(float, capture.failures[-1]["response_cost"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "frames",
+    [
+        pytest.param((_malformed_frame(_EMPTY_MALFORMED),), id="no-chunk-before-the-failure"),
+        pytest.param((_THINKING_FRAME, _malformed_frame(_EMPTY_MALFORMED)), id="thoughts-before-the-failure"),
+    ],
+)
+async def test_gemini_streamed_malformed_follow_up_round_drops_the_fixed_margin_its_earlier_rounds_paid(
+    frames: Sequence[Mapping[str, object]], local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixed_margin: Final = 0.001
+    monkeypatch.setattr(litellm, "cost_margin_config", {"gemini": {"fixed_amount": fixed_margin}})
+    earlier: Final = BilledRoundsSpend(
+        Usage(prompt_tokens=5, completion_tokens=2, total_tokens=7),
+        0.01,
+        CostBreakdown(total_cost=0.01, margin_fixed_amount=fixed_margin),
+    )
+
+    capture: Final = _FailureCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+
+    alone: Final = await _streamed_failure_cost(frames, None, capture)
+    after_earlier_rounds: Final = await _streamed_failure_cost(frames, earlier, capture)
+
+    assert after_earlier_rounds == pytest.approx(alone - fixed_margin)
 
 
 @pytest.mark.parametrize(
