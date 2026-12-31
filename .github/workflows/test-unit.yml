@@ -413,6 +413,7 @@ jobs:
               tests/unit/llms/strands_decider
               tests/unit/llms/tavily
               tests/unit/llms/tencent
+              tests/unit/llms/textmine
               tests/unit/llms/tinyfish
               tests/unit/llms/together_ai
               tests/unit/llms/tool_loop
