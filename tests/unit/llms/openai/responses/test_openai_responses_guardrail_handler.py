@@ -681,7 +681,7 @@ class SearchArgumentsAnsweringGuardrail(CustomGuardrail):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("strict", [False, True], ids=["ignored", "rejected-with-tool-call-text-flag"])
+@pytest.mark.parametrize("strict", [False, True], ids=["default", "with-tool-call-text-flag"])
 @pytest.mark.parametrize(
     "answer",
     [
@@ -694,7 +694,7 @@ class SearchArgumentsAnsweringGuardrail(CustomGuardrail):
     ],
     ids=["not-json", "item-shaped-object", "bare-list", "text-dropped", "text-added", "text-became-number"],
 )
-async def test_a_web_search_call_answer_in_another_shape_is_never_written_back(answer: str, strict: bool) -> None:
+async def test_a_web_search_call_answer_in_another_shape_refuses_the_request(answer: str, strict: bool) -> None:
     guardrail: Final = SearchArgumentsAnsweringGuardrail(answer, guardrail_name="reshape")
     guardrail.scan_tool_calls_as_text = strict
     data: Final = _search_request(
@@ -707,18 +707,15 @@ async def test_a_web_search_call_answer_in_another_shape_is_never_written_back(a
     )
     original: Final = copy.deepcopy(data)
 
-    if strict:
-        with pytest.raises(UnappliableRequestRewrite):
-            await OpenAIResponsesHandler().process_input_messages(data, guardrail)
-    else:
+    with pytest.raises(UnappliableRequestRewrite):
         await OpenAIResponsesHandler().process_input_messages(data, guardrail)
 
     assert data["input"] == original["input"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("strict", [False, True], ids=["ignored", "rejected-with-tool-call-text-flag"])
-async def test_a_web_search_call_answer_that_is_not_json_past_the_depth_bound_is_never_written_back(
+@pytest.mark.parametrize("strict", [False, True], ids=["default", "with-tool-call-text-flag"])
+async def test_a_web_search_call_answer_that_is_not_json_past_the_depth_bound_refuses_the_request(
     strict: bool,
 ) -> None:
     guardrail: Final = SearchArgumentsAnsweringGuardrail('{"texts": ["fruit", "{not json"]}', guardrail_name="reshape")
@@ -734,10 +731,7 @@ async def test_a_web_search_call_answer_that_is_not_json_past_the_depth_bound_is
     )
     original: Final = copy.deepcopy(data)
 
-    if strict:
-        with pytest.raises(UnappliableRequestRewrite):
-            await OpenAIResponsesHandler().process_input_messages(data, guardrail)
-    else:
+    with pytest.raises(UnappliableRequestRewrite):
         await OpenAIResponsesHandler().process_input_messages(data, guardrail)
 
     assert data["input"] == original["input"]

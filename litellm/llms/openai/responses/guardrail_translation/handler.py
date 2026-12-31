@@ -630,7 +630,9 @@ def _write_back_history_tool_calls(
     """Write a guardrail's tool-call answer back to the input items.
 
     An answer that cannot be applied fails the request when ``strict``; otherwise it is
-    ignored and the call is sent as it was, as the chat path does.
+    ignored and the call is sent as it was, as the chat path does. A resent web search's
+    answer always fails the request instead, since a search has no one field that could take
+    an answer in another shape, so ignoring it would send the text the guardrail changed.
     """
     if returned_tool_calls is None:
         return
@@ -652,14 +654,11 @@ def _write_back_history_tool_calls(
     for item, returned_arguments, sent_arguments in rewrites:
         if returned_arguments == sent_arguments:
             continue
+        if is_sent_web_search_call(item):
+            _write_back_web_search_call(item, returned_arguments, guardrail_name)
+            continue
         if not isinstance(item, dict) or not isinstance(returned_arguments, str):
             if strict:
-                raise unappliable_request_rewrite(guardrail_name)
-            continue
-        if item.get("type") == WEB_SEARCH_CALL_TYPE:
-            if (rewritten_search := web_search_call_rewrite(item, returned_arguments)) is not None:
-                item.update(rewritten_search)
-            elif strict:
                 raise unappliable_request_rewrite(guardrail_name)
             continue
         if item.get("type") != _TOOL_SEARCH_CALL_TYPE:
@@ -670,6 +669,17 @@ def _write_back_history_tool_calls(
         except json.JSONDecodeError:
             if strict:
                 raise unappliable_request_rewrite(guardrail_name) from None
+
+
+def _write_back_web_search_call(
+    item: Mapping[str, object], returned_arguments: object, guardrail_name: str | None
+) -> None:
+    if not isinstance(item, dict) or not isinstance(returned_arguments, str):
+        raise unappliable_request_rewrite(guardrail_name)
+    rewritten: Final = web_search_call_rewrite(item, returned_arguments)
+    if rewritten is None:
+        raise unappliable_request_rewrite(guardrail_name)
+    item.update(rewritten)
 
 
 def _scanned_history_tool_call(item: Mapping[str, object], index: int) -> ChatCompletionToolCallChunk:
