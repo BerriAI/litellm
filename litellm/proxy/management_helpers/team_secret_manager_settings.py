@@ -75,7 +75,7 @@ def team_without_secrets(team: _RowT) -> _RowT:
 
 def _is_malformed_json(text: str) -> bool:
     try:
-        json.loads(text)
+        json.loads(text, parse_int=str)
     except json.JSONDecodeError:
         return True
     except (RecursionError, ValueError):

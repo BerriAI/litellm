@@ -1010,13 +1010,17 @@ def test_stored_audit_text_too_large_to_parse_is_shown_without_secret_manager_cr
     assert shown == {"team_id": "team-1", "metadata": CALLBACK_VARS_REDACTED}
 
 
-def test_stored_audit_text_that_only_quotes_the_secret_manager_settings_key_is_shown_whole() -> None:
+@pytest.mark.parametrize(
+    "description",
+    [
+        pytest.param('Set "secret_manager_settings": {"aws_region_name": ...} on each team', id="plain-text"),
+        pytest.param(f'{"9" * 5000} teams set "secret_manager_settings": {{...}}', id="text-opening-with-a-long-number"),
+    ],
+)
+def test_stored_audit_text_that_only_quotes_the_secret_manager_settings_key_is_shown_whole(description: str) -> None:
     from litellm.proxy._types import masked_audit_log_value
 
-    stored_row: Final = {
-        "model_name": "qa-model",
-        "model_info": {"description": 'Set "secret_manager_settings": {"aws_region_name": ...} on each team'},
-    }
+    stored_row: Final = {"model_name": "qa-model", "model_info": {"description": description}}
 
     assert masked_audit_log_value(json.dumps(stored_row)) == stored_row
 
