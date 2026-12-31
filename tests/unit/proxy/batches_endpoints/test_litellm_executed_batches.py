@@ -294,6 +294,8 @@ class FakeRegistry:
 
 
 class FakeSettings:
+    default_litellm_params: dict[str, object] | None = None
+
     def is_set(self, name: str) -> bool:
         return False
 
