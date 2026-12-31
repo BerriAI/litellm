@@ -96,9 +96,9 @@ describe("gatewayConfigFrom", () => {
     expect(gatewayConfigFrom({ baseUrl: "http://localhost:4000", apiKey: undefined })).toEqual({ kind: "missing_fields", fields: ["API key"] });
     expect(gatewayConfigFrom({ baseUrl: "  ", apiKey: "" })).toEqual({ kind: "missing_fields", fields: ["Gateway URL", "API key"] });
     expect(gatewayConfigFrom({ baseUrl: "localhost:4000", apiKey: "sk" })).toEqual({ kind: "invalid_url", baseUrl: "localhost:4000" });
-    expect(gatewayConfigFrom({ baseUrl: " http://localhost:4000/v1/ ", apiKey: " sk-test " })).toEqual({
+    expect(gatewayConfigFrom({ baseUrl: " http://localhost:4000/v1/ ", apiKey: " test-key-test " })).toEqual({
       kind: "ok",
-      config: { baseUrl: "http://localhost:4000", apiKey: "sk-test" },
+      config: { baseUrl: "http://localhost:4000", apiKey: "test-key-test" },
     });
   });
 });
@@ -119,13 +119,13 @@ describe("listModelGroups", () => {
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify({ data: [{ model_group: "gpt-5.6", mode: "chat", input_cost_per_token: 4e-6 }] }));
     });
-    const result = await createGatewayClient().listModelGroups(configFor(`${gateway.url}/v1`, "sk-test"), new AbortController().signal);
+    const result = await createGatewayClient().listModelGroups(configFor(`${gateway.url}/v1`, "test-key-test"), new AbortController().signal);
     expect(result).toEqual({
       kind: "ok",
       groups: [expect.objectContaining({ modelGroup: "gpt-5.6", inputCostPerToken: 4e-6 })],
     });
     expect(gateway.requests).toEqual([
-      expect.objectContaining({ method: "GET", url: "/model_group/info", authorization: "Bearer sk-test", userAgent: USER_AGENT }),
+      expect.objectContaining({ method: "GET", url: "/model_group/info", authorization: "Bearer test-key-test", userAgent: USER_AGENT }),
     ]);
   });
 
@@ -134,7 +134,7 @@ describe("listModelGroups", () => {
       response.writeHead(401, { "content-type": "application/json" });
       response.end('{"error":{"message":"invalid key"}}');
     });
-    expect(await createGatewayClient().listModelGroups({ baseUrl: gateway.url, apiKey: "sk-bad" }, new AbortController().signal)).toEqual({
+    expect(await createGatewayClient().listModelGroups({ baseUrl: gateway.url, apiKey: "test-key-bad" }, new AbortController().signal)).toEqual({
       kind: "http_error",
       status: 401,
       body: '{"error":{"message":"invalid key"}}',
@@ -202,7 +202,7 @@ describe("streamChatCompletion", () => {
       reasoningEffort: "high",
       modelOptions: {},
     });
-    const stream = await createGatewayClient().streamChatCompletion(configFor(`${gateway.url}/`, "sk-test"), params, new AbortController().signal);
+    const stream = await createGatewayClient().streamChatCompletion(configFor(`${gateway.url}/`, "test-key-test"), params, new AbortController().signal);
     const contents: string[] = [];
     for await (const chunk of stream.chunks) {
       contents.push(chunk.choices[0]?.delta.content ?? "");
@@ -211,7 +211,7 @@ describe("streamChatCompletion", () => {
     expect(stream.fallbackErrors).toBeUndefined();
     expect(stream.attemptedFallbacks).toBe(0);
     const [request] = gateway.requests;
-    expect(request).toMatchObject({ method: "POST", url: "/v1/chat/completions", authorization: "Bearer sk-test", userAgent: USER_AGENT });
+    expect(request).toMatchObject({ method: "POST", url: "/v1/chat/completions", authorization: "Bearer test-key-test", userAgent: USER_AGENT });
     expect(JSON.parse(request?.body ?? "{}")).toMatchObject({
       model: "gpt-5.6",
       stream: true,
@@ -304,7 +304,7 @@ describe("streamChatCompletion", () => {
       modelOptions: {},
     });
     await expect(
-      createGatewayClient().streamChatCompletion({ baseUrl: gateway.url, apiKey: "sk-test" }, params, new AbortController().signal),
+      createGatewayClient().streamChatCompletion({ baseUrl: gateway.url, apiKey: "test-key-test" }, params, new AbortController().signal),
     ).rejects.toThrow(/upstream unavailable/);
     expect(gateway.requests).toHaveLength(1);
   });

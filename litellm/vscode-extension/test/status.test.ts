@@ -110,7 +110,7 @@ const answered = { model: "claude-sonnet-5-6", answeredBy: undefined, answered: 
 
 describe("StatusController", () => {
   it("drops the last request's cost when the session ends and does not bring it back for the next sign-in", async () => {
-    const sessions = new SwitchableSessions({ kind: "key", apiKey: "sk-first" });
+    const sessions = new SwitchableSessions({ kind: "key", apiKey: "test-key-first" });
     const { controller, item } = statusFor(sessions);
     await controller.refresh();
     controller.recordRequest(answered);
@@ -121,30 +121,30 @@ describe("StatusController", () => {
     await controller.refresh();
     expect(item.text).toBe("LiteLLM: Sign in");
 
-    sessions.current = { kind: "key", apiKey: "sk-second" };
+    sessions.current = { kind: "key", apiKey: "test-key-second" };
     await controller.refresh();
     expect(item.text).toBe("LiteLLM $1.00 / $10");
     expect(item.tooltip).not.toContain("Last request");
   });
 
   it("drops the last request when another sign-in replaced the session without a sign-out in between", async () => {
-    const sessions = new SwitchableSessions({ kind: "key", apiKey: "sk-first" });
+    const sessions = new SwitchableSessions({ kind: "key", apiKey: "test-key-first" });
     const { controller, item } = statusFor(sessions);
     await controller.refresh();
     controller.recordRequest(answered);
-    sessions.current = { kind: "key", apiKey: "sk-replacement" };
+    sessions.current = { kind: "key", apiKey: "test-key-replacement" };
     await controller.refresh();
     expect(item.tooltip).not.toContain("Last request");
   });
 
   it("keeps the signed-in context key current and asks for a model refresh only when someone signs in", async () => {
-    const sessions = new SwitchableSessions({ kind: "key", apiKey: "sk-first" });
+    const sessions = new SwitchableSessions({ kind: "key", apiKey: "test-key-first" });
     const { controller, signIns } = statusFor(sessions);
     await controller.refresh();
     sessions.current = undefined;
     await controller.refresh();
     expect(signIns).toEqual([]);
-    sessions.current = { kind: "key", apiKey: "sk-second" };
+    sessions.current = { kind: "key", apiKey: "test-key-second" };
     await controller.refresh();
     expect(signIns).toEqual([1]);
     const signedInValues = executedCommands.filter((args) => args[0] === "setContext" && args[1] === ContextKeys.signedIn).map((args) => args[2]);
@@ -154,19 +154,19 @@ describe("StatusController", () => {
 
 describe("StatusController gateway reads", () => {
   it("reads the budget and the Copilot connections once per sign-in, not on every change event", async () => {
-    const sessions = new SwitchableSessions({ kind: "key", apiKey: "sk-first" });
+    const sessions = new SwitchableSessions({ kind: "key", apiKey: "test-key-first" });
     const { controller, reads } = statusFor(sessions);
     await controller.refresh();
     await controller.refresh();
     await controller.refresh();
     expect(reads.sort()).toEqual(["/credentials/user_connections", "/key/info", "/user/info"]);
-    sessions.current = { kind: "key", apiKey: "sk-second" };
+    sessions.current = { kind: "key", apiKey: "test-key-second" };
     await controller.refresh();
     expect(reads.filter((path) => path === "/credentials/user_connections")).toHaveLength(2);
   });
 
   it("refreshes the budget after answers at most once a minute and never rereads the Copilot connections for it", async () => {
-    const { controller, reads, scheduled, clock } = statusFor(new SwitchableSessions({ kind: "key", apiKey: "sk-first" }));
+    const { controller, reads, scheduled, clock } = statusFor(new SwitchableSessions({ kind: "key", apiKey: "test-key-first" }));
     await controller.refresh();
     reads.splice(0);
     controller.recordRequest(answered);
@@ -184,7 +184,7 @@ describe("StatusController gateway reads", () => {
   });
 
   it("reads the budget at once for View budget details and the connections at once after Connect Copilot seat", async () => {
-    const { controller, reads } = statusFor(new SwitchableSessions({ kind: "key", apiKey: "sk-first" }));
+    const { controller, reads } = statusFor(new SwitchableSessions({ kind: "key", apiKey: "test-key-first" }));
     await controller.refresh();
     reads.splice(0);
     await controller.refresh({ budget: "now", seat: "reuse" });
@@ -196,7 +196,7 @@ describe("StatusController gateway reads", () => {
 
   it("sends nothing and says so while the managed policy cannot be read", async () => {
     const message = "Your organization's LiteLLM policy at /etc/litellm/vscode-policy.json could not be read (it is not valid JSON). Ask your admin to fix it";
-    const { controller, item, reads } = statusFor(new SwitchableSessions({ kind: "key", apiKey: "sk-first" }), message);
+    const { controller, item, reads } = statusFor(new SwitchableSessions({ kind: "key", apiKey: "test-key-first" }), message);
     await controller.refresh();
     expect(reads).toEqual([]);
     expect(item.text).toBe("LiteLLM: Policy error");
@@ -206,7 +206,7 @@ describe("StatusController gateway reads", () => {
 
 describe("the last request in the tooltip", () => {
   it("shows the answer's model and cost as soon as the request finishes, before the throttled budget read", async () => {
-    const { controller, item, scheduled } = statusFor(new SwitchableSessions({ kind: "key", apiKey: "sk-first" }));
+    const { controller, item, scheduled } = statusFor(new SwitchableSessions({ kind: "key", apiKey: "test-key-first" }));
     await controller.refresh();
     controller.recordRequest({ model: "copilot-gpt-5", answeredBy: "claude-sonnet-4-5", answered: true, cost: 0.18, blockedBy: undefined });
     expect(item.tooltip).toContain("Last request: claude-sonnet-4-5 instead of copilot-gpt-5, $0.18");
@@ -216,7 +216,7 @@ describe("the last request in the tooltip", () => {
 
 describe("the budget that stopped the last request", () => {
   it("is marked until a later request on the same session is answered, and kept through other failures", async () => {
-    const { controller } = statusFor(new SwitchableSessions({ kind: "key", apiKey: "sk-first" }));
+    const { controller } = statusFor(new SwitchableSessions({ kind: "key", apiKey: "test-key-first" }));
     await controller.refresh();
     const blocked = { model: "m", answeredBy: undefined, answered: false, cost: undefined, blockedBy: "key" } as const;
     const marked = "Key budget: $1.00 of $10 (stopped your last request)";
@@ -232,11 +232,11 @@ describe("the budget that stopped the last request", () => {
   });
 
   it("is forgotten when the session changes", async () => {
-    const sessions = new SwitchableSessions({ kind: "key", apiKey: "sk-first" });
+    const sessions = new SwitchableSessions({ kind: "key", apiKey: "test-key-first" });
     const { controller } = statusFor(sessions);
     await controller.refresh();
     controller.recordRequest({ model: "m", answeredBy: undefined, answered: false, cost: undefined, blockedBy: "user" });
-    sessions.current = { kind: "key", apiKey: "sk-second" };
+    sessions.current = { kind: "key", apiKey: "test-key-second" };
     await controller.refresh();
     expect(controller.lastBlockedBy).toBeUndefined();
   });
@@ -248,7 +248,7 @@ describe("an older status refresh that finishes late", () => {
     const opened = new Promise<void>((resolve) => {
       gate.open = resolve;
     });
-    const sessions = new SwitchableSessions({ kind: "key", apiKey: "sk-first" });
+    const sessions = new SwitchableSessions({ kind: "key", apiKey: "test-key-first" });
     const signIns: number[] = [];
     const controller = new StatusController({
       fetch: async (input) => {
@@ -279,7 +279,7 @@ describe("an older status refresh that finishes late", () => {
   });
 
   it("treats a stored session of a mode the policy does not allow as signed out", async () => {
-    const sessions = new SwitchableSessions({ kind: "key", apiKey: "sk-old" });
+    const sessions = new SwitchableSessions({ kind: "key", apiKey: "test-key-old" });
     const lockedSettings = effectiveSettings(
       { kind: "loaded", policy: { gatewayUrl: ROOT, signIn: undefined, lockConnection: true, connectCopilotSeat: undefined, hideModelsOutsideGateway: undefined, organization: undefined }, warnings: [] },
       { gatewayUrl: undefined, signIn: "key", connectCopilotSeat: true },

@@ -49,7 +49,7 @@ const sso: SsoSession = {
   userAlias: undefined,
 };
 
-const keySession: KeySession = { kind: "key", apiKey: "sk-virtual" };
+const keySession: KeySession = { kind: "key", apiKey: "test-key-virtual" };
 
 const line = (scope: BudgetLine["scope"], spend: number, maxBudget: number | undefined): BudgetLine => ({
   scope,

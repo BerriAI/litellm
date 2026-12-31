@@ -293,7 +293,7 @@ describe("createCopilotApi", () => {
       onDidChange: () => undefined,
       signInRefusal: (mode: StoredSession["kind"]) => signInModeRefusal({ requiredSignIn: "sso", organization: "Platform Engineering" }, mode),
     });
-    await sessions.save(root, { kind: "key", apiKey: "sk-personal" });
+    await sessions.save(root, { kind: "key", apiKey: "test-key-personal" });
     const { fetch: fetchImpl, calls } = recordingFetch(() => json(200, { connections: [] }));
     const api = createCopilotApi(fetchImpl, sessions, root);
     const results = [await api.listConnections(), await api.start("copilot"), await api.poll("copilot", "h"), await api.disconnect("copilot")];

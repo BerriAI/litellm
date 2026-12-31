@@ -191,9 +191,9 @@ describe("SessionManager.credential", () => {
   it("never refreshes a virtual key and reports signed out with nothing stored", async () => {
     const { manager, refreshed } = harness(async (session) => rotated(session));
     expect(await manager.credential(ROOT)).toEqual({ kind: "signed_out" });
-    await manager.save(ROOT, { kind: "key", apiKey: "sk-virtual" });
-    expect(await manager.credential(ROOT)).toEqual({ kind: "ok", apiKey: "sk-virtual", mode: "key" });
-    expect(await manager.renewAfterRejection(ROOT, "sk-virtual")).toEqual({ kind: "signed_out" });
+    await manager.save(ROOT, { kind: "key", apiKey: "test-key-virtual" });
+    expect(await manager.credential(ROOT)).toEqual({ kind: "ok", apiKey: "test-key-virtual", mode: "key" });
+    expect(await manager.renewAfterRejection(ROOT, "test-key-virtual")).toEqual({ kind: "signed_out" });
     expect(refreshed).toEqual([]);
   });
 });
@@ -352,10 +352,10 @@ describe("two VS Code windows renewing one SSO session", () => {
     const other = windowOver(secrets, gateway.tokens, clock);
     const pending = renewing.manager.credential(ROOT);
     await settle();
-    await other.manager.save(ROOT, { kind: "key", apiKey: "sk-new" });
+    await other.manager.save(ROOT, { kind: "key", apiKey: "test-key-new" });
     gateway.answer(0, renewedAs("access-2", "refresh-2"));
-    expect(await pending).toEqual({ kind: "ok", apiKey: "sk-new", mode: "key" });
-    expect(stored(secrets)).toEqual({ kind: "key", apiKey: "sk-new" });
+    expect(await pending).toEqual({ kind: "ok", apiKey: "test-key-new", mode: "key" });
+    expect(stored(secrets)).toEqual({ kind: "key", apiKey: "test-key-new" });
     expect(gateway.revoked).toEqual(["refresh-1"]);
   });
 
@@ -367,9 +367,9 @@ describe("two VS Code windows renewing one SSO session", () => {
     const other = windowOver(secrets, gateway.tokens, clock);
     const pending = ssoOnly.manager.credential(ROOT);
     await settle();
-    await other.manager.save(ROOT, { kind: "key", apiKey: "sk-new" });
+    await other.manager.save(ROOT, { kind: "key", apiKey: "test-key-new" });
     gateway.answer(0, renewedAs("access-2", "refresh-2"));
-    expect(await pending).toEqual({ kind: "wrong_sign_in", message: SSO_REQUIRED, apiKey: "sk-new" });
+    expect(await pending).toEqual({ kind: "wrong_sign_in", message: SSO_REQUIRED, apiKey: "test-key-new" });
   });
 
   const singleUseGateway = (winnerSavesAfterMs: number): TokenClient => {
@@ -517,8 +517,8 @@ describe("SessionManager.save and signOut", () => {
     expect(revoked.map((session) => session.refreshToken)).toEqual(["refresh-1", "refresh-new"]);
     expect(await manager.session(ROOT)).toBeUndefined();
     expect(await manager.credential(ROOT)).toEqual({ kind: "signed_out" });
-    await manager.save(ROOT, { kind: "key", apiKey: "sk-again" });
-    expect(await manager.credential(ROOT)).toEqual({ kind: "ok", apiKey: "sk-again", mode: "key" });
+    await manager.save(ROOT, { kind: "key", apiKey: "test-key-again" });
+    expect(await manager.credential(ROOT)).toEqual({ kind: "ok", apiKey: "test-key-again", mode: "key" });
   });
 });
 
@@ -538,8 +538,8 @@ describe("a saved sign-in the policy does not allow", () => {
 
   it("refuses a virtual key when SSO is required and still serves the allowed kind", async () => {
     const { manager } = harness(async (session) => rotated(session), new MemorySecrets(), ssoOnly);
-    await manager.save(ROOT, { kind: "key", apiKey: "sk-old" });
-    expect(await manager.credential(ROOT)).toEqual({ kind: "wrong_sign_in", message: SSO_REQUIRED, apiKey: "sk-old" });
+    await manager.save(ROOT, { kind: "key", apiKey: "test-key-old" });
+    expect(await manager.credential(ROOT)).toEqual({ kind: "wrong_sign_in", message: SSO_REQUIRED, apiKey: "test-key-old" });
     await manager.save(ROOT, ssoSession());
     expect(await manager.credential(ROOT)).toEqual({ kind: "ok", apiKey: "access-1", mode: "sso" });
   });
@@ -591,11 +591,11 @@ describe("a remembered answer that the GitHub account has no Copilot seat", () =
 describe("SessionManager change kinds", () => {
   it("tells a sign-in and a sign-out apart from a session the gateway ended", async () => {
     const { manager, changeKinds } = harness(async () => ({ kind: "invalid_grant" }));
-    await manager.save(ROOT, { kind: "key", apiKey: "sk-1" });
-    await manager.endSession(ROOT, "sk-1");
+    await manager.save(ROOT, { kind: "key", apiKey: "test-key-1" });
+    await manager.endSession(ROOT, "test-key-1");
     await manager.save(ROOT, expiringSoon);
     await manager.credential(ROOT);
-    await manager.save(ROOT, { kind: "key", apiKey: "sk-2" });
+    await manager.save(ROOT, { kind: "key", apiKey: "test-key-2" });
     await manager.signOut(ROOT);
     expect(changeKinds).toEqual(["signed_in", "session_ended", "signed_in", "session_ended", "signed_in", "signed_out"]);
   });
@@ -604,9 +604,9 @@ describe("SessionManager change kinds", () => {
 describe("SessionManager.endSession", () => {
   it("clears a virtual key or SSO session the gateway rejected and says the sign-in changed", async () => {
     const { manager, secrets, changes } = harness(async (session) => rotated(session));
-    await manager.save(ROOT, { kind: "key", apiKey: "sk-revoked" });
+    await manager.save(ROOT, { kind: "key", apiKey: "test-key-revoked" });
     const before = changes.count;
-    expect(await manager.endSession(ROOT, "sk-revoked")).toBe("ended");
+    expect(await manager.endSession(ROOT, "test-key-revoked")).toBe("ended");
     expect(await manager.credential(ROOT)).toEqual({ kind: "signed_out" });
     expect(changes.count).toBe(before + 1);
     await manager.save(ROOT, ssoSession({ accessToken: "access-deleted-user" }));

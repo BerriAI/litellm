@@ -225,7 +225,7 @@ const token = (): vscode.CancellationToken => new CancellationTokenSource().toke
 const prepare = (configuration: Record<string, unknown> | undefined): vscode.PrepareLanguageModelChatModelOptions =>
   ({ silent: true, configuration }) as vscode.PrepareLanguageModelChatModelOptions;
 
-const gateway: GatewayConfig = { baseUrl: "http://127.0.0.1:4000", apiKey: "sk-test" };
+const gateway: GatewayConfig = { baseUrl: "http://127.0.0.1:4000", apiKey: "test-key-test" };
 
 const manualRoute: ModelRoute = { kind: "manual", gateway };
 const sessionRoute: ModelRoute = { kind: "session", gatewayRoot: SESSION_ROOT };
@@ -285,7 +285,7 @@ describe("provideLanguageModelChatInformation for a manually configured provider
   it("lists the gateway's chat models with pricing, effort choices, and its own key, signed in or not", async () => {
     const client = fakeGateway();
     const models = await harness({ gateway: client, sessions: new FakeSessions(undefined) }).provider.provideLanguageModelChatInformation(
-      prepare({ baseUrl: "http://127.0.0.1:4000/v1/", apiKey: "sk-test" }),
+      prepare({ baseUrl: "http://127.0.0.1:4000/v1/", apiKey: "test-key-test" }),
       token(),
     );
     expect(client.listCalls).toEqual([gateway]);
@@ -310,7 +310,7 @@ describe("provideLanguageModelChatInformation for a manually configured provider
     });
     await expect(
       harness({ gateway: fakeGateway({ kind: "http_error", status: 401, body }) }).provider.provideLanguageModelChatInformation(
-        prepare({ baseUrl: "http://127.0.0.1:4000", apiKey: "sk-bad" }),
+        prepare({ baseUrl: "http://127.0.0.1:4000", apiKey: "test-key-bad" }),
         token(),
       ),
     ).rejects.toThrow("LiteLLM gateway at http://127.0.0.1:4000 answered 401 for /model_group/info: Authentication Error, Invalid proxy server token passed");
@@ -327,7 +327,7 @@ describe("provideLanguageModelChatInformation for a manually configured provider
       locked.provider.provideLanguageModelChatInformation(prepare({ baseUrl: "https://other.example.com", apiKey: "sk" }), token()),
     ).rejects.toThrow(refusal);
     await expect(
-      locked.provider.provideLanguageModelChatInformation(prepare({ baseUrl: `${SESSION_ROOT}/v1/`, apiKey: "sk-any" }), token()),
+      locked.provider.provideLanguageModelChatInformation(prepare({ baseUrl: `${SESSION_ROOT}/v1/`, apiKey: "test-key-any" }), token()),
     ).rejects.toThrow(refusal);
     expect(client.listCalls).toEqual([]);
   });
@@ -566,7 +566,7 @@ describe("provideLanguageModelChatResponse", () => {
       gateway: client,
       connection: () => ({ blocked: undefined, gatewayRoot: SESSION_ROOT, lockedGateway: SESSION_ROOT, organization: undefined }),
     });
-    await expect(collect(provider, model({ route: { kind: "manual", gateway: { baseUrl: SESSION_ROOT, apiKey: "sk-any" } } })).run).rejects.toThrow(
+    await expect(collect(provider, model({ route: { kind: "manual", gateway: { baseUrl: SESSION_ROOT, apiKey: "test-key-any" } } })).run).rejects.toThrow(
       `Your organization manages the LiteLLM connection and only allows the gateway at ${SESSION_ROOT}`,
     );
     expect(client.streamRequests).toEqual([]);
@@ -686,7 +686,7 @@ describe("fallback errors on the extension's own session", () => {
 
   it("leaves the flag off a signed-in virtual key, whose gateway may predate it and pass it to the provider", async () => {
     const client = fakeGateway();
-    const { provider } = harness({ gateway: client, sessions: new FakeSessions("sk-virtual", undefined, "key") });
+    const { provider } = harness({ gateway: client, sessions: new FakeSessions("test-key-virtual", undefined, "key") });
     await collect(provider, model({ route: sessionRoute })).run;
     expect(client.streamRequests[0]?.params).not.toHaveProperty("include_fallback_errors");
   });
@@ -804,13 +804,13 @@ describe("fallback errors on the extension's own session", () => {
 describe("a session the gateway no longer accepts", () => {
   it("clears a revoked virtual key on the first 401 and says why the gateway rejected it", async () => {
     const client = fakeGateway(BLOCKED_LISTING, () => gatewayError(401, "auth_error", "Authentication Error, Key is blocked."));
-    const sessions = new FakeSessions("sk-revoked", "never-used", "key");
+    const sessions = new FakeSessions("test-key-revoked", "never-used", "key");
     const { provider, errors } = harness({ gateway: client, sessions });
     await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(
       "Your LiteLLM key was rejected: Authentication Error, Key is blocked.",
     );
     expect(sessions.renewals).toEqual([]);
-    expect(sessions.ended).toEqual(["sk-revoked"]);
+    expect(sessions.ended).toEqual(["test-key-revoked"]);
     expect(errors).toEqual([
       { message: "Your LiteLLM key was rejected: Authentication Error, Key is blocked.", action: { label: "Sign in again", command: Commands.signIn } },
     ]);
@@ -934,10 +934,10 @@ describe("a session the gateway no longer accepts", () => {
 
   it("clears the session and lists nothing when model listing is rejected, instead of leaving an error behind", async () => {
     const body = JSON.stringify({ error: { message: "Authentication Error, Key is blocked.", type: "auth_error", param: null, code: "401" } });
-    const sessions = new FakeSessions("sk-blocked", undefined, "key");
+    const sessions = new FakeSessions("test-key-blocked", undefined, "key");
     const { provider, errors } = harness({ gateway: fakeGateway({ kind: "http_error", status: 401, body }), sessions });
     expect(await provider.provideLanguageModelChatInformation(prepare(undefined), token())).toEqual([]);
-    expect(sessions.ended).toEqual(["sk-blocked"]);
+    expect(sessions.ended).toEqual(["test-key-blocked"]);
     expect(errors.map((notice) => notice.message)).toEqual(["Your LiteLLM key was rejected: Authentication Error, Key is blocked."]);
   });
 });
@@ -1029,13 +1029,13 @@ describe("a mid-chat rejection with the real session store", () => {
       onDidChange: (change) => inputs.fire(change),
       signInRefusal: () => undefined,
     });
-    await sessions.save(SESSION_ROOT, { kind: "key", apiKey: "sk-blocked" });
+    await sessions.save(SESSION_ROOT, { kind: "key", apiKey: "test-key-blocked" });
     const listing = fakeGateway(modelGroups, (config) =>
-      config.apiKey === "sk-blocked" ? gatewayError(401, "auth_error", "Authentication Error, Key is blocked.") : emptyStream(),
+      config.apiKey === "test-key-blocked" ? gatewayError(401, "auth_error", "Authentication Error, Key is blocked.") : emptyStream(),
     );
     const client: FakeGateway = {
       ...listing,
-      listModelGroups: async (config, signal) => (config.apiKey === "sk-blocked" ? BLOCKED_LISTING : listing.listModelGroups(config, signal)),
+      listModelGroups: async (config, signal) => (config.apiKey === "test-key-blocked" ? BLOCKED_LISTING : listing.listModelGroups(config, signal)),
     };
     const errors: FailureNotice[] = [];
     const provider = new LiteLLMChatProvider({
@@ -1061,10 +1061,10 @@ describe("a mid-chat rejection with the real session store", () => {
     expect(client.streamRequests).toHaveLength(1);
     expect(errors.map((notice) => notice.message)).toEqual(["Your LiteLLM key was rejected: Authentication Error, Key is blocked."]);
 
-    await sessions.save(SESSION_ROOT, { kind: "key", apiKey: "sk-new" });
+    await sessions.save(SESSION_ROOT, { kind: "key", apiKey: "test-key-new" });
     expect(fired).toHaveLength(1);
     await collect(provider, target).run;
-    expect(client.streamRequests.map((request) => request.config.apiKey)).toEqual(["sk-blocked", "sk-new"]);
+    expect(client.streamRequests.map((request) => request.config.apiKey)).toEqual(["test-key-blocked", "test-key-new"]);
   });
 });
 
@@ -1292,7 +1292,7 @@ describe("one notice per rejected key", () => {
         throw gatewayError(401, "auth_error", "Authentication Error, Key is blocked.");
       },
     };
-    const sessions = new FakeSessions("sk-blocked", undefined, "key");
+    const sessions = new FakeSessions("test-key-blocked", undefined, "key");
     const { provider, errors } = harness({ gateway: client, sessions });
     expect(await provider.provideLanguageModelChatInformation(prepare(undefined), token())).toEqual([]);
     await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(keyRejected);
@@ -1307,7 +1307,7 @@ describe("one notice per rejected key", () => {
         throw gatewayError(401, "auth_error", "Authentication Error, Key is blocked.");
       },
     };
-    const sessions = new FakeSessions("sk-blocked", undefined, "key");
+    const sessions = new FakeSessions("test-key-blocked", undefined, "key");
     const { provider, errors } = harness({ gateway: client, sessions });
     await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(keyRejected);
     expect(await provider.provideLanguageModelChatInformation(prepare(undefined), token())).toEqual([]);
@@ -1322,10 +1322,10 @@ describe("one notice per rejected key", () => {
         throw gatewayError(401, "auth_error", "Authentication Error, Key is blocked.");
       },
     };
-    const sessions = new FakeSessions("sk-blocked", undefined, "key");
+    const sessions = new FakeSessions("test-key-blocked", undefined, "key");
     const { provider, errors, inputs } = harness({ gateway: client, sessions });
     await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(keyRejected);
-    sessions.rotate("sk-also-blocked");
+    sessions.rotate("test-key-also-blocked");
     inputs.fire("signed_in");
     await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(keyRejected);
     expect(errors).toHaveLength(2);
@@ -1494,7 +1494,7 @@ describe("a stored session of a sign-in mode the policy does not allow", () => {
 
   it("lists nothing and sends nothing with a virtual key saved before the policy required SSO", async () => {
     const client = fakeGateway();
-    const sessions = await sessionsRequiring("sso", { kind: "key", apiKey: "sk-old" });
+    const sessions = await sessionsRequiring("sso", { kind: "key", apiKey: "test-key-old" });
     const { provider, errors } = harness({ gateway: client, sessions, connection: lockedConnection });
     expect(await provider.provideLanguageModelChatInformation(prepare(undefined), token())).toEqual([]);
     await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(refusal);
