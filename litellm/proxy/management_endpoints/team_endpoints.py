@@ -7182,24 +7182,21 @@ async def _authorize_and_filter_teams(
                 },
             )
 
+    member_filter: Final = json.dumps([{"user_id": user_id}], ensure_ascii=True) if user_id else None
     if allowed_org_ids is not None and not is_own_query:
         org_teams: Final = await _raw_team_db(TeamRepository(prisma_client)).find_many(
-            where={"organization_id": {"in": allowed_org_ids}},
+            where={
+                "organization_id": {"in": allowed_org_ids},
+                **({"members_with_roles": {"array_contains": member_filter}} if member_filter else {}),
+            },
             include={"litellm_model_table": True},
         )
-        if not user_id:
-            return list(org_teams)
-        return [
-            team
-            for team in org_teams
-            if team.members_with_roles and any(m.get("user_id") == user_id for m in team.members_with_roles)
-        ]
+        return list(org_teams)
 
-    if not user_id:
+    if member_filter is None:
         # Proxy admin: all teams
         return list(await _raw_team_db(TeamRepository(prisma_client)).find_many(include={"litellm_model_table": True}))
 
-    member_filter: Final = json.dumps([{"user_id": user_id}], ensure_ascii=True)
     member_team_ids: Final = [
         str(row["team_id"]) for row in await prisma_client.db.query_raw(_TEAM_IDS_WITH_MEMBER_SQL, member_filter)
     ]
