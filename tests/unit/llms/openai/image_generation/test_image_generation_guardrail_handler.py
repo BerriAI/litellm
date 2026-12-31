@@ -859,3 +859,24 @@ async def test_a_latest_user_message_bedrock_guardrail_masks_the_prompt_when_a_h
     )
 
     assert result["prompt"] == "A kite for {EMAIL}"
+
+
+class _MessagesRecordingGuardrail(CustomGuardrail):
+    async def apply_guardrail(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, inputs: Mapping[str, list[str]], request_data: Mapping[str, object], **_: object
+    ) -> dict[str, list[str]]:
+        return {"texts": [json.dumps(request_data["messages"])]}
+
+
+@pytest.mark.parametrize("hook_messages", [[], (), "a hook note", {"note": "a hook note"}], ids=["empty list", "tuple", "string", "dict"])
+@pytest.mark.asyncio
+async def test_a_guardrail_reading_messages_sees_the_prompt_when_a_hook_sets_messages_the_endpoint_ignores(
+    hook_messages: object,
+) -> None:
+    result: Final = await OpenAIImageGenerationHandler().process_input_messages(
+        {"prompt": "A kite", "messages": hook_messages}, _MessagesRecordingGuardrail(guardrail_name="messages-reader")
+    )
+
+    assert json.loads(result["prompt"]) == [{"role": "user", "content": "A kite"}]
+    assert result["messages"] == hook_messages
+

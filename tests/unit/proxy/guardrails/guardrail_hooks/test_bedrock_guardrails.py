@@ -9091,29 +9091,14 @@ async def test_a_latest_user_message_bedrock_guardrail_reads_request_messages_wi
     assert result.get("texts") == texts
 
 
-@pytest.mark.asyncio
-async def test_a_latest_user_message_bedrock_guardrail_masks_its_part_of_a_later_text_when_its_parts_were_joined() -> None:
-    messages: Final = [
-        {"role": "system", "content": "Style. "},
-        {"role": "user", "content": [{"type": "text", "text": "a kite for "}, {"type": "text", "text": "jane@example.com"}]},
-    ]
-
-    result: Final = await _latest_user_message_guardrail().apply_guardrail(
-        inputs={"texts": ["Style. ", "a kite for jane@example.com"], "structured_messages": messages},
-        request_data={"messages": messages},
-        input_type="request",
-    )
-
-    assert result.get("texts") == ["Style. ", "a kite for {EMAIL}"]
-
-
 @pytest.mark.parametrize(
     "texts",
     [
         ["Style. a kite with a long red tail and a yellow sun"],
         ["Style. a kite ", "for jane@", "example.com"],
+        ["Style. a kite for jane@example.com", "", ""],
     ],
-    ids=["texts that are not the messages joined", "user message split across texts"],
+    ids=["texts that are not the messages joined", "user message split across texts", "joined text then empty ones"],
 )
 @pytest.mark.asyncio
 async def test_a_latest_user_message_bedrock_guardrail_writes_no_mask_into_texts_it_cannot_place_the_user_message_in(
