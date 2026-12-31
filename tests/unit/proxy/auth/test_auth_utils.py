@@ -9708,3 +9708,100 @@ def test_is_request_body_safe_does_not_judge_the_deployment_params_an_admin_stor
         is_request_body_safe(request_body=body, general_settings={}, llm_router=None, model="", route="/model/new")
         is True
     )
+
+
+_PINNED_OCI_DEPLOYMENT: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "model": "oci/meta.llama-3.3-70b-instruct",
+        "oci_region": "us-chicago-1",
+        "oci_compartment_id": "ocid1.compartment.oc1..adminpinned",
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("deployment_params", "request_body", "kept"),
+    [
+        (_PINNED_OCI_DEPLOYMENT, {"oci_region": "us-sanjose-1"}, {}),
+        (_PINNED_OCI_DEPLOYMENT, {"extra_body": {"servingMode": "DEDICATED"}}, {"extra_body": {}}),
+        (
+            {**_PINNED_OCI_DEPLOYMENT, "configurable_clientside_auth_params": ["oci_region"]},
+            {"oci_region": "us-sanjose-1", "oci_serving_mode": "DEDICATED"},
+            {"oci_region": "us-sanjose-1"},
+        ),
+        (
+            _PINNED_OCI_DEPLOYMENT,
+            {"oci_key": "caller-own-private-key", "oci_region": "us-sanjose-1"},
+            {"oci_key": "caller-own-private-key", "oci_region": "us-sanjose-1"},
+        ),
+        (
+            {"model": "oci/meta.llama-3.3-70b-instruct", "oci_region": "us-chicago-1"},
+            {"oci_compartment_id": "ocid1.compartment.oc1..caller", "oci_region": "us-sanjose-1"},
+            {"oci_compartment_id": "ocid1.compartment.oc1..caller"},
+        ),
+        ({"model": "openai/gpt-4o"}, {"oci_region": "us-sanjose-1"}, {"oci_region": "us-sanjose-1"}),
+    ],
+    ids=[
+        "pinned-region",
+        "wire-key-in-extra-body",
+        "opted-in-field-only",
+        "caller-signs-with-own-key",
+        "deployment-leaves-compartment-to-caller",
+        "deployment-never-reads-oci",
+    ],
+)
+def test_routing_strips_the_oci_target_fields_a_deployment_does_not_leave_to_the_caller(
+    monkeypatch: pytest.MonkeyPatch,
+    deployment_params: Mapping[str, object],
+    request_body: Mapping[str, object],
+    kept: Mapping[str, object],
+) -> None:
+    from litellm.proxy.auth.auth_utils import without_unopted_aws_fields
+
+    monkeypatch.delenv("OCI_COMPARTMENT_ID", raising=False)
+    stripped: Final = without_unopted_aws_fields(request_body, deployment_params, {}, None)
+    assert dict(stripped) == kept
+
+
+def test_routing_keeps_an_oci_field_the_caller_did_not_send() -> None:
+    from litellm.proxy.auth.auth_utils import without_unopted_aws_fields
+
+    body: Final = {"oci_region": "us-sanjose-1"}
+    assert dict(without_unopted_aws_fields(body, _PINNED_OCI_DEPLOYMENT, {}, frozenset())) == body
+
+
+@pytest.mark.parametrize(
+    ("compartment_env", "refused"),
+    [(None, False), ("ocid1.compartment.oc1..fromenv", True)],
+    ids=["no-compartment-anywhere", "env-compartment"],
+)
+def test_a_caller_compartment_passes_only_when_the_deployment_leaves_it_unset(
+    monkeypatch: pytest.MonkeyPatch, compartment_env: str | None, refused: bool
+) -> None:
+    if compartment_env is None:
+        monkeypatch.delenv("OCI_COMPARTMENT_ID", raising=False)
+    else:
+        monkeypatch.setenv("OCI_COMPARTMENT_ID", compartment_env)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "oci-open-compartment",
+                "litellm_params": {"model": "oci/meta.llama-3.3-70b-instruct", "oci_region": "us-chicago-1"},
+            }
+        ]
+    )
+
+    def check() -> bool:
+        return is_request_body_safe(
+            request_body={"model": "oci-open-compartment", "oci_compartment_id": "ocid1.compartment.oc1..caller"},
+            general_settings={},
+            llm_router=router,
+            model="oci-open-compartment",
+            route="/v1/chat/completions",
+        )
+
+    if not refused:
+        assert check() is True
+        return
+    with pytest.raises(ValueError, match="oci_compartment_id is not allowed in request body"):
+        check()
