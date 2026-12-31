@@ -2169,21 +2169,26 @@ async def test_get_user_info_from_db_saves_a_custom_handler_role_on_the_user_the
     ]
 
 
-@pytest.mark.asyncio
-async def test_a_dashboard_sso_sign_in_gets_its_session_as_the_user_overlapping_strip_rules_mapped_it_to_once(
-    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
-) -> None:
+_OVERLAPPING_STRIP_RULES: Final = {"strip_user_id_affixes": [{"suffix": "_example"}, {"prefix": "ext-"}]}
+
+
+def _scim_user(user_id: str, active: bool) -> LiteLLM_UserTable:
+    return LiteLLM_UserTable(
+        user_id=user_id, user_role="internal_user", metadata={"scim_active": active}, organization_memberships=[]
+    )
+
+
+def _install_dashboard_sso(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, table: UserTable
+) -> list[Mapping[str, object]]:
     from litellm.proxy import proxy_server
     from litellm.proxy.auth import auth_checks
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
     loaded: Final = proxy_server.ProxyConfig()
-    loaded._load_yaml_settings_stores(
-        {"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}, {"prefix": "ext-"}]}}
-    )
+    loaded._load_yaml_settings_stores({"general_settings": _OVERLAPPING_STRIP_RULES})
     auth_checks.last_db_access_time.clear()
-    table: Final = UserTable(user_row("ext-a1", None))
-    rust_auth_stores.user = user_store_over(table)
+    rust_auth_stores.user = user_store_over(table, SignInUserStore)
     users: Final = prisma_over(table)
     minted: Final[list[Mapping[str, object]]] = []
 
@@ -2191,33 +2196,141 @@ async def test_a_dashboard_sso_sign_in_gets_its_session_as_the_user_overlapping_
         if table_name != "key":
             return await users.insert_data(data=data, table_name=table_name, **kwargs)
         minted.append(data)
-        return SimpleNamespace(token="hashed-session", litellm_budget_table=None, created_at=None, updated_at=None)
+        hashed: Final = proxy_server.hash_token(str(data["token"]))
+        rust_auth_stores.key.rows[hashed] = {
+            **{field: data[field] for field in ("user_id", "team_id", "models", "expires", "max_budget")},
+            "token": hashed,
+        }
+        return SimpleNamespace(token=hashed, litellm_budget_table=None, created_at=None, updated_at=None)
 
     proxy_globals: Final = {
         "proxy_config": loaded,
         "prisma_client": SimpleNamespace(**{**vars(users), "insert_data": insert_data}),
         "master_key": MASTER_KEY,
-        "general_settings": {},
+        "general_settings": _OVERLAPPING_STRIP_RULES,
         "premium_user": False,
         "user_custom_sso": None,
-        "proxy_logging_obj": MagicMock(),
         "redis_usage_cache": None,
         "user_api_key_cache": UserApiKeyCache(),
     }
     for name, value in proxy_globals.items():
         monkeypatch.setattr(proxy_server, name, value)
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-dashboard-sso-session")
+    return minted
+
+
+async def _dashboard_sso_callback(signed_in_as: str) -> Response:
     request: Final = MagicMock(spec=Request)
     request.scope = {}
     request.base_url = "http://localhost:4000/"
     request.cookies = {}
-
-    response: Final = await SSOAuthenticationHandler.get_redirect_response_from_openid(
-        result=CustomOpenID(id="ext-a1_example", email=None, provider="generic", team_ids=[]),
+    return await SSOAuthenticationHandler.get_redirect_response_from_openid(
+        result=CustomOpenID(id=signed_in_as, email=None, provider="generic", team_ids=[]),
         request=request,
     )
 
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        (user_row("a1", None), _scim_user("a1_example", active=False)),
+        (_scim_user("a1_example", active=False),),
+    ],
+    ids=["mapped_user_present", "only_the_affixed_row"],
+)
+@pytest.mark.asyncio
+async def test_a_dashboard_sso_sign_in_as_an_affixed_login_whose_own_row_is_deactivated_is_refused_with_nothing_written(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, rows: tuple[LiteLLM_UserTable, ...]
+) -> None:
+    table: Final = UserTable(*rows)
+    stored_before: Final = [row.model_dump() for row in table.rows]
+    minted: Final = _install_dashboard_sso(monkeypatch, rust_auth_stores, table)
+
+    with pytest.raises(ProxyException) as refused:
+        await _dashboard_sso_callback("a1_example")
+
+    assert (refused.value.code, refused.value.type, "a1_example" in refused.value.message) == (
+        "401",
+        ProxyErrorTypes.auth_error,
+        True,
+    )
+    assert minted == []
+    assert [row.model_dump() for row in table.rows] == stored_before
+
+
+@pytest.mark.parametrize("experimental_ui_login", [False, True], ids=["session_key", "experimental_ui_token"])
+@pytest.mark.parametrize(
+    ("signed_in_as", "deactivated_after_sign_in", "expected"),
+    [
+        ("a1", False, ("a1", "a1", None)),
+        ("a1_example", False, ("a1", "a1", "a1_example")),
+        ("a1_example", True, ProxyErrorTypes.auth_error),
+        ("ext-a1_example", False, ("ext-a1", "ext-a1", "ext-a1_example")),
+        ("b1_example", False, ("b1", "b1", "b1_example")),
+        ("s3_example", False, ("u-s3", "u-s3", None)),
+    ],
+    ids=[
+        "plain_login",
+        "affixed_login_active",
+        "affixed_login_deactivated_after_sign_in",
+        "overlapping_rules",
+        "affixed_login_without_its_own_row",
+        "affixed_login_linked_by_sso_to_another_user",
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_dashboard_sso_session_runs_as_the_user_it_signed_in_to_and_keeps_the_id_it_signed_in_as(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    experimental_ui_login: bool,
+    signed_in_as: str,
+    deactivated_after_sign_in: bool,
+    expected: str | tuple[str, str | None, str | None],
+) -> None:
+    from starlette.requests import Request as StarletteRequest
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import auth_checks
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+
+    table: Final = UserTable(
+        user_row("a1", None),
+        _scim_user("a1_example", active=True),
+        user_row("ext-a1", None),
+        user_row("b1", None),
+        user_row("u-s3", None, sso_user_id="s3_example"),
+    )
+    _install_dashboard_sso(monkeypatch, rust_auth_stores, table)
+    if experimental_ui_login:
+        monkeypatch.setenv("EXPERIMENTAL_UI_LOGIN", "true")
+
+    response: Final = await _dashboard_sso_callback(signed_in_as)
+    session_cookie: Final = next(
+        header.split(";")[0].removeprefix("token=")
+        for header in response.headers.getlist("set-cookie")
+        if header.startswith("token=")
+    )
+    session: Final = jwt.decode(session_cookie, MASTER_KEY, algorithms=["HS256"])
+    if deactivated_after_sign_in:
+        table.rows[table.rows.index(table.row(signed_in_as))] = _scim_user(signed_in_as, active=False)
+    auth_checks.last_db_access_time.clear()
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    request: Final = StarletteRequest(
+        scope={"type": "http", "method": "POST", "path": "/chat/completions", "headers": []}
+    )
+
+    async def answered_as() -> str | tuple[str, str | None, str | None]:
+        try:
+            admitted: Final = await user_api_key_auth(request=request, api_key=f"Bearer {session['key']}")
+        except ProxyException as refused:
+            return refused.type
+        logged: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(user_api_key_dict=admitted)
+        return session["user_id"], admitted.user_id, logged.get("user_api_key_original_user_id")
+
     assert response.status_code == 303
-    assert [session["user_id"] for session in minted] == ["ext-a1"]
+    assert await answered_as() == expected
 
 
 @pytest.mark.parametrize(
@@ -9739,8 +9852,8 @@ async def test_non_json_token_response_is_not_swallowed_by_userinfo_fallback():
 @pytest.mark.asyncio
 async def test_redirect_from_openid_persists_assertion_under_canonical_user_id():
     """The browser funnel persists the captured assertion AFTER canonical user
-    resolution, keyed by the user_id admission will later resolve (the key-generation
-    response user_id), not the raw IdP subject."""
+    resolution, keyed by the user_id admission will later resolve (the user the sign-in
+    resolved), not the raw IdP subject."""
     from litellm.proxy.mcp_server.outbound_credentials.sso_assertion_store import (
         assertion_from_sso_login,
     )
@@ -9768,7 +9881,7 @@ async def test_redirect_from_openid_persists_assertion_under_canonical_user_id()
         ),
         patch(
             "litellm.proxy.management_endpoints.ui_sso.get_user_info_from_db",
-            AsyncMock(return_value=None),
+            AsyncMock(return_value=LiteLLM_UserTable(user_id="canonical-user-id", user_role="internal_user")),
         ),
         patch(
             "litellm.proxy.management_endpoints.ui_sso.check_and_update_if_proxy_admin_id",

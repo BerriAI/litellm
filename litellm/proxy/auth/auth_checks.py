@@ -4484,7 +4484,9 @@ LITELLM_SESSION_TOKEN_PREFIX: Final = "litellm_login_"
 
 class ExperimentalUIJWTToken:
     @staticmethod
-    def get_experimental_ui_login_jwt_auth_token(user_info: LiteLLM_UserTable) -> str:
+    def get_experimental_ui_login_jwt_auth_token(
+        user_info: LiteLLM_UserTable, original_user_id: str | None = None
+    ) -> str:
         from datetime import timedelta
 
         from litellm.proxy.common_utils.encrypt_decrypt_utils import (
@@ -4512,6 +4514,7 @@ class ExperimentalUIJWTToken:
             models=user_info.models,
             max_parallel_requests=None,
             user_role=LitellmUserRoles(user_info.user_role),
+            original_user_id=original_user_id,
         )
 
         return encrypt_bearer_token(valid_token.model_dump_json(exclude_none=True), prefix=LITELLM_SESSION_TOKEN_PREFIX)

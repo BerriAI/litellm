@@ -148,6 +148,7 @@ from litellm.proxy.management_endpoints.types import (
     get_litellm_user_role,
     is_valid_litellm_user_role,
 )
+from litellm.proxy.mcp_server.bridge_token_flow import user_scim_deactivated
 from litellm.proxy.mcp_server.outbound_credentials.login_assertion_exchange import (
     exchange_login_assertion_if_configured,
 )
@@ -2242,6 +2243,27 @@ def _with_strip_rule_user_id(values: SSOUserDefinedValues | None) -> SSOUserDefi
         return values
     mapped: Final = _strip_rule_user_id(user_id)
     return values if mapped.original_user_id is None else {**values, "user_id": mapped.user_id}
+
+
+def _strip_rule_sent_user_id(values: SSOUserDefinedValues | None) -> str | None:
+    user_id: Final = None if values is None else values.get("user_id")
+    return _strip_rule_user_id(user_id).original_user_id if isinstance(user_id, str) else None
+
+
+async def _refuse_deactivated_sent_user_id(sent_user_id: str | None) -> None:
+    if sent_user_id is not None and await user_scim_deactivated(sent_user_id, source="database"):
+        raise ProxyException(
+            message=f"User={sent_user_id} has been deactivated via SCIM",
+            type=ProxyErrorTypes.auth_error,
+            param="user_id",
+            code=status.HTTP_401_UNAUTHORIZED,
+        )
+
+
+def _session_sent_user_id(sent_user_id: str | None, resolved_user_id: str) -> str | None:
+    if sent_user_id is None or _strip_rule_user_id(sent_user_id).user_id != resolved_user_id:
+        return None
+    return sent_user_id
 
 
 def sso_lookup_user_ids(
@@ -4617,6 +4639,9 @@ class SSOAuthenticationHandler:
         if custom_sso_handler is None:
             _require_sso_user_id(user_id)
 
+        sent_user_id: Final = _strip_rule_sent_user_id(user_defined_values)
+        await _refuse_deactivated_sent_user_id(sent_user_id)
+
         user_info = await get_user_info_from_db(
             result=result,
             prisma_client=prisma_client,
@@ -4652,6 +4677,8 @@ class SSOAuthenticationHandler:
 
         verbose_proxy_logger.info("user_defined_values for creating ui key: %s", user_defined_values)
 
+        resolved_user_id: Final = _require_sso_user_id(user_defined_values["user_id"])
+        session_sent_user_id: Final = _session_sent_user_id(sent_user_id, resolved_user_id)
         response: Final = await generate_key_helper_fn(
             llm_router=None,
             request_type="key",
@@ -4662,7 +4689,7 @@ class SSOAuthenticationHandler:
             spend=0,
             team_id="litellm-dashboard",
             models=user_defined_values["models"],
-            user_id=_require_sso_user_id(user_defined_values["user_id"]),
+            user_id=resolved_user_id if session_sent_user_id is None else session_sent_user_id,
             user_email=user_defined_values["user_email"],
             user_role=user_defined_values["user_role"],
             max_budget=user_defined_values["max_budget"],
@@ -4676,13 +4703,11 @@ class SSOAuthenticationHandler:
         )
 
         key = response["token"]
-        user_id = response["user_id"]
 
         user_role = user_defined_values["user_role"] or LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value
-        if user_id and isinstance(user_id, str):
-            user_role = await check_and_update_if_proxy_admin_id(
-                user_role=user_role, user_id=user_id, prisma_client=prisma_client
-            )
+        user_role = await check_and_update_if_proxy_admin_id(
+            user_role=user_role, user_id=resolved_user_id, prisma_client=prisma_client
+        )
 
         verbose_proxy_logger.debug("user_role: %s; ui_access_mode: %s", user_role, ui_access_mode)
         ## CHECK IF ROLE ALLOWED TO USE PROXY ##
@@ -4700,19 +4725,18 @@ class SSOAuthenticationHandler:
         from litellm.proxy.management_endpoints.sso.agent_subject_enrollment import enroll_microsoft_subject
 
         await enroll_microsoft_subject(
-            request.scope.get("litellm_microsoft_interactive_subject"), user_id, prisma_client
+            request.scope.get("litellm_microsoft_interactive_subject"), resolved_user_id, prisma_client
         )
 
-        if isinstance(user_id, str) and user_id:
-            retained_assertion: Final = await exchange_login_assertion_if_configured(sso_assertion)
-            await retain_sso_identity_assertion_for_ema(user_id=user_id, assertion=retained_assertion)
-            await warn_if_id_jag_assertion_uncaptured(sso_assertion)
+        retained_assertion: Final = await exchange_login_assertion_if_configured(sso_assertion)
+        await retain_sso_identity_assertion_for_ema(user_id=resolved_user_id, assertion=retained_assertion)
+        await warn_if_id_jag_assertion_uncaptured(sso_assertion)
 
         session_user_role: Final = user_role or LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value
         disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation(
             await _role_enforced_on_key_creation(
                 prisma_client,
-                user_id if isinstance(user_id, str) else None,
+                resolved_user_id,
                 session_user_role,
                 (user_defined_values["user_role"] or session_user_role)
                 if get_secret_bool("EXPERIMENTAL_UI_LOGIN")
@@ -4736,10 +4760,12 @@ class SSOAuthenticationHandler:
                     detail={"error": "User Information is required for experimental UI login"},
                 )
 
-            key = ExperimentalUIJWTToken.get_experimental_ui_login_jwt_auth_token(_user_info)
+            key = ExperimentalUIJWTToken.get_experimental_ui_login_jwt_auth_token(
+                _user_info, original_user_id=session_sent_user_id
+            )
 
         returned_ui_token_object: Final = ReturnedUITokenObject(
-            user_id=cast(str, user_id),
+            user_id=resolved_user_id,
             key=key,
             user_email=user_email,
             user_role=session_user_role,
@@ -4768,8 +4794,7 @@ class SSOAuthenticationHandler:
         if return_to_redirect is not None:
             return return_to_redirect
 
-        if user_id is not None and isinstance(user_id, str):
-            litellm_dashboard_ui += "?login=success"
+        litellm_dashboard_ui += "?login=success"
         return _dashboard_redirect_response(request, jwt_token, litellm_dashboard_ui)
 
     @staticmethod
