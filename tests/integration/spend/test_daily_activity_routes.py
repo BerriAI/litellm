@@ -11,8 +11,8 @@ from typing import Final
 import httpx
 import pytest
 from fastapi import FastAPI
-from integration._support.client import JSON_OBJECT, Gateway, eventually, object_value, string_value
-from integration._support.daily_activity import DAY, TAG_SPEND, DailyRow, daily_rows, seeded_row
+from integration._support.client import JSON_OBJECT, Gateway, Scenario, eventually, object_value, string_value
+from integration._support.daily_activity import DAY, TAG_SPEND, TEAM_SPEND, USER_SPEND, DailyRow, daily_rows, seeded_row
 from integration._support.database import read_rows
 from integration._support.process import owned_proxy
 from integration._support.upstream import JsonResponse, delete_scenario, register_scenario
@@ -38,6 +38,67 @@ from litellm.types.proxy.management_endpoints.common_daily_activity import (
 )
 
 pytestmark: Final = pytest.mark.shares_worker_state
+
+
+def test_batch_daily_spend_preserves_selected_users_and_team_attribution(gateway: Gateway, scenario: Scenario) -> None:
+    prefix: Final = f"batch-{uuid.uuid4().hex}"
+    alice: Final = scenario.user(user_id=f"{prefix}-alice", user_role="internal_user")
+    bob: Final = scenario.user(user_id=f"{prefix}-bob", user_role="internal_user")
+    other: Final = scenario.user(user_id=f"{prefix}-outside", user_role="internal_user")
+    team: Final = f"{prefix}-team"
+    shared: Final = f"{prefix}-shared"
+    alice_key: Final = f"{prefix}-alice-key"
+    rows: Final = (
+        replace(seeded_row(USER_SPEND, "user_id", alice, alice_key, DAY), spend=2.0),
+        replace(seeded_row(TEAM_SPEND, "team_id", team, alice_key, DAY), spend=2.0),
+        replace(seeded_row(USER_SPEND, "user_id", alice, shared, DAY), spend=3.0),
+        replace(seeded_row(USER_SPEND, "user_id", other, shared, DAY), spend=4.0),
+        replace(seeded_row(TEAM_SPEND, "team_id", team, shared, DAY), spend=3.0),
+        replace(seeded_row(USER_SPEND, "user_id", bob, f"{prefix}-bob-key", DAY), spend=5.0),
+    )
+    request: Final = {"start_date": DAY, "end_date": DAY, "user_ids": [alice, bob]}
+    path: Final = "/user/daily/activity/batch"
+    member_key: Final = scenario.key(user_id=alice)
+    with daily_rows(rows):
+        first: Final = gateway.post(path, {**request, "limit": 2})
+        second: Final = gateway.post(path, {**request, "limit": 2, "offset": 2})
+        denied: Final = gateway.request("POST", path, request, key=member_key)
+
+    assert first == {
+        "data": [
+            {"user_id": alice, "team_id": team, "spend": 2.0},
+            {"user_id": alice, "team_id": None, "spend": 3.0},
+        ],
+        "has_more": True,
+    }
+    assert second == {"data": [{"user_id": bob, "team_id": None, "spend": 5.0}], "has_more": False}
+    assert denied.status_code == 401, denied.text
+
+
+def test_batch_daily_spend_preserves_history_when_a_key_changes_teams(gateway: Gateway, scenario: Scenario) -> None:
+    user: Final = scenario.user(user_role="internal_user")
+    first_team, second_team = sorted((scenario.team(), scenario.team()))
+    key: Final = scenario.key(user_id=user, team_id=second_team)
+    digest: Final = hashlib.sha256(key.encode()).hexdigest()
+    next_day: Final = (datetime.fromisoformat(DAY).date() + timedelta(days=1)).isoformat()
+    rows: Final = (
+        replace(seeded_row(USER_SPEND, "user_id", user, digest, DAY), spend=2.0),
+        replace(seeded_row(TEAM_SPEND, "team_id", first_team, digest, DAY), spend=2.0),
+        replace(seeded_row(USER_SPEND, "user_id", user, digest, next_day), spend=3.0),
+        replace(seeded_row(TEAM_SPEND, "team_id", second_team, digest, next_day), spend=3.0),
+    )
+    with daily_rows(rows):
+        result: Final = gateway.post(
+            "/user/daily/activity/batch", {"start_date": DAY, "end_date": next_day, "user_ids": [user]}
+        )
+
+    assert result == {
+        "data": [
+            {"user_id": user, "team_id": first_team, "spend": 2.0},
+            {"user_id": user, "team_id": second_team, "spend": 3.0},
+        ],
+        "has_more": False,
+    }
 
 
 def _delete_organization(gateway: Gateway, organization_id: str) -> None:
