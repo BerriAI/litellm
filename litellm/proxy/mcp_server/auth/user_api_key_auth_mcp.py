@@ -2652,7 +2652,13 @@ class MCPRequestHandler:
                     team_id=team_id,
                     org_id=team_obj.organization_id or auth.org_id,
                     carry_user_grants=False,
-                ).model_copy(update={"team_metadata": dict(team_obj.metadata or {})})
+                ).model_copy(
+                    update={
+                        "team_metadata": _PROXY_SETTINGS_ADAPTER.validate_python(
+                            getattr(team_obj, "metadata", None) or {}
+                        )
+                    }
+                )
             )
         return sources
 
@@ -2779,7 +2785,9 @@ class MCPRequestHandler:
         return list(reachable)
 
     @staticmethod
-    async def billing_source_grants(auth: UserAPIKeyAuth | None) -> list[tuple[UserAPIKeyAuth, set[str]]] | None:
+    async def billing_source_grants(
+        auth: UserAPIKeyAuth | None,
+    ) -> Sequence[tuple[UserAPIKeyAuth, AbstractSet[str]]] | None:
         """``admitted_source_grants`` for a caller billing several tool calls, or None when ``auth`` is not
         an admitted subject or its grants cannot be read."""
         try:
@@ -2800,7 +2808,7 @@ class MCPRequestHandler:
         native_tool_name: str | None = None,
         allowed_mcp_servers: Sequence[MCPServer] | None = None,
         client_ip: str | None = None,
-        source_grants: list[tuple[UserAPIKeyAuth, set[str]]] | None = None,
+        source_grants: Sequence[tuple[UserAPIKeyAuth, AbstractSet[str]]] | None = None,
     ) -> UserAPIKeyAuth:
         """The auth object a tool call's SPEND should be recorded against.
 
@@ -2981,7 +2989,7 @@ class MCPRequestHandler:
     async def attributing_source_for_server(
         auth: UserAPIKeyAuth,
         server_id: str,
-        source_grants: list[tuple[UserAPIKeyAuth, set[str]]] | None = None,
+        source_grants: Sequence[tuple[UserAPIKeyAuth, AbstractSet[str]]] | None = None,
         *,
         tool_name: str | None = None,
     ) -> UserAPIKeyAuth | None:
