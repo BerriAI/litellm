@@ -18179,7 +18179,7 @@ async def _count_request_tokens(
         if counted_chat is not None
         else counted_chat_params(
             request.model_dump(
-                include={name for name in COUNTED_CHAT_PARAMS if name not in dropped_params}, exclude_none=True
+                include={name for name in COUNTED_CHAT_PARAMS if name not in dropped_params}, exclude_unset=True
             ),
             {name: value for name, value in deployment_defaults.items() if name not in dropped_params},
             (),

@@ -12149,3 +12149,45 @@ async def test_utils_count_sends_a_json_schema_only_when_drop_params_inference_s
     inference_body: Final = json.loads((chat if chat.called else generation).calls.last.request.content)
     inference_sends_schema: Final = "response_format" in inference_body or "text" in inference_body
     assert ("text" in json.loads(count.calls.last.request.content)) is inference_sends_schema
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("default_source", ["deployment", "router_default"])
+async def test_utils_count_leaves_out_a_default_json_schema_the_request_sets_to_null(
+    monkeypatch: pytest.MonkeyPatch, default_source: str
+) -> None:
+    schema_format: Final = {"response_format": _STRICT_WEATHER_FORMAT}
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "schema-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4.1",
+                    "api_key": "<API_KEY>",
+                    **(schema_format if default_source == "deployment" else {}),
+                },
+            }
+        ],
+        default_litellm_params=schema_format if default_source == "router_default" else None,
+        num_retries=0,
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_config", litellm.proxy.proxy_server.ProxyConfig())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    messages: Final = [{"role": "user", "content": "Weather in Paris?"}]
+
+    with respx.mock:
+        chat: Final = respx.post("https://api.openai.com/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_CHAT_REPLY)
+        )
+        count: Final = respx.post("https://api.openai.com/v1/responses/input_tokens").mock(
+            return_value=httpx.Response(200, json={"input_tokens": 9})
+        )
+        await router.acompletion(model="schema-model", messages=messages, response_format=None)
+        await count_request_tokens(
+            request=TokenCountRequest(model="schema-model", messages=messages, response_format=None),
+            call_endpoint=True,
+        )
+
+    assert "response_format" not in json.loads(chat.calls.last.request.content)
+    assert "text" not in json.loads(count.calls.last.request.content)
