@@ -30,7 +30,8 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger
 from litellm.caching import DualCache
 from litellm.cost.shared.guardrail_cost import proxy_recorded, proxy_recorded_entries
-from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
+from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     attribute_or_none,
@@ -105,6 +106,45 @@ _POST_CALL_CHECKED_TOKEN: Final = secrets.token_hex(16)
 _GUARDRAIL_BLOCK_STATUS_CODES: Final = frozenset({400, 403, 422})
 
 GUARDRAIL_REFUSAL_ERRORS: Final = (GuardrailRaisedException, BlockedPiiEntityError)
+
+APPLY_GUARDRAIL_ONLY_CALL_TYPES: Final[frozenset[str]] = frozenset(
+    call_type.value
+    for call_type in (
+        CallTypes.extraction,
+        CallTypes.aextraction,
+        CallTypes.decisions,
+        CallTypes.adecisions,
+        CallTypes.systemone,
+        CallTypes.asystemone,
+    )
+)
+
+
+def is_apply_guardrail_only_route(route: str | None) -> bool:
+    call_types: Final = get_call_types_for_route(route) if route else None
+    return bool(call_types) and call_types[0] in APPLY_GUARDRAIL_ONLY_CALL_TYPES
+
+
+_STATE_CALL_TYPES: Final[frozenset[str]] = frozenset(
+    call_type.value
+    for call_type in (CallTypes.extraction, CallTypes.aextraction, CallTypes.systemone, CallTypes.asystemone)
+)
+_DECISION_INPUT_CALL_TYPES: Final[frozenset[str]] = frozenset((CallTypes.decisions.value, CallTypes.adecisions.value))
+
+
+def own_hooks_read_request_text(guardrail: "CustomGuardrail", call_type: str | None) -> bool:
+    if call_type in _STATE_CALL_TYPES:
+        return not guardrail.own_hooks_skip_state
+    if call_type in _DECISION_INPUT_CALL_TYPES:
+        return not guardrail.own_hooks_skip_decision_input
+    return True
+
+
+def runs_through_apply_guardrail(guardrail: "CustomGuardrail", call_type: str | None) -> bool:
+    return subclass_overrides_hook(type(guardrail), "apply_guardrail", CustomGuardrail) and (
+        not guardrail.use_native_lifecycle_hooks or not own_hooks_read_request_text(guardrail, call_type)
+    )
+
 
 DEFAULT_ADVISORY_MESSAGE: Final = (
     "The user's latest message was flagged for {reason} by a content safety "
@@ -696,8 +736,16 @@ class CustomGuardrail(CustomLogger):
 
     # If True, every proxy lifecycle event runs this guardrail's own hooks, not apply_guardrail.
     use_native_lifecycle_hooks: ClassVar[bool] = False
+    own_hooks_skip_state: ClassVar[bool] = False
+    own_hooks_skip_decision_input: ClassVar[bool] = False
 
     records_own_guardrail_information: ClassVar[bool] = False
+    adds_itself_to_applied_guardrails: ClassVar[bool] = False
+
+    @classmethod
+    def lists_itself_as_applied(cls) -> bool:
+        return cls.records_own_guardrail_information or cls.adds_itself_to_applied_guardrails
+
     logging_only_scope: LoggingOnlyScope | None
     logging_only_continue_on_input_failure: bool
     team_id: str | None = None

@@ -5956,6 +5956,130 @@ async def test_apply_guardrail_scans_every_given_text_when_not_logging_only():
     ]
 
 
+class _RedactsPhoneNumbers(AsyncHTTPHandler):
+    def __init__(self) -> None:
+        pass
+
+    async def post(
+        self,
+        url: str,
+        json: dict[str, object] | None = None,
+        headers: dict[str, str] | None = None,
+        **kwargs: object,
+    ) -> httpx.Response:
+        payload: Final = cast(dict[str, dict[str, str]], json)
+        text: Final = (payload.get("userPromptData") or payload["modelResponseData"])["text"]
+        redacted: Final = text.replace("555-123-4567", "[REDACTED]")
+        result: Final = (
+            _clean_armor_response()
+            if redacted == text
+            else {
+                "sanitizationResult": {
+                    "filterMatchState": "MATCH_FOUND",
+                    "filterResults": {
+                        "sdp": {
+                            "sdpFilterResult": {
+                                "deidentifyResult": {"matchState": "MATCH_FOUND", "data": {"text": redacted}}
+                            }
+                        }
+                    },
+                }
+            }
+        )
+        return httpx.Response(200, json=result, request=httpx.Request("POST", url))
+
+
+def _phone_redacting_guardrail(
+    mask_request_content: bool,
+    event_hook: GuardrailEventHooks | list[GuardrailEventHooks] = GuardrailEventHooks.pre_call,
+) -> ModelArmorGuardrail:
+    return ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-block",
+        event_hook=event_hook,
+        mask_request_content=mask_request_content,
+        async_handler=_RedactsPhoneNumbers(),
+        access_token_provider=_async_token_provider,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event_hook",
+    (GuardrailEventHooks.pre_call, [GuardrailEventHooks.pre_call, GuardrailEventHooks.pre_mcp_call]),
+)
+async def test_apply_guardrail_masks_a_request_finding_when_request_masking_is_on(
+    event_hook: GuardrailEventHooks | list[GuardrailEventHooks],
+) -> None:
+    guarded: Final = await _phone_redacting_guardrail(mask_request_content=True, event_hook=event_hook).apply_guardrail(
+        inputs={"texts": ["call me at 555-123-4567", "refund order 4411"]},
+        request_data={"metadata": {}},
+        input_type="request",
+    )
+
+    assert guarded.get("texts") == ["call me at [REDACTED]", "refund order 4411"]
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_blocks_a_request_finding_when_request_masking_is_off() -> None:
+    with pytest.raises(HTTPException) as exc_info:
+        await _phone_redacting_guardrail(mask_request_content=False).apply_guardrail(
+            inputs={"texts": ["call me at 555-123-4567", "refund order 4411"]},
+            request_data={"metadata": {}},
+            input_type="request",
+        )
+
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_returns_clean_text_unchanged() -> None:
+    inputs: Final = {"texts": ["refund order 4411"]}
+    guardrail: Final = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-clean",
+        event_hook=GuardrailEventHooks.pre_call,
+        async_handler=_RedactsPhoneNumbers(),
+        access_token_provider=_async_token_provider,
+    )
+
+    assert await guardrail.apply_guardrail(inputs=inputs, request_data={"metadata": {}}, input_type="request") is inputs
+
+
+class _UnavailableArmor(AsyncHTTPHandler):
+    def __init__(self) -> None:
+        pass
+
+    async def post(self, url: str, **kwargs: object) -> httpx.Response:
+        return httpx.Response(503, text="unavailable", request=httpx.Request("POST", url))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_on_error", (True, False))
+async def test_apply_guardrail_honors_fail_on_error_when_model_armor_is_down(fail_on_error: bool) -> None:
+    guardrail: Final = ModelArmorGuardrail(
+        template_id="test-template",
+        project_id="test-project",
+        location="us-central1",
+        guardrail_name="model-armor-down",
+        event_hook=GuardrailEventHooks.pre_call,
+        fail_on_error=fail_on_error,
+        async_handler=_UnavailableArmor(),
+        access_token_provider=_async_token_provider,
+    )
+    inputs: Final = {"texts": ["refund order 4411"]}
+
+    if fail_on_error:
+        with pytest.raises(ModelArmorAPIError):
+            await guardrail.apply_guardrail(inputs=inputs, request_data={"metadata": {}}, input_type="request")
+    else:
+        assert await guardrail.apply_guardrail(inputs=inputs, request_data={"metadata": {}}, input_type="request") is inputs
+
+
 @pytest.mark.asyncio
 async def test_apply_guardrail_raises_on_flagged_when_not_logging_only():
     """The /guardrails/apply_guardrail endpoint calls apply_guardrail directly; a
@@ -6236,7 +6360,9 @@ async def test_apply_guardrail_does_not_mask_request_text():
 
     with pytest.raises(HTTPException) as exc_info:
         await guardrail.apply_guardrail(
-            inputs={"texts": ["ssn 078-05-1120"]}, request_data={"metadata": {}}, input_type="request"
+            inputs={"texts": ["ssn 078-05-1120"]},
+            request_data={"metadata": {}, "mcp_tool_name": "lookup_customer"},
+            input_type="request",
         )
 
     assert exc_info.value.status_code == 400

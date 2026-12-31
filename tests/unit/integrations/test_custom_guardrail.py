@@ -19,6 +19,7 @@ from litellm.integrations.custom_guardrail import (
     request_is_streaming,
     guardrail_request_data_with_streaming,
     log_guardrail_information,
+    runs_through_apply_guardrail,
     without_server_streaming_classification,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -4693,6 +4694,70 @@ def test_default_on_guardrail() -> None:
         )
         is True
     )
+
+
+class _NativeHooksDeclaringNoGaps(_UndecoratedGuardrail):
+    use_native_lifecycle_hooks: ClassVar[bool] = True
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: "LiteLLMLoggingObj | None" = None,
+    ) -> GenericGuardrailAPIInputs:
+        return inputs
+
+
+class _NativeHooksWithApplyGuardrail(_UndecoratedGuardrail):
+    use_native_lifecycle_hooks: ClassVar[bool] = True
+    own_hooks_skip_state: ClassVar[bool] = True
+    own_hooks_skip_decision_input: ClassVar[bool] = True
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: "LiteLLMLoggingObj | None" = None,
+    ) -> GenericGuardrailAPIInputs:
+        return inputs
+
+
+class _NativeHooksReadingDecisionInput(_NativeHooksWithApplyGuardrail):
+    own_hooks_skip_decision_input: ClassVar[bool] = False
+
+
+@pytest.mark.parametrize(
+    ("guardrail_type", "call_type", "expected"),
+    (
+        (_NativeHooksReadingDecisionInput, "adecisions", False),
+        (_NativeHooksReadingDecisionInput, "decisions", False),
+        (_NativeHooksReadingDecisionInput, "asystemone", True),
+        (_NativeHooksReadingDecisionInput, "aextraction", True),
+        (_NativeHooksReadingDecisionInput, "acompletion", False),
+        (_NativeHooksDeclaringNoGaps, "aextraction", False),
+        (_NativeHooksDeclaringNoGaps, "asystemone", False),
+        (_NativeHooksDeclaringNoGaps, "adecisions", False),
+        (_UndecoratedGuardrail, "acompletion", True),
+        (_UndecoratedGuardrail, "aextraction", True),
+        (_NativeHooksWithApplyGuardrail, "acompletion", False),
+        (_NativeHooksWithApplyGuardrail, "aresponses", False),
+        (_NativeHooksWithApplyGuardrail, None, False),
+        (_NativeHooksWithApplyGuardrail, "extraction", True),
+        (_NativeHooksWithApplyGuardrail, "aextraction", True),
+        (_NativeHooksWithApplyGuardrail, "decisions", True),
+        (_NativeHooksWithApplyGuardrail, "adecisions", True),
+        (_NativeHooksWithApplyGuardrail, "systemone", True),
+        (_NativeHooksWithApplyGuardrail, "asystemone", True),
+        (_NativeApplyGuardrail, "aextraction", False),
+        (_InheritedApplyGuardrail, "aextraction", True),
+    ),
+)
+def test_native_hook_guardrails_take_apply_guardrail_only_where_their_hooks_read_no_text(
+    guardrail_type: type[CustomGuardrail], call_type: str | None, expected: bool
+) -> None:
+    assert runs_through_apply_guardrail(guardrail_type(guardrail_name="g"), call_type) is expected
 
 
 def test_merged_guardrail_entries_names_each_guardrail_once_preferring_its_first_entry_with_settings():

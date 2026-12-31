@@ -16,9 +16,11 @@ from pydantic import BaseModel, TypeAdapter
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import LOGS_GUARDRAIL_INFORMATION_MARKER
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     ModifyResponseException,
+    runs_through_apply_guardrail,
 )
 from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
 from litellm.litellm_core_utils.core_helpers import (
@@ -675,9 +677,8 @@ class PipelineExecutor:
         step_status = "success"  # rebind-ok: updated in except block for finally action metrics
         step_exc: BaseException | None = None  # rebind-ok: captured across try/except for finally action metrics
 
-        # Use unified_guardrail path if callback implements apply_guardrail
         target: CustomLogger = callback
-        use_unified: Final = PipelineExecutor.supports_unified_execution(callback)
+        use_unified: Final = runs_through_apply_guardrail(callback, call_type)
         if use_unified and streaming_chunks is None:
             hook_input["guardrail_to_apply"] = callback
             target = UnifiedLLMGuardrails()
@@ -804,7 +805,9 @@ def _allow_result(
     request_data: dict[str, object],  # mutable-ok: same request-payload shape as execute_steps' data
 ) -> PipelineExecutionResult:
     """Build the terminal-allow result, propagating pipeline modifications without the per-step guardrail override."""
-    restored: Final = _restore_request_guardrails(working_data, request_data)
+    restored: Final = _restore_seeded_litellm_metadata_guardrails(
+        _restore_request_guardrails(working_data, request_data), request_data
+    )
     return PipelineExecutionResult(
         terminal_action="allow",
         step_results=list(step_results),
@@ -814,7 +817,7 @@ def _allow_result(
 
 def _restore_request_guardrails(
     working_data: dict[str, object],  # mutable-ok: same request-payload shape as execute_steps' data
-    request_data: dict[str, object],  # mutable-ok: same request-payload shape as execute_steps' data
+    request_data: Mapping[str, object],
 ) -> dict[str, object]:  # mutable-ok: merged back into the request dict, which downstream code mutates
     """
     Restore the request's own metadata["guardrails"] activation list.
@@ -824,17 +827,31 @@ def _restore_request_guardrails(
     independently activated guardrail from later lifecycle stages (post_call, etc.).
     """
     working_metadata: Final = working_data.get("metadata")
-    if not isinstance(working_metadata, dict):
+    if not is_str_keyed_dict(working_metadata):
         return working_data
     request_metadata: Final = request_data.get("metadata")
-    original_guardrails: Final = request_metadata.get("guardrails") if isinstance(request_metadata, dict) else None
+    original_guardrails: Final = request_metadata.get("guardrails") if is_str_keyed_dict(request_metadata) else None
     stripped: Final = {k: v for k, v in working_metadata.items() if k != "guardrails"}
     if original_guardrails is not None:
         restored: Final = {**stripped, "guardrails": original_guardrails}
         return {**working_data, "metadata": restored}
-    if not stripped and not isinstance(request_metadata, dict):
+    if not stripped and not is_str_keyed_dict(request_metadata):
         return {k: v for k, v in working_data.items() if k != "metadata"}
     return {**working_data, "metadata": stripped}
+
+
+def _restore_seeded_litellm_metadata_guardrails(
+    working_data: dict[str, object],  # mutable-ok: same request-payload shape as execute_steps' data
+    request_data: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: merged back into the request dict, which downstream code mutates
+    seeded: Final = working_data.get("litellm_metadata")
+    if "litellm_metadata" in request_data or not is_str_keyed_dict(seeded) or "guardrails" not in seeded:
+        return working_data
+    request_metadata: Final = request_data.get("metadata")
+    original_guardrails: Final = request_metadata.get("guardrails") if is_str_keyed_dict(request_metadata) else None
+    stripped: Final = {k: v for k, v in seeded.items() if k != "guardrails"}
+    restored: Final = stripped if original_guardrails is None else {**stripped, "guardrails": original_guardrails}
+    return {**working_data, "litellm_metadata": restored}
 
 
 _GUARDRAIL_INFORMATION_KEY: Final = "standard_logging_guardrail_information"

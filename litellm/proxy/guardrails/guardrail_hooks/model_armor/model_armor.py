@@ -225,6 +225,9 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
     """
 
     use_native_lifecycle_hooks: ClassVar[bool] = True
+    own_hooks_skip_state: ClassVar[bool] = True
+    own_hooks_skip_decision_input: ClassVar[bool] = True
+    adds_itself_to_applied_guardrails: ClassVar[bool] = True
 
     @classmethod
     def get_supported_event_hooks(cls) -> list[GuardrailEventHooks]:
@@ -335,7 +338,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             return _redact_scanned_content(armor_response)
         return armor_response
 
-    def _raise_if_fail_closed(self, e: ModelArmorAPIError) -> None:
+    def _raise_if_fail_closed(self, e: ModelArmorAPIError | httpx.HTTPError) -> None:
         if self.optional_params.get("fail_on_error", True):
             raise e from None
 
@@ -1524,7 +1527,11 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             GuardrailEventHooks.post_mcp_call
         )
 
-        mask: Final = input_type == "response" and self.mask_response_content and not logging_only
+        mask: Final = (
+            self.mask_response_content
+            if input_type == "response"
+            else self.mask_request_content and "mcp_tool_name" not in request_data
+        ) and not logging_only
 
         async def scanned(text: str, *, rescan: bool = False) -> _ModelArmorResponse:
             scan: Final = await self.make_model_armor_request(content=text, source=source, request_data=request_data)
@@ -1546,6 +1553,11 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 raise
             return inputs
 
+        from litellm.proxy.common_utils.callback_utils import (
+            add_guardrail_to_applied_guardrails_header,
+        )
+
+        add_guardrail_to_applied_guardrails_header(request_data=request_data, guardrail_name=self.guardrail_name)
         flagged: Final = self._should_block_content(armor_response, allow_sanitization=mask)
         partly_scanned: Final = fails_on_a_skipped_filter and self._skipped_a_filter(armor_response)
         end_time: Final = time.time()

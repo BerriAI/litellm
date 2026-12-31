@@ -6,8 +6,9 @@ Covers the three defects from the ticket:
   Spend Logs / the guardrails monitor show activity, with hits ("mask" +
   masked_entity_count) distinguishable from clean requests ("allow").
 - Defining ``apply_guardrail`` must NOT reroute proxied traffic off the
-  native ``async_pre_call_hook`` (per-key opt-out and ``data["prompt"]``
-  handling live only on the native path).
+  native ``async_pre_call_hook`` (``data["prompt"]`` handling lives only on
+  the native path), except on the decision and extraction routes, whose
+  request text the native hook never reads.
 """
 
 import base64
@@ -2170,11 +2171,156 @@ async def test_pre_call_hook_still_redacts_text_completion_prompt():
 
 def test_proxied_traffic_stays_on_native_hooks():
     """Implementing apply_guardrail must not reroute proxied requests onto the
-    unified path: that path skips ``should_run_check`` (per-key opt-out) and
-    never sees ``data["prompt"]``."""
+    unified path: that path never sees ``data["prompt"]``."""
     guardrail = _guardrail()
     assert guardrail.uses_apply_guardrail_interface() is True
     assert guardrail._deployment_hook_target() is guardrail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("permissions", "expected_state", "listed"),
+    (
+        ({}, "my key is [REDACTED]", True),
+        ({"hide_secrets": False}, f"my key is {AWS_KEY}", False),
+    ),
+)
+async def test_proxy_pre_call_hook_redacts_extraction_state_unless_the_key_opted_out(
+    monkeypatch: pytest.MonkeyPatch, permissions: dict[str, bool], expected_state: str, listed: bool
+) -> None:
+    import litellm
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setattr(litellm, "callbacks", [_guardrail()])
+    key: Final = UserAPIKeyAuth(api_key="<API_KEY>", permissions=permissions)
+    data: Final = {
+        "model": "invoice-reader",
+        "state": f"my key is {AWS_KEY}",
+        "fields": {"total": {"type": "number"}},
+        "metadata": {"user_api_key_auth": key},
+    }
+
+    result: Final = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
+        user_api_key_dict=key, data=data, call_type="aextraction"
+    )
+
+    assert result["state"] == expected_state
+    buckets: Final = (result.get("metadata") or {}, result.get("litellm_metadata") or {})
+    applied: Final = [*buckets[0].get("applied_guardrails", []), *buckets[1].get("applied_guardrails", [])]
+    assert ("hide-secrets" in applied) is listed
+
+
+@pytest.mark.asyncio
+async def test_proxy_pre_call_hook_redacts_extraction_state_when_the_request_carries_no_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setattr(litellm, "callbacks", [_guardrail()])
+
+    result: Final = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
+        data={
+            "model": "invoice-reader",
+            "state": f"my key is {AWS_KEY}",
+            "fields": {"total": {"type": "number"}},
+            "metadata": {},
+        },
+        call_type="aextraction",
+    )
+
+    assert result["state"] == "my key is [REDACTED]"
+
+
+@pytest.mark.asyncio
+async def test_proxy_pre_call_hook_redacts_a_systemone_secret_stored_under_a_json_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setattr(litellm, "callbacks", [_guardrail()])
+    key: Final = UserAPIKeyAuth(api_key="<API_KEY>")
+
+    result: Final = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
+        user_api_key_dict=key,
+        data={
+            "model": "judge",
+            "state": {"aws_access_key_id": AWS_KEY, "ticket": "refund order 7"},
+            "questions": {"leak": {"type": "noul", "instructions": "Does the state hold a credential?"}},
+            "metadata": {"user_api_key_auth": key},
+        },
+        call_type="asystemone",
+    )
+
+    assert result["state"] == {"aws_access_key_id": "[REDACTED]", "ticket": "refund order 7"}
+
+
+@pytest.mark.asyncio
+async def test_proxy_pre_call_hook_redacts_a_decision_input_json_password_under_its_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setattr(litellm, "callbacks", [_guardrail()])
+    password: Final = "hunter2-" + "Zq9!xk"
+
+    result: Final = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
+        data={
+            "model": "judge",
+            "input": [
+                {
+                    "role": "user",
+                    "content": [{"type": "input_json", "data": {"db_password": password, "ticket": "refund order 7"}}],
+                }
+            ],
+            "questions": [{"type": "predicate", "instructions": "Does the input hold a password?"}],
+            "metadata": {},
+        },
+        call_type="adecisions",
+    )
+
+    assert result["input"][0]["content"][0]["data"] == {"db_password": "[REDACTED]", "ticket": "refund order 7"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event_hook", "permissions", "expected_input", "listed"),
+    (
+        ("pre_call", {}, "my key is [REDACTED]", ["hide-secrets"]),
+        ("pre_call", {"hide_secrets": False}, f"my key is {AWS_KEY}", None),
+        ("post_call", {}, f"my key is {AWS_KEY}", None),
+    ),
+)
+async def test_proxy_pre_call_hook_lists_a_requested_hide_secrets_on_a_decision_request_only_when_it_ran(
+    monkeypatch: pytest.MonkeyPatch,
+    event_hook: str,
+    permissions: dict[str, bool],
+    expected_input: str,
+    listed: list[str] | None,
+) -> None:
+    import litellm
+    from litellm.proxy.utils import ProxyLogging
+
+    requested: Final = _ENTERPRISE_SecretDetection(guardrail_name="hide-secrets", event_hook=event_hook)
+    monkeypatch.setattr(litellm, "callbacks", [requested])
+    key: Final = UserAPIKeyAuth(api_key="<API_KEY>", permissions=permissions)
+
+    result: Final = await ProxyLogging(user_api_key_cache=DualCache()).pre_call_hook(
+        user_api_key_dict=key,
+        data={
+            "model": "judge",
+            "input": f"my key is {AWS_KEY}",
+            "questions": [{"type": "predicate", "instructions": "Does the input hold a credential?"}],
+            "metadata": {"guardrails": ["hide-secrets"], "user_api_key_auth": key},
+        },
+        call_type="adecisions",
+    )
+
+    assert (result["input"], result["metadata"].get("applied_guardrails")) == (expected_input, listed)
 
 
 @pytest.mark.asyncio

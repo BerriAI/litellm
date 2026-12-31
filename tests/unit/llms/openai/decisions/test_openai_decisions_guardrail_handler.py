@@ -288,6 +288,56 @@ async def test_a_request_with_no_text_or_images_skips_the_guardrail() -> None:
     assert guardrail.seen_texts is None
 
 
+def _applied_guardrails(data: Mapping[str, object]) -> tuple[object, ...]:
+    buckets: Final = (data.get("metadata"), data.get("litellm_metadata"))
+    return tuple(
+        name
+        for bucket in buckets
+        if isinstance(bucket, Mapping)
+        for name in bucket.get("applied_guardrails") or ()  # comprehension-ok: two metadata buckets of name lists
+    )
+
+
+@pytest.mark.parametrize(
+    ("request_body", "listed"),
+    ((_SYSTEMONE_REQUEST, ("recording",)), ({"model": "decider", "state": "", "questions": {}}, ())),
+)
+@pytest.mark.asyncio
+async def test_a_decision_route_lists_the_guardrail_only_when_it_scanned_the_request(
+    request_body: Mapping[str, object], listed: tuple[str, ...]
+) -> None:
+    data: Final = {**copy.deepcopy(request_body), "guardrail_to_apply": _RecordingGuardrail()}
+
+    await UnifiedLLMGuardrails().async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(request_route="/v1/systemone"),
+        cache=DualCache(),
+        data=data,
+        call_type="asystemone",
+    )
+
+    assert _applied_guardrails(data) == listed
+
+
+@pytest.mark.asyncio
+async def test_a_decision_response_does_not_list_a_post_call_guardrail() -> None:
+    response: Final = DecisionsResponse.model_validate(
+        {"answers": {"topic": {"type": "choice", "choice": "billing", "probabilities": {"billing": 0.9}}}}
+    )
+    data: Final[dict[str, object]] = {
+        **copy.deepcopy(_SYSTEMONE_REQUEST),
+        "metadata": {},
+        "guardrail_to_apply": _RecordingGuardrail(),
+    }
+
+    assert (
+        await UnifiedLLMGuardrails().async_post_call_success_hook(
+            data=data, user_api_key_dict=UserAPIKeyAuth(request_route="/v1/systemone"), response=response
+        )
+        is response
+    )
+    assert _applied_guardrails(data) == ()
+
+
 @pytest.mark.asyncio
 async def test_a_decision_response_is_returned_unscanned() -> None:
     guardrail: Final = _RecordingGuardrail(blocked="billing")

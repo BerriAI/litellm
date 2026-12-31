@@ -1,7 +1,7 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, ClassVar, Final
 
 from fastapi import HTTPException
 
@@ -14,6 +14,7 @@ from litellm.decisions.google_format import (
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
+from litellm.proxy.common_utils.callback_utils import add_guardrail_to_applied_guardrails_header
 from litellm.proxy.mcp_server.utils import (
     JSONLeafPath,
     json_string_leaves,
@@ -218,6 +219,9 @@ def _image_urls(data: Mapping[str, object]) -> tuple[str, ...]:
 
 
 class DecisionsHandler(BaseTranslation):
+    scans_responses: ClassVar[bool] = False
+    lists_guardrail_when_called: ClassVar[bool] = True
+
     def get_structured_messages(
         self,
         data: dict[str, object],  # mutable-ok: BaseTranslation hands over the proxy's request dict
@@ -268,6 +272,10 @@ class DecisionsHandler(BaseTranslation):
             input_type="request",
             logging_obj=litellm_logging_obj,
         )
+        if not guardrail_to_apply.lists_itself_as_applied():
+            add_guardrail_to_applied_guardrails_header(
+                request_data=data, guardrail_name=guardrail_to_apply.guardrail_name
+            )
         returned_images: Final = guardrailed.get("images")
         if returned_images is not None and tuple(returned_images) != images:
             raise _blocked("the configured guardrail rewrote an image, which a decision request cannot carry back")

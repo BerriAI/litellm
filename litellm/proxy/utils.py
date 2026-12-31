@@ -193,11 +193,14 @@ from litellm.exceptions import (
     UnresolvablePreviousResponseError,
 )
 from litellm.integrations.custom_guardrail import (
+    APPLY_GUARDRAIL_ONLY_CALL_TYPES,
     MCP_SERVER_GUARDRAILS_KEY,
     CustomGuardrail,
     ModifyResponseException,
     is_guardrail_intervention,
     merged_guardrail_entries,
+    own_hooks_read_request_text,
+    runs_through_apply_guardrail,
 )
 from litellm.integrations.custom_logger import (
     LITELLM_PACKAGES,
@@ -498,6 +501,8 @@ _VIEW_SETUP_GATE_TABLE: Final = '"LiteLLM_SpendLogs"'
 _VIEW_SETUP_GATE_PROBE_ROWS: Final = TypeAdapter(tuple[Mapping[str, bool], ...])
 _DELEGATED_ATTRIBUTE: Final = TypeAdapter(object)
 _DECODED_JSON: Final = TypeAdapter(object)
+_REQUESTED_GUARDRAILS: Final = TypeAdapter(tuple[object, ...])
+_REQUEST_SCAN_HOOKS: Final = (GuardrailEventHooks.pre_call, GuardrailEventHooks.during_call)
 
 _KeyRow: TypeAlias = "LiteLLM_VerificationToken | prisma_models.LiteLLM_VerificationToken"
 _ViewSetupOutcome: TypeAlias = Literal["ready", "timed_out"]
@@ -997,6 +1002,10 @@ def _request_steps_that_have_not_run(data: Mapping[str, object]) -> frozenset[st
     return frozenset(name for name in pre_call if _runs_only_in_pipelines(name, data, pre_call, frozenset()))
 
 
+def _request_steps_left_out_of_the_header(data: Mapping[str, object], skip_guardrails: bool) -> frozenset[str]:
+    return frozenset() if skip_guardrails else _request_steps_that_have_not_run(data)
+
+
 def _steps_that_ran(result: PipelineExecutionResult) -> frozenset[str]:
     return frozenset(step.guardrail_name for step in result.step_results if step.outcome != "skip")
 
@@ -1097,6 +1106,65 @@ def _partition_post_call_callbacks() -> tuple[tuple[CustomGuardrail, ...], tuple
         tuple(callback for callback in present if not isinstance(callback, CustomGuardrail)),
     )
     return (guardrails, others)
+
+
+def _scans_requests(
+    guardrail: CustomGuardrail,
+    data: dict[str, object],  # mutable-ok: the proxy's request dict
+) -> bool:
+    return any(guardrail.should_run_guardrail(data=data, event_type=hook) is True for hook in _REQUEST_SCAN_HOOKS)
+
+
+def _warn_on_guardrails_that_cannot_scan(
+    data: dict[str, object],  # mutable-ok: the proxy's request dict
+    call_type: str,
+) -> None:
+    unscannable: Final = tuple(
+        callback.guardrail_name
+        for callback in ProxyLogging.callback_capabilities().resolved_callbacks
+        if isinstance(callback, CustomGuardrail)
+        and callback.guardrail_name is not None
+        and not subclass_overrides_hook(type(callback), "apply_guardrail", CustomGuardrail)
+        and _scans_requests(callback, data)
+    )
+    if unscannable:
+        verbose_proxy_logger.warning(
+            "Guardrails %s do not implement apply_guardrail, so on %s requests they scan only the fields their own hook reads",
+            ", ".join(unscannable),
+            call_type,
+        )
+
+
+def _listed_from_the_request(
+    guardrail: CustomGuardrail,
+    call_type: str,
+    data: dict[str, object],  # mutable-ok: the proxy's request dict
+) -> bool:
+    if runs_through_apply_guardrail(guardrail, call_type):
+        return guardrail.records_own_guardrail_information or (
+            (not guardrail.use_native_during_call_hook or not _ships_with_litellm(type(guardrail)))
+            and guardrail.should_run_guardrail(data=data, event_type=GuardrailEventHooks.during_call) is True
+        )
+    return not _ships_with_litellm(type(guardrail)) or (
+        guardrail.use_native_lifecycle_hooks
+        and own_hooks_read_request_text(guardrail, call_type)
+        and _scans_requests(guardrail, data)
+    )
+
+
+def _requested_guardrails_listed_from_the_request(
+    requested: frozenset[str],
+    call_type: str,
+    data: dict[str, object],  # mutable-ok: the proxy's request dict
+) -> tuple[str, ...]:
+    return tuple(
+        callback.guardrail_name
+        for callback in ProxyLogging.callback_capabilities().resolved_callbacks
+        if isinstance(callback, CustomGuardrail)
+        and callback.guardrail_name is not None
+        and callback.guardrail_name in requested
+        and _listed_from_the_request(callback, call_type, data)
+    )
 
 
 def _merge_pipeline_metadata_bucket(data: dict[str, object], bucket_key: str, modified_bucket_value: object) -> None:
@@ -2709,9 +2777,7 @@ class LateStreamChunkHookWatch:
 
 
 def routes_through_apply_guardrail(callback: CustomGuardrail) -> bool:
-    return subclass_overrides_hook(type(callback), "apply_guardrail", CustomGuardrail) and not getattr(
-        callback, "use_native_lifecycle_hooks", False
-    )
+    return runs_through_apply_guardrail(callback, None)
 
 
 def scans_mcp_tool_results(callback: CustomGuardrail) -> bool:
@@ -3722,9 +3788,7 @@ class ProxyLogging:
         Returns:
             Result from the guardrail execution
         """
-        # Use unified_guardrail if callback has apply_guardrail method
-        has_apply_guardrail: Final = routes_through_apply_guardrail(callback)
-        use_unified: Final = has_apply_guardrail and not (
+        use_unified: Final = runs_through_apply_guardrail(callback, call_type) and not (
             hook_type == "during_call" and getattr(callback, "use_native_during_call_hook", False)
         )
         if use_unified:
@@ -4071,7 +4135,9 @@ class ProxyLogging:
             data.pop("prompt_version", None)
             data.pop("prompt_environment", None)
 
-    def _process_guardrail_metadata(self, data: dict, *, skip_guardrails: bool = False) -> None:
+    def _process_guardrail_metadata(
+        self, data: dict, call_type: CallTypesLiteral, *, skip_guardrails: bool = False
+    ) -> None:
         """
         Process guardrails from metadata and add to applied_guardrails, leaving out the pre_call
         policy pipeline steps that have not run. With ``skip_guardrails`` the pipelines run on
@@ -4090,6 +4156,24 @@ class ProxyLogging:
         elif isinstance(metadata_litellm, dict) and "guardrails" in metadata_litellm:
             guardrails_in_metadata = metadata_litellm.get("guardrails", [])
 
+        request: Final = cast("dict[str, object]", data)  # cast-ok: request bodies are str-keyed
+        if call_type in APPLY_GUARDRAIL_ONLY_CALL_TYPES:
+            _warn_on_guardrails_that_cannot_scan(request, call_type)
+            requested: Final = frozenset(
+                name
+                for name in (
+                    _REQUESTED_GUARDRAILS.validate_python(guardrails_in_metadata)
+                    if isinstance(guardrails_in_metadata, list)
+                    else ()
+                )
+                if isinstance(name, str)
+            )
+            for guardrail_name in _requested_guardrails_listed_from_the_request(
+                requested - _request_steps_left_out_of_the_header(request, skip_guardrails), call_type, request
+            ):
+                add_guardrail_to_applied_guardrails_header(request_data=request, guardrail_name=guardrail_name)
+            return
+
         if guardrails_in_metadata and isinstance(guardrails_in_metadata, list):
             applied_guardrails = []
             if isinstance(metadata_standard, dict) and "applied_guardrails" in metadata_standard:
@@ -4100,11 +4184,7 @@ class ProxyLogging:
             if not isinstance(applied_guardrails, list):
                 applied_guardrails = []
 
-            not_run: Final = (
-                frozenset[str]()
-                if skip_guardrails
-                else _request_steps_that_have_not_run(cast(dict[str, object], data))  # cast-ok: request payload
-            )
+            not_run: Final = _request_steps_left_out_of_the_header(request, skip_guardrails)
             for guardrail_name in guardrails_in_metadata:
                 if (
                     isinstance(guardrail_name, str)
@@ -4475,7 +4555,7 @@ class ProxyLogging:
                 and not caps.has_v2
             ):
                 if run.latest is not None:
-                    self._process_guardrail_metadata(run.latest, skip_guardrails=run.skip_guardrails)
+                    self._process_guardrail_metadata(run.latest, run.call_type, skip_guardrails=run.skip_guardrails)
                 return run.latest
 
             subscribers: Final = hook_subscribers(
@@ -4505,16 +4585,16 @@ class ProxyLogging:
             run.raise_parallel_flow_change()
 
             if run.latest is not None:
-                self._process_guardrail_metadata(run.latest, skip_guardrails=run.skip_guardrails)
+                self._process_guardrail_metadata(run.latest, run.call_type, skip_guardrails=run.skip_guardrails)
             return run.latest
         except SensitiveDataRouteException as e:
             rerouted: Final = await self._handle_sensitive_data_route_exception(e, run.latest, run.user_api_key_dict)
             if rerouted is not None:
-                self._process_guardrail_metadata(rerouted, skip_guardrails=run.skip_guardrails)
+                self._process_guardrail_metadata(rerouted, run.call_type, skip_guardrails=run.skip_guardrails)
             return rerouted
         except Exception:
             if run.latest is not None:
-                self._process_guardrail_metadata(run.latest, skip_guardrails=run.skip_guardrails)
+                self._process_guardrail_metadata(run.latest, run.call_type, skip_guardrails=run.skip_guardrails)
             raise
 
     def _pre_call_start(self, run: _PreCallRun, callback: object, request: object) -> Awaitable[Patch | None] | None:
@@ -5134,14 +5214,14 @@ class ProxyLogging:
     _callback_capabilities = callback_capabilities
 
     @staticmethod
-    def _stream_call_type(user_api_key_dict: UserAPIKeyAuth) -> CallTypes | None:
+    def _route_call_type(user_api_key_dict: UserAPIKeyAuth) -> CallTypes | None:
         route: Final = user_api_key_dict.request_route
         call_types: Final = get_call_types_for_route(route) if route else None
         return call_types[0] if call_types else None
 
     @staticmethod
     def _stream_requires_guardrail_translation(user_api_key_dict: UserAPIKeyAuth) -> bool:
-        return ProxyLogging._stream_call_type(user_api_key_dict) in NON_OPENAI_STREAM_GUARDRAIL_TRANSLATION_CALL_TYPES
+        return ProxyLogging._route_call_type(user_api_key_dict) in NON_OPENAI_STREAM_GUARDRAIL_TRANSLATION_CALL_TYPES
 
     @staticmethod
     def has_post_call_response_headers_callbacks() -> bool:
@@ -5256,7 +5336,7 @@ class ProxyLogging:
     ) -> None:
         action_hook_type: Final = "during_mcp_call" if call_type == CallTypes.call_mcp_tool.value else "during_call"
         if (
-            routes_through_apply_guardrail(callback)
+            runs_through_apply_guardrail(callback, call_type)
             and user_api_key_dict is not None
             and not callback.use_native_during_call_hook
         ):
@@ -6103,7 +6183,7 @@ class ProxyLogging:
         self, guardrails: "_PostCallGuardrails", callback: CustomGuardrail, response: LLMResponseTypes
     ) -> LLMResponseTypes | None:
         data: Final = guardrails.data
-        if routes_through_apply_guardrail(callback):
+        if runs_through_apply_guardrail(callback, ProxyLogging._route_call_type(guardrails.user_api_key_dict)):
             data["guardrail_to_apply"] = callback
             return await self._run_guardrail_with_metrics(  # pyright: ignore[reportReturnType]  # unified hook is untyped
                 callback,
@@ -6502,7 +6582,7 @@ class ProxyLogging:
         # Merge model-level guardrails before checking which guardrails to run
         request_data = check_and_merge_model_level_guardrails(data=request_data, llm_router=llm_router)
 
-        stream_call_type: Final = ProxyLogging._stream_call_type(user_api_key_dict)
+        stream_call_type: Final = ProxyLogging._route_call_type(user_api_key_dict)
         stream_needs_translation: Final = stream_call_type in NON_OPENAI_STREAM_GUARDRAIL_TRANSLATION_CALL_TYPES
 
         pipeline_gated_names: Final = _pipeline_step_guardrail_names(post_call_pipelines)

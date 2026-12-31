@@ -6,7 +6,8 @@ from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms import get_guardrail_translation_mapping
 from litellm.llms.cloudflare.extraction.guardrail_translation.handler import ExtractionHandler
-from litellm.types.extraction import ExtractionResponse
+from litellm.proxy.common_utils.callback_utils import add_guardrail_to_applied_guardrails_header
+from litellm.types.extraction import EXTRACTION_STATE_REWRITTEN_METADATA_KEY, ExtractionResponse
 from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs
 
 
@@ -80,6 +81,26 @@ async def test_request_state_and_field_instructions_are_guardrailed_on_a_copy() 
         },
     }
     assert data["state"] == "Invoice from Acme Tools, contact jane@acme.example"
+
+
+@pytest.mark.asyncio
+async def test_a_rewritten_state_is_marked_only_on_the_copy_while_guardrail_names_reach_the_request() -> None:
+    data: Final[dict[str, object]] = {
+        "model": "invoice-reader",
+        "state": "paid with card 4111",
+        "fields": {"total": {"type": "number"}},
+        "metadata": {},
+    }
+
+    result: Final = await ExtractionHandler().process_input_messages(data, _MaskingGuardrail("4111", "[MASKED]"))
+    add_guardrail_to_applied_guardrails_header(request_data=dict(result), guardrail_name="blocker")
+
+    assert result["state"] == "paid with card [MASKED]"
+    assert result["metadata"][EXTRACTION_STATE_REWRITTEN_METADATA_KEY] is True
+    assert (data["metadata"]["applied_guardrails"], EXTRACTION_STATE_REWRITTEN_METADATA_KEY in data["metadata"]) == (
+        ["blocker"],
+        False,
+    )
 
 
 @pytest.mark.asyncio

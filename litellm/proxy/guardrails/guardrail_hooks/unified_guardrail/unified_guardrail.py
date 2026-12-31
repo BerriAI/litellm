@@ -24,6 +24,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.cost.shared.response_usage import infer_call_type
 from litellm.integrations.custom_guardrail import (
+    APPLY_GUARDRAIL_ONLY_CALL_TYPES,
     CustomGuardrail,
     clear_masked_entity_counts,
     guardrail_log_entries,
@@ -456,16 +457,26 @@ def _a2a_jsonrpc_error_data(detail: Mapping[str, object] | None, message: str) -
     return {**top_level, "error": nested_fields} if nested_fields else top_level
 
 
-def _ensure_litellm_metadata(data: dict[str, object], user_api_key_dict: UserAPIKeyAuth) -> None:
-    """Populate data['litellm_metadata'] from user_api_key_dict if absent."""
-    if "litellm_metadata" not in data:
-        from litellm.llms.base_llm.guardrail_translation.base_translation import (
-            BaseTranslation,
-        )
+def _ensure_litellm_metadata(
+    data: dict[str, object], user_api_key_dict: UserAPIKeyAuth, call_type: str | None = None
+) -> None:
+    """Populate data['litellm_metadata'] from user_api_key_dict if absent.
 
-        user_metadata: Final = BaseTranslation.transform_user_api_key_dict_to_metadata(user_api_key_dict)
-        if user_metadata:
-            data["litellm_metadata"] = user_metadata
+    Readers pick ``litellm_metadata`` once it exists, so on routes whose bucket is ``metadata`` it starts as a copy.
+    """
+    if "litellm_metadata" in data:
+        return
+    from litellm.llms.base_llm.guardrail_translation.base_translation import (
+        BaseTranslation,
+    )
+
+    user_metadata: Final = BaseTranslation.transform_user_api_key_dict_to_metadata(user_api_key_dict)
+    route_metadata: Final = (
+        as_str_mapping(data.get("metadata")) if call_type in APPLY_GUARDRAIL_ONLY_CALL_TYPES else None
+    )
+    seeded: Final = {**route_metadata, **user_metadata} if route_metadata is not None else user_metadata
+    if seeded:
+        data["litellm_metadata"] = seeded
 
 
 class UnifiedLLMGuardrails(CustomLogger):
@@ -525,9 +536,10 @@ class UnifiedLLMGuardrails(CustomLogger):
         except ValueError:
             return data  # handle unmapped call types
 
-        endpoint_translation: Final = _as_endpoint_translation(mappings[CallTypes(call_type)]())
+        translation: Final = mappings[CallTypes(call_type)]()
+        endpoint_translation: Final = _as_endpoint_translation(translation)
 
-        _ensure_litellm_metadata(data, user_api_key_dict)
+        _ensure_litellm_metadata(data, user_api_key_dict, call_type)
 
         await _scan_request_attachments(guardrail_to_apply, data, call_type)  # pyright: ignore[reportUnknownArgumentType]  # hook data is an untyped dict
 
@@ -541,7 +553,7 @@ class UnifiedLLMGuardrails(CustomLogger):
             litellm_logging_obj=data.get("litellm_logging_obj"),
         )
 
-        if not guardrail_to_apply.records_own_guardrail_information:
+        if not (guardrail_to_apply.lists_itself_as_applied() or translation.lists_guardrail_when_called):
             add_guardrail_to_applied_guardrails_header(
                 request_data=data, guardrail_name=guardrail_to_apply.guardrail_name
             )
@@ -670,7 +682,7 @@ class UnifiedLLMGuardrails(CustomLogger):
 
         endpoint_translation: Final = _as_endpoint_translation(mappings[CallTypes(call_type)]())
 
-        _ensure_litellm_metadata(data, user_api_key_dict)
+        _ensure_litellm_metadata(data, user_api_key_dict, call_type)
 
         return await endpoint_translation.process_input_messages(
             data=data,
@@ -751,7 +763,11 @@ class UnifiedLLMGuardrails(CustomLogger):
             )
             return response
 
-        endpoint_translation: Final = _as_endpoint_translation(mappings[CallTypes(call_type)]())
+        translation: Final = mappings[CallTypes(call_type)]()
+        if not translation.scans_responses:
+            return response
+
+        endpoint_translation: Final = _as_endpoint_translation(translation)
 
         try:
             response = await endpoint_translation.process_output_response(
@@ -769,7 +785,7 @@ class UnifiedLLMGuardrails(CustomLogger):
             if e.original_response is None:
                 e.original_response = response
             raise
-        if not guardrail_to_apply.records_own_guardrail_information:
+        if not guardrail_to_apply.lists_itself_as_applied():
             add_guardrail_to_applied_guardrails_header(
                 request_data=data, guardrail_name=guardrail_to_apply.guardrail_name
             )
