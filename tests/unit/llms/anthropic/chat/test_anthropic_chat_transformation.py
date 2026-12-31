@@ -4031,6 +4031,28 @@ def test_the_fit_setting_fits_the_client_thinking_budget_on_chat_completions(
     assert "fit_thinking_budget_to_max_tokens" not in body
 
 
+@pytest.mark.parametrize(
+    ("max_tokens", "budget_tokens", "expected_thinking"),
+    [
+        pytest.param(4000, 512, {"type": "enabled", "budget_tokens": 1024}, id="raised"),
+        pytest.param(1500, 512, {"type": "enabled", "budget_tokens": 1024}, id="raised-under-a-small-max-tokens"),
+        pytest.param(1025, 1023, {"type": "enabled", "budget_tokens": 1024}, id="raised-just-below-max-tokens"),
+        pytest.param(1000, 512, None, id="dropped-with-no-room"),
+    ],
+)
+def test_the_fit_setting_raises_a_budget_below_the_minimum_on_chat_completions(
+    max_tokens: int, budget_tokens: int, expected_thinking: dict[str, object] | None
+) -> None:
+    body: Final = _chat_body(
+        AnthropicConfig(),
+        "claude-sonnet-4-6",
+        {"thinking": {"type": "enabled", "budget_tokens": budget_tokens}, "max_tokens": max_tokens},
+        {"fit_thinking_budget_to_max_tokens": True},
+    )
+
+    assert body.get("thinking") == expected_thinking
+
+
 def test_the_fit_setting_removes_the_clear_thinking_edit_with_the_dropped_thinking() -> None:
     body: Final = _chat_body(
         AnthropicConfig(),
@@ -4065,20 +4087,20 @@ def test_the_fit_setting_reads_the_default_max_tokens_the_deployment_fills_in() 
 
 
 @pytest.mark.parametrize("litellm_params", [{}, {"fit_thinking_budget_to_max_tokens": False}])
-@pytest.mark.parametrize("max_tokens", [1500, 1000])
+@pytest.mark.parametrize(("max_tokens", "budget_tokens"), [(1500, 8000), (1000, 8000), (4000, 512)])
 def test_without_the_fit_setting_chat_completions_forward_the_client_thinking_budget(
-    monkeypatch: pytest.MonkeyPatch, litellm_params: dict[str, object], max_tokens: int
+    monkeypatch: pytest.MonkeyPatch, litellm_params: dict[str, object], max_tokens: int, budget_tokens: int
 ) -> None:
     monkeypatch.setattr(litellm, "modify_params", True)
 
     body: Final = _chat_body(
         AnthropicConfig(),
         "claude-sonnet-4-6",
-        {"thinking": {"type": "enabled", "budget_tokens": 8000}, "max_tokens": max_tokens},
+        {"thinking": {"type": "enabled", "budget_tokens": budget_tokens}, "max_tokens": max_tokens},
         litellm_params,
     )
 
-    assert body["thinking"] == {"type": "enabled", "budget_tokens": 8000}
+    assert body["thinking"] == {"type": "enabled", "budget_tokens": budget_tokens}
 
 
 @pytest.mark.parametrize(

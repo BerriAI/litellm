@@ -812,18 +812,18 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         from litellm.llms.anthropic.chat.transformation import (
             AnthropicConfig,
             ClientThinkingDropped,
+            ClientThinkingFitted,
             ClientThinkingKept,
-            ClientThinkingLowered,
         )
 
         fit: Final = AnthropicConfig.fit_client_thinking_to_max_tokens(
             optional_params.get("thinking"), max_tokens, model
         )
         if self._report_reasoning_drops:
-            fit.warn()
+            fit.log()
         match fit:
-            case ClientThinkingLowered(thinking=lowered):
-                optional_params["thinking"] = dict(lowered)  # rebind-ok: edits the request params in place
+            case ClientThinkingFitted(thinking=fitted):
+                optional_params["thinking"] = dict(fitted)  # rebind-ok: edits the request params in place
             case ClientThinkingDropped(max_tokens=limit):
                 self._drop_thinking(optional_params, model, self._resolved_provider, limit)
             case ClientThinkingKept():

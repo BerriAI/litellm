@@ -632,6 +632,30 @@ def _transform_with_fit(
         ),
         pytest.param(
             "claude-sonnet-4-5",
+            {"max_tokens": 4000, "thinking": {"type": "enabled", "budget_tokens": 512, "display": "summarized"}},
+            {"max_tokens": 4000, "thinking": {"type": "enabled", "budget_tokens": 1024, "display": "summarized"}},
+            id="budget-below-the-minimum-is-raised",
+        ),
+        pytest.param(
+            "claude-sonnet-4-5",
+            {"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 512}},
+            {"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 1024}},
+            id="budget-below-the-minimum-is-raised-under-a-small-max-tokens",
+        ),
+        pytest.param(
+            "claude-sonnet-4-5",
+            {"max_tokens": 1025, "thinking": {"type": "enabled", "budget_tokens": 1023}},
+            {"max_tokens": 1025, "thinking": {"type": "enabled", "budget_tokens": 1024}},
+            id="budget-just-below-the-minimum-is-raised-below-max-tokens",
+        ),
+        pytest.param(
+            "claude-sonnet-4-5",
+            {"max_tokens": 1000, "thinking": {"type": "enabled", "budget_tokens": 512}},
+            {"max_tokens": 1000},
+            id="budget-below-the-minimum-is-dropped-with-no-room",
+        ),
+        pytest.param(
+            "claude-sonnet-4-5",
             {"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": "8000"}},
             {"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": "8000"}},
             id="non-integer-budget-is-kept",
@@ -654,22 +678,23 @@ def test_the_fit_setting_fits_the_client_thinking_budget_under_max_tokens(
 
 
 @pytest.mark.parametrize("fit_thinking_budget_to_max_tokens", [None, False])
-@pytest.mark.parametrize("max_tokens", [1500, 1000])
+@pytest.mark.parametrize(("max_tokens", "budget_tokens"), [(1500, 8000), (1000, 8000), (4000, 512)])
 def test_without_the_fit_setting_the_client_thinking_budget_is_forwarded_even_under_modify_params(
     local_model_cost_map: None,
     monkeypatch: pytest.MonkeyPatch,
     fit_thinking_budget_to_max_tokens: bool | None,
     max_tokens: int,
+    budget_tokens: int,
 ) -> None:
     monkeypatch.setattr(litellm, "modify_params", True)
 
     result: Final = _transform_with_fit(
         fit_thinking_budget_to_max_tokens,
         "claude-sonnet-4-5",
-        {"max_tokens": max_tokens, "thinking": {"type": "enabled", "budget_tokens": 8000}},
+        {"max_tokens": max_tokens, "thinking": {"type": "enabled", "budget_tokens": budget_tokens}},
     )
 
-    assert result["thinking"] == {"type": "enabled", "budget_tokens": 8000}
+    assert result["thinking"] == {"type": "enabled", "budget_tokens": budget_tokens}
 
 
 @pytest.mark.parametrize(
@@ -704,34 +729,47 @@ def test_the_fit_setting_is_honored_on_any_messages_provider(
 
 
 @pytest.mark.parametrize(
-    ("max_tokens", "expected_warning"),
+    ("max_tokens", "budget_tokens", "expected_message"),
     [
         pytest.param(
             1500,
-            "Lowering thinking.budget_tokens from 8000 to 1499 for model=claude-sonnet-4-6 "
-            "(fit_thinking_budget_to_max_tokens=True): the deployment requires budget_tokens below max_tokens=1500.",
+            8000,
+            "Fitting thinking.budget_tokens from 8000 to 1499 for model=claude-sonnet-4-6 "
+            "(fit_thinking_budget_to_max_tokens=True): the upstream requires 1024 <= budget_tokens < max_tokens=1500.",
             id="lowered",
         ),
         pytest.param(
+            4000,
+            512,
+            "Fitting thinking.budget_tokens from 512 to 1024 for model=claude-sonnet-4-6 "
+            "(fit_thinking_budget_to_max_tokens=True): the upstream requires 1024 <= budget_tokens < max_tokens=4000.",
+            id="raised",
+        ),
+        pytest.param(
             1000,
+            8000,
             "Dropping `thinking` for model=claude-sonnet-4-6 (fit_thinking_budget_to_max_tokens=True): max_tokens=1000 "
             "leaves no room for the minimum thinking budget of 1024.",
             id="dropped",
         ),
     ],
 )
-def test_the_fit_setting_names_itself_in_one_warning(
-    local_model_cost_map: None, caplog: pytest.LogCaptureFixture, max_tokens: int, expected_warning: str
+def test_the_fit_setting_names_itself_in_one_info_message(
+    local_model_cost_map: None,
+    caplog: pytest.LogCaptureFixture,
+    max_tokens: int,
+    budget_tokens: int,
+    expected_message: str,
 ) -> None:
-    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+    with caplog.at_level(logging.INFO, logger="LiteLLM"):
         _transform_with_fit(
             True,
             "claude-sonnet-4-6",
-            {"max_tokens": max_tokens, "thinking": {"type": "enabled", "budget_tokens": 8000}},
+            {"max_tokens": max_tokens, "thinking": {"type": "enabled", "budget_tokens": budget_tokens}},
         )
 
     assert tuple(
-        record.getMessage()
+        (record.levelno, record.getMessage())
         for record in caplog.records
         if "fit_thinking_budget_to_max_tokens" in record.getMessage()
-    ) == (expected_warning,)
+    ) == ((logging.INFO, expected_message),)

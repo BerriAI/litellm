@@ -929,12 +929,12 @@ DROP_UNSUPPORTED_ADAPTIVE_THINKING_WARNING: Final = (
     "Dropping adaptive `thinking` for model=%s: max_tokens is too small to fit the minimum thinking budget."
 )
 
-LOWER_CLIENT_THINKING_BUDGET_WARNING: Final = (
-    "Lowering thinking.budget_tokens from %s to %s for model=%s (fit_thinking_budget_to_max_tokens=True): "
-    "the deployment requires budget_tokens below max_tokens=%s."
+FIT_CLIENT_THINKING_BUDGET_MESSAGE: Final = (
+    "Fitting thinking.budget_tokens from %s to %s for model=%s (fit_thinking_budget_to_max_tokens=True): "
+    "the upstream requires %s <= budget_tokens < max_tokens=%s."
 )
 
-DROP_UNFITTING_CLIENT_THINKING_WARNING: Final = (
+DROP_UNFITTING_CLIENT_THINKING_MESSAGE: Final = (
     "Dropping `thinking` for model=%s (fit_thinking_budget_to_max_tokens=True): max_tokens=%s leaves no room for "
     "the minimum thinking budget of %s."
 )
@@ -942,23 +942,24 @@ DROP_UNFITTING_CLIENT_THINKING_WARNING: Final = (
 
 @dataclass(frozen=True, slots=True)
 class ClientThinkingKept:
-    def warn(self) -> None:
+    def log(self) -> None:
         return None
 
 
 @dataclass(frozen=True, slots=True)
-class ClientThinkingLowered:
+class ClientThinkingFitted:
     thinking: Mapping[str, object]
     requested_budget: int
     model: str
     max_tokens: int
 
-    def warn(self) -> None:
-        litellm.verbose_logger.warning(
-            LOWER_CLIENT_THINKING_BUDGET_WARNING,
+    def log(self) -> None:
+        litellm.verbose_logger.info(
+            FIT_CLIENT_THINKING_BUDGET_MESSAGE,
             self.requested_budget,
             self.thinking.get("budget_tokens"),
             self.model,
+            ANTHROPIC_MIN_THINKING_BUDGET_TOKENS,
             self.max_tokens,
         )
 
@@ -968,13 +969,13 @@ class ClientThinkingDropped:
     model: str
     max_tokens: int
 
-    def warn(self) -> None:
-        litellm.verbose_logger.warning(
-            DROP_UNFITTING_CLIENT_THINKING_WARNING, self.model, self.max_tokens, ANTHROPIC_MIN_THINKING_BUDGET_TOKENS
+    def log(self) -> None:
+        litellm.verbose_logger.info(
+            DROP_UNFITTING_CLIENT_THINKING_MESSAGE, self.model, self.max_tokens, ANTHROPIC_MIN_THINKING_BUDGET_TOKENS
         )
 
 
-ClientThinkingFit: TypeAlias = ClientThinkingKept | ClientThinkingLowered | ClientThinkingDropped
+ClientThinkingFit: TypeAlias = ClientThinkingKept | ClientThinkingFitted | ClientThinkingDropped
 
 
 def _token_count(value: object) -> int | None:
@@ -2360,12 +2361,14 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         limit: Final = _token_count(max_tokens)
         if budget is None or limit is None:
             return ClientThinkingKept()
-        fitted: Final = AnthropicConfig.cap_thinking_budget_to_max_tokens(requested, limit)
+        fitted: Final = AnthropicConfig.cap_thinking_budget_to_max_tokens(
+            {**requested, "budget_tokens": max(budget, ANTHROPIC_MIN_THINKING_BUDGET_TOKENS)}, limit
+        )
         if fitted is None:
             return ClientThinkingDropped(model=model, max_tokens=limit)
         if fitted.get("budget_tokens") == budget:
             return ClientThinkingKept()
-        return ClientThinkingLowered(thinking=fitted, requested_budget=budget, model=model, max_tokens=limit)
+        return ClientThinkingFitted(thinking=fitted, requested_budget=budget, model=model, max_tokens=limit)
 
     @staticmethod
     def fit_client_thinking_param_to_max_tokens(
@@ -2377,10 +2380,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         fit: Final = AnthropicConfig.fit_client_thinking_to_max_tokens(
             optional_params.get("thinking"), max_tokens, model
         )
-        fit.warn()
+        fit.log()
         match fit:
-            case ClientThinkingLowered(thinking=lowered):
-                optional_params["thinking"] = dict(lowered)  # rebind-ok: transform_request edits its params in place
+            case ClientThinkingFitted(thinking=fitted):
+                optional_params["thinking"] = dict(fitted)  # rebind-ok: transform_request edits its params in place
             case ClientThinkingDropped():
                 optional_params.pop("thinking", None)
                 drop_clear_thinking_edits_for_model(optional_params, model, custom_llm_provider)

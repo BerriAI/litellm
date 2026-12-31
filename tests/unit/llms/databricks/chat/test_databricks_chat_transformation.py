@@ -1574,32 +1574,38 @@ def test_map_openai_params_upgrades_legacy_thinking_on_adaptive_only_claude(
     assert mapped.get("output_config") == expected_output_config
 
 
+_FIT_SETTING: Final = {"fit_thinking_budget_to_max_tokens": True}
+
+
 @pytest.mark.parametrize(
-    ("litellm_params", "max_tokens", "expected_thinking"),
+    ("litellm_params", "max_tokens", "budget_tokens", "expected_thinking"),
     [
+        pytest.param(_FIT_SETTING, 1500, 8000, {"type": "enabled", "budget_tokens": 1499}, id="setting-lowers"),
+        pytest.param(_FIT_SETTING, 1000, 8000, None, id="setting-drops-thinking-below-the-min-budget"),
+        pytest.param(_FIT_SETTING, 4000, 512, {"type": "enabled", "budget_tokens": 1024}, id="setting-raises"),
         pytest.param(
-            {"fit_thinking_budget_to_max_tokens": True},
-            1500,
-            {"type": "enabled", "budget_tokens": 1499},
-            id="setting-lowers-the-budget",
+            _FIT_SETTING, 1500, 512, {"type": "enabled", "budget_tokens": 1024}, id="setting-raises-under-small-max"
         ),
         pytest.param(
-            {"fit_thinking_budget_to_max_tokens": True}, 1000, None, id="setting-drops-thinking-below-the-min-budget"
+            _FIT_SETTING, 1025, 1023, {"type": "enabled", "budget_tokens": 1024}, id="setting-raises-below-max-tokens"
         ),
-        pytest.param({}, 1500, {"type": "enabled", "budget_tokens": 8000}, id="without-the-setting-forwarded"),
-        pytest.param({}, 1000, {"type": "enabled", "budget_tokens": 8000}, id="without-the-setting-kept"),
+        pytest.param(_FIT_SETTING, 1000, 512, None, id="setting-drops-a-low-budget-with-no-room"),
+        pytest.param({}, 1500, 8000, {"type": "enabled", "budget_tokens": 8000}, id="without-the-setting-forwarded"),
+        pytest.param({}, 1000, 8000, {"type": "enabled", "budget_tokens": 8000}, id="without-the-setting-kept"),
+        pytest.param({}, 4000, 512, {"type": "enabled", "budget_tokens": 512}, id="without-the-setting-low-budget"),
     ],
 )
 def test_transform_request_fits_the_client_thinking_budget_under_the_setting(
     monkeypatch: pytest.MonkeyPatch,
     litellm_params: dict[str, object],
     max_tokens: int,
+    budget_tokens: int,
     expected_thinking: object,
 ) -> None:
     monkeypatch.setattr(litellm, "modify_params", True)
     config: Final = DatabricksConfig()
     optional_params: Final = config.map_openai_params(
-        non_default_params={"thinking": {"type": "enabled", "budget_tokens": 8000}, "max_tokens": max_tokens},
+        non_default_params={"thinking": {"type": "enabled", "budget_tokens": budget_tokens}, "max_tokens": max_tokens},
         optional_params={},
         model="databricks-claude-opus-4-6",
         drop_params=False,

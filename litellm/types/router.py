@@ -738,9 +738,10 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     )
     fit_thinking_budget_to_max_tokens: bool | None = Field(
         default=None,
-        description="This deployment's upstream enforces Anthropic's 1024 <= thinking.budget_tokens < max_tokens rule, "
-        "even with the interleaved-thinking beta. LiteLLM lowers a client's budget to max_tokens - 1, or drops "
-        "thinking when max_tokens is 1024 or less.",
+        description="Set on a deployment or a request whose upstream enforces Anthropic's "
+        "1024 <= thinking.budget_tokens < max_tokens rule, even with the interleaved-thinking beta. LiteLLM raises a "
+        "client budget below 1024 to 1024, lowers one at or above max_tokens to max_tokens - 1, and drops thinking "
+        "when max_tokens is 1024 or less.",
     )
     model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
     merge_reasoning_content_in_choices: bool | None = False

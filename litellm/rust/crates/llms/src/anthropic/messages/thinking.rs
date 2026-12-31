@@ -810,9 +810,12 @@ fn fit_client_budget_to_max_tokens(
         return Ok(request);
     };
     let max_tokens = *max_tokens;
-    let Some(fitted) = fit_budget_to_max_tokens(budget, Some(&Recognized::Known(max_tokens)))?
+    let Some(fitted) = fit_budget_to_max_tokens(
+        budget.max(ANTHROPIC_MIN_THINKING_BUDGET_TOKENS),
+        Some(&Recognized::Known(max_tokens)),
+    )?
     else {
-        tracing::warn!(
+        tracing::info!(
             "Dropping `thinking` for model={} (fit_thinking_budget_to_max_tokens=True): max_tokens={max_tokens} leaves no room for the minimum thinking budget of {ANTHROPIC_MIN_THINKING_BUDGET_TOKENS}.",
             request.model
         );
@@ -824,8 +827,8 @@ fn fit_client_budget_to_max_tokens(
     if fitted == Recognized::Known(budget) {
         return Ok(request);
     }
-    tracing::warn!(
-        "Lowering thinking.budget_tokens from {budget} to {} for model={} (fit_thinking_budget_to_max_tokens=True): the deployment requires budget_tokens below max_tokens={max_tokens}.",
+    tracing::info!(
+        "Fitting thinking.budget_tokens from {budget} to {} for model={} (fit_thinking_budget_to_max_tokens=True): the upstream requires {ANTHROPIC_MIN_THINKING_BUDGET_TOKENS} <= budget_tokens < max_tokens={max_tokens}.",
         python_str(&fitted),
         request.model
     );
@@ -2336,6 +2339,26 @@ mod tests {
         json!({"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 1499}}),
         json!({"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 1499}})
     )]
+    #[case::budget_below_the_minimum_is_raised(
+        haiku_4_5(),
+        json!({"max_tokens": 4000, "thinking": {"type": "enabled", "budget_tokens": 512, "display": "summarized"}}),
+        json!({"max_tokens": 4000, "thinking": {"type": "enabled", "budget_tokens": 1024, "display": "summarized"}})
+    )]
+    #[case::budget_below_the_minimum_is_raised_under_a_small_max_tokens(
+        haiku_4_5(),
+        json!({"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 512}}),
+        json!({"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": 1024}})
+    )]
+    #[case::budget_just_below_the_minimum_is_raised_below_max_tokens(
+        haiku_4_5(),
+        json!({"max_tokens": 1025, "thinking": {"type": "enabled", "budget_tokens": 1023}}),
+        json!({"max_tokens": 1025, "thinking": {"type": "enabled", "budget_tokens": 1024}})
+    )]
+    #[case::budget_below_the_minimum_is_dropped_with_no_room(
+        haiku_4_5(),
+        json!({"max_tokens": 1000, "thinking": {"type": "enabled", "budget_tokens": 512}}),
+        json!({"max_tokens": 1000})
+    )]
     #[case::non_integer_budget_is_kept(
         haiku_4_5(),
         json!({"max_tokens": 1500, "thinking": {"type": "enabled", "budget_tokens": "8000"}}),
@@ -2390,6 +2413,9 @@ mod tests {
     }))]
     #[case::max_tokens_below_min_budget(
         json!({"max_tokens": 1000, "thinking": {"type": "enabled", "budget_tokens": 8000}})
+    )]
+    #[case::budget_below_the_minimum(
+        json!({"max_tokens": 4000, "thinking": {"type": "enabled", "budget_tokens": 512}})
     )]
     fn without_the_fit_setting_the_client_budget_is_forwarded(
         haiku_4_5: MessagesModelCapabilities,

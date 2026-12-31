@@ -688,6 +688,36 @@ def test_empty_responses_tool_output_reaches_anthropic_without_json_text(
     }
 
 
+@pytest.mark.usefixtures(httpx_transport.__name__)
+@pytest.mark.parametrize(
+    ("fit_setting", "expected_thinking"),
+    [
+        pytest.param({"fit_thinking_budget_to_max_tokens": True}, {"type": "enabled", "budget_tokens": 1999}, id="on"),
+        pytest.param({}, {"type": "enabled", "budget_tokens": 4096}, id="off"),
+    ],
+)
+def test_responses_reasoning_effort_over_anthropic_fits_its_budget_under_the_fit_setting(
+    respx_mock: respx.MockRouter, fit_setting: dict[str, object], expected_thinking: dict[str, object]
+) -> None:
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "ok"})
+    )
+
+    litellm.responses(
+        model="anthropic/claude-sonnet-4-5",
+        api_key="mock_api_key",
+        input="Plan the trip",
+        reasoning={"effort": "high"},
+        max_output_tokens=2000,
+        **fit_setting,
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent["max_tokens"] == 2000
+    assert sent["thinking"] == expected_thinking
+    assert "fit_thinking_budget_to_max_tokens" not in sent
+
+
 def _replay(output: Sequence[BaseModel]) -> list[object]:
     return [*_FIRST_INPUT, *(item.model_dump(exclude_none=True) for item in output), *_NEXT_INPUT]
 
