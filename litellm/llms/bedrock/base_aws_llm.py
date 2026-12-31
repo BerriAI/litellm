@@ -55,7 +55,7 @@ from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, AwsAuthParams, AwsSe
 if TYPE_CHECKING:
     from botocore.auth import SigV4Auth
     from botocore.awsrequest import AWSPreparedRequest
-    from botocore.credentials import Credentials
+    from botocore.credentials import Credentials, ReadOnlyCredentials
     from types_boto3_sts.type_defs import AssumeRoleResponseTypeDef
 else:
     Credentials = Any
@@ -1698,7 +1698,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
     @tracer.wrap()
     def get_request_headers(
         self,
-        credentials: Credentials | None,
+        credentials: "Credentials | ReadOnlyCredentials | None",
         aws_region_name: str,
         extra_headers: dict | None,
         endpoint_url: str,
@@ -1733,7 +1733,11 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             # Filter headers for AWS signature calculation
             # AWS SigV4 only includes specific headers in signature calculation
             aws_signature_headers: Final = self._filter_headers_for_aws_signature(headers)
-            sigv4: Final = SigV4Auth(credentials, "bedrock", get_bedrock_host_region(endpoint_url) or aws_region_name)
+            sigv4: Final = SigV4Auth(
+                _freeze_aws_credentials(credentials),
+                "bedrock",
+                get_bedrock_host_region(endpoint_url) or aws_region_name,
+            )
             request = AWSRequest(
                 method="POST",
                 url=endpoint_url,
@@ -1833,7 +1837,9 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             _AWS_REQUEST_PARAMS.validate_python(optional_params) if service_name == "bedrock" else None,
         )
 
-        sigv4: Final = _trimming_only_ascii_whitespace(SigV4Auth)(credentials, service_name, aws_region_name)
+        sigv4: Final = _trimming_only_ascii_whitespace(SigV4Auth)(
+            _freeze_aws_credentials(credentials), service_name, aws_region_name
+        )
         headers = headers or {}
         if not any(header_name.lower() == "content-type" for header_name in headers):
             headers = {"Content-Type": "application/json", **headers}
@@ -1879,9 +1885,17 @@ def _trimming_only_ascii_whitespace(signer: "type[SigV4Auth]") -> "type[SigV4Aut
     return AsciiWhitespaceSigV4Auth
 
 
+def _freeze_aws_credentials(credentials: "Credentials | ReadOnlyCredentials") -> "ReadOnlyCredentials":
+    from botocore.credentials import Credentials
+
+    if isinstance(credentials, Credentials):
+        return credentials.get_frozen_credentials()
+    return credentials
+
+
 def sign_aws_request(
     method: str,
-    get_credentials: Callable[[], Credentials],
+    get_credentials: Callable[[], "Credentials | ReadOnlyCredentials"],
     service_name: str,
     aws_region_name: str | None,
     url: str,
@@ -1893,12 +1907,12 @@ def sign_aws_request(
     from botocore.awsrequest import AWSRequest
 
     aws_request: Final = AWSRequest(method=method, url=url, data=body, headers=headers)
-    SigV4Auth(get_credentials(), service_name, aws_region_name).add_auth(aws_request)
+    SigV4Auth(_freeze_aws_credentials(get_credentials()), service_name, aws_region_name).add_auth(aws_request)
     return aws_request.prepare()
 
 
 def sign_aws_json_post(
-    get_credentials: Callable[[], Credentials],
+    get_credentials: Callable[[], "Credentials | ReadOnlyCredentials"],
     service_name: str,
     aws_region_name: str | None,
     url: str,
