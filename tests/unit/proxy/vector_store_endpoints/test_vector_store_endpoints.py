@@ -1,5 +1,5 @@
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -5133,3 +5133,178 @@ async def test_a_key_allowed_one_deployment_of_a_group_by_its_id_uses_that_deplo
 
     assert response.status_code == 200, response.text
     assert _bearer_tokens(upstream_requests) == ["second-deployment-key"]
+
+
+_TEAM_MEMBER: Final = "qa-team-member"
+
+
+def _connect_a_database_only_the_cache_answers_for(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+
+
+def _cached_team(team_id: str, models: list[str], access_group_ids: list[str] | None = None) -> tuple[object, object]:
+    from litellm.proxy._types import LiteLLM_TeamTableCachedObj
+    from litellm.redis.stores.auth_cache import AuthObject
+
+    return AuthObject.team(team_id), LiteLLM_TeamTableCachedObj(
+        team_id=team_id, models=models, access_group_ids=access_group_ids
+    )
+
+
+def _cached_team_membership(user_id: str, team_id: str, allowed_models: list[str]) -> tuple[object, object]:
+    from litellm.proxy._types import LiteLLM_BudgetTable, LiteLLM_TeamMembership
+    from litellm.redis.stores.auth_cache import AuthObject
+
+    return AuthObject.team_membership_reservation(user_id=user_id, team_id=team_id), LiteLLM_TeamMembership(
+        user_id=user_id, team_id=team_id, litellm_budget_table=LiteLLM_BudgetTable(allowed_models=allowed_models)
+    )
+
+
+def _cached_access_group(access_group_id: str, models: list[str]) -> tuple[object, object]:
+    from litellm.proxy._types import LiteLLM_AccessGroupTable
+    from litellm.redis.stores.auth_cache import AuthObject
+
+    return AuthObject.access_group(access_group_id), LiteLLM_AccessGroupTable(
+        access_group_id=access_group_id, access_group_name=access_group_id, access_model_names=models
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("member_models", "model_list", "expected_status", "expected_tokens"),
+    [
+        pytest.param(
+            ["gpt-qa"], _QA_MODEL_LIST, 200, [_GRANTED_OPENAI_DEPLOYMENT_KEY], id="member_allowed_the_openai_deployment"
+        ),
+        pytest.param(["claude-qa"], _QA_MODEL_LIST, 403, [], id="member_limited_to_claude"),
+        pytest.param(
+            ["openai/gpt-5.5"],
+            _ONLY_A_WILDCARD_OPENAI_DEPLOYMENT,
+            200,
+            ["wildcard-deployment-key"],
+            id="member_allowed_a_model_a_wildcard_deployment_serves",
+        ),
+    ],
+)
+async def test_a_team_members_allowed_models_not_their_personal_list_limit_their_team_keys_vector_store_calls_like_chat(
+    monkeypatch: pytest.MonkeyPatch,
+    member_models: list[str],
+    model_list: tuple[DeploymentTypedDict, ...],
+    expected_status: int,
+    expected_tokens: list[str],
+) -> None:
+    from litellm.proxy._types import LiteLLM_UserTable
+
+    _connect_a_database_only_the_cache_answers_for(monkeypatch)
+
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="hashed-member-key", user_id=_TEAM_MEMBER, team_id="team-open", team_models=[]),
+        "GET",
+        "/v1/vector_stores",
+        None,
+        model_list=model_list,
+        users=(LiteLLM_UserTable(user_id=_TEAM_MEMBER, models=["claude-qa"]),),
+        cached_objects=(
+            _cached_team("team-open", models=[]),
+            _cached_team_membership(_TEAM_MEMBER, "team-open", member_models),
+        ),
+    )
+
+    assert response.status_code == expected_status, response.text
+    assert _bearer_tokens(upstream_requests) == expected_tokens
+
+
+@pytest.mark.asyncio
+async def test_a_customer_limited_team_member_whose_membership_cannot_be_read_gets_the_deployment_chat_allows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(
+            api_key="hashed-member-key", user_id=_TEAM_MEMBER, team_id="team-open", team_models=[]
+        ).with_customer_model_scopes((("gpt-qa",),)),
+        "GET",
+        "/v1/vector_stores",
+        None,
+    )
+
+    assert response.status_code == 200, response.text
+    assert _bearer_tokens(upstream_requests) == [_GRANTED_OPENAI_DEPLOYMENT_KEY]
+
+
+@pytest.mark.asyncio
+async def test_a_team_key_reaches_vector_stores_through_a_model_its_teams_access_group_grants_like_chat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _connect_a_database_only_the_cache_answers_for(monkeypatch)
+
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="hashed-grouped-team-key", team_id="team-grouped", team_models=["claude-qa"]),
+        "GET",
+        "/v1/vector_stores",
+        None,
+        cached_objects=(
+            _cached_team("team-grouped", models=["claude-qa"], access_group_ids=["gpt-access-group"]),
+            _cached_access_group("gpt-access-group", ["gpt-qa"]),
+        ),
+    )
+
+    assert response.status_code == 200, response.text
+    assert _bearer_tokens(upstream_requests) == [_GRANTED_OPENAI_DEPLOYMENT_KEY]
+
+
+class _UnreadableAgentTable:
+    def __iter__(self) -> Iterator[object]:
+        raise ConnectionError("the agent table cannot be read")
+
+
+@pytest.mark.asyncio
+async def test_an_agent_key_whose_agent_cannot_be_read_gets_the_refusal_its_key_list_gives_chat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+
+    monkeypatch.setattr(global_agent_registry, "agent_list", _UnreadableAgentTable())
+
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="hashed-unreadable-agent-key", agent_id="unreadable-qa-agent", models=["claude-qa"]),
+        "GET",
+        "/v1/vector_stores",
+        None,
+    )
+
+    assert response.status_code == 403, response.text
+    assert upstream_requests == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("every_model", ["all-proxy-models", "*"])
+async def test_a_key_access_group_granting_every_model_lifts_the_keys_own_list_on_vector_store_calls_like_chat(
+    monkeypatch: pytest.MonkeyPatch, every_model: str
+) -> None:
+    from litellm.proxy._types import LiteLLM_UserTable
+
+    _connect_a_database_only_the_cache_answers_for(monkeypatch)
+
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(
+            api_key="hashed-grouped-personal-key",
+            user_id="gpt-only-owner",
+            models=["claude-qa"],
+            access_group_ids=["every-model-group"],
+        ),
+        "GET",
+        "/v1/vector_stores",
+        None,
+        users=(LiteLLM_UserTable(user_id="gpt-only-owner", models=["gpt-qa"]),),
+        cached_objects=(_cached_access_group("every-model-group", [every_model]),),
+    )
+
+    assert response.status_code == 200, response.text
+    assert _bearer_tokens(upstream_requests) == [_GRANTED_OPENAI_DEPLOYMENT_KEY]
