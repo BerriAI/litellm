@@ -497,6 +497,93 @@ async def test_a_mid_stream_content_policy_error_before_content_is_raised_withou
     assert host.deployments_called() == ["a"]
 
 
+@pytest.mark.parametrize("leading_role_chunk", [False, True], ids=["finish-only", "role-preamble"])
+@pytest.mark.parametrize("request_rule", [False, True], ids=["router-rule", "request-rule"])
+async def test_an_empty_content_filtered_chat_stream_uses_the_content_policy_fallback(
+    make_core: MakeCore, host: ScriptedHost, leading_role_chunk: bool, request_rule: bool
+) -> None:
+    rule: Final = [{"a": ["b"]}]
+    host.answer("openai/a", chat_stream(leading_role_chunk=leading_role_chunk, finish_reason="content_filter"))
+    host.answer("openai/b", chat_stream("backup answer"))
+    host.answer("openai/c", chat_stream("generic fallback answer"))
+    core: Final = build(
+        make_core,
+        model_list=[*GROUPS_AB, deployment("c", "c")],
+        fallbacks=[{"a": ["c"]}],
+        content_policy_fallbacks=None if request_rule else rule,
+    )
+    stream: Final = await open_stream(core, **({"content_policy_fallbacks": rule} if request_rule else {}))
+    chunks: Final = [chunk async for chunk in stream]  # pyright: ignore[reportGeneralTypeIssues]  # an async stream
+
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in chunks))
+    assert "".join(choice.delta.content or "" for choice in choices) == "backup answer", chunks
+    assert [choice.finish_reason for choice in choices if choice.finish_reason] == ["stop"]
+    assert [choice.delta.role for choice in choices if choice.delta.role] == ["assistant"]
+    assert host.deployments_called() == ["a", "b"]
+    assert model_id(stream) == "b"
+    assert headers(stream)["x-litellm-attempted-fallbacks"] == 1
+
+
+async def test_content_filtered_chat_streams_do_not_repeat_policy_fallback_targets(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("*", chat_stream(leading_role_chunk=True, finish_reason="content_filter"))
+    core: Final = build(
+        make_core,
+        model_list=[*GROUPS_AB, deployment("c", "c")],
+        fallbacks=None,
+        content_policy_fallbacks=[{"a": ["b", "c"]}],
+    )
+    stream: Final = await open_stream(core)
+    chunks: Final = [chunk async for chunk in stream]  # pyright: ignore[reportGeneralTypeIssues]  # an async stream
+
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in chunks))
+    assert [choice.finish_reason for choice in choices if choice.finish_reason] == ["content_filter"]
+    assert host.deployments_called() == ["a", "b", "c"]
+    assert model_id(stream) == "c"
+
+
+@pytest.mark.parametrize(
+    ("rules", "request_args", "text"),
+    [
+        pytest.param(None, {}, "", id="regular-fallback-only"),
+        pytest.param([{"b": ["a"]}], {}, "", id="unmatched-policy"),
+        pytest.param([{"a": ["b"]}], {"disable_fallbacks": True}, "", id="disabled"),
+        pytest.param([{"a": ["b"]}], {}, "partial answer", id="output-already-started"),
+    ],
+)
+async def test_a_content_filtered_chat_stream_is_preserved_when_it_cannot_be_replaced(
+    make_core: MakeCore,
+    host: ScriptedHost,
+    rules: Sequence[Mapping[str, Sequence[str]]] | None,
+    request_args: Mapping[str, object],
+    text: str,
+) -> None:
+    texts: Final = (text,) if text else ()
+    host.answer("openai/a", chat_stream(*texts, leading_role_chunk=True, finish_reason="content_filter"))
+    host.answer("openai/b", chat_stream("backup answer"))
+    core: Final = build(make_core, content_policy_fallbacks=rules)
+    stream: Final = await open_stream(core, **request_args)
+    chunks: Final = [chunk async for chunk in stream]  # pyright: ignore[reportGeneralTypeIssues]  # an async stream
+
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in chunks))
+    assert "".join(choice.delta.content or "" for choice in choices) == text, chunks
+    assert [choice.finish_reason for choice in choices if choice.finish_reason] == ["content_filter"]
+    assert host.deployments_called() == ["a"]
+
+
+def test_a_sync_empty_content_filtered_chat_stream_uses_the_content_policy_fallback(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", chat_stream(sync=True, leading_role_chunk=True, finish_reason="content_filter"))
+    host.answer("openai/b", chat_stream("backup answer", sync=True))
+    core: Final = build(make_core, content_policy_fallbacks=[{"a": ["b"]}])
+    stream: Final = core.completion(model="a", messages=MESSAGES, stream=True)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+
+    assert collect_texts_sync(stream) == "backup answer"
+    assert host.deployments_called() == ["a", "b"]
+
+
 async def test_a_mid_stream_context_window_error_before_content_uses_the_context_window_chain(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:

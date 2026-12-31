@@ -403,11 +403,15 @@ impl<H: RouterHost> Call<'_, H> {
         failed: Failed,
         provider_refused_window: bool,
     ) -> Result<super::RouterResponse<H::Response>, Error> {
-        // A prompt too long for a model stays too long for it, so the walk goes on from what the
-        // chain tried. Any other failure may have cleared, so the walk starts over.
+        // Context-window and content-policy refusals keep the previous attempts. Other failures may have cleared.
         let window_refused = refused_by_provider(&failed.error);
+        let keep_attempted = window_refused
+            || failed
+                .error
+                .attempt()
+                .is_some_and(|error| error.is_a("ContentPolicyViolationError"));
         let mut chain = FallbackChain {
-            attempted: if window_refused {
+            attempted: if keep_attempted {
                 origin.tried_targets()
             } else {
                 Vec::new()
@@ -415,7 +419,7 @@ impl<H: RouterHost> Call<'_, H> {
             provider_refused_window: provider_refused_window
                 || origin.provider_refused_window
                 || window_refused,
-            may_have_cleared: (!window_refused)
+            may_have_cleared: (!keep_attempted)
                 .then(|| {
                     origin
                         .target
@@ -832,7 +836,7 @@ fn regular_fallback_available(
     origin.has_unattempted(request, regular_targets(snapshot, request, lists, lookup))
 }
 
-/// Whether the fallback walk would try a target of `chain` after a context window error: the
+/// Whether the fallback walk would try a target of `chain` after a stream error: the
 /// depth is under `max_fallbacks`, and a target is left that is neither the bare name of the
 /// failed group nor one the chain already tried. A dict target that carries more than its `model`
 /// is its own attempt, so it counts in the failed group too until it is tried.
@@ -934,8 +938,10 @@ fn refusal_fallback_available(
     }
     let lists = Lists::of(snapshot, request);
     let lookup = origin.lookup(snapshot, request);
-    if let Some(chain) = content_policy_targets(&lists, &lookup) {
-        return origin.has_unattempted(request, chain);
+    if let Some(list) = lists.content_policy {
+        return list
+            .lookup_groups(&lookup, &lists.keys)
+            .is_some_and(|chain| chain_is_runnable(snapshot, request, origin, chain));
     }
     if has_default_fallbacks(snapshot) {
         return true;
