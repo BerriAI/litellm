@@ -14,7 +14,6 @@ from litellm.litellm_core_utils.guardrail_token_map import (
     StreamingJsonReply,
     StreamingTokenText,
     TokenMap,
-    restored_json,
     restored_json_fields,
     restored_json_reply,
     restored_text,
@@ -128,7 +127,7 @@ class _Block:
         raw: Final = self._document.getvalue()
         parsed: Final = loads_json_object(raw)
         if parsed is None:
-            return restored_json(raw, self._tokens)
+            return restored_json_fields(raw, self._tokens)
         return json.dumps(_input_value(parsed, self._tokens), ensure_ascii=False)
 
 

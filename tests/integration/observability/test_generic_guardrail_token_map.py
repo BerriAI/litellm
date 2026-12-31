@@ -279,7 +279,9 @@ def _complete(identity: str, text: str, call: ToolCall | None, choices: int) -> 
     )
 
 
-def _native_messages(identity: str, text: str, block_input: dict[str, JsonValue], stream: bool) -> Reply:
+def _native_messages(
+    identity: str, text: str, block_input: dict[str, JsonValue], stream: bool, *, partial_input: str | None = None
+) -> Reply:
     tool: Final[dict[str, JsonValue]] = {
         "type": "tool_use",
         "id": "tool_1",
@@ -316,13 +318,14 @@ def _native_messages(identity: str, text: str, block_input: dict[str, JsonValue]
             {"type": "content_block_stop", "index": index},
         )
 
+    raw_input: Final = partial_input or json.dumps(block_input)
     events: Final = message_events(
         identity,
         (
             thinking_events(0, [EMAIL_PLACEHOLDER], [EMAIL_PLACEHOLDER]),
             redacted_events(1, EMAIL_PLACEHOLDER),
             deltas(2, {"type": "text", "text": ""}, "text_delta", "text", text),
-            deltas(3, {**tool, "input": {}}, "input_json_delta", "partial_json", json.dumps(block_input)),
+            deltas(3, {**tool, "input": {}}, "input_json_delta", "partial_json", raw_input),
         ),
     )
     return Reply(content_type="text/event-stream", chunks=sse_chunks(events))
@@ -365,7 +368,8 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
             block_input: Final[dict[str, JsonValue]] = (
                 {"body": text} if "numbered-json" in sent else {"who": [*placeholders]}
             )
-            return _native_messages(identity, text, block_input, bool(body.get("stream")))
+            partial: Final = '{"42":"42","count":42,"next":' if "partial-input" in sent else None
+            return _native_messages(identity, text, block_input, bool(body.get("stream")), partial_input=partial)
         split_name: Final = ToolCall("send_", json.dumps({"who": placeholders}), rest_of_name="email")
         logs_next: Final = ToolCall("log_", json.dumps({"to": placeholders}), "call_2", rest_of_name="email")
         call: Final = (
@@ -848,6 +852,19 @@ def test_messages_restores_a_numeric_alias_only_in_strings(rig: Rig, stream: boo
     expected: Final = {"42": "first", NAME: "second", "value": NAME}
     assert _JSON.validate_json(str(body["nested"])) == expected
     assert _JSON.validate_json(str(fields["nested"])) == expected
+
+
+def test_messages_preserves_the_complete_fields_of_truncated_tool_input(rig: Rig) -> None:
+    reply: Final = _messages(
+        rig,
+        MESSAGES_MODEL,
+        f"partial-input-{_marker()}",
+        EMAIL,
+        stream=True,
+        call_id=str(uuid.uuid4()),
+        guardrails=(TOKEN_MAP_NUMBER,),
+    )
+    assert [part.input for part in reply.content if part.type == "tool_use"] == [{"42": NAME, "count": 42}]
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
