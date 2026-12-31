@@ -733,7 +733,7 @@ Starts a local, throwaway litellm proxy on `127.0.0.1:5483` (override with `--po
 lite autoroute stop
 ```
 
-If the `lite autoroute start` process dies uncleanly -- `kill -9`, a crash -- rather than being stopped with Ctrl-C, `stop` is the manual recovery path: it stops the leftover ephemeral proxy found via the recorded pid file, when that process still runs the proxy on the recorded port, and restores Claude Code's settings from whatever backup is on disk. A pid file naming a pid of 1 or below, or a pid that another process took after the proxy exited, is cleared without signalling anything. When another account still runs the recorded proxy, `stop` restores the settings, keeps the pid file, and tells you to stop that proxy from its own account.
+If the `lite autoroute start` process dies uncleanly -- `kill -9`, a crash -- rather than being stopped with Ctrl-C, `stop` is the manual recovery path: it stops the leftover ephemeral proxy found via the recorded pid file, when that process still runs the proxy on the recorded port, and restores Claude Code's settings from whatever backup is on disk. A pid file naming a pid of 1 or below or above 2147483647, or a pid that another process took after the proxy exited, is cleared without signalling anything. When another account still runs the recorded proxy, `stop` restores the settings, keeps the pid file, and tells you to stop that proxy from its own account.
 
 #### Example
 

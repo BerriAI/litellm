@@ -860,6 +860,23 @@ class TestStopCommand:
         assert not pid_record_path.exists()
         assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
 
+    def test_clears_a_pid_record_with_a_pid_past_the_c_int_range_and_still_restores_settings(self, monkeypatch, tmp_path):
+        _config_path, _log_path, claude_settings_path, backup_path, pid_record_path = _patch_paths(
+            monkeypatch, tmp_path
+        )
+        write_backup(ClaudeBackupRecord(existed=True, content={"theme": "dark"}), backup_path)
+        claude_settings_path.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1234"}}))
+        pid_record_path.write_text(
+            json.dumps({"pid": 2_147_483_648, "port": 1234, "config_path": "c", "log_path": "l"})
+        )
+
+        result = self.runner.invoke(stop)
+
+        assert result.exit_code == 0, result.output
+        assert "names a pid above 2147483647" in result.output
+        assert not pid_record_path.exists()
+        assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
+
     @pytest.mark.parametrize("recorded_pid", [1, 0, -1])
     def test_never_signals_a_pid_record_naming_init_or_a_process_group_and_still_restores_settings(
         self, monkeypatch, tmp_path, recorded_pid

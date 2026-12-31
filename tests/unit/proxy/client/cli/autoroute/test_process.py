@@ -689,9 +689,10 @@ def test_the_command_line_names_a_live_process_and_nothing_for_a_zombie_or_a_gon
     [
         ("Ss   " + _PROXY_ON_4321 + "\n", 0, _PROXY_ON_4321),
         ("Z    (python3.12)\n", 0, None),
+        ("Ss   (python3.12)\n", 0, None),
         ("", 1, None),
     ],
-    ids=["live_proxy", "zombie", "gone"],
+    ids=["live_proxy", "zombie", "another_accounts_process", "gone"],
 )
 def test_macos_reads_the_command_line_from_ps(monkeypatch, stdout, returncode, expected):
     monkeypatch.setattr(process_module.sys, "platform", "darwin")
@@ -998,6 +999,13 @@ class TestPidRecordRoundTrip:
         path.write_text(json.dumps({"pid": recorded_pid, "port": 4321, "config_path": "c", "log_path": "l"}))
 
         with pytest.raises(UpError, match="names a pid of 1 or below"):
+            read_pid_record(path)
+
+    def test_read_refuses_a_pid_past_what_the_process_calls_take(self, tmp_path):
+        path = tmp_path / "pid.json"
+        path.write_text(json.dumps({"pid": 2_147_483_648, "port": 4321, "config_path": "c", "log_path": "l"}))
+
+        with pytest.raises(UpError, match="names a pid above 2147483647"):
             read_pid_record(path)
 
     @pytest.mark.parametrize("recorded_port", [0, 65536])

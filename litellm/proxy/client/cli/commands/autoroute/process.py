@@ -34,9 +34,9 @@ class ProcessLaunchError(Exception):
 @dataclass(frozen=True, slots=True)
 class PidRecord:
     """No proxy lite launched has a pid of 1 or below, and on Linux signalling the group of pid 1 signals every process
-    the user owns, since killpg(1) is kill(-1)."""
+    the user owns, since killpg(1) is kill(-1). A pid past the C int range makes os.getsid raise OverflowError."""
 
-    pid: Annotated[int, Field(gt=1)]
+    pid: Annotated[int, Field(gt=1, le=2_147_483_647)]
     port: Annotated[int, Field(ge=1, le=65535)]
     config_path: str
     log_path: str
@@ -324,8 +324,11 @@ def read_pid_record(path: Path | None = None) -> PidRecord | None:
 
 
 def _what_is_wrong_with(error: ValidationError) -> str:
-    if any(detail["loc"] == ("pid",) and detail["type"] == "greater_than" for detail in error.errors()):
+    pid_errors: Final = frozenset(detail["type"] for detail in error.errors() if detail["loc"] == ("pid",))
+    if "greater_than" in pid_errors:
         return "names a pid of 1 or below, which no proxy lite started can have"
+    if "less_than_equal" in pid_errors:
+        return "names a pid above 2147483647, which no process can have"
     return "contains invalid or unexpected JSON"
 
 
@@ -397,7 +400,8 @@ _PROXY_MODULE: Final = "litellm.proxy.proxy_cli"
 
 
 def _command_line(pid: int) -> str | None:
-    """What a live process with this pid runs, or None when it is gone, a zombie, or the platform does not say."""
+    """What a live process with this pid runs, or None when it is gone, a zombie, or the platform does not say, as macOS
+    `ps` does for another account's process by showing only its name in parentheses."""
     if sys.platform.startswith("linux"):
         try:
             command: Final = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
@@ -413,7 +417,11 @@ def _command_line(pid: int) -> str | None:
     except (OSError, subprocess.TimeoutExpired):
         return None
     state, _, listed = shown.stdout.strip().partition(" ")
-    return listed.strip() if shown.returncode == 0 and not state.startswith("Z") and listed.strip() else None
+    shown_command: Final = listed.strip()
+    if shown.returncode != 0 or state.startswith("Z"):
+        return None
+    name_only: Final = shown_command.startswith("(") and shown_command.endswith(")")
+    return None if name_only else shown_command or None
 
 
 def _runs_the_proxy(pid: int, port: int) -> bool | None:
