@@ -5532,8 +5532,8 @@ def test_oci_wire_target_key_in_a_fallback_targets_extra_body_is_rejected() -> N
         )
 
 
-def test_a_fallback_targets_extra_body_gets_the_same_check_as_the_requests_extra_body() -> None:
-    with pytest.raises(ValueError, match="azure_ad_token is not allowed in request body"):
+def test_a_fallback_targets_extra_body_is_checked_only_for_oci_fields_and_nested_fallbacks() -> None:
+    assert (
         is_request_body_safe(
             request_body={
                 "model": "openai-group",
@@ -5544,6 +5544,8 @@ def test_a_fallback_targets_extra_body_gets_the_same_check_as_the_requests_extra
             model="openai-group",
             route="/v1/chat/completions",
         )
+        is True
+    )
 
 
 def test_deployment_opt_in_allows_an_oci_wire_target_key_in_extra_body() -> None:
@@ -9805,3 +9807,35 @@ def test_a_caller_compartment_passes_only_when_the_deployment_leaves_it_unset(
         return
     with pytest.raises(ValueError, match="oci_compartment_id is not allowed in request body"):
         check()
+
+
+@pytest.mark.parametrize(
+    ("open_group", "pinned_group"),
+    [("a-open-compartment", "b-pinned-compartment"), ("b-open-compartment", "a-pinned-compartment")],
+    ids=["open-group-sorts-first", "pinned-group-sorts-first"],
+)
+def test_a_caller_compartment_is_refused_when_any_reachable_group_pins_one(
+    monkeypatch: pytest.MonkeyPatch, open_group: str, pinned_group: str
+) -> None:
+    monkeypatch.delenv("OCI_COMPARTMENT_ID", raising=False)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": open_group,
+                "litellm_params": {"model": "oci/meta.llama-3.3-70b-instruct", "oci_region": "us-chicago-1"},
+            },
+            {"model_name": pinned_group, "litellm_params": dict(_PINNED_OCI_DEPLOYMENT)},
+        ]
+    )
+    with pytest.raises(ValueError, match="oci_compartment_id is not allowed in request body"):
+        is_request_body_safe(
+            request_body={
+                "model": open_group,
+                "oci_compartment_id": "ocid1.compartment.oc1..caller",
+                "fallbacks": [pinned_group],
+            },
+            general_settings={},
+            llm_router=router,
+            model=open_group,
+            route="/v1/chat/completions",
+        )

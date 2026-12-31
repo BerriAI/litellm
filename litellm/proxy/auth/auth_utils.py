@@ -1000,6 +1000,11 @@ def _reject_secret_reference_in(params: Mapping[str, object]) -> None:
 
 
 _BANNED_EXTRA_BODY_PARAMS: Final[tuple[str, ...]] = (*_BANNED_REQUEST_BODY_PARAMS, *_OCI_WIRE_TARGET_KEYS, "fallbacks")
+_BANNED_FALLBACK_EXTRA_BODY_PARAMS: Final[tuple[str, ...]] = (
+    *OCI_DEPLOYMENT_PARAMS,
+    *_OCI_WIRE_TARGET_KEYS,
+    "fallbacks",
+)
 _BANNED_METADATA_PARAMS: Final[tuple[str, ...]] = tuple(
     param for param in _BANNED_REQUEST_BODY_PARAMS if param not in _BANNED_PARAMS_ALLOWED_IN_METADATA
 )
@@ -1101,7 +1106,11 @@ def _opt_in_key(litellm_params: LiteLLMParamsTypedDict) -> _OptInKey:
         item if isinstance(item, str) else ("api_base", item.get("api_base"))
         for item in deployment_clientside_auth_params(litellm_params) or ()
     )
-    return (*declared, "aws_region_name") if _leaves_aws_region_to_caller(litellm_params) else declared
+    region: Final = ("aws_region_name",) if _leaves_aws_region_to_caller(litellm_params) else ()
+    compartment: Final = (
+        tuple(sorted(_OCI_COMPARTMENT_FIELDS)) if _leaves_oci_compartment_to_caller(litellm_params) else ()
+    )
+    return (*declared, *region, *compartment)
 
 
 def _same_answer_key(
@@ -1719,7 +1728,7 @@ def is_request_body_safe(
                 general_settings,
                 llm_router,
                 manages_deployments=manages_deployments,
-                banned_params=_BANNED_EXTRA_BODY_PARAMS,
+                banned_params=_BANNED_FALLBACK_EXTRA_BODY_PARAMS,
                 opt_in_groups=opt_in_groups,
                 defer_model_checks=defer_model_checks,
                 defer_s3_buckets=defer_s3_buckets,
