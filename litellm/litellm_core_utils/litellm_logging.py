@@ -4788,6 +4788,15 @@ class Logging(LiteLLMLoggingBaseClass):
             return self._handle_a2a_response_logging(result=result)
         return result
 
+    def responses_websocket_logging_object(
+        self, results: Sequence[Mapping[str, object]]
+    ) -> LiteLLMRealtimeStreamLoggingObject:
+        return ResponsesWebSocketTokenUsageProcessor.create_logging_object(
+            results=results,
+            litellm_model_name=self.routed_deployment_model(),
+            upstream_model=self.model_call_details.get(RESPONSES_WS_UPSTREAM_MODEL_KEY),
+        )
+
     def normalize_logging_result(self, result: object) -> object:
         """
         Some endpoints return a different type of result than what is expected by the logging system.
@@ -4816,10 +4825,8 @@ class Logging(LiteLLMLoggingBaseClass):
             )
 
         elif self.call_type == CallTypes.aresponses_websocket.value and isinstance(result, list):  # pyright: ignore[reportUnknownMemberType]  # Logging.call_type is untyped
-            logging_result = ResponsesWebSocketTokenUsageProcessor.create_logging_object(
-                results=result,  # pyright: ignore[reportUnknownArgumentType]  # raw event dicts from the WS stream
-                litellm_model_name=self.routed_deployment_model(),
-                upstream_model=self.model_call_details.get(RESPONSES_WS_UPSTREAM_MODEL_KEY),
+            logging_result = self.responses_websocket_logging_object(
+                result,  # pyright: ignore[reportUnknownArgumentType]  # raw event dicts from the WS stream
             )
 
         elif self.relays_llm_passthrough and isinstance(result, Response):

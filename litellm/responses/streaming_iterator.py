@@ -3253,9 +3253,7 @@ def _logged_input_items(client_frame: object) -> tuple[object, ...]:
 
 
 def _record_usage_for_failure(turn_logging_obj: LiteLLMLoggingObj, events: Sequence[Mapping[str, object]]) -> None:
-    from litellm.cost.realtime.calculator import ResponsesWebSocketTokenUsageProcessor
-
-    logging_result: Final = ResponsesWebSocketTokenUsageProcessor.create_logging_object(events)
+    logging_result: Final = turn_logging_obj.responses_websocket_logging_object(events)
     response_cost: Final = turn_logging_obj.response_cost_calculator(result=logging_result) or 0.0
     turn_logging_obj.record_partial_usage_for_failure(
         usage_with_service_tier(logging_result.usage, logging_result.service_tier), response_cost

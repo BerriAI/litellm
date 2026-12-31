@@ -7916,9 +7916,10 @@ class TestResponsesWebSocketCredentials:
 
         assert [json.loads(frame)["model"] for frame in sent_frames] == ["prod-sol"]
 
+    @pytest.mark.parametrize("terminal_type", ["response.completed", "response.failed"])
     @pytest.mark.asyncio
     async def test_a_websocket_turn_on_an_azure_base_naming_a_deployment_bills_that_deployment(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, terminal_type: str
     ) -> None:
         import asyncio
         import time
@@ -7928,20 +7929,38 @@ class TestResponsesWebSocketCredentials:
         import websockets
 
         import litellm
-        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.litellm_core_utils.litellm_logging import Logging, UsageObservation
         from litellm.responses import main as responses_main
+        from litellm.types.utils import Usage
 
         monkeypatch.setenv("LITELLM_RUST", "false")
         usage: Final = {"input_tokens": 1000, "output_tokens": 500, "total_tokens": 1500}
         turn_done: Final = asyncio.Event()
+        cost_recorded: Final = asyncio.Event()
         costs: Final[list[float | None]] = []  # mutable-ok: records each logged turn's cost
+
+        def record_cost(cost: float | None) -> None:
+            costs.append(cost)
+            cost_recorded.set()
 
         class FakeBackend:
             def __init__(self) -> None:
                 self.events: list[str] = [  # mutable-ok: the fake hands out its frames in order
                     json.dumps({"type": "response.created", "response": {"id": "resp_1", "model": "gpt-4o"}}),
                     json.dumps(
-                        {"type": "response.completed", "response": {"id": "resp_1", "model": "gpt-4o", "usage": usage}}
+                        {
+                            "type": terminal_type,
+                            "response": {
+                                "id": "resp_1",
+                                "model": "gpt-4o",
+                                "usage": usage,
+                                **(
+                                    {"error": {"code": "server_error", "message": "upstream failed mid-turn"}}
+                                    if terminal_type == "response.failed"
+                                    else {}
+                                ),
+                            },
+                        }
                     ),
                 ]
 
@@ -7979,7 +7998,13 @@ class TestResponsesWebSocketCredentials:
         class CostRecordingLogging(Logging):
             async def dispatch_success_handlers(self, result: object = None, **kwargs: object) -> None:
                 await super().dispatch_success_handlers(result, **kwargs)
-                costs.append(self._response_cost_calculator(result=self.normalize_logging_result(result)))
+                record_cost(self._response_cost_calculator(result=self.normalize_logging_result(result)))
+
+            def record_partial_usage_for_failure(
+                self, usage: Usage, response_cost: float, *, observation: UsageObservation = UsageObservation.KNOWN
+            ) -> None:
+                super().record_partial_usage_for_failure(usage, response_cost, observation=observation)
+                record_cost(response_cost)
 
         websocket: Final = MagicMock()
         websocket.close = AsyncMock()
@@ -8002,10 +8027,7 @@ class TestResponsesWebSocketCredentials:
                 api_base="https://res.openai.azure.com/openai/deployments/gpt-4o",
                 first_message=json.dumps({"type": "response.create", "input": "hi"}),
             )
-        for _ in range(50):
-            if costs:
-                break
-            await asyncio.sleep(0.05)
+        await asyncio.wait_for(cost_recorded.wait(), timeout=10)
 
         served: Final = litellm.model_cost["azure/gpt-4o"]
         assert costs == [
