@@ -1,0 +1,196 @@
+import base64
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from io import BytesIO
+from typing import Final
+from uuid import uuid4
+
+import httpx
+import pytest
+
+import litellm
+from litellm.exceptions import UnsupportedParamsError
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.kling.videos.transformation import KlingVideoConfig
+from litellm.types.router import GenericLiteLLMParams
+from litellm.types.videos.utils import extract_original_video_id
+
+_MODEL: Final = "kling-4.5-preview"
+_BASE: Final = "https://api.example.org/regional/"
+_PROMPT: Final = "A sailboat passes a lighthouse."
+_TASK: Final = "sample+1&sub=a"
+_CONFIG: Final = KlingVideoConfig()
+_FIRST: Final = {
+    "type": "image_url",
+    "image_url": {"url": "https://example.org/start.png"},
+    "frame_type": "first_frame",
+}
+_LAST: Final = {"type": "image_url", "image_url": {"url": "https://example.org/end.png"}, "frame_type": "last_frame"}
+
+
+@pytest.fixture
+def log() -> Logging:
+    return Logging(
+        model=_MODEL,
+        messages=[],
+        stream=False,
+        call_type="create_video",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id=uuid4().hex,
+        function_id=uuid4().hex,
+    )
+
+
+def _create(**params: object) -> Mapping[str, object]:
+    body, files, url = _CONFIG.transform_video_create_request(
+        _MODEL, _PROMPT, _BASE, params, GenericLiteLLMParams(), {}
+    )
+    kind: Final = "image" if "contents" in body else "text"
+    assert url == f"{_BASE}{kind}-to-video/{_MODEL}"
+    assert not files
+    return body
+
+
+def _response(data: object) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={"code": 0, "data": data},
+        request=httpx.Request("GET", f"{_BASE}tasks", params={"task_ids": _TASK}),
+    )
+
+
+def test_environment_and_explicit_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("KLING_AI_API_KEY", raising=False)
+    with pytest.raises(UnsupportedParamsError, match="KLING_AI_API_KEY"):
+        _CONFIG.validate_environment({}, _MODEL)
+    env, direct = uuid4().hex, uuid4().hex
+    monkeypatch.setenv("KLING_AI_API_KEY", env)
+    model: Final = f"kling/{_MODEL}"
+    assert litellm.validate_environment(model)["keys_in_environment"]
+    assert model in litellm.get_valid_models(custom_llm_provider="kling")
+    assert _CONFIG.validate_environment({}, _MODEL)["Authorization"] == f"Bearer {env}"
+    params: Final = GenericLiteLLMParams(api_key=direct)
+    assert _CONFIG.validate_environment({}, _MODEL, litellm_params=params)["Authorization"] == f"Bearer {direct}"
+    assert _CONFIG.validate_environment({}, _MODEL, api_key=direct)["Authorization"] == f"Bearer {direct}"
+
+
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        ({}, {"duration": 30, "resolution": "1080p"}),
+        ({"duration": 45, "size": "1080x1920"}, {"duration": 45, "resolution": "1080p", "aspect_ratio": "9:16"}),
+        (
+            {"seconds": "3", "size": "480p", "aspect_ratio": "1:1"},
+            {"duration": 3, "resolution": "480p", "aspect_ratio": "1:1"},
+        ),
+        (
+            {"seconds": "3", "duration": 3, "size": "854x480"},
+            {"duration": 3, "resolution": "480p", "aspect_ratio": "16:9"},
+        ),
+    ],
+)
+def test_request_settings_are_the_basis_for_create_spend(
+    params: Mapping[str, object], expected: Mapping[str, object], log: Logging
+) -> None:
+    body: Final = _create(**params)
+    assert body == {"prompt": _PROMPT, "settings": expected}
+    result: Final = _CONFIG.transform_video_create_response(
+        _MODEL, _response({"id": _TASK, "status": "submitted", "create_time": 789012}), log, "kling", dict(body)
+    )
+    assert extract_original_video_id(result.id) == _TASK
+    assert result.status == "queued"
+    assert result.created_at == 789
+    assert result.seconds == str(expected["duration"])
+    assert result.usage == {"duration_seconds": expected["duration"], "video_resolution": expected["resolution"]}
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"seconds": 2},
+        {"duration": 46},
+        {"seconds": 3.1},
+        {"seconds": "1e1"},
+        {"seconds": True},
+        {"seconds": "3", "duration": 5},
+        {"size": "1280x720"},
+        {"resolution": "720p"},
+        {"size": "480p", "resolution": "1080p"},
+        {"aspect_ratio": "5:8"},
+        {"size": "1920x1080", "aspect_ratio": "9:16"},
+        {"input_reference": "file:///etc/passwd"},
+        {"input_reference": {"file_id": "file"}},
+        {"input_reference": "https://example.org/start.png", "aspect_ratio": "16:9"},
+        {"frame_images": [_LAST]},
+        {"frame_images": [_FIRST, _FIRST]},
+        {"frame_images": [_FIRST], "input_reference": "https://example.org/start.png"},
+        {"frame_images": []},
+    ],
+)
+def test_invalid_request_never_becomes_a_different_job(params: Mapping[str, object]) -> None:
+    with pytest.raises(UnsupportedParamsError):
+        _create(**params)
+
+
+def test_ordered_frames_use_first_frame_ratio() -> None:
+    assert _create(frame_images=[_FIRST, _LAST], size="1920x1080", seconds="5") == {
+        "contents": [
+            {"type": "prompt", "text": _PROMPT},
+            {"type": "first_frame", "url": "https://example.org/start.png"},
+            {"type": "last_frame", "url": "https://example.org/end.png"},
+        ],
+        "settings": {"duration": 5, "resolution": "1080p"},
+    }
+
+
+def test_uploaded_frame_uses_base64_without_consuming_the_stream() -> None:
+    encoded: Final = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    file: Final = BytesIO(base64.b64decode(encoded))
+    file.seek(3)
+    assert _create(input_reference=("frame.png", file, "image/png"))["contents"] == [
+        {"type": "prompt", "text": _PROMPT},
+        {"type": "first_frame", "url": encoded},
+    ]
+    assert file.tell() == 3
+
+
+def test_poll_selects_the_correct_task_and_preserves_failure(log: Logging) -> None:
+    params: Final = GenericLiteLLMParams()
+    for transform in (_CONFIG.transform_video_status_retrieve_request, _CONFIG.transform_video_content_request):
+        url, data = transform(_TASK, _BASE, params, {})
+        assert url == f"{_BASE}tasks?task_ids=sample%2B1%26sub%3Da"
+        assert not data
+        with pytest.raises(UnsupportedParamsError):
+            transform("one,two", _BASE, params, {})
+    for state, normalized in (("processing", "in_progress"), ("failed", "failed")):
+        response: Final = _response(
+            [{"id": "other", "status": "succeeded"}, {"id": _TASK, "status": state, "message": "denied"}]
+        )
+        result: Final = _CONFIG.transform_video_status_retrieve_response(response, log, "kling")
+        assert result.status == normalized
+        assert result.error == ({"message": "denied"} if state == "failed" else None)
+        assert result.usage is None
+
+
+@pytest.mark.parametrize(
+    ("tasks", "status"),
+    [
+        ([], 404),
+        ([{"id": "other", "status": "processing"}], 404),
+        ([{"id": _TASK, "status": "unknown"}], 502),
+        (None, 502),
+    ],
+)
+def test_bad_task_response_is_not_success(log: Logging, tasks: object, status: int) -> None:
+    with pytest.raises(BaseLLMException) as raised:
+        _CONFIG.transform_video_status_retrieve_response(_response(tasks), log, "kling")
+    assert raised.value.status_code == status
+
+
+@pytest.mark.parametrize("state", ["processing", "failed", "succeeded"])
+def test_download_requires_a_completed_video(log: Logging, state: str) -> None:
+    task: Final = {"id": _TASK, "status": state, "outputs": [{"type": "image", "url": "https://example.org/unused"}]}
+    with pytest.raises(BaseLLMException) as raised:
+        _CONFIG.transform_video_content_response(_response([task]), log)
+    assert raised.value.status_code == (502 if state == "succeeded" else 409)

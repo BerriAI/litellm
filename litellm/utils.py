@@ -9847,6 +9847,11 @@ def validate_environment(
         elif custom_llm_provider == "coreweave":
             if not any(os.environ.get(name) for name in _provider_api_key_env_vars(custom_llm_provider)):
                 missing_keys.append("FORGE_API_KEY")
+        elif custom_llm_provider == "kling":
+            if os.environ.get("KLING_AI_API_KEY"):
+                keys_in_environment = True
+            else:
+                missing_keys.append("KLING_AI_API_KEY")
         elif custom_llm_provider == "wandb":
             if "WANDB_API_KEY" in os.environ:
                 keys_in_environment = True
@@ -10684,6 +10689,8 @@ _FAILED_PROVIDER_LISTING_TTL_SECONDS: Final = 30
 def _provider_api_key_env_vars(provider: str) -> tuple[str, ...]:
     from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 
+    if provider == LlmProviders.KLING:
+        return ("KLING_AI_API_KEY",)
     if provider == LlmProviders.TOGETHER_AI:
         return TOGETHER_AI_API_KEY_ENV_VARS
     json_provider: Final = JSONProviderRegistry.get(provider)
@@ -13037,6 +13044,10 @@ class ProviderConfigManager:
             )
 
             return get_dashscope_family_video_config(provider.value)
+        elif LlmProviders.KLING == provider:
+            from litellm.llms.kling.videos.transformation import KlingVideoConfig
+
+            return KlingVideoConfig()
         elif LlmProviders.RUNWAYML == provider:
             from litellm.llms.runwayml.videos.transformation import RunwayMLVideoConfig
 

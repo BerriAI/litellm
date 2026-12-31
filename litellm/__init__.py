@@ -695,6 +695,7 @@ zai_models: Set[str] = set()
 bigmodel_models: Final[set[str]] = set()  # mutable-ok: provider registry is populated and extended at runtime
 deepseek_models: Set[str] = set()
 tencent_models: Set[str] = set()
+kling_models: Set[str] = set()
 runwayml_models: Set[str] = set()
 azure_ai_models: Set[str] = set()
 jina_ai_models: Set[str] = set()
@@ -893,6 +894,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "fal_ai": fal_ai_models,
             "deepseek": deepseek_models,
             "tencent": tencent_models,
+            "kling": kling_models,
             "runwayml": runwayml_models,
             "meta_llama": llama_models,
             "nscale": nscale_models,
@@ -1238,6 +1240,7 @@ def _known_models() -> frozenset[str]:
         | clf_ai_gateway_models
         | perplexity_models
         | set(maritalk_models)
+        | kling_models
         | runwayml_models
         | vertex_language_models
         | watsonx_models
@@ -1399,6 +1402,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "fal_ai": fal_ai_models,
         "deepseek": deepseek_models,
         "tencent": tencent_models,
+        "kling": kling_models,
         "runwayml": runwayml_models,
         "mistral": mistral_chat_models,
         "azure_ai": azure_ai_models,
