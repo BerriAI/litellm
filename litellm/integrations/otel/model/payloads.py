@@ -470,6 +470,8 @@ class LLMCallSpanData:
     cache_hit: bool | None = None
     saved_cache_cost: float | None = None
     used_client_oauth_token: bool | None = None
+    provider_request_model: str | None = None
+    model_group: str | None = None
 
     @classmethod
     def from_standard_logging_payload(
@@ -483,6 +485,7 @@ class LLMCallSpanData:
         trace: TraceControls | None = None,
         session_id: str | None = None,
         *,
+        provider_request_model: str | None = None,
         metadata_keys: tuple[str, ...] = (),
         named_user_id: str | None = None,
         operation: GenAIOperation | None = None,
@@ -517,6 +520,8 @@ class LLMCallSpanData:
             operation=resolved_operation,
             provider=resolve_provider(as_str(payload.get("custom_llm_provider"))),
             request_model=context.request_model,
+            provider_request_model=provider_request_model,
+            model_group=context.model_group if provider_request_model else None,
             response_model=context.response_model,
             response_id=as_str(response.get("id")),
             request_params=LLMRequestParams.from_model_parameters(params),

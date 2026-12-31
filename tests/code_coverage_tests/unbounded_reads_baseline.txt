@@ -83,6 +83,7 @@ litellm/proxy/management_endpoints/scim/scim_v2.py _users_named_by_member_value 
 litellm/proxy/management_endpoints/scim/scim_v2.py get_users prisma LiteLLM_UserTable count 0
 litellm/proxy/management_endpoints/scim/scim_v2.py merge_placeholder prisma LiteLLM_VerificationToken find_many 0
 litellm/proxy/management_endpoints/session_endpoints.py revoke_ui_session_keys prisma LiteLLM_VerificationToken find_many 0
+litellm/proxy/management_endpoints/tag_management_endpoints.py <module> raw-sql LiteLLM_DailyTagSpend FROM 0
 litellm/proxy/management_endpoints/tag_management_endpoints.py _get_internal_user_api_keys prisma LiteLLM_VerificationToken find_many 0
 litellm/proxy/management_endpoints/tag_management_endpoints.py list_tags prisma LiteLLM_DailyTagSpend group_by 0
 litellm/proxy/management_endpoints/team_endpoints.py <module> raw-sql LiteLLM_UserTable FROM 0
