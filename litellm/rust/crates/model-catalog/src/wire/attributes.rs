@@ -204,6 +204,8 @@ attributes! {
     web_search_billing_unit: WebSearchBillingUnit,
     /// USD cost per call of the GA web_search tool, keyed by search context size, where it differs from search_context_cost_per_query.
     web_search_tool_cost_per_query: SearchContextCostPerQuery,
+    /// Whether xAI takes `reasoning_effort: none` for this model.
+    xai_supports_none_reasoning_effort: bool,
 }
 
 /// The model whose provider token counter counts tokens for this entry.
@@ -760,6 +762,8 @@ mod tests {
     #[case::elevenlabs_realtime_dialogue_not_a_flag("elevenlabs_supports_realtime_dialogue", json!("yes"), false)]
     #[case::opencode_thinking_content_parts("opencode_supports_thinking_content_parts", json!(true), true)]
     #[case::opencode_thinking_content_parts_not_a_flag("opencode_supports_thinking_content_parts", json!("yes"), false)]
+    #[case::xai_none_reasoning_effort("xai_supports_none_reasoning_effort", json!(false), true)]
+    #[case::xai_none_reasoning_effort_not_a_flag("xai_supports_none_reasoning_effort", json!("no"), false)]
     #[case::mistral_expressiveness("mistral_supports_expressiveness", json!(false), true)]
     #[case::mistral_phoneme_hints_not_a_flag("mistral_supports_phoneme_hints", json!("yes"), false)]
     #[case::gemini_max_image_size("gemini_max_image_size", json!("8K"), true)]
