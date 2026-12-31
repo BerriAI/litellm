@@ -46,6 +46,7 @@ from litellm.litellm_core_utils.cli_token_utils import (
     is_cli_token_fresh,
     load_cli_token,
     load_cli_token_left_in_keychain,
+    probe_cli_token_store,
     read_cli_token,
     save_cli_token,
 )
@@ -374,6 +375,7 @@ def _fresh_stored_key(token_data: Mapping[str, object], vault: SecretVault) -> s
         _renewal_saver(vault, http),
         http,
         reload=_renewal_reader(vault),
+        probe_store=probe_cli_token_store,
         warn=_warn,
         lock_failure=_raise_credential_error,
     )
@@ -1320,12 +1322,20 @@ def print_token(ctx: click.Context, otel_headers: bool = False):
             _renewal_saver(vault, http),
             http,
             reload=_renewal_reader(vault),
+            probe_store=probe_cli_token_store,
             warn=_warn,
             lock_failure=_raise_credential_error,
         )
     )
+    store_refusal: Final = probe_cli_token_store() if renews and not api_key else None
     if not api_key:
-        click.echo(f"Key expired. Run '{_renewing_login_command(ctx_obj)}' again.", err=True)
+        click.echo(
+            f"Key expired and was not renewed, because {store_refusal.detail}. Fix that and run this command "
+            "again. No refresh was attempted, so the stored refresh token was not used."
+            if store_refusal is not None
+            else f"Key expired. Run '{_renewing_login_command(ctx_obj)}' again.",
+            err=True,
+        )
         sys.exit(1)
 
     click.echo(json.dumps({"Authorization": f"Bearer {api_key}"}) if otel_headers else api_key)

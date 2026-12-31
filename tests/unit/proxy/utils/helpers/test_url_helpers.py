@@ -217,6 +217,20 @@ def test_get_custom_url_falls_back_to_request_base(monkeypatch):
     }
 
 
+def test_get_custom_url_treats_an_empty_proxy_base_url_as_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_url_env(monkeypatch)
+    monkeypatch.setenv("PROXY_BASE_URL", "")
+
+    assert get_custom_url("https://request.example.com", "/ui") == "https://request.example.com/ui"
+
+
+def test_get_custom_url_adds_a_root_path_with_a_trailing_slash_only_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_url_env(monkeypatch)
+    monkeypatch.setenv("SERVER_ROOT_PATH", "/proxy/")
+
+    assert get_custom_url("https://request.example.com/proxy/", "/ui") == "https://request.example.com/proxy/ui"
+
+
 def test_get_custom_url_no_route_uses_root_path(monkeypatch):
     _clear_url_env(monkeypatch)
     monkeypatch.setenv("SERVER_ROOT_PATH", "/proxy")

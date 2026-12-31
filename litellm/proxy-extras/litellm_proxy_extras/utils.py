@@ -32,6 +32,7 @@ from litellm_proxy_extras.replica_identity import (
     apply_replica_identity_full,
 )
 from litellm_proxy_extras.request_log_indexes import (
+    REQUEST_LOG_INDEXES,
     ensure_request_log_indexes,
     filter_request_log_index_diff,
 )
@@ -69,8 +70,10 @@ _MIGRATION_DEADLOCK_MARKER = "deadlock detected"
 _MIGRATION_LOCK_TIMEOUT_MARKER = "canceling statement due to lock timeout"
 INDEX_REPAIR_ADVISORY_LOCK_KEY: Final = int.from_bytes(b"litellm", "big")
 _TRANSIENT_INDEX_SUFFIX_RE: Final = re.compile(r"_cc(?:new|old)\d*$")
+_SIZE_CAPPED_REQUEST_LOG_INDEXES: Final = tuple(index for index in REQUEST_LOG_INDEXES if index.max_bytes is not None)
 _INVALID_LITELLM_INDEXES_SQL: Final = (
-    "SELECT n.nspname, c.relname, pg_size_pretty(pg_table_size(t.oid)) "
+    "SELECT n.nspname AS schema, c.relname AS name, pg_size_pretty(pg_table_size(t.oid)) AS table_size, "
+    't.relname AS "table" '
     "FROM pg_index i "
     "JOIN pg_class c ON c.oid = i.indexrelid "
     "JOIN pg_class t ON t.oid = i.indrelid "
@@ -89,6 +92,11 @@ class _InvalidIndex:
     schema: str
     name: str
     table_size: str
+    table: str
+
+    @property
+    def left_to_the_request_log_index_build(self) -> bool:
+        return any(self.name == index.partition_index_name(self.table) for index in _SIZE_CAPPED_REQUEST_LOG_INDEXES)
 
 
 MAX_MIGRATE_DEPLOY_ATTEMPTS = 4
@@ -868,8 +876,11 @@ class ProxyExtrasDBManager:
     def _invalid_litellm_indexes(
         conn: "psycopg.Connection[tuple[str, str, str]]", schema: str
     ) -> tuple[_InvalidIndex, ...]:
-        rows: Final = conn.execute(_INVALID_LITELLM_INDEXES_SQL, (schema, "LiteLLM\\_%")).fetchall()
-        return tuple(_InvalidIndex(*row) for row in rows)
+        from psycopg.rows import class_row
+
+        with conn.cursor(row_factory=class_row(_InvalidIndex)) as cursor:
+            invalid: Final = cursor.execute(_INVALID_LITELLM_INDEXES_SQL, (schema, "LiteLLM\\_%")).fetchall()
+        return tuple(index for index in invalid if not index.left_to_the_request_log_index_build)
 
     @staticmethod
     def _index_repair(index: _InvalidIndex) -> tuple["psycopg.sql.Composed", str]:
@@ -1462,10 +1473,43 @@ class ProxyExtrasDBManager:
         )
 
     @staticmethod
+    def _memory_owner_deletion_triggers_installed(migration_sql: str) -> bool:
+        """False when the database cannot be checked, so the caller installs the triggers."""
+        database_url: Final = os.getenv("DATABASE_URL")
+        if not database_url:
+            return False
+        try:
+            import psycopg
+        except ImportError:
+            return False
+        try:
+            with psycopg.connect(
+                ProxyExtrasDBManager._strip_prisma_query_params(database_url),
+                connect_timeout=10,
+                autocommit=True,
+                client_encoding="utf8",
+            ) as conn:
+                row: Final = conn.execute(
+                    "SELECT count(*) FROM pg_trigger t "
+                    "JOIN pg_class c ON c.oid = t.tgrelid "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "JOIN pg_proc p ON p.oid = t.tgfoid "
+                    "WHERE n.nspname = %s AND t.tgname = 'litellm_delete_owned_memory' AND t.tgenabled IN ('O', 'A') "
+                    "AND c.relname IN ('LiteLLM_UserTable', 'LiteLLM_TeamTable', 'LiteLLM_OrganizationTable') "
+                    "AND strpos(%s, p.prosrc) > 0",
+                    (ProxyExtrasDBManager._prisma_schema_param(database_url) or "public", migration_sql),
+                ).fetchone()
+        except psycopg.Error:
+            return False
+        return row is not None and row[0] == 3
+
+    @staticmethod
     def apply_memory_owner_deletion_triggers() -> bool:
         """`prisma db push` applies the schema without running migrations, so the
         owner-delete triggers that clear scoped memory notes have to be installed
-        directly after a push. Safe to re-run: the migration drops and recreates them.
+        directly after a push. Skipped when they are already in place, because
+        recreating them locks the user, team, and organization tables, which blocks
+        live traffic and fails the boot when another transaction holds a row there.
         False fails the database setup, since without the triggers a recreated
         owner with the same ID can read the deleted owner's notes."""
         migration: Final = (
@@ -1481,6 +1525,8 @@ class ProxyExtrasDBManager:
                 migration,
             )
             return False
+        if ProxyExtrasDBManager._memory_owner_deletion_triggers_installed(migration.read_text(encoding="utf-8")):
+            return True
         schema_path: Final = ProxyExtrasDBManager._get_prisma_dir() + "/schema.prisma"
         try:
             prisma_toolchain.run_prisma(

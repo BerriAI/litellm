@@ -140,7 +140,9 @@ def test_no_unnamed_setting_is_ever_shown(params: dict[str, str], info: dict[str
 ADMIN: Final = NeedsProxyAdmin()
 CREATE: Final = NeedsPermissions(frozenset({Permission.GUARDRAIL_CREATE}))
 UPDATE: Final = NeedsPermissions(frozenset({Permission.GUARDRAIL_UPDATE}))
-APPROVE: Final = NeedsPermissions(frozenset({Permission.GUARDRAIL_APPROVE}))
+APPROVE: Final = NeedsPermissions(
+    frozenset({Permission.GUARDRAIL_SUBMISSION_READ, Permission.GUARDRAIL_SUBMISSION_APPROVE})
+)
 FILTER: Final = {"guardrail": "litellm_content_filter", "mode": "pre_call"}
 RUNS_INSIDE: Final = {"hide-secrets", "litellm_content_filter", "tool_permission", "block_code_execution"}
 ROLE_MAY_SET: Final = {
