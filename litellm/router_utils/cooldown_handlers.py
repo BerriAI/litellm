@@ -191,6 +191,7 @@ _API_KEY_HEADERS: Final = ("x-api-key", "x-goog-api-key")
 _HEADER_FIELDS: Final = ("extra_headers", "headers")
 _HEADERS_ADAPTER: Final = TypeAdapter(Mapping[object, object])
 _SCOPED_HEADER_ENTRIES_ADAPTER: Final = TypeAdapter(tuple[object, ...])
+_OBJECTS_ADAPTER: Final = TypeAdapter(tuple[object, ...])
 
 
 def mark_advisor_orchestration_failure(exception: BaseException) -> None:
@@ -1163,6 +1164,7 @@ def is_caller_credential_failure(
             deployment.litellm_params.model,
             call_type,
             _call_extra_header_names(call_params, router_defaults, deployment),
+            _merges_headers_in_any_case(call_type, provider or "", deployment, call_params),
         )
         if _blamed(_AUTH_REJECTED, status)
         else ()
@@ -1206,6 +1208,7 @@ def _caller_credential_headers(
     model: str,
     call_type: object,
     deployment_header_names: frozenset[str],
+    any_case: bool,
 ) -> tuple[tuple[str, str], ...]:
     """The credential headers the call sends that the provider authenticates it with on this route: only the
     provider and route pairs whose handler sends a caller's value in place of the deployment's own. They merge as
@@ -1215,12 +1218,12 @@ def _caller_credential_headers(
     read_by_provider: Final = (
         caller_headers.names if caller_headers is not None and call_type in caller_headers.call_types else _NO_HEADERS
     )
-    replaced: Final = _replaced_header_names(deployment_header_names, call_type)
+    replaced: Final = _replaced_header_names(deployment_header_names, any_case)
     headers_field: Final = MappingProxyType(
         {
             name: value
             for name, value in _spelled_credential_headers(call_params.get("headers")).items()
-            if _header_key(name, call_type) not in replaced
+            if _header_key(name, any_case) not in replaced
         }
     )
     scoped: Final = tuple(
@@ -1483,14 +1486,45 @@ def _call_extra_header_names(
     )
 
 
-def _header_key(name: str, call_type: object) -> str:
-    """How the route merges ``extra_headers`` over ``headers``: by exact spelling, so two spellings of one header both go
-    out, except on Responses, which replaces a header in any letter case."""
-    return name.lower() if call_type in _RESPONSES_CALL_TYPES else name
+def _merges_headers_in_any_case(
+    call_type: object, provider: str, deployment: Deployment, call_params: Mapping[str, object]
+) -> bool:
+    """Whether the call replaces a caller's ``headers`` entry with an ``extra_headers`` one in any letter case, as the
+    Responses API does, a Messages call the dispatcher sends there included. Elsewhere both spellings go out."""
+    if call_type in _RESPONSES_CALL_TYPES:
+        return True
+    if call_type not in _NATIVE_MESSAGES_CALL_TYPES:
+        return False
+    from litellm.messages.dispatch import (
+        _route_target,  # pyright: ignore[reportPrivateUsage]  # the dispatcher's own route choice
+    )
+    from litellm.rust_bridge.catalog import Target
+
+    model: Final = deployment.litellm_params.model.removeprefix(f"{provider}/")
+    sent_stops: Final = call_params.get("stop_sequences")
+    stop_sequences: Final = (
+        tuple(stop for stop in _OBJECTS_ADAPTER.validate_python(sent_stops) if isinstance(stop, str))
+        if isinstance(sent_stops, (list, tuple))
+        else ()
+    )
+    target: Final = _route_target(
+        model,
+        model,
+        provider or None,
+        deployment.model_info.model_dump(exclude_none=True),
+        deployment.litellm_params.api_base,
+        call_params.get("compaction") is not None,
+        stop_sequences or None,
+    )
+    return target is Target.RESPONSES
 
 
-def _replaced_header_names(names: frozenset[str], call_type: object) -> frozenset[str]:
-    return frozenset(_header_key(name, call_type) for name in names)
+def _header_key(name: str, any_case: bool) -> str:
+    return name.lower() if any_case else name
+
+
+def _replaced_header_names(names: frozenset[str], any_case: bool) -> frozenset[str]:
+    return frozenset(_header_key(name, any_case) for name in names)
 
 
 def _blamed(blamed_for: _AnyFailure | _OnlyStatuses, status: int) -> bool:

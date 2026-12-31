@@ -5309,15 +5309,25 @@ def test_a_header_the_named_credential_fills_or_a_null_request_field_keeps_off_i
 
 
 @pytest.mark.parametrize(
-    ("caller_header", "call_type", "caller_failure"),
+    ("caller_header", "call_type", "request_fields", "caller_failure"),
     [
-        pytest.param("openai-organization", "acompletion", True, id="other_spelling_goes_out_beside_it_on_chat"),
-        pytest.param("OpenAI-Organization", "acompletion", False, id="same_spelling_is_replaced_on_chat"),
-        pytest.param("openai-organization", "aresponses", False, id="any_spelling_is_replaced_on_responses"),
+        pytest.param("openai-organization", "acompletion", {}, True, id="other_spelling_goes_out_beside_it_on_chat"),
+        pytest.param("OpenAI-Organization", "acompletion", {}, False, id="same_spelling_is_replaced_on_chat"),
+        pytest.param("openai-organization", "aresponses", {}, False, id="any_spelling_is_replaced_on_responses"),
+        pytest.param(
+            "openai-organization", "aanthropic_messages", {}, False, id="any_spelling_is_replaced_on_messages_via_responses"
+        ),
+        pytest.param(
+            "openai-organization",
+            "aanthropic_messages",
+            {"stop_sequences": ["END"]},
+            True,
+            id="other_spelling_goes_out_beside_it_on_messages_via_chat",
+        ),
     ],
 )
 def test_a_caller_header_the_deployment_extra_headers_set_is_judged_by_how_the_route_merges_them(
-    caller_header: str, call_type: str, caller_failure: bool
+    caller_header: str, call_type: str, request_fields: Mapping[str, object], caller_failure: bool
 ) -> None:
     deployment: Final = Deployment(
         model_name="shared-model",
@@ -5327,7 +5337,10 @@ def test_a_caller_header_the_deployment_extra_headers_set_is_judged_by_how_the_r
             "extra_headers": {"OpenAI-Organization": "org-configured"},
         },
     )
-    details: Final = {"litellm_params": {"headers": {caller_header: "org-caller"}}, "call_type": call_type}
+    details: Final = {
+        "litellm_params": {"headers": {caller_header: "org-caller"}, **request_fields},
+        "call_type": call_type,
+    }
 
     assert is_caller_credential_failure(deployment, {}, details, 401, _ORGANIZATION_REJECTED) is caller_failure
 
