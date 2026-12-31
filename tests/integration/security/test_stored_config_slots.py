@@ -5,7 +5,7 @@ partial ``POST /model/update`` and rotated through ``PATCH /model/{id}/update``)
 B3 (``/credentials`` entry named by ``litellm_credential_name``), B4 (deployment
 ``aws_secret_access_key``), B4v and B4t (Vertex service-account JSON and the access token minted
 for it), B5 (team ``model_config`` credential override), E1 (guardrail ``api_key`` from config),
-G1 and G1b (sink credentials from env).
+G1 and G1b (sink credentials from env), I1 to I3 (an agent's key, proposed key and static header).
 
 Every test sends one ``/v1/chat/completions`` request (success, then provider 4xx) and then:
 
@@ -38,10 +38,11 @@ from urllib.parse import parse_qs
 
 import httpx
 import pytest
+from integration._support.agent_changes import ROOT, card
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from integration._support.client import Gateway, Scenario, eventually, object_value, string_value
-from integration._support.database import read_rows
+from integration._support.database import read_rows, write_rows
 from integration._support.sigv4 import encoded_path, signature
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import BaseModel, JsonValue
@@ -62,6 +63,8 @@ from integration.security._sweeps import (
     assert_no_hits,
     record_route_sweep,
     sweep_all,
+    sweep_responses,
+    sweep_routes,
     sweep_sink,
 )
 from litellm.types.guardrails import (
@@ -92,12 +95,15 @@ class _CreatedGuardrail(BaseModel):
 
 @pytest.fixture(scope="module")
 def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
-    """Shared proxy for slots created through the API, with team model_config overrides on."""
+    """Shared proxy for slots created through the API, with team model_config overrides and change requests on."""
 
     def configure(config: dict[str, object], _: str) -> None:
         settings: Final = config["litellm_settings"]
         assert isinstance(settings, dict)
         settings["enable_model_config_credential_overrides"] = True
+        general: Final = config["general_settings"]
+        assert isinstance(general, dict)
+        general["enable_change_requests"] = True
 
     with canary_rig(tmp_path_factory.mktemp("canary-stored-config"), configure=configure) as value:
         yield value
@@ -1054,3 +1060,78 @@ def test_sink_credentials_from_env_reach_only_their_sink(
             assert {(hit.slot, hit.location) for hit in report.routes.allowed} == {
                 (slot, "GET /get/config/callbacks as admin -> 200") for slot in ("G1", "G1b")
             }, report.routes.allowed
+
+
+@pytest.mark.timeout(240)
+def test_an_agents_credentials_are_read_back_by_no_get_route(rig: Rig, request: pytest.FixtureRequest) -> None:
+    live: Final = canary("I1")
+    proposed: Final = canary("I2")
+    header: Final = canary("I3")
+    marker: Final = canary(MARKER)
+    with rig.proxy.scenario() as scenario:
+        caller: Final = _caller(scenario, models=[CONFIG_MODEL])
+        viewer: Final = scenario.key(user_id=scenario.user(user_role="proxy_admin_viewer"))
+        name: Final = f"canary-agent-{uuid.uuid4().hex}"
+        agent_id: Final = string_value(
+            rig.proxy.post(
+                "/v1/agents",
+                {
+                    "agent_name": name,
+                    "agent_card_params": card(name, marker.value),
+                    "litellm_params": {"api_key": live.value},
+                    "static_headers": {"X-Protected": header.value},
+                },
+            )["agent_id"]
+        )
+        scenario.cleanups.callback(
+            write_rows, 'DELETE FROM "LiteLLM_AgentRevision" WHERE resource_id = %s', (agent_id,)
+        )
+        scenario.cleanups.callback(rig.proxy.request, "DELETE", f"/v1/agents/{agent_id}")
+        rig.proxy.post("/team/update", {"team_id": caller.team_id, "object_permission": {"agents": [agent_id]}})
+        editable: Final = rig.proxy.request(
+            "GET", f"{ROOT}/agents", params={"team_id": caller.team_id}, key=caller.key
+        )
+        assert editable.status_code == 200, editable.text
+        created: Final = rig.proxy.request(
+            "POST",
+            ROOT,
+            {
+                "resource_type": "agent",
+                "team_id": caller.team_id,
+                "resource_id": agent_id,
+                "made_from": editable.json()[0]["version"],
+                "change": {"litellm_params": {"api_key": proposed.value}},
+            },
+            key=caller.key,
+        )
+        assert created.status_code == 201, created.text
+        change_id: Final = string_value(created.json()["id"])
+
+        routes: Final = sweep_routes(
+            rig.proxy,
+            (marker, live, proposed, header),
+            {"change_id": change_id, "agent_id": agent_id, "team_id": caller.team_id, "user_id": caller.user_id},
+            callers={"admin": rig.proxy.key, "internal_user": caller.key, "proxy_admin_viewer": viewer},
+        )
+        record_route_sweep(routes, request.node.nodeid)
+        read: Final = {
+            f"GET {ROOT} as admin": 200,
+            f"GET {ROOT} as internal_user": 200,
+            f"GET {ROOT} as proxy_admin_viewer": 200,
+            f"GET {ROOT}/{change_id} as admin": 200,
+            f"GET {ROOT}/{change_id} as internal_user": 200,
+            f"GET {ROOT}/{change_id} as proxy_admin_viewer": 404,
+            "GET /v1/agents as admin": 200,
+            f"GET /v1/agents/{agent_id} as admin": 200,
+        }
+        assert {location: routes.statuses[location] for location in read} == read
+        assert not routes.unreachable, routes.unreachable
+        answers: Final = sweep_responses((editable, created), (live, proposed, header))
+        report: Final = SweepReport((*routes.hits, *answers), routes)
+        assert_marker_seen(report, {"S2": f"GET {ROOT}/{change_id} as admin -> 200"})
+        # A proxy admin edits an agent's static headers, so the agent's own routes hand them back.
+        editor: Final = ("GET /v1/agents as admin -> 200", f"GET /v1/agents/{agent_id} as admin -> 200")
+        leaked: Final = tuple(
+            hit for hit in report.credential_hits() if not (hit.slot == "I3" and hit.location in editor)
+        )
+        assert_no_hits(leaked, "an agent's credentials")

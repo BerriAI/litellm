@@ -11,7 +11,7 @@ use tokio::sync::OnceCell;
 
 use crate::{
     CallEvent, Command, ConnectError, Error, FailureKind, Feature, Namespace, Operation, Outcome,
-    Pipeline, RedisBatch, RedisConfig, RedisEvents, ServerVersion,
+    Pipeline, RedisBatch, RedisConfig, RedisEvents, ServerVersion, Timeouts,
     commands::{self, Op, Plan, Trips},
     connection::Connection,
     pubsub::{self, Subscriber, Subscription},
@@ -38,6 +38,7 @@ struct Shared {
     breaker: Option<Breaker>,
     events: Option<Arc<dyn RedisEvents>>,
     health_check: Option<Duration>,
+    timeouts: Timeouts,
     last_used: Mutex<Instant>,
     server_version: OnceCell<Option<ServerVersion>>,
     startup_connection: Mutex<Option<Connection>>,
@@ -77,9 +78,14 @@ impl RedisClient {
             breaker: config.breaker,
             events: config.events,
             health_check: config.health_check,
+            timeouts: config.timeouts,
             last_used: Mutex::new(Instant::now()),
             server_version: OnceCell::new(),
         })))
+    }
+
+    pub fn timeouts(&self) -> Timeouts {
+        self.0.timeouts
     }
 
     pub fn downgrade(&self) -> WeakRedisClient {

@@ -35,6 +35,7 @@ from litellm.proxy.common_utils.timezone_utils import (
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.proxy.db.rollup_lock_timeout import lock_timeout_sql
 from litellm.proxy.list_api.common import escape_like
 from litellm.proxy.management_helpers.customer_budget_usage import customer_budget_usage
 from litellm.redis.stores.auth_cache import AuthObject
@@ -702,7 +703,7 @@ class CustomerHierarchyStore:
         self.window_spend: TableActions[LiteLLM_BudgetWindowSpend] = db.litellm_budgetwindowspend  # pyright: ignore[reportAttributeAccessIssue]  # protocol accepts immutable query mappings
 
     async def lock_free_capacity(self, scope: str | None = None) -> None:
-        await self.db.query_raw("SELECT set_config('lock_timeout', $1, true)", f"{FREE_CAPACITY_LOCK_TIMEOUT_MS}ms")
+        await self.db.execute_raw(lock_timeout_sql(FREE_CAPACITY_LOCK_TIMEOUT_MS))
         if scope is None:
             await self.db.query_raw("SELECT 1 AS locked FROM pg_advisory_xact_lock($1)", FREE_CAPACITY_ADVISORY_LOCK)
             return

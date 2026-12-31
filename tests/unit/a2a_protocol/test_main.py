@@ -35,7 +35,6 @@ from litellm.a2a_protocol.utils import A2ARequestUtils
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.constants import DEFAULT_A2A_AGENT_TIMEOUT
 from litellm.llms.custom_httpx.http_handler import (
-    AsyncHTTPHandler,
     get_async_httpx_client,
     httpxSpecialProvider,
 )
@@ -351,10 +350,6 @@ class _RequestRecorder:
         return httpx.Response(200, json=self.rpc_reply)
 
 
-def _a2a_client_cache_key(timeout: float, provider: str = httpxSpecialProvider.A2AProvider) -> str:
-    return "async_httpx_client" + f"timeout_{timeout}" + provider
-
-
 async def _seed_shared_a2a_client(
     card=_AGENT_CARD,
     rpc_reply=_RPC_REPLY,
@@ -371,19 +366,13 @@ async def _seed_shared_a2a_client(
     active_recorder: Final = recorder or _RequestRecorder(
         card=card, rpc_reply=rpc_reply, rpc_stream_events=rpc_stream_events
     )
-    handler = AsyncHTTPHandler(timeout=DEFAULT_A2A_AGENT_TIMEOUT)
-    owned_client = handler.client
-    handler.client = httpx.AsyncClient(transport=httpx.MockTransport(active_recorder))
-    await owned_client.aclose()
-
-    litellm.in_memory_llm_clients_cache.set_cache(
-        key=_a2a_client_cache_key(DEFAULT_A2A_AGENT_TIMEOUT, provider), value=handler
-    )
-    seeded = get_async_httpx_client(
+    handler = get_async_httpx_client(
         llm_provider=provider,
         params={"timeout": DEFAULT_A2A_AGENT_TIMEOUT},
     )
-    assert seeded is handler, "cache key drifted from get_async_httpx_client; these tests would test nothing"
+    owned_client = handler.client
+    handler.client = httpx.AsyncClient(transport=httpx.MockTransport(active_recorder))
+    await owned_client.aclose()
 
     active_recorder.client = handler.client
     return active_recorder
@@ -1413,4 +1402,45 @@ async def test_agent_request_keeps_a_trace_context_the_agent_headers_already_car
     assert {name: sent.get(name) for name in ("traceparent", "tracestate")} == {
         "traceparent": forwarded.get("traceparent"),
         "tracestate": forwarded["tracestate"],
+    }
+
+
+@pytest.mark.parametrize(
+    "forwarded",
+    [
+        {"traceparent": "00-0123456789abcdef0123456789abcdef-1111222233334444-01", "tracestate": "vendor=abc"},
+        {"tracestate": "vendor=abc"},
+    ],
+)
+@pytest.mark.asyncio
+async def test_agent_request_carries_the_proxys_trace_context_when_ignoring_propagation(
+    forwarded: Mapping[str, str], isolated_client_cache: LLMClientCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from opentelemetry.sdk.trace import TracerProvider
+
+    from litellm.a2a_protocol import main as a2a_main
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "true")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
+    is_otel_v2_enabled.cache_clear()
+    recorder: Final = await _seed_shared_a2a_client()
+    server_span: Final = TracerProvider().get_tracer(__name__).start_span("Received Proxy Server Request")
+    span_context: Final = server_span.get_span_context()
+
+    try:
+        await a2a_main.asend_message(
+            request=_send_request("reply"),
+            api_base="http://127.0.0.1:9",
+            agent_extra_headers=forwarded,
+            metadata={"litellm_parent_otel_span": server_span},
+        )
+    finally:
+        is_otel_v2_enabled.cache_clear()
+    server_span.end()
+
+    sent: Final = recorder.rpc_requests[0]
+    assert {name: sent.get(name) for name in ("traceparent", "tracestate")} == {
+        "traceparent": f"00-{span_context.trace_id:032x}-{span_context.span_id:016x}-{span_context.trace_flags:02x}",
+        "tracestate": None,
     }

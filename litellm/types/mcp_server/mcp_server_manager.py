@@ -1,8 +1,8 @@
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Annotated, Any, Final, Literal, TypeAlias
+from typing import Annotated, Any, Final, Literal, Protocol, TypeAlias
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -136,6 +136,20 @@ def resolve_configured_oauth2_flow(
     return None
 
 
+def resolve_test_oauth2_flow(
+    *,
+    oauth2_flow: Literal["client_credentials", "authorization_code"] | None,
+    token_url: str | None,
+    client_id: str | None,
+    client_secret: str | None,
+) -> Literal["client_credentials", "authorization_code"] | None:
+    """The grant a test of an unsaved server signs in with."""
+    flow: Final = oauth2_flow or ("client_credentials" if client_id and client_secret and token_url else None)
+    # client_credentials requires token_url to fetch a token; without it the
+    # incoming auth header would be dropped with nothing to replace it.
+    return None if flow == "client_credentials" and not token_url else flow
+
+
 class MCPOAuthIdentityBinding(LiteLLMBaseModel):
     """Per-server policy binding stored per-user OAuth credentials to the authenticated LiteLLM caller.
 
@@ -159,6 +173,99 @@ class MCPOAuthIdentityBinding(LiteLLMBaseModel):
         if self.mode != "disabled" and (not per_user or delegated):
             return "oauth_identity_binding requires gateway-managed per-user OAuth2 credentials"
         return None
+
+
+def _is_http_url(value: str) -> bool:
+    parsed: Final = urlsplit(value)
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+class MCPAcceptedIssuer(LiteLLMBaseModel):
+    """One issuer whose forwarded tokens a server takes. Without ``jwks_url`` the keys come from the matching
+    ``litellm_jwtauth`` issuer, else OIDC discovery."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    issuer: str
+    jwks_url: str | None = None
+
+    @field_validator("issuer")
+    @classmethod
+    def _issuer_is_named(cls, issuer: str) -> str:
+        if not issuer.strip():
+            raise ValueError("issuer must not be blank")
+        return issuer
+
+    @field_validator("jwks_url")
+    @classmethod
+    def _jwks_url_is_http(cls, jwks_url: str | None) -> str | None:
+        if jwks_url is not None and not _is_http_url(jwks_url):
+            raise ValueError("jwks_url must be an http(s) URL")
+        return jwks_url
+
+    @model_validator(mode="after")
+    def _keys_can_be_found(self) -> Self:
+        if self.jwks_url is None and not _is_http_url(self.issuer):
+            raise ValueError("an issuer without jwks_url must be an http(s) URL")
+        return self
+
+
+def _no_issuer_twice(accepted: tuple[MCPAcceptedIssuer, ...]) -> tuple[MCPAcceptedIssuer, ...]:
+    if len({entry.issuer for entry in accepted}) != len(accepted):
+        raise ValueError("accepted_issuers lists an issuer twice")
+    return accepted
+
+
+MCPAcceptedIssuers: TypeAlias = Annotated[tuple[MCPAcceptedIssuer, ...], AfterValidator(_no_issuer_twice)]
+
+
+class TokenChecked(Protocol):
+    """What the token check rules read from a server, loaded or saved."""
+
+    @property
+    def auth_type(self) -> str | None: ...
+    @property
+    def accepted_audiences(self) -> Sequence[str]: ...
+    @property
+    def accepted_issuers(self) -> Sequence[MCPAcceptedIssuer]: ...
+    @property
+    def accepted_scopes(self) -> Sequence[str]: ...
+    @property
+    def required_scopes(self) -> Sequence[str]: ...
+    @property
+    def extra_headers(self) -> Sequence[str] | None: ...
+    @property
+    def oauth_passthrough(self) -> bool: ...
+    @property
+    def delegate_auth_to_upstream(self) -> bool: ...
+
+
+_FORWARDING_AUTH_TYPES: Final = (MCPAuth.true_passthrough, MCPAuth.oauth_delegate)
+
+
+def unused_issuers_error(server: TokenChecked) -> str | None:
+    """Why ``accepted_issuers`` may not be set on this server: it would never be read. Or None."""
+    if not server.accepted_issuers or server.auth_type in _FORWARDING_AUTH_TYPES:
+        return None
+    return "accepted_issuers needs auth_type true_passthrough or oauth_delegate"
+
+
+def token_check_error(server: TokenChecked) -> str | None:
+    """Why a server with these fields may not be saved or run, or None."""
+    if not server.accepted_audiences:
+        if server.accepted_scopes or server.required_scopes:
+            return "scope checks require at least one accepted_audiences entry"
+        return "accepted_issuers requires at least one accepted_audiences entry" if server.accepted_issuers else None
+    if server.auth_type in _FORWARDING_AUTH_TYPES:
+        return None
+    still_forwarded: Final = (
+        any(header.lower() == "authorization" for header in server.extra_headers or ())
+        or server.oauth_passthrough
+        or (server.auth_type == MCPAuth.oauth2 and server.delegate_auth_to_upstream)
+    )
+    if not still_forwarded:
+        return None
+    return "token checks need auth_type true_passthrough or oauth_delegate to forward the caller's Authorization"
 
 
 class MCPServerEventsConfig(LiteLLMBaseModel):
@@ -195,6 +302,10 @@ def _is_empty(value: object) -> bool:
     return not value
 
 
+def _is_unset(value: object) -> bool:
+    return value is None
+
+
 class MCPServer(LiteLLMBaseModel):
     auth_profile_id: str | None = Field(default=None, exclude=True)
     server_id: str
@@ -209,6 +320,7 @@ class MCPServer(LiteLLMBaseModel):
     authentication_token: str | None = None
     instructions: str | None = None
     mcp_info: MCPInfo | None = None
+    description: str | None = None
     extra_headers: list[str] | None = (
         None  # allow admin to specify which headers to forward from client to the MCP server
     )
@@ -244,15 +356,14 @@ class MCPServer(LiteLLMBaseModel):
     configured_authorization_url: str | None = None
     configured_token_url: str | None = None
     configured_registration_url: str | None = None
+    oauth_endpoints_from_config: bool = Field(default=False, frozen=True, exclude=True)
+    admin_trusted_oauth_urls: Mapping[str, str] = Field(default_factory=dict, frozen=True, exclude=True)
     configured_scopes: tuple[str, ...] | None = None
     # How the gateway authenticates to the upstream token endpoint. When
     # "client_secret_basic" the credentials go in an HTTP Basic Authorization
     # header (omitted from the body); None defaults to "client_secret_post".
     token_endpoint_auth_method: MCPTokenEndpointAuthMethod | None = None
-    # RFC 8707 resource indicator sent on this server's upstream oauth2 legs (authorize, both
-    # token grants, and the client_credentials fetch). None omits it, which is the default and
-    # today's behavior; "auto" derives the canonical URI from ``url``; any other value is sent
-    # verbatim. Resolved by ``oauth_utils.resolve_upstream_resource``.
+    # RFC 8707 resource for upstream OAuth and RFC 8693. "auto" derives it from the server URL.
     upstream_resource: str | None = None
     # Which upstream header carries the credential LiteLLM resolves for this server (the minted
     # OAuth token, or the static key). None keeps RFC 6750's default, ``Authorization``. An ESB or
@@ -338,7 +449,12 @@ class MCPServer(LiteLLMBaseModel):
     # forwarded; see ``client_meta_for_upstream``.
     forward_client_meta: bool = False
     dcr_bridge: bool | None = None
+    upstream_resource_metadata_url: str | None = Field(default=None, exclude=True)
+    registration_checked: bool = Field(default=False, exclude=True)
+    use_litellm_resource_url: bool = Field(default=False, exclude=True)
+    resource_metadata_cache_ttl_seconds: int | None = Field(default=None, exclude=True)
     accepted_audiences: tuple[str, ...] = Field(default_factory=tuple)
+    accepted_issuers: MCPAcceptedIssuers = Field(default=(), exclude_if=_is_empty)
     accepted_scopes: tuple[str, ...] = Field(default_factory=tuple)
     required_scopes: tuple[str, ...] = Field(default_factory=tuple)
     scopes_jwt_field: JwtClaimPath = None
@@ -377,7 +493,8 @@ class MCPServer(LiteLLMBaseModel):
     allow_sampling: bool = False
     allow_elicitation: bool = False
     events: MCPServerEventsConfig | None = None
-    additional_auth: MCPAuthProfiles | None = Field(default=None, exclude_if=_is_empty)
+    # () survives a dump: a server whose accounts were all removed still has accounts to refuse by.
+    auth_profiles: MCPAuthProfiles | None = Field(default=None, exclude_if=_is_unset)
     auth_profiles_unreadable: bool = Field(default=False, exclude_if=_is_empty)
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -405,6 +522,11 @@ class MCPServer(LiteLLMBaseModel):
     @property
     def effective_registration_url(self) -> str | None:
         return self.registration_url or self.configured_registration_url
+
+    @property
+    def needs_registration_discovery(self) -> bool:
+        pending: Final = self.upstream_resource_metadata_url is not None and not self.registration_checked
+        return not self.client_id and self.effective_registration_url is None and (self.is_dcr_bridge or pending)
 
     @property
     def has_client_credentials(self) -> bool:
@@ -444,7 +566,7 @@ class MCPServer(LiteLLMBaseModel):
     @field_validator("auth_profiles_unreadable")
     @classmethod
     def reject_unreadable_marker_beside_profiles(cls, unreadable: bool, info: ValidationInfo) -> bool:
-        if unreadable and info.data.get("additional_auth"):
+        if unreadable and info.data.get("auth_profiles"):
             raise ValueError("a server cannot carry readable auth profiles and report its stored ones as unreadable")
         return unreadable
 
@@ -595,3 +717,9 @@ class MCPServer(LiteLLMBaseModel):
         if self.oauth_passthrough is not True:
             return False
         return any(h.lower() == "authorization" for h in self.extra_headers)
+
+
+class BuiltinToolServer(MCPServer):
+    """A gateway-hosted, tools-only server with no upstream connection."""
+
+    model_config = ConfigDict(frozen=True)

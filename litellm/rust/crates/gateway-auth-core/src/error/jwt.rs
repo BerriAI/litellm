@@ -156,9 +156,21 @@ pub enum TokenError {
     SubjectNotString,
     #[error("JWT ID must be a string")]
     JtiNotString,
+    #[error("Token type (typ) {0:?} is not a JWT-SVID's, which is JWT or JOSE")]
+    NotAnSvidType(String),
+    #[error("Subject (sub) is not a SPIFFE ID")]
+    SubjectNotSpiffeId,
+    #[error("Subject (sub) is not in the issuer's SPIFFE trust domain")]
+    ForeignTrustDomain,
     /// `_get_decode_options`' `ValueError`, for an issuer with neither audience nor opt-out.
     #[error("audience must be provided unless disable_audience_validation=True")]
     AudienceRequired,
+    #[error("audience must be provided for an issuer with spiffe_trust_domain")]
+    SvidAudienceRequired,
+    #[error(
+        "Issuer (iss) matches no configured SPIFFE issuer, so its SPIFFE ID (sub) cannot be trusted"
+    )]
+    SpiffeIssuerNotMatched,
 }
 
 /// Why the selected JWK cannot check the token's signature (`PyJWK` and `prepare_key`).

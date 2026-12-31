@@ -1,5 +1,7 @@
 """``CustomLogger`` adapter on the OpenTelemetry span engine."""
 
+import json
+import re
 import sys
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
@@ -9,6 +11,7 @@ from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, cast
 
+import httpx
 from opentelemetry.context import Context, attach, detach, get_current
 from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk.trace import TracerProvider
@@ -26,15 +29,19 @@ from opentelemetry.trace import TracerProvider as ApiTracerProvider
 from typing_extensions import TypedDict, Unpack
 
 import litellm
-from litellm._internal_context import without_request_parent_otel_span
+from litellm._internal_context import nested_failure_spares_request_span, without_request_parent_otel_span
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.opentelemetry import (
+    _request_model,  # pyright: ignore[reportPrivateUsage]  # the v2 value has to match the v1 span's
+)
 from litellm.integrations.otel.emitter import SpanEmitter, stamp_error
 from litellm.integrations.otel.mappers import resolve_mappers
 from litellm.integrations.otel.model.baggage import promoted_baggage
 from litellm.integrations.otel.model.config import (
     DEFAULT_EMIT_BACKGROUND_SERVICE_SPANS,
     ExcludedServicesScope,
+    ExporterOwner,
     OpenTelemetryV2Config,
     excluded_db_systems_from,
     is_otel_v2_enabled,
@@ -44,6 +51,7 @@ from litellm.integrations.otel.model.config import (
 from litellm.integrations.otel.model.metadata import (
     LLMCallEvent,
     RequestIdentity,
+    allowlisted_metadata,
     auth_metadata,
     metadata_from_request_data,
     model_from_request_data,
@@ -58,17 +66,18 @@ from litellm.integrations.otel.model.payloads import (
     is_mcp_list_tools,
     is_mcp_tool_call,
 )
-from litellm.integrations.otel.model.semconv import Error
+from litellm.integrations.otel.model.semconv import Error, LiteLLMError
 from litellm.integrations.otel.model.spans import SpanRole, span_role_for_service
-from litellm.integrations.otel.model.utils import as_str_mapping, to_ns
+from litellm.integrations.otel.model.utils import as_str, as_str_mapping, to_ns
 from litellm.integrations.otel.plumbing.context import (
     active_phase,
     active_phase_span,
+    destination_backends,
+    exporting_request_destinations,
     inbound_user_id,
     is_recordable_span,
     mcp_message_transport_span,
     post_response_root,
-    request_destinations,
     request_root_http_route,
     request_root_span,
     request_traces_excluded,
@@ -89,6 +98,7 @@ from litellm.integrations.otel.plumbing.metrics import (
 from litellm.integrations.otel.plumbing.named_trace import named_trace_of, named_trace_scope, sdk_named_trace_id
 from litellm.integrations.otel.plumbing.providers import (
     LITELLM_TRACER_NAME,
+    any_destination_captures_content,
     attach_tenant_fan_out,
     build_tracer_provider,
     get_event_logger,
@@ -98,7 +108,10 @@ from litellm.integrations.otel.plumbing.providers import (
     resolve_meter_provider,
 )
 from litellm.integrations.otel.plumbing.routing import TenantTracerCache
-from litellm.types.utils import captures_span_content
+from litellm.litellm_core_utils.attempt_settlement import current_attempt_answered
+from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
+from litellm.litellm_core_utils.dot_notation_indexing import get_nested_value
+from litellm.proxy.request_auth_context import REQUEST_AUTH
 
 if TYPE_CHECKING:
     from opentelemetry.metrics import MeterProvider
@@ -113,6 +126,26 @@ if TYPE_CHECKING:
     )
 
 _published_v2_provider: ApiTracerProvider | None = None
+_MODEL_IN_URL: Final = re.compile(r"(?<=/openai/deployments/)[^/]+|(?<=/models/)(?!count-tokens:)[^/:]+(?=:\w+/?$)")
+
+
+def _pass_through_request_model(kwargs: Mapping[str, object]) -> str | None:
+    """The model a pass-through call sent. ``kwargs["model"]`` can be the served one.
+
+    Azure and Google pick the model by the URL whatever the body says, except Vertex's ``count-tokens``.
+    """
+    sent: Final = as_str_mapping(kwargs.get("passthrough_logging_payload")) or MappingProxyType({})
+    if in_url := _MODEL_IN_URL.search((as_str(sent.get("url")) or "").partition("?")[0]):
+        return in_url.group()
+    body: Final = as_str_mapping(sent.get("request_body")) or MappingProxyType({})
+    prefix: Final = "models/" if kwargs.get("custom_llm_provider") == "gemini" else ""
+    return (as_str(body.get("model")) or "").removeprefix(prefix)
+
+
+def _provider_request_model(kwargs: Mapping[str, object]) -> str | None:
+    """The model sent to the provider, or None for a pass-through call logged as ``unknown``."""
+    model: Final = _pass_through_request_model(kwargs) or _request_model(kwargs)
+    return None if model == "unknown" else model
 
 
 def _span_error_from_exception(
@@ -120,6 +153,7 @@ def _span_error_from_exception(
     *,
     status_code: int | None = None,
     traceback_str: str | None = None,
+    capture_content: bool = False,
 ) -> SpanError:
     """A ``SpanError`` for a proxy-level failure that never produced a
     ``StandardLoggingPayload`` (auth / validation / malformed-body rejections),
@@ -127,10 +161,22 @@ def _span_error_from_exception(
     failed LLM call does. ``status_code`` pins ``error.code`` to the real response
     status, matching v1's SERVER-span behavior."""
     from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+    from litellm.litellm_core_utils.provider_error_fields import (
+        redact_prompt_fields_from_provider_error,
+    )
 
     info: Final = StandardLoggingPayloadSetup.get_error_information(
         original_exception=exception,
         traceback_str=traceback_str,
+    )
+    provider_fields: Final = info.get("provider_specific_fields")
+    serialized_provider_fields: Final = (
+        json.dumps(
+            provider_fields if capture_content else redact_prompt_fields_from_provider_error(provider_fields),
+            default=str,
+        )
+        if provider_fields
+        else None
     )
     return SpanError(
         error_type=info.get("error_class") or info.get("error_code") or None,
@@ -138,7 +184,57 @@ def _span_error_from_exception(
         code=str(status_code) if status_code is not None else (info.get("error_code") or None),
         stack_trace=info.get("traceback") or None,
         llm_provider=info.get("llm_provider") or None,
+        provider_specific_fields=serialized_provider_fields,
     )
+
+
+_FAILED_PROVIDER_CALL_ATTRIBUTE: Final = "litellm_otel_failed_provider_call_id"
+_FAILED_REQUEST_ATTRIBUTE: Final = "litellm_otel_failed_the_request"
+
+
+def _provider_answered(kwargs: Mapping[str, object]) -> bool:
+    """Whether the provider already answered the call logged as failed, so that what failed is a guardrail or a
+    response check. One on the deployment runs inside the answered attempt, or after the Messages route stored the
+    provider's reply, and one on the request runs once the answer is priced."""
+    reply: Final = kwargs.get("httpx_response")
+    replied: Final = isinstance(reply, httpx.Response) and reply.is_success and kwargs.get("stream") is not True
+    return replied or current_attempt_answered(kwargs.get("litellm_call_id")) or "_accounting_usage_observed" in kwargs
+
+
+def _mark_failed_provider_call(kwargs: Mapping[str, object]) -> None:
+    """Record on the error of a call that was handed to a provider which call it failed."""
+    from openai import OpenAIError
+
+    from litellm.llms.base_llm.chat.transformation import BaseLLMException
+
+    exception: Final = kwargs.get("exception")
+    if not isinstance(exception, (OpenAIError, BaseLLMException)):
+        return
+    awaiting_provider: Final = (
+        isinstance(kwargs.get("current_attempt_api_call_start_time"), datetime)
+        and not _provider_answered(kwargs)
+        and not LLMCallEvent.from_dict(kwargs).is_no_upstream_call
+    )
+    if awaiting_provider:
+        setattr(exception, _FAILED_PROVIDER_CALL_ATTRIBUTE, kwargs.get("litellm_call_id"))
+
+
+def _confirm_failed_request(exception: Exception, request_call_id: object) -> None:
+    """Confirm that ``exception`` is the provider's error for the request itself, not for another call such as a
+    guardrail's own. An overload reaches the failure hook as a copy of the error the route is still handling."""
+    for error in (exception, sys.exc_info()[1]):
+        failed_call_id = getattr(error, _FAILED_PROVIDER_CALL_ATTRIBUTE, None)
+        if failed_call_id is not None and failed_call_id == request_call_id:
+            setattr(error, _FAILED_REQUEST_ATTRIBUTE, True)
+
+
+def _answers_provider_failure(exception: "Exception | None") -> bool:
+    """Whether ``exception`` was built around the provider's error for the request itself.
+    A route that returns its error response without raising leaves that error as the one being handled."""
+    if exception is None:
+        return False
+    answered: Final = exception.__cause__ or exception.__context__ or sys.exc_info()[1]
+    return getattr(answered, _FAILED_REQUEST_ATTRIBUTE, False) is True
 
 
 # Any callback whose class belongs to one of these modules is "the OTel
@@ -155,6 +251,7 @@ _OTEL_MODULES: Final = (
 # stays flat on a long-running proxy while covering every concurrent in-flight
 # call.
 _OPEN_CALLS_MAX: Final = 10_000
+SERVER_SPAN_METADATA_PREFIX: Final = "litellm."
 
 
 def _request_trace_links(context: Context | None) -> tuple[Link, ...] | None:
@@ -245,7 +342,7 @@ class OpenTelemetryV2(CustomLogger):
         self._emitter = SpanEmitter(
             self.tracer,
             self.config,
-            mappers=resolve_mappers(self.config.mapper_names),
+            mappers=resolve_mappers(self.config.mapper_names, self.config.semconv_message_parts),
             event_recorder=self._init_events(logger_provider),
         )
         self._tenant_tracers = TenantTracerCache(
@@ -292,9 +389,12 @@ class OpenTelemetryV2(CustomLogger):
             return None
         return GenAIEventRecorder(get_event_logger(provider, LITELLM_TRACER_NAME), provider.resource)
 
-    def _capture_span_content(self) -> bool:
-        return self.config.capture_span_content or any(
-            captures_span_content(destination.capture_message_content) for destination in request_destinations()
+    def _capture_span_content(self, span: Span | None = None) -> bool:
+        """Whether content is captured: for ``span``, a destination that already dropped
+        its trace no longer asks for any."""
+        trace_id: Final = span.get_span_context().trace_id if span is not None else 0
+        return self.config.capture_span_content or any_destination_captures_content(
+            exporting_request_destinations(trace_id), _published_v2_provider or self.tracer_provider
         )
 
     # ====================================================================== #
@@ -454,6 +554,7 @@ class OpenTelemetryV2(CustomLogger):
             return
         if self._emit_mcp_list_tools(kwargs, start_time, end_time):
             return
+        _mark_failed_provider_call(kwargs)
         self._close_llm_call(kwargs, start_time, end_time)
         self._record_failure_metrics(kwargs, start_time, end_time)
 
@@ -463,6 +564,7 @@ class OpenTelemetryV2(CustomLogger):
         start_time: datetime | float | None,
         end_time: datetime | float | None,
     ) -> None:
+        _mark_failed_provider_call(kwargs)
         self._close_llm_call(kwargs, start_time, end_time)
 
     def _seed_identity_baggage(self, identity: RequestIdentity, model: str | None, context: Context) -> Context:
@@ -580,7 +682,11 @@ class OpenTelemetryV2(CustomLogger):
         rejected at the gate or blocked by a pre-call guardrail before any upstream
         call — so there is nothing to record and no phantom span.
         """
-        call: Final = LLMCallEvent.from_dict(kwargs)
+        call: Final = LLMCallEvent.from_dict(
+            kwargs,
+            langfuse_defaults="langfuse" in self.config.mapper_names
+            or ExporterOwner.LANGFUSE_OTEL in destination_backends(),
+        )
         call_id: Final = call.call_id
         # ``pop`` is the dedup: this method runs from both the success and failure
         # paths, and whichever fires first removes the carrier and closes the span.
@@ -601,6 +707,7 @@ class OpenTelemetryV2(CustomLogger):
                 start_time,
                 end_time,
                 sdk_named_trace_id(as_str_mapping(kwargs.get("litellm_params")) or MappingProxyType({})),
+                _provider_request_model(kwargs) if self.config.provider_model_as_request_model else None,
             )
         finally:
             # After the span has ended, so a release-triggered provider shutdown
@@ -638,6 +745,7 @@ class OpenTelemetryV2(CustomLogger):
         start_time: datetime | float | None,
         end_time: datetime | float | None,
         named_trace_id: int | None,
+        provider_request_model: str | None,
     ) -> Span | None:
         payload: Final = call.payload
         call_id: Final = _llm_attempt_key(call)
@@ -652,7 +760,8 @@ class OpenTelemetryV2(CustomLogger):
             return None
         data: Final = LLMCallSpanData.from_standard_logging_payload(
             payload,
-            capture_content=self._capture_span_content(),
+            capture_content=self._capture_span_content(carrier.span if carrier is not None else None),
+            provider_request_model=provider_request_model,
             time_to_first_chunk_seconds=call.time_to_first_chunk_seconds,
             completion_start_seconds=call.completion_start_seconds,
             request_route=request_root_http_route(),
@@ -891,7 +1000,12 @@ class OpenTelemetryV2(CustomLogger):
                 yield span
             except Exception as exc:
                 if is_recordable_span(span):
-                    stamp_error(span, _span_error_from_exception(exc), record_event=False, set_status=False)
+                    stamp_error(
+                        span,
+                        _span_error_from_exception(exc, capture_content=self._capture_span_content()),
+                        record_event=False,
+                        set_status=False,
+                    )
                 raise
 
     def add_phase_event(self, name: str, attributes: Mapping[str, str | int] | None = None) -> None:
@@ -899,6 +1013,51 @@ class OpenTelemetryV2(CustomLogger):
         span: Final = request_root_span() or get_current_span()
         if is_recordable_span(span):
             span.add_event(name, attributes)
+
+    def stamp_server_span_metadata(self, request_data: object) -> None:
+        """Put the ``server_span_metadata_keys`` values ``request_data`` holds now on the request's server span, as
+        ``litellm.spend_logs_metadata.<key>``.
+
+        The proxy calls this once the values are final: after the post-call guardrails of a non-streaming response,
+        when a stream starts and again after its last chunk, and when a request that passed auth fails. A dotted key
+        reads a nested value. A request that turned this logger off, such as with ``no-log``, gets none. A failure
+        here is logged and never fails the request.
+        """
+        if not self.config.server_span_metadata_keys:
+            return
+        try:
+            self._stamp_server_span_metadata(as_str_mapping(request_data) or {})
+        except Exception:  # noqa: BLE001  # telemetry must not turn a served request into an error
+            verbose_logger.exception("server_span_metadata_keys: stamping the server span failed")
+
+    def _stamp_server_span_metadata(self, data: Mapping[str, object]) -> None:
+        keys: Final = self.config.server_span_metadata_keys
+        span: Final = request_root_span()
+        if span is None or not span.is_recording():
+            return
+        if self._opted_out_of_logging(data):
+            return
+        logged: Final = as_str_mapping(data.get(get_metadata_variable_name_from_kwargs(data))) or {}
+        scope: Final[Mapping[str, object]] = {"spend_logs_metadata": logged.get("spend_logs_metadata")}
+        resolved: Final[Mapping[str, object]] = {key: get_nested_value(scope, key) for key in keys}
+        values: Final = {
+            key: str(value) for key, value in resolved.items() if isinstance(value, (str, bool, int, float))
+        }
+        span.set_attributes(
+            {f"{SERVER_SPAN_METADATA_PREFIX}{key}": value for key, value in allowlisted_metadata(values, keys).items()}
+        )
+
+    def _opted_out_of_logging(self, data: Mapping[str, object]) -> bool:
+        """Whether the request turned this logger off, read from its logging object, or from ``no-log`` on a failure
+        whose request data no longer carries that object."""
+        from litellm.litellm_core_utils.litellm_logging import Logging
+
+        logging_obj: Final = data.get("litellm_logging_obj")
+        if isinstance(logging_obj, Logging):
+            return not logging_obj.should_run_callback(
+                self, logging_obj.model_call_details.get("litellm_params") or {}, "async_success"
+            )
+        return data.get("no-log") is True and not litellm.global_disable_no_log_param
 
     def set_phase_attributes(self, attributes: Mapping[str, str | int | float | bool]) -> None:
         span: Final = active_phase_span()
@@ -935,15 +1094,21 @@ class OpenTelemetryV2(CustomLogger):
         error message. The instrumentor still owns the span's lifecycle, so this
         never ends it. The exception event is recorded only when nothing stamped
         this span already — ``async_post_call_failure_hook`` and the ``auth`` phase
-        span record their own, and a second event would duplicate it — while the
-        attributes are always restamped so ``error.code`` stays pinned to the real
-        response status."""
+        span record their own, and a second event would duplicate it. When the
+        hook stamped a provider's error on an authenticated request and ``exception``
+        is only the ``ProxyException`` around it, the stamp stays and just
+        ``error.code`` is repinned to the real response status."""
         if span is None or not is_recordable_span(span):
             return
         already_stamped: Final = Error.TYPE in (getattr(span, "attributes", None) or ())
+        if already_stamped and REQUEST_AUTH.get() is not None and _answers_provider_failure(exception):
+            span.set_attribute(LiteLLMError.CODE, str(status_code))
+            return
         stamp_error(
             span,
-            _span_error_from_exception(exception, status_code=status_code),
+            _span_error_from_exception(
+                exception, status_code=status_code, capture_content=self._capture_span_content()
+            ),
             record_event=not already_stamped,
         )
 
@@ -966,10 +1131,18 @@ class OpenTelemetryV2(CustomLogger):
         gateway published for this specific message. Without that, a failed tool
         call aimed its error at the ``initialize`` request's finished span and the
         SDK dropped it, leaving the POST that actually failed unmarked."""
+        if REQUEST_AUTH.get() is not None and self is _registered_v2_logger():
+            self.stamp_server_span_metadata(request_data)
         span: Final = mcp_message_transport_span() or request_root_span() or user_api_key_dict.parent_otel_span
-        if span is None or not is_recordable_span(span):
+        if span is None or not is_recordable_span(span) or nested_failure_spares_request_span():
             return
-        stamp_error(span, _span_error_from_exception(original_exception, traceback_str=traceback_str))
+        _confirm_failed_request(original_exception, request_data.get("litellm_call_id"))
+        stamp_error(
+            span,
+            _span_error_from_exception(
+                original_exception, traceback_str=traceback_str, capture_content=self._capture_span_content()
+            ),
+        )
         return
 
     def emit_guardrail_span(self, entry: "StandardLoggingGuardrailInformation") -> None:
@@ -1220,6 +1393,12 @@ def phase_attributes(attributes: Mapping[str, str | int | float | bool]) -> None
     logger: Final = _registered_v2_logger()
     if logger is not None:
         logger.set_phase_attributes(attributes)
+
+
+def stamp_server_span_metadata(request_data: object) -> None:
+    logger: Final = _registered_v2_logger()
+    if logger is not None:
+        logger.stamp_server_span_metadata(request_data)
 
 
 def build_otel_v2_logger(

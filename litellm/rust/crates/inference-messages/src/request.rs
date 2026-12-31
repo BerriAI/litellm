@@ -39,7 +39,7 @@ use litellm_llms::base_llm::{
     },
     messages::{
         context::MessagesTransformContext,
-        final_turn::final_turn_opens_with_unsigned_thinking,
+        final_turn::{final_turn_opens_with_thinking, final_turn_opens_with_unsigned_thinking},
         tools::ToolCustomField,
         transformation::{BaseMessagesConfig, FederatedEnvironment},
     },
@@ -265,6 +265,7 @@ pub(super) async fn provider_call(
         .native_output_fallback(&trimmed, &transform_context)
         .map(|fallback_context| (trimmed.clone(), fallback_context));
     let transform_context = MessagesTransformContext {
+        caller_final_turn_opens_with_thinking: final_turn_opens_with_thinking(&trimmed.messages),
         caller_final_turn_opens_with_unsigned_thinking: final_turn_opens_with_unsigned_thinking(
             &trimmed.messages,
         ),

@@ -136,8 +136,7 @@ class TestExtractMessageOutputItemsIntegration:
 
     def test_detects_images_and_creates_image_generation_call(self):
         """Should detect images in message and create image_generation_call output"""
-        mock_response = Mock(spec=ModelResponse)
-        mock_response.id = "integration_test_123"
+        mock_response = ModelResponse(id="integration_test_123")
 
         mock_message = Mock(spec=Message)
         mock_message.images = [

@@ -13,6 +13,7 @@ from litellm.cost.shared.token_cost import (
     get_token_type_cost_breakdown,
 )
 from litellm.cost.chat.providers.fireworks_ai import cost_per_token
+from litellm.cost.dispatch import cost_per_token as dispatch_cost_per_token
 from litellm.types.utils import (
     CompletionTokensDetailsWrapper,
     OffPeakPricing,
@@ -52,6 +53,46 @@ def test_warm_call_cheaper_than_cold_call():
     warm_prompt_cost, _ = cost_per_token(model=MODEL, usage=_usage(prompt_tokens, 7020, completion_tokens))
 
     assert warm_prompt_cost < cold_prompt_cost
+
+
+PRIORITY_MODEL = "accounts/fireworks/models/priority-tier-test"
+
+
+@pytest.mark.parametrize(
+    ("service_tier", "input_cost", "cache_read_cost", "output_cost"),
+    [
+        (None, 1e-07, 1e-08, 4e-07),
+        ("priority", 3e-07, 5e-08, 9e-07),
+        ("Priority", 3e-07, 5e-08, 9e-07),
+    ],
+)
+def test_a_priority_tier_call_is_billed_at_the_rows_priority_rates(
+    service_tier: str | None, input_cost: float, cache_read_cost: float, output_cost: float
+):
+    """Regression: a Fireworks call served on the priority tier was billed at the standard rates."""
+    litellm.model_cost = {  # test-quality-ok: the restore_model_cost fixture returns litellm.model_cost to the original object after each test
+        **litellm.model_cost,
+        f"fireworks_ai/{PRIORITY_MODEL}": {
+            "litellm_provider": "fireworks_ai",
+            "mode": "chat",
+            "input_cost_per_token": 1e-07,
+            "cache_read_input_token_cost": 1e-08,
+            "output_cost_per_token": 4e-07,
+            "input_cost_per_token_priority": 3e-07,
+            "cache_read_input_token_cost_priority": 5e-08,
+            "output_cost_per_token_priority": 9e-07,
+        },
+    }
+
+    prompt_cost, completion_cost = dispatch_cost_per_token(
+        model=PRIORITY_MODEL,
+        custom_llm_provider="fireworks_ai",
+        usage_object=_usage(prompt_tokens=1000, cached_tokens=300, completion_tokens=200),
+        service_tier=service_tier,
+    )
+
+    assert math.isclose(prompt_cost, (700 * input_cost) + (300 * cache_read_cost), rel_tol=1e-10)
+    assert math.isclose(completion_cost, 200 * output_cost, rel_tol=1e-10)
 
 
 OFF_PEAK_MODEL = "accounts/fireworks/models/off-peak-test"

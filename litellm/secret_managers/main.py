@@ -178,7 +178,7 @@ def _resolve_secret_manager_request(
     skip_unlisted_kms: bool = False,
 ) -> tuple[object, str, KeyManagementSettings | None] | None:
     key_management_system: Final = configured_key_management_system()
-    key_management_settings: Final = _configured_key_management_settings()
+    key_management_settings: Final = configured_key_management_settings()
     client: Final = _SECRET_MANAGER_CLIENT.validate_python(litellm.secret_manager_client)
     configured_manager: Final = (key_management_system or KeyManagementSystem.LOCAL).value
     key_manager: Final = resolve_secret_manager_type(client, configured_manager)
@@ -486,7 +486,7 @@ def configured_key_management_system() -> KeyManagementSystem | None:
     return litellm._key_management_system
 
 
-def _configured_key_management_settings() -> KeyManagementSettings | None:
+def configured_key_management_settings() -> KeyManagementSettings | None:
     return litellm._key_management_settings
 
 
@@ -494,7 +494,7 @@ def read_secret_from_manager(secret_name: str) -> str | None:
     """Read `secret_name` from the configured secret manager, raising what the manager raises instead of
     falling back to the environment the way `get_secret` does."""
     key_management_system: Final = configured_key_management_system()
-    key_management_settings: Final = _configured_key_management_settings()
+    key_management_settings: Final = configured_key_management_settings()
     is_hosted: Final = secret_manager_would_be_consulted(secret_name)
     return get_secret_from_manager(
         client=_SECRET_MANAGER_CLIENT.validate_python(litellm.secret_manager_client),
@@ -661,7 +661,7 @@ def secret_manager_would_be_consulted(secret_name: str) -> bool:
 
 def secret_is_listed_in_hosted_keys(secret_name: str) -> bool:
     """Whether `hosted_keys` names `secret_name` and a `get_secret` read for it would reach the hosted manager."""
-    key_management_settings: Final = _configured_key_management_settings()
+    key_management_settings: Final = configured_key_management_settings()
     if key_management_settings is None or key_management_settings.hosted_keys is None:
         return False
     return secret_manager_would_be_consulted(secret_name)

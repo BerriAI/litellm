@@ -30,8 +30,10 @@ const performanceAlert = {
 let openAlerts = [performanceAlert];
 let rejectAlerts = false;
 let rejectDeprecations = false;
+let uiSettingsValues: Record<string, unknown> = {};
 
 beforeEach(() => {
+  uiSettingsValues = {};
   role = "proxy_admin";
   alertRequests.length = 0;
   openAlerts = [performanceAlert];
@@ -64,7 +66,7 @@ beforeEach(() => {
         if (rejectAlerts) return Response.json({ detail: "Unavailable" }, { status: 503 });
         return Response.json({ data: openAlerts, next_cursor: "next-page" });
       }
-      if (url.endsWith("/get/ui_settings")) return Response.json({ values: {} });
+      if (url.endsWith("/get/ui_settings")) return Response.json({ values: uiSettingsValues });
       if (url.endsWith("/litellm/.well-known/litellm-ui-config")) {
         const config = {
           server_root_path: "",
@@ -152,6 +154,18 @@ describe("dashboard header controls", () => {
     expect(within(tools).getByRole("link", { name: "Docs", exact: true })).toBeVisible();
     expect(within(tools).queryByRole("link", { name: "Blog", exact: true })).not.toBeInTheDocument();
     expect(within(tools).queryByRole("link", { name: "Discord", exact: true })).not.toBeInTheDocument();
+  });
+
+  it("drops latest posts and the Blog link when the deployment hides blog posts", async () => {
+    uiSettingsValues = { disable_blog_posts: true };
+    const { user } = renderHeader();
+    await user.click(screen.getByRole("button", { name: /Notifications/ }));
+    const tools = await screen.findByRole("dialog", { name: "Notifications" });
+    expect(await within(tools).findByRole("link", { name: "Discord", exact: true })).toBeVisible();
+    expect(within(tools).getByRole("link", { name: "Docs", exact: true })).toBeVisible();
+    expect(within(tools).queryByRole("link", { name: "Blog", exact: true })).not.toBeInTheDocument();
+    expect(within(tools).queryByRole("link", { name: /Gateway update/ })).not.toBeInTheDocument();
+    expect(fetch).not.toHaveBeenCalledWith(expect.stringMatching(/\/public\/litellm_blog_posts$/));
   });
 
   it("allows filtering and selecting a worker", async () => {
