@@ -983,17 +983,39 @@ async def test_a_parallel_copy_picked_from_a_mixed_pool_still_runs_after_the_seq
 
 
 _COUNTING_GUARDRAIL_MODULE: Final = """
+from collections.abc import Mapping
+
+from litellm.caching import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.types.utils import CallTypesLiteral
 
 
 class CountingGuardrail(CustomGuardrail):
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self._checks = 0
+    def __init__(
+        self,
+        guardrail_name: str,
+        event_hook: str,
+        default_on: bool,
+        run_in_parallel: bool,
+        **unused_litellm_params: object,
+    ) -> None:
+        super().__init__(
+            guardrail_name=guardrail_name,
+            event_hook=event_hook,
+            default_on=default_on,
+            run_in_parallel=run_in_parallel,
+        )
+        self._checks: int = 0
 
-    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: Mapping[str, object],
+        call_type: CallTypesLiteral,
+    ) -> None:
         self._checks += 1
-        return data
 """
 
 
