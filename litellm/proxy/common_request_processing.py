@@ -122,6 +122,7 @@ from litellm.litellm_core_utils.core_helpers import (
     http_error_status,
     independent_snapshot,
     is_expected_client_error,
+    lax_bool,
     map_finish_reason,
     process_response_headers,
     proxy_request_headers,
@@ -3290,6 +3291,11 @@ async def _cancel_llm_call_on_client_disconnect(
         )
 
 
+def cancel_on_disconnect_enabled(setting: object) -> bool:
+    parsed: Final = lax_bool(setting)
+    return bool(setting) if parsed is None else parsed
+
+
 async def await_llm_call_cancelling_on_disconnect(
     request: Request,
     llm_api_call: "asyncio.Future[_LlmCallT]",
@@ -4869,6 +4875,7 @@ class ProxyBaseLLMRequestProcessing:
         if contents:
             self.data["contents"] = contents
 
+        cancels_on_disconnect: Final = cancel_on_disconnect_enabled(general_settings.get("cancel_on_disconnect"))
         try:
             ### ROUTE THE REQUEST ###
             # Do not change this - it should be a constant time fetch - ALWAYS
@@ -4892,7 +4899,7 @@ class ProxyBaseLLMRequestProcessing:
                         # create_response watches for a disconnect (#51393).
                         if (
                             streams and route_type in ("acompletion", "aimage_edit", "agenerate_content_stream")
-                        ) or general_settings.get("cancel_on_disconnect", False):
+                        ) or cancels_on_disconnect:
                             responses = await await_llm_call_cancelling_on_disconnect(request, llm_responses)
                         else:
                             responses = await llm_responses
@@ -4912,7 +4919,7 @@ class ProxyBaseLLMRequestProcessing:
             del tasks
 
         response = responses[1]
-        reads_on: Final = read_stream_on_after_disconnect and general_settings.get("cancel_on_disconnect") is not True
+        reads_on: Final = read_stream_on_after_disconnect and not cancels_on_disconnect
         if reads_on and isinstance(responses[1], OutlivesItsConsumer):
             responses[1].outlive_consumer_until_settled()
 
