@@ -1802,27 +1802,46 @@ class TestResentReasoningItemsReachTextsGuardrails:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "neighbor",
+        "tool_items",
         [
-            {
-                "type": "web_search_call",
-                "id": "ws_1",
-                "status": "completed",
-                "action": {"type": "search", "query": "paris weather"},
-            },
-            {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{}"},
+            [
+                _resent_reasoning("Looking up the weather first."),
+                {
+                    "type": "web_search_call",
+                    "id": "ws_1",
+                    "status": "completed",
+                    "action": {"type": "search", "query": "paris weather"},
+                },
+            ],
+            [
+                {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{}"},
+                _resent_reasoning("Looking up the weather first."),
+                {"type": "function_call_output", "call_id": "call_1", "output": "Sunny"},
+            ],
+            [
+                _resent_reasoning("Looking up the weather first."),
+                {"type": "mcp_call", "id": "mcp_1", "server_label": "docs", "name": "search", "output": "Paris"},
+                {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "Sunny"},
+            ],
+            [
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Checking."}]},
+                _resent_reasoning("Looking up the weather first."),
+                {"type": "mcp_call", "id": "mcp_1", "server_label": "docs", "name": "search", "output": "Paris"},
+                {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "Sunny"},
+            ],
         ],
-        ids=["hosted_web_search_after_reasoning", "function_call_before_reasoning"],
+        ids=[
+            "hosted_web_search_after_reasoning",
+            "function_call_before_reasoning",
+            "mcp_call_between_reasoning_and_a_function_call",
+            "reasoning_between_an_answer_and_an_mcp_call",
+        ],
     )
     async def test_a_row_rewrite_keeps_a_resent_reasoning_item_beside_a_tool_step(
-        self, neighbor: dict[str, object]
+        self, tool_items: list[dict[str, object]]
     ) -> None:
-        reasoning: Final = _resent_reasoning("Looking up the weather first.")
-        tool_items: Final = (
-            [reasoning, neighbor]
-            if neighbor["type"] == "web_search_call"
-            else [neighbor, reasoning, {"type": "function_call_output", "call_id": "call_1", "output": "Sunny"}]
-        )
         request_input: Final = [
             {"role": "user", "content": "What is the weather in Paris?"},
             *tool_items,

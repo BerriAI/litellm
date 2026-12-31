@@ -1431,9 +1431,14 @@ def _holds_only_mcp_calls(row: Mapping[str, object], mcp_ids: Container[object])
     )
 
 
-def _continues_assistant_row(previous: Mapping[str, object], row: Mapping[str, object]) -> bool:
+def _continues_assistant_row(
+    previous: Mapping[str, object], row: Mapping[str, object], mcp_ids: Container[object]
+) -> bool:
+    """Whether ``row`` joins ``previous`` once the ``mcp_call`` between them is gone: only a row that took
+    that call's tool call takes the tool calls after it too."""
     return (
         previous.get("role") == row.get("role") == "assistant"
+        and any(_tool_call_id(call) in mcp_ids for call in _row_tool_calls(previous))
         and row.get("content") is None
         and len(_row_tool_calls(row)) > 0
     )
@@ -1449,15 +1454,18 @@ def _rows_without_mcp_exchanges(
     original: Sequence[Mapping[str, object]], rewritten: Sequence[Mapping[str, object]], mcp_ids: Container[object]
 ) -> tuple[tuple[Mapping[str, object], ...], tuple[Mapping[str, object], ...]]:
     """Both row lists as they read when the input holds no ``mcp_call``."""
-    kept: Final = tuple(
-        (_without_mcp_calls(before, mcp_ids), _without_mcp_calls(after, mcp_ids))
+    kept_rows: Final = tuple(
+        (before, after)
         for before, after in zip(original, rewritten, strict=True)
         if not _holds_only_mcp_calls(before, mcp_ids)
     )
     starts: Final = tuple(
         index
-        for index, (before, _) in enumerate(kept)
-        if index == 0 or not _continues_assistant_row(kept[index - 1][0], before)
+        for index, (before, _) in enumerate(kept_rows)
+        if index == 0 or not _continues_assistant_row(kept_rows[index - 1][0], before, mcp_ids)
+    )
+    kept: Final = tuple(
+        (_without_mcp_calls(before, mcp_ids), _without_mcp_calls(after, mcp_ids)) for before, after in kept_rows
     )
     groups: Final = tuple(kept[start:end] for start, end in zip(starts, (*starts[1:], len(kept))))
     return (

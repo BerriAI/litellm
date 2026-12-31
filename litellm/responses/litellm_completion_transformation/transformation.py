@@ -2666,7 +2666,7 @@ class LiteLLMCompletionResponsesConfig:
             | ChatCompletionResponseMessage
         ] = []
 
-        inspected_reasoning_row_ids: Final[set[int]] = set()  # mutable-ok: filled as the loop emits each row
+        inspected_reasoning_rows: Final[dict[int, object]] = {}  # mutable-ok: holds rows so ids stay unique
         if isinstance(input, str):
             messages.append(ChatCompletionUserMessage(role="user", content=input))
         elif isinstance(input, list):
@@ -2711,7 +2711,7 @@ class LiteLLMCompletionResponsesConfig:
                     )
                 )
                 if not replay_reasoning and _input.get("type") == "reasoning":
-                    inspected_reasoning_row_ids.update(map(id, chat_completion_messages))
+                    inspected_reasoning_rows.update((id(row), row) for row in chat_completion_messages)
 
                 sits_in_a_turn_with_an_unreplayed_tool_step = turn in turns_with_an_unreplayed_tool_step and (
                     _input.get("type") == "reasoning" or _is_unreplayed_tool_step(_input)
@@ -2835,7 +2835,7 @@ class LiteLLMCompletionResponsesConfig:
         if not replay_reasoning:
             return [
                 cast(GenericChatCompletionMessage, {**message, "role": "assistant"})  # cast-ok: reasoning rows
-                if isinstance(message, dict) and id(message) in inspected_reasoning_row_ids
+                if isinstance(message, dict) and inspected_reasoning_rows.get(id(message)) is message
                 else message
                 for message in messages
             ]
