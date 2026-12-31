@@ -109133,6 +109133,28 @@
         "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/kimi-k2-7-code"
     },
+    "empiriolabs/kimi-k2-7-code-highspeed": {
+        "litellm_provider": "empiriolabs",
+        "mode": "chat",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 131072,
+        "input_cost_per_token": 1.9e-06,
+        "output_cost_per_token": 8e-06,
+        "cache_read_input_token_cost": 4.4e-07,
+        "supports_system_messages": true,
+        "supports_vision": true,
+        "supports_reasoning": true,
+        "supports_web_search": true,
+        "search_context_cost_per_query": {
+            "search_context_size_low": 0.015,
+            "search_context_size_medium": 0.015,
+            "search_context_size_high": 0.015
+        },
+        "supports_prompt_caching": true,
+        "supports_function_calling": true,
+        "supports_response_schema": true,
+        "source": "https://empiriolabs.ai/models/kimi-k2-7-code-highspeed"
+    },
     "empiriolabs/kimi-k2-7-code:variant1": {
         "litellm_provider": "empiriolabs",
         "mode": "chat",
