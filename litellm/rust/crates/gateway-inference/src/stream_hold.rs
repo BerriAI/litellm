@@ -40,11 +40,11 @@ pub type Chunks<E> = BoxStream<'static, Result<SseBlock, E>>;
 /// How a stream failed before any content.
 pub(crate) enum Cause<E> {
     /// The provider sent its error as an event of a stream that otherwise went well. `status`
-    /// and `answer` are what the provider answers a request with when it fails the same way
+    /// and `data` are what the provider answers a request with when it fails the same way
     /// before any stream, and `sent` is the event as it came.
     ErrorEvent {
         status: u16,
-        answer: String,
+        data: String,
         sent: SseBlock,
     },
     /// The stream broke under the reader, with the error it broke on.
@@ -61,7 +61,7 @@ pub(crate) struct Failed<E> {
 
 impl<E: Send + 'static> Failed<E> {
     /// The stream from its first byte, its failure where it came.
-    pub(crate) fn replayed(self) -> Chunks<E> {
+    pub(crate) fn into_replay(self) -> Chunks<E> {
         let failure = match self.cause {
             Cause::ErrorEvent { sent, .. } => Ok(sent),
             Cause::Broke(error) => Err(error),
@@ -71,7 +71,7 @@ impl<E: Send + 'static> Failed<E> {
     }
 
     /// How the stream failed, with the stream itself closed.
-    pub(crate) fn closed(self) -> Cause<E> {
+    pub(crate) fn into_cause(self) -> Cause<E> {
         self.cause
     }
 }
@@ -85,11 +85,13 @@ pub(crate) enum Held<E> {
 }
 
 /// Hold `chunks` until the stream settles: until it sends content, fails, ends, or has sent all
-/// that `budget` holds. `read` reads the events of the stream's format.
+/// that `budget` holds. `read` reads the events of the stream's format, and `seen` hears each
+/// block that arrives while it is held.
 pub(crate) async fn hold<E: Send + 'static>(
     chunks: Chunks<E>,
     read: Read,
     budget: Budget,
+    seen: &mut (impl FnMut(&SseBlock) + Send),
 ) -> Held<E> {
     // A stream read to its end is handed back too, and may not be polled past it.
     let mut rest = chunks.fuse();
@@ -109,14 +111,15 @@ pub(crate) async fn hold<E: Send + 'static>(
                 });
             }
         };
+        seen(&block);
         if block.event.is_some() {
             first_event.get_or_insert_with(SystemTime::now);
         }
         match block.event.as_ref().map(|event| read(&event.data).kind) {
-            Some(Kind::Failed { status, answer }) => {
+            Some(Kind::Failed { status, data }) => {
                 let cause = Cause::ErrorEvent {
                     status,
-                    answer,
+                    data,
                     sent: block,
                 };
                 return Held::Failed(Failed {
@@ -187,14 +190,14 @@ mod tests {
             left.next().map(|chunk| (chunk, left))
         });
         let chunks = sse::blocks(chunks).boxed();
-        let (failure, sent) = match hold(chunks, read_event, budget).await {
+        let (failure, sent) = match hold(chunks, read_event, budget, &mut |_| {}).await {
             Held::Committed(sent, _) => (None, sent),
             Held::Failed(failed) => {
                 let failure = match &failed.cause {
                     Cause::ErrorEvent { status, .. } => Failure::ErrorEvent(*status),
                     Cause::Broke(Dropped) => Failure::Broke,
                 };
-                (Some(failure), failed.replayed())
+                (Some(failure), failed.into_replay())
             }
         };
         let sent = sent.map(|block| block.map(|block| block.bytes));
@@ -270,7 +273,8 @@ mod tests {
     ) {
         let before = SystemTime::now();
         let blocks = sse::blocks(stream::iter(bytes(&chunks))).boxed();
-        let Held::Committed(_, first_event) = hold(blocks, read_event, HELD).await else {
+        let Held::Committed(_, first_event) = hold(blocks, read_event, HELD, &mut |_| {}).await
+        else {
             panic!("the stream failed");
         };
         assert_eq!(

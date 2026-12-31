@@ -8,19 +8,22 @@ use std::{
 
 use litellm_callbacks::Abort;
 use litellm_callbacks_parallel_request_limiter::{
-    Candidate, Code, Ctx, Descriptor, Engine, FailureFacts, LimiterState, LoggedCall, ModelFacts,
-    ParallelRequestLimiter, Policy, PostCallFailureFacts, PreCallFacts, PriorResponse,
-    RateLimitedModel, Resolved, Settings, SocketClose, SuccessFacts, TargetFacts,
-    TokenRateLimitType,
+    Backend, Candidate, Ceiling, Code, Ctx, Descriptor, Engine, FailureFacts, GuardedOp,
+    LimiterState, LoggedCall, ModelFacts, Op, ParallelRequestLimiter, Policy, PostCallFailureFacts,
+    PreCallFacts, PriorResponse, RateLimitedModel, Resolved, Settings, SocketClose, SuccessFacts,
+    TargetFacts, TokenRateLimitType,
 };
 use litellm_redis_client::{
     Credentials, Namespace, RedisClient, RedisConfig, RedisUrl, Script, Target, Timeouts, commands,
 };
 use litellm_redis_store::{
-    Number, Remote,
-    rate_limits::{Counter, Entry, Increment, Kind, Local, RateLimits, Scope},
+    Number, Remote, Send as RedisSend,
+    rate_limits::{
+        AtomicCounter, AtomicReply, Counter, Entry, GuardedIncrement, Increment, Kind, Local,
+        RateLimits, Scope,
+    },
 };
-use litellm_redis_testing::RedisServer;
+use litellm_redis_testing::{RedisServer, TcpProxy};
 use litellm_secret_value::SecretValue;
 use rstest::rstest;
 use serde_json::json;
@@ -415,6 +418,61 @@ async fn every_billed_refusal_of_a_fallback_chain_counts_toward_project_itpm_und
     assert_eq!(
         count(&store, "model_per_project_itpm", "p:gpt", Kind::Tokens),
         Some(Local::Number(Number::Float(777.0 + 900.0)))
+    );
+}
+
+#[rstest]
+#[case::fits(300, false)]
+#[case::over_the_limit(500, true)]
+#[tokio::test]
+async fn nested_tool_calls_are_checked_against_tpm_and_leave_the_requests_reservation_to_settle_at_its_end(
+    #[case] tool_call_tokens: i64,
+    #[case] refused: bool,
+) {
+    let (limiter, store, _) = limiter(true);
+    let tpm = descriptors(
+        json!([{"key": "api_key", "value": "k", "rate_limit": {"tokens_per_unit": 1000}}]),
+    );
+    let state = LimiterState::default();
+    assert_eq!(
+        limiter
+            .pre_call(&state, facts(tpm.clone(), Some(600)), None)
+            .await,
+        None
+    );
+    for _ in 0..2 {
+        let tool_call = PreCallFacts {
+            call_id: None,
+            nested_tool_call: true,
+            ..facts(tpm.clone(), Some(tool_call_tokens))
+        };
+        assert_eq!(
+            limiter.pre_call(&state, tool_call, None).await.is_some(),
+            refused
+        );
+    }
+    assert_eq!(
+        count(&store, "api_key", "k", Kind::Tokens),
+        Some(Local::Number(Number::Int(600)))
+    );
+    limiter
+        .settle_success(
+            &state,
+            SuccessFacts {
+                call_id: Some("call".into()),
+                total_tokens: 15,
+                targets: TargetFacts {
+                    user_api_key_hash: Some("k".into()),
+                    ..TargetFacts::default()
+                },
+                ..SuccessFacts::default()
+            },
+            None,
+        )
+        .await;
+    assert_eq!(
+        count(&store, "api_key", "k", Kind::Tokens),
+        Some(Local::Number(Number::Int(15)))
     );
 }
 
@@ -847,11 +905,43 @@ async fn the_response_another_limiter_stored_is_kept_like_the_python_stash(
     );
 }
 
-fn key_tokens(store: &RateLimits) -> Option<f64> {
-    match count(store, "api_key", "k", Kind::Tokens)? {
+fn tokens(store: &RateLimits, key: &str, value: &str) -> Option<f64> {
+    match count(store, key, value, Kind::Tokens)? {
         Local::Number(number) => Some(number.as_f64()),
         _ => None,
     }
+}
+
+fn key_tokens(store: &RateLimits) -> Option<f64> {
+    tokens(store, "api_key", "k")
+}
+
+#[rstest]
+#[case::no_slot(json!({"tokens_per_unit": 10000}))]
+#[case::reused_slot(json!({"tokens_per_unit": 10000, "max_parallel_requests": 1}))]
+#[tokio::test]
+async fn a_tool_call_inside_the_request_keeps_the_requests_rate_limit_headers(
+    #[case] limits: serde_json::Value,
+) {
+    let (limiter, _, _) = limiter(true);
+    let limited = descriptors(json!([{"key": "api_key", "value": "k", "rate_limit": limits}]));
+    let state = Arc::new(LimiterState::default());
+    assert_eq!(
+        limiter
+            .pre_call(&state, facts(limited.clone(), Some(52)), None)
+            .await,
+        None
+    );
+    let tool_call = PreCallFacts {
+        call_id: None,
+        nested_tool_call: true,
+        reuses_request_slot: state.snapshot().parallel_slot.is_some(),
+        ..facts(limited, Some(1026))
+    };
+    assert_eq!(limiter.pre_call(&state, tool_call, None).await, None);
+    let response = state.snapshot().rate_limit_response.unwrap();
+    let headers = litellm_callbacks_parallel_request_limiter::header_map(&response.statuses);
+    assert_eq!(headers["x-ratelimit-api_key-remaining-tokens"], json!(9948));
 }
 
 #[rstest]
@@ -861,30 +951,42 @@ fn key_tokens(store: &RateLimits) -> Option<f64> {
 #[case::turn_unfinished(SocketClose::TurnUnfinished, 300.0)]
 #[case::settled_by_its_log(SocketClose::SettledByItsLog, 300.0)]
 #[tokio::test]
-async fn a_socket_left_to_its_close_holds_its_tpm_through_its_failure_callbacks_until_the_close_settles_it(
+async fn a_socket_left_to_its_close_holds_its_tpm_and_ptu_through_its_failure_callbacks_until_the_close_settles_them(
     #[case] close: SocketClose,
     #[case] settled: f64,
 ) {
     let (limiter, store, _) = limiter(true);
-    let socket = descriptors(
-        json!([{"key": "api_key", "value": "k", "rate_limit": {"tokens_per_unit": 1000, "max_parallel_requests": 1}}]),
-    );
+    let socket = descriptors(json!([
+        {"key": "api_key", "value": "k", "rate_limit": {"tokens_per_unit": 1000, "max_parallel_requests": 1}},
+        {"key": "model_per_team_ptu", "value": "t:gpt", "rate_limit": {"tokens_per_unit": 2000}},
+    ]));
     let state = LimiterState::default();
-    assert_eq!(
-        limiter
-            .pre_call(&state, facts(socket.clone(), Some(300)), None)
-            .await,
-        None
-    );
+    let admitted = PreCallFacts {
+        ptu_ceiling: Some(Ceiling {
+            model_group: "gpt".into(),
+            tpm_limit: 2000,
+            output_to_input_ratio: 1.0,
+            cached_input_ratio: 0.0,
+        }),
+        ..facts(socket, Some(300))
+    };
+    assert_eq!(limiter.pre_call(&state, admitted, None).await, None);
     limiter.leave_reservation_to_socket_close(&state);
     limiter
         .post_call_failure(&state, PostCallFailureFacts::default())
         .await;
     assert!(state.snapshot().parallel_slot.is_none());
-    assert_eq!(key_tokens(&store), Some(300.0));
+    let ptu_tokens = || tokens(&store, "model_per_team_ptu", "t:gpt");
+    assert_eq!(
+        (key_tokens(&store), ptu_tokens()),
+        (Some(300.0), Some(300.0))
+    );
     limiter.close_socket(&state, close).await;
     limiter.close_socket(&state, close).await;
-    assert_eq!(key_tokens(&store), Some(settled));
+    assert_eq!(
+        (key_tokens(&store), ptu_tokens()),
+        (Some(settled), Some(settled))
+    );
 }
 
 #[rstest]
@@ -916,10 +1018,10 @@ async fn a_socket_refund_after_its_window_rolled_over_leaves_the_next_window_alo
     assert_eq!(key_tokens(&store), before);
 }
 
-fn client_of(server: &RedisServer) -> RedisClient {
+fn client_of(url: &str) -> RedisClient {
     RedisClient::new(RedisConfig {
         target: Target::Url(RedisUrl {
-            url: SecretValue::new(server.url().to_owned()),
+            url: SecretValue::new(url.to_owned()),
             tls: None,
             db: None,
             username: None,
@@ -954,7 +1056,7 @@ fn tokens_of(descriptor: &str, value: &str, amount: i64) -> Increment {
 #[tokio::test]
 async fn a_slot_group_whose_script_fails_does_not_charge_the_groups_before_it_again() {
     let server = RedisServer::start().await.unwrap();
-    let client = client_of(&server);
+    let client = client_of(server.url());
     let sixty = Duration::from_secs(60);
     client
         .send(commands::set("{user:poisoned}:window", "1", sixty))
@@ -1004,4 +1106,158 @@ async fn a_slot_group_whose_script_fails_does_not_charge_the_groups_before_it_ag
             .unwrap(),
         Some("100".to_owned())
     );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    UnansweredAfterRunning,
+    ClosedAfterRunning,
+    NeverArrived,
+    RetryUnansweredToo,
+}
+
+struct FaultyRedis {
+    _server: RedisServer,
+    proxy: TcpProxy,
+    raw: RedisClient,
+    limiter: ParallelRequestLimiter,
+    store: Arc<RateLimits>,
+}
+
+impl FaultyRedis {
+    async fn start() -> Self {
+        let server = RedisServer::start().await.unwrap();
+        let proxy = TcpProxy::start(server.port()).await.unwrap();
+        let remote = Remote {
+            client: client_of(&format!("redis://127.0.0.1:{}", proxy.port())),
+            default_ttl: Duration::from_secs(60),
+        };
+        let (limiter, store, _) = limiter_over(true, |_| RateLimits::new(Some(remote), None));
+        Self {
+            raw: client_of(server.url()),
+            _server: server,
+            proxy,
+            limiter,
+            store,
+        }
+    }
+
+    // A cold script cache answers the first EVALSHA with NOSCRIPT, and a lost NOSCRIPT leaves the
+    // script unrun, so both scripts run once before the fault, as in a proxy already serving
+    async fn inject_once_the_scripts_are_cached(&self, fault: Fault) {
+        let warm = tokens_of("api_key", "warm", 1);
+        self.store
+            .token_increment(RedisSend::Now, std::slice::from_ref(&warm))
+            .unwrap()
+            .await
+            .unwrap();
+        self.store
+            .guarded_increment(
+                RedisSend::Now,
+                &GuardedIncrement {
+                    counter: warm.counter,
+                    expected_window_start: "0".to_owned(),
+                    amount: warm.amount,
+                    ttl: warm.ttl,
+                },
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        match fault {
+            Fault::UnansweredAfterRunning => self.proxy.drop_replies_on_open_connections(),
+            Fault::ClosedAfterRunning => self.proxy.close_open_connections_after_their_next_reply(),
+            Fault::NeverArrived => self.proxy.blackhole_open_connections(),
+            Fault::RetryUnansweredToo => self.proxy.drop_every_reply(),
+        }
+    }
+
+    async fn redis_tokens(&self, key: &str) -> Option<String> {
+        self.raw.send(commands::get::<String>(key)).await.unwrap()
+    }
+}
+
+fn without_a_request() -> Ctx<'static> {
+    Ctx {
+        policy: Policy::default(),
+        request: None,
+    }
+}
+
+#[rstest]
+#[case::redis_ran_it_and_the_reply_was_lost(Fault::UnansweredAfterRunning, None)]
+#[case::redis_ran_it_and_the_connection_closed(Fault::ClosedAfterRunning, None)]
+#[case::the_send_never_reached_redis(Fault::NeverArrived, None)]
+#[case::the_retry_got_no_reply_either(Fault::RetryUnansweredToo, Some(100.0))]
+#[tokio::test]
+async fn a_token_script_that_times_out_is_counted_once(
+    #[case] fault: Fault,
+    #[case] in_memory: Option<f64>,
+) {
+    let redis = FaultyRedis::start().await;
+    redis.inject_once_the_scripts_are_cached(fault).await;
+
+    redis
+        .limiter
+        .engine()
+        .increment_with_ttl_preservation(&[tokens_of("api_key", "slow", 100)], without_a_request())
+        .await;
+
+    assert_eq!(
+        redis.redis_tokens("{api_key:slow}:tokens").await,
+        Some("100".to_owned())
+    );
+    assert_eq!(tokens(&redis.store, "api_key", "slow"), in_memory);
+}
+
+#[rstest]
+#[case::redis_ran_it_and_the_reply_was_lost(Fault::UnansweredAfterRunning, None)]
+#[case::redis_ran_it_and_the_connection_closed(Fault::ClosedAfterRunning, None)]
+#[case::the_send_never_reached_redis(Fault::NeverArrived, None)]
+#[case::the_retry_got_no_reply_either(Fault::RetryUnansweredToo, Some(50.0))]
+#[tokio::test]
+async fn a_guarded_adjustment_that_times_out_is_counted_once(
+    #[case] fault: Fault,
+    #[case] in_memory: Option<f64>,
+) {
+    let redis = FaultyRedis::start().await;
+    let adjustment = tokens_of("team", "slow", 50);
+    let AtomicReply::Applied(reserved) = redis
+        .store
+        .check_and_increment(
+            RedisSend::Now,
+            &[AtomicCounter {
+                counter: adjustment.counter.clone(),
+                limit: 1000,
+                increment: 300,
+                ttl_seconds: 60,
+                window_size_seconds: 60,
+            }],
+        )
+        .unwrap()
+        .await
+        .unwrap()
+    else {
+        panic!("the reservation was refused");
+    };
+    redis.inject_once_the_scripts_are_cached(fault).await;
+
+    redis
+        .limiter
+        .engine()
+        .apply_usage(
+            &[Op::Guarded(GuardedOp {
+                increment: adjustment,
+                expected_window_start: reserved[0].window_start.to_string(),
+                backend: Backend::Redis,
+            })],
+            without_a_request(),
+        )
+        .await;
+
+    assert_eq!(
+        redis.redis_tokens("{team:slow}:tokens").await,
+        Some("350".to_owned())
+    );
+    assert_eq!(tokens(&redis.store, "team", "slow"), in_memory);
 }

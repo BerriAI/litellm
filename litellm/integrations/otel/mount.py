@@ -14,8 +14,9 @@ when the feature gate is off.
 import os
 import time
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 
 from litellm._logging import verbose_logger
 from litellm.constants import BODY_READ_AHEAD_NS
@@ -91,7 +92,11 @@ class _RequestTraceExclusionMiddleware:
                 await self.app(scope, request_receive, send)
 
 
-def _stamp_read_ahead(scope: "Scope", read_ahead_ns: int) -> None:
+class _SupportsSetDefault(Protocol):
+    def setdefault(self, key: str, default: object, /) -> object: ...
+
+
+def _stamp_read_ahead(scope: _SupportsSetDefault, read_ahead_ns: int) -> None:
     state: Final[object] = scope.setdefault("state", {})
     if isinstance(state, dict):
         state[BODY_READ_AHEAD_NS] = read_ahead_ns
@@ -155,6 +160,57 @@ def _passthrough_span_name_hook(span: "_RenameableSpan | None", scope: Mapping[s
         pass
 
 
+_unrouted_server_span: Final[ContextVar["tuple[Span, Scope, int] | None"]] = ContextVar(
+    "litellm_otel_unrouted_server_span", default=None
+)
+
+
+def _remember_unrouted(span: "Span", scope: "Scope", routes: int) -> None:
+    from opentelemetry.sdk.trace import ReadableSpan
+
+    unrouted: Final = isinstance(span, ReadableSpan) and "http.route" not in (span.attributes or {})
+    _unrouted_server_span.set((span, dict(scope), routes) if unrouted else None)
+
+
+def name_server_span_after_route_load(routes: int) -> None:
+    """Name the server span of a request whose route was not registered yet when the span started.
+
+    ``routes`` is the size of the route table now. The span is matched against the scope it started with, so it
+    gets the name every later request to the route gets.
+    """
+    unrouted: Final = _unrouted_server_span.get()
+    if unrouted is None or unrouted[2] == routes:
+        return
+    try:
+        from opentelemetry.instrumentation.fastapi import (
+            _get_default_span_details,  # pyright: ignore[reportPrivateUsage]  # upstream has no public way to name a span
+        )
+    except ImportError:
+        return
+    span, scope, _ = unrouted
+    name, attributes = _get_default_span_details(scope)
+    span.update_name(name)
+    span.set_attributes(attributes)
+
+
+@runtime_checkable
+class _WrapsAnApp(Protocol):
+    app: "ASGIApp"
+
+
+def _holder_of_server_error_middleware(stack: object, server_error_type: type) -> "_WrapsAnApp | None":
+    """Return the middleware another tracer wrapped directly around Starlette's error middleware.
+
+    ``None`` when the stack is Starlette's own, or when a wrapper does not expose ``app``.
+    """
+    wrapper: object = stack  # rebind-ok: steps down the wrappers in the loop
+    while isinstance(wrapper, _WrapsAnApp) and not isinstance(wrapper, server_error_type):
+        if isinstance(wrapper.app, server_error_type):
+            return wrapper
+        wrapper = wrapper.app
+    return None
+
+
 def instrument_fastapi_app(
     app: "FastAPI",
     tracer_provider: "TracerProvider | None" = None,
@@ -202,20 +258,33 @@ def instrument_fastapi_app(
             get_global_response_propagator,
             set_global_response_propagator,  # pyright: ignore[reportUnknownVariableType]  # upstream leaves its parameter unannotated
         )
+        from starlette.middleware.errors import ServerErrorMiddleware
 
+        from litellm.integrations.otel.plumbing.context import claim_server_span
         from litellm.integrations.otel.plumbing.named_trace import ArrivalTimedTracerProvider, forget_named_trace
-        from litellm.integrations.otel.trace_response import (
-            UpstreamFirstTraceResponsePropagator,
-            claim_server_span,
-        )
+        from litellm.integrations.otel.trace_response import UpstreamFirstTraceResponsePropagator
 
-        def server_request_hook(span: "Span | None", scope: Mapping[str, object]) -> None:
+        def server_request_hook(span: "Span | None", scope: "Scope") -> None:
             forget_named_trace()
             if span is not None:
                 claim_server_span(span)
             _passthrough_span_name_hook(span, scope)
+            if span is not None:
+                _remember_unrouted(span, scope, len(app.routes))
 
         excluded_urls: Final = os.environ.get("OTEL_PYTHON_FASTAPI_EXCLUDED_URLS", _DEFAULT_EXCLUDED_URLS)
+        plain_stack: Final = app.build_middleware_stack
+        outer_wrappers: Final[list[tuple[ASGIApp, _WrapsAnApp]]] = []  # mutable-ok: filled while one stack is built
+
+        def server_error_stack() -> "ASGIApp":
+            stack: Final = plain_stack()
+            holder: Final = _holder_of_server_error_middleware(stack, ServerErrorMiddleware)
+            if holder is None:
+                return stack
+            outer_wrappers.append((stack, holder))
+            return holder.app
+
+        app.build_middleware_stack = server_error_stack  # rebind-ok: the instrumentation skips any other outermost type
         FastAPIInstrumentor.instrument_app(
             app,
             tracer_provider=ArrivalTimedTracerProvider(tracer_provider or trace.get_tracer_provider()),
@@ -229,7 +298,13 @@ def instrument_fastapi_app(
         instrumented_stack: Final = app.build_middleware_stack
 
         def build_middleware_stack() -> "ASGIApp":
-            return _RequestTraceExclusionMiddleware(instrumented_stack(), excluded_urls, max_request_body_bytes)
+            outer_wrappers.clear()
+            instrumented: Final = instrumented_stack()
+            if not outer_wrappers:
+                return _RequestTraceExclusionMiddleware(instrumented, excluded_urls, max_request_body_bytes)
+            whole_stack, holder = outer_wrappers[-1]
+            holder.app = instrumented
+            return _RequestTraceExclusionMiddleware(whole_stack, excluded_urls, max_request_body_bytes)
 
         app.build_middleware_stack = build_middleware_stack  # rebind-ok: wrap the complete ASGI stack
         if get_global_response_propagator() is None:
@@ -258,7 +333,7 @@ def trace_response_headers(span: "Span | None") -> Mapping[str, str]:
         )
         from opentelemetry.instrumentation.propagators import get_global_response_propagator
 
-        from litellm.integrations.otel.trace_response import claim_server_span
+        from litellm.integrations.otel.plumbing.context import claim_server_span
     except ImportError:
         return MappingProxyType({})
     claim_server_span(span)

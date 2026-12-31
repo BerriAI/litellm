@@ -1,4 +1,4 @@
-//! The contract between a native call and the host runtime that drives it.
+//! The contract between a Rust call and the host runtime that drives it.
 //!
 //! A host is whatever sits on the far side of the language boundary: CPython today,
 //! another runtime later. Core runs each route on a [`machine::CallMachine`] and never learns

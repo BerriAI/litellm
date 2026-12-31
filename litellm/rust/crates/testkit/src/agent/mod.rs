@@ -12,7 +12,7 @@ pub use drive::{Drive, Outcome, Prompt, Usage};
 pub use install::Install;
 pub use opencode::Opencode;
 
-pub(crate) use configure::{env, path_string, quoted, v1};
+pub(crate) use configure::{env, json_quote, path_string, v1};
 pub(crate) use drive::json_lines;
 
 pub trait Agent: Install + Configure + Drive {}

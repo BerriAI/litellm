@@ -63,7 +63,7 @@ pub(crate) fn path_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-pub(crate) fn quoted(value: &str) -> String {
+pub(crate) fn json_quote(value: &str) -> String {
     serde_json::Value::from(value).to_string()
 }
 

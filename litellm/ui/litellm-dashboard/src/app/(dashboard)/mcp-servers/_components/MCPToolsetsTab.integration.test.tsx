@@ -1,8 +1,9 @@
 import React from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { afterEach, describe, it, expect, vi, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { NuqsTestingAdapter, type OnUrlUpdateFunction } from "nuqs/adapters/testing";
 import { MCPToolsetsTab } from "./MCPToolsetsTab";
 import * as networking from "@/components/networking";
 import { useMCPToolsets } from "@/app/(dashboard)/hooks/mcpServers/useMCPToolsets";
@@ -22,20 +23,29 @@ vi.mock("@/components/networking", () => ({
 vi.mock("@/app/(dashboard)/hooks/mcpServers/useMCPToolsets", () => ({ useMCPToolsets: vi.fn() }));
 vi.mock("@/app/(dashboard)/hooks/mcpServers/useMCPServers", () => ({ useMCPServers: vi.fn() }));
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({ default: () => ({ accessToken: "sk-test" }) }));
+const held = vi.hoisted(() => ({ permissions: [] as string[] }));
+vi.mock("@/app/(dashboard)/hooks/roles/useMyPermissions", () => ({ useMyPermissions: () => held }));
 
 const setup = () => userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
 
-const renderTab = (toolsets: MCPToolset[] = []) => {
+const renderInProviders = (queryClient: QueryClient, searchParams = "", onUrlUpdate?: OnUrlUpdateFunction) =>
+  render(
+    <NuqsTestingAdapter searchParams={searchParams} onUrlUpdate={onUrlUpdate} hasMemory>
+      <QueryClientProvider client={queryClient}>
+        <MCPToolsetsTab accessToken="sk-test" userRole="Admin" />
+      </QueryClientProvider>
+    </NuqsTestingAdapter>,
+  );
+
+const newQueryClient = () => new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+
+const renderTab = (toolsets: MCPToolset[] = [], searchParams = "", onUrlUpdate?: OnUrlUpdateFunction) => {
   vi.mocked(useMCPToolsets).mockReturnValue({
     data: toolsets,
     isLoading: false,
   } as unknown as ReturnType<typeof useMCPToolsets>);
   vi.mocked(useMCPServers).mockReturnValue({ data: [] } as unknown as ReturnType<typeof useMCPServers>);
-  render(
-    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })}>
-      <MCPToolsetsTab accessToken="sk-test" userRole="Admin" />
-    </QueryClientProvider>,
-  );
+  renderInProviders(newQueryClient(), searchParams, onUrlUpdate);
 };
 
 const dialogWithButton = async (name: string) => {
@@ -224,12 +234,8 @@ describe("MCPToolsetsTab tool search and bulk selection", () => {
     vi.mocked(useMCPServers).mockReturnValue({ data: servers, isSuccess: true } as unknown as ReturnType<
       typeof useMCPServers
     >);
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
-    render(
-      <QueryClientProvider client={queryClient}>
-        <MCPToolsetsTab accessToken="sk-test" userRole="Admin" />
-      </QueryClientProvider>,
-    );
+    const queryClient = newQueryClient();
+    renderInProviders(queryClient);
     return queryClient;
   };
 
@@ -419,5 +425,201 @@ describe("MCPToolsetsTab usage guide", () => {
     renderTab();
 
     expect(screen.getByText(/https:\/\/gateway\.example\.com\/toolset\/<toolset-name>\/mcp/)).toBeInTheDocument();
+  });
+});
+
+const makeToolset = (name: string, day: number): MCPToolset =>
+  ({
+    toolset_id: `id-${name}`,
+    toolset_name: name,
+    description: "",
+    tools: [],
+    created_at: `2024-01-${String(day).padStart(2, "0")}T00:00:00Z`,
+  }) as MCPToolset;
+
+const shownToolsetNames = () => screen.getAllByText(/^ts-\d{2}$/).map((node) => node.textContent);
+
+describe("MCPToolsetsTab table URL state", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const namedToolsets = [makeToolset("ts-02", 1), makeToolset("ts-03", 2), makeToolset("ts-01", 3)];
+  const manyToolsets = Array.from({ length: 30 }, (_, index) =>
+    makeToolset(`ts-${String(index + 1).padStart(2, "0")}`, index + 1),
+  );
+
+  it("lists the newest toolsets first by default", () => {
+    renderTab(namedToolsets);
+
+    expect(shownToolsetNames()).toEqual(["ts-01", "ts-03", "ts-02"]);
+  });
+
+  it("orders the rows by the sort in the URL", () => {
+    renderTab(namedToolsets, "?toolset_sort_by=toolset_name&toolset_sort_order=asc");
+
+    expect(shownToolsetNames()).toEqual(["ts-01", "ts-02", "ts-03"]);
+  });
+
+  it("writes the sort the user picks under the toolset prefix", async () => {
+    const onUrlUpdate = vi.fn<OnUrlUpdateFunction>();
+    renderTab(namedToolsets, "?toolset_page=1", onUrlUpdate);
+
+    await userEvent.click(screen.getByTestId("sort-header-toolset_name"));
+
+    const update = onUrlUpdate.mock.calls.at(-1)?.[0];
+    expect(update?.searchParams.get("toolset_sort_by")).toBe("toolset_name");
+    expect(update?.searchParams.get("toolset_sort_order")).toBe("asc");
+    expect(update?.searchParams.has("sort_by")).toBe(false);
+    expect(shownToolsetNames()).toEqual(["ts-01", "ts-02", "ts-03"]);
+  });
+
+  it("opens the page in the URL", () => {
+    renderTab(manyToolsets, "?toolset_page=2");
+
+    expect(screen.getByText("Page 2 of 2")).toBeInTheDocument();
+    expect(shownToolsetNames()).toEqual(["ts-05", "ts-04", "ts-03", "ts-02", "ts-01"]);
+  });
+
+  it("writes the page the user moves to under the toolset prefix", async () => {
+    const onUrlUpdate = vi.fn<OnUrlUpdateFunction>();
+    renderTab(manyToolsets, "", onUrlUpdate);
+
+    expect(shownToolsetNames()).toHaveLength(25);
+    await userEvent.click(screen.getByRole("button", { name: "Go to next page" }));
+
+    expect(onUrlUpdate.mock.calls.at(-1)?.[0].searchParams.get("toolset_page")).toBe("2");
+    expect(onUrlUpdate.mock.calls.at(-1)?.[0].searchParams.has("page")).toBe(false);
+    expect(shownToolsetNames()).toEqual(["ts-05", "ts-04", "ts-03", "ts-02", "ts-01"]);
+  });
+});
+
+describe("MCPToolsetsTab with roles", () => {
+  afterEach(() => {
+    held.permissions = [];
+  });
+
+  it.each([
+    { permissions: [], offered: false },
+    { permissions: ["mcp.toolset.create"], offered: true },
+    { permissions: ["mcp.toolset.update", "mcp.toolset.delete"], offered: false },
+  ])("offers an internal user holding $permissions a new toolset: $offered", ({ permissions, offered }) => {
+    held.permissions = permissions;
+    vi.mocked(useMCPToolsets).mockReturnValue({ data: [], isLoading: false } as unknown as ReturnType<
+      typeof useMCPToolsets
+    >);
+    vi.mocked(useMCPServers).mockReturnValue({ data: [] } as unknown as ReturnType<typeof useMCPServers>);
+
+    render(
+      <NuqsTestingAdapter hasMemory>
+        <QueryClientProvider client={newQueryClient()}>
+          <MCPToolsetsTab accessToken="sk-test" userRole="Internal User" />
+        </QueryClientProvider>
+      </NuqsTestingAdapter>,
+    );
+
+    expect(screen.queryByRole("button", { name: /new toolset/i }) !== null).toBe(offered);
+  });
+
+  it.each([
+    { flags: [true, false], offered: ["docs"] },
+    { flags: [undefined, undefined], offered: ["docs", "LiteLLM Artifacts"] },
+  ])("offers the tools of $offered when the servers are marked $flags", async ({ flags, offered }) => {
+    held.permissions = ["mcp.toolset.create", "mcp.toolset.update"];
+    vi.mocked(useMCPToolsets).mockReturnValue({ data: [], isLoading: false } as unknown as ReturnType<
+      typeof useMCPToolsets
+    >);
+    vi.mocked(useMCPServers).mockReturnValue({
+      data: [
+        { server_id: "remote", alias: "docs", can_add_to_toolset: flags[0] },
+        { server_id: "artifacts", alias: "LiteLLM Artifacts", can_add_to_toolset: flags[1] },
+      ],
+      isSuccess: true,
+    } as unknown as ReturnType<typeof useMCPServers>);
+    const user = setup();
+
+    render(
+      <NuqsTestingAdapter hasMemory>
+        <QueryClientProvider client={newQueryClient()}>
+          <MCPToolsetsTab accessToken="sk-test" userRole="Internal User" />
+        </QueryClientProvider>
+      </NuqsTestingAdapter>,
+    );
+    await openCreate(user);
+
+    await screen.findByText("docs");
+    expect(["docs", "LiteLLM Artifacts"].filter((name) => screen.queryByText(name) !== null)).toEqual(offered);
+  });
+
+  const roleServers = [
+    { server_id: "remote", alias: "docs", can_add_to_toolset: true },
+    { server_id: "artifacts", alias: "LiteLLM Artifacts", can_add_to_toolset: false },
+    { server_id: "broken", alias: "flaky", can_add_to_toolset: false },
+  ];
+  const roleCatalogs: Record<string, { name: string; description: string }[]> = {
+    remote: [{ name: "search_docs", description: "Search the docs" }],
+    artifacts: [
+      { name: "read_artifact", description: "Read an artifact" },
+      { name: "delete_artifact", description: "Delete an artifact" },
+    ],
+  };
+
+  const renderAsRoleHolder = (tools: MCPToolset["tools"] | null) => {
+    held.permissions = ["mcp.toolset.create", "mcp.toolset.update"];
+    vi.mocked(networking.listMCPTools).mockImplementation(async (_token, serverId) =>
+      serverId in roleCatalogs
+        ? { tools: roleCatalogs[serverId], error: null }
+        : { tools: [], error: "http_502", message: "upstream down" },
+    );
+    vi.mocked(networking.updateMCPToolset).mockResolvedValue(
+      {} as Awaited<ReturnType<typeof networking.updateMCPToolset>>,
+    );
+    vi.mocked(useMCPToolsets).mockReturnValue({
+      data: tools === null ? [] : [{ toolset_id: "ts-1", toolset_name: "triage", description: "", tools }],
+      isLoading: false,
+    } as unknown as ReturnType<typeof useMCPToolsets>);
+    vi.mocked(useMCPServers).mockReturnValue({ data: roleServers, isSuccess: true } as unknown as ReturnType<
+      typeof useMCPServers
+    >);
+    render(
+      <NuqsTestingAdapter hasMemory>
+        <QueryClientProvider client={newQueryClient()}>
+          <MCPToolsetsTab accessToken="sk-test" userRole="Internal User" />
+        </QueryClientProvider>
+      </NuqsTestingAdapter>,
+    );
+  };
+
+  it("lets a role put back a saved tool of a server it may not add, and offers no other tool of it", async () => {
+    const saved = [{ server_id: "artifacts", tool_name: "read_artifact" }];
+    const user = setup();
+    renderAsRoleHolder(saved);
+
+    await openEditFor(user);
+    await user.click(await screen.findByRole("button", { name: /^Remove .*read_artifact$/ }));
+    await user.click(await screen.findByRole("button", { name: /LiteLLM Artifacts/ }));
+    await user.click(await screen.findByText("read_artifact"));
+
+    expect(screen.queryByText("delete_artifact")).not.toBeInTheDocument();
+    expect(screen.queryByText("flaky")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+    const unchanged = { toolset_id: "ts-1", toolset_name: "triage", description: "", tools: saved };
+    await waitFor(() => {
+      expect(networking.updateMCPToolset).toHaveBeenCalledWith("sk-test", unchanged);
+    });
+  });
+
+  it("flags a role's saved tools that are gone or unreachable on a server it may not add", async () => {
+    const user = setup();
+    renderAsRoleHolder([
+      { server_id: "artifacts", tool_name: "renamed_artifact_tool" },
+      { server_id: "broken", tool_name: "flaky_tool" },
+    ]);
+
+    await openEditFor(user);
+    await user.type(screen.getByRole("textbox", { name: "Search tools or servers" }), "artifact");
+
+    expect(await screen.findByText("tool not found")).toBeInTheDocument();
+    expect(await screen.findByText("server unreachable")).toBeInTheDocument();
   });
 });

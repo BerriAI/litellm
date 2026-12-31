@@ -66,7 +66,7 @@ JEV_1_13_0_TEST_CASE: Final = TranslationTestCase(
         "usage": {"input_tokens": 377, "output_tokens": 62},
     },
     expected_litellm_response={
-        "model": "jev-1.13.0",
+        "model": "typesafe/jev-1.13.0",
         "answers": [
             {"type": "predicate", "name": "defect", "probability": 0.78},
             {
@@ -149,7 +149,7 @@ JEV_1_13_0_SYSTEMONE_TEST_CASE: Final = TranslationTestCase(
         "usage": {"input_tokens": 377, "output_tokens": 62},
     },
     expected_litellm_response={
-        "model": "jev-1.13.0",
+        "model": "typesafe/jev-1.13.0",
         "answers": {
             "defect": {"type": "noul", "noul": 0.78},
             "severity": {

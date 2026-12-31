@@ -1,10 +1,12 @@
 "use client";
 
+import { displayTimestamp } from "@/i18n/displayDate";
 import type { ReactNode } from "react";
 import { Info } from "lucide-react";
 import { ColumnDef } from "@tanstack/react-table";
 import type { ParseKeys, TFunction } from "i18next";
 
+import { keyBudgetWindows, nextBudgetWindowReset } from "@/components/shared/appliedBudgets";
 import { DataTableMultiSortHeader, DataTableSortHeader } from "@/components/shared/DataTable";
 import {
   inheritedBudgetGates,
@@ -62,7 +64,7 @@ const getKeyStatus = (key: KeyResponse, t: TFunction): KeyStatus => {
       tone: "neutral",
       label: t("apiKeys.keyTableColumns.status.deleted"),
       tooltip: t("apiKeys.keyTableColumns.status.deletedTooltip", {
-        date: new Date(key.deleted_at).toLocaleString(),
+        date: displayTimestamp(new Date(key.deleted_at)),
         deletedBy: key.deleted_by ? t("apiKeys.keyTableColumns.status.deletedBy", { user: key.deleted_by }) : "",
       }),
     };
@@ -106,12 +108,16 @@ interface KeyTableColumnsDeps {
   allTeams: Team[];
   organizations: Organization[];
   teamMemberBudgets: Readonly<Record<string, TeamMemberBudgetSource>>;
-  onSelectKey: (key: KeyResponse) => void;
   applyUserBudgetToTeamKeys: boolean;
 }
 
+const budgetResetAt = (key: KeyResponse): string | null => {
+  const ownReset = key.budget_reset_at ?? null;
+  return key.max_budget == null ? nextBudgetWindowReset(key) ?? ownReset : ownReset;
+};
+
 export const getKeyTableColumns = (
-  { allTeams, organizations, teamMemberBudgets, onSelectKey, applyUserBudgetToTeamKeys }: KeyTableColumnsDeps,
+  { allTeams, organizations, teamMemberBudgets, applyUserBudgetToTeamKeys }: KeyTableColumnsDeps,
   t: TFunction,
 ): ColumnDef<KeyResponse>[] => [
   {
@@ -148,7 +154,6 @@ export const getKeyTableColumns = (
               dataTestId={`key-status-${row.original.token_id}`}
             />
           }
-          onClick={() => onSelectKey(row.original)}
         />
       );
     },
@@ -162,7 +167,7 @@ export const getKeyTableColumns = (
     ),
     size: 120,
     enableSorting: true,
-    cell: (info) => <IdCell value={info.getValue() as string | null} onClick={() => onSelectKey(info.row.original)} />,
+    cell: (info) => <IdCell value={info.getValue() as string | null} />,
   },
   {
     id: "team_alias",
@@ -340,21 +345,23 @@ export const getKeyTableColumns = (
       const team = allTeams.find((t) => t.team_id === row.original.team_id);
       const orgId = row.original.organization_id || row.original.org_id || team?.organization_id;
       const organization = organizations.find((o) => o.organization_id === orgId);
-      const memberGate =
-        row.original.max_budget == null
-          ? teamMemberBudgetGate(
-              teamMemberBudgets[row.original.team_id ?? ""],
-              row.original.user_id,
-              row.original.user?.user_email,
-            )
-          : null;
+      const budgetWindows = keyBudgetWindows(row.original, row.original.key_alias);
+      const hasNoKeyBudget = row.original.max_budget == null;
+      const memberGate = hasNoKeyBudget
+        ? teamMemberBudgetGate(
+            teamMemberBudgets[row.original.team_id ?? ""],
+            row.original.user_id,
+            row.original.user?.user_email,
+          )
+        : null;
       return (
         <SpendBudgetCell
           spend={row.original.spend}
           maxBudget={row.original.max_budget}
-          teamMemberGate={memberGate}
+          budgetWindows={budgetWindows}
+          teamMemberGate={budgetWindows.length === 0 ? memberGate : null}
           inheritedGates={
-            row.original.max_budget == null
+            hasNoKeyBudget
               ? inheritedBudgetGates(
                   team,
                   organization,
@@ -394,7 +401,7 @@ export const getKeyTableColumns = (
     sortDescFirst: false,
     cell: (info) => (
       <DateCell
-        value={info.getValue() as string | null}
+        value={budgetResetAt(info.row.original)}
         fallback={t("apiKeys.keyTableColumns.cells.never")}
         timeZone="UTC"
       />

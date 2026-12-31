@@ -168,6 +168,7 @@ export default function TopAgents({
   loading,
   totalTokens,
   onOpenAgent,
+  compact = false,
 }: {
   rows: readonly TagSummaryRow[] | undefined;
   /** Tag daily activity; each day's tags are folded into agents for the chart. */
@@ -176,10 +177,11 @@ export default function TopAgents({
   /** All tokens in the range, so the panel can say how much traffic carried no User-Agent to attribute. */
   totalTokens: number;
   onOpenAgent?: (agent: AgentRow) => void;
+  compact?: boolean;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [metric, setMetric] = useState<UsageMetric>("tokens");
-  const allAgents = useMemo(() => topAgents(rows ?? []), [rows]);
+  const allAgents = useMemo(() => topAgents(rows ?? [], metric), [rows, metric]);
   const agents = useMemo(
     () =>
       [
@@ -188,21 +190,26 @@ export default function TopAgents({
       ].slice(0, ROWS),
     [allAgents],
   );
-  const series = useMemo(() => seriesBy(agentDailyData(daily), "models", metric, CHART_SERIES), [daily, metric]);
+  const otherLabel = t("usage.overview.otherSeries");
+  const series = useMemo(
+    () => seriesBy(agentDailyData(daily), "models", metric, { top: CHART_SERIES, otherLabel, language: i18n.language }),
+    [daily, metric, otherLabel, i18n.language],
+  );
   const totalsByDay = useMemo(() => bucketTotals(series), [series]);
   const colorOf = (label: string) => {
     const index = series.labels.indexOf(label);
     return index === -1 ? undefined : series.colors[index];
   };
 
-  const totalShare = agents.reduce((sum, agent) => sum + agent.tokens, 0);
+  const totalShare = agents.reduce((sum, agent) => sum + agent[metric], 0);
   const attributedTokens = allAgents.reduce((sum, agent) => sum + agent.tokens, 0);
   const coverage = totalTokens > 0 ? Math.min(attributedTokens / totalTokens, 1) : 1;
   const subtitle =
     coverage < COVERAGE_NOTE_BELOW
       ? t("usage.topAgents.subtitleLowCoverage", { percent: Math.round(coverage * 100) })
       : t("usage.topAgents.subtitle");
-  const half = Math.ceil(agents.length / 2);
+  const half = compact ? agents.length : Math.ceil(agents.length / 2);
+  const columns = compact ? [agents] : [agents.slice(0, half), agents.slice(half)];
 
   return (
     <Panel
@@ -218,31 +225,33 @@ export default function TopAgents({
           onChange={setMetric}
         />
       }
-      bodyClassName="px-0 pt-4 pb-0"
+      bodyClassName={compact ? "px-0 pt-3 pb-3" : "px-0 pt-4 pb-0"}
     >
       <TopAgentsBody loading={loading} empty={agents.length === 0}>
-        <div className="px-2 pb-2">
-          <StackedUsageChart
-            data={series.data}
-            series={series.keys}
-            labels={series.labels.map((label) => agentDisplayLabel(label, t))}
-            colors={series.colors}
-            xKey="date"
-            xLabel={(date) => labelForDate(series, date)}
-            format={(value) => formatMetricValue(value, metric)}
-            totalFor={(date) => totalsByDay.get(date)}
-            className="h-64"
-          />
-        </div>
-        <div className={cn("grid gap-x-10 border-t py-2 md:grid-cols-2", PANEL_INSET_X)}>
-          {[agents.slice(0, half), agents.slice(half)].map((column, columnIndex) => (
+        {!compact && (
+          <div className="px-2 pb-2">
+            <StackedUsageChart
+              data={series.data}
+              series={series.keys}
+              labels={series.labels.map((label) => agentDisplayLabel(label, t))}
+              colors={series.colors}
+              xKey="date"
+              xLabel={(date) => labelForDate(series, date)}
+              format={(value) => formatMetricValue(value, metric)}
+              totalFor={(date) => totalsByDay.get(date)}
+              className="h-64"
+            />
+          </div>
+        )}
+        <div className={cn("grid gap-x-10 py-2", !compact && "border-t md:grid-cols-2", PANEL_INSET_X)}>
+          {columns.map((column, columnIndex) => (
             <ol key={columnIndex} className="divide-y divide-border/60">
               {column.map((agent, index) => (
                 <AgentItem
                   key={agent.id}
                   agent={agent}
                   rank={columnIndex * half + index + 1}
-                  share={totalShare > 0 ? (agent.tokens / totalShare) * 100 : 0}
+                  share={totalShare > 0 ? (agent[metric] / totalShare) * 100 : 0}
                   color={colorOf(agent.label)}
                   onOpen={onOpenAgent}
                 />

@@ -1,3 +1,4 @@
+import { displayTimestamp } from "@/i18n/displayDate";
 import { useTerminology } from "@/contexts/TerminologyContext";
 import { Page } from "@/components/shared/Page";
 import { PageHeader, PageHeaderTitle, PageHeaderDescription } from "@/components/shared/PageHeader";
@@ -51,13 +52,7 @@ import { checkTokenValidity } from "@/utils/jwtUtils";
 import { getCookie } from "@/utils/cookieUtils";
 import { getLoginUrl } from "@/utils/returnUrlUtils";
 import { uiHref } from "@/utils/uiHref";
-import {
-  DECISIONS_DOCS_URL,
-  DECISIONS_MODE,
-  SYSTEM_ONE_PLAYGROUND_ROUTE,
-  displayMode,
-  isDecisionMode,
-} from "@/lib/decisionModels";
+import { DECISIONS_DOCS_URL, DECISIONS_MODE, SYSTEM_ONE_PLAYGROUND_ROUTE, isDecisionMode } from "@/lib/decisionModels";
 import DecisionModelGarden from "@/components/AIHub/DecisionModelGarden";
 import { DeploymentPricingBreakdown } from "@/components/molecules/models/DeploymentPricingBreakdown";
 import { ModelCustomMetadata } from "./ModelCustomMetadata";
@@ -81,7 +76,7 @@ function modelTableEmptyState(
   showsDecisionGarden: boolean,
   selectedMode: string,
 ): { title: string; body: string } {
-  if (showsDecisionGarden && selectedMode === DECISIONS_MODE && !models.some((model) => isDecisionMode(model.mode))) {
+  if (showsDecisionGarden && isDecisionMode(selectedMode) && !models.some((model) => isDecisionMode(model.mode))) {
     return {
       title: i18n.t("aiHub.modelHubTable.models.empty.decisionsTitle"),
       body: i18n.t("aiHub.modelHubTable.models.empty.decisionsBody"),
@@ -120,7 +115,7 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
   variant = "dashboard",
 }) => {
   const term = useTerminology();
-  const { t } = useTranslation();
+  const { t, i18n: locale } = useTranslation();
   const syntaxTheme = useSyntaxTheme(prism);
   const isChat = variant === "chat";
   // Admin Viewer follows the read-parity rule: see the AI Hub catalog, but
@@ -136,7 +131,7 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
   const [selectedMode, setSelectedMode] = useState<string>("");
   const [selectedProvider, setSelectedProvider] = useState("");
   const isDashboardCatalog = !isChat && !publicPage;
-  const showDecisionGarden = isDashboardCatalog && (selectedMode === "" || selectedMode === DECISIONS_MODE);
+  const showDecisionGarden = isDashboardCatalog && (selectedMode === "" || isDecisionMode(selectedMode));
   const [isMakePublicModalVisible, setIsMakePublicModalVisible] = useState(false);
   // Agent Hub state
   const [agentHubData, setAgentHubData] = useState<AgentHubData[] | null>(null);
@@ -768,7 +763,7 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
                   </div>
                   <div>
                     <p className="font-medium">{t("aiHub.modelHubTable.modelDialog.mode")}</p>
-                    <p>{displayMode(selectedModel.mode) ?? t("aiHub.modelHubTable.modelDialog.notSpecified")}</p>
+                    <p>{selectedModel.mode ?? t("aiHub.modelHubTable.modelDialog.notSpecified")}</p>
                   </div>
                   <div>
                     <p className="font-medium">{t("aiHub.modelHubTable.modelDialog.providers")}</p>
@@ -1202,16 +1197,22 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
                   </div>
                   <div>
                     <p className="font-medium">{t("aiHub.modelHubTable.mcpDialog.createdAt")}</p>
-                    <p className="text-sm">{new Date(selectedMcpServer.created_at).toLocaleString()}</p>
+                    <p className="text-sm">
+                      {displayTimestamp(new Date(selectedMcpServer.created_at), locale.language)}
+                    </p>
                   </div>
                   <div>
                     <p className="font-medium">{t("aiHub.modelHubTable.mcpDialog.updatedAt")}</p>
-                    <p className="text-sm">{new Date(selectedMcpServer.updated_at).toLocaleString()}</p>
+                    <p className="text-sm">
+                      {displayTimestamp(new Date(selectedMcpServer.updated_at), locale.language)}
+                    </p>
                   </div>
                   {selectedMcpServer.last_health_check && (
                     <div>
                       <p className="font-medium">{t("aiHub.modelHubTable.mcpDialog.lastHealthCheck")}</p>
-                      <p className="text-sm">{new Date(selectedMcpServer.last_health_check).toLocaleString()}</p>
+                      <p className="text-sm">
+                        {displayTimestamp(new Date(selectedMcpServer.last_health_check), locale.language)}
+                      </p>
                     </div>
                   )}
                 </div>

@@ -12,8 +12,8 @@ Invariant: the Rust core holds the logic every host shares, and each host owns i
 
 A rule the Rust gateway would also need does not belong in this file.
 
-``LITELLM_LOCAL_MODEL_COST_MAP=True`` or offline mode turns the remote map off. The ``lite`` and ``litellm-proxy`` CLI
-entry points also serve the bundled map without fetching.
+``LITELLM_LOCAL_MODEL_COST_MAP=True`` or offline mode turns the remote map off, though offline mode still reads a
+``file://`` URL. The ``lite`` and ``litellm-proxy`` CLI entry points also serve the bundled map without fetching.
 """
 
 import atexit
@@ -46,16 +46,16 @@ from litellm.litellm_core_utils.model_cost_table import (
     AliasedCostEntry as AliasedCostEntry,  # noqa: PLC0414  # main exported the row type from here
 )
 from litellm.litellm_core_utils.offline_mode import is_offline_mode
-from litellm.rust_bridge._native import (
+from litellm.rust_bridge._rust import (
     CostMapKept,
     CostMapRefreshed,
     CostMapRefreshStop,
-    NativeCostMapSource,
-    NativeFetchFailed,
-    NativeFetchPolicy,
-    NativeInstalled,
-    NativeModelCostMap,
-    NativeRejected,
+    CostMapSource,
+    FetchPolicy,
+    ModelCostMap,
+    RustFetchFailed,
+    RustInstalled,
+    RustRejected,
 )
 
 _CLI_ENTRYPOINT_NAMES: Final = frozenset({"lite", "litellm-proxy"})
@@ -64,9 +64,11 @@ _BUNDLED_DOCUMENT_ADAPTER: Final = TypeAdapter(dict[str, object])
 FALLBACK_GENERALIZATIONS_KEY: Final = "fallback_generalizations"
 RESERVED_TOP_LEVEL_KEYS: Final = frozenset({"sample_spec", FALLBACK_GENERALIZATIONS_KEY})
 RETRYABLE_FETCH_STATUS_CODES: Final = frozenset({429, 500, 502, 503, 504})
+# Every uvicorn worker reads the file while importing litellm, before it answers uvicorn's 5 second worker healthcheck
+_IMPORT_FILE_READ_TIMEOUT_SECONDS: Final = 1.0
 _litellm_import_complete = threading.Event()
 
-model_cost_inputs: Final = NativeModelCostMap.bundled(
+model_cost_inputs: Final = ModelCostMap.from_bundled(
     min_model_count=get_env_int_or_none("MODEL_COST_MAP_MIN_MODEL_COUNT"),
     max_shrink_ratio=get_env_float_or_none("MODEL_COST_MAP_MAX_SHRINK_RATIO"),
 )
@@ -80,10 +82,10 @@ def _is_uwsgi_process() -> bool:
     return "uwsgi" in sys.modules
 
 
-def _remote(url: str, use_http_settings: bool) -> NativeCostMapSource | None:
+def _remote(url: str, use_http_settings: bool) -> CostMapSource | None:
     """The remote cost map, or ``None`` when this process serves the bundled one only."""
     # Can't use get_secret_bool here: this runs during litellm.__init__ before litellm._key_management_settings is set
-    return NativeCostMapSource.remote(
+    return CostMapSource.remote(
         url,
         local_only=os.getenv("LITELLM_LOCAL_MODEL_COST_MAP", "").lower() == "true",
         offline=is_offline_mode(),
@@ -100,7 +102,7 @@ class _LoadedSnapshot:
 
 @lru_cache(maxsize=1)
 def _loaded_snapshot(revision: str) -> _LoadedSnapshot:
-    raw: Final = _CATALOG_ADAPTER.validate_python(model_cost_inputs.loaded())
+    raw: Final = _CATALOG_ADAPTER.validate_python(model_cost_inputs.installed_table())
     return _LoadedSnapshot(
         rows=MappingProxyType({key: MappingProxyType(entry) for key, entry in raw.items()}),
         fields=frozenset(chain.from_iterable(entry.keys() for entry in raw.values())),
@@ -202,11 +204,12 @@ class ModelCostMapReloaded:
     """A reload that installed a new document as ``litellm.model_cost``."""
 
     model_count: int
+    source: Literal["local", "remote"] = "remote"
 
     @property
     def model_cost_map(self) -> dict[str, dict[str, object]]:
         """Compat for main's callers. Use ``GetModelCostMap.loaded_model_cost_map()``."""
-        return model_cost_inputs.loaded()
+        return model_cost_inputs.installed_table()
 
     @property
     def revision(self) -> str:
@@ -287,13 +290,13 @@ def get_model_cost_map_loaded_at() -> "datetime | None":
     return _LastLoad.current.loaded_at
 
 
-def cost_map_source(url: str, use_http_settings: bool) -> NativeCostMapSource:
-    return NativeCostMapSource(url, use_http_settings=use_http_settings)
+def cost_map_source(url: str, use_http_settings: bool) -> CostMapSource:
+    return CostMapSource(url, use_http_settings=use_http_settings)
 
 
-def fetch_policy(timeout: float | None, max_attempts: int | None) -> NativeFetchPolicy:
+def fetch_policy(timeout: float | None, max_attempts: int | None) -> FetchPolicy:
     """The core's retry policy, with the two numbers a caller of the public functions may set."""
-    return NativeFetchPolicy(max_attempts=max_attempts, timeout_seconds=timeout)
+    return FetchPolicy(max_attempts=max_attempts, timeout_seconds=timeout)
 
 
 def _set_fallback_rules(block: JsonValue) -> None:
@@ -301,7 +304,7 @@ def _set_fallback_rules(block: JsonValue) -> None:
     set_fallback_generalizations(rules if isinstance(rules, list) else None)
 
 
-def _rows_with_rules_set(installed: NativeInstalled) -> dict[str, dict[str, object]]:  # mutable-ok: live model_cost
+def _rows_with_rules_set(installed: RustInstalled) -> dict[str, dict[str, object]]:  # mutable-ok: live model_cost
     """The installed document's rows, after making its ``fallback_generalizations`` rules the active ones."""
     _set_fallback_rules(installed.fallback_generalizations)
     return installed.rows
@@ -313,12 +316,12 @@ def adopt_model_cost_map(new_model_cost_map: dict) -> int:  # mutable-ok: main's
     from litellm import utils
 
     model_cost_table.publish(new_model_cost_map)
-    litellm.add_known_models(model_cost_map=new_model_cost_map)
+    litellm.install_known_models(new_model_cost_map)
     utils.reapply_runtime_model_cost_registrations()
     return len(new_model_cost_map)
 
 
-def _install(installed: NativeInstalled) -> int:
+def _install(installed: RustInstalled) -> int:
     _Installs.count += 1
     adopt_model_cost_map(_rows_with_rules_set(installed))
     return installed.model_count
@@ -327,7 +330,7 @@ def _install(installed: NativeInstalled) -> int:
 def install_model_cost_map(body: bytes, etag: str | None = None) -> ModelCostMapReloadResult:
     """Installs a cost map document as ``litellm.model_cost``, every kept ``register_model`` call written on top."""
     installed: Final = model_cost_inputs.install(body, etag)
-    if isinstance(installed, NativeRejected):
+    if isinstance(installed, RustRejected):
         return ModelCostMapReloadUnavailable(reason=installed.reason)
     return ModelCostMapReloaded(model_count=_install(installed))
 
@@ -372,7 +375,7 @@ async def refetch_model_cost_map(
     source: Final = _remote(url, use_http_settings=True)
     if source is None:
         _mark_rows_with_rules_set("local", None, True, None, datetime.now(timezone.utc))
-        return ModelCostMapReloaded(model_count=_install(model_cost_inputs.install_bundled()))
+        return ModelCostMapReloaded(model_count=_install(model_cost_inputs.install_bundled()), source="local")
 
     refreshed: Final = await model_cost_inputs.refresh(source, fetch_policy(timeout, max_attempts))
     if isinstance(refreshed, CostMapKept):
@@ -389,7 +392,7 @@ class _BootRefresh:
     """A background refresh. ``installs`` is the install count when it started, ``ended`` lets a forked child tell
     whether it finished, and ``stop`` ends its download when the interpreter exits."""
 
-    source: NativeCostMapSource
+    source: CostMapSource
     timeout: float | None
     max_attempts: int | None
     started: datetime
@@ -448,9 +451,7 @@ def _refresh_in_background(boot: _BootRefresh) -> None:
         boot.ended.set()
 
 
-def _start_refresh(
-    source: NativeCostMapSource, timeout: float | None, max_attempts: int | None, started: datetime
-) -> None:
+def _start_refresh(source: CostMapSource, timeout: float | None, max_attempts: int | None, started: datetime) -> None:
     boot: Final = _BootRefresh(source, timeout, max_attempts, started, _Installs.count)
     _RunningRefreshes.current = (*_running_refreshes(), boot)
     threading.Thread(
@@ -524,10 +525,12 @@ def get_model_cost_map(
 
 def load_model_cost_map_for_import(url: str) -> dict:  # mutable-ok: live model_cost
     """``litellm.model_cost`` at import: the bundled map, while a background thread fetches ``url`` and installs it.
-    uWSGI forks its workers without that thread, so there the import waits for one attempt instead."""
+    uWSGI forks its workers without that thread, and a local file needs no network, so there the import waits for one
+    attempt instead, a second at most for a local file outside uWSGI."""
     source: Final = None if _is_cli_process() or _is_uwsgi_process() else _remote(url, use_http_settings=False)
-    if source is None:
-        return get_model_cost_map(url, max_attempts=1)
+    if source is None or source.reads_a_local_file:
+        import_timeout: Final = None if source is None else _IMPORT_FILE_READ_TIMEOUT_SECONDS
+        return get_model_cost_map(url, timeout=import_timeout, max_attempts=1)
     started: Final = datetime.now(timezone.utc)
     _mark_rows_with_rules_set("local", source.shown_url, False, None, started)
     bundled: Final = model_cost_inputs.install_bundled()
@@ -544,12 +547,13 @@ def registration_rows(body: bytes) -> dict[str, dict[str, object]]:  # mutable-o
 
 def fetch_registration_document(url: str) -> dict[str, dict[str, object]] | None:
     """The document behind ``register_model(url)``, fetched in one attempt. ``None`` when offline mode forbids the
-    fetch or it failed."""
-    if is_offline_mode():
+    fetch or it failed. Offline mode still reads a ``file://`` URL, as it does for the cost map URL."""
+    source: Final = CostMapSource.remote(url, local_only=False, offline=is_offline_mode(), use_http_settings=False)
+    if source is None:
         verbose_logger.warning("LiteLLM: register_model did not fetch %s because LITELLM_OFFLINE_MODE is set", url)
         return None
-    fetched: Final = cost_map_source(url, use_http_settings=False).fetch_blocking(fetch_policy(5, 1))
-    if isinstance(fetched, NativeFetchFailed):
+    fetched: Final = source.fetch_blocking(fetch_policy(5, 1))
+    if isinstance(fetched, RustFetchFailed):
         verbose_logger.warning("LiteLLM: register_model could not fetch %s: %s", url, fetched.reason)
         return None
     try:
@@ -563,8 +567,8 @@ def _finalize_model_cost_map(  # pyright: ignore[reportUnusedFunction]  # main's
     model_cost: dict[str, object],  # mutable-ok: main's signature, pops the rules block
 ) -> dict[str, dict[str, object]]:
     """Compat for main's callers. Use ``model_cost_inputs.install``."""
-    match NativeModelCostMap.finalize(json.dumps(model_cost).encode()):
-        case NativeRejected(reason=reason):
+    match ModelCostMap.finalize(json.dumps(model_cost).encode()):
+        case RustRejected(reason=reason):
             raise ValueError(reason)
         case installed:
             model_cost.pop(FALLBACK_GENERALIZATIONS_KEY, None)

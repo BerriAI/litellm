@@ -17,6 +17,7 @@ from opentelemetry.semconv.attributes.error_attributes import ERROR_TYPE
 from opentelemetry.trace import Span, SpanKind, StatusCode, format_trace_id, use_span
 from opentelemetry.trace.span import SpanContext
 
+from litellm.proxy.control_plane.auth.rbac import EDITOR_ROLE
 from litellm.proxy.control_plane.common.tracing import (
     ClientSpan,
     build_provider,
@@ -90,9 +91,13 @@ def test_a_virtual_key_in_the_forwarded_path_never_reaches_the_span() -> None:
     exporter: Final = InMemorySpanExporter()
     url: Final = "https://eu.test/key/sk-live-123/reset_spend"
     client, _, minter = rig({url: [response(200, {})]}, build_provider(_settings(), exporter))
-    client.get("/api/v1/dataplanes/eu/proxy/key/sk-live-123/reset_spend", headers=minter.headers("eu"))
+    client.post(
+        "/api/v1/dataplanes/eu/proxy/key/sk-live-123/reset_spend",
+        json={},
+        headers=minter.headers("eu", role=EDITOR_ROLE),
+    )
     (dataplane_call,) = _by_kind(exporter.get_finished_spans(), SpanKind.CLIENT)
-    assert dataplane_call.name == "GET /key/sk-[redacted]/reset_spend"
+    assert dataplane_call.name == "POST /key/sk-[redacted]/reset_spend"
     assert _attr(dataplane_call, "url.path") == "/key/sk-[redacted]/reset_spend"
     assert "sk-live-123" not in repr(dataplane_call.attributes)
 
@@ -151,6 +156,26 @@ def test_server_span_without_an_instrumented_url_leaves_full_url_unset() -> None
     assert "http.url" not in attributes and "url.full" not in attributes
 
 
+@pytest.mark.parametrize(
+    "instrumented_url",
+    (
+        "http://[1:2]/api/v1/dataplanes/eu?cursor=private-value",
+        "http://qa-user@[1:2]/api/v1/dataplanes/eu?cursor=private-value",
+    ),
+)
+def test_server_span_redacts_the_url_when_the_host_cannot_be_parsed(instrumented_url: str) -> None:
+    span, exporter = _recording_server_span(
+        {"http.url": instrumented_url, "url.full": instrumented_url, "url.query": "cursor=private-value"}
+    )
+    redact_server_span(span, {"path": "/api/v1/dataplanes/eu", "scheme": "http", "server": ("10.0.0.5", 4000)})
+    span.end()
+    (recorded,) = exporter.get_finished_spans()
+    attributes: Final = recorded.attributes or {}
+    assert attributes["http.url"] == attributes["url.full"] == "http://[1:2]/api/v1/dataplanes/eu"
+    assert attributes["url.query"] == ""
+    assert recorded.events == ()
+
+
 def test_server_span_drops_fragments_from_redacted_urls() -> None:
     instrumented_url: Final = "https://instrumented.test/original#%23&key=sk-live-123"
     span, exporter = _recording_server_span({"http.url": instrumented_url, "url.full": instrumented_url})
@@ -168,9 +193,10 @@ def test_double_encoded_key_is_redacted_on_the_real_server_span() -> None:
     exporter: Final = InMemorySpanExporter()
     target: Final = "https://eu.test/key/sk-live-123/reset_spend"
     client, _, minter = rig({target: [response(200, {})]}, build_provider(_settings(), exporter))
-    reply: Final = client.get(
+    reply: Final = client.post(
         "/api/v1/dataplanes/eu/proxy/key/%2573k-live-123/reset_spend",
-        headers=minter.headers("eu"),
+        json={},
+        headers=minter.headers("eu", role=EDITOR_ROLE),
     )
     assert reply.status_code == 200, reply.text
     (server,) = _by_kind(exporter.get_finished_spans(), SpanKind.SERVER)

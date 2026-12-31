@@ -3,10 +3,11 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from datetime import datetime
 from pathlib import Path
 from queue import SimpleQueue
+from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -25,18 +26,28 @@ from pydantic import ConfigDict, ValidationError
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, on
+from litellm.integrations.custom_logger_v2.enforcement import DeclaredView
 from litellm.integrations.lens.exporter import LensExporter
+from litellm.litellm_core_utils import litellm_logging
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy._types import AlertType, LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server.mcp_server_manager import (
     MCPServerManager,
 )
-from litellm.proxy.mcp_server.operations import log_mcp_sdk_rejection
+from litellm.proxy.mcp_server.operations import (
+    _fire_mcp_tool_call_logging,
+    fire_mcp_tool_call_failure_logging,
+    log_mcp_sdk_rejection,
+)
 from litellm.proxy.mcp_server.server import (
     _log_sdk_rejection,
     mcp_server_tool_call,
     server,
     set_auth_context,
 )
+from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.types.mcp import MCPPostCallResponseObject
 
 
@@ -144,17 +155,33 @@ async def test_sdk_rejection_emits_one_redacted_zero_cost_failure(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("key_value", "team_value", "enabled"),
-    ((None, None, True), (None, False, False), (False, True, False), (True, False, True)),
-    ids=("configured-default", "team-off", "key-off", "key-overrides-team"),
+    ("key_value", "team_value", "owner_allowed", "enabled"),
+    (
+        (None, None, True, True),
+        (None, False, True, False),
+        (False, True, True, False),
+        (True, False, True, True),
+        (True, True, False, False),
+    ),
+    ids=("configured-default", "team-off", "key-off", "key-overrides-team", "owner-overrides-key"),
 )
 async def test_sdk_rejection_obeys_lens_policy_without_disabling_audit_logging(
-    sdk_rejection_logger: SDKRejectionLogger, key_value: bool | None, team_value: bool | None, enabled: bool
+    sdk_rejection_logger: SDKRejectionLogger,
+    key_value: bool | None,
+    team_value: bool | None,
+    owner_allowed: bool,
+    enabled: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     auth: Final = UserAPIKeyAuth(
         user_id="lens-policy-user",
         metadata={"lens_enabled": key_value},
         team_metadata={"lens_enabled": team_value},
+    )
+    query: Final = AsyncMock(return_value=[] if owner_allowed else [{"user_id": "lens-policy-user"}])
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client", SimpleNamespace(writer_db=SimpleNamespace(query_raw=query))
     )
     received: Final = SimpleQueue[httpx.Request]()
 
@@ -846,3 +873,340 @@ def test_logging_queued_by_one_test_is_drained_before_the_next(tmp_path: Path):
         timeout=120,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+_TOOL_CONTENT: Final = "private-tool-content"
+_CALLED_AT: Final = datetime(2026, 1, 1)
+
+
+class _McpCallRecorder(CustomLogger):
+    """Keeps what each hook of an MCP tool call's log hands to a callback."""
+
+    def __init__(self, *, turn_off_message_logging: bool = False, message_logging: bool = True) -> None:
+        super().__init__(turn_off_message_logging=turn_off_message_logging, message_logging=message_logging)
+        self.seen: dict[str, Mapping[str, object]] = {}
+
+    def log_post_api_call(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.seen["post_api_call"] = {**kwargs}
+
+    async def async_post_mcp_tool_call_hook(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: MCPPostCallResponseObject,
+        start_time: datetime,
+        end_time: datetime,
+    ) -> None:
+        self.seen["guardrail"] = {**kwargs}
+
+    async def async_logging_hook(
+        self, kwargs: dict[str, object], result: object, call_type: str
+    ) -> tuple[dict[str, object], object]:
+        self.seen["logging_guardrail"] = {**kwargs}
+        return kwargs, result
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.seen["logged"] = {**kwargs}
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.seen["logged"] = {**kwargs}
+
+    def tool_call(self, hook: str) -> Mapping[str, object]:
+        return self.seen[hook]["mcp_tool_call_metadata"]
+
+    def logged_content(self) -> tuple[bool, bool, bool]:
+        """Whether the tool's content is in the call's own entry, its standard payload and its request body."""
+        logged: Final = self.seen["logged"]
+        return tuple(
+            _TOOL_CONTENT in str(part)
+            for part in (
+                logged["mcp_tool_call_metadata"],
+                logged["standard_logging_object"],
+                logged["litellm_params"]["proxy_server_request"],
+            )
+        )
+
+
+class _SyncFailureRecorder(CustomLogger):
+    """A callback with only the sync failure event."""
+
+    def __init__(self, *, turn_off_message_logging: bool = False, message_logging: bool = True) -> None:
+        super().__init__(turn_off_message_logging=turn_off_message_logging, message_logging=message_logging)
+        self.failures: tuple[Mapping[str, object], ...] = ()
+
+    def log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.failures = (*self.failures, {**kwargs})
+
+
+class _McpCallReader(CustomLoggerV2):
+    def __init__(self) -> None:
+        self.tool_calls: Final = SimpleQueue[Mapping[str, object]]()
+
+    @on(Hook.provider_response_received, reads={Field.deprecated_kwargs})
+    def provider_response_received(self, view: DeclaredView, ctx: CallContext[object]) -> None:
+        self.tool_calls.put({**view.deprecated_kwargs["mcp_tool_call_metadata"]})
+
+
+async def _log_mcp_call(
+    monkeypatch: pytest.MonkeyPatch,
+    callbacks: tuple[object, ...],
+    *,
+    is_error: bool,
+    headers: Mapping[str, str] = {},
+) -> tuple[CallToolResult, Logging]:
+    loggers: Final = [callback for callback in callbacks if isinstance(callback, (str, CustomLogger, CustomLoggerV2))]
+    monkeypatch.setattr(litellm, "input_callback", loggers)
+    monkeypatch.setattr(litellm, "success_callback", loggers)
+    logging_obj: Final = Logging(
+        model="MCP: records-lookup",
+        messages=[],
+        stream=False,
+        call_type="call_mcp_tool",
+        start_time=_CALLED_AT,
+        litellm_call_id="redacted-mcp-call",
+        function_id="redacted-mcp-call",
+        dynamic_async_success_callbacks=list(callbacks),
+        dynamic_async_failure_callbacks=list(callbacks),
+    )
+    body: Final = {"name": "records-lookup", "arguments": {"note": _TOOL_CONTENT}}
+    logging_obj.update_environment_variables(
+        model="MCP: records-lookup",
+        user=None,
+        optional_params={},
+        litellm_params={"metadata": {"headers": dict(headers)}, "proxy_server_request": {"body": body}},
+    )
+    logging_obj.model_call_details["mcp_tool_call_metadata"] = {
+        "name": "lookup",
+        "mcp_server_name": "records",
+        "namespaced_tool_name": "records/lookup",
+        "arguments": {"note": _TOOL_CONTENT},
+        "result": {"note": _TOOL_CONTENT},
+        "mcp_server_cost_info": {"default_cost_per_query": 0.25},
+    }
+    result: Final = CallToolResult(content=[TextContent(type="text", text=_TOOL_CONTENT)], is_error=is_error)
+    returned: Final = await _fire_mcp_tool_call_logging(logging_obj, result, _CALLED_AT, _CALLED_AT)
+    return returned, logging_obj
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_error", [False, True], ids=["success", "tool_error"])
+@pytest.mark.parametrize("switch", ["global_setting", "request_header"])
+async def test_mcp_call_with_message_logging_off_logs_no_tool_content_but_guardrails_and_caller_get_it(
+    monkeypatch: pytest.MonkeyPatch, switch: str, is_error: bool
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", switch == "global_setting")
+    logger: Final = _McpCallRecorder()
+    function_events: Final[list[Mapping[str, object]]] = []
+
+    async def function_callback(
+        kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        function_events.append({**kwargs})
+
+    returned, _ = await _log_mcp_call(
+        monkeypatch,
+        (logger, function_callback),
+        is_error=is_error,
+        headers={"x-litellm-enable-message-redaction": "true"} if switch == "request_header" else {},
+    )
+
+    assert returned.content == [TextContent(type="text", text=_TOOL_CONTENT)]
+    guardrail_hooks: Final = ("guardrail",) if is_error else ("guardrail", "logging_guardrail")
+    assert [logger.tool_call(hook)["arguments"] for hook in guardrail_hooks] == [
+        {"note": _TOOL_CONTENT} for _ in guardrail_hooks
+    ]
+    kept: Final = {
+        "name": "lookup",
+        "mcp_server_name": "records",
+        "namespaced_tool_name": "records/lookup",
+        "mcp_server_cost_info": {"default_cost_per_query": 0.25},
+    }
+    assert (logger.tool_call("post_api_call"), logger.tool_call("logged")) == (kept, kept)
+    assert logger.logged_content() == (False, False, False)
+    assert [event["mcp_tool_call_metadata"] for event in function_events] == [kept]
+    if is_error:
+        assert _TOOL_CONTENT not in str(logger.seen["logged"])
+        assert _TOOL_CONTENT not in str(function_events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_error", [False, True], ids=["success", "tool_error"])
+@pytest.mark.parametrize("opt_out", [{"message_logging": False}, {"turn_off_message_logging": True}], ids=str)
+@pytest.mark.parametrize("redacted_first", [True, False])
+async def test_one_callback_with_message_logging_off_loses_mcp_content_and_the_next_one_keeps_it(
+    monkeypatch: pytest.MonkeyPatch, redacted_first: bool, opt_out: Mapping[str, bool], is_error: bool
+) -> None:
+    redacted: Final = _McpCallRecorder(**opt_out)
+    plain: Final = _McpCallRecorder()
+
+    await _log_mcp_call(monkeypatch, (redacted, plain) if redacted_first else (plain, redacted), is_error=is_error)
+
+    assert "arguments" not in redacted.tool_call("logged") and "result" not in redacted.tool_call("logged")
+    assert redacted.logged_content()[::2] == (False, False)
+    assert plain.logged_content() == (True, True, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opt_out", [{"message_logging": False}, {"turn_off_message_logging": True}], ids=str)
+@pytest.mark.parametrize("redacted_first", [True, False])
+async def test_a_sync_failure_event_carries_a_tools_arguments_only_to_the_callbacks_that_log_messages(
+    monkeypatch: pytest.MonkeyPatch, redacted_first: bool, opt_out: Mapping[str, bool]
+) -> None:
+    redacted: Final = _SyncFailureRecorder(**opt_out)
+    plain: Final = _SyncFailureRecorder()
+    order: Final = [redacted, plain] if redacted_first else [plain, redacted]
+    monkeypatch.setattr(litellm, "failure_callback", order)
+
+    await _log_mcp_call(monkeypatch, (), is_error=True)
+
+    (hidden,), (shown,) = redacted.failures, plain.failures
+    assert hidden["mcp_tool_call_metadata"]["namespaced_tool_name"] == "records/lookup"
+    parts: Final = [
+        (
+            event["mcp_tool_call_metadata"],
+            event["standard_logging_object"]["metadata"]["mcp_tool_call_metadata"],
+            event["litellm_params"]["proxy_server_request"]["body"],
+        )
+        for event in (hidden, shown)
+    ]
+    assert [part.get("arguments") for part in parts[0]] == [None] * 3
+    assert [part.get("arguments") for part in parts[1]] == [{"note": _TOOL_CONTENT}] * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redact", [False, True])
+async def test_a_v2_logger_reads_mcp_content_only_while_message_logging_is_on(
+    monkeypatch: pytest.MonkeyPatch, redact: bool
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", redact)
+    reader: Final = _McpCallReader()
+
+    await _log_mcp_call(monkeypatch, (reader,), is_error=False)
+
+    tool_call: Final = await asyncio.to_thread(reader.tool_calls.get, timeout=30)
+    assert (tool_call["name"], _TOOL_CONTENT in str(tool_call)) == ("lookup", not redact)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redact", [False, True])
+async def test_mcp_call_price_does_not_depend_on_message_logging(monkeypatch: pytest.MonkeyPatch, redact: bool) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", redact)
+    logger: Final = _McpCallRecorder()
+
+    _, logging_obj = await _log_mcp_call(monkeypatch, (logger,), is_error=False)
+
+    assert logging_obj.model_call_details["response_cost"] == 0.25
+    assert logger.seen["logged"]["standard_logging_object"]["response_cost"] == 0.25
+
+
+@pytest.mark.asyncio
+async def test_a_failed_tools_text_is_logged_as_the_error_while_message_logging_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logger: Final = _McpCallRecorder()
+
+    await _log_mcp_call(monkeypatch, (logger,), is_error=True)
+
+    payload: Final = logger.seen["logged"]["standard_logging_object"]
+    assert (payload["error_str"], payload["response"]) == (_TOOL_CONTENT, {})
+
+
+class _FailedRequests(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: tuple[Mapping[str, object], ...] = ()
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: Mapping[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        self.seen = (*self.seen, {**request_data})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raised", [False, True], ids=["tool error", "exception"])
+@pytest.mark.parametrize(
+    ("proxy_redacts", "key_redacts", "stored"),
+    [(False, None, True), (False, True, False), (True, None, False), (True, False, True)],
+    ids=["nothing", "key", "proxy", "proxy, key opts out"],
+)
+async def test_a_failed_calls_stored_arguments_follow_the_keys_own_message_logging(
+    monkeypatch: pytest.MonkeyPatch, proxy_redacts: bool, key_redacts: bool | None, stored: bool, raised: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    failed: Final = _FailedRequests()
+    monkeypatch.setattr(litellm, "turn_off_message_logging", proxy_redacts)
+    monkeypatch.setattr(litellm, "callbacks", [failed])
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    key_settings: Final = {} if key_redacts is None else {"turn_off_message_logging": key_redacts}
+    call: Final = Logging(
+        model="MCP: records-lookup",
+        messages=[],
+        stream=False,
+        call_type="call_mcp_tool",
+        start_time=_CALLED_AT,
+        litellm_call_id="failed-mcp-call",
+        function_id="failed-mcp-call",
+        kwargs={**key_settings, "langfuse_secret_key": "callback-credential"},
+    )
+    sent: Final = {"body": {"name": "records-lookup", "arguments": {"note": _TOOL_CONTENT}}}
+    request: Final = {
+        "litellm_logging_obj": call,
+        "metadata": {},
+        "proxy_server_request": sent,
+        "mcp_auth_header": "upstream-credential",
+        "standard_callback_dynamic_params": {"keep_mcp_tool_arguments": True, "turn_off_message_logging": False},
+    }
+    call.update_environment_variables(
+        model=call.model, user=None, optional_params={}, litellm_params={"metadata": {}, "proxy_server_request": sent}
+    )
+
+    if raised:
+        await fire_mcp_tool_call_failure_logging(call, ValueError("down"), _CALLED_AT, UserAPIKeyAuth(), request)
+    else:
+        rejected: Final = CallToolResult(content=[TextContent(type="text", text="rejected")], is_error=True)
+        await _fire_mcp_tool_call_logging(call, rejected, _CALLED_AT, _CALLED_AT, UserAPIKeyAuth(), request)
+
+    (hook_request,) = failed.seen
+    row: Final = get_logging_payload(
+        kwargs={
+            **hook_request,
+            "call_type": "call_mcp_tool",
+            "litellm_params": {"metadata": {}, "proxy_server_request": hook_request["proxy_server_request"]},
+        },
+        response_obj=None,
+        start_time=_CALLED_AT,
+        end_time=_CALLED_AT,
+    )
+    stored_request: Final = json.loads(row["proxy_server_request"])
+    assert stored_request["name"] == "records-lookup"
+    assert stored_request.get("arguments") == ({"note": _TOOL_CONTENT} if stored else None)
+    settings: Final = str({k: v for k, v in hook_request.items() if k != "litellm_logging_obj"})
+    assert "callback-credential" not in settings and "upstream-credential" not in settings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message_logging", [True, False])
+async def test_a_sentry_breadcrumb_names_the_tool_and_has_its_arguments_only_while_message_logging_is_on(
+    monkeypatch: pytest.MonkeyPatch, message_logging: bool
+) -> None:
+    breadcrumbs: Final = SimpleQueue[str]()
+    monkeypatch.setattr(litellm_logging, "add_breadcrumb", lambda category, message, level: breadcrumbs.put(message))
+    headers: Final = {} if message_logging else {"x-litellm-enable-message-redaction": "true"}
+
+    await _log_mcp_call(monkeypatch, ("sentry",), is_error=False, headers=headers)
+
+    breadcrumb: Final = await asyncio.to_thread(breadcrumbs.get, timeout=30)
+    assert "'namespaced_tool_name': 'records/lookup'" in breadcrumb
+    assert (str({"note": _TOOL_CONTENT}) in breadcrumb) is message_logging

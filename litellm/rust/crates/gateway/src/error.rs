@@ -22,6 +22,15 @@ pub enum Error {
     Router(#[from] litellm_router_core::Error),
     #[error(transparent)]
     Callback(#[from] crate::callbacks::Unregistrable),
+    #[error(transparent)]
+    Metrics(#[from] litellm_callbacks_prometheus::families::FamiliesError),
     #[error("MODEL_COST_MAP_MAX_SHRINK_RATIO must be between 0 and 1, got {0}")]
     ShrinkRatio(f64),
+    #[error(transparent)]
+    Secrets(#[from] litellm_secrets::Error),
+    #[error(
+        "the config sets {0}, which only the Python process enforces, so the gateway cannot run without the Python \
+         proxy"
+    )]
+    PythonEnforced(crate::admit::PythonEnforcedSettings),
 }

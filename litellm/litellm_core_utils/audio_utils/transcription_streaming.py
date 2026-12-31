@@ -4,6 +4,7 @@ import datetime
 import json
 import traceback
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from types import MappingProxyType
 from typing import Final, Protocol
 
 import anyio
@@ -15,10 +16,11 @@ from openai.types.audio import (
 )
 from pydantic import TypeAdapter, ValidationError
 
-from litellm.litellm_core_utils.core_helpers import process_response_headers
-from litellm.litellm_core_utils.llm_cost_calc.usage_object_transformation import (
+from litellm.cost.shared.usage import (
     TranscriptionUsageObjectTransformation,
 )
+from litellm.litellm_core_utils.core_helpers import process_response_headers
+from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup, AsyncStreamCloser, aclose_if_supported
 from litellm.types.utils import TranscriptionResponse, TranscriptionUsageTokensObject, Usage
 
 _STREAM_FLAG: Final = TypeAdapter(bool)
@@ -49,7 +51,9 @@ def litellm_exception_mapper(call_details: Mapping[str, object]) -> Transcriptio
 
     model: Final = call_details.get("model")
     custom_llm_provider: Final = call_details.get("custom_llm_provider")
-    extra_kwargs: Final = with_deployment_api_base(call_details.get("litellm_params"))
+    extra_kwargs: Final = MappingProxyType(
+        {**with_deployment_api_base(call_details.get("litellm_params")), "call_type": call_details.get("call_type")}
+    )
 
     def map_exception(exception: Exception) -> Exception:
         try:
@@ -264,6 +268,8 @@ class LoggingAsyncTranscriptionStream(AsyncStream[TranscriptionStreamEvent]):
         map_exception: TranscriptionStreamExceptionMapper,
     ) -> None:
         self.__dict__.update(stream.__dict__)
+        self.async_stream_cleanup: Final = AsyncStreamCleanup()
+        self._closer: Final = AsyncStreamCloser()
         self._hidden_params: dict[str, object] = {  # mutable-ok: ResponseMetadata fills in the call's metadata
             "additional_headers": process_response_headers(stream.response.headers)
         }
@@ -319,11 +325,34 @@ class LoggingAsyncTranscriptionStream(AsyncStream[TranscriptionStreamEvent]):
                 end_time=end_time,
             )
 
+    async def __aiter__(self) -> AsyncIterator[TranscriptionStreamEvent]:
+        while True:
+            try:
+                yield await anext(self)
+            except StopAsyncIteration:
+                return
+
+    async def __anext__(self) -> TranscriptionStreamEvent:
+        async with self.async_stream_cleanup.close_on_iteration_end(self.aclose):
+            return await super().__anext__()
+
     async def close(self) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        await self._closer.aclose(self._close_stream)
+
+    async def _close_stream(self) -> None:
         try:
-            await super().close()
+            try:
+                await aclose_if_supported(self._iterator)
+            finally:
+                await super().close()
         finally:
-            await self._finalize()
+            try:
+                await self._finalize()
+            finally:
+                await self.async_stream_cleanup.aclose()
 
     @property
     def logging_obj(self) -> TranscriptionStreamLogging:

@@ -6,7 +6,7 @@ from typing import Final
 
 import pytest
 
-from litellm.llms.a2a.common_utils import resolve_a2a_hop_auth_header
+from litellm.llms.a2a.common_utils import extract_text_from_a2a_response, resolve_a2a_hop_auth_header
 
 
 class _RecordingEntraResolver:
@@ -90,3 +90,51 @@ async def test_passthrough_authorization_takes_precedence_over_plain_agent_key(n
         await resolve_a2a_hop_auth_header({"api_key": "secret"}, None, agent_extra_headers={name: "Bearer forwarded"})
         is None
     )
+
+
+def _v1_agent_message() -> dict[str, object]:
+    return {"messageId": "m1", "role": "ROLE_AGENT", "parts": [{"text": "hello"}]}
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"message": _v1_agent_message()},
+        {
+            "statusUpdate": {
+                "taskId": "t1",
+                "status": {"state": "TASK_STATE_WORKING", "message": _v1_agent_message()},
+            }
+        },
+        {
+            "artifactUpdate": {
+                "taskId": "t1",
+                "artifact": {"artifactId": "a1", "parts": [{"text": "hello"}]},
+                "append": True,
+            }
+        },
+        {
+            "task": {
+                "id": "t1",
+                "status": {"state": "TASK_STATE_COMPLETED"},
+                "artifacts": [{"parts": [{"text": "hello"}]}],
+            }
+        },
+        {"id": "t1", "status": {"state": "TASK_STATE_COMPLETED"}, "artifacts": [{"parts": [{"text": "hello"}]}]},
+    ],
+    ids=["message", "statusUpdate", "artifactUpdate", "task", "bare-task"],
+)
+def test_v1_response_text_is_extracted(result: Mapping[str, object]):
+    assert extract_text_from_a2a_response({"jsonrpc": "2.0", "id": "req-1", "result": result}) == "hello"
+
+
+def test_parts_without_text_add_nothing_to_the_extracted_text():
+    parts: Final = [
+        {"data": {"text": "from a data part"}},
+        {"url": "https://example.com/a.pdf", "mediaType": "application/pdf"},
+        {"raw": "aGVsbG8="},
+        {"kind": "data", "data": {"text": "from a 0.3 data part"}},
+        {"text": "hello"},
+    ]
+
+    assert extract_text_from_a2a_response({"result": {"artifactUpdate": {"artifact": {"parts": parts}}}}) == "hello"

@@ -170,8 +170,16 @@ class _Limits:
         return int(self.max_mb * 1024 * 1024)
 
 
+@dataclass(frozen=True, slots=True)
+class _DecodedAhead:
+    codec: Codec
+    sent: bytes
+    decoded: bytes
+
+
 _ReceivedBody: TypeAlias = _Body | _TooLarge | _ClientDisconnected
 _DecodedBody: TypeAlias = _Body | _DecodedTooLarge | _OverRatio | _Undecodable
+_DECODED_AHEAD: Final = "litellm_request_body_decoded_ahead"
 
 
 class _DecodedBodyBudget:
@@ -277,6 +285,28 @@ def _decode(codec: Codec, data: bytes, limits: _Limits) -> _DecodedBody:
     return _Body(decoded)
 
 
+def keep_decoded_ahead(scope: Scope, sent: bytes, decoded: bytes) -> None:
+    """Hand this middleware ``decoded``, the body an outer reader decoded whole from ``sent`` with nothing after its
+    end, so a request this middleware decodes is not decoded twice."""
+    coding: Final = _coding_for(scope)
+    codec: Final = None if coding is None else AVAILABLE_CODECS.get(coding)
+    if codec is not None:
+        scope.setdefault("state", {})[_DECODED_AHEAD] = _DecodedAhead(codec, sent, decoded)
+
+
+def drop_decoded_ahead(scope: Scope) -> None:
+    """Forget a body ``keep_decoded_ahead`` handed over, so this middleware decodes the request itself."""
+    scope.get("state", {}).pop(_DECODED_AHEAD, None)
+
+
+def _decoded_ahead(scope: Scope, codec: Codec, data: bytes, limits: _Limits) -> _Body | None:
+    """The body an outer reader decoded from ``data``, when it is the body ``_decode`` returns for it."""
+    ahead: Final[object] = scope.get("state", {}).pop(_DECODED_AHEAD, None)
+    if not isinstance(ahead, _DecodedAhead) or ahead.codec is not codec or ahead.sent != data:
+        return None
+    return _Body(ahead.decoded) if len(ahead.decoded) <= _max_decoded_length(codec, data, limits) else None
+
+
 def _headers_without(scope: Scope, dropped: frozenset[bytes]) -> tuple[tuple[bytes, bytes], ...]:
     return tuple((name, value) for name, value in Headers(scope=scope).raw if name.lower() not in dropped)
 
@@ -284,6 +314,14 @@ def _headers_without(scope: Scope, dropped: frozenset[bytes]) -> tuple[tuple[byt
 def _identity_scope(scope: Scope, body_length: int) -> Scope:
     kept_headers: Final = _headers_without(scope, _REPLACED_REQUEST_HEADERS)
     return {**scope, "headers": [*kept_headers, (b"content-length", str(body_length).encode("latin-1"))]}
+
+
+async def _call_with_copied_scope(app: ASGIApp, scope: Scope, copied: Scope, receive: Receive, send: Send) -> None:
+    try:
+        await app(copied, receive, send)
+    finally:
+        if "route" in copied:
+            scope["route"] = copied["route"]  # rebind-ok: ASGI middleware contract; outer middleware reads the route
 
 
 def _replay_body(body: bytes, receive: Receive, more_body: bool = False) -> Receive:
@@ -367,7 +405,9 @@ class RequestBodyDecompressionMiddleware:
     ) -> None:
         if not CODING_SIGNATURES[coding](prefix.data):
             sent_as_is: Final = {**scope, "headers": [*_headers_without(scope, _CONTENT_ENCODING_HEADER)]}
-            await self.app(sent_as_is, _replay_body(prefix.data, receive, more_body=prefix.more_body), send)
+            await _call_with_copied_scope(
+                self.app, scope, sent_as_is, _replay_body(prefix.data, receive, more_body=prefix.more_body), send
+            )
             return
         codec: Final = self.codecs.get(coding)
         if codec is None:
@@ -400,6 +440,7 @@ class RequestBodyDecompressionMiddleware:
     async def _decode_within_budget(
         self, scope: Scope, receive: Receive, send: Send, codec: Codec, data: bytes, limits: _Limits
     ) -> None:
+        ahead: Final = _decoded_ahead(scope, codec, data, limits)
         reservation: Final = _max_decoded_length(codec, data, limits)
         if not self.budget.try_reserve(reservation):
             await _error_response(
@@ -412,7 +453,7 @@ class RequestBodyDecompressionMiddleware:
             )(scope, receive, send)
             return
         try:
-            decoded: Final = await anyio.to_thread.run_sync(_decode, codec, data, limits)
+            decoded: Final = ahead or await anyio.to_thread.run_sync(_decode, codec, data, limits)
         finally:
             self.budget.release(reservation)
         held: Final = _held_length(decoded)
@@ -427,7 +468,9 @@ class RequestBodyDecompressionMiddleware:
     ) -> None:
         match decoded:
             case _Body(data=body):
-                await self.app(_identity_scope(scope, len(body)), _replay_body(body, receive), send)
+                await _call_with_copied_scope(
+                    self.app, scope, _identity_scope(scope, len(body)), _replay_body(body, receive), send
+                )
             case _DecodedTooLarge():
                 await _error_response(scope, f"Request body is larger than {limits.max_mb:g} MB when decoded", 413)(
                     scope, receive, send

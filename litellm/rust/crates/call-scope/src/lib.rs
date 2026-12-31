@@ -12,10 +12,18 @@
 
 mod error;
 
-use std::{any::Any, future::Future, sync::Arc};
+use std::{
+    any::Any,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use tokio::{
     runtime::Handle,
+    sync::Notify,
     task::{JoinHandle, futures::TaskLocalFuture},
 };
 
@@ -64,6 +72,11 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    let in_flight = InFlight::begin();
+    let future = async move {
+        let _in_flight = in_flight;
+        future.await
+    };
     match CALL.try_get() {
         #[expect(
             clippy::disallowed_methods,
@@ -75,6 +88,41 @@ where
             reason = "a sanctioned spawn, outside a call there is nothing to carry"
         )]
         Err(_) => runtime.spawn(future),
+    }
+}
+
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static SETTLED: Notify = Notify::const_new();
+
+/// One task spawned for a call, counted from before it is spawned until it ends or is dropped.
+struct InFlight;
+
+impl InFlight {
+    fn begin() -> Self {
+        IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if IN_FLIGHT.fetch_sub(1, Ordering::SeqCst) == 1 {
+            SETTLED.notify_waiters();
+        }
+    }
+}
+
+/// Waits until no task spawned for a call is running, so what a call does after its answer went
+/// out, as its success log, is done. A shutdown waits on this before it flushes what calls queue.
+pub async fn wait_until_settled() {
+    loop {
+        let settled = SETTLED.notified();
+        tokio::pin!(settled);
+        settled.as_mut().enable();
+        if IN_FLIGHT.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        settled.await;
     }
 }
 
@@ -151,5 +199,23 @@ mod tests {
     async fn a_call_holding_another_type_is_refused() {
         let seen = scope(Arc::new(7_u8), async { name() }).await;
         assert!(matches!(seen, Err(Error::OtherKind { .. })));
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn settling_waits_for_a_task_spawned_in_a_call() {
+        let done = Arc::new(AtomicUsize::new(0));
+        let task = spawn_in_call({
+            let done = done.clone();
+            async move {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                done.store(1, Ordering::SeqCst);
+            }
+        });
+
+        wait_until_settled().await;
+
+        assert_eq!(done.load(Ordering::SeqCst), 1);
+        task.await.unwrap();
     }
 }
