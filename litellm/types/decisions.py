@@ -22,7 +22,6 @@ from litellm.types.llms.base import LiteLLMPydanticObjectBase, StrAsGiven
 
 DecisionsJSON: TypeAlias = str | Mapping[str, object] | Sequence[object]
 NoulCriteria: TypeAlias = Mapping[Literal["true", "false"], DecisionsJSON | None]
-MAX_DECISION_QUESTIONS: Final = 128
 MAX_ASSET_REFERENCE_BYTES: Final = 1024
 
 
@@ -594,7 +593,6 @@ class OpenAIDecisionRequestBody(DecisionsMediaBody):
         Sequence[OpenAIDecisionQuestion],
         Field(
             min_length=1,
-            max_length=MAX_DECISION_QUESTIONS,
             description="Predicate, choice and score questions. Answers come back in the same order",
         ),
     ]
@@ -798,6 +796,8 @@ class DecisionsIRRequest:
     videos: tuple[DecisionsVideo, ...] = ()
     documents: tuple[DecisionsDocument, ...] = ()
     drop_params: bool = False
+    google_request: Mapping[str, object] | None = None
+    google_route: bool = False
     dropped_image_positions: frozenset[int] = frozenset()
     provider_fields: Mapping[str, object] = field(default_factory=lambda: _NO_EXTRA)
 

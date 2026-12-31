@@ -35,7 +35,7 @@ from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.http_parsing_utils import is_form_content_type
 from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
-from litellm.proxy.utils import get_custom_url
+from litellm.proxy.utils import get_gateway_custom_url
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -132,13 +132,13 @@ router: Final = APIRouter(route_class=_JsonRoute, tags=["Agent change requests"]
     openapi_extra={"requestBody": {"content": {"application/json": {"schema": Submit.model_json_schema()}}}},
 )
 async def propose_agent_change(request: Request, auth: _Auth) -> AgentChangeDetail:
-    """Propose a change to an agent, for an admin to review."""
+    """Propose a change to an agent, for an admin to review. Answers 404 unless `enable_change_requests` is on."""
     client: Final = await _database(auth)
     try:
         submitted: Final = Submit.model_validate_json(await request.body(), strict=True)
     except ValidationError as exc:
         _refuse(invalid_field(exc))
-    proxy_url: Final = get_custom_url(str(request.base_url))
+    proxy_url: Final = get_gateway_custom_url(str(request.base_url))
     return _answer(await propose(client, auth, submitted, proxy_url=proxy_url))
 
 

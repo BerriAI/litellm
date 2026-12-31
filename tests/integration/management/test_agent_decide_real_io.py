@@ -38,6 +38,7 @@ from tests.integration.management.test_agent_propose_real_io import (
     _team,
     database,  # noqa: F401  # pytest finds the fixture by name
 )
+from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 
 _STATUS: Final = 'SELECT status FROM "LiteLLM_AgentRevision" WHERE id = %s'
 _LIVE: Final = "SELECT agent_card_params ->> 'description', version FROM \"LiteLLM_AgentsTable\" WHERE agent_id = %s"
@@ -239,7 +240,7 @@ async def test_an_edit_made_with_change_requests_off_makes_an_older_proposal_sta
     made: Final = await proxy.proposed()
     change, agent = str(made["id"]), str(made["resource_id"])
     with monkeypatch.context() as off:
-        off.setenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS", "false")
+        switch_change_requests(off, False)
         await _admin_save(agent, "admin")
     # That save records nothing, so reading the proposal cannot tell yet.
     assert _sql(proxy.database, _LIVE, agent) == [("admin", 0)]

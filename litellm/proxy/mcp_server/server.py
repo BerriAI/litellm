@@ -14,11 +14,11 @@ import re
 import time
 import types
 from collections import Counter
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping, Sequence, Set
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Iterable, Mapping, Sequence, Set
 from copy import copy
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol
+from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol, TypeVar
 
 import httpx
 from fastapi import FastAPI, HTTPException
@@ -121,6 +121,7 @@ from litellm.types.mcp import (
     MCPGatewaySessionsResponse,
     MCPGatewaySessionsTerminateResponse,
     MCPSpecVersion,
+    has_header,
 )
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
@@ -599,7 +600,7 @@ if MCP_AVAILABLE:
     from mcp_types.methods import CLIENT_REQUESTS, SPEC_CLIENT_METHODS
 
     from litellm.proxy.mcp_server import operations
-    from litellm.proxy.mcp_server.auth_profile_selection import resolve_effective_servers
+    from litellm.proxy.mcp_server.auth_profile_selection import hold_last_grant_read, resolve_effective_servers
     from litellm.proxy.mcp_server.contracts import OperationContext
     from litellm.proxy.mcp_server.interactions import InteractionOperation
     from litellm.proxy.mcp_server.operations import (
@@ -653,7 +654,8 @@ if MCP_AVAILABLE:
     from litellm.proxy.mcp_server.operations import (
         ListMCPToolsRestAPIResponseObject,
     )
-    from litellm.proxy.mcp_server.sse_transport import SseServerTransport
+    from litellm.proxy.mcp_server.sse_transport import SseServerTransport, UnansweredRequests
+    from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 
     def _gateway_create_initialization_options(
         self: "MCPProtocolServer[object]",
@@ -1179,6 +1181,7 @@ if MCP_AVAILABLE:
         async with _legacy_operation_context(ctx, trace=False) as context:
             return await operations.GatewayOperations().execute(DiscoverRequest(params=params), context)
 
+    from mcp.shared.subscriptions import SUBSCRIPTION_ID_META_KEY
     from mcp.types import (
         EmptyResult,
         NotificationParams,
@@ -1188,7 +1191,7 @@ if MCP_AVAILABLE:
         UnsubscribeRequestParams,
     )
 
-    from litellm.proxy.mcp_server.artifact_tools import artifact_database_connected, artifact_tool_definitions
+    from litellm.proxy.mcp_server.artifact_tools import artifact_database_connected, granted_artifact_tools
     from litellm.proxy.mcp_server.subscriptions import GatewaySubscriptions, SubscriptionAuthorization
 
     subscriptions: Final = GatewaySubscriptions()
@@ -1230,11 +1233,39 @@ if MCP_AVAILABLE:
             authorization: Final = SubscriptionAuthorization(initial, authorize, _owner_fingerprint_for)
             yield authorization
 
+    _Served = TypeVar("_Served")
+
+    async def _exit_signal_and_answers(unanswered: UnansweredRequests | None) -> None:
+        await GracefulShutdownManager.wait_for_exit_signal()
+        if unanswered is not None:
+            await unanswered.wait_until_answered()
+
+    async def _serve_until_exit_signal(
+        serve: Coroutine[object, object, _Served], unanswered: UnansweredRequests | None = None
+    ) -> _Served | None:
+        """A stream that stays open while its client is connected would hold the proxy open, so end it once the proxy is told to exit and the requests it still owes an answer have one."""
+        serve_task: Final = asyncio.ensure_future(serve)
+        exit_task: Final = asyncio.ensure_future(_exit_signal_and_answers(unanswered))
+        try:
+            await asyncio.wait((serve_task, exit_task), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            serve_task.cancel()
+            exit_task.cancel()
+            await asyncio.gather(serve_task, exit_task, return_exceptions=True)
+        return None if serve_task.cancelled() else serve_task.result()
+
     async def listen_subscriptions(
         ctx: ServerRequestContext, params: SubscriptionsListenRequestParams
     ) -> SubscriptionsListenResult:
         async with _subscription_authorization(ctx) as authorization:
-            return await subscriptions.listen(ctx, params, authorization, authorization.owner)
+            result: Final = await _serve_until_exit_signal(
+                subscriptions.listen(ctx, params, authorization, authorization.owner)
+            )
+        return (
+            result
+            if result is not None
+            else SubscriptionsListenResult(_meta={SUBSCRIPTION_ID_META_KEY: ctx.request_id})
+        )
 
     async def legacy_notifications(ctx: ServerRequestContext, params: NotificationParams) -> None:
         if _mcp_proxy_mode.get():
@@ -1245,7 +1276,7 @@ if MCP_AVAILABLE:
                     # A caller whose only tools are the gateway's own artifact tools has no upstream to listen to.
                     if (
                         artifact_database_connected()
-                        and await artifact_tool_definitions((await authorization()).user_api_key_auth)
+                        and await granted_artifact_tools((await authorization()).user_api_key_auth)
                         and not await subscriptions.has_targets(authorization)
                     ):
                         return
@@ -2273,6 +2304,29 @@ if MCP_AVAILABLE:
                             )
                         },
                     )
+                _, listed_headers = operations._prepare_mcp_server_headers(
+                    server=server,
+                    mcp_server_auth_headers=None,
+                    mcp_auth_header=None,
+                    oauth2_headers=None,
+                    raw_headers=dict(raw_headers) if raw_headers is not None else None,
+                    user_api_key_auth=user_api_key_auth,
+                )
+                # a static header of the same name replaces the caller's value on real requests, and httpx
+                # can't send a non-ASCII one, so neither may decide the test
+                caller_headers = {
+                    name: value
+                    for name, value in (listed_headers or {}).items()
+                    if value.isascii() and not has_header(server.static_headers, name)
+                }
+                if caller_headers:
+                    status_with_headers, _ = await _probe_upstream_auth(
+                        server.url or "", "", caller_headers=caller_headers
+                    )
+                    # a refusal of the caller's headers must not turn away a caller the server lets connect without
+                    # them, and a 403 carries no sign-in challenge
+                    if status_with_headers not in (401, 403):
+                        continue
                 upstream_status, upstream_www_authenticate = await _probe_upstream_auth(server.url or "", "")
                 if upstream_status == 401 and upstream_www_authenticate:
                     raise HTTPException(
@@ -2309,11 +2363,19 @@ if MCP_AVAILABLE:
             return None
         return _get_authorization_header_from_scope(scope)
 
-    _probe_start_url: Final[contextvars.ContextVar[str]] = contextvars.ContextVar("_probe_start_url", default="")
+    _probe_origin: Final[contextvars.ContextVar[tuple[str, tuple[str, ...]]]] = contextvars.ContextVar(
+        "_probe_origin", default=("", ())
+    )
 
     async def _keep_probe_on_its_origin(request: httpx.Request) -> None:
-        if not redirect_keeps_origin(_probe_start_url.get(), str(request.url)):
+        start_url, caller_header_names = _probe_origin.get()
+        if redirect_keeps_origin(start_url, str(request.url)):
+            return
+        if not should_follow_mcp_oauth_redirects():
             raise SSRFError("MCP auth probe redirects must stay on the server's origin")
+        # httpx itself drops only Authorization when a redirect changes origin
+        for name in caller_header_names:
+            request.headers.pop(name, None)
 
     def _probe_result(response: httpx.Response) -> tuple[int, str | None]:
         if response.is_redirect:
@@ -2324,6 +2386,7 @@ if MCP_AVAILABLE:
         url: str,
         auth_header: str,
         timeout: float = 5.0,
+        caller_headers: Mapping[str, str] | None = None,
     ) -> tuple[int, str | None]:
         """JSON-RPC initialize-probe the upstream URL to check whether the token is accepted.
 
@@ -2339,7 +2402,9 @@ if MCP_AVAILABLE:
         # With URL checks on, redirects are followed only while they stay on the server's origin;
         # a refused hop falls through to the fail-open path below.
         origin_guard: Final = (
-            {} if should_follow_mcp_oauth_redirects() else {"event_hooks": {"request": [_keep_probe_on_its_origin]}}
+            {}
+            if should_follow_mcp_oauth_redirects() and not caller_headers
+            else {"event_hooks": {"request": [_keep_probe_on_its_origin]}}
         )
         client: Final = get_async_httpx_client(
             llm_provider=httpxSpecialProvider.MCP,
@@ -2361,15 +2426,25 @@ if MCP_AVAILABLE:
         probe_headers: Final = {
             "Accept": "application/json, text/event-stream",
             **({"Authorization": auth_header} if auth_header else {}),
+            **(caller_headers or {}),
         }
-        start_token: Final = _probe_start_url.set(url)
+        origin_token: Final = _probe_origin.set((url, tuple(caller_headers or ())))
         try:
             resp: Final = await client.post(
                 url=url,
                 headers=probe_headers,
                 json=probe_payload,
                 timeout=timeout,
+                # an upstream may hold an event stream open after answering
+                stream=bool(caller_headers),
             )
+            if caller_headers:
+                with contextlib.suppress(Exception):
+                    await resp.aclose()
+                    session_id: Final[str | None] = resp.headers.get("mcp-session-id")
+                    if session_id:
+                        close_headers: Final = {**probe_headers, "Mcp-Session-Id": session_id}
+                        await asyncio.wait_for(client.delete(str(resp.url), headers=close_headers, timeout=1.0), 1.0)
             return _probe_result(resp)
         except httpx.HTTPStatusError as exc:
             # AsyncHTTPHandler.post() calls raise_for_status(); a 401/403 from
@@ -2380,7 +2455,7 @@ if MCP_AVAILABLE:
             verbose_logger.debug("_probe_upstream_auth: probe to %s failed (%s), allowing request through", url, exc)
             return 200, None
         finally:
-            _probe_start_url.reset(start_token)
+            _probe_origin.reset(origin_token)
 
     async def _check_passthrough_upstream_auth(
         scope: Scope,
@@ -2683,7 +2758,7 @@ if MCP_AVAILABLE:
     ) -> tuple[str | None, float | None]:
         """The server a call or read addressed alone with the client's own token, and how long to hold its response."""
         from litellm.proxy.mcp_server.upstream import checks_forwarded_token
-        from litellm.types.mcp import MCPTransport, has_header
+        from litellm.types.mcp import MCPTransport
 
         no_challenge: Final = (None, None)
         if not scoped_server_endpoint or mcp_servers is None or len(mcp_servers) != 1:
@@ -2711,6 +2786,7 @@ if MCP_AVAILABLE:
 
     async def handle_streamable_http_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through StreamableHTTP."""
+        hold_last_grant_read()
         try:
             reject_disallowed_mcp_origin(StarletteRequest(scope))
             bad_version: Final = unsupported_protocol_version(scope)
@@ -3071,7 +3147,10 @@ if MCP_AVAILABLE:
                             media_type="application/json",
                         )(scope, receive, send)
                         return
-                    await target_manager.handle_request(scope, receive, local_send)
+                    if scope.get("method") == "GET":
+                        await _serve_until_exit_signal(target_manager.handle_request(scope, receive, local_send))
+                    else:
+                        await target_manager.handle_request(scope, receive, local_send)
                     if use_stateful and session_id and scope.get("method") == "DELETE":
                         _remove_stateful_session_tracking(session_id)
 
@@ -3253,14 +3332,22 @@ if MCP_AVAILABLE:
                     server.lifespan(server),
                 ):
                     request_token: Final = legacy_subscription_request.set(StarletteRequest(scope))
+                    unanswered: Final = UnansweredRequests()
+                    tracked_read_stream, tracked_write_stream = unanswered.track(read_stream, write_stream)
                     try:
-                        await serve_loop(
-                            server,
-                            read_stream,
-                            write_stream,
-                            lifespan_state=connection_auth,
-                            init_options=server.create_initialization_options(),
-                        )
+                        try:
+                            await _serve_until_exit_signal(
+                                serve_loop(
+                                    server,
+                                    tracked_read_stream,
+                                    tracked_write_stream,
+                                    lifespan_state=connection_auth,
+                                    init_options=server.create_initialization_options(),
+                                ),
+                                unanswered,
+                            )
+                        finally:
+                            await write_stream.aclose()
                     finally:
                         legacy_subscription_request.reset(request_token)
 

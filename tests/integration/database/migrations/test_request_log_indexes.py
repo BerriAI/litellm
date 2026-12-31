@@ -10,7 +10,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from itertools import product
 from pathlib import Path
@@ -20,9 +20,16 @@ from typing import Final
 import psycopg
 import pytest
 from litellm_proxy_extras import migration_data_checks, migration_dry_run, request_log_indexes
-from litellm_proxy_extras.migration_lock import MIGRATION_LOCK_KEY, migration_lock
+from litellm_proxy_extras.migration_lock import (
+    MIGRATION_LOCK_KEY,
+    MIGRATION_SESSION_PREFIX,
+    migration_environment,
+    migration_lock,
+    tagged_environment,
+)
 from litellm_proxy_extras.migration_recovery import (
     recover_completed_migration,
+    roll_back_interrupted_additive_migration,
     roll_back_killed_migration,
     roll_back_replayable_failed_migration,
 )
@@ -41,6 +48,7 @@ from psycopg.rows import class_row
 
 from litellm.constants import SPEND_LOG_PARTITION_PRECREATE_AHEAD
 from litellm.proxy.db.db_transaction_queue.spend_logs_partition_manager import upcoming_partitions
+from tests.integration._support.process import kill_process_group
 
 pytestmark = pytest.mark.timeout(900)
 
@@ -60,8 +68,15 @@ CALL_ID_INDEX_MIGRATION: Final = "20260831120001_spend_logs_litellm_call_id_inde
 TOOL_INDEX_MIGRATION: Final = "20260226120000_add_spend_log_tool_index"
 AGENT_IDENTITY_MIGRATION: Final = "20260921190000_agent_identity"
 KILLED_MIGRATION: Final = "20991231000000_killed_at_the_deploy_time_limit"
+ROLES_MIGRATION: Final = "20261218120000_roles"
+ROLES_SCRIPT: Final = PACKAGE / "migrations" / ROLES_MIGRATION / "migration.sql"
+ROLES_CHECKSUM: Final = hashlib.sha256(ROLES_SCRIPT.read_bytes()).hexdigest()
+MEMORY_OWNER_DELETION_MIGRATION: Final = "20261221010000_memory_owner_deletion"
 API_KEY_INDEX: Final = "LiteLLM_SpendLogs_api_key_startTime_idx"
 CALL_ID_INDEX: Final = "LiteLLM_SpendLogs_litellm_call_id_idx"
+ERROR_INDEX_SUFFIX: Final = "error_code_startTime_idx"
+ERROR_INDEX: Final = f"LiteLLM_SpendLogs_{ERROR_INDEX_SUFFIX}"
+START_TIME_INDEX: Final = "LiteLLM_SpendLogs_startTime_idx"
 PARTITIONED_PARENT_ERROR: Final = 'cannot create index on partitioned table "LiteLLM_SpendLogs" concurrently'
 ORIGINAL_MIGRATION_SQL: Final = MappingProxyType(
     {
@@ -102,6 +117,7 @@ ORIGINAL_MIGRATION_SQL: Final = MappingProxyType(
     }
 )
 CALL_ID_INDEX_DEFINITION: Final = next(index for index in REQUEST_LOG_INDEXES if index.name == CALL_ID_INDEX)
+ERROR_INDEX_DEFINITION: Final = next(index for index in REQUEST_LOG_INDEXES if index.name == ERROR_INDEX)
 END_USER_INDEX: Final = next(index for index in REQUEST_LOG_INDEXES if index.table == "LiteLLM_EndUserTable")
 RELEASES: Final = pytest.mark.parametrize(
     "release", (API_KEY_INDEX_MIGRATION, CALL_ID_INDEX_MIGRATION), ids=("v1.102.1", "v1.103.0")
@@ -117,6 +133,7 @@ RUNBOOK_DAY: Final = date(2026, 1, 15)
 RUNBOOK_TODAY: Final = "today CONSTANT date := (now() AT TIME ZONE 'UTC')::date;"
 RUNBOOK_INTERVAL: Final = "partition_interval CONSTANT text := 'day';"
 ROWS_PER_PARTITION: Final = 200
+SEEDED_ROWS: Final = 50
 RESOLVERS: Final = pytest.mark.parametrize("use_v2_resolver", (True, False), ids=("v2", "v1"))
 
 
@@ -339,6 +356,21 @@ def _index_oids(database_url: str, table: str = "LiteLLM_SpendLogs") -> Mapping[
     return MappingProxyType({row.name: row.oid for row in rows})
 
 
+@dataclass(frozen=True, slots=True)
+class _PredicateRow:
+    predicate: "str | None"
+
+
+def _index_predicate(database_url: str, index: str) -> "str | None":
+    with psycopg.connect(database_url) as conn, conn.cursor(row_factory=class_row(_PredicateRow)) as cursor:
+        row: Final = cursor.execute(
+            "SELECT pg_get_expr(indpred, indrelid) AS predicate FROM pg_index WHERE indexrelid = to_regclass(%s)",
+            (f'"{index}"',),
+        ).fetchone()
+    assert row is not None, index
+    return row.predicate
+
+
 def _migration_job(use_v2_resolver: bool) -> bool:
     return ProxyExtrasDBManager.run_migration_job(use_migrate=True, use_v2_resolver=use_v2_resolver)
 
@@ -372,13 +404,14 @@ def _assert_index_covers_every_partition(database_url: str, parent_index: str, s
 @requires_db
 @RESOLVERS
 @RELEASES
-def test_a_partitioned_spend_logs_upgrade_builds_both_indexes_per_partition_and_a_rerun_is_idempotent(
+def test_a_partitioned_spend_logs_upgrade_builds_every_index_per_partition_and_a_rerun_is_idempotent(
     partitioned_database: str, use_v2_resolver: bool
 ) -> None:
     assert _migration_job(use_v2_resolver) is True
 
     _assert_index_covers_every_partition(partitioned_database, API_KEY_INDEX, "api_key_startTime_idx")
     _assert_index_covers_every_partition(partitioned_database, CALL_ID_INDEX, "litellm_call_id_idx")
+    _assert_index_covers_every_partition(partitioned_database, ERROR_INDEX, "error_code_startTime_idx")
     ledger: Final = _assert_every_ledger_row_is_finished(partitioned_database)
     _assert_no_pending_migrations(partitioned_database)
     oids: Final = _index_oids(partitioned_database)
@@ -388,14 +421,11 @@ def test_a_partitioned_spend_logs_upgrade_builds_both_indexes_per_partition_and_
             'CREATE TABLE "LiteLLM_SpendLogs_p2026_10" PARTITION OF "LiteLLM_SpendLogs" '
             "FOR VALUES FROM ('2026-10-01') TO ('2026-11-01')"
         )
-    inherited: Final = frozenset(
-        ("LiteLLM_SpendLogs_p2026_10", f"LiteLLM_SpendLogs_p2026_10_{suffix}")
-        for suffix in ("api_key_startTime_idx", "litellm_call_id_idx")
-    )
-    attached: Final = _attached_children(partitioned_database, API_KEY_INDEX) | _attached_children(
-        partitioned_database, CALL_ID_INDEX
-    )
-    assert inherited <= attached, attached
+    inherited: Final = {
+        index: "LiteLLM_SpendLogs_p2026_10" in {table for table, _ in _attached_children(partitioned_database, index)}
+        for index in (API_KEY_INDEX, CALL_ID_INDEX, ERROR_INDEX)
+    }
+    assert all(inherited.values()), inherited
 
     assert _migration_job(use_v2_resolver) is True
     assert _ledger(partitioned_database) == ledger
@@ -405,7 +435,7 @@ def test_a_partitioned_spend_logs_upgrade_builds_both_indexes_per_partition_and_
 @requires_db
 @RESOLVERS
 @RELEASES
-def test_a_plain_spend_logs_upgrade_builds_both_indexes_and_a_second_job_run_rebuilds_nothing(
+def test_a_plain_spend_logs_upgrade_builds_every_index_and_a_second_job_run_rebuilds_nothing(
     scratch_database: str, use_v2_resolver: bool
 ) -> None:
     with psycopg.connect(scratch_database, autocommit=True) as conn:
@@ -416,6 +446,7 @@ def test_a_plain_spend_logs_upgrade_builds_both_indexes_and_a_second_job_run_reb
 
     assert _index_validity(scratch_database, "api_key_startTime_idx") == {API_KEY_INDEX: True}
     assert _index_validity(scratch_database, "litellm_call_id_idx") == {CALL_ID_INDEX: True}
+    assert _index_validity(scratch_database, "error_code_startTime_idx") == {ERROR_INDEX: True}
     _assert_every_ledger_row_is_finished(scratch_database)
     _assert_no_pending_migrations(scratch_database)
     oids: Final = _index_oids(scratch_database)
@@ -443,7 +474,8 @@ def test_a_database_that_applied_the_original_migration_files_sees_no_pending_mi
     assert _migration_job(use_v2_resolver) is True
 
     assert _ledger(scratch_database) == before
-    assert _index_oids(scratch_database) == oids
+    after: Final = _index_oids(scratch_database)
+    assert {name: after[name] for name in oids} == oids
 
 
 @requires_db
@@ -723,6 +755,197 @@ def test_an_unfinished_row_the_killed_deploy_did_not_leave_is_kept_for_the_opera
 
     assert rolled_back == ()
     assert _ledger_rows(scratch_database, KILLED_MIGRATION) == [(False, False)]
+
+
+def _role_tables_exist(database_url: str) -> bool:
+    with psycopg.connect(database_url) as conn:
+        row: Final = conn.execute(
+            "SELECT to_regclass('\"LiteLLM_Role\"') IS NOT NULL AND to_regclass('\"LiteLLM_RoleAssignment\"') IS NOT NULL"
+        ).fetchone()
+    return row == (True,)
+
+
+def _hold_a_users_write(database_url: str) -> "psycopg.Connection[tuple[object, ...]]":
+    writer: Final = psycopg.connect(database_url)
+    writer.execute('UPDATE "LiteLLM_UserTable" SET user_alias = user_alias')
+    return writer
+
+
+def _kill_a_boot_whose_roles_migration_waits_on_the_users_table(database_url: str) -> str:
+    """SIGKILL `prisma migrate deploy`, run with the environment a booting proxy gives it, while the roles migration
+    waits on the users table lock, the way a probe or a rollout kills a migrating proxy. Returns its session name."""
+    session_name: Final = f"{MIGRATION_SESSION_PREFIX}{secrets.token_hex(8)}"
+    environment: Final = tagged_environment(
+        migration_environment({**os.environ, "DATABASE_URL": database_url}), session_name
+    )
+    deploy: Final = subprocess.Popen(
+        [sys.executable, "-I", "-m", "prisma", "migrate", "deploy", "--schema", str(PACKAGE / "schema.prisma")],
+        env=dict(environment),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        _wait_until(
+            lambda: (session_name, "Lock") in _sessions_named(database_url, session_name),
+            "the roles migration waits on the users table lock",
+        )
+    finally:
+        kill_process_group(deploy)
+    assert _ledger_rows(database_url, ROLES_MIGRATION) == [(False, False)]
+    return session_name
+
+
+@requires_db
+@pytest.mark.parametrize("release", (ROLES_MIGRATION,))
+def test_a_boot_killed_while_the_roles_migration_waits_on_the_users_table_is_applied_by_the_next_boot(
+    scratch_database: str,
+) -> None:
+    writer: Final = _hold_a_users_write(scratch_database)
+    _kill_a_boot_whose_roles_migration_waits_on_the_users_table(scratch_database)
+
+    def release_the_users_table_once_the_killed_row_is_rolled_back() -> None:
+        try:
+            _wait_until(
+                lambda: _ledger_rows(scratch_database, ROLES_MIGRATION)[:1] == [(False, True)],
+                "the killed run's history row is marked rolled back",
+            )
+        finally:
+            writer.close()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        released: Final = pool.submit(release_the_users_table_once_the_killed_row_is_rolled_back)
+        finished: Final = _migration_job(True)
+        released.result()
+
+    assert finished is True
+    assert _ledger_rows(scratch_database, ROLES_MIGRATION) == [(False, True), (True, False)]
+    assert _role_tables_exist(scratch_database)
+    _assert_no_pending_migrations(scratch_database)
+
+
+@requires_db
+@pytest.mark.parametrize("release", (ROLES_MIGRATION,))
+def test_a_roles_migration_the_killed_boot_left_behind_committed_is_finished_by_the_next_boot(
+    scratch_database: str,
+) -> None:
+    writer: Final = _hold_a_users_write(scratch_database)
+    left_behind: Final = _kill_a_boot_whose_roles_migration_waits_on_the_users_table(scratch_database)
+    writer.close()
+    _wait_until(
+        lambda: _sessions_named(scratch_database, left_behind) == [],
+        "the session the killed boot left behind commits the migration",
+    )
+    assert _role_tables_exist(scratch_database)
+
+    assert _migration_job(True) is True
+
+    assert _ledger_rows(scratch_database, ROLES_MIGRATION) == [(False, True), (True, False)]
+    assert _role_tables_exist(scratch_database)
+    _assert_no_pending_migrations(scratch_database)
+
+
+def _start_an_interrupted_row(
+    connection: "psycopg.Connection[tuple[object, ...]]",
+    migration: str,
+    logs: str | None,
+    applied_steps: int,
+    checksum: str,
+) -> None:
+    connection.execute(
+        "INSERT INTO _prisma_migrations (id, checksum, migration_name, logs, started_at, applied_steps_count) "
+        "VALUES (%s, %s, %s, %s, current_timestamp, %s)",
+        (str(uuid.uuid4()), checksum, migration, logs, applied_steps),
+    )
+
+
+@requires_db
+@pytest.mark.parametrize("release", (ROLES_MIGRATION,))
+def test_the_session_a_killed_boot_left_waiting_on_a_lock_is_ended_before_the_roles_row_is_rolled_back(
+    scratch_database: str,
+) -> None:
+    session_name: Final = f"{MIGRATION_SESSION_PREFIX}{secrets.token_hex(8)}"
+    writer: Final = _hold_a_users_write(scratch_database)
+    left_behind: Final = psycopg.connect(scratch_database, autocommit=True, application_name=session_name)
+    _start_an_interrupted_row(left_behind, ROLES_MIGRATION, None, 0, ROLES_CHECKSUM)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        migration: Final = pool.submit(
+            left_behind.execute, 'ALTER TABLE "LiteLLM_UserTable" ADD COLUMN "left_behind" TEXT'
+        )
+        _wait_until(
+            lambda: _sessions_named(scratch_database, session_name) == [(session_name, "Lock")],
+            "the left-behind migration waits on the users table lock",
+        )
+
+        with migration_lock(scratch_database) as coordinator:
+            rolled_back: Final = roll_back_interrupted_additive_migration(
+                coordinator, scratch_database, "public", ROLES_SCRIPT
+            )
+
+        writer.close()
+        with pytest.raises(psycopg.OperationalError):
+            migration.result()
+
+    assert rolled_back is True
+    assert _sessions_named(scratch_database, session_name) == []
+    with psycopg.connect(scratch_database) as conn:
+        columns: Final = conn.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'LiteLLM_UserTable'"
+        ).fetchall()
+    assert ("left_behind",) not in columns
+    assert _ledger_rows(scratch_database, ROLES_MIGRATION) == [(False, True)]
+
+
+@requires_db
+@pytest.mark.parametrize("release", (ROLES_MIGRATION,))
+@pytest.mark.parametrize(
+    ("migration", "logs", "applied_steps", "checksum"),
+    (
+        (ROLES_MIGRATION, "ERROR: boom", 0, ROLES_CHECKSUM),
+        (ROLES_MIGRATION, None, 1, ROLES_CHECKSUM),
+        (ROLES_MIGRATION, None, 0, hashlib.sha256(b"another file").hexdigest()),
+        (
+            MEMORY_OWNER_DELETION_MIGRATION,
+            None,
+            0,
+            hashlib.sha256(
+                (PACKAGE / "migrations" / MEMORY_OWNER_DELETION_MIGRATION / "migration.sql").read_bytes()
+            ).hexdigest(),
+        ),
+    ),
+    ids=("failed-with-logs", "applied-a-step", "another-files-run", "not-additive"),
+)
+def test_an_interrupted_row_this_build_cannot_safely_replay_is_kept_for_the_operator(
+    scratch_database: str, migration: str, logs: str | None, applied_steps: int, checksum: str
+) -> None:
+    session_name: Final = f"{MIGRATION_SESSION_PREFIX}{secrets.token_hex(8)}"
+    writer: Final = _hold_a_users_write(scratch_database)
+    left_behind: Final = psycopg.connect(scratch_database, autocommit=True, application_name=session_name)
+    _start_an_interrupted_row(left_behind, migration, logs, applied_steps, checksum)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        waiting: Final = pool.submit(
+            left_behind.execute, 'ALTER TABLE "LiteLLM_UserTable" ADD COLUMN "left_behind" TEXT'
+        )
+        _wait_until(
+            lambda: _sessions_named(scratch_database, session_name) == [(session_name, "Lock")],
+            "the left-behind migration waits on the users table lock",
+        )
+
+        with migration_lock(scratch_database) as coordinator:
+            rolled_back: Final = roll_back_interrupted_additive_migration(
+                coordinator, scratch_database, "public", PACKAGE / "migrations" / migration / "migration.sql"
+            )
+        still_waiting: Final = _sessions_named(scratch_database, session_name)
+
+        writer.close()
+        waiting.result()
+    left_behind.close()
+
+    assert rolled_back is False
+    assert still_waiting == [(session_name, "Lock")]
+    assert _ledger_rows(scratch_database, migration) == [(False, False)]
 
 
 def _backend_pid(connection: "psycopg.Connection[tuple[object, ...]]") -> int:
@@ -1025,22 +1248,29 @@ def test_spend_runbooks_report_view_lock_contention_without_deadlocking(
 
 
 @requires_db
-def test_partitioning_a_table_the_index_job_already_covered_moves_its_call_id_index_aside(
+def test_partitioning_a_table_the_index_job_already_covered_moves_its_indexes_aside(
     scratch_database: str,
 ) -> None:
     """The runbook renames the Prisma indexes off the legacy table so the partitioned table can take their
-    names. The call-id index is built by the index job, not Prisma, and a deployment that partitions after
-    that job ran kept the name on the legacy table, so every later job run reported it as on another table."""
+    names. The call-id and error indexes are built by the index job, not Prisma, and a deployment that partitions
+    after that job ran kept their names on the legacy table, so every later job run reported them as on another
+    table."""
     assert ensure_request_log_indexes(scratch_database, "public") is True
     assert _indexed_table(scratch_database, CALL_ID_INDEX) == "LiteLLM_SpendLogs"
+    assert _indexed_table(scratch_database, ERROR_INDEX) == "LiteLLM_SpendLogs"
 
     _partition_spend_logs(scratch_database)
 
     assert (
         _indexed_table(scratch_database, "LiteLLM_SpendLogs_legacy_litellm_call_id_idx") == "LiteLLM_SpendLogs_legacy"
     )
+    assert (
+        _indexed_table(scratch_database, "LiteLLM_SpendLogs_legacy_error_code_startTime_idx")
+        == "LiteLLM_SpendLogs_legacy"
+    )
     assert ensure_request_log_indexes(scratch_database, "public") is True
     _assert_index_covers_every_partition(scratch_database, CALL_ID_INDEX, "litellm_call_id_idx")
+    _assert_index_covers_every_partition(scratch_database, ERROR_INDEX, "error_code_startTime_idx")
 
 
 @requires_db
@@ -1525,6 +1755,261 @@ def test_a_hand_built_child_index_under_another_name_is_renamed_and_attached(par
 
 
 @requires_db
+def test_the_partial_error_index_is_built_beside_the_plain_start_time_index_never_renamed_from_it(
+    scratch_database: str,
+) -> None:
+    start_time_index: Final = _index_oids(scratch_database)[START_TIME_INDEX]
+
+    assert ensure_request_log_indexes(scratch_database, "public") is True
+
+    oids: Final = _index_oids(scratch_database)
+    assert oids[START_TIME_INDEX] == start_time_index
+    assert oids[ERROR_INDEX] != start_time_index
+    assert _index_predicate(scratch_database, START_TIME_INDEX) is None
+    assert _index_predicate(scratch_database, ERROR_INDEX) is not None
+
+
+def _seed_spend_logs(database_url: str, partitioned: bool) -> None:
+    """Seed the spend logs, partitioned or not, and never ANALYZE them, as in a freshly restored database."""
+    if partitioned:
+        _partition_spend_logs(database_url)
+    with psycopg.connect(database_url, autocommit=True) as conn:
+        for n in range(SEEDED_ROWS):
+            _insert_spend_log(conn, f"capped-{n}", "2026-10-01")
+
+
+def _run_the_logged_statements(database_url: str, messages: list[str]) -> None:
+    logged: Final = next(message for message in messages if "Not building index" in message)
+    with psycopg.connect(database_url, autocommit=True) as conn:
+        for statement in logged.split("finds it in place:\n", 1)[1].splitlines():
+            conn.execute(statement.encode())
+
+
+@requires_db
+@pytest.mark.parametrize("partitioned", (False, True), ids=("plain", "partitioned"))
+def test_an_index_on_a_table_over_its_size_cap_is_left_for_an_operator_without_failing_the_build(
+    scratch_database: str, partitioned: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A metadata index takes time to build in proportion to the table's size on disk, so on a table over its cap
+    the migration job must finish without it instead of running past its deadline and failing the upgrade."""
+    _seed_spend_logs(scratch_database, partitioned)
+    capped: Final = replace(ERROR_INDEX_DEFINITION, max_bytes=1)
+
+    with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+        assert ensure_request_log_indexes(scratch_database, "public", (capped,)) is True
+    assert f"Not building index {ERROR_INDEX}" in caplog.text
+    assert f"in place except {ERROR_INDEX}" in caplog.text
+    assert _indexed_table(scratch_database, ERROR_INDEX) is None
+
+    assert ensure_request_log_indexes(scratch_database, "public", (ERROR_INDEX_DEFINITION,)) is True
+    assert _index_validity(scratch_database, "error_code_startTime_idx")[ERROR_INDEX] is True
+
+
+@requires_db
+@pytest.mark.parametrize("partitioned", (False, True), ids=("plain", "partitioned"))
+def test_the_statements_logged_for_an_index_over_its_cap_build_it_and_the_next_build_finds_it_in_place(
+    scratch_database: str, partitioned: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    _seed_spend_logs(scratch_database, partitioned)
+    capped: Final = replace(ERROR_INDEX_DEFINITION, max_bytes=1)
+    with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+        assert ensure_request_log_indexes(scratch_database, "public", (capped,)) is True
+    _run_the_logged_statements(scratch_database, caplog.messages)
+    hand_built: Final = _index_oids(scratch_database)[ERROR_INDEX]
+    caplog.clear()
+
+    with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+        assert ensure_request_log_indexes(scratch_database, "public", (capped,)) is True
+    assert "Not building index" not in caplog.text
+    assert _index_oids(scratch_database)[ERROR_INDEX] == hand_built
+    if partitioned:
+        _assert_index_covers_every_partition(scratch_database, ERROR_INDEX, "error_code_startTime_idx")
+    else:
+        assert _index_validity(scratch_database, "error_code_startTime_idx") == {ERROR_INDEX: True}
+
+
+def _leave_an_invalid_error_index(database_url: str, name: str, table: str) -> None:
+    with _pin_a_snapshot_on(database_url, table):
+        with psycopg.connect(database_url, autocommit=True) as builder:
+            builder.execute("SET statement_timeout = '1s'")
+            prefix: Final = sql.SQL("CREATE INDEX CONCURRENTLY {} ON {} ").format(
+                sql.Identifier(name), sql.Identifier(table)
+            )
+            with pytest.raises(psycopg.errors.QueryCanceled):
+                builder.execute(prefix.as_bytes(builder) + ERROR_INDEX_DEFINITION.definition.encode())
+
+
+@requires_db
+def test_an_interrupted_build_of_an_index_over_its_cap_is_left_to_the_logged_reindex_instead_of_repaired_at_boot(
+    scratch_database: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    _seed_spend_logs(scratch_database, partitioned=False)
+    _leave_an_invalid_error_index(scratch_database, ERROR_INDEX, "LiteLLM_SpendLogs")
+    capped: Final = replace(ERROR_INDEX_DEFINITION, max_bytes=1)
+
+    assert ProxyExtrasDBManager.repair_invalid_indexes() is True
+    assert _index_validity(scratch_database, "error_code_startTime_idx") == {ERROR_INDEX: False}
+
+    with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+        assert ensure_request_log_indexes(scratch_database, "public", (capped,)) is True
+    _run_the_logged_statements(scratch_database, caplog.messages)
+
+    assert _index_validity(scratch_database, "error_code_startTime_idx") == {ERROR_INDEX: True}
+    assert ensure_request_log_indexes(scratch_database, "public", (capped,)) is True
+
+
+@requires_db
+def test_a_partitioned_build_interrupted_between_partitions_over_its_cap_is_finished_by_the_logged_statements(
+    scratch_database: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A partitioned build that stopped with one child attached, one left invalid and one never started must be
+    finished by the logged statements, and the boot-time repair must leave the invalid child to them."""
+    _seed_spend_logs(scratch_database, partitioned=True)
+    suffix: Final = "error_code_startTime_idx"
+    attached, interrupted = PARTITIONS
+    with psycopg.connect(scratch_database, autocommit=True) as conn:
+        parent: Final = sql.SQL("CREATE INDEX {} ON ONLY {} ").format(
+            sql.Identifier(ERROR_INDEX), sql.Identifier("LiteLLM_SpendLogs")
+        )
+        conn.execute(parent.as_bytes(conn) + ERROR_INDEX_DEFINITION.definition.encode())
+        child: Final = sql.SQL("CREATE INDEX CONCURRENTLY {} ON {} ").format(
+            sql.Identifier(f"{attached}_{suffix}"), sql.Identifier(attached)
+        )
+        conn.execute(child.as_bytes(conn) + ERROR_INDEX_DEFINITION.definition.encode())
+        conn.execute(
+            sql.SQL("ALTER INDEX {} ATTACH PARTITION {}").format(
+                sql.Identifier(ERROR_INDEX), sql.Identifier(f"{attached}_{suffix}")
+            )
+        )
+    _leave_an_invalid_error_index(scratch_database, f"{interrupted}_{suffix}", interrupted)
+    capped: Final = replace(ERROR_INDEX_DEFINITION, max_bytes=1)
+
+    assert ProxyExtrasDBManager.repair_invalid_indexes() is True
+    assert _index_validity(scratch_database, suffix) == {
+        ERROR_INDEX: False,
+        f"{attached}_{suffix}": True,
+        f"{interrupted}_{suffix}": False,
+    }
+
+    with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+        assert ensure_request_log_indexes(scratch_database, "public", (capped,)) is True
+    _run_the_logged_statements(scratch_database, caplog.messages)
+    caplog.clear()
+
+    _assert_index_covers_every_partition(scratch_database, ERROR_INDEX, suffix)
+    with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+        assert ensure_request_log_indexes(scratch_database, "public", (capped,)) is True
+    assert "Not building index" not in caplog.text
+
+
+@requires_db
+def test_a_partition_added_before_the_operator_ran_the_logged_statements_is_built_by_the_next_index_build(
+    scratch_database: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The spend log cleanup job can add a partition between the over-cap warning and the operator's run, so the
+    logged statements miss it and leave the parent invalid. The next index build reads only that partition."""
+    _seed_spend_logs(scratch_database, partitioned=True)
+    capped: Final = replace(ERROR_INDEX_DEFINITION, max_bytes=1)
+    with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+        assert ensure_request_log_indexes(scratch_database, "public", (capped,)) is True
+    with psycopg.connect(scratch_database, autocommit=True) as conn:
+        conn.execute(
+            'CREATE TABLE "LiteLLM_SpendLogs_p2026_11" PARTITION OF "LiteLLM_SpendLogs" '
+            "FOR VALUES FROM ('2026-11-01') TO ('2026-12-01')"
+        )
+        size_row: Final = conn.execute("SELECT pg_table_size('\"LiteLLM_SpendLogs_p2026_11\"')").fetchone()
+    assert size_row is not None and isinstance(size_row[0], int)
+    added_partition_bytes: Final = size_row[0]
+    _run_the_logged_statements(scratch_database, caplog.messages)
+    assert _index_validity(scratch_database, ERROR_INDEX_SUFFIX)[ERROR_INDEX] is False
+    caplog.clear()
+
+    with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+        assert (
+            ensure_request_log_indexes(
+                scratch_database, "public", (replace(ERROR_INDEX_DEFINITION, max_bytes=added_partition_bytes),)
+            )
+            is True
+        )
+
+    assert "Not building index" not in caplog.text
+    assert _index_validity(scratch_database, ERROR_INDEX_SUFFIX)[ERROR_INDEX] is True
+    assert "LiteLLM_SpendLogs_p2026_11" in {table for table, _ in _attached_children(scratch_database, ERROR_INDEX)}
+
+
+def _table_bytes_of(database_url: str, table: str) -> int:
+    with psycopg.connect(database_url) as conn:
+        row: Final = conn.execute("SELECT pg_table_size(to_regclass(%s))", (f'"{table}"',)).fetchone()
+    assert row is not None and isinstance(row[0], int)
+    return row[0]
+
+
+@requires_db
+def test_a_partition_whose_hand_build_failed_is_not_attached_and_the_next_index_build_finishes_it(
+    scratch_database: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """psql -f goes on past a failed CREATE INDEX CONCURRENTLY, so the logged ATTACH must refuse the unfinished
+    child. Attached, it would leave the parent invalid with nothing left to build, failing every later index build."""
+    _seed_spend_logs(scratch_database, partitioned=True)
+    with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+        assert ensure_request_log_indexes(scratch_database, "public", (replace(ERROR_INDEX_DEFINITION, max_bytes=1),))
+    failed_partition: Final = next(iter(PARTITIONS))
+    failed_index: Final = f"{failed_partition}_{ERROR_INDEX_SUFFIX}"
+    logged: Final = next(message for message in caplog.messages if "Not building index" in message)
+    with psycopg.connect(scratch_database, autocommit=True) as conn:
+        for statement in logged.split("finds it in place:\n", 1)[1].splitlines():
+            if f'"{failed_index}"' not in statement:
+                conn.execute(statement.encode())
+            elif statement.startswith("CREATE INDEX"):
+                _leave_an_invalid_error_index(scratch_database, failed_index, failed_partition)
+            else:
+                with pytest.raises(psycopg.errors.RaiseException, match="did not finish building"):
+                    conn.execute(statement.encode())
+    assert _index_validity(scratch_database, ERROR_INDEX_SUFFIX)[ERROR_INDEX] is False
+    caplog.clear()
+
+    with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+        assert ensure_request_log_indexes(
+            scratch_database,
+            "public",
+            (replace(ERROR_INDEX_DEFINITION, max_bytes=_table_bytes_of(scratch_database, failed_partition)),),
+        )
+
+    assert "Not building index" not in caplog.text
+    validity: Final = _index_validity(scratch_database, ERROR_INDEX_SUFFIX)
+    assert (validity[ERROR_INDEX], validity[failed_index]) == (True, True)
+
+
+@requires_db
+def test_a_partition_whose_hand_built_index_was_never_attached_is_attached_by_the_next_index_build(
+    scratch_database: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A finished child index only needs its ATTACH, which reads no rows, so a partition over the cap whose hand
+    build finished but whose ATTACH never ran is attached by the next index build instead of logged again."""
+    _seed_spend_logs(scratch_database, partitioned=True)
+    with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+        assert ensure_request_log_indexes(scratch_database, "public", (replace(ERROR_INDEX_DEFINITION, max_bytes=1),))
+    unattached_partition: Final = next(iter(PARTITIONS))
+    unattached_index: Final = f"{unattached_partition}_{ERROR_INDEX_SUFFIX}"
+    logged: Final = next(message for message in caplog.messages if "Not building index" in message)
+    with psycopg.connect(scratch_database, autocommit=True) as conn:
+        for statement in logged.split("finds it in place:\n", 1)[1].splitlines():
+            if not (statement.startswith("DO") and f'"{unattached_index}"' in statement):
+                conn.execute(statement.encode())
+    before: Final = _index_validity(scratch_database, ERROR_INDEX_SUFFIX)
+    assert (before[ERROR_INDEX], before[unattached_index]) == (False, True)
+    assert _table_bytes_of(scratch_database, unattached_partition) > 1
+    caplog.clear()
+
+    with caplog.at_level("WARNING", logger="litellm_proxy_extras"):
+        assert ensure_request_log_indexes(scratch_database, "public", (replace(ERROR_INDEX_DEFINITION, max_bytes=1),))
+
+    assert "Not building index" not in caplog.text
+    assert _index_validity(scratch_database, ERROR_INDEX_SUFFIX)[ERROR_INDEX] is True
+    assert unattached_partition in {table for table, _ in _attached_children(scratch_database, ERROR_INDEX)}
+
+
+@requires_db
 def test_an_index_with_another_definition_is_not_taken_for_the_managed_one(scratch_database: str) -> None:
     with psycopg.connect(scratch_database, autocommit=True) as conn:
         conn.execute(sql.SQL("DROP INDEX {}").format(sql.Identifier(API_KEY_INDEX)))
@@ -1563,7 +2048,7 @@ def test_a_valid_partitioned_parent_index_under_another_name_is_renamed_with_its
     with caplog.at_level("INFO", logger="litellm_proxy_extras"):
         assert ensure_request_log_indexes(partitioned_database, "public") is True
 
-    assert caplog.messages == [
+    assert [message for message in caplog.messages if ERROR_INDEX_SUFFIX not in message] == [
         "Renaming the equivalent index call_id_parent_by_hand on LiteLLM_SpendLogs "
         f"to {CALL_ID_INDEX} instead of building a second one",
         "Building index LiteLLM_DailyUserSpend_api_key_date_idx on LiteLLM_DailyUserSpend concurrently",
@@ -1778,18 +2263,23 @@ def test_the_check_flags_exactly_the_compressed_keys_postgres_rejects_at_the_ent
 
 @requires_db
 def test_a_scan_that_cannot_finish_in_time_is_reported_as_unverified_rather_than_passed(scratch_database: str) -> None:
-    with psycopg.connect(scratch_database, autocommit=True) as conn:
+    timeout_seconds: Final = 0.5
+    with (
+        psycopg.connect(scratch_database, autocommit=True) as conn,
+        psycopg.connect(scratch_database) as holding_the_table,
+    ):
         conn.execute('CREATE TABLE "preflight_slow" ("k" TEXT)')
-        conn.execute(
-            "INSERT INTO \"preflight_slow\" SELECT md5(i::text) || repeat('a', 1500) FROM generate_series(1, 200000) AS i"
-        )
+        conn.execute("INSERT INTO \"preflight_slow\" VALUES (repeat('a', 1500))")
+        holding_the_table.execute('LOCK TABLE "preflight_slow" IN ACCESS EXCLUSIVE MODE')
         (check,) = migration_data_checks.checks_for_index("preflight_slow", "preflight_slow_idx", ("k",))
-        findings: Final = migration_data_checks.find_blockers(conn, "public", (check,), timeout_seconds=0.01)
+        findings: Final = migration_data_checks.find_blockers(
+            conn, "public", (check,), timeout_seconds=timeout_seconds
+        )
         timeout_afterwards: Final = conn.execute("SHOW statement_timeout").fetchone()
 
-    assert findings == (migration_data_checks.CouldNotVerify(check, 0.01),)
+    assert findings == (migration_data_checks.CouldNotVerify(check, timeout_seconds),)
     assert timeout_afterwards == ("0",), "the check must hand the session back with the timeout it found"
-    assert "could not be checked within 0.01 s" in migration_data_checks.report(findings)
+    assert f"could not be checked within {timeout_seconds:g} s" in migration_data_checks.report(findings)
 
 
 CURRENT_RELEASE: Final = "99999999999999"

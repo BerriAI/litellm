@@ -102,6 +102,7 @@ pub(crate) struct Payload {
     pub(crate) litellm_call_id: Option<String>,
     pub(crate) trace_id: String,
     pub(crate) session_id: String,
+    pub(crate) litellm_version: String,
     pub(crate) call_type: String,
     pub(crate) cache_hit: Option<bool>,
     pub(crate) stream: Option<bool>,

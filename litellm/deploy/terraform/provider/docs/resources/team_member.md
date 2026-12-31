@@ -38,7 +38,7 @@ The following arguments are supported:
 In addition to the arguments above, the following attributes are exported:
 
 * `id` - The unique identifier for the team member configuration. This is typically a composite of the team_id and user_id.
-* `max_budget_in_team_configured` - Whether `max_budget_in_team` is set in the configuration, which is how the provider tells an omitted budget from an explicit `0`.
+* `max_budget_in_team_configured` - Whether `max_budget_in_team` is set in the configuration, which is how the provider tells an omitted budget from an explicit `0`. Refresh sets it to `false` when the configuration sets a budget and the proxy has none for the member, so the next plan writes the budget back.
 
 ## Import
 
