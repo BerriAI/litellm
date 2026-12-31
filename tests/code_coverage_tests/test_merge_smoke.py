@@ -344,13 +344,16 @@ def test_database_startup_fails_when_readiness_stops_answering_during_the_settle
     fake: Final = _fake_litellm(
         tmp_path,
         f"""
-        import http.server, json, sys, threading, time
+        import http.server, json, sys, threading
         port = int(sys.argv[sys.argv.index("--port") + 1])
         for line in {list(WORKERS_STARTED)!r}:
             print(line, file=sys.stderr, flush=True)
         answered = threading.Event()
         class H(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
+                if answered.is_set():
+                    self.close_connection = True
+                    return
                 body = json.dumps({{"status": "healthy", "db": "connected"}}).encode()
                 self.send_response(200)
                 self.send_header("content-type", "application/json")
@@ -359,12 +362,7 @@ def test_database_startup_fails_when_readiness_stops_answering_during_the_settle
                 answered.set()
             def log_message(self, *a):
                 pass
-        server = http.server.HTTPServer(("127.0.0.1", port), H)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        answered.wait()
-        server.shutdown()
-        server.server_close()
-        time.sleep(60)
+        http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
         """,
     )
 
