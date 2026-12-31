@@ -663,6 +663,25 @@ def test_enforce_project_model_quota_negative_rejected():
         _raise_on_missing_project_model_quota(data)
 
 
+@pytest.mark.parametrize("empty", [0, [], "", False], ids=["zero", "empty list", "empty string", "false"])
+def test_project_quota_check_reads_an_empty_per_model_limit_as_no_limits(empty: object) -> None:
+    from litellm.proxy.management_helpers.model_quota_policy import parse_model_quota_setting, router_model_routes
+    from litellm_enterprise.proxy.management_endpoints.project_endpoints import (
+        _raise_on_missing_project_model_quota,
+    )
+
+    data: Final = NewProjectRequest(team_id="test-team", models=["clip-studio"], metadata={"model_rpm_limit": empty})
+
+    assert (
+        _raise_on_missing_project_model_quota(
+            data,
+            policy=parse_model_quota_setting(_CUSTOMER_QUOTA_POLICY),
+            route_of=router_model_routes(_clip_studio_router("runwayml/gen4_turbo"), "test-team"),
+        )
+        is None
+    )
+
+
 @pytest.mark.parametrize("malformed", ["120", ["clip-studio"], 120], ids=["string", "list", "number"])
 def test_project_quota_check_rejects_a_per_model_limit_that_is_not_an_object(malformed: object) -> None:
     from litellm.proxy.management_helpers.model_quota_policy import parse_model_quota_setting, router_model_routes

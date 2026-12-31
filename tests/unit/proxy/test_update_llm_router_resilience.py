@@ -32,6 +32,7 @@ from litellm.models.model import LiteLLM_ProxyModelTable
 from litellm.proxy import proxy_server
 from litellm.proxy._types import ModelRoutesReload
 from litellm.proxy.proxy_server import ProxyConfig
+from litellm.router_api import ApplyResult, ChangeSet
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
@@ -572,6 +573,33 @@ class TestModelRoutesReloadForQuotaChecks:
 
         assert outcome == ModelRoutesReload(routes_current=True)
         assert sorted(router.registry().names(kind="ids")) == ["cfg-flagged", "db-kept"]
+
+    @pytest.mark.asyncio
+    async def test_a_quota_reload_applies_unchanged_router_settings_to_the_router_only_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        router: Final = _router_with(("db-kept", _OLD_ROUTE, True))
+        settings_applied: Final[list[Mapping[str, object]]] = []  # mutable-ok: records each settings apply, the count is the behavior
+        real_apply: Final = router.apply
+
+        def recording_apply(changes: ChangeSet) -> ApplyResult:
+            if changes.settings:
+                settings_applied.append(dict(changes.settings))
+            return real_apply(changes)
+
+        monkeypatch.setattr(router, "apply", recording_apply)
+        stored_settings: Final = SimpleNamespace(
+            param_name="router_settings", param_value={"routing_strategy": "simple-shuffle"}
+        )
+        proxy_config: Final = ProxyConfig()
+        rows: Final = [_db_row("db-kept", _OLD_ROUTE)]
+        await self._reload(monkeypatch, router, rows, AsyncMock(return_value=stored_settings), proxy_config=proxy_config)
+        applied_by_the_first_reload: Final = len(settings_applied)
+
+        await self._reload(monkeypatch, router, rows, AsyncMock(return_value=stored_settings), proxy_config=proxy_config)
+
+        assert applied_by_the_first_reload > 0
+        assert len(settings_applied) == applied_by_the_first_reload
 
     @pytest.mark.asyncio
     async def test_quota_reloads_that_move_models_leave_one_model_info_refresh_to_the_periodic_reload(

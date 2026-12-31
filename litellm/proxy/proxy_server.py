@@ -6702,6 +6702,7 @@ class ProxyConfig:
         self._read_bucket_config: Final = read_bucket_config
         self._schedule_model_info_refresh: Final = schedule_model_info_refresh
         self._model_info_refresh_pending: bool = False
+        self._router_settings_applied: tuple[weakref.ref[Router], Mapping[str, object]] | None = None
         self._config_models_on_router: Mapping[str, Mapping[str, object]] = MappingProxyType({})
         self._config_model_ids: frozenset[str] = frozenset()
         self._config_models_file_path: str | None = None
@@ -9237,6 +9238,7 @@ class ProxyConfig:
         prisma_client: PrismaClient | None,
         *,
         use_writer: bool = False,
+        skip_if_applied: bool = False,
     ) -> None:
         if llm_router is None or prisma_client is None:
             return
@@ -9250,7 +9252,15 @@ class ProxyConfig:
         )
         previous_content_policy_rules: Final = self.router_settings.resolved().get("content_policy_fallbacks")
         self.router_settings.apply_db_row("router_settings", db_values)
+        resolved: Final = dict(self.router_settings.resolved())
+        if skip_if_applied and self._router_holds_settings(llm_router, resolved):
+            return
         self._apply_router_settings_store(llm_router, previous_content_policy_rules)
+        self._router_settings_applied = (weakref.ref(llm_router), resolved)
+
+    def _router_holds_settings(self, llm_router: Router, resolved: Mapping[str, object]) -> bool:
+        applied: Final = self._router_settings_applied
+        return applied is not None and applied[0]() is llm_router and applied[1] == resolved
 
     def _apply_router_settings_store(
         self,
@@ -10678,7 +10688,7 @@ class ProxyConfig:
 
         try:
             await self._add_router_settings_from_db_config(
-                llm_router=router, prisma_client=prisma_client, use_writer=True
+                llm_router=router, prisma_client=prisma_client, use_writer=True, skip_if_applied=True
             )
         except (PrismaError, httpx.HTTPError, asyncio.TimeoutError, ValueError) as e:
             verbose_proxy_logger.warning("Could not read the router settings from the database: %s", e)

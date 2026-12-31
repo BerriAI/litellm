@@ -51,7 +51,7 @@ def malformed_limit_fields(metadata: Mapping[str, object]) -> tuple[str, ...]:
     return tuple(
         field
         for field in ("model_rpm_limit", "model_tpm_limit")
-        if metadata.get(field) is not None and not is_str_keyed_mapping(metadata.get(field))
+        if metadata.get(field) and not is_str_keyed_mapping(metadata.get(field))
     )
 
 
