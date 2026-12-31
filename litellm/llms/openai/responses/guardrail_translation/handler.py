@@ -107,10 +107,9 @@ from litellm.llms.openai.responses.guardrail_translation.tool_merge import (
     merge_guardrailed_tools,
 )
 from litellm.llms.openai.responses.guardrail_translation.web_search_calls import (
-    WEB_SEARCH_CALL_TYPE,
     is_sent_web_search_call,
-    scanned_web_search_call,
-    web_search_call_rewrite,
+    web_search_call_texts,
+    web_search_call_with_texts,
 )
 from litellm.responses.additional_tools import additional_tools_in_input, additional_tools_items
 from litellm.responses.litellm_completion_transformation.compaction_items import (
@@ -431,7 +430,8 @@ _CLIENT_RUN_TOOL_CALL_ITEM_TYPES: Final = _TOOL_CALL_ITEM_TYPES | {
     "apply_patch_call",
 }
 _TOOL_SEARCH_CALL_TYPE: Final = "tool_search_call"
-_ITEM_ID_KEYED_TOOL_CALL_TYPES: Final = frozenset({_TOOL_SEARCH_CALL_TYPE, WEB_SEARCH_CALL_TYPE})
+_WEB_SEARCH_CALL_TYPE: Final = "web_search_call"
+_ITEM_ID_KEYED_TOOL_CALL_TYPES: Final = frozenset({_TOOL_SEARCH_CALL_TYPE, _WEB_SEARCH_CALL_TYPE})
 _OUTPUT_TOOL_CALL_ITEM_TYPES: Final = _TOOL_CALL_ITEM_TYPES | {_TOOL_SEARCH_CALL_TYPE}
 _MCP_CALL_TYPE: Final = "mcp_call"
 _MCP_CALL_ID_PREFIX: Final = "mcp_litellm_"
@@ -579,9 +579,7 @@ def _scanned_tool_call_item(item: Mapping[str, object]) -> Mapping[str, object]:
 
 
 def _is_tool_call_input_item(item: object) -> bool:
-    return is_sent_web_search_call(item) or (
-        isinstance(item, Mapping) and item.get("type") in _INPUT_TOOL_CALL_ITEM_TYPES
-    )
+    return isinstance(item, Mapping) and item.get("type") in _INPUT_TOOL_CALL_ITEM_TYPES
 
 
 def _unique_keys_object(pairs: Sequence[tuple[str, object]]) -> Mapping[str, object]:
@@ -630,10 +628,7 @@ def _write_back_history_tool_calls(
     """Write a guardrail's tool-call answer back to the input items.
 
     An answer that cannot be applied fails the request when ``strict``; otherwise it is
-    ignored and the call is sent as it was, as the chat path does. A resent web search takes a
-    plain-text answer as the new value of every text it carries, as a function call takes it as
-    its arguments, and any other answer it cannot apply fails the request, since ignoring it
-    would send the text the guardrail changed.
+    ignored and the call is sent as it was, as the chat path does.
     """
     if returned_tool_calls is None:
         return
@@ -655,9 +650,6 @@ def _write_back_history_tool_calls(
     for item, returned_arguments, sent_arguments in rewrites:
         if returned_arguments == sent_arguments:
             continue
-        if is_sent_web_search_call(item):
-            _write_back_web_search_call(item, returned_arguments, guardrail_name)
-            continue
         if not isinstance(item, dict) or not isinstance(returned_arguments, str):
             if strict:
                 raise unappliable_request_rewrite(guardrail_name)
@@ -670,23 +662,6 @@ def _write_back_history_tool_calls(
         except json.JSONDecodeError:
             if strict:
                 raise unappliable_request_rewrite(guardrail_name) from None
-
-
-def _write_back_web_search_call(
-    item: Mapping[str, object], returned_arguments: object, guardrail_name: str | None
-) -> None:
-    if not isinstance(item, dict) or not isinstance(returned_arguments, str):
-        raise unappliable_request_rewrite(guardrail_name)
-    rewritten: Final = web_search_call_rewrite(item, returned_arguments)
-    if rewritten is None:
-        raise unappliable_request_rewrite(guardrail_name)
-    item.update(rewritten)
-
-
-def _scanned_history_tool_call(item: Mapping[str, object], index: int) -> ChatCompletionToolCallChunk:
-    if item.get("type") == WEB_SEARCH_CALL_TYPE:
-        return scanned_web_search_call(item, index)
-    return _scanned_tool_call(item, index)
 
 
 def _scanned_tool_call(item: Mapping[str, object], index: int) -> ChatCompletionToolCallChunk:
@@ -1362,6 +1337,15 @@ def _assignable(item: object) -> _SupportsSetItem:
     raise TypeError(f"'{type(item).__name__}' object does not support item assignment")
 
 
+def _write_back_search_texts(item: Mapping[str, object], texts: Sequence[str], guardrail_name: str | None) -> None:
+    rewritten: Final = web_search_call_with_texts(item, texts)
+    if rewritten is None:
+        raise unappliable_request_rewrite(guardrail_name)
+    target: Final = _assignable(item)
+    for key, value in rewritten.items():
+        target[key] = value
+
+
 def _summarized_encrypted_content(item: Mapping[str, object]) -> str | None:
     if compaction_summary(item) is None:
         return None
@@ -1778,6 +1762,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             skip_system=skip_system,
             skip_tool=skip_tool,
             scan_only=scan_only,
+            scan_search_texts=tool_calls_in_guardrail_scope(guardrail_to_apply),
         )
         history_tool_call_items: Final = (
             tuple((item_idx, item) for item_idx, item in enumerate(input_data) if _is_tool_call_input_item(item))
@@ -1785,7 +1770,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             else ()
         )
         history_tool_calls: Final = [
-            _scanned_history_tool_call(
+            _scanned_tool_call(
                 item if mcp_call_ids[item_idx] is None else {**item, "id": mcp_call_ids[item_idx]}, item_idx
             )
             for item_idx, item in history_tool_call_items
@@ -1859,6 +1844,19 @@ class OpenAIResponsesHandler(BaseTranslation):
         if isinstance(input_data, str):
             data["input"] = input_texts[0]  # rebind-ok: data is an out-param
             return
+        search_indices: Final = tuple(
+            dict.fromkeys(idx for idx, _ in extracted.task_mappings if is_sent_web_search_call(input_data[idx]))
+        )
+        for search_idx in search_indices:
+            _write_back_search_texts(
+                input_data[search_idx],
+                tuple(
+                    text
+                    for text, (idx, _) in zip(input_texts, extracted.task_mappings, strict=True)
+                    if idx == search_idx
+                ),
+                guardrail_to_apply.guardrail_name,
+            )
         await self._apply_guardrail_responses_to_input(
             messages=input_data,
             responses=input_texts,
@@ -1874,6 +1872,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         skip_system: bool = False,
         skip_tool: bool = False,
         scan_only: bool = False,
+        scan_search_texts: bool = False,
     ) -> _ExtractedInputs:
         instructions: Final = scannable_instructions(data, skip_system=skip_system or scan_only)
         texts_to_check: Final[list[str]] = [] if instructions is None else [instructions]
@@ -1893,6 +1892,11 @@ class OpenAIResponsesHandler(BaseTranslation):
                 texts_to_check.append(input_data)
         else:
             for msg_idx, message in enumerate(input_data):
+                if is_sent_web_search_call(message):
+                    for text_idx, text in enumerate(web_search_call_texts(message) if scan_search_texts else ()):
+                        texts_to_check.append(text)
+                        task_mappings.append((msg_idx, text_idx))
+                    continue
                 if role_out_of_guardrail_scope(
                     _input_item_role(message),
                     skip_system_message=skip_system,
@@ -2049,6 +2053,8 @@ class OpenAIResponsesHandler(BaseTranslation):
             msg_idx = cast(int, mapping[0])
             content_idx_optional = cast(int | None, mapping[1])
             item = messages[msg_idx]
+            if is_sent_web_search_call(item):
+                continue
 
             encrypted_content = _summarized_encrypted_content(item)
             if encrypted_content is not None:
@@ -2935,7 +2941,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             return item
         if item_type == _TOOL_SEARCH_CALL_TYPE:
             return _rewritten_tool_search_call(item, payload)
-        if item_type == WEB_SEARCH_CALL_TYPE:
+        if item_type == _WEB_SEARCH_CALL_TYPE:
             return _rewritten_web_search_call(item, payload)
         if name is not None:
             OpenAIResponsesHandler._write_event_field(item, "name", name)
