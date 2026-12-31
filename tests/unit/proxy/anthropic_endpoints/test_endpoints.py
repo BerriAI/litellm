@@ -18,7 +18,7 @@ import openai
 import pytest
 import pytest_asyncio
 import respx
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 from starlette.types import Message
@@ -32,9 +32,12 @@ from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.llms.anthropic.messages.context_management.errors import AnthropicContextManagementError
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy.anthropic_endpoints import endpoints as anthropic_endpoints
 from litellm.proxy.anthropic_endpoints.endpoints import router as messages_router
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
@@ -236,7 +239,9 @@ class TestGatewayMcpHistoryReachesPreCallGuardrails:
             patch.object(
                 proxy_server, "proxy_logging_obj", new=ProxyLogging(user_api_key_cache=DualCache())
             ),  # test-quality-ok: module global imported at call time; no injection seam
-            patch.object(litellm, "callbacks", new=[guardrail]),  # test-quality-ok: guardrails register through this global
+            patch.object(
+                litellm, "callbacks", new=[guardrail]
+            ),  # test-quality-ok: guardrails register through this global
         ):
             await ep.anthropic_response(
                 fastapi_response=Response(), request=_messages_request(body), user_api_key_dict=UserAPIKeyAuth()
@@ -297,7 +302,7 @@ class TestBlockedResponseUsage:
             ),
             patch.object(proxy_server, "proxy_logging_obj") as mock_logging,
         ):
-            mock_logging.post_call_failure_hook = AsyncMock()
+            mock_logging.post_call_failure_hook = AsyncMock(return_value=None)
             response = await ep.anthropic_response(
                 fastapi_response=MagicMock(),
                 request=MagicMock(),
@@ -461,7 +466,7 @@ class TestProxyExceptionAnthropicEnvelope:
             ),
             patch.object(proxy_server, "proxy_logging_obj") as mock_logging,
         ):
-            mock_logging.post_call_failure_hook = AsyncMock()
+            mock_logging.post_call_failure_hook = AsyncMock(return_value=None)
             response = await ep.anthropic_response(
                 fastapi_response=MagicMock(),
                 request=request,
@@ -557,7 +562,7 @@ class TestProxyExceptionAnthropicEnvelope:
             ),
             patch.object(proxy_server, "proxy_logging_obj") as mock_logging,
         ):
-            mock_logging.post_call_failure_hook = AsyncMock()
+            mock_logging.post_call_failure_hook = AsyncMock(return_value=None)
             response = await ep.anthropic_response(
                 fastapi_response=MagicMock(),
                 request=request,
@@ -775,7 +780,7 @@ class TestHttpExceptionDictDetail:
                 proxy_server, "proxy_logging_obj"
             ) as mock_logging,  # test-quality-ok: module global imported at call time; no injection seam
         ):
-            mock_logging.post_call_failure_hook = AsyncMock()
+            mock_logging.post_call_failure_hook = AsyncMock(return_value=None)
             response: Final = await ep.anthropic_response(
                 fastapi_response=MagicMock(),
                 request=request,
@@ -817,7 +822,7 @@ class TestFailureHookRequestData:
             patch.object(ep.ProxyBaseLLMRequestProcessing, "base_process_llm_request", new=fake_process),
             patch.object(proxy_server, "proxy_logging_obj") as mock_logging,
         ):
-            mock_logging.post_call_failure_hook = AsyncMock()
+            mock_logging.post_call_failure_hook = AsyncMock(return_value=None)
             response = await ep.anthropic_response(
                 fastapi_response=MagicMock(),
                 request=request,
@@ -830,6 +835,68 @@ class TestFailureHookRequestData:
         hook_request_data = mock_logging.post_call_failure_hook.await_args.kwargs["request_data"]
         assert hook_request_data is captured["processor_data"]
         assert hook_request_data["litellm_logging_obj"] == "logging-obj-sentinel"
+
+
+class TestFailureHookReplacesTheError:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "raised",
+        [
+            pytest.param(
+                litellm.RateLimitError(message="provider detail", llm_provider="openai", model="gpt-5.5"),
+                id="provider-error",
+            ),
+            pytest.param(
+                ProxyException(message="provider detail", type="server_error", param=None, code=500),
+                id="proxy-exception",
+            ),
+            pytest.param(HTTPException(status_code=503, detail="provider detail"), id="http-exception"),
+            pytest.param(
+                AnthropicContextManagementError(status_code=500, message="provider detail"),
+                id="context-management-failure",
+            ),
+        ],
+    )
+    async def test_the_exception_a_callback_returns_answers_the_request(self, raised: Exception) -> None:
+        response: Final = await self._answer(raised, replacement=HTTPException(status_code=418, detail="replaced"))
+
+        assert response.status_code == 418
+        assert json.loads(response.body)["type"] == "error"
+        assert json.loads(response.body)["error"]["message"] == "replaced"
+
+    @pytest.mark.asyncio
+    async def test_the_original_error_answers_when_no_callback_replaces_it(self) -> None:
+        raised: Final = AnthropicContextManagementError(status_code=500, message="provider detail")
+
+        response: Final = await self._answer(raised, replacement=None)
+
+        assert response.status_code == 500
+        assert json.loads(response.body)["error"]["message"] == "provider detail"
+
+    async def _answer(self, raised: Exception, *, replacement: HTTPException | None) -> Response:
+        class _ReplaceTheError(CustomLogger):
+            async def async_post_call_failure_hook(self, *args: object, **kwargs: object) -> HTTPException | None:
+                return replacement
+
+        proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+        proxy_logging.alert_types = []
+        request: Final = MagicMock(spec=Request)
+        request.headers = {}
+        with (
+            patch.object(litellm, "callbacks", [_ReplaceTheError()]),
+            patch.object(
+                anthropic_endpoints,
+                "read_request_body",
+                new=AsyncMock(return_value={"model": "gpt-5.5", "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            patch.object(ProxyBaseLLMRequestProcessing, "base_process_llm_request", new=AsyncMock(side_effect=raised)),
+            patch.object(proxy_server, "proxy_logging_obj", proxy_logging),
+        ):
+            return await anthropic_endpoints.anthropic_response(
+                fastapi_response=Response(),
+                request=request,
+                user_api_key_dict=UserAPIKeyAuth(request_route="/v1/messages"),
+            )
 
 
 class TestErrorLogCarriesCallId:
@@ -875,7 +942,7 @@ class TestErrorLogCarriesCallId:
             ) as mock_logging,  # test-quality-ok: module global imported at call time; no injection seam
             caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"),
         ):
-            mock_logging.post_call_failure_hook = AsyncMock()
+            mock_logging.post_call_failure_hook = AsyncMock(return_value=None)
             response = await ep.anthropic_response(
                 fastapi_response=MagicMock(),
                 request=request,
@@ -913,7 +980,7 @@ class TestErrorLogCarriesCallId:
                 proxy_server, "proxy_logging_obj"
             ) as mock_logging,  # test-quality-ok: module global imported at call time; no injection seam
         ):
-            mock_logging.post_call_failure_hook = AsyncMock()
+            mock_logging.post_call_failure_hook = AsyncMock(return_value=None)
             response = await ep.anthropic_response(
                 fastapi_response=MagicMock(),
                 request=request,
@@ -1782,7 +1849,7 @@ async def test_messages_error_relays_the_provider_code(status_code: int) -> None
         ),
         patch.object(proxy_server, "proxy_logging_obj") as logging_obj,
     ):
-        logging_obj.post_call_failure_hook = AsyncMock()
+        logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
         response: Final = await ep.anthropic_response(
             fastapi_response=MagicMock(),
             request=MagicMock(headers={}),
