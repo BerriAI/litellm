@@ -1675,6 +1675,53 @@ async def test_anthropic_fallback_onto_aws_signs_with_the_deployment_credentials
     assert not _carries_caller_key(sent_to_aws), sent_to_aws.headers
 
 
+_CALLER_SAP_SERVICE_KEY: Final = json.dumps({"clientid": "caller-client", "clientsecret": "caller-secret"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller_key",
+    (_CALLER_SAP_SERVICE_KEY, json.loads(_CALLER_SAP_SERVICE_KEY), json.dumps({"clientsecret": "caller-secret"})),
+    ids=("json", "mapping", "incomplete"),
+)
+async def test_sap_embedding_fallback_onto_another_provider_does_not_send_the_caller_sap_service_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, caller_key: str | dict[str, str]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {"model_name": "sap-embed", "litellm_params": {"model": "sap/text-embedding-3-small"}},
+            {
+                "model_name": "next-embed",
+                "litellm_params": {
+                    "model": "openai/text-embedding-3-small",
+                    "api_key": "own-deployment-key",
+                    "api_base": "https://next-provider.local/v1",
+                },
+            },
+        ],
+        fallbacks=[{"sap-embed": ["next-embed"]}],
+        num_retries=0,
+    )
+    next_provider: Final = respx_mock.post(host="next-provider.local").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+                "model": "text-embedding-3-small",
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            },
+        )
+    )
+
+    await router.aembedding(model="sap-embed", input="hi", api_key=caller_key)
+
+    sent: Final = next_provider.calls[0].request
+    assert sent.headers["authorization"] == "Bearer own-deployment-key"
+    assert "caller-secret" not in f"{sent.headers} {sent.content.decode()}"
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_aws_without_env_bearers_or_endpoints")
 async def test_anthropic_fallback_after_an_aws_hop_still_sends_the_caller_key_to_anthropic(
