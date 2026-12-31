@@ -286,8 +286,8 @@ def _without_configured_databricks_auth(
 def _configured_auth_a_probe_replaces(*params: Mapping[str, object]) -> frozenset[str]:
     """The configured pair and stored credential, plus the configured key when the probe surely calls Databricks, since
     a probe that may render to another provider keeps that provider's key."""
-    provider: Final = next((each for each in map(_declared_provider, params) if each is not None), None)
-    surely: Final = surely_calls_databricks(provider, *params)
+    called_with: Final = dict(chain.from_iterable(each.items() for each in params))
+    surely: Final = surely_calls_databricks(_declared_provider(called_with), *params)
     return _DATABRICKS_CONFIGURED_AUTH_FIELDS if surely else _DATABRICKS_CONFIGURED_AUTH_FIELDS - {"api_key"}
 
 

@@ -40,6 +40,7 @@ from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
     as_str_mapping,
+    only,
     prompt_management_callback_names,
     without,
 )
@@ -588,9 +589,10 @@ def configured_databricks_auth_a_caller_overrides(
         for key in sorted(DATABRICKS_OAUTH_KWARGS_KEYS)
         if key not in kwargs and configures_credential(key, kwargs, deployment_params, applied_defaults)
     )
+    called_provider: Final = deployment_provider({**deployment_params, **only(kwargs, "custom_llm_provider")})
     replaces_key: Final = (
         caller_pair
-        and surely_calls_databricks(deployment_provider(deployment_params), deployment_params, kwargs)
+        and surely_calls_databricks(called_provider, deployment_params, kwargs)
         and not _caller_set("api_key", defaults, kwargs)
         and configures_credential("api_key", kwargs, deployment_params, defaults)
     )

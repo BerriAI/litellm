@@ -711,6 +711,25 @@ async def test_caller_pair_replaces_a_configured_api_key(respx_mock: respx.MockR
     assert chat.calls.last.request.headers["Authorization"] == "Bearer token-a"
 
 
+@pytest.mark.asyncio
+async def test_caller_pair_keeps_the_configured_api_key_when_the_caller_switches_the_provider(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "proxy-env-openai-key")
+    chat: Final = respx_mock.post(_CHAT_URL_A).respond(json=_CHAT_RESPONSE_A)
+    router: Final = _oauth_router({"api_key": "deployment-pat"})
+
+    _ = await router.acompletion(
+        model="oauth-model",
+        messages=[{"role": "user", "content": "hi"}],
+        custom_llm_provider="openai",
+        databricks_client_id="caller-id",
+        databricks_client_secret="caller-secret",
+    )
+
+    assert chat.calls.last.request.headers["Authorization"] == "Bearer deployment-pat"
+
+
 @responses.activate
 @pytest.mark.asyncio
 @pytest.mark.parametrize("configured", ["api_key", "pair"])
