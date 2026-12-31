@@ -1234,6 +1234,7 @@ if MCP_AVAILABLE:
             )
 
         from litellm.proxy.auth.ip_address_utils import IPAddressUtils
+        from litellm.proxy.mcp_server.artifact_tools import is_hidden_builtin_artifacts
 
         client_ip: Final = IPAddressUtils.get_mcp_client_ip(request)
 
@@ -1245,9 +1246,14 @@ if MCP_AVAILABLE:
 
         # Centralized IP-based filtering: external callers only see public servers
         async with global_mcp_server_manager.catalog.operation():
-            registered_servers: Final = list(global_mcp_server_manager.get_filtered_registry(client_ip).values())
-
-        registered_servers.sort(key=_build_mcp_registry_server_name)
+            registered_servers: Final = sorted(
+                (
+                    server
+                    for server in global_mcp_server_manager.get_filtered_registry(client_ip).values()
+                    if not is_hidden_builtin_artifacts(server)
+                ),
+                key=_build_mcp_registry_server_name,
+            )
 
         for server in registered_servers:
             try:

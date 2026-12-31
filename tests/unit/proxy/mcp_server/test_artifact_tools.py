@@ -1344,6 +1344,41 @@ async def test_the_tools_inventory_reports_the_artifacts_server_only_while_artif
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("artifacts_enabled", "advertised"),
+    [(False, False), (None, True), (True, True)],
+    ids=["off", "unset", "on"],
+)
+async def test_the_public_registry_advertises_the_artifacts_server_only_while_artifacts_are_not_off_in_config(
+    listing_prisma, monkeypatch, artifacts_enabled, advertised
+):
+    from starlette.requests import Request
+
+    from litellm.proxy.management_endpoints import mcp_management_endpoints as management
+
+    settings = {"enable_mcp_registry": True}
+    if artifacts_enabled is not None:
+        settings["artifacts_enabled"] = artifacts_enabled
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "scheme": "http",
+            "server": ("gateway.example.com", 80),
+            "path": "/v1/mcp/registry.json",
+            "query_string": b"",
+            "headers": [],
+            "client": ("127.0.0.1", 50000),
+        }
+    )
+
+    registry = await management.get_mcp_registry(request)
+
+    assert ("artifacts" in {entry["server"]["title"] for entry in registry["servers"]}) is advertised
+
+
+@pytest.mark.asyncio
 async def test_artifacts_turned_off_in_config_still_let_a_granted_key_open_a_session(prisma, monkeypatch):
     from litellm.proxy.mcp_server import operations
 
