@@ -12292,6 +12292,7 @@ def test_a_discarded_reply_pays_the_stated_cost_unless_the_deployments_own_price
     )
 
 
+@pytest.mark.parametrize("own_price_wins", [False, True])
 @pytest.mark.parametrize(
     "base_model,price,discount,request_prices",
     [
@@ -12310,10 +12311,12 @@ def test_a_discarded_reply_pays_the_stated_cost_whatever_its_base_model_lists(
     price: float,
     discount: float,
     request_prices: dict[str, float],
+    own_price_wins: bool,
 ) -> None:
     from litellm.utils import _schedule_async_success_logging
 
     monkeypatch.setattr(litellm, "cost_discount_config", {"edenai": discount})
+    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_returned_cost", own_price_wins)
     rates: Final = {"input_cost_per_token": price, "output_cost_per_token": price}
     monkeypatch.setitem(litellm.model_cost, "listed-model", {**rates, "litellm_provider": "edenai", "mode": "chat"})
     monkeypatch.setitem(litellm.model_cost, "based-deployment", {})
@@ -12345,7 +12348,7 @@ def test_a_discarded_reply_pays_the_stated_cost_whatever_its_base_model_lists(
         logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
 
     assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx(
-        [0.03 * (1 - discount)] * 2
+        [(6.5 if own_price_wins else 0.03) * (1 - discount), 0.03 * (1 - discount)]
     )
 
 
@@ -12372,6 +12375,65 @@ def test_a_discarded_reply_pays_the_stated_cost_whatever_provider_its_rates_come
     logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
 
     assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx([0.03])
+
+
+@pytest.mark.parametrize("stated_cost", [float("nan"), float("inf"), -1.0])
+def test_a_discarded_reply_is_priced_from_its_usage_when_the_stated_cost_is_not_a_charge(
+    monkeypatch: pytest.MonkeyPatch, stated_cost: float
+) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    rates: Final = {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002}
+    monkeypatch.setitem(litellm.model_cost, "priced-deployment", {**rates, "litellm_provider": "edenai"})
+    now: Final = datetime.datetime.now()
+    refused: Final = _upstream_messages_reply({"input_tokens": 11, "output_tokens": 2})
+    logging_obj: Final = _logging_obj_answered_by(refused, False, "edenai")
+    logging_obj.update_from_kwargs(
+        kwargs={},
+        optional_params={},
+        litellm_params={**rates, "metadata": {"model_info": {"id": "priced-deployment", **rates}}},
+    )
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    logging_obj.record_upstream_charge(stated_cost)
+    _schedule_async_success_logging(logging_obj, refused, now, now, False)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx([0.015])
+
+
+@pytest.mark.parametrize("own_price_wins", [False, True])
+@pytest.mark.parametrize("cached_before", [(), (True,), (False,), (False, True)])
+def test_a_refusal_from_the_response_cache_costs_nothing_though_its_provider_stated_a_cost(
+    monkeypatch: pytest.MonkeyPatch, cached_before: tuple[bool, ...], own_price_wins: bool
+) -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_returned_cost", own_price_wins)
+    rates: Final = {"input_cost_per_token": 0.002, "output_cost_per_token": 0.004}
+    monkeypatch.setitem(litellm.model_cost, "priced-deployment", {**rates, "litellm_provider": "edenai"})
+    now: Final = datetime.datetime.now()
+    refused: Final = {**_upstream_messages_reply({"input_tokens": 11, "output_tokens": 2}), "cost": 0.03}
+    logging_obj: Final = _logging_obj_answered_by(refused, False, "edenai")
+    logging_obj.update_from_kwargs(
+        kwargs={},
+        optional_params={},
+        litellm_params={**rates, "metadata": {"model_info": {"id": "priced-deployment", **rates}}},
+    )
+    logging_obj.stream = False
+    logging_obj.defer_async_logging = True
+    for cached in (*cached_before, True):
+        logging_obj.model_call_details["cache_hit"] = cached
+        if not cached:
+            logging_obj.record_upstream_charge(0.03)
+        _schedule_async_success_logging(logging_obj, refused, now, now, cached)
+        if cached_before:
+            logging_obj.record_tool_loop_reply(refused)
+    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx(
+        [0.0 if cached else 0.03 for cached in (*cached_before, True)]
+    )
 
 
 @pytest.mark.parametrize("failed_after_a_tool_round", [False, True])

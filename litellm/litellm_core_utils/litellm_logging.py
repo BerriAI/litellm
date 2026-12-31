@@ -92,6 +92,7 @@ from litellm.cost.shared.model_resolution import (
     base_model_for_pricing,
     base_model_pricing_provider,
     bedrock_arn_without_rates,
+    cost_map_key_declared_prices,
     declared_cost_map_pricing,
     foreign_deployment_model_info,
     pricing_entry_for_cost_calc,
@@ -4484,12 +4485,13 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def _discarded_price(self, discarded: _ServedReply, reply_ms: float | None) -> UncachedPrice:
         """Every other price ignores the time, so a price that moves with it is one per second."""
-        if discarded.upstream_charge and not self._own_price_beats_the_stated_cost(
-            self.custom_pricing_for(discarded.response), self.get_router_model_id()
-        ):
+        charge: Final = discarded.upstream_charge or 0.0
+        deployment_id: Final = self.get_router_model_id()
+        sets_a_price: Final = deployment_id is not None and bool(cost_map_key_declared_prices(deployment_id))
+        if 0 < charge < math.inf and not self._own_price_beats_the_stated_cost(sets_a_price, deployment_id):
             provider: Final = self._model_call_details_view.get("custom_llm_provider")
             stated_cost: Final = billed_flat_cost(
-                base_cost=discarded.upstream_charge,
+                base_cost=charge,
                 custom_llm_provider=self.get_router_pricing_provider()
                 or (provider if isinstance(provider, str) else None),
                 model=self.model,
