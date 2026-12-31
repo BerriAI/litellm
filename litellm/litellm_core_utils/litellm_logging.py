@@ -8470,6 +8470,7 @@ def build_custom_logger_compatible_class(
                 OpenTelemetryV2Config,
                 background_service_spans_from_yaml,
                 otel_v2_yaml_settings,
+                provider_model_as_request_model_from_yaml,
                 server_span_metadata_keys_from_yaml,
             )
 
@@ -8477,8 +8478,13 @@ def build_custom_logger_compatible_class(
             yaml_server_span_keys: Final = server_span_metadata_keys_from_yaml(
                 (litellm.callback_settings or {}).get("otel")
             )
+            yaml_provider_model: Final = provider_model_as_request_model_from_yaml(
+                (litellm.callback_settings or {}).get("otel")
+            )
             for callback in _in_memory_loggers:
                 if isinstance(callback, OpenTelemetryV2):
+                    if yaml_provider_model is not None:
+                        callback.config.provider_model_as_request_model = yaml_provider_model
                     if yaml_setting is not None:
                         callback.config.emit_background_service_spans = yaml_setting
                         callback.background_service_spans_db_override = None
