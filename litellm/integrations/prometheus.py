@@ -4901,10 +4901,12 @@ class PrometheusLogger(CustomLogger):
         model_id: object,
         api_base: object,
         api_provider: object,
+        served_while_cooling: bool = False,
     ) -> int:
         """Writes 2 on the cooled-down series and returns the report ``set_deployment_cooldown_time`` takes."""
         return self._deployment_state_tracker.complete_outage(
-            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider)
+            DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider),
+            served_while_cooling=served_while_cooling,
         )
 
     def set_deployment_cooldown_time(

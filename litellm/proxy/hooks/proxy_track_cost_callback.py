@@ -25,7 +25,12 @@ from litellm.constants import (
     JWT_SESSION_KEY_PREFIX,
     PROXY_STAMPED_AGENT_METADATA_KEYS,
 )
-from litellm.cost.shared.guardrail_cost import guardrail_entries, guardrail_information_cost, proxy_recorded_entries
+from litellm.cost.shared.guardrail_cost import (
+    guardrail_entries,
+    guardrail_information_cost,
+    new_guardrail_entries,
+    proxy_recorded_entries,
+)
 from litellm.cost.shared.response_usage import served_service_tier
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import defers_batch_cost, repeat_poll_cost
@@ -298,8 +303,8 @@ def _failure_spend_snapshot(
     # the final charge can contribute prices to the daily usage rollup.
     report_only: Final = (
         {**entry, "guardrail_cost_in_spend": False}
-        for entry in previous
-        if is_str_keyed_mapping(entry) and entry not in billed
+        for entry in new_guardrail_entries(billed, previous)
+        if is_str_keyed_mapping(entry)
     )
     return {**failure_snapshot, "guardrail_information": [*report_only, *billed]}
 

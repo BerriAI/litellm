@@ -89,6 +89,12 @@ from litellm.constants import (
 )
 from litellm.exceptions import AuthenticationError, LiteLLMUnknownProvider
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.litellm_agent.litellm_agent_model_resolver import (
+    LITELLM_AGENT_PREFIX as _LITELLM_AGENT_PREFIX,
+)
+from litellm.integrations.litellm_agent.litellm_agent_model_resolver import (
+    routes_behind_the_agent_prefix as _routes_behind_the_agent_prefix,
+)
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     drops_unsupported_allowed_tools_tool_choice,
     parse_allowed_tools_tool_choice,
@@ -130,6 +136,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
 from litellm.litellm_core_utils.get_provider_specific_headers import (
     ProviderSpecificHeaderUtils,
 )
+from litellm.litellm_core_utils.guardrail_token_map import refuse_hidden_tool_calls
 from litellm.litellm_core_utils.health_check_utils import (
     OPTIONAL_STR,
     _filter_model_params,
@@ -286,6 +293,7 @@ from litellm.utils import (
     pre_process_non_default_params,
     read_config_args,
     should_run_mock_completion,
+    supported_chat_params,
     supports_httpx_timeout,
     supports_pdf_input,
     validate_and_fix_openai_messages,
@@ -299,7 +307,7 @@ from litellm.utils import (
 )
 
 from ._logging import WarningLogger, verbose_logger
-from .batch_completion.main import acompletion_from_deployments, deployments_for
+from .batch_completion.main import acompletion_from_deployments, deployments_for, served_slots
 from .caching.caching import disable_cache, enable_cache, update_cache
 from .litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
@@ -937,7 +945,14 @@ async def acompletion(
         and not prompt_management_applied(caller_kwargs)
         and litellm_logging_obj.should_run_prompt_management_hooks(
             prompt_id=prompt_id,
-            non_default_params=kwargs,
+            non_default_params=(
+                {**kwargs, "model": model}
+                if model_list is None
+                and _routes_behind_the_agent_prefix(
+                    model, caller_kwargs.get("custom_llm_provider"), caller_kwargs.get("use_litellm_proxy")
+                )
+                else kwargs
+            ),
             tools=tools,
         )
         else None
@@ -1060,7 +1075,7 @@ async def acompletion(
     if model_list is not None and fallbacks is None:
         batch_request: Final = cast("Mapping[str, object]", completion_kwargs)  # cast-ok: messages is an untyped list
         return await acompletion_from_deployments(
-            deployments=deployments_for(model_list, model),
+            deployments=deployments_for(model_list, model, caller_kwargs.get("custom_llm_provider")),
             request={**without(batch_request, "model_list", "acompletion"), **prompt_overrides},
             nested_kwargs={**without(request_kwargs, *prompt_overrides, "acompletion"), **prompt_management_marker},
         )
@@ -1858,6 +1873,29 @@ def _provider_config_items(config: Mapping[str, object]) -> Iterable[tuple[str, 
     return config.items()
 
 
+_TOKEN_LIMIT_ARGS: Final = frozenset(("max_tokens", "max_completion_tokens"))
+
+
+def _unset_config_defaults(config: Mapping[str, object], request_args: Mapping[str, object]) -> Mapping[str, object]:
+    caller_limits_tokens: Final = any(request_args.get(name) is not None for name in _TOKEN_LIMIT_ARGS)
+    return {
+        name: value
+        for name, value in config.items()
+        if name in request_args
+        and request_args[name] is None
+        and not (caller_limits_tokens and name in _TOKEN_LIMIT_ARGS)
+    }
+
+
+def _config_defaults_to_fill(config: Mapping[str, object], params: Mapping[str, object]) -> Mapping[str, object]:
+    limited: Final = not _TOKEN_LIMIT_ARGS.isdisjoint(params)
+    return {
+        name: value
+        for name, value in config.items()
+        if name not in params and not (limited and name in _TOKEN_LIMIT_ARGS)
+    }
+
+
 def _completion_arguments(values: Mapping[str, object]) -> Mapping[str, object]:
     return {name: value for name, value in values.items() if name in _COMPLETION_PARAMETERS}
 
@@ -1973,15 +2011,9 @@ def _complete_azure(ctx: CompletionDispatchContext) -> _CompletionDispatchResult
     if max_retries is not None:
         optional_params["max_retries"] = max_retries
 
-    if litellm.AzureOpenAIO1Config().is_o_series_model(model=_azure_detection_model):
-        ## LOAD CONFIG - if set
-        config = litellm.AzureOpenAIO1Config.get_config()
-        for k, v in _provider_config_items(config):
-            if (
-                k not in optional_params
-            ):  # completion(top_k=3) > azure_config(top_k=3) <- allows for dynamic variables to be passed in
-                optional_params[k] = v
+    optional_params.update(_config_defaults_to_fill(ctx.raw_config_defaults, optional_params))
 
+    if litellm.AzureOpenAIO1Config().is_o_series_model(model=_azure_detection_model):
         response = azure_o1_chat_completions.completion(
             model=model,
             messages=messages,
@@ -2003,14 +2035,6 @@ def _complete_azure(ctx: CompletionDispatchContext) -> _CompletionDispatchResult
             custom_llm_provider=custom_llm_provider,
         )
     else:
-        ## LOAD CONFIG - if set
-        config = litellm.AzureOpenAIConfig.get_config()
-        for k, v in _provider_config_items(config):
-            if (
-                k not in optional_params
-            ):  # completion(top_k=3) > azure_config(top_k=3) <- allows for dynamic variables to be passed in
-                optional_params[k] = v
-
         ## COMPLETION CALL
         response = azure_chat_completions.completion(
             model=model,
@@ -2812,13 +2836,7 @@ def _complete_custom_openai(
         if openai_metadata is not None:
             optional_params["metadata"] = openai_metadata
 
-    ## LOAD CONFIG - if set
-    config: Final = litellm.OpenAIConfig.get_config()
-    for k, v in _provider_config_items(config):
-        if (
-            k not in optional_params
-        ):  # completion(top_k=3) > openai_config(top_k=3) <- allows for dynamic variables to be passed in
-            optional_params[k] = v
+    optional_params.update(_config_defaults_to_fill(ctx.raw_config_defaults, optional_params))
 
     ## COMPLETION CALL
     try:
@@ -4879,6 +4897,60 @@ def _completion_route(model: str, custom_llm_provider: str | None, text_completi
     )
 
 
+def _chat_config_defaults(chat_handler: _CompletionRoute | None, azure_detection_model: str) -> Mapping[str, object]:
+    if chat_handler is _complete_custom_openai:
+        return litellm.OpenAIConfig.get_config()
+    if chat_handler is not _complete_azure:
+        return MappingProxyType({})
+    if litellm.AzureOpenAIO1Config().is_o_series_model(model=azure_detection_model):
+        return litellm.AzureOpenAIO1Config.get_config()
+    return litellm.AzureOpenAIConfig.get_config()
+
+
+@dataclass(frozen=True, slots=True)
+class _CallParams:
+    mapping_args: Mapping[str, object]
+    raw_config_defaults: Mapping[str, object]
+
+
+def _with_config_defaults(
+    chat_handler: _CompletionRoute | None,
+    requested_args: Mapping[str, object],
+    *,
+    azure_detection_model: str,
+    model: str,
+    custom_llm_provider: str,
+    base_model: str | None,
+    api_base: str | None,
+    allowed_openai_params: object,
+) -> _CallParams:
+    config: Final = _chat_config_defaults(chat_handler, azure_detection_model)
+    unset: Final = _unset_config_defaults(config, requested_args)
+    unset_limits: Final = frozenset(unset.keys() & _TOKEN_LIMIT_ARGS)
+    mapped: Final[frozenset[str]] = (
+        frozenset()
+        if not unset_limits
+        else unset_limits.intersection(
+            supported_chat_params(
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                base_model=base_model,
+                request_params=requested_args,
+                allowed_openai_params=allowed_openai_params,
+                additional_drop_params=None,
+                model_info=None,
+                api_base=api_base,
+            )
+        )
+    )
+    return _CallParams(
+        mapping_args=MappingProxyType(
+            {**requested_args, **{name: value for name, value in unset.items() if name in mapped}}
+        ),
+        raw_config_defaults=MappingProxyType(dict(config)),
+    )
+
+
 def _bridges_bedrock_to_responses(
     custom_llm_provider: str,
     model: str,
@@ -5174,6 +5246,9 @@ def completion(
     control_options: Final = _resolve_control_options(kwargs, model)
     replays_stream: Final = stream is True and control_options.fake_stream is True
     dispatch_stream: Final = False if replays_stream else stream
+    refuse_hidden_tool_calls(
+        kwargs.get("litellm_logging_obj"), tools=tools, functions=functions, function_call=function_call
+    )
     skip_mcp_handler: Final = kwargs.pop("_skip_mcp_handler", False)
     if not skip_mcp_handler and tools and may_name_litellm_mcp_gateway(tools):  # pyright: ignore[reportUnknownArgumentType]  # untyped tools list
         from litellm.responses.mcp.chat_completions_handler import (
@@ -5344,10 +5419,13 @@ def completion(
     )
     from litellm.types.llms.openai import AllMessageValues
 
+    agent_routed: Final = model_list is None and _routes_behind_the_agent_prefix(
+        model, custom_llm_provider, kwargs.get("use_litellm_proxy")
+    )
     AnthropicCacheControlHook.maybe_seed_default_injection_points(
         non_default_params=non_default_params,
         messages=messages,
-        model=model,
+        model=model.removeprefix(_LITELLM_AGENT_PREFIX) if agent_routed else model,
         custom_llm_provider=cast(str | None, kwargs.get("custom_llm_provider")),  # cast-ok: untyped kwargs
         tools=tools,
         enable_prompt_caching=cast(bool | None, kwargs.get("enable_prompt_caching")),  # cast-ok: untyped kwargs
@@ -5357,20 +5435,23 @@ def completion(
     )
 
     prompt_applied_elsewhere: Final = prompt_management_applied(routing_kwargs) or fallbacks is not None
-    if (
-        isinstance(litellm_logging_obj, LiteLLMLoggingObj)
-        and not prompt_applied_elsewhere
-        and litellm_logging_obj.should_run_prompt_management_hooks(
-            prompt_id=prompt_id, non_default_params=non_default_params
+    prompt_logging: Final = (
+        litellm_logging_obj
+        if isinstance(litellm_logging_obj, LiteLLMLoggingObj) and not prompt_applied_elsewhere
+        else None
+    )
+    agent_route: Final = (
+        prompt_logging.get_chat_completion_prompt(
+            model=model, messages=messages, non_default_params=non_default_params, prompt_variables=None
         )
-    ):
-        (
-            model,
-            messages,
-            optional_params,
-        ) = litellm_logging_obj.get_chat_completion_prompt(
-            model=model,
-            messages=messages,
+        if prompt_logging is not None and agent_routed
+        else None
+    )
+    prompt_model: Final = model if agent_route is None else agent_route[0]
+    prompt_managed: Final = (
+        prompt_logging.get_chat_completion_prompt(
+            model=prompt_model,
+            messages=messages if agent_route is None else agent_route[1],
             non_default_params=non_default_params,
             prompt_id=prompt_id,
             prompt_variables=prompt_variables,
@@ -5379,6 +5460,15 @@ def completion(
             request_kwargs=kwargs,
             template_applied=prompt_template_applied(routing_kwargs),
         )
+        if prompt_logging is not None
+        and prompt_logging.should_run_prompt_management_hooks(
+            prompt_id=prompt_id,
+            non_default_params={**non_default_params, "model": prompt_model} if agent_routed else non_default_params,
+        )
+        else agent_route
+    )
+    if prompt_managed is not None:
+        model, messages, optional_params = prompt_managed
 
     ### LITELLM SYSTEM PROMPT ###
     if litellm_system_prompt:
@@ -5410,7 +5500,8 @@ def completion(
             )
         if model_list is not None:
             return litellm.batch_completion_models(  # pyright: ignore[reportReturnType, reportUnknownVariableType]  # batch path returns a list of responses, outside completion()'s single-response return type
-                deployments=deployments_for(model_list, model), **args
+                deployment_slots=served_slots(model_list, model, routing_kwargs.get("custom_llm_provider")),
+                **args,
             )
         if litellm.model_alias_map and model in litellm.model_alias_map:
             model = litellm.model_alias_map[
@@ -5706,8 +5797,20 @@ def completion(
             accepts_summary=provider_config is not None
             and provider_config.accepts_reasoning_summary_in_reasoning_effort,
         )
-
-        mapping_args: Final = MappingProxyType({**optional_param_args, "reasoning_effort": provider_reasoning_effort})
+        # Use base_model (the true underlying model) for Azure model-type
+        # detection when the deployment name differs from the model name.
+        _azure_detection_model: Final = base_model or model
+        chat_route: Final = _completion_route(model, custom_llm_provider, kwargs.get("text_completion") is True)
+        call_params: Final = _with_config_defaults(
+            chat_route,
+            {**optional_param_args, "reasoning_effort": provider_reasoning_effort},
+            azure_detection_model=_azure_detection_model,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            base_model=deployment_base_model,
+            api_base=api_base,
+            allowed_openai_params=allowed_openai_params,
+        )
         mapping_special_params: Final = MappingProxyType(dict(provider_params))
 
         def optional_params_for_model_info(
@@ -5717,7 +5820,11 @@ def completion(
             profile_model: str | None = None,
         ) -> dict[str, object]:
             return get_optional_params(
-                **(mapping_args if profile_model is None else {**mapping_args, "base_model": profile_model}),  # pyright: ignore[reportArgumentType]  # request params are spread from an untyped mapping
+                **(
+                    call_params.mapping_args
+                    if profile_model is None
+                    else {**call_params.mapping_args, "base_model": profile_model}
+                ),  # pyright: ignore[reportArgumentType]  # request params are spread from an untyped mapping
                 model_info=deployment_info,
                 _litellm_reasoning_drop_logger=reasoning_drop_logger,
                 api_base=api_base,
@@ -6010,10 +6117,6 @@ def completion(
             )
         )
 
-        # Use base_model (the true underlying model) for Azure model-type
-        # detection when the deployment name differs from the model name.
-        _azure_detection_model: Final = base_model or model
-
         replay_as_stream: Final = (
             partial(_replayed_stream, logging_obj=logging, stream_options=stream_options) if replays_stream else None
         )
@@ -6133,6 +6236,7 @@ def completion(
             optional_params_for_model_info=optional_params_for_model_info,
             organization=organization,
             provider_config=provider_config,
+            raw_config_defaults=call_params.raw_config_defaults,
             request_params=request_params,
             shared_session=shared_session,
             stream=dispatch_stream,
@@ -6147,7 +6251,7 @@ def completion(
             _complete_anthropic
             if custom_llm_provider == "anthropic"
             and _dispatch_ctx.litellm_params.get("anthropic_auth_type") == "claude_subscription"
-            else _completion_route(model, custom_llm_provider, kwargs.get("text_completion") is True)
+            else chat_route
         )
         if route is None:
             raise LiteLLMUnknownProvider(model=model, custom_llm_provider=custom_llm_provider)
