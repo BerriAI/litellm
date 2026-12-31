@@ -9036,6 +9036,19 @@ async def test_websocket_passthrough_forwards_non_ascii_first_frame():
     assert all(call.kwargs.get("code") != 1011 for call in websocket.close.await_args_list)
 
 
+class _EnqueuedLogging:
+    """Holds the logging coroutines the worker would have run, so a test can await them."""
+
+    def __init__(self) -> None:
+        self.coroutines: list[Coroutine[object, object, object]] = []
+
+    def __call__(self, async_coroutine: Coroutine[object, object, object]) -> None:
+        self.coroutines.append(async_coroutine)
+
+    async def drain(self) -> None:
+        await asyncio.gather(*self.coroutines)
+
+
 @pytest.mark.asyncio
 async def test_websocket_passthrough_keeps_key_shaped_tags_for_spend_but_masks_the_logged_header() -> None:
     from starlette.websockets import WebSocketState
@@ -9051,15 +9064,10 @@ async def test_websocket_passthrough_keeps_key_shaped_tags_for_spend_but_masks_t
         "x-litellm-spend-logs-metadata": json.dumps({"owner": key_shaped_tag}),
     }
     websocket.client_state = WebSocketState.CONNECTED
-    logged_params: Final[list[Mapping[str, object]]] = []
-    record_environment: Final = LiteLLMLoggingObj.update_environment_variables
-
-    def record(self: LiteLLMLoggingObj, *args: object, **kwargs: object) -> None:
-        logged_params.append(dict(kwargs.get("litellm_params") or {}))
-        record_environment(self, *args, **kwargs)
+    enqueued: Final = _EnqueuedLogging()
 
     with (
-        patch.object(LiteLLMLoggingObj, "update_environment_variables", record),
+        _recording_success_callback() as recorder,
         patch("litellm.proxy.proxy_server.proxy_logging_obj") as mock_proxy_logging,
         patch(
             "litellm.proxy.pass_through_endpoints.pass_through_endpoints.connect",
@@ -9071,9 +9079,7 @@ async def test_websocket_passthrough_keeps_key_shaped_tags_for_spend_but_masks_t
         mock_proxy_logging.pre_call_hook = AsyncMock(return_value={})
         mock_proxy_logging.post_call_success_hook = AsyncMock()
         mock_proxy_logging.post_call_failure_hook = AsyncMock()
-        mock_worker.ensure_initialized_and_enqueue = MagicMock(
-            side_effect=lambda async_coroutine: async_coroutine.close()
-        )
+        mock_worker.ensure_initialized_and_enqueue = MagicMock(side_effect=enqueued)
         await websocket_passthrough_request(
             websocket=websocket,
             target="wss://api.openai.com/v1/realtime?model=gpt-realtime",
@@ -9083,14 +9089,12 @@ async def test_websocket_passthrough_keeps_key_shaped_tags_for_spend_but_masks_t
             endpoint="/openai/v1/realtime",
             accept_websocket=True,
         )
+        await enqueued.drain()
 
-    metadata: Final = logged_params[0]["metadata"]
-    assert isinstance(metadata, dict)
-    assert {"team-a", key_shaped_tag} <= set(metadata["tags"])
-    assert metadata["spend_logs_metadata"] == {"owner": key_shaped_tag}
-    logged_request: Final = logged_params[0]["proxy_server_request"]
-    assert isinstance(logged_request, dict)
-    assert logged_request["headers"]["x-litellm-tags"] == "***REDACTED***"
+    payload: Final = recorder.payloads[0]
+    assert {"team-a", key_shaped_tag} <= set(payload["request_tags"])
+    assert payload["metadata"]["spend_logs_metadata"] == {"owner": key_shaped_tag}
+    assert payload["metadata"]["requester_custom_headers"]["x-litellm-tags"] == "***REDACTED***"
 
 
 @pytest.mark.asyncio

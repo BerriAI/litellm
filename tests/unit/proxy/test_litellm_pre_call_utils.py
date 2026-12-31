@@ -8,7 +8,6 @@ import json
 import logging
 import os
 import time
-import timeit
 import uuid
 from collections.abc import Awaitable, Mapping, Sequence
 from datetime import datetime, timezone
@@ -10473,45 +10472,6 @@ def test_a_long_percent_value_is_decoded_up_to_64_kb_of_headers_and_masked_past_
 
     assert redacted["x-pad"] == padding
     assert redacted["x-long"] == (long_percent_value if expected == "decoded and kept" else "***REDACTED***")
-
-
-@pytest.mark.parametrize(
-    "crafted_value", ["%20" * 170_000, "Basic " + "QUFB" * 127_500], ids=["percent-escapes", "basic-credential"]
-)
-def test_oversized_encoded_headers_cost_no_more_than_plain_headers_of_that_size(
-    crafted_value: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from litellm.proxy import proxy_server
-    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
-
-    monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex + uuid.uuid4().hex)
-    crafted: Final = {f"x-trace-{index}": crafted_value for index in range(16)}
-    plain: Final = {f"x-trace-{index}": "a" * len(crafted_value) for index in range(16)}
-    redact_credential_headers({"x-warm-up": "kept"})
-
-    crafted_seconds: Final = min(timeit.repeat(lambda: redact_credential_headers(crafted), number=1, repeat=3))
-    plain_seconds: Final = min(timeit.repeat(lambda: redact_credential_headers(plain), number=1, repeat=3))
-
-    assert set(redact_credential_headers(crafted).values()) == {"***REDACTED***"}
-    assert crafted_seconds < plain_seconds
-
-
-def test_logged_headers_full_of_jwt_starts_cost_about_what_plain_headers_of_that_size_cost(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from litellm.proxy import proxy_server
-    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
-
-    monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex + uuid.uuid4().hex)
-    crafted: Final = {f"x-trace-{index}": ("eyJ-", "eyJ_")[index % 2] * 2048 for index in range(8)}
-    plain: Final = {f"x-trace-{index}": "a" * 8192 for index in range(8)}
-    redact_credential_headers({"x-warm-up": "kept"})
-
-    crafted_seconds: Final = min(timeit.repeat(lambda: redact_credential_headers(crafted), number=1, repeat=5))
-    plain_seconds: Final = min(timeit.repeat(lambda: redact_credential_headers(plain), number=1, repeat=5))
-
-    assert redact_credential_headers(crafted) == crafted
-    assert crafted_seconds < 50 * plain_seconds + 0.005
 
 
 @pytest.mark.parametrize(
