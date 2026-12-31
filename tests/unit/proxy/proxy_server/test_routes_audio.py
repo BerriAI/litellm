@@ -1849,3 +1849,51 @@ def test_a_during_call_guardrail_decides_whether_a_transcription_is_answered(
 
     assert response.status_code == status_code, response.text
     assert status_code == 200 or "during-block-word blocked the request" in response.text
+
+
+def _bedrock_blocking_zebracorns(request: httpx.Request) -> httpx.Response:
+    texts: Final = [block["text"]["text"] for block in meteorjson.loads(request.content)["content"]]
+    if not any("zebracorn" in text for text in texts):
+        return httpx.Response(200, json={"action": "NONE", "outputs": [], "assessments": []})
+    return httpx.Response(
+        200,
+        json={
+            "action": "GUARDRAIL_INTERVENED",
+            "outputs": [{"text": "Sorry, that text is blocked."}],
+            "assessments": [{"topicPolicy": {"topics": [{"name": "zebracorns", "type": "DENY", "action": "BLOCKED"}]}}],
+        },
+    )
+
+
+@pytest.mark.parametrize(("text", "status_code"), (("say zebracorn", 400), ("say zebra", 200)))
+def test_a_during_call_bedrock_guardrail_decides_whether_speech_is_answered(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_speech: None,
+    monkeypatch: pytest.MonkeyPatch,
+    text: str,
+    status_code: int,
+) -> None:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import BedrockGuardrail
+
+    bedrock: Final = BedrockGuardrail(
+        guardrail_name="bedrock-during",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(_bedrock_blocking_zebracorns)),
+        default_on=True,
+        event_hook=GuardrailEventHooks.during_call,
+    )
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=MagicMock()))
+    monkeypatch.setattr(litellm, "callbacks", [bedrock])
+    try:
+        with auth_as():
+            response: Final = client.post("/v1/audio/speech", json={"model": "tts-1", "input": text, "voice": "alloy"})
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+
+    assert response.status_code == status_code, response.text

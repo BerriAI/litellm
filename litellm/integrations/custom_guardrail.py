@@ -433,6 +433,15 @@ def get_session_id_from_request_data(request_data: Mapping[str, object]) -> str 
     return None
 
 
+_REQUEST_TEXT_FIELD_BY_CALL_TYPE: Final = MappingProxyType(
+    {
+        CallTypes.rerank.value: "query",
+        CallTypes.arerank.value: "query",
+        CallTypes.speech.value: "input",
+        CallTypes.aspeech.value: "input",
+    }
+)
+
 _ROUTE_HAS_NO_DURING_CALL_STEP: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
     "guardrail_route_has_no_during_call_step", default=False
 )
@@ -2247,12 +2256,13 @@ class CustomGuardrail(CustomLogger):
             )
             return cast(list[AllMessageValues], messages)
 
-        if call_type in (CallTypes.rerank.value, CallTypes.arerank.value):
+        text_field: Final = _REQUEST_TEXT_FIELD_BY_CALL_TYPE.get(call_type)
+        if text_field is not None:
             from litellm.types.llms.openai import ChatCompletionUserMessage
 
             fields: Final = cast("Mapping[str, object]", data)  # cast-ok: request bodies are keyed by field name
-            query: Final = fields.get("query")
-            return [ChatCompletionUserMessage(role="user", content=query)] if isinstance(query, str) and query else None
+            text: Final = fields.get(text_field)
+            return [ChatCompletionUserMessage(role="user", content=text)] if isinstance(text, str) and text else None
 
         if call_type in (CallTypes.embedding.value, CallTypes.aembedding.value):
             from litellm.llms.openai.embeddings.guardrail_translation.handler import embedding_input_texts
