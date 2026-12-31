@@ -211,8 +211,8 @@ DEFAULT_MAX_RETRIES: Final = get_env_int("DEFAULT_MAX_RETRIES", 2)
 # radius: each record fans out to spend logs + every callback integration.
 MAX_CALLBACK_LOG_RECORDS: Final = 1000
 DEFAULT_MAX_RECURSE_DEPTH: Final = get_env_int("DEFAULT_MAX_RECURSE_DEPTH", 100)
-# Prisma refuses a spend log row whose JSON nests much past 120 levels, and the native row builder stores 100
-MAX_SPEND_LOG_JSON_DEPTH: Final = min(DEFAULT_MAX_RECURSE_DEPTH, 100)
+# Prisma refuses a JSON column nested 128 levels deep, and a cut at depth N stores N + 1 levels
+MAX_SPEND_LOG_JSON_DEPTH: Final = min(DEFAULT_MAX_RECURSE_DEPTH, 126)
 GUARDRAIL_ROTATION_ATTEMPTS: Final = 3
 DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER = get_env_int("DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER", 10)
 DEFAULT_FAILURE_THRESHOLD_PERCENT: Final = get_env_float(

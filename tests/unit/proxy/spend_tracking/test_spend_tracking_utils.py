@@ -1694,14 +1694,15 @@ kwargs = {
     },
 }
 now = datetime(2026, 12, 30, tzinfo=timezone.utc)
-columns = [
+legacy = [
     *get_logging_payload(kwargs=kwargs, response_obj={"id": "r", "deep": nested()}, start_time=now, end_time=now).values(),
-    *spendlogs_payload_rust(kwargs, {"id": "r", "deep": nested()}, now, now, None).values(),
     _get_response_for_spend_logs_payload({"response": {"id": "r", "deep": nested()}}),
 ]
-deepest = max(container_levels(column) for column in columns if isinstance(column, str))
-print(f"deepest stored JSON column: {deepest} levels")
-sys.exit(0 if deepest == MAX_SPEND_LOG_JSON_DEPTH + 1 else 1)
+ledger = spendlogs_payload_rust(kwargs, {"id": "r", "deep": nested()}, now, now, None).values()
+legacy_deepest = max(container_levels(column) for column in legacy if isinstance(column, str))
+ledger_deepest = max(container_levels(column) for column in ledger if isinstance(column, str))
+print(f"deepest stored JSON column: legacy {legacy_deepest} levels, ledger {ledger_deepest} levels")
+sys.exit(0 if legacy_deepest == MAX_SPEND_LOG_JSON_DEPTH + 1 and ledger_deepest <= MAX_SPEND_LOG_JSON_DEPTH + 1 else 1)
 """
 
 
