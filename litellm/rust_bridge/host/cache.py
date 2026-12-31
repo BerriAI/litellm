@@ -52,17 +52,14 @@ class _StoredEntry:
 
 
 def _stored_entry(cache: Cache, kwargs: Mapping[str, object]) -> _StoredEntry:
-    """Where this call's write lands: the key and tiers its read used, or, when no-cache skipped the read, the key
-    that read would have looked up, so the next plain call is served what this call stores."""
-    from litellm.caching.caching_handler import LLMCachingHandler, lookup_key, response_cache_tiers
+    """Where this call's write lands: the key its plain read looks up, from this call's own arguments, since the MCP
+    gateway's and advisor's inner turns share the logging object and replace the handler it holds."""
+    from litellm.caching.caching_handler import lookup_key, response_cache_tiers
     from litellm.litellm_core_utils.litellm_logging import Logging
 
     logging_obj: Final = kwargs.get("litellm_logging_obj")
     if not isinstance(logging_obj, Logging):
         return _StoredEntry(cache_key=None, tiers=None)
-    handler: Final = logging_obj.llm_caching_handler
-    if isinstance(handler, LLMCachingHandler):
-        return _StoredEntry(cache_key=handler.preset_cache_key, tiers=handler.dual_cache)
     read_kwargs: Final = {**kwargs, "max_tokens": _UNCLAMPED[logging_obj]} if logging_obj in _UNCLAMPED else kwargs
     return _StoredEntry(cache_key=lookup_key(cache, read_kwargs), tiers=response_cache_tiers(cache))
 
@@ -71,9 +68,7 @@ def _store_whole(cache: Cache, entry: Mapping[str, object], kwargs: Mapping[str,
     from litellm.caching.caching_handler import create_cache_write_task, write_mutable_response
 
     stored: Final = _stored_entry(cache, kwargs)
-    create_cache_write_task(
-        lambda: write_mutable_response(cache, entry, stored.tiers, stored.cache_key, **stored.keyed(kwargs))
-    )
+    create_cache_write_task(lambda: write_mutable_response(cache, entry, stored.tiers, **stored.keyed(kwargs)))
 
 
 def store_response(

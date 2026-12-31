@@ -406,29 +406,20 @@ def response_cache_tiers(cache: Cache | None) -> "DualCache | None":
     return DualCache(redis_cache=cache.cache, in_memory_cache=in_memory_cache_obj)
 
 
-def forget_worker_copy(tiers: "DualCache | None", cache_key: object) -> None:
-    if tiers is None or cache_key is None:
-        return
-    tiers.in_memory_cache.delete_cache(cache_key)
-
-
 async def write_mutable_response(
     cache: Cache,
     entry: object,
     tiers: "DualCache | None",
-    worker_copy_key: object,
     /,
     **write_kwargs: object,  # kwargs-ok: the cache call's own keyword arguments
 ) -> None:
     """Store a response its caller may still edit. A no-cache refresh also puts a copy in this worker's memory, so a
     plain read that overlaps it, or a batched write waiting for its flush, cannot bring the old answer back. A plain
-    write drops this worker's copy instead, so a refresh another instance stores later still reaches reads here."""
+    write goes to Redis alone, so a refresh another instance stores later still reaches reads here."""
     through: Final = tiers if _cache_reads_disabled(write_kwargs) else None
     await cache.async_add_cache(  # pyright: ignore[reportUnknownMemberType]  # Cache.async_add_cache leaves its result untyped
         entry if through is None else copy.deepcopy(entry), dynamic_cache_object=through, **write_kwargs
     )
-    if through is None:
-        forget_worker_copy(tiers, worker_copy_key)
 
 
 def _is_cache_miss(cached_result: object) -> bool:
@@ -1330,7 +1321,11 @@ class LLMCachingHandler:
         return cached_result
 
     def _forget_worker_copy(self) -> None:
-        forget_worker_copy(self.dual_cache, self.preset_cache_key)
+        """Drop this worker's memory copy of a stored response without output, so the next read reaches Redis,
+        where the refill lands."""
+        if self.dual_cache is None or self.preset_cache_key is None:
+            return
+        self.dual_cache.in_memory_cache.delete_cache(self.preset_cache_key)
 
     def _convert_cached_result_to_model_response(
         self,
@@ -1606,7 +1601,6 @@ class LLMCachingHandler:
                         cache,
                         _with_bridged_model_prefix(result, new_kwargs.get("litellm_logging_obj")),
                         self.dual_cache,
-                        self.preset_cache_key,
                         **_CacheCallKwargs(**new_kwargs, **lookup_cache_key),
                     )
                 )
