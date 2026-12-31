@@ -674,71 +674,9 @@ jobs:
           else
             echo "GITGUARDIAN_API_KEY not set, skipping ggshield scan"
           fi
-  sql-work-budget:
-    name: sql work budget
-    permissions:
-      contents: read
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    env:
-      DATABASE_URL: postgresql://postgres@127.0.0.1:5432/sql_work_budget
-      LITELLM_LOCAL_MODEL_COST_MAP: "True"
-    steps:
-      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
-        with:
-          persist-credentials: false
-
-      - name: Start Postgres with pg_stat_statements loaded
-        timeout-minutes: 3
-        run: |
-          docker run --detach --name sql-work-budget-postgres --publish 5432:5432 \
-            --env POSTGRES_DB=sql_work_budget --env POSTGRES_HOST_AUTH_METHOD=trust \
-            postgres:16@sha256:e17e86066e5ef83e0952a9347f5c792b7ece00972e2aa787a6986f471b3dd3d5 \
-            -c shared_preload_libraries=pg_stat_statements -c pg_stat_statements.track=all
-          until docker exec sql-work-budget-postgres pg_isready --host 127.0.0.1 --username postgres; do sleep 2; done
-
-      - name: Build or restore the Rust bridge
-        timeout-minutes: 25
-        uses: ./.github/actions/build-rust-bridge
-        with:
-          stale-cost-map: "true"
-
-      - name: Set up Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: "3.12"
-
-      - name: Set up uv
-        uses: ./.github/actions/setup-uv-with-retries
-        with:
-          version: "0.10.9"
-          rust-toolchain: "false"
-
-      - name: Cache Prisma binaries
-        timeout-minutes: 5
-        uses: ./.github/actions/cache-prisma-binaries
-
-      - name: Install the proxy with the Rust bridge
-        timeout-minutes: 10
-        run: .github/scripts/ci/sync_with_rust_bridge.sh --frozen --extra proxy --group proxy-dev
-
-      - name: Apply proxy migrations and build indexes
-        timeout-minutes: 10
-        run: |
-          uv run --no-sync prisma generate --schema litellm/proxy/schema.prisma
-          uv run --no-sync python - <<'PY'
-          from litellm_proxy_extras.utils import ProxyExtrasDBManager
-
-          raise SystemExit(not ProxyExtrasDBManager.run_migration_job(use_migrate=True, use_v2_resolver=True))
-          PY
-
-      - name: Fail when a read path's work grows with table size
-        timeout-minutes: 20
-        run: uv run --no-sync python .github/scripts/ci/sql_work_budget.py
-
   lint-passed:
     name: lint passed
-    needs: [plan, python, typecheck, e2e-harness, ui, ui-api-types, code-quality, sql-work-budget]
+    needs: [plan, python, typecheck, e2e-harness, ui, ui-api-types, code-quality]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2

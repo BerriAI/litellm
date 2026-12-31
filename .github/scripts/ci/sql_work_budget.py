@@ -56,7 +56,7 @@ OVER_BUDGET: Final[Mapping[str, Allowance]] = MappingProxyType(
     {
         "GET /spend/logs/ui?group_by_session=true": Allowance("LIT-11536", ROW_GROWTH_BUDGET, 28_500),
         "GET /spend/logs/ui as a team member": Allowance("LIT-11536", 320_000, 20_500),
-        "GET /spend/logs/ui?group_by_session=true as a team member": Allowance("LIT-11536", 305_000, 9_500),
+        "GET /spend/logs/ui?group_by_session=true as a team member": Allowance("LIT-11536", 305_000, 9_100),
     }
 )
 
