@@ -1080,7 +1080,9 @@ def test_azure_sends_cache_control_as_prompt_cache_breakpoint_to_a_deployment_th
 
 
 @pytest.mark.parametrize("drop_params", [False, True])
-@pytest.mark.parametrize("model", ["unit-breakpoint-ignorer", "my-azure-alias", "gpt-35-turbo", "gpt-41-mini"])
+@pytest.mark.parametrize(
+    "model", ["unit-breakpoint-ignorer", "my-azure-alias", "gpt-35-turbo", "gpt-41-mini", "gpt-5-10", "gpt-5-50-ptu"]
+)
 def test_azure_keeps_cache_control_as_written_for_a_deployment_not_known_to_read_breakpoints(
     registered_azure_breakpoint_reader: None, model: str, drop_params: bool
 ) -> None:
