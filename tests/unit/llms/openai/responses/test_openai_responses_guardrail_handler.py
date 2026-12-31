@@ -840,21 +840,51 @@ def _row_texts(row: Mapping[str, object]) -> list[str]:
     return [part["text"] for part in content or [] if isinstance(part, dict) and isinstance(part.get("text"), str)]
 
 
+_PLUM_SEARCH: Final = {
+    "type": "web_search_call",
+    "id": "ws_1",
+    "status": "completed",
+    "action": {
+        "type": "search",
+        "query": "plum tree",
+        "queries": ["plum tree", "plum orchard"],
+        "sources": [{"type": "url", "url": "https://plum.example"}],
+    },
+}
+_PLUM_PAGE: Final = {
+    "type": "web_search_call",
+    "id": "ws_2",
+    "status": "completed",
+    "action": {"type": "open_page", "url": "https://plum.example/orchard"},
+}
+_TEXTLESS_SEARCH: Final = {"type": "web_search_call", "id": "ws_3", "status": "completed", "action": {"type": "search", "query": ""}}
+_PLUM_ANSWER: Final = {
+    "type": "message",
+    "role": "assistant",
+    "status": "completed",
+    "content": [{"type": "output_text", "text": "Plums grow here.", "annotations": []}],
+}
+
+
 @pytest.mark.asyncio
-async def test_every_text_a_guardrail_gets_sits_in_its_structured_message_in_order_beside_a_resent_search() -> None:
-    data: Final = _search_request(
-        {
-            "type": "web_search_call",
-            "id": "ws_1",
-            "status": "completed",
-            "action": {
-                "type": "search",
-                "query": "plum tree",
-                "queries": ["plum tree", "plum orchard"],
-                "sources": [{"type": "url", "url": "https://plum.example"}],
-            },
-        }
-    )
+@pytest.mark.parametrize(
+    "history",
+    [
+        [_PLUM_SEARCH],
+        [_PLUM_SEARCH, _PLUM_PAGE, _PLUM_ANSWER],
+        [_PLUM_ANSWER, _PLUM_SEARCH],
+        [_PLUM_SEARCH, _TEXTLESS_SEARCH, _PLUM_PAGE],
+        [_TEXTLESS_SEARCH],
+    ],
+    ids=["one-search", "adjacent-searches-then-answer", "answer-then-search", "textless-between", "textless-alone"],
+)
+async def test_every_text_a_guardrail_gets_sits_in_its_structured_message_in_order_beside_resent_searches(
+    history: list[Mapping[str, object]],
+) -> None:
+    data: Final = {
+        "model": "gpt-6.3-astra",
+        "input": [{"role": "user", "content": "Find plums."}, *copy.deepcopy(history), {"role": "user", "content": "And now?"}],
+    }
     guardrail: Final = StructuredInputsRecordingGuardrail(guardrail_name="recorder")
 
     await OpenAIResponsesHandler().process_input_messages(data, guardrail)
@@ -896,6 +926,40 @@ async def test_a_structured_message_rewrite_masks_a_resent_search_in_place() -> 
         "action": {"type": "search", "query": "[MASKED] tree", "queries": ["[MASKED] tree", "fig tree"]},
     }
 
+
+
+class StructuredCopyEchoGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {**inputs, "structured_messages": copy.deepcopy(inputs.get("structured_messages") or [])}
+
+
+@pytest.mark.asyncio
+async def test_two_resent_searches_with_the_same_text_keep_their_own_items_through_a_structured_echo() -> None:
+    searches: Final = [
+        {"type": "web_search_call", "id": f"ws_{index}", "status": "completed", "action": {"type": "search", "query": "plum tree"}}
+        for index in (1, 2)
+    ]
+    data: Final = {
+        "model": "gpt-6.3-astra",
+        "input": [
+            {"role": "user", "content": "Find plums."},
+            copy.deepcopy(searches[0]),
+            {"role": "user", "content": "Again?"},
+            copy.deepcopy(searches[1]),
+            {"role": "user", "content": "Which is closer?"},
+        ],
+    }
+    original: Final = copy.deepcopy(data)
+
+    await OpenAIResponsesHandler().process_input_messages(data, StructuredCopyEchoGuardrail(guardrail_name="echo"))
+
+    assert data["input"] == original["input"]
 
 class EmptyTextDroppingGuardrail(CustomGuardrail):
     async def apply_guardrail(

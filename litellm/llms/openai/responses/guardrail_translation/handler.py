@@ -1321,30 +1321,70 @@ def _texts_by_tool_row(
     )
 
 
-def _texts_by_search_row(
-    messages: Sequence[Mapping[str, object]],
+def _hosted_search_text(
+    search: Mapping[str, object], rows_of: Callable[[Mapping[str, object]], Sequence[object] | None]
+) -> str | None:
+    rows: Final = rows_of(search) or ()
+    content: Final = stream_item_field(rows[0], "content") if len(rows) == 1 else None
+    return content if isinstance(content, str) else None
+
+
+def _row_parts(row: Mapping[str, object]) -> tuple[object, ...]:
+    content: Final = row.get("content")
+    if isinstance(content, str):
+        return ({"type": "text", "text": content},)
+    return tuple(as_object_list(content) or ())
+
+
+def _with_search_parts_split(
+    row: AllMessageValues, row_index: int, texts_by_part: Mapping[tuple[int, int], tuple[str, ...]]
+) -> AllMessageValues:
+    parts: Final = tuple(
+        chain.from_iterable(
+            tuple({"type": "text", "text": text} for text in texts_by_part[(row_index, part_index)])
+            if (row_index, part_index) in texts_by_part
+            else (part,)
+            for part_index, part in enumerate(_row_parts(row))
+        )
+    )
+    return cast(  # cast-ok: a row whose hosted web search parts are the searches' scanned text values
+        "AllMessageValues", {**row, "content": list(parts)}
+    )
+
+
+def _search_split_rows(
+    messages: Sequence[AllMessageValues],
     input_data: "str | ResponseInputParam",
     rows_of: Callable[[Mapping[str, object]], Sequence[object] | None],
-) -> Mapping[int, tuple[str, ...]]:
+) -> Mapping[int, AllMessageValues]:
     if isinstance(input_data, str):
         return MappingProxyType({})
+    searches: Final = tuple(
+        (hosted, web_search_call_texts(item))
+        for item in input_data
+        if is_sent_web_search_call(item) and (hosted := _hosted_search_text(item, rows_of)) is not None
+    )
+    located_parts: Final = chain.from_iterable(
+        ((row_index, part_index, part) for part_index, part in enumerate(_row_parts(row)))
+        for row_index, row in enumerate(messages)
+    )
 
     def matched(
-        found: tuple[tuple[int, Mapping[str, object]], ...], search: Mapping[str, object]
-    ) -> tuple[tuple[int, Mapping[str, object]], ...]:
-        search_rows: Final = rows_of(search) or ()
-        row: Final = search_rows[0] if len(search_rows) == 1 else None
-        start: Final = found[-1][0] + 1 if found else 0
-        index: Final = next((position for position in range(start, len(messages)) if messages[position] == row), None)
-        return found if index is None else (*found, (index, search))
+        state: tuple[int, tuple[tuple[int, int, tuple[str, ...]], ...]], located: tuple[int, int, object]
+    ) -> tuple[int, tuple[tuple[int, int, tuple[str, ...]], ...]]:
+        position, found = state
+        row_index, part_index, part = located
+        if position < len(searches) and stream_item_field(part, "text") == searches[position][0]:
+            return position + 1, (*found, (row_index, part_index, searches[position][1]))
+        return state
 
-    searches: Final = tuple(item for item in input_data if is_sent_web_search_call(item))
-    return MappingProxyType({index: web_search_call_texts(search) for index, search in reduce(matched, searches, ())})
-
-
-def _search_row_as_text_parts(message: AllMessageValues, texts: tuple[str, ...]) -> AllMessageValues:
-    return cast(  # cast-ok: a hosted web search row whose content is the search's scanned text values
-        "AllMessageValues", {**message, "content": [{"type": "text", "text": text} for text in texts]}
+    _, found = reduce(matched, located_parts, (0, ()))
+    texts_by_part: Final = MappingProxyType({(row_index, part_index): texts for row_index, part_index, texts in found})
+    return MappingProxyType(
+        {
+            row_index: _with_search_parts_split(messages[row_index], row_index, texts_by_part)
+            for row_index in dict.fromkeys(row_index for row_index, _, _ in found)
+        }
     )
 
 
@@ -1361,10 +1401,13 @@ def _split_into_text_parts(message: AllMessageValues, texts: tuple[str, ...]) ->
 
 
 def _with_split_rows_restored(
-    rows: Sequence[AllMessageValues], split_rows: Sequence[tuple[AllMessageValues, AllMessageValues]]
+    rows: Sequence[AllMessageValues], scoped_rows: Sequence[tuple[AllMessageValues, AllMessageValues]]
 ) -> Sequence[AllMessageValues]:
     if not isinstance(rows, list):
         return rows
+    if len(rows) == len(scoped_rows):
+        return [original if row == split else row for row, (split, original) in zip(rows, scoped_rows, strict=True)]
+    split_rows: Final = tuple((split, original) for split, original in scoped_rows if split is not original)
     return [next((original for split, original in split_rows if row == split), row) for row in rows]
 
 
@@ -1776,8 +1819,8 @@ class OpenAIResponsesHandler(BaseTranslation):
         structured_messages: Final = self.get_structured_messages({**data, "input": chat_input})
         all_messages: Final = structured_messages or []
         texts_by_tool_row: Final = _texts_by_tool_row(all_messages, chat_input)
-        texts_by_search_row: Final[Mapping[int, tuple[str, ...]]] = (
-            _texts_by_search_row(
+        search_split_rows: Final[Mapping[int, AllMessageValues]] = (
+            _search_split_rows(
                 all_messages, chat_input, lambda search: self.get_structured_messages({"input": [search]})
             )
             if tool_calls_in_guardrail_scope(guardrail_to_apply)
@@ -1789,12 +1832,12 @@ class OpenAIResponsesHandler(BaseTranslation):
                 all_messages, scan_only_tool_results=scan_only, skip_system=skip_system, skip_tool=skip_tool
             )
             if not _is_textless_tool_row(all_messages[index], texts_by_tool_row.get(index))
-            and texts_by_search_row.get(index) != ()
+            and (index not in search_split_rows or _row_parts(search_split_rows[index]))
         )
         split_rows: Final = tuple(
             (
-                _search_row_as_text_parts(all_messages[index], texts_by_search_row[index])
-                if index in texts_by_search_row
+                search_split_rows[index]
+                if index in search_split_rows
                 else _split_into_text_parts(all_messages[index], texts_by_tool_row.get(index, ())),
                 all_messages[index],
             )
@@ -1859,7 +1902,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             structured_messages or (),
             scoped_indices,
             scoped_structured_messages,
-            tuple((split, original) for split, original in split_rows if split is not original),
+            split_rows,
             guardrail_to_apply,
             guardrailed_inputs,
         )
