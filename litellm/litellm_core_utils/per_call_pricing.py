@@ -14,6 +14,7 @@ from litellm.types.utils import CustomPricingLiteLLMParams, LlmProviders, LlmPro
 
 _MODEL_INFO: Final = TypeAdapter(ModelInfo)
 _RATE: Final = TypeAdapter(float)
+_MARKED_FIELDS: Final = TypeAdapter(tuple[str, ...])
 _REQUEST_SET_PRICES: Final = "_request_set_prices"
 # Custom pricing fields that adjust or describe a price without being one: sent alone they price nothing.
 _NOT_A_RATE: Final = frozenset(
@@ -33,11 +34,11 @@ _RATE_FIELDS: Final = tuple(field for field in CustomPricingLiteLLMParams.model_
 def model_info_with_request_prices(
     model_info: Mapping[str, object], request: Mapping[str, object]
 ) -> Mapping[str, object]:
-    """Remember that the caller set rates before the Router merges deployment defaults into the same kwargs. Only the
+    """Remember which rates the caller set before the Router merges deployment defaults into the same kwargs. Only the
     request decides the mark, so one stored in the deployment's own ``model_info`` never counts."""
-    sets_prices: Final = any(is_billable_price(request.get(field)) for field in _RATE_FIELDS)
+    sent: Final = tuple(field for field in _RATE_FIELDS if is_billable_price(request.get(field)))
     deployment_model_info: Final = _without_mark(model_info)
-    return {**deployment_model_info, _REQUEST_SET_PRICES: True} if sets_prices else deployment_model_info
+    return {**deployment_model_info, _REQUEST_SET_PRICES: sent} if sent else deployment_model_info
 
 
 def is_billable_price(price: object) -> bool:
@@ -86,18 +87,34 @@ def request_set_prices(kwargs: Mapping[str, object]) -> bool:
     model_info: Final = as_str_mapping(kwargs.get("model_info"))
     return (
         model_info is not None
-        and model_info.get(_REQUEST_SET_PRICES) is True
+        and len(_marked_fields(model_info)) > 0
         and _router_deployment_model_info(kwargs) is not None
     )
 
 
 def without_request_prices(kwargs: Mapping[str, object], fields: frozenset[str]) -> Mapping[str, object]:
-    """The call's kwargs less request prices it cannot use. The Router's mark goes with them once no rate the request
-    sent is left, so a dropped price never decides how the call bills."""
-    kept: Final = {key: value for key, value in kwargs.items() if key not in fields}
-    if any(is_billable_price(price) for field, price in request_price_fields(kept).items() if field in _RATE_FIELDS):
-        return kept
-    return {key: unmarked_model_info(value) if key == "model_info" else value for key, value in kept.items()}
+    """The call's kwargs less request prices it cannot use. The Router's mark loses them too and goes once no rate the
+    request sent is left, so a dropped price never decides how the call bills."""
+    return {
+        key: _model_info_without_marked(value, fields) if key == "model_info" else value
+        for key, value in kwargs.items()
+        if key not in fields
+    }
+
+
+def _model_info_without_marked(model_info: object, fields: frozenset[str]) -> object:
+    info: Final = as_str_mapping(model_info)
+    if info is None or _REQUEST_SET_PRICES not in info:
+        return model_info
+    left: Final = tuple(sorted(_marked_fields(info) - fields))
+    return {**_without_mark(info), _REQUEST_SET_PRICES: left} if left else _without_mark(info)
+
+
+def _marked_fields(model_info: Mapping[str, object]) -> frozenset[str]:
+    try:
+        return frozenset(_MARKED_FIELDS.validate_python(model_info.get(_REQUEST_SET_PRICES)))
+    except ValidationError:
+        return frozenset()
 
 
 def without_request_price_mark(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
