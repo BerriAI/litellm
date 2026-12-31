@@ -2320,7 +2320,11 @@ class AnthropicMessagesHandler(BaseTranslation):
                 batched_mcp_texts: Final = tuple(text for text, scan in zip(mcp_texts, text_scans) if scan == "batched")
                 streamed_thinking: Final[Mapping[int, str]] = (
                     self._streamed_thinking(responses_so_far)
-                    if deliver_ended_stream_rewrites and guardrail_to_apply.scans_output_reasoning(request_data or {})
+                    if (
+                        guardrail_to_apply.scans_output_reasoning(request_data or {})
+                        if deliver_ended_stream_rewrites
+                        else guardrail_to_apply.scans_output_reasoning_in_block_only_streams(request_data or {})
+                    )
                     else MappingProxyType({})
                 )
                 thinking_texts: Final = tuple(dict.fromkeys(streamed_thinking.values()))
