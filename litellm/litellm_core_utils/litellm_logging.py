@@ -4495,8 +4495,8 @@ class Logging(LiteLLMLoggingBaseClass):
         usage: Final = self._discarded_usage(
             discarded.response if discarded.bridged is None or discarded.cache_hit else discarded.bridged
         )
-        if usage is None:
-            return _DiscardedRound(Usage(), discarded.upstream_charge, 0.0) if discarded.upstream_charge else None
+        if usage is None and not discarded.upstream_charge:
+            return None
         self._route_priced_cost = discarded.route_cost
         self.bridged_model_response = discarded.bridged
         if discarded.httpx_response is not None:
@@ -4504,23 +4504,18 @@ class Logging(LiteLLMLoggingBaseClass):
         with self.pricing_left_unrecorded():
             self.cost_breakdown = discarded.breakdown
             self._pricing_refused_tool_loop = in_tool_loop
-            price: Final = self._discarded_price(discarded, discarded.provider_ms if in_tool_loop else None)
+            price: Final = self._discarded_price(
+                discarded._replace(
+                    response=_with_stated_cost(discarded.response, discarded.upstream_charge, usage is not None)
+                ),
+                discarded.provider_ms if in_tool_loop else None,
+            )
         self._pricing_refused_tool_loop = False
         cost: Final = price.cost or 0.0
         breakdown: Final = price.cost_breakdown
         priced_by_breakdown: Final = breakdown is not None and math.isclose(breakdown.get("total_cost", 0.0), cost)
         fee: Final = min(_fixed_margin(breakdown), cost) if priced_by_breakdown else 0.0
-        full_price: Final = (
-            breakdown.get("original_cost", 0.0) if breakdown is not None and priced_by_breakdown else 0.0
-        )
-        base_model: Final = get_base_model_from_metadata(model_call_details=self.model_call_details) or ""
-        listed_as: Final = f"{self._model_call_details_view.get('custom_llm_provider')}/{self.model}"
-        has_own_price: Final = (
-            max(cost - fee, full_price) > 0
-            or any(map(_lists_a_price, (self.get_router_model_id(), listed_as)))
-            or any(map(_is_listed_as_free, (base_model, base_model.partition("/")[2])))
-        )
-        return _DiscardedRound(usage, cost if has_own_price else cost + (discarded.upstream_charge or 0.0), fee)
+        return _DiscardedRound(usage or Usage(), cost, fee)
 
     def _discarded_rounds(self, replies: tuple[_ServedReply, ...]) -> tuple[ServedRound, ...]:
         """The fixed margin is a per-request fee, so a tool loop pays it once however many replies it took."""
@@ -9485,18 +9480,13 @@ def _get_custom_logger_settings_from_proxy_server(callback_name: str) -> dict:
     return {}
 
 
-def _listed_prices(model: str | None) -> tuple[object, ...]:
-    row: Final = as_str_mapping(model_cost_table.published().get(model)) if model is not None else None
-    return () if row is None else tuple(row[key] for key in _CUSTOM_PRICING_KEYS if row.get(key) is not None)
-
-
-def _lists_a_price(model: str | None) -> bool:
-    return bool(_listed_prices(model))
-
-
-def _is_listed_as_free(model: str) -> bool:
-    prices: Final = _listed_prices(model)
-    return bool(prices) and not any(prices)
+def _with_stated_cost(response: object, stated_cost: float | None, has_usage: bool) -> object:
+    """The reply with its provider's total where the cost calculator reads one, so it is adjusted like any other."""
+    reply: Final = as_str_mapping(response)
+    if reply is None or not stated_cost:
+        return response
+    usage: Final = as_str_mapping(reply.get("usage")) if has_usage else None
+    return {**reply, "usage": {**(usage or {}), "cost": stated_cost}}
 
 
 def use_custom_pricing_for_model(litellm_params: object) -> bool:

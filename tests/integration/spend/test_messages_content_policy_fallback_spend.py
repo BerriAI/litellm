@@ -390,7 +390,7 @@ def test_a_rescued_refusal_with_a_stated_cost_pays_the_providers_fixed_margin_on
             lambda values: len(values) >= 1,
             seconds=70,
         )
-        stated_costs: Final = 0.03 * (tool_rounds + 1)
+        stated_costs: Final = _STATED_COST * (1 - _DISCOUNT) * (1 + _PERCENTAGE_MARGIN) * (tool_rounds + 1)
         assert float(str(rows[0]["spend"])) == pytest.approx(stated_costs + _FIXED_MARGIN)
 
 
@@ -660,7 +660,7 @@ def _edenai_refuses_or_answers(request: Request) -> Reply:
 @pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
 @pytest.mark.parametrize("tool_rounds", (0, 1))
 @pytest.mark.parametrize("refusals", (1, 2))
-def test_an_edenai_refusal_on_a_deployment_with_its_own_price_pays_that_price_with_its_margin_and_discount(
+def test_an_edenai_refusal_on_a_deployment_with_its_own_price_pays_the_stated_cost_with_margin_and_discount(
     configured_gateway: Gateway, refusals: int, tool_rounds: int
 ) -> None:
     with wire_server(_edenai_refuses_or_answers) as wire, mcp_peer() as peer, configured_gateway.scenario() as scenario:
@@ -686,9 +686,9 @@ def test_an_edenai_refusal_on_a_deployment_with_its_own_price_pays_that_price_wi
         assert "Waves fold light." in rescued.text
         assert str(peer.drain()).count("tools/call") == tool_rounds * refusals
 
-        adjusted_reply: Final = _REFUSED_REPLY * (1 - _DISCOUNT) * (1 + _PERCENTAGE_MARGIN)
+        adjusted_cost: Final = _STATED_COST * (1 - _DISCOUNT) * (1 + _PERCENTAGE_MARGIN)
         spend: Final = float(str(_rows_of(configured_gateway, rescuer, 1)[0]["spend"]))
-        assert spend == pytest.approx(refusals * ((tool_rounds + 1) * adjusted_reply + _FIXED_MARGIN) + _STATED_COST)
+        assert spend == pytest.approx(refusals * ((tool_rounds + 1) * adjusted_cost + _FIXED_MARGIN) + _STATED_COST)
 
 
 def _served_before_the_limit(gateway: Gateway, group: str, body: Mapping[str, JsonValue]) -> int:

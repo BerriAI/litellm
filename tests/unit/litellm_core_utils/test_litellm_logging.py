@@ -11767,7 +11767,7 @@ def _messages_call_after_a_discarded_reply(
     content_policy_fallback: bool,
     reported_cost: float | None = None,
     leftover_cost: float | None = None,
-    has_usage: bool = True,
+    usage: Mapping[str, object] | None = MappingProxyType({"input_tokens": 9, "output_tokens": 0}),
 ) -> LitellmLogging:
     from litellm.utils import _schedule_async_success_logging
 
@@ -11783,9 +11783,8 @@ def _messages_call_after_a_discarded_reply(
         logging_obj.record_upstream_charge(reported_cost)
     if leftover_cost is not None:
         logging_obj.model_call_details["response_cost"] = leftover_cost
-    refused: Final = ModelResponse(model="claude-haiku-5-5", usage=Usage(prompt_tokens=9, total_tokens=9))
-    if not has_usage:
-        del refused.usage
+    reply: Final = {**_upstream_messages_reply(dict(usage or {})), "model": "claude-haiku-5-5"}
+    refused: Final = {key: value for key, value in reply.items() if usage is not None or key != "usage"}
     _schedule_async_success_logging(logging_obj, refused, now, now, False)
     logging_obj.carry_failed_attempt_usage(content_policy_fallback=content_policy_fallback)
     return logging_obj
@@ -11842,12 +11841,32 @@ def test_an_answer_without_a_cost_of_its_own_is_priced_from_its_own_tokens_after
     assert payload["response_cost"] == pytest.approx(0.5 + own_cost)
 
 
-def test_the_cost_a_discarded_reply_reported_is_owed_even_when_it_reported_no_usage() -> None:
+@pytest.mark.parametrize("usage", [None, {"input_tokens": 30, "output_tokens": 1, "cache_read_input_tokens": "7"}])
+def test_the_cost_a_discarded_reply_reported_is_owed_with_its_margin_when_its_usage_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch, usage: dict[str, object] | None
+) -> None:
+    monkeypatch.setattr(litellm, "cost_margin_config", {"edenai": {"percentage": 0.1}})
     logging_obj: Final = _messages_call_after_a_discarded_reply(
-        route_cost=None, reported_cost=0.5, has_usage=False, content_policy_fallback=True
+        route_cost=None, reported_cost=0.5, usage=usage, content_policy_fallback=True
     )
 
-    assert [(usage.total_tokens, cost) for usage, cost in logging_obj.failed_attempts_owed_on_success] == [(0, 0.5)]
+    owed: Final = [(usage.total_tokens, cost) for usage, cost in logging_obj.failed_attempts_owed_on_success]
+    assert owed == [(0, pytest.approx(0.55))]
+
+
+@pytest.mark.parametrize("margin,discount,spend", [(0.0, 0.0, 0.03), (0.1, 0.0, 0.0315), (0.0, 0.2, 0.027)])
+def test_a_refusal_and_an_answer_with_stated_costs_adjust_only_the_refusal(
+    monkeypatch: pytest.MonkeyPatch, margin: float, discount: float, spend: float
+) -> None:
+    monkeypatch.setattr(litellm, "cost_margin_config", {"edenai": {"percentage": margin}})
+    monkeypatch.setattr(litellm, "cost_discount_config", {"edenai": discount})
+    logging_obj: Final = _messages_call_after_a_discarded_reply(
+        route_cost=None, reported_cost=0.015, content_policy_fallback=True
+    )
+    logging_obj.record_upstream_charge(0.015)
+    logging_obj._success_handler_helper_fn(result=_upstream_messages_reply({"input_tokens": 12, "output_tokens": 7}))
+
+    assert logging_obj.model_call_details["standard_logging_object"]["response_cost"] == pytest.approx(spend)
 
 
 def test_a_reported_cost_of_zero_prices_a_discarded_reply_like_a_direct_one() -> None:
@@ -12019,9 +12038,11 @@ def test_a_tool_loop_ending_in_a_refusal_anthropic_does_not_bill_raises_no_zero_
     assert not logging_obj.zero_cost_warned
 
 
-@pytest.mark.parametrize("margin,fee", [({"fixed_amount": 0.5}, 0.5), ({"percentage": 0.1}, 0.0), ({}, 0.0)])
+@pytest.mark.parametrize(
+    "margin,factor,fee", [({"fixed_amount": 0.5}, 1.0, 0.5), ({"percentage": 0.1}, 1.1, 0.0), ({}, 1.0, 0.0)]
+)
 def test_a_refused_tool_loop_with_stated_costs_pays_the_fixed_margin_once(
-    monkeypatch: pytest.MonkeyPatch, margin: dict[str, float], fee: float
+    monkeypatch: pytest.MonkeyPatch, margin: dict[str, float], factor: float, fee: float
 ) -> None:
     from litellm.utils import _schedule_async_success_logging
 
@@ -12040,7 +12061,9 @@ def test_a_refused_tool_loop_with_stated_costs_pays_the_fixed_margin_once(
         logging_obj.record_tool_loop_reply(reply)
     logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
 
-    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx([0.02 + fee, 0.04, 0.03])
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx(
+        [0.02 * factor + fee, 0.04 * factor, 0.03 * factor]
+    )
 
 
 def test_a_refused_tool_loop_prices_each_reply_a_provider_without_a_stated_cost_sent() -> None:
@@ -12208,12 +12231,14 @@ def test_a_refused_tool_loop_priced_per_second_pays_for_the_model_time_and_not_f
         ({}, {"edenai": 1.0}, 0.0, 0.0),
     ],
 )
-def test_a_discarded_reply_on_a_deployment_with_its_own_price_pays_that_price_and_not_the_stated_cost(
+@pytest.mark.parametrize("own_price_wins", [False, True])
+def test_a_discarded_reply_pays_the_stated_cost_unless_the_deployments_own_price_is_set_to_win(
     monkeypatch: pytest.MonkeyPatch,
     margin: dict[str, float],
     discount: dict[str, float],
     factor: float,
     fee: float,
+    own_price_wins: bool,
     own_price: float,
     tool_rounds: int,
 ) -> None:
@@ -12221,6 +12246,7 @@ def test_a_discarded_reply_on_a_deployment_with_its_own_price_pays_that_price_an
 
     monkeypatch.setattr(litellm, "cost_margin_config", {"edenai": margin} if margin else {})
     monkeypatch.setattr(litellm, "cost_discount_config", discount)
+    monkeypatch.setattr(litellm, "custom_pricing_overrides_provider_returned_cost", own_price_wins)
     rates: Final = {"input_cost_per_token": own_price, "output_cost_per_token": 2 * own_price}
     monkeypatch.setitem(litellm.model_cost, "priced-deployment", {**rates, "litellm_provider": "edenai"})
     now: Final = datetime.datetime.now()
@@ -12241,32 +12267,28 @@ def test_a_discarded_reply_on_a_deployment_with_its_own_price_pays_that_price_an
     logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
 
     assert sum(cost for _, cost in logging_obj.failed_attempts_owed_on_success) == pytest.approx(
-        15 * own_price * factor * (tool_rounds + 1) + fee
+        (15 * own_price if own_price_wins else 0.03) * factor * (tool_rounds + 1) + fee
     )
 
 
 @pytest.mark.parametrize(
-    "base_model,price,discount,request_prices,owed",
+    "base_model,price,discount,request_prices",
     [
-        ("listed-model", 0.0, 0.0, {}, 0.0),
-        ("listed-model", 0.001, 1.0, {}, 0.0),
-        ("listed-model", 0.001, 0.2, {}, 0.0104),
-        ("anthropic/claude-haiku-5-5", 0.001, 1.0, {}, 0.0),
-        ("anthropic/listed-model", 0.0, 0.0, {}, 0.0),
-        ("vertex_ai/claude-opus-5-6-20261201", 0.001, 0.0, {}, 0.03),
-        ("jamba-1.5-large", 0.001, 0.0, {}, 0.03),
-        ("unlisted-model", 0.001, 0.0, {}, 0.03),
-        (None, 0.001, 0.0, {}, 0.03),
-        (None, 0.001, 0.0, {"input_cost_per_token": 0.0005, "output_cost_per_token": 0.0007}, 0.03),
+        ("listed-model", 0.0, 0.0, {}),
+        ("listed-model", 0.001, 1.0, {}),
+        ("listed-model", 0.001, 0.2, {}),
+        ("anthropic/listed-model", 0.0, 0.0, {}),
+        ("unlisted-model", 0.001, 0.0, {}),
+        (None, 0.001, 0.0, {}),
+        (None, 0.001, 0.0, {"input_cost_per_token": 0.0005, "output_cost_per_token": 0.0007}),
     ],
 )
-def test_a_discarded_reply_pays_the_stated_cost_only_when_its_own_deployment_lists_no_price(
+def test_a_discarded_reply_pays_the_stated_cost_whatever_its_base_model_lists(
     monkeypatch: pytest.MonkeyPatch,
     base_model: str | None,
     price: float,
     discount: float,
     request_prices: dict[str, float],
-    owed: float,
 ) -> None:
     from litellm.utils import _schedule_async_success_logging
 
@@ -12301,30 +12323,9 @@ def test_a_discarded_reply_pays_the_stated_cost_only_when_its_own_deployment_lis
         _schedule_async_success_logging(logging_obj, refused, now, now, False)
         logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
 
-    earlier_owed: Final = 13 * 0.5 * (1 - discount)
-    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx([earlier_owed, owed])
-
-
-@pytest.mark.parametrize("listed_price,discount", [(0.0, 0.0), (0.001, 1.0)])
-def test_a_discarded_reply_of_a_listed_model_that_costs_nothing_does_not_pay_the_stated_cost(
-    monkeypatch: pytest.MonkeyPatch, listed_price: float, discount: float
-) -> None:
-    from litellm.utils import _schedule_async_success_logging
-
-    now: Final = datetime.datetime.now()
-    refused: Final = _upstream_messages_reply({"input_tokens": 11, "output_tokens": 2})
-    logging_obj: Final = _logging_obj_answered_by(refused, False, "edenai")
-    rates: Final = {"input_cost_per_token": listed_price, "output_cost_per_token": listed_price}
-    listed: Final = {**rates, "litellm_provider": "edenai", "mode": "chat"}
-    monkeypatch.setitem(litellm.model_cost, f"edenai/{logging_obj.model}", listed)
-    monkeypatch.setattr(litellm, "cost_discount_config", {"edenai": discount})
-    logging_obj.stream = False
-    logging_obj.defer_async_logging = True
-    logging_obj.record_upstream_charge(0.03)
-    _schedule_async_success_logging(logging_obj, refused, now, now, False)
-    logging_obj.carry_failed_attempt_usage(content_policy_fallback=True)
-
-    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == [0.0]
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == pytest.approx(
+        [0.03 * (1 - discount)] * 2
+    )
 
 
 @pytest.mark.parametrize("failed_after_a_tool_round", [False, True])
