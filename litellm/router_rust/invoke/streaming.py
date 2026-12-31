@@ -821,13 +821,19 @@ def _restarting_the_deadline_after(step: Callable[[], _StepT], due: FirstOutputD
         due.restart()
 
 
+# A signal that arrives just before a blocking wait does not wake it, so its handler only runs once the wait times out
+_LONGEST_WAIT_DEAF_TO_CTRL_C: Final = 1.0
+
+
 def _next_wake_before(
     wakes: "queue.SimpleQueue[Callable[[], None] | None]", due: FirstOutputDue
 ) -> Callable[[], None] | None:
-    try:
-        return wakes.get(timeout=min(threading.TIMEOUT_MAX, max(0.0, due.at - time.monotonic())))
-    except queue.Empty:
-        return None
+    while True:
+        try:
+            return wakes.get(timeout=min(_LONGEST_WAIT_DEAF_TO_CTRL_C, max(0.0, due.at - time.monotonic())))
+        except queue.Empty:
+            if time.monotonic() >= due.at:
+                return None
 
 
 def _call_before(
@@ -874,18 +880,16 @@ def _call_before(
         finally:
             wakes.put(None)
 
-    threading.Thread(target=contextvars.copy_context().run, args=(read,), daemon=True).start()
     try:
+        threading.Thread(target=contextvars.copy_context().run, args=(read,), daemon=True).start()
         for wake in iter(functools.partial(_next_wake_before, wakes, due), None):
             wake()
+        if answer.cancel() or (answer.exception() is not None and time.monotonic() >= due.at):
+            raise _FirstOutputReadAbandoned
     except BaseException:
         abandoned.set_result(None)
         due.cut()
         raise
-    if answer.cancel() or (answer.exception() is not None and time.monotonic() >= due.at):
-        abandoned.set_result(None)
-        due.cut()
-        raise _FirstOutputReadAbandoned
     return answer.result()
 
 

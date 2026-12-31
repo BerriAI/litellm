@@ -686,6 +686,33 @@ def bedrock_batch_record_takes_native_output(
     )
 
 
+_SYSTEM_PROFILE_GEOS_BY_REGION_PREFIX: Final = MappingProxyType({"us": "us", "eu": "eu", "ca": "ca", "ap": "apac"})
+
+
+def _region_turns_native_output_off(region: str, model: str) -> bool:
+    in_region: Final = f"{region}/{model}"
+    legacy: Final = _bedrock_map_flag(in_region, "supports_bedrock_native_structured_output_by_default")
+    current: Final = (
+        legacy
+        if legacy is not None
+        else _bedrock_map_flag(in_region, "bedrock_supports_native_structured_output_by_default_v2")
+    )
+    return current is False
+
+
+def bedrock_batch_structured_output_model(profile_arn: str, model_behind_profile: str) -> str:
+    arn_fields: Final = strip_bedrock_routing_prefix(profile_arn).split(":")
+    region: Final = arn_fields[3] if len(arn_fields) > 3 else ""
+    model: Final = strip_bedrock_routing_prefix(model_behind_profile)
+    geo: Final = (
+        "us-gov" if region.startswith("us-gov-") else _SYSTEM_PROFILE_GEOS_BY_REGION_PREFIX.get(region.split("-")[0])
+    )
+    system_profile: Final = f"{geo}.{model}" if geo is not None else None
+    if system_profile is None or _region_turns_native_output_off(region, model):
+        return model
+    return system_profile if _model_cost_row_as_read(system_profile) is not None else model
+
+
 def bedrock_cleaned_output_schema(
     model: str, schema: Mapping[str, object], custom_llm_provider: str = "bedrock"
 ) -> Mapping[str, object] | None:

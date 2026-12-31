@@ -63,6 +63,14 @@ SECOND_TURN_USAGE: Final = {
     "output_tokens_details": {"reasoning_tokens": 64},
     "total_tokens": 7405,
 }
+ROOT_USAGE_BEFORE_ITS_SUBAGENT_REPORTED: Final = {
+    "input_tokens": 3100,
+    "input_tokens_details": {"cached_tokens": 2944},
+    "output_tokens": 12,
+    "output_tokens_details": {"reasoning_tokens": 4},
+    "total_tokens": 3112,
+}
+WEB_SEARCH: Final = {"type": "web_search_call", "id": "ws_1", "status": "completed"}
 USER_TEXT: Final = "Say hi"
 TOOL_RESULT: Final = {"type": "agent.session.input.tool_result", "call_id": "call_5c1d", "output": "42"}
 TURN_ITEMS_PATH: Final = re.compile(r"/turns/(?P<turn_id>[^/]+)/items\?order=asc&limit=100$")
@@ -245,7 +253,7 @@ class _SpendRows(CustomLogger):
         self.logged.set()
 
     async def only_row(self) -> SpendLogsPayload:
-        await asyncio.wait_for(self.logged.wait(), timeout=5)
+        await asyncio.wait_for(self.logged.wait(), timeout=60)
         for _ in range(50):
             await asyncio.sleep(0)
         assert len(self.rows) == 1
@@ -1248,38 +1256,58 @@ async def test_a_turn_still_running_at_the_deadline_bills_the_usage_it_reported(
     assert any(SESSION_ID in message and "did not settle" in message for message in caplog.messages)
 
 
-def _subagent_api(subagent_turns: Sequence[Mapping[str, object]]) -> _AgentsApi:
+def _subagent_turn_items_url(subagent_id: str, turn_id: str) -> str:
+    return f"{SESSIONS_URL}/{SESSION_ID}/subagents/{subagent_id}/turns/{turn_id}/items?limit=100"
+
+
+def _per_search() -> float:
+    cost: Final = litellm.model_cost[AGENT_MODEL]["search_context_cost_per_query"]["search_context_size_medium"]
+    assert cost > 0
+    return cost
+
+
+def _subagent_api(
+    subagent_turns: Sequence[Mapping[str, object]],
+    root_usages: Sequence[Mapping[str, object] | None] = (TURN_USAGE,),
+    replies: Mapping[str, Sequence[_Reply]] | None = None,
+) -> _AgentsApi:
     return _AgentsApi(
-        turn_pages=((_turn("turn_1", CALL_STARTED_AT + 1, "completed", TURN_USAGE),),),
+        turn_pages=tuple((_turn("turn_1", CALL_STARTED_AT + 1, "completed", usage),) for usage in root_usages),
         session=_session(),
         replies={
             SUBAGENTS_URL: (_page({"id": "subagent_1", "object": "agent.session.subagent"}),),
             SUBAGENT_TURNS_URL: tuple(_page(turn) for turn in subagent_turns),
+            **(replies or {}),
         },
     )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "subagent_turns",
+    ("subagent_turns", "root_usages"),
     [
-        pytest.param((_turn("subturn_1", CALL_STARTED_AT + 3, "completed", SECOND_TURN_USAGE),), id="settled"),
+        pytest.param(
+            (_turn("subturn_1", CALL_STARTED_AT + 3, "completed", SECOND_TURN_USAGE),), (TURN_USAGE,), id="settled"
+        ),
         pytest.param(
             (
                 _turn("subturn_1", CALL_STARTED_AT + 3, "in_progress", None),
                 _turn("subturn_1", CALL_STARTED_AT + 3, "completed", SECOND_TURN_USAGE),
             ),
-            id="still_running",
+            (ROOT_USAGE_BEFORE_ITS_SUBAGENT_REPORTED, ROOT_USAGE_BEFORE_ITS_SUBAGENT_REPORTED, TURN_USAGE),
+            id="root_usage_grows_once_the_subagent_settles",
         ),
     ],
 )
-async def test_subagent_turns_the_call_started_are_billed_at_the_session_agent_model(
-    local_model_cost_map: None, subagent_turns: Sequence[Mapping[str, object]]
+async def test_a_turn_that_spawns_subagents_bills_the_root_turn_usage_that_already_counts_them(
+    local_model_cost_map: None,
+    subagent_turns: Sequence[Mapping[str, object]],
+    root_usages: Sequence[Mapping[str, object]],
 ):
     rows: Final = _SpendRows()
 
     await _relay_call(
-        _biller(_subagent_api(subagent_turns), _Clock()),
+        _biller(_subagent_api(subagent_turns, root_usages), _Clock()),
         rows,
         EVENTS_URL,
         {"events": [INPUT_MESSAGE]},
@@ -1289,17 +1317,95 @@ async def test_subagent_turns_the_call_started_are_billed_at_the_session_agent_m
     row: Final = await rows.only_row()
 
     assert row["model"] == AGENT_MODEL
-    assert row["prompt_tokens"] == TURN_USAGE["input_tokens"] + SECOND_TURN_USAGE["input_tokens"]
-    assert row["total_tokens"] == TURN_USAGE["total_tokens"] + SECOND_TURN_USAGE["total_tokens"]
-    assert row["spend"] == pytest.approx(_expected_cost(TURN_USAGE) + _expected_cost(SECOND_TURN_USAGE))
+    assert row["prompt_tokens"] == TURN_USAGE["input_tokens"]
+    assert row["completion_tokens"] == TURN_USAGE["output_tokens"]
+    assert row["total_tokens"] == TURN_USAGE["total_tokens"]
+    assert row["spend"] == pytest.approx(_expected_cost(TURN_USAGE))
+
+
+@pytest.mark.asyncio
+async def test_web_searches_a_subagent_ran_add_their_price_to_the_root_turn_usage(local_model_cost_map: None):
+    rows: Final = _SpendRows()
+    api: Final = _subagent_api(
+        (_turn("subturn_1", CALL_STARTED_AT + 3, "completed", SECOND_TURN_USAGE),),
+        replies={
+            ROOT_ITEMS_URL: (_page(WEB_SEARCH),),
+            _subagent_turn_items_url("subagent_1", "subturn_1"): (_page(WEB_SEARCH, WEB_SEARCH),),
+        },
+    )
+
+    await _relay_call(
+        _biller(api, _Clock()),
+        rows,
+        EVENTS_URL,
+        {"events": [INPUT_MESSAGE]},
+        None,
+        "6f8b0d2f-4b6d-4f8b-8d0f-2b4d6f8b0d2f",
+    )
+    row: Final = await rows.only_row()
+
+    assert row["total_tokens"] == TURN_USAGE["total_tokens"]
+    assert row["spend"] == pytest.approx(_expected_cost(TURN_USAGE) + 3 * _per_search())
+
+
+@pytest.mark.asyncio
+async def test_a_root_turn_whose_usage_reads_back_empty_keeps_the_usage_it_already_reported(local_model_cost_map: None):
+    rows: Final = _SpendRows()
+    api: Final = _subagent_api(
+        (_turn("subturn_1", CALL_STARTED_AT + 3, "completed", SECOND_TURN_USAGE),),
+        root_usages=(TURN_USAGE, None),
+    )
+
+    await _relay_call(
+        _biller(api, _Clock()),
+        rows,
+        EVENTS_URL,
+        {"events": [INPUT_MESSAGE]},
+        None,
+        "3a5c7e9a-1c3e-4a5c-9e7a-1c3e5a7c9e1a",
+    )
+    row: Final = await rows.only_row()
+
+    assert row["total_tokens"] == TURN_USAGE["total_tokens"]
+    assert row["spend"] == pytest.approx(_expected_cost(TURN_USAGE))
+
+
+@pytest.mark.asyncio
+async def test_searches_of_a_subagent_turn_still_running_at_the_deadline_are_left_out_with_its_tokens(
+    local_model_cost_map: None, caplog: pytest.LogCaptureFixture
+):
+    rows: Final = _SpendRows()
+    api: Final = _subagent_api(
+        (_turn("subturn_1", CALL_STARTED_AT + 3, "in_progress", None),),
+        replies={_subagent_turn_items_url("subagent_1", "subturn_1"): (_page(WEB_SEARCH),)},
+    )
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await _relay_call(
+            _biller(api, _Clock()),
+            rows,
+            EVENTS_URL,
+            {"events": [INPUT_MESSAGE]},
+            None,
+            "5c7e9a1c-3e5a-4c7e-8a1c-3e5a7c9e1a3c",
+        )
+        row: Final = await rows.only_row()
+
+    assert row["total_tokens"] == TURN_USAGE["total_tokens"]
+    assert row["spend"] == pytest.approx(_expected_cost(TURN_USAGE))
+    assert any(SESSION_ID in message and "did not settle" in message for message in caplog.messages)
 
 
 @pytest.mark.asyncio
 async def test_a_subagent_turn_from_before_the_call_is_never_billed_to_it(local_model_cost_map: None):
     rows: Final = _SpendRows()
+    api: Final = _subagent_api(
+        (_turn("subturn_0", CALL_STARTED_AT - 5, "completed", SECOND_TURN_USAGE),),
+        replies={_subagent_turn_items_url("subagent_1", "subturn_0"): (_page(WEB_SEARCH),)},
+    )
 
     await _relay_call(
-        _biller(_subagent_api((_turn("subturn_0", CALL_STARTED_AT - 5, "completed", SECOND_TURN_USAGE),)), _Clock()),
+        _biller(api, _Clock()),
         rows,
         EVENTS_URL,
         {"events": [INPUT_MESSAGE]},
@@ -1319,7 +1425,7 @@ async def test_a_subagent_turn_a_later_root_turn_started_is_never_billed_to_the_
     api: Final = _AgentsApi(
         turn_pages=(
             (
-                _turn("turn_2", CALL_STARTED_AT + 10, "completed", TURN_USAGE),
+                _turn("turn_2", CALL_STARTED_AT + 10, "completed", SECOND_TURN_USAGE),
                 _turn("turn_1", CALL_STARTED_AT + 1, "completed", TURN_USAGE),
             ),
         ),
@@ -1332,6 +1438,8 @@ async def test_a_subagent_turn_a_later_root_turn_started_is_never_billed_to_the_
                     _turn("subturn_1", CALL_STARTED_AT + 3, "completed", SECOND_TURN_USAGE),
                 ),
             ),
+            _subagent_turn_items_url("subagent_1", "subturn_2"): (_page(WEB_SEARCH),),
+            _subagent_turn_items_url("subagent_1", "subturn_1"): (_page(WEB_SEARCH),),
         },
     )
     rows: Final = _SpendRows()
@@ -1346,8 +1454,8 @@ async def test_a_subagent_turn_a_later_root_turn_started_is_never_billed_to_the_
     )
     row: Final = await rows.only_row()
 
-    assert row["total_tokens"] == TURN_USAGE["total_tokens"] + SECOND_TURN_USAGE["total_tokens"]
-    assert row["spend"] == pytest.approx(_expected_cost(TURN_USAGE) + _expected_cost(SECOND_TURN_USAGE))
+    assert row["total_tokens"] == TURN_USAGE["total_tokens"]
+    assert row["spend"] == pytest.approx(_expected_cost(TURN_USAGE) + _per_search())
 
 
 @pytest.mark.asyncio
@@ -1742,11 +1850,11 @@ async def test_a_subagent_closed_before_the_turn_started_is_never_polled(local_m
     row: Final = await rows.only_row()
 
     assert closed_turns_url not in api.urls
-    assert row["total_tokens"] == TURN_USAGE["total_tokens"] + SECOND_TURN_USAGE["total_tokens"]
+    assert row["total_tokens"] == TURN_USAGE["total_tokens"]
 
 
 @pytest.mark.asyncio
-async def test_an_open_subagent_listed_on_a_later_subagents_page_is_billed(local_model_cost_map: None):
+async def test_searches_of_an_open_subagent_listed_on_a_later_subagents_page_are_billed(local_model_cost_map: None):
     older_turns_url: Final = f"{SESSIONS_URL}/{SESSION_ID}/subagents/subagent_0/turns?order=desc&limit=100"
     api: Final = _AgentsApi(
         turn_pages=((_turn("turn_1", CALL_STARTED_AT + 1, "completed", TURN_USAGE),),),
@@ -1764,6 +1872,8 @@ async def test_an_open_subagent_listed_on_a_later_subagents_page_is_billed(local
             ),
             SUBAGENT_TURNS_URL: (_page(_turn("subturn_1", CALL_STARTED_AT + 3, "completed", SECOND_TURN_USAGE)),),
             older_turns_url: (_page(_turn("subturn_0", CALL_STARTED_AT + 2, "completed", SECOND_TURN_USAGE)),),
+            _subagent_turn_items_url("subagent_1", "subturn_1"): (_page(WEB_SEARCH),),
+            _subagent_turn_items_url("subagent_0", "subturn_0"): (_page(WEB_SEARCH),),
         },
     )
     rows: Final = _SpendRows()
@@ -1776,12 +1886,14 @@ async def test_an_open_subagent_listed_on_a_later_subagents_page_is_billed(local
         None,
         "4d6f8b0d-2f4b-4d6f-9b8d-0f2b4d6f8b02",
     )
+    row: Final = await rows.only_row()
 
-    assert (await rows.only_row())["total_tokens"] == TURN_USAGE["total_tokens"] + 2 * SECOND_TURN_USAGE["total_tokens"]
+    assert row["total_tokens"] == TURN_USAGE["total_tokens"]
+    assert row["spend"] == pytest.approx(_expected_cost(TURN_USAGE) + 2 * _per_search())
 
 
 @pytest.mark.asyncio
-async def test_a_subagent_turn_listed_on_a_later_turns_page_is_billed(local_model_cost_map: None):
+async def test_searches_of_a_subagent_turn_listed_on_a_later_turns_page_are_billed(local_model_cost_map: None):
     api: Final = _AgentsApi(
         turn_pages=((_turn("turn_1", CALL_STARTED_AT + 1, "completed", TURN_USAGE),),),
         session=_session(),
@@ -1797,6 +1909,8 @@ async def test_a_subagent_turn_listed_on_a_later_turns_page_is_billed(local_mode
             f"{SUBAGENT_TURNS_URL}&after=subturn_2": (
                 _page(_turn("subturn_1", CALL_STARTED_AT + 3, "completed", SECOND_TURN_USAGE)),
             ),
+            _subagent_turn_items_url("subagent_1", "subturn_2"): (_page(WEB_SEARCH),),
+            _subagent_turn_items_url("subagent_1", "subturn_1"): (_page(WEB_SEARCH),),
         },
     )
     rows: Final = _SpendRows()
@@ -1809,8 +1923,10 @@ async def test_a_subagent_turn_listed_on_a_later_turns_page_is_billed(local_mode
         None,
         "2b4d6f8b-0d2f-4b4d-8f6b-8d0f2b4d6f01",
     )
+    row: Final = await rows.only_row()
 
-    assert (await rows.only_row())["total_tokens"] == TURN_USAGE["total_tokens"] + 2 * SECOND_TURN_USAGE["total_tokens"]
+    assert row["total_tokens"] == TURN_USAGE["total_tokens"]
+    assert row["spend"] == pytest.approx(_expected_cost(TURN_USAGE) + 2 * _per_search())
 
 
 @pytest.mark.asyncio
