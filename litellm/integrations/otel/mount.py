@@ -22,7 +22,7 @@ from urllib.parse import unquote
 from litellm._logging import verbose_logger
 from litellm.constants import BODY_READ_AHEAD_NS
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
-from litellm.litellm_core_utils.url_utils import redact_key_params_anywhere, redact_key_query, redact_key_query_param
+from litellm.litellm_core_utils.url_utils import redact_key_params_anywhere, redact_key_query
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -162,7 +162,7 @@ def _passthrough_span_name_hook(span: "_RenameableSpan | None", scope: Mapping[s
         pass
 
 
-_URL_ATTRIBUTES: Final = frozenset({"http.url", "http.target", "url.full"})
+_URL_ATTRIBUTES: Final = frozenset({"http.url", "http.target", "url.full", "url.path"})
 _URL_QUERY_ATTRIBUTE: Final = "url.query"
 
 
@@ -179,7 +179,7 @@ def _masked_url_attribute(key: str, value: str, queries: tuple[tuple[str, str], 
         return redact_key_query(value)
     sent: Final = next(((query, masked) for query, masked in queries if query and value.endswith(f"?{query}")), None)
     if sent is None:
-        return redact_key_query_param(value)
+        return redact_key_params_anywhere(value)
     query, masked = sent
     return f"{redact_key_params_anywhere(value.removesuffix(query))}{masked}"
 

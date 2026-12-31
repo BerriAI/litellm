@@ -88,6 +88,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     get_dynamic_logging_metadata,
     get_metadata_variable_name,
     guardrail_request_context,
+    logged_request_url,
     move_guardrails_to_metadata,
     normalized_metadata_slot,
     resolve_tenant_otel_destinations,
@@ -16126,6 +16127,41 @@ def test_guardrail_request_context_hides_a_key_sent_inside_a_param_name(query: s
 
     assert _QUERY_KEY not in context["url"]
     assert context["url"].endswith(f"?{REDACTED_HEADER_VALUE}={REDACTED_HEADER_VALUE}")
+
+
+def test_a_key_the_path_carries_is_masked_when_the_request_has_no_query() -> None:
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": f"/gemini/v1beta/models/gemini-3.8-flash:generateContent#key={_QUERY_KEY}",
+            "scheme": "http",
+            "server": ("localhost", 4000),
+            "query_string": b"",
+            "headers": [],
+        }
+    )
+    masked: Final = (
+        f"http://localhost:4000/gemini/v1beta/models/gemini-3.8-flash:generateContent#key={REDACTED_HEADER_VALUE}"
+    )
+
+    assert (logged_request_url(request), guardrail_request_context(request, {}, UserAPIKeyAuth())["url"]) == (
+        masked,
+        masked,
+    )
+
+
+def test_the_realtime_request_logs_its_url_with_the_query_key_masked() -> None:
+    from starlette.datastructures import URL
+
+    from litellm.proxy.proxy_server import REALTIME_REQUEST_SCOPE_TEMPLATE
+
+    request: Final = Request(scope=REALTIME_REQUEST_SCOPE_TEMPLATE.copy())
+    request._url = URL(f"ws://localhost:4000/v1/realtime?model=gpt-realtime-2.1&key={_QUERY_KEY}")  # pyright: ignore[reportPrivateUsage]  # the realtime route stores the WebSocket URL here
+
+    assert logged_request_url(request) == (
+        f"ws://localhost:4000/v1/realtime?model=gpt-realtime-2.1&key={REDACTED_HEADER_VALUE}"
+    )
 
 
 class _CallbackMetadataRecorder(CustomLogger):

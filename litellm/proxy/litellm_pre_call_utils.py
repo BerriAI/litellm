@@ -21,7 +21,7 @@ from typing import (
     TypeAlias,
     cast,  # noqa: TID251  # narrows untyped deployment and credential payloads
 )
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode
 from weakref import WeakSet
 
 from fastapi import HTTPException, Request, status
@@ -3963,8 +3963,7 @@ def _url_with_redacted_query_values(request: HTTPConnection) -> str:
     query: Final = _sent_query(request)
     if query and url.endswith(f"?{query}"):
         return f"{redact_param_values_anywhere(url.removesuffix(query))}{_redacted_query_values(query)}"
-    parts: Final = urlsplit(url)
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, _redacted_query_values(parts.query), parts.fragment))
+    return redact_param_values_anywhere(url)
 
 
 def guardrail_request_context(

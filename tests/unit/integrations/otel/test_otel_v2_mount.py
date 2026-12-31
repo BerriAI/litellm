@@ -52,6 +52,7 @@ from litellm.integrations.otel.model.config import (  # noqa: E402
 from litellm.integrations.otel.logger import OpenTelemetryV2  # noqa: E402
 from litellm.integrations.otel.mount import (  # noqa: E402
     PASSTHROUGH_PREFIXES,
+    _mask_key_query_attributes,
     _passthrough_span_name_hook,
     instrument_fastapi_app,
     trace_response_expose_headers,
@@ -174,6 +175,35 @@ def test_passthrough_hook_masks_a_key_the_request_path_carries():
     )
     assert span.name == f"POST /gemini/v1beta/models/m:generateContent?key={REDACTED_HEADER_VALUE}"
     assert span.attributes["http.route"] == f"/gemini/v1beta/models/m:generateContent?key={REDACTED_HEADER_VALUE}"
+
+
+def test_server_span_urls_mask_a_key_the_path_carries_when_there_is_no_query(monkeypatch):
+    monkeypatch.setenv("LITELLM_OTEL_V2", "1")
+    is_otel_v2_enabled.cache_clear()
+    provider, exporter = _exporting_provider()
+    app = fastapi.FastAPI()
+
+    @app.post("/gemini/{endpoint:path}")
+    async def passthrough(endpoint: str):
+        return fastapi.Response()
+
+    instrument_fastapi_app(app, tracer_provider=provider)
+    TestClient(app).post("/gemini/v1beta/models/m:generateContent%23key%3Dquery-key-of-the-caller")
+
+    server = next(span for span in exporter.get_finished_spans() if span.kind is SpanKind.SERVER)
+    attributes = server.attributes or {}
+    logged = tuple(str(attributes[key]) for key in ("http.url", "http.target", "url.full", "url.path") if key in attributes)
+    assert logged
+    assert not any("query-key-of-the-caller" in value for value in logged)
+
+
+def test_server_request_hook_masks_a_key_in_the_url_path_attribute():
+    span = _FakeSpan()
+    span.attributes["url.path"] = "/gemini/v1beta/models/m:generateContent?key=query-key-of-the-caller"
+
+    _mask_key_query_attributes(span, {"query_string": b"alt=sse"})
+
+    assert span.attributes["url.path"] == f"/gemini/v1beta/models/m:generateContent?key={REDACTED_HEADER_VALUE}"
 
 
 def test_passthrough_hook_leaves_non_passthrough_route_unchanged():
