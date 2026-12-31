@@ -14,6 +14,7 @@ from litellm.litellm_core_utils.guardrail_token_map import (
     StreamingTokenText,
     TokenMap,
     restored_json,
+    restored_json_fields,
     restored_json_reply,
     restored_text,
     token_maps_of,
@@ -40,7 +41,7 @@ def _fields(block: object) -> Mapping[str, object]:
 def _input_value(value: object, token_map: TokenMap) -> object:
     def restore(field: str) -> str:
         encoded: Final = json.dumps(field, ensure_ascii=False)
-        return _STRING.validate_json(restored_json(encoded, token_map))
+        return _STRING.validate_json(restored_json_fields(encoded, token_map))
 
     return map_tool_json_text(value, restore)
 
@@ -48,7 +49,11 @@ def _input_value(value: object, token_map: TokenMap) -> object:
 def _restored_block(block: object, token_map: TokenMap, *, json_text: bool) -> object:
     match _fields(block):
         case {"type": "text", "text": str() as text}:
-            changed: Final = restored_json_reply(text, token_map) if json_text else restored_text(text, token_map).text
+            changed: Final = (
+                restored_json_reply(text, token_map, strings_only=True)
+                if json_text
+                else restored_text(text, token_map).text
+            )
             return _with_fields(block, {"text": changed}) if changed != text else block
         case {"type": "tool_use", "input": value} as fields if not is_server_tool_use(fields):
             return _with_fields(block, {"input": _input_value(value, token_map)})
@@ -108,23 +113,27 @@ class _StructuredText:
 
     def __init__(self, token_map: TokenMap) -> None:
         self._tokens: Final = token_map
-        self._outside: Final = StreamingTokenText(token_map, as_json=True)
+        self._prose: Final = StreamingTokenText(token_map, as_json=True)
+        self._document: bool | None = None
         self._quoted: io.StringIO | None = None
         self._escaped: bool = False
 
     def append(self, text: str) -> str:
+        if self._document is None:
+            start: Final = text.lstrip()
+            if not start:
+                return text
+            self._document = start.startswith(("{", "["))
+        if not self._document:
+            return self._prose.append(text)
         visible: Final = io.StringIO()
-        outside: Final = io.StringIO()
         for char in text:
             if self._quoted is None:
-                if char == '"':
-                    _ = visible.write(self._outside.append(outside.getvalue()) + self._outside.finish())
-                    _ = outside.seek(0)
-                    _ = outside.truncate()
-                    self._quoted = io.StringIO()
-                    _ = self._quoted.write(char)
-                else:
-                    _ = outside.write(char)
+                if char != '"':
+                    _ = visible.write(char)
+                    continue
+                self._quoted = io.StringIO()
+                _ = self._quoted.write(char)
                 continue
             _ = self._quoted.write(char)
             if self._escaped:
@@ -132,14 +141,14 @@ class _StructuredText:
             elif char == "\\":
                 self._escaped = True
             elif char == '"':
-                _ = visible.write(restored_json(self._quoted.getvalue(), self._tokens))
+                _ = visible.write(restored_json_fields(self._quoted.getvalue(), self._tokens))
                 self._quoted = None
-        return visible.getvalue() + self._outside.append(outside.getvalue())
+        return visible.getvalue()
 
     def finish(self) -> str:
-        return self._outside.finish() + (
-            restored_json(self._quoted.getvalue(), self._tokens) if self._quoted is not None else ""
-        )
+        if self._quoted is not None:
+            return restored_json_fields(self._quoted.getvalue(), self._tokens)
+        return self._prose.finish()
 
 
 class _Block:

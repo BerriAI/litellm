@@ -30,6 +30,7 @@ NAME_FRAGMENT: Final = "Acting"
 EMAIL_PLACEHOLDER: Final = "<EMAIL_1>"
 TOKEN_MAP: Final = "token-map"
 TOKEN_MAP_NAMES: Final = "token-map-names"
+TOKEN_MAP_NUMBER: Final = "token-map-number"
 TOKEN_MAP_PARTLY_MASKED: Final = "token-map-partly-masked"
 TOKEN_MAP_DOMAINS: Final = "token-map-domains"
 TOKEN_MAP_BRACKETED: Final = "token-map-bracketed"
@@ -140,6 +141,8 @@ def _unfinished(text: str, placeholder: str) -> int:
 
 def _found_by(kind: object, text: str) -> dict[str, str]:
     match kind:
+        case "numeric_alias":
+            return {"42": NAME} if NAME in text else {}
         case "names":
             return _numbered([NAME] if NAME in text else [], "NAME")
         case "partly_masked":
@@ -340,8 +343,13 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
         sent: Final = json.dumps(body.get("messages") or body.get("input"), ensure_ascii=False)
         placeholders: Final = list(dict.fromkeys(_PLACEHOLDERS.findall(sent)))
         identity: Final = "chatcmpl-" + next(iter(_MARKERS.findall(sent)), "unmarked")
+        schema_text: Final = (
+            json.dumps({"name": "42", "count": 42, "nested": json.dumps({"42": "42", "count": 42})})
+            if "numbered-json" in sent
+            else json.dumps({"recipients": placeholders})
+        )
         text: Final = (
-            json.dumps({"recipients": placeholders})
+            schema_text
             if "response_format" in body or "format" in object_value(body.get("output_config") or {})
             else ""
             if body.get("tools") == TOOLS_CALLED_WITHOUT_A_WORD
@@ -529,6 +537,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         _guardrail(TOKEN_MAP_IGNORED, pii.url, settings={"supports_token_map": False}),
                         _guardrail(TOKEN_MAP_QUOTED_TRUE, pii.url, settings={"supports_token_map": "true"}),
                         _guardrail(TOKEN_MAP_NAMES, pii.url, kind="names"),
+                        _guardrail(TOKEN_MAP_NUMBER, pii.url, kind="numeric_alias"),
                         _guardrail(TOKEN_MAP_PARTLY_MASKED, pii.url, kind="partly_masked"),
                         _guardrail(TOKEN_MAP_DOMAINS, pii.url, kind="domains"),
                         _guardrail(TOKEN_MAP_BRACKETED, pii.url, kind="bracketed"),
@@ -728,6 +737,7 @@ def _messages(
     stream: bool,
     call_id: str,
     guardrails: tuple[str, ...] = (TOKEN_MAP, TOKEN_MAP_NAMES),
+    schema: Mapping[str, JsonValue] | None = None,
 ) -> Message:
     messages: Final[tuple[MessageParam, ...]] = ({"role": "user", "content": f"Look up {email} for {NAME} ({marker})"},)
     tools: Final[tuple[ToolParam, ...]] = (
@@ -737,7 +747,10 @@ def _messages(
             "input_schema": {"type": "object", "properties": {"who": {"type": "array"}}},
         },
     )
-    extra: Final = {"guardrails": list(guardrails)}
+    extra: Final = {
+        "guardrails": list(guardrails),
+        **({"output_config": {"format": {"type": "json_schema", "schema": schema}}} if schema is not None else {}),
+    }
     with Anthropic(
         api_key=rig.gateway.key,
         base_url=str(rig.gateway.client.base_url),
@@ -799,6 +812,29 @@ def test_messages_restore_json_strings_in_the_format_supplied_by_the_deployment(
     _ = eventually(lambda: recipients(EMAIL), lambda _: not _provider_bodies(rig))
     assert recipients(OTHER_EMAIL) == [OTHER_EMAIL, NAME]
     assert not _provider_bodies(rig)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_messages_restores_a_numeric_alias_only_in_strings(rig: Rig, stream: bool) -> None:
+    reply: Final = _messages(
+        rig,
+        MESSAGES_MODEL,
+        f"numbered-json-{_marker()}",
+        EMAIL,
+        stream=stream,
+        call_id=str(uuid.uuid4()),
+        guardrails=(TOKEN_MAP_NUMBER,),
+        schema={
+            "type": "object",
+            "properties": {"name": {"type": "string"}, "count": {"type": "integer"}, "nested": {"type": "string"}},
+            "required": ["name", "count", "nested"],
+            "additionalProperties": False,
+        },
+    )
+    text: Final = "".join(part.text for part in reply.content if part.type == "text")
+    fields: Final = _JSON.validate_json(text)
+    assert fields["name"] == NAME and fields["count"] == 42
+    assert _JSON.validate_json(str(fields["nested"])) == {NAME: NAME, "count": 42}
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
