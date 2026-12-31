@@ -1407,7 +1407,6 @@ async def aresponses(
         if custom_llm_provider is None:
             _, custom_llm_provider, _, _ = litellm.get_llm_provider(
                 model=model,
-                api_base=_api_base_kwarg(kwargs),
                 litellm_params=_responses_litellm_params({**kwargs, "extra_headers": extra_headers}),
             )
             # Update local_vars with detected provider (fixes #19782)
@@ -2053,7 +2052,6 @@ def responses(
         if custom_llm_provider is None:
             _, custom_llm_provider, _, _ = litellm.get_llm_provider(
                 model=model,
-                api_base=_api_base_kwarg(kwargs),
                 litellm_params=_responses_litellm_params({**kwargs, "extra_headers": extra_headers}),
             )
             local_vars["custom_llm_provider"] = custom_llm_provider
@@ -3233,7 +3231,6 @@ async def acompact_responses(
         if custom_llm_provider is None:
             _, custom_llm_provider, _, _ = litellm.get_llm_provider(
                 model=model,
-                api_base=_api_base_kwarg(kwargs),
                 litellm_params=_responses_litellm_params(kwargs),
             )
             # Update local_vars with detected provider (fixes #19782)

@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Final, Literal, TypeAlias, get_args
 from unittest.mock import Mock
 
@@ -1110,3 +1111,36 @@ async def test_a_mock_response_waits_for_mock_delay_without_blocking_the_event_l
     assert isinstance(call.result, ResponsesAPIResponse) is not stream
     waited: Final = {mode: [s for s in sleeps if s == 1.5] for mode, sleeps in recorded_sleeps.items()}
     assert waited == ({"sync": [1.5], "async": []} if sync_mode else {"sync": [], "async": [1.5]})
+
+
+@pytest.mark.parametrize("host_param", ["api_base", "base_url"])
+@pytest.mark.parametrize("entry_point", ["responses", "aresponses", "acompact_responses"])
+@pytest.mark.asyncio
+async def test_a_chatgpt_call_with_its_own_key_and_host_sends_that_key_instead_of_starting_a_device_login(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, entry_point: str, host_param: str
+) -> None:
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
+    caller_key: Final = "chatgpt-caller-token"
+    kwargs: Final = {
+        "model": "chatgpt/gpt-5.4",
+        "input": "hello",
+        "api_key": caller_key,
+        host_param: "https://chatgpt.com/backend-api/codex",
+    }
+
+    async def call_the_entry_point() -> object:
+        match entry_point:
+            case "responses":
+                return litellm.responses(**kwargs)
+            case "aresponses":
+                return await litellm.aresponses(**kwargs)
+            case _:
+                return await litellm.acompact_responses(**kwargs)  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs are untyped
+
+    with respx.mock(assert_all_called=False) as transport:
+        codex: Final = transport.post(url__startswith="https://chatgpt.com/backend-api/codex/responses").mock(
+            return_value=httpx.Response(401, json={"detail": "Unauthorized"})
+        )
+        with pytest.raises(litellm.AuthenticationError):
+            await call_the_entry_point()
+    assert {call.request.headers["Authorization"] for call in codex.calls} == {f"Bearer {caller_key}"}
