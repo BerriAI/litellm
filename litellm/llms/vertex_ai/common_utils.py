@@ -1172,6 +1172,37 @@ def with_enums_that_fit(
     )
 
 
+def _whole_request_merge_choice(
+    build: Callable[[bool, bool, bool], tuple[_GeminiRequestPart, AnyOfMergeBudget]],
+    send_integer_enums: bool,
+    pin_consts: bool,
+) -> bool:
+    def merged_if_it_fits(integer_enums: bool, pins: bool) -> tuple[_GeminiRequestPart, bool]:
+        copying, budget = build(integer_enums, pins, True)
+        if not budget.copied_enums or enums_fit(whole_part(copying)):
+            return copying, True
+        return build(integer_enums, pins, False)[0], False
+
+    if not build(send_integer_enums, pin_consts, True)[1].copied_enums:
+        return True
+    return with_enums_that_fit(merged_if_it_fits, send_integer_enums, pin_consts, lambda built: whole_part(built[0]))[1]
+
+
+def with_enums_and_merges_that_fit(
+    build: Callable[[bool, bool, bool], tuple[_GeminiRequestPart, AnyOfMergeBudget]],
+    send_integer_enums: bool,
+    pin_consts: bool,
+    budgeted_part: Callable[[_GeminiRequestPart], JsonValue],
+) -> _GeminiRequestPart:
+    copies_enums: Final = _whole_request_merge_choice(build, send_integer_enums, pin_consts)
+    return with_enums_that_fit(
+        lambda integer_enums, pins: build(integer_enums, pins, copies_enums)[0],
+        send_integer_enums,
+        pin_consts,
+        budgeted_part,
+    )
+
+
 _KEYWORDS_OF_A_NON_STRING_NODE: Final = frozenset(
     {
         "type",

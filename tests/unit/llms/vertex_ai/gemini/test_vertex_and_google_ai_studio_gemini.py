@@ -5396,6 +5396,38 @@ def test_gemini_anyof_merges_count_every_tool_since_a_late_or_named_force_cannot
     assert handles[-1] not in json.dumps(declarations[0]["parameters"]["properties"]["handle"])
 
 
+@pytest.mark.parametrize(
+    "call_params",
+    [{}, {"tool_choice": {"type": "function", "function": {"name": "assign_owner"}}}],
+    ids=["no-tool-choice", "named-merged-tool"],
+)
+def test_gemini_integer_codes_never_push_out_an_anyof_merge_the_whole_request_count_keeps(
+    call_params: dict[str, object],
+) -> None:
+    handles: Final = [f"u{n:04d}x" for n in range(150)]
+    tools: Final = [
+        _tool("set_tier", {"tier": {"type": "integer", "enum": list(range(300000, 300250))}}),
+        _tool(
+            "pick_region", {"region": {"type": "string", "enum": [f"region-{n:02d}".ljust(20, "x") for n in range(30)]}}
+        ),
+        _tool(
+            "assign_owner",
+            {"owner": {"type": ["string", "null"], "anyOf": [{"enum": handles}, {"pattern": "^user-[0-9]{4}$"}]}},
+        ),
+    ]
+
+    request_params: Final = VertexGeminiConfig().map_openai_params(
+        non_default_params={"tools": tools, **call_params},
+        optional_params={},
+        model="gemini-3.8-flash",
+        drop_params=False,
+    )
+
+    declarations: Final = request_params["tools"][0]["function_declarations"]
+    assert handles[-1] in json.dumps(declarations[2]["parameters"]["properties"]["owner"])
+    assert declarations[0]["parameters"]["properties"]["tier"] == {"type": "integer"}
+
+
 def test_vertex_ai_transform_parts():
     """
     Test the _transform_parts method for converting Vertex AI function calls

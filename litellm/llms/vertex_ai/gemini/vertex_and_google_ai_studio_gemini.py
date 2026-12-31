@@ -140,6 +140,7 @@ from ..common_utils import (
     parameters_json_schema_for,
     supports_response_json_schema,
     whole_part,
+    with_enums_and_merges_that_fit,
     with_enums_that_fit,
     with_merges_that_fit,
     with_pins_that_fit,
@@ -1762,22 +1763,22 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         optional_params: dict[str, object],  # mutable-ok: mirrors override contract
         send_integer_enums: bool = False,
         allow_parameters_json_schema: bool = True,
-        budgeted_part: Callable[[object], JsonValue] = whole_part,
         outside_declarations: JsonValue = None,
         tool_choice: object = None,
     ) -> list[Tools]:  # mutable-ok: mirrors override contract
-        return with_pins_that_fit(
-            partial(
-                self._build_function_tools_that_fit,
-                value,
-                optional_params,
-                send_integer_enums,
-                allow_parameters_json_schema=allow_parameters_json_schema,
-                outside_declarations=outside_declarations,
-                tool_choice=tool_choice,
-            ),
-            has_const(cast(JsonValue, value)),  # cast-ok: tools are JSON request data
-            budgeted_part,
+        return list(
+            with_pins_that_fit(
+                partial(
+                    self._build_function_tools_that_fit,
+                    value,
+                    optional_params,
+                    send_integer_enums,
+                    allow_parameters_json_schema=allow_parameters_json_schema,
+                    outside_declarations=outside_declarations,
+                    tool_choice=tool_choice,
+                ),
+                has_const(cast(JsonValue, value)),  # cast-ok: tools are JSON request data
+            )
         )
 
     def _build_function_tools_that_fit(
@@ -1790,20 +1791,66 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         outside_declarations: JsonValue = None,
         tool_choice: object = None,
         keep_search_tools_with_functions: bool = False,
-        may_copy_enums: bool = True,
-    ) -> list[Tools]:
+    ) -> Sequence[Tools]:
         return with_merges_that_fit(
-            lambda copies_enums: self._build_function_tools(
+            partial(
+                self._function_tools_and_merge_budget,
                 value,
                 optional_params,
                 send_integer_enums,
                 pin_consts,
-                allow_parameters_json_schema,
-                outside_declarations,
-                tool_choice,
-                keep_search_tools_with_functions,
-                copies_enums and may_copy_enums,
+                allow_parameters_json_schema=allow_parameters_json_schema,
+                outside_declarations=outside_declarations,
+                tool_choice=tool_choice,
+                keep_search_tools_with_functions=keep_search_tools_with_functions,
             ),
+        )
+
+    def _function_tools_and_merge_budget(
+        self,
+        value: Sequence[Mapping[str, object]],
+        optional_params: dict[str, object],  # mutable-ok: _build_function_tools adds toolConfig to it
+        send_integer_enums: bool,
+        pin_consts: bool,
+        may_copy_enums: bool,
+        *,
+        allow_parameters_json_schema: bool,
+        outside_declarations: JsonValue,
+        tool_choice: object,
+        keep_search_tools_with_functions: bool,
+    ) -> tuple[Sequence[Tools], AnyOfMergeBudget]:
+        return self._build_function_tools(
+            value,
+            optional_params,
+            send_integer_enums,
+            pin_consts,
+            allow_parameters_json_schema,
+            outside_declarations,
+            tool_choice,
+            keep_search_tools_with_functions,
+            may_copy_enums,
+        )
+
+    def map_function_within_enum_budget(
+        self,
+        value: Sequence[Mapping[str, object]],
+        send_integer_enums: bool,
+        allow_parameters_json_schema: bool,
+        budgeted_part: Callable[[object], JsonValue],
+    ) -> Sequence[Tools]:
+        return with_enums_and_merges_that_fit(
+            partial(
+                self._function_tools_and_merge_budget,
+                value,
+                {},
+                allow_parameters_json_schema=allow_parameters_json_schema,
+                outside_declarations=None,
+                tool_choice=None,
+                keep_search_tools_with_functions=False,
+            ),
+            send_integer_enums,
+            has_const(cast(JsonValue, value)),  # cast-ok: tools are JSON request data
+            budgeted_part,
         )
 
     def _build_function_tools(
@@ -2030,11 +2077,8 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         optional_params: dict[str, object],  # mutable-ok: mirrors override contract
         send_integer_enums: bool = False,
         allow_parameters_json_schema: bool = True,
-        budgeted_part: Callable[[object], JsonValue] = whole_part,
     ) -> list[Tools]:  # mutable-ok: mirrors override contract
-        return self._map_function(
-            value, optional_params, send_integer_enums, allow_parameters_json_schema, budgeted_part
-        )
+        return self._map_function(value, optional_params, send_integer_enums, allow_parameters_json_schema)
 
     def _map_response_schema(
         self,
@@ -2502,9 +2546,9 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         allow_parameters_json_schema: bool,
         *,
         keep_search_tools_with_functions: bool,
-    ) -> Callable[[bool, bool], Sequence[Tools]]:
+    ) -> Callable[[bool, bool, bool], tuple[Sequence[Tools], AnyOfMergeBudget]]:
         return partial(
-            self._build_function_tools_that_fit,
+            self._function_tools_and_merge_budget,
             cast(list[dict], request_params[param]),  # cast-ok: the caller checked it is a non-empty tools list
             optional_params,
             allow_parameters_json_schema=allow_parameters_json_schema,
@@ -2523,17 +2567,17 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         tool_choice: object = None,
         keep_search_tools_with_functions: bool = False,
     ) -> Sequence[Tools]:
-        return self._build_function_tools_that_fit(
+        return self._function_tools_and_merge_budget(
             value,
             {},
-            send_integer_enums=False,
-            pin_consts=False,
+            False,
+            False,
+            False,
             allow_parameters_json_schema=allow_parameters_json_schema,
             outside_declarations=outside_declarations,
             tool_choice=tool_choice,
             keep_search_tools_with_functions=keep_search_tools_with_functions,
-            may_copy_enums=False,
-        )
+        )[0]
 
     def _request_tools_without_enum_rewrites(
         self,
@@ -2580,7 +2624,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         response_params: Final[dict[str, object]] = {}  # mutable-ok: the transformation writes the schema into it
         self.apply_response_schema_transformation(response_format, response_params, model, allow_integer_enums)
         tools: Final = [
-            with_enums_that_fit(
+            with_enums_and_merges_that_fit(
                 self._tools_builder(
                     param,
                     request_params,
@@ -2716,7 +2760,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 optional_params["logprobs"] = value
             elif (param == "tools" or param == "functions") and isinstance(value, list) and value:
                 # Pass optional_params so _map_function can add toolConfig if needed
-                mapped_tools = with_enums_that_fit(
+                mapped_tools = with_enums_and_merges_that_fit(
                     self._tools_builder(
                         param,
                         typed_request_params,
