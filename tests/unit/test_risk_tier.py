@@ -279,6 +279,28 @@ def test_rust_tests_count_like_python_ones(risk_tier, rules, added, deleted, rea
     assert (factor.tier, factor.reason) == ("high", reason)
 
 
+@pytest.mark.parametrize(
+    ("added", "deleted", "reason"),
+    [
+        (("__test__ = False",), (), "1 skip marker(s) added"),
+        (("class KeyChecks:",), ("class TestKeyChecks:",), "1 test class(es) removed or renamed"),
+    ],
+)
+def test_switching_off_pytest_collection_of_a_module_or_class_is_high(risk_tier, rules, added, deleted, reason):
+    diff = _file_diff("tests/unit/proxy/auth/test_keys.py", added=added, deleted=deleted)
+    factor = _factor(_verdict(risk_tier, rules, diff), "tests")
+    assert (factor.tier, factor.reason) == ("high", reason)
+
+
+def test_deleting_a_go_test_counts_as_a_removed_test(risk_tier, rules):
+    diff = _file_diff(
+        "litellm/deploy/terraform/provider/litellm/resource_key_test.go",
+        deleted=("func TestKeyRotates(t *testing.T) {", "}"),
+    )
+    factor = _factor(_verdict(risk_tier, rules, diff), "tests")
+    assert (factor.tier, factor.reason) == ("high", "1 test(s) removed: `TestKeyRotates`")
+
+
 def test_swapping_a_real_assertion_for_assert_true_is_high(risk_tier, rules):
     diff = _file_diff(
         "tests/unit/proxy/auth/test_keys.py",
@@ -446,6 +468,29 @@ def test_renamed_test_file_is_not_a_deletion(risk_tier, rules):
         _file_diff("tests/unit/test_old.py", deleted=body)
         + _file_diff("tests/unit/test_new.py", added=body)
         + _file_diff("litellm/llms/anthropic/chat/x.py", added=("x = 1",))
+    )
+    factor = _factor(_verdict(risk_tier, rules, diff), "tests")
+    assert factor.tier == "medium"
+    assert factor.reason == "tests edited, none added"
+
+
+@pytest.mark.parametrize(
+    ("new_path", "deleted"),
+    [
+        ("litellm/llms/anthropic/chat/old_checks.py", ("def test_kept():", "    assert kept()")),
+        ("litellm/llms/anthropic/chat/old_checks.py", ()),
+    ],
+)
+def test_test_file_moved_out_of_the_test_paths_is_high(risk_tier, rules, new_path, deleted):
+    diff = _rename_diff("tests/unit/test_old.py", new_path, deleted=deleted)
+    factor = _factor(_verdict(risk_tier, rules, diff), "tests")
+    assert factor.tier == "high"
+    assert factor.reason == "1 test file(s) moved out of the test paths: `tests/unit/test_old.py`"
+
+
+def test_test_file_renamed_inside_the_test_paths_is_not_moved_out(risk_tier, rules):
+    diff = _rename_diff("tests/unit/test_old.py", "tests/unit/test_new.py") + _file_diff(
+        "litellm/llms/anthropic/chat/x.py", added=("x = 1",)
     )
     factor = _factor(_verdict(risk_tier, rules, diff), "tests")
     assert factor.tier == "medium"
@@ -679,6 +724,27 @@ def test_docs_only_change_is_low_for_any_internal_author_and_high_from_a_fork(
         ("model_prices_and_context_window.json", "low"),
         ("litellm/model_prices_and_context_window_backup.json", "low"),
         ("litellm/proxy/README.md", "low"),
+        ("litellm/redis/stores/cache_invalidation/__init__.py", "high"),
+        ("litellm/rust/crates/redis-store/src/cache_invalidation/mod.rs", "high"),
+        ("litellm/redis/stores/transaction_buffer/handle.py", "high"),
+        ("litellm/rust/crates/python-bridge/src/redis/store/transaction_buffer.rs", "high"),
+        ("litellm/rust/crates/gateway/src/callbacks/parallel_request_limiter.rs", "high"),
+        ("litellm/rust/crates/python-bridge/src/redis/store/rate_limits.rs", "high"),
+        ("litellm/router_utils/pre_call_checks/model_rate_limit_check.py", "high"),
+        ("litellm/proxy/agent_endpoints/team_grant.py", "high"),
+        ("litellm/proxy/mcp_server/role_write_rules.py", "high"),
+        ("litellm/proxy/config_resolvers/sso.py", "high"),
+        ("litellm/litellm_core_utils/app_crypto.py", "high"),
+        ("litellm/proxy/control_plane/store/crypto.py", "high"),
+        ("litellm/proxy/control_plane/fleet/router.py", "high"),
+        ("litellm/proxy/control_plane/roles/router.py", "high"),
+        ("litellm/proxy/control_plane/health/router.py", "medium"),
+        ("litellm/runtime/gateway/launch.py", "high"),
+        ("litellm/runtime/gateway/main.py", "high"),
+        ("litellm/llms/custom_httpx/http_handler.py", "high"),
+        ("litellm/llms/openai/common_utils.py", "high"),
+        ("litellm/integrations/lasso.py", "medium"),
+        ("litellm/deploy/terraform/provider/litellm/data_source_key_test.go", "medium"),
     ],
 )
 def test_path_tier_from_the_checked_in_config(rules, path, expected):
@@ -763,11 +829,33 @@ def test_a_new_provider_prefixed_row_over_an_existing_row_is_medium(risk_tier, r
             {"gpt-4o-mini": {"input_cost_per_token": 1.5e-7}},
             {"gpt-4o-mini": {"input_cost_per_token": 1.5e-7}, "gpt-4o-mini-2024-07-18": {"input_cost_per_token": 3e-7}},
         ),
+        (
+            {"amazon.nova-2-lite-v1:0": {"input_cost_per_token": 3e-7}},
+            {
+                "amazon.nova-2-lite-v1:0": {"input_cost_per_token": 3e-7},
+                "apac.amazon.nova-2-lite-v1:0": {"input_cost_per_token": 3.96e-7},
+            },
+        ),
+        (
+            {"anthropic.claude-x-v1:0": {"input_cost_per_token": 3e-6}},
+            {
+                "anthropic.claude-x-v1:0": {"input_cost_per_token": 3e-6},
+                "bedrock/us-gov.anthropic.claude-x-v1:0": {"input_cost_per_token": 3.6e-6},
+            },
+        ),
     ],
 )
 def test_a_new_region_or_dated_row_priced_apart_from_the_name_it_shadows_is_medium(risk_tier, rules, base, head):
     verdict = _guarded_verdict(risk_tier, rules, MODEL_MAP, json.dumps(base), json.dumps(head))
     assert verdict.tier == "medium"
+
+
+def test_a_new_bedrock_model_row_does_not_shadow_the_bare_model_name(risk_tier, rules):
+    base = json.dumps({"nova-2-lite-v1:0": {"input_cost_per_token": 1e-7}})
+    head = json.dumps(
+        {"nova-2-lite-v1:0": {"input_cost_per_token": 1e-7}, "amazon.nova-2-lite-v1:0": {"input_cost_per_token": 3e-7}}
+    )
+    assert _guarded_verdict(risk_tier, rules, MODEL_MAP, base, head).tier == "low"
 
 
 def test_a_new_prefixed_row_priced_like_the_row_it_shadows_stays_low(risk_tier, rules):
@@ -781,7 +869,7 @@ def test_a_new_prefixed_row_priced_like_the_row_it_shadows_stays_low(risk_tier, 
     assert _guarded_verdict(risk_tier, rules, MODEL_MAP, base, head).tier == "low"
 
 
-def test_new_model_map_file_or_broken_json_is_never_low(risk_tier, rules):
+def test_new_model_map_file_is_low_and_unreadable_json_is_medium(risk_tier, rules):
     assert _guarded_verdict(risk_tier, rules, MODEL_MAP, None, "{}").tier == "low"
     assert _factor(_guarded_verdict(risk_tier, rules, MODEL_MAP, "{}", "not json"), "paths").tier == "medium"
     assert _factor(_guarded_verdict(risk_tier, rules, MODEL_MAP, "{}", None), "paths").tier == "medium"

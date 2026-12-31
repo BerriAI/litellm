@@ -19,12 +19,17 @@ Tier: TypeAlias = Literal["low", "medium", "high"]
 ReadFile: TypeAlias = Callable[[str, str], str | None]
 RewriteCheck: TypeAlias = Callable[[str | None, str | None], str | None]
 
-TEST_DEF_RE: Final = re.compile(r"^\s*(?:async\s+)?def\s+test_|^\s*(?:it|test)\(|^\s*#\[(?:\w+::)?test\b")
-TEST_NAME_RE: Final = re.compile(r"^\s*(?:async\s+)?def\s+(test_\w+)|^\s*(?:it|test)\(\s*([\"'`])(.+?)\2")
+TEST_DEF_RE: Final = re.compile(
+    r"^\s*(?:async\s+)?def\s+test_|^\s*(?:it|test)\(|^\s*#\[(?:\w+::)?test\b|^\s*func\s+Test\w*\("
+)
+TEST_NAME_RE: Final = re.compile(
+    r"^\s*(?:async\s+)?def\s+(test_\w+)|^\s*(?:it|test)\(\s*([\"'`])(.+?)\2|^\s*func\s+(Test\w*)\("
+)
+TEST_CLASS_RE: Final = re.compile(r"^\s*class\s+Test\w*\s*[(:]")
 SKIP_RE: Final = re.compile(
     r"pytest\.mark\.(?:skip(?!if)|xfail)|unittest\.skip\b"
     r"|\b(?:it|test|describe)\.(?:skip\(\s*[\"'`]|only\()|\bx(?:it|test|describe)\(|#\[ignore\b"
-    r"|\bskip(?:if|If)\(\s*True\b"
+    r"|\bskip(?:if|If)\(\s*True\b|^\s*__test__\s*=\s*False\b"
 )
 RUST_TEST_ATTR_RE: Final = re.compile(r"^\s*#\[(?:\w+::)?test\b")
 RUST_IGNORE_RE: Final = re.compile(r"^\s*#\[ignore\b")
@@ -386,7 +391,7 @@ def _net(changes: Sequence[FileChange], pattern: re.Pattern[str]) -> int:
 
 
 def _test_names(lines: Sequence[str]) -> frozenset[str]:
-    return frozenset(match[1] or match[3] for line in lines if (match := TEST_NAME_RE.match(line)))
+    return frozenset(match[1] or match[3] or match[4] for line in lines if (match := TEST_NAME_RE.match(line)))
 
 
 def _removed_test_names(changes: Sequence[FileChange]) -> tuple[str, ...]:
@@ -395,8 +400,19 @@ def _removed_test_names(changes: Sequence[FileChange]) -> tuple[str, ...]:
     return tuple(sorted(deleted - added))
 
 
+def _moved_out_of_tests(changes: Sequence[FileChange], rules: Rules) -> tuple[str, ...]:
+    return tuple(
+        change.previous_path
+        for change in changes
+        if change.previous_path is not None
+        and rules.test_files.matches(change.previous_path)
+        and not rules.test_files.matches(change.path)
+    )
+
+
 def tests_factor(changes: Sequence[FileChange], rules: Rules) -> Factor:
     test_changes: Final = tuple(change for change in changes if rules.test_files.matches(change.path))
+    moved_out: Final = _moved_out_of_tests(changes, rules)
     inline_rust: Final = tuple(
         change for change in changes if change.path.endswith(".rs") and not rules.test_files.matches(change.path)
     )
@@ -408,10 +424,15 @@ def tests_factor(changes: Sequence[FileChange], rules: Rules) -> Factor:
         max(_net((change,), SKIP_CALL_RE), 0) for change in test_changes if _net((change,), TEST_DEF_RE) <= 0
     )
     net_asserts: Final = _net(test_changes, ASSERT_RE) + _net(inline_rust, RUST_ASSERT_RE)
+    net_classes: Final = _net(test_changes, TEST_CLASS_RE)
     production_changed: Final = any(rules.is_production(change) for change in changes)
     if removed > 0:
         named: Final = f": {_listed(removed_names)}" if removed_names else ""
         return Factor("tests", "high", f"{removed} test(s) removed{named}")
+    if moved_out:
+        return Factor("tests", "high", f"{len(moved_out)} test file(s) moved out of the test paths: {_listed(moved_out)}")
+    if net_classes < 0:
+        return Factor("tests", "high", f"{-net_classes} test class(es) removed or renamed")
     if net_skips > 0:
         return Factor("tests", "high", f"{net_skips} skip marker(s) added")
     if silenced > 0:
@@ -467,10 +488,17 @@ def _costs(row: object) -> frozenset[tuple[str, str]]:
     return frozenset((key, repr(value)) for key, value in fields.items() if "cost" in key)
 
 
+def _without_cross_region_prefix(name: str) -> str:
+    prefix, slash, last = name.rpartition("/")
+    region, _, profiled = last.partition(".")
+    return f"{prefix}{slash}{profiled}" if region and "." in profiled else name
+
+
 def _fallback_keys(key: str) -> frozenset[str]:
     parts: Final = tuple(key.split("/"))
     dropped: Final = frozenset("/".join(parts[:index] + parts[index + 1 :]) for index in range(len(parts) - 1))
-    return (dropped | frozenset((parts[-1], DATE_SUFFIX_RE.sub("", key)))) - frozenset((key,))
+    shorter: Final = dropped | frozenset((key, parts[-1], DATE_SUFFIX_RE.sub("", key)))
+    return (shorter | frozenset(_without_cross_region_prefix(name) for name in shorter)) - frozenset((key,))
 
 
 def _reprices(key: str, head: Mapping[str, object], base: Mapping[str, object]) -> bool:
