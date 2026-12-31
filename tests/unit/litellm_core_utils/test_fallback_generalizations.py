@@ -7,6 +7,7 @@ its end-to-end wiring into provider routing (get_llm_provider) and model-info
 resolution (get_model_info) including the shipped rules in the bundled cost map.
 """
 
+import dataclasses
 import json
 import logging
 import re
@@ -20,6 +21,7 @@ import litellm
 from litellm.exceptions import BadRequestError
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils import fallback_generalizations
 from litellm.litellm_core_utils.fallback_generalizations import (
     get_fallback_generalization_rules,
     match_capability_generalizations,
@@ -182,6 +184,44 @@ def test_fill_missing_requires_per_rule_opt_in(restore_generalizations):
         ]
     )
     assert match_fill_missing_generalizations("acme-1", "openai") is None
+
+
+class _RecordingPattern:
+    def __init__(self, pattern: re.Pattern[str], searched: list[str]) -> None:
+        self.pattern: Final = pattern
+        self.searched: Final = searched
+
+    def search(self, model: str) -> re.Match[str] | None:
+        self.searched.append(model)
+        return self.pattern.search(model)
+
+
+def test_a_provider_no_rule_fills_for_searches_no_capability_pattern(
+    restore_generalizations: Callable[[list | None], None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    restore_generalizations(
+        [
+            {
+                "name": "fills-anthropic",
+                "pattern": r"^claude-",
+                "fill_missing_for_providers": ["anthropic"],
+                "model_info": {"supports_vision": True},
+            }
+        ]
+    )
+    registry: Final = fallback_generalizations._registry
+    searched: Final[list[str]] = []
+    recorded: Final = tuple(
+        dataclasses.replace(rule, pattern=_RecordingPattern(rule.pattern, searched))
+        for rule in registry.capability_rules
+    )
+    monkeypatch.setattr(registry, "capability_rules", recorded)
+    monkeypatch.setattr(registry, "fill_missing_rules", recorded)
+
+    assert match_fill_missing_generalizations("claude-x", "groq") is None
+    assert searched == []
+    assert match_fill_missing_generalizations("claude-x", "anthropic") == {"supports_vision": True}
+    assert searched == ["claude-x"]
 
 
 def test_routing_rules_are_excluded_from_capability_results(restore_generalizations):
@@ -567,8 +607,11 @@ def test_shipped_rules_flag_unmapped_fable_as_always_on_thinking(shipped_cost_ma
 @pytest.mark.parametrize(
     ("model", "provider", "expected"),
     [
-        ("claude-sonnet-5-7", "anthropic", {"type": "between_tools"}),
-        ("claude-sonnet-6", "anthropic", {"type": "between_tools"}),
+        ("in.anthropic.claude-sonnet-5-5", "bedrock_converse", {"type": "between_tools"}),
+        ("claude-sonnet-5-6-20261221", "anthropic", None),
+        ("eu.anthropic.claude-sonnet-5-6", "bedrock_converse", None),
+        ("claude-sonnet-5-7", "anthropic", None),
+        ("claude-sonnet-6", "anthropic", None),
         ("claude-opus-5-7", "anthropic", None),
         ("in.anthropic.claude-opus-5-5", "bedrock_converse", None),
         ("claude-haiku-5-7", "anthropic", {"type": "disabled"}),

@@ -546,14 +546,20 @@ def test_user_models_update_with_metadata_propagates_to_gateway_and_peer(gateway
         denied_gateway: Final = _user_chat(gateway, model, key, f"denied {uuid.uuid4().hex}")
         assert denied_gateway.status_code == 403, denied_gateway.text
         assert denied_gateway.json() == _user_model_denied_error(model), denied_gateway.text
-        denied_peer: Final = eventually(
-            lambda: _user_chat(peer, model, key, f"denied {uuid.uuid4().hex}"),
-            lambda response: response.status_code == 403,
-            seconds=30,
-        )
+        admitted: Final[list[dict[str, JsonValue]]] = []
+
+        def probe_peer() -> httpx.Response:
+            text: Final = f"peer probe {uuid.uuid4().hex}"
+            response: Final = _user_chat(peer, model, key, text)
+            if response.status_code == 200:
+                admitted.append(_chat_observation(text))
+            return response
+
+        denied_peer: Final = eventually(probe_peer, lambda response: response.status_code != 200, seconds=30)
+        assert denied_peer.status_code == 403, denied_peer.text
         assert denied_peer.json() == _user_model_denied_error(model), denied_peer.text
-        model_denied_observations: Final = _observed(upstream)
-        assert model_denied_observations == [], model_denied_observations
+        assert _observed(upstream) == admitted
+        upstream.delete("/__observations").raise_for_status()
         for proxy in (gateway, peer):
             denied_again: Final = _user_chat(proxy, model, key, f"denied {uuid.uuid4().hex}")
             assert denied_again.status_code == 403, denied_again.text
@@ -672,14 +678,20 @@ def test_user_models_update_without_metadata_propagates_to_gateway_and_peer(gate
         denied_gateway: Final = _user_chat(gateway, model, key, f"denied {uuid.uuid4().hex}")
         assert denied_gateway.status_code == 403, denied_gateway.text
         assert denied_gateway.json() == _user_model_denied_error(model), denied_gateway.text
-        denied_peer: Final = eventually(
-            lambda: _user_chat(peer, model, key, f"denied {uuid.uuid4().hex}"),
-            lambda response: response.status_code == 403,
-            seconds=10,
-        )
+        admitted: Final[list[dict[str, JsonValue]]] = []
+
+        def probe_peer() -> httpx.Response:
+            text: Final = f"peer probe {uuid.uuid4().hex}"
+            response: Final = _user_chat(peer, model, key, text)
+            if response.status_code == 200:
+                admitted.append(_chat_observation(text))
+            return response
+
+        denied_peer: Final = eventually(probe_peer, lambda response: response.status_code != 200, seconds=10)
+        assert denied_peer.status_code == 403, denied_peer.text
         assert denied_peer.json() == _user_model_denied_error(model), denied_peer.text
-        denied_observations: Final = _observed(upstream)
-        assert denied_observations == [], denied_observations
+        assert _observed(upstream) == admitted
+        upstream.delete("/__observations").raise_for_status()
         for proxy in (gateway, peer):
             refused = _user_chat(proxy, model, key, f"denied {uuid.uuid4().hex}")
             assert refused.json() == _user_model_denied_error(model), refused.text

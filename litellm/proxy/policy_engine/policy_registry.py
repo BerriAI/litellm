@@ -303,15 +303,6 @@ class PolicyRegistry:
         """
         return self._policies.copy()
 
-    def get_policy_names(self) -> list[str]:
-        """
-        Get list of all policy names.
-
-        Returns:
-            List of policy names
-        """
-        return list(self._policies.keys())
-
     def has_policy(self, policy_name: str) -> bool:
         """
         Check if a policy exists.

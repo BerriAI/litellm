@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+import respx
 
 import litellm
 
@@ -15,9 +16,14 @@ from litellm import ModelResponse, completion
 from litellm.exceptions import AuthenticationError
 from litellm.llms.github_copilot.chat.transformation import GithubCopilotConfig
 from litellm.llms.github_copilot.common_utils import (
+    API_VERSION,
+    EDITOR_PLUGIN_VERSION,
+    USER_AGENT,
+    VSCODE_CHAT_INTEGRATION_ID,
     GetAccessTokenError,
 )
 from litellm.types.llms.openai import AllMessageValues
+from tests.thinking_after_text import FIRST, MESSAGES, SECOND, TURN
 
 
 def test_copilot_chat_drops_uncompilable_patterns_from_values_and_property_keys() -> None:
@@ -1197,6 +1203,166 @@ def test_chat_carries_copilot_cache_counts_without_adding_to_prompt_tokens(
     )
 
 
+_CLIENT_HEADER_SETTINGS: Final = (
+    ("GITHUB_COPILOT_INTEGRATION_ID", "copilot-integration-id"),
+    ("GITHUB_COPILOT_EDITOR_VERSION", "editor-version"),
+    ("GITHUB_COPILOT_EDITOR_PLUGIN_VERSION", "editor-plugin-version"),
+    ("GITHUB_COPILOT_OPENAI_INTENT", "openai-intent"),
+    ("GITHUB_COPILOT_API_VERSION", "x-github-api-version"),
+    ("GITHUB_COPILOT_USER_AGENT_LIBRARY_VERSION", "x-vscode-user-agent-library-version"),
+)
+
+
+def _shared_login_chat_request_headers(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    respx_mock: respx.MockRouter,
+    deployment_headers: dict[str, str] | None = None,
+) -> httpx.Headers:
+    _ = _config_signed_in_through(monkeypatch, tmp_path, None)
+    monkeypatch.setenv("GITHUB_COPILOT_API_BASE", "https://copilot.test")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(url__startswith="https://copilot.test").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-4.1",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    _ = litellm.completion(
+        model="github_copilot/gpt-4.1", messages=[{"role": "user", "content": "hi"}], headers=deployment_headers
+    )
+    return upstream.calls.last.request.headers
+
+
+@pytest.mark.parametrize(
+    ("environment_variable", "header"),
+    (
+        *(setting for setting in _CLIENT_HEADER_SETTINGS if setting[0] != "GITHUB_COPILOT_API_VERSION"),
+        ("GITHUB_COPILOT_USER_AGENT", "user-agent"),
+    ),
+)
+def test_chat_sends_the_client_header_the_operator_configured_exactly_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    respx_mock: respx.MockRouter,
+    environment_variable: str,
+    header: str,
+) -> None:
+    monkeypatch.setenv(environment_variable, "configured-client/2.0")
+
+    sent: Final = _shared_login_chat_request_headers(monkeypatch, tmp_path, respx_mock)
+
+    assert sent.get_list(header) == ["configured-client/2.0"], sent
+
+
+@pytest.mark.parametrize(("environment_variable", "header"), _CLIENT_HEADER_SETTINGS)
+def test_chat_leaves_out_a_client_header_the_operator_set_empty(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    respx_mock: respx.MockRouter,
+    environment_variable: str,
+    header: str,
+) -> None:
+    monkeypatch.setenv(environment_variable, "")
+
+    sent: Final = _shared_login_chat_request_headers(monkeypatch, tmp_path, respx_mock)
+
+    assert header not in sent, sent
+
+
+@pytest.mark.parametrize(
+    ("deployment_headers", "user_agent"),
+    ((None, "configured-client/2.0"), ({"User-Agent": "deploy-client/3.0"}, "deploy-client/3.0")),
+)
+def test_base_http_handler_chat_sends_user_agent_and_content_type_once(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    respx_mock: respx.MockRouter,
+    deployment_headers: dict[str, str] | None,
+    user_agent: str,
+) -> None:
+    monkeypatch.setenv("EXPERIMENTAL_OPENAI_BASE_LLM_HTTP_HANDLER", "true")
+    monkeypatch.setenv("GITHUB_COPILOT_USER_AGENT", "configured-client/2.0")
+
+    sent: Final = _shared_login_chat_request_headers(monkeypatch, tmp_path, respx_mock, deployment_headers)
+
+    assert (sent.get_list("user-agent"), sent.get_list("content-type")) == ([user_agent], ["application/json"]), sent
+
+
+@pytest.mark.parametrize(
+    ("header", "value"),
+    (("accept", "application/json"), ("content-type", "application/json"), ("user-agent", "deploy-client/3.0")),
+)
+def test_chat_sends_a_lowercase_deployment_header_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, respx_mock: respx.MockRouter, header: str, value: str
+) -> None:
+    sent: Final = _shared_login_chat_request_headers(monkeypatch, tmp_path, respx_mock, {header: value})
+
+    assert sent.get_list(header) == [value], sent
+
+
+@pytest.mark.parametrize(("configured", "sent_values"), (("2026-06-01\n", ["2026-06-01"]), (" \t", [])))
+def test_chat_ignores_whitespace_around_a_configured_client_header(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    respx_mock: respx.MockRouter,
+    configured: str,
+    sent_values: list[str],
+) -> None:
+    monkeypatch.setenv("GITHUB_COPILOT_API_VERSION", configured)
+
+    sent: Final = _shared_login_chat_request_headers(monkeypatch, tmp_path, respx_mock)
+
+    assert sent.get_list("x-github-api-version") == sent_values, sent
+
+
+@pytest.mark.parametrize("configured", ("2022-11-28", "2025-03-31", "2025-4-1", "banana"))
+def test_chat_sends_the_default_api_version_when_the_configured_one_is_older_or_not_a_date(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, respx_mock: respx.MockRouter, configured: str
+) -> None:
+    monkeypatch.setenv("GITHUB_COPILOT_API_VERSION", configured)
+
+    sent: Final = _shared_login_chat_request_headers(monkeypatch, tmp_path, respx_mock)
+
+    assert sent.get_list("x-github-api-version") == [API_VERSION], sent
+
+
+@pytest.mark.parametrize(
+    ("environment_variable", "header", "default"),
+    (
+        ("GITHUB_COPILOT_INTEGRATION_ID", "copilot-integration-id", VSCODE_CHAT_INTEGRATION_ID),
+        ("GITHUB_COPILOT_EDITOR_VERSION", "editor-version", "vscode/1.95.0"),
+        ("GITHUB_COPILOT_EDITOR_PLUGIN_VERSION", "editor-plugin-version", EDITOR_PLUGIN_VERSION),
+        ("GITHUB_COPILOT_USER_AGENT", "user-agent", USER_AGENT),
+        ("GITHUB_COPILOT_OPENAI_INTENT", "openai-intent", "conversation-panel"),
+        ("GITHUB_COPILOT_API_VERSION", "x-github-api-version", API_VERSION),
+        ("GITHUB_COPILOT_USER_AGENT_LIBRARY_VERSION", "x-vscode-user-agent-library-version", "electron-fetch"),
+    ),
+)
+@pytest.mark.parametrize("configured", ("vscod\u00e9/1.95", "2026-06-01\r\nx-injected: 1", "tab\tseparated"))
+def test_chat_sends_the_default_client_header_when_the_configured_one_cannot_go_in_a_header(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    respx_mock: respx.MockRouter,
+    environment_variable: str,
+    header: str,
+    default: str,
+    configured: str,
+) -> None:
+    monkeypatch.setenv(environment_variable, configured)
+
+    sent: Final = _shared_login_chat_request_headers(monkeypatch, tmp_path, respx_mock)
+
+    assert (sent.get_list(header), "x-injected" in sent) == ([default], False), sent
+
+
 def _config_signed_in_through(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, client_id: str | None
 ) -> GithubCopilotConfig:
@@ -1248,3 +1414,9 @@ def test_caller_integration_id_header_still_wins_for_a_custom_github_app(
     )
 
     assert headers["copilot-integration-id"] == "vscode-chat", headers
+
+
+def test_github_copilot_gets_replayed_thinking_blocks_without_text_offset() -> None:
+    sent: Final = GithubCopilotConfig()._transform_messages([dict(message) for message in MESSAGES], "claude-opus-5")
+
+    assert sent[1] == {**TURN, "thinking_blocks": [FIRST, SECOND]}

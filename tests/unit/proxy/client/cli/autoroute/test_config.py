@@ -62,6 +62,10 @@ class TestParseDiscoveredModels:
         result = parse_discovered_models(raw)
         assert result == (DiscoveredModel(name="gpt-4o", mode="chat"),)
 
+    def test_the_unrestricted_access_label_is_not_a_routing_target(self):
+        result = parse_discovered_models([{"id": "all-proxy-models"}, {"id": "gpt-4o", "mode": "chat"}])
+        assert result == (DiscoveredModel(name="gpt-4o", mode="chat"),)
+
     def test_missing_mode_defaults_to_chat(self):
         raw = [{"id": "gpt-4o", "object": "model"}]
         result = parse_discovered_models(raw)

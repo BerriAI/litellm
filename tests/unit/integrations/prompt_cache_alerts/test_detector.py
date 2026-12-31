@@ -3,8 +3,8 @@ import json
 from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack
 from datetime import datetime, timedelta, timezone
-from typing import Final
 from types import SimpleNamespace
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -129,6 +129,20 @@ def test_each_logged_attempt_becomes_its_streak_update(
     kwargs: Mapping[str, object], succeeded: bool, expected: str | None
 ) -> None:
     assert _kind(observe(kwargs, _KEY, succeeded)) == expected
+
+
+@pytest.mark.parametrize(
+    ("no_log_mode", "client_body", "expected"),
+    [("redact", {"no-log": True}, None), ("redact", {}, "miss:0"), ("skip", {"no-log": True}, "miss:0")],
+    ids=["redacted-no-log-request", "request-without-no-log", "skip-mode"],
+)
+def test_a_no_log_request_that_redact_mode_logs_stays_out_of_the_streaks(
+    monkeypatch: pytest.MonkeyPatch, no_log_mode: str, client_body: Mapping[str, object], expected: str | None
+) -> None:
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    kwargs: Final = {**_kwargs(), "litellm_params": {"proxy_server_request": {"body": client_body}}}
+
+    assert _kind(observe(kwargs, _KEY, True)) == expected
 
 
 class _Script:
@@ -458,16 +472,24 @@ async def test_a_failed_completion_resets_its_deployment(respx_mock: respx.MockR
 
 
 @pytest.mark.parametrize(
-    ("saved", "configured", "registered"),
-    [(None, False, False), (None, True, True), (True, False, True), (False, True, False)],
+    ("experimental", "saved", "configured", "registered"),
+    [
+        (True, None, False, False),
+        (True, None, True, True),
+        (True, True, False, True),
+        (True, False, True, False),
+        (False, None, True, False),
+        (False, True, True, False),
+    ],
 )
-async def test_registration_follows_the_saved_switch_then_the_config_and_leaves_the_callback_lists_on_shutdown(
-    monkeypatch: pytest.MonkeyPatch, saved: bool | None, configured: bool, registered: bool
+async def test_registration_needs_the_flag_then_follows_the_saved_switch_then_the_config(
+    monkeypatch: pytest.MonkeyPatch, experimental: bool, saved: bool | None, configured: bool, registered: bool
 ) -> None:
     from litellm.proxy.proxy_server import register_prompt_cache_alerts
 
     monkeypatch.setattr(litellm, "callbacks", [])
     monkeypatch.setenv("LITELLM_SALT_KEY", "registration-salt")
+    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_PROMPT_CACHE_ALERTS", str(experimental))
     record: Final = None if saved is None else SimpleNamespace(param_value=json.dumps(saved))
     prisma: Final = MagicMock()
     prisma.writer_db.litellm_config.find_unique = AsyncMock(return_value=record)
