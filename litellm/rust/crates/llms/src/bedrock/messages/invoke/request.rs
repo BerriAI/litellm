@@ -9,6 +9,7 @@ use crate::{
     Error, ErrorDetail,
     anthropic::{
         beta_gated_fields::strip_beta_gated_request,
+        common_utils::strip_malformed_billing_metadata_from_system,
         messages::transformation::transform_messages_request,
     },
     base_llm::{
@@ -65,7 +66,9 @@ pub struct InvokeRequestSettings {
     pub custom_llm_provider: BetaProvider,
     pub beta_headers_provider: BetaProvider,
     pub filters_caller_betas: bool,
+    pub keeps_task_budgets_beta_with_a_task_budget: bool,
     pub drops_dangerous_tool_use_beta_without_safeguards: bool,
+    pub adds_interleaved_beta_for_injected_thinking: bool,
     pub extra_allowed_top_level_fields: &'static [&'static str],
     pub context_management_edits: &'static [(&'static str, &'static str)],
 }
@@ -74,7 +77,9 @@ pub const BEDROCK_INVOKE_REQUEST_SETTINGS: InvokeRequestSettings = InvokeRequest
     custom_llm_provider: BetaProvider::Bedrock,
     beta_headers_provider: BetaProvider::Bedrock,
     filters_caller_betas: true,
+    keeps_task_budgets_beta_with_a_task_budget: true,
     drops_dangerous_tool_use_beta_without_safeguards: true,
+    adds_interleaved_beta_for_injected_thinking: false,
     extra_allowed_top_level_fields: &[],
     context_management_edits: &BEDROCK_INVOKE_CONTEXT_MANAGEMENT_EDITS,
 };
@@ -468,7 +473,7 @@ fn clear_thinking_edit_context(
     Ok(context.keeping_clear_thinking_edits())
 }
 
-/// Port of Python's `_remove_ttl_from_cache_control._sanitize_cache_control`.
+/// Port of Python's `_bedrock_cache_control`.
 fn sanitize_cache_control(cache_control: &mut Value, supports_ttl: bool) {
     let Value::Object(cache_control) = cache_control else {
         return;
@@ -484,7 +489,7 @@ fn sanitize_cache_control(cache_control: &mut Value, supports_ttl: bool) {
     }
 }
 
-/// Port of Python's `_remove_ttl_from_cache_control._process_content_list`.
+/// Port of Python's `with_bedrock_cache_controls` for one list of blocks.
 fn process_content_list(blocks: &mut [Value], supports_ttl: bool) {
     blocks
         .iter_mut()
@@ -492,7 +497,8 @@ fn process_content_list(blocks: &mut [Value], supports_ttl: bool) {
         .for_each(|cache_control| sanitize_cache_control(cache_control, supports_ttl));
 }
 
-/// Port of Python's `_remove_ttl_from_cache_control`.
+/// Port of Python's `_remove_ttl_from_cache_control`, which also sanitizes the blocks inside each
+/// `tool_result`'s `content`. It edits the body Rust built, never the caller's objects.
 fn remove_ttl_from_cache_control(body: &mut Body, supports_ttl: bool) {
     if let Some(Value::Array(tools)) = body.get_mut("tools") {
         process_content_list(tools, supports_ttl);
@@ -505,15 +511,28 @@ fn remove_ttl_from_cache_control(body: &mut Body, supports_ttl: bool) {
             .iter_mut()
             .filter_map(|message| message.get_mut("content"))
             .filter_map(Value::as_array_mut)
-            .for_each(|content| process_content_list(content, supports_ttl));
+            .for_each(|content| {
+                process_content_list(content, supports_ttl);
+                content
+                    .iter_mut()
+                    .filter_map(tool_result_content)
+                    .for_each(|inner| process_content_list(inner, supports_ttl));
+            });
     }
 }
 
+fn tool_result_content(block: &mut Value) -> Option<&mut Vec<Value>> {
+    if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+        return None;
+    }
+    block.get_mut("content").and_then(Value::as_array_mut)
+}
+
 /// The caller's params with their tools shaped as Python's Bedrock invoke transform shapes the
-/// caller's own tool dicts in place, which its logs then show.
+/// caller's own tool dicts in place, which its logs then show. Python drops the `cache_control`
+/// fields Bedrock refuses only on copies, so the logged tools keep them.
 pub(crate) fn with_logged_tools(
     params: MessagesOptionalParams,
-    context: &MessagesTransformContext,
 ) -> Result<MessagesOptionalParams, Error> {
     let Some(tools) = params.tools else {
         return Ok(params);
@@ -523,14 +542,6 @@ pub(crate) fn with_logged_tools(
         "tools".to_owned(),
         serde_json::to_value(tools).map_err(failed)?,
     )]);
-    remove_ttl_from_cache_control(
-        &mut body,
-        context
-            .thinking
-            .capabilities
-            .bedrock
-            .supports_prompt_cache_ttl,
-    );
     normalize_custom_field_on_tools(&mut body);
     normalize_tool_input_schema_types_for_bedrock_invoke(&mut body);
     ensure_bedrock_anthropic_messages_tool_names(&mut body);
@@ -609,6 +620,16 @@ pub(crate) fn transform_anthropic_messages_request(
         context.drops_unsupported_params,
         settings.custom_llm_provider,
     );
+    let request = MessagesRequest {
+        params: MessagesOptionalParams {
+            system: request
+                .params
+                .system
+                .and_then(strip_malformed_billing_metadata_from_system),
+            ..request.params
+        },
+        ..request
+    };
     let mut body = to_body(&request)?;
     let shared_params = body.clone();
     if requested_display_updates {
@@ -830,7 +851,7 @@ mod tests {
     #[case::ttl_dropped_without_support(false, json!({"type": "ephemeral", "ttl": "1h", "scope": "global"}), json!({"type": "ephemeral"}))]
     #[case::ttl_kept_with_support(true, json!({"type": "ephemeral", "ttl": "1h", "scope": "global"}), json!({"type": "ephemeral", "ttl": "1h"}))]
     #[case::unknown_ttl_dropped_with_support(true, json!({"type": "ephemeral", "ttl": "2h"}), json!({"type": "ephemeral"}))]
-    fn cache_control_keeps_only_supported_ttl_on_tools_system_and_messages(
+    fn cache_control_keeps_only_supported_ttl_on_tools_system_messages_and_tool_results(
         #[case] supports_ttl: bool,
         #[case] cache_control: Value,
         #[case] expected: Value,
@@ -838,16 +859,28 @@ mod tests {
         let mut request = body(json!({
             "tools": [{"name": "get_weather", "input_schema": {"type": "object"}, "cache_control": cache_control.clone()}],
             "system": [{"type": "text", "text": "You are helpful.", "cache_control": cache_control.clone()}],
-            "messages": [{"role": "user", "content": [{"type": "text", "text": "Hello", "cache_control": cache_control}]}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "Hello", "cache_control": cache_control.clone()}]},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}}]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "cache_control": cache_control.clone(),
+                    "content": [{"type": "text", "text": "Sunny", "cache_control": cache_control}],
+                }]},
+            ],
         }));
         remove_ttl_from_cache_control(&mut request, supports_ttl);
+        let tool_result = &request["messages"][2]["content"][0];
         assert_eq!(
             (
                 &request["tools"][0]["cache_control"],
                 &request["system"][0]["cache_control"],
                 &request["messages"][0]["content"][0]["cache_control"],
+                &tool_result["cache_control"],
+                &tool_result["content"][0]["cache_control"],
             ),
-            (&expected, &expected, &expected)
+            (&expected, &expected, &expected, &expected, &expected)
         );
     }
 
@@ -1045,27 +1078,35 @@ mod tests {
         );
     }
 
-    #[test]
-    fn clear_thinking_edit_is_never_forwarded() {
+    #[rstest]
+    #[case::enabled_thinking(
+        MessagesModelCapabilities::default(),
+        json!({"type": "enabled", "budget_tokens": 1024}),
+        json!(["context-management-2025-06-27"])
+    )]
+    #[case::adaptive_thinking(
+        adaptive(),
+        json!({"type": "adaptive"}),
+        json!(["context-management-2025-06-27"])
+    )]
+    fn clear_thinking_edit_is_never_forwarded(
+        #[case] capabilities: MessagesModelCapabilities,
+        #[case] thinking: Value,
+        #[case] betas: Value,
+    ) {
         let wire = transformed(
             hello(
                 "anthropic.claude-sonnet-4-5",
                 json!({"max_tokens": 32000, "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}, {"type": "clear_tool_uses_20250919"}]}}),
             ),
-            MessagesModelCapabilities::default(),
+            capabilities,
         );
         assert_eq!(
             wire["context_management"],
             json!({"edits": [{"type": "clear_tool_uses_20250919"}]})
         );
-        assert_eq!(
-            wire["thinking"],
-            json!({"type": "enabled", "budget_tokens": 1024})
-        );
-        assert_eq!(
-            wire["anthropic_beta"],
-            json!(["context-management-2025-06-27"])
-        );
+        assert_eq!(wire["thinking"], thinking);
+        assert_eq!(wire["anthropic_beta"], betas);
     }
 
     #[rstest]
@@ -1135,6 +1176,46 @@ mod tests {
             MessagesModelCapabilities::default(),
         );
         assert_eq!(wire.get("compaction").cloned(), expected);
+    }
+
+    #[rstest]
+    #[case::claude_code_attribution_stays(
+        "x-anthropic-billing-header: cc_version=2.1.350.a1b; cc_entrypoint=cli; cch=1a2b3;",
+        json!([
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.350.a1b; cc_entrypoint=cli; cch=1a2b3;"},
+            {"type": "text", "text": "be terse"},
+            {"type": "text", "text": "x-anthropic-billing-header: private"},
+            {"type": "text", "text": "leading"}
+        ]),
+    )]
+    #[case::leading_billing_prefix_without_claude_code_fields_drops(
+        "x-anthropic-billing-header: team=qa",
+        json!([
+            {"type": "text", "text": "be terse"},
+            {"type": "text", "text": "x-anthropic-billing-header: private"},
+            {"type": "text", "text": "leading"}
+        ]),
+    )]
+    fn only_a_claude_code_billing_block_leads_the_bedrock_system_prompt(
+        #[case] billing: &str,
+        #[case] expected: Value,
+    ) {
+        let wire = transformed(
+            json!({
+                "model": "anthropic.claude-3",
+                "max_tokens": 10,
+                "system": [{"type": "text", "text": billing}, {"type": "text", "text": "be terse"}],
+                "messages": [
+                    {"role": "system", "content": [
+                        {"type": "text", "text": "x-anthropic-billing-header: private"},
+                        {"type": "text", "text": "leading"}
+                    ]},
+                    {"role": "user", "content": "hi"},
+                ],
+            }),
+            MessagesModelCapabilities::default(),
+        );
+        assert_eq!(wire["system"], expected);
     }
 
     #[test]

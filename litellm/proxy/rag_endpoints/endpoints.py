@@ -11,12 +11,12 @@ import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
-import orjson
+import meteorjson
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import ORJSONResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 from pydantic import TypeAdapter
 from starlette.datastructures import UploadFile
 from typing_extensions import TypedDict
@@ -30,11 +30,12 @@ from litellm.integrations.vector_store_integrations.vector_store_pre_call_hook i
 from litellm.litellm_core_utils.core_helpers import require_attributes, require_get
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.proxy._types import *
-from litellm.proxy.auth.auth_utils import get_request_route, is_request_body_safe
+from litellm.proxy.auth.auth_utils import get_request_route, is_request_body_safe, without_stored_credential_names
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
     open_sse_before_first_byte,
+    proxy_exception_from_route_error,
     refuse_s3_media_the_key_may_not_read,
     ttft_keepalive_interval,
 )
@@ -45,6 +46,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     read_request_body,
     safe_get_request_headers,
 )
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.openai_files_endpoints.common_utils import (
     EXPLICIT_CREDENTIAL_KEYS,
     ManagedProviderFileRegistrar,
@@ -239,6 +241,15 @@ def _vertex_target_message(field: str) -> str:
     )
 
 
+def _checked_vector_store_config(
+    vector_store_config: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
+) -> Mapping[str, object]:
+    """A proxy admin may name any stored credential on a model-less ingest, which has no deployment to opt in."""
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        return vector_store_config
+    return without_stored_credential_names(vector_store_config)
+
+
 def _vertex_target_is_checked(
     vector_store_config: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
@@ -376,7 +387,7 @@ def _forwarded_store_credentials(
 
 
 def _with_body_drop_params(request_data: Mapping[str, object], body: Mapping[str, object]) -> Mapping[str, object]:
-    if body.get("drop_params") is not True:
+    if body.get("drop_params", body.get("best_effort")) is not True:
         return request_data
     return MappingProxyType({**request_data, "drop_params": True})
 
@@ -387,7 +398,7 @@ async def _rag_ingest_body(request: Request) -> Mapping[str, object]:
         return body
     form_request: Final = body.get("request")
     parsed: Final[object] = (
-        orjson.loads(form_request) if isinstance(form_request, (str, bytes)) and form_request else None
+        meteorjson.loads(form_request) if isinstance(form_request, (str, bytes)) and form_request else None
     )
     return (
         _TEAM_PROVIDER_CREDENTIALS_ADAPTER.validate_python(parsed) if isinstance(parsed, dict) else MappingProxyType({})
@@ -451,6 +462,44 @@ def _first_choice_search_results(response: ModelResponse) -> Mapping[str, object
     if not isinstance(first_choice, Choices) or first_choice.message.provider_specific_fields is None:
         return None
     return _as_string_keyed_mapping(first_choice.message.provider_specific_fields.get("search_results"))
+
+
+@runtime_checkable
+class _MessageFileAccessChecker(Protocol):
+    def get_file_ids_from_messages(self, messages: Sequence[Mapping[str, object]]) -> Sequence[str]: ...
+
+    async def check_file_ids_access(
+        self,
+        file_ids: Sequence[str],
+        user_api_key_dict: UserAPIKeyAuth,
+        *,
+        include_gemini_files_api_uris: bool = False,
+    ) -> None: ...
+
+
+class _MessageFileRefused(Exception):
+    def __init__(self, error: ProxyException) -> None:
+        super().__init__(error.message)
+        self.error: Final = error
+
+
+async def _refuse_files_the_key_may_not_read(
+    data: Mapping[str, object],
+    user_api_key_dict: UserAPIKeyAuth,
+    general_settings: Mapping[str, object],
+    managed_files_obj: object | None,
+) -> None:
+    await refuse_s3_media_the_key_may_not_read(data, user_api_key_dict, general_settings, managed_files_obj)
+    messages: Final = _as_list(data.get("messages"))
+    if messages is None or not isinstance(managed_files_obj, _MessageFileAccessChecker):
+        return
+    file_ids: Final = managed_files_obj.get_file_ids_from_messages(
+        tuple(filter(None, map(_as_string_keyed_mapping, messages)))
+    )
+    try:
+        await managed_files_obj.check_file_ids_access(file_ids, user_api_key_dict, include_gemini_files_api_uris=True)
+    except HTTPException as error:
+        raise _MessageFileRefused(proxy_exception_from_route_error(error)) from error
 
 
 async def _with_managed_search_result_ids(
@@ -746,7 +795,7 @@ async def parse_rag_ingest_request(
         # Parse JSON from 'request' form field (contains full request body as JSON)
         request_json_str: Final[str | bytes | None] = form_data.get("request")
         if request_json_str:
-            request_data: Final = orjson.loads(request_json_str)
+            request_data: Final = meteorjson.loads(request_json_str)
             ingest_options = request_data.get("ingest_options", {})
             file_url = request_data.get("file_url")
             file_id = request_data.get("file_id")
@@ -835,13 +884,13 @@ async def parse_rag_ingest_request(
 @router.post(
     "/v1/rag/ingest",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["rag"],
 )
 @router.post(
     "/rag/ingest",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["rag"],
 )
 async def rag_ingest(
@@ -906,7 +955,7 @@ async def rag_ingest(
         request_vector_store_config: Final = ingest_options.get("vector_store", {})
         try:
             is_request_body_safe(
-                request_body=request_vector_store_config,
+                request_body=_checked_vector_store_config(request_vector_store_config, user_api_key_dict),
                 general_settings=general_settings,
                 llm_router=llm_router,
                 model="",
@@ -1044,13 +1093,13 @@ async def rag_ingest(
 @router.post(
     "/v1/rag/query",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["rag"],
 )
 @router.post(
     "/rag/query",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["rag"],
 )
 async def rag_query(
@@ -1191,9 +1240,8 @@ async def rag_query(
                 {key: value for key, value in retrieval_config.items() if key not in EXPLICIT_CREDENTIAL_KEYS}
             )
         )
-        await refuse_s3_media_the_key_may_not_read(
-            data, user_api_key_dict, general_settings, proxy_logging_obj.get_proxy_hook("managed_files")
-        )
+        managed_files_obj: Final = proxy_logging_obj.get_proxy_hook("managed_files")
+        await _refuse_files_the_key_may_not_read(data, user_api_key_dict, general_settings, managed_files_obj)
         request_data: Final[dict[str, object]] = await add_litellm_data_to_request(
             data={},
             request=request,
@@ -1266,10 +1314,10 @@ async def rag_query(
 
         response: Final = await query()
         fastapi_response.headers.update(custom_headers_for(response))
-        return await _with_managed_search_result_ids(
-            response, proxy_logging_obj.get_proxy_hook("managed_files"), user_api_key_dict
-        )
+        return await _with_managed_search_result_ids(response, managed_files_obj, user_api_key_dict)
 
+    except _MessageFileRefused as refused:
+        raise refused.error from refused
     except HTTPException:
         raise
     except Exception as e:

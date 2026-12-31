@@ -4,7 +4,7 @@ Google AI Image Generation Cost Calculator
 
 from typing import Final
 
-from litellm.cost.shared.utils import (
+from litellm.cost.shared.image_token_cost import (
     ImageTokenCostReporter,
     calculate_image_response_cost_from_usage,
     calculate_image_response_web_search_cost,

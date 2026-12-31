@@ -4,6 +4,7 @@ use litellm_db::Call;
 
 use super::queries::{self, Credential};
 use crate::Database;
+use crate::database::DefaultSchema;
 
 const FIND_CREDENTIALS: Call = Call {
     call_type: "find_many",
@@ -27,7 +28,11 @@ impl CredentialRepository {
         self.database
             .run(FIND_CREDENTIALS, || async {
                 let mut session = self.database.writer_preferred_session().await?;
-                queries::find_credentials(session.executor()).await
+                session
+                    .query(DefaultSchema::Public, async |db| {
+                        queries::find_credentials(db).await
+                    })
+                    .await
             })
             .await
     }

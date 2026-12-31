@@ -635,6 +635,73 @@ async def test_a_caller_that_handed_off_accounting_still_leaves_the_marker_alone
     assert data["status"] == "complete"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reported_status", "poller_owns", "expect_status_written"),
+    (
+        ("cancelled", True, False),
+        ("failed", True, False),
+        ("expired", True, False),
+        ("completed", True, True),
+        ("cancelled", False, True),
+        ("failed", False, True),
+    ),
+    ids=(
+        "cancelled_preserves_stored_status_for_poller",
+        "failed_preserves_stored_status_for_poller",
+        "expired_preserves_stored_status_for_poller",
+        "completed_writes_complete_status_for_poller",
+        "cancelled_writes_status_without_poller",
+        "failed_writes_status_without_poller",
+    ),
+)
+async def test_update_batch_in_database_preserves_stored_status_when_poller_owns_unpolled_terminal_batch(
+    monkeypatch, reported_status: str, poller_owns: bool, expect_status_written: bool
+):
+    import json
+    import litellm.proxy.openai_files_endpoints.common_utils as cu
+
+    monkeypatch.setattr(cu, "ensure_batch_response_managed_file_ids", AsyncMock())
+
+    prisma_client = MagicMock()
+    update_mock = AsyncMock()
+    prisma_client.db.litellm_managedobjecttable.update = update_mock
+
+    db_batch_object = MagicMock()
+    db_batch_object.status = "in_progress"
+
+    batch = LiteLLMBatch(
+        id="unified-batch-id",
+        object="batch",
+        status=reported_status,
+        endpoint="/v1/chat/completions",
+        input_file_id="file-in",
+        output_file_id="file-out",
+        completion_window="24h",
+        created_at=1234567890,
+    )
+
+    await cu.update_batch_in_database(
+        batch_id="unified-batch-id",
+        unified_batch_id="unified-batch-id",
+        response=batch,
+        managed_files_obj=MagicMock(),
+        prisma_client=prisma_client,
+        verbose_proxy_logger=MagicMock(),
+        db_batch_object=db_batch_object,
+        operation="retrieve",
+        poller_owns_accounting=poller_owns,
+    )
+
+    data = update_mock.await_args.kwargs["data"]
+    assert json.loads(data["file_object"])["status"] == reported_status
+    if expect_status_written:
+        expected = "complete" if reported_status == "completed" else reported_status
+        assert data["status"] == expected
+    else:
+        assert "status" not in data
+
+
 from openai.types.batch import BatchRequestCounts
 
 from litellm.proxy.openai_files_endpoints.common_utils import (
@@ -1256,6 +1323,40 @@ async def test_the_team_provider_deployment_carries_the_team_public_model_name()
     assert (deployment.deployment_id, deployment.public_model_name) == ("team-a-openai", "openai/*")
 
 
+def _openai_deployment(model_name: str, api_key: str, access_groups: tuple[str, ...] = ()) -> dict[str, object]:
+    return {
+        "model_name": model_name,
+        "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": api_key},
+        "model_info": {"access_groups": list(access_groups)},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key_models",
+    [["model-A"], ["model-A", "model-B"]],
+)
+async def test_model_less_credentials_follow_the_keys_own_models_whatever_its_team_lists(key_models: list[str]):
+    router: Final = Router(
+        model_list=[_openai_deployment("model-A", "model-a-key"), _openai_deployment("model-B", "model-b-key")]
+    )
+    caller: Final = UserAPIKeyAuth(
+        api_key="test-key", user_id="test-user", team_id="team-a", models=key_models, team_models=["model-B"]
+    )
+
+    credentials: Final = await model_less_provider_credentials(router, caller, "openai")
+
+    assert credentials is not None and credentials["api_key"] == "model-a-key"
+
+
+@pytest.mark.asyncio
+async def test_a_key_without_models_in_an_access_group_team_keeps_the_environment_credentials():
+    router: Final = Router(model_list=[_openai_deployment("group-model", "group-key", access_groups=("my-group",))])
+    caller: Final = UserAPIKeyAuth(api_key="test-key", user_id="test-user", team_id="team-a", team_models=["my-group"])
+
+    assert await model_less_provider_credentials(router, caller, "openai") is None
+
+
 @pytest.mark.asyncio
 async def test_a_key_with_only_an_accessible_non_team_deployment_has_no_team_provider_deployment():
     router: Final = Router(
@@ -1455,6 +1556,17 @@ def test_create_paths_keep_a_request_bucket_and_reads_keep_the_deployment_bucket
     assert create_with_bucket == {field: "team-a-bucket", "api_key": "sk-deployment"}
     assert create_without_bucket == {field: "model-bucket", "api_key": "sk-deployment"}
     assert read_with_bucket == {field: "model-bucket", "api_key": "sk-deployment"}
+
+
+@pytest.mark.parametrize("blank", [None, ""])
+@pytest.mark.parametrize("field", ["s3_bucket_name", "s3_output_bucket_name"])
+def test_a_create_path_keeps_the_deployment_bucket_over_a_blank_request_bucket(field: str, blank: str | None) -> None:
+    deployment: Final = {"custom_llm_provider": "bedrock", field: "model-bucket"}
+    create: Final[dict[str, object]] = {field: blank}
+
+    prepare_data_with_credentials(data=create, credentials=dict(deployment), keep_request_buckets=True)
+
+    assert create[field] == "model-bucket"
 
 
 @pytest.mark.parametrize(

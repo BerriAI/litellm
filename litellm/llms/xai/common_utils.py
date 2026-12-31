@@ -1,3 +1,4 @@
+import re
 from collections.abc import Iterable, Mapping
 from typing import Final
 
@@ -5,7 +6,7 @@ import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 import litellm
-from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
@@ -24,6 +25,15 @@ def xai_reported_cost_in_usd(cost_in_usd_ticks: object) -> float | None:
     if cost_in_usd_ticks < 0:
         return None
     return cost_in_usd_ticks / USD_TICKS_PER_DOLLAR
+
+
+_SERVED_AS_GROK_4_3: Final = re.compile(r"grok-[34](?![.\d])")
+
+
+def xai_served_model(model: str) -> str:
+    """The model xAI answers a request for `model` with, grok-4.3 for every grok-3 and grok-4 name it retired:
+    https://docs.x.ai/developers/migration/may-15-retirement"""
+    return "grok-4.3" if _SERVED_AS_GROK_4_3.match(model) else model
 
 
 class XAIModelInfo(BaseLLMModelInfo):
@@ -97,7 +107,7 @@ class XAIModelInfo(BaseLLMModelInfo):
                 "XAI API base or key is not set. Set XAI_API_BASE and provide an xAI API key via api_key, litellm.xai_key, or XAI_API_KEY."
             )
         response: Final = litellm.module_level_client.get(
-            url=join_api_base(api_base, "v1/models"),
+            url=join_api_base(ensure_api_route(api_base, "v1"), "models"),
             headers={"Authorization": f"Bearer {api_key}"},
         )
 

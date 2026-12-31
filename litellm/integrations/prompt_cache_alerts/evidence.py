@@ -164,7 +164,7 @@ def cacheable_prefix(body: object, key: bytes) -> PrefixEvidence:
 
 
 def _keyed_digest(key: bytes, data: bytes) -> str:
-    """Keyed BLAKE2b, or the FIPS provider's HMAC-SHA256 of the data's SHA-256 when general_settings.fips_mode is on."""
+    """Keyed BLAKE2b, or the FIPS provider's HMAC-SHA256 of the data's SHA-256 when fips_mode is on."""
     return (
         hmac.digest(key, hashlib.sha256(data).digest(), "sha256").hex()
         if fips_mode_active()
@@ -177,7 +177,7 @@ def keyed_digest(key: bytes, *parts: str | None) -> str:
 
 
 def fingerprint_key(salt: str) -> bytes:
-    """BLAKE2b of the salt, or a KBKDF key from LITELLM_SALT_KEY when general_settings.fips_mode is on."""
+    """BLAKE2b of the salt, or a KBKDF key from LITELLM_SALT_KEY when fips_mode is on."""
     return (
         bytes.fromhex(derive_key_from_salt_key(b"litellm-prompt-cache:fingerprint:", b""))
         if fips_mode_active()

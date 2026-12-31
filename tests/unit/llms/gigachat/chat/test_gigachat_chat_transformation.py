@@ -13,7 +13,10 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+import respx
 
+import litellm
+from litellm.llms.gigachat import file_handler
 from litellm.llms.gigachat.chat.transformation import (
     GigaChatConfig,
     GigaChatError,
@@ -886,3 +889,48 @@ class TestUploadImage:
     def test_upload_image_failure_returns_none(self, mock_upload):
         result = self.config._upload_image("https://example.com/img.jpg")
         assert result is None
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize(
+    ("env", "call_params", "expected_bearer"),
+    (
+        ({"GIGACHAT_ACCESS_TOKEN": "env-token"}, {"gigachat_access_token": "caller-token"}, "caller-token"),
+        ({"GIGACHAT_ACCESS_TOKEN": "env-token"}, {}, "env-token"),
+    ),
+    ids=("own access token", "env fallback"),
+)
+def test_an_image_part_is_uploaded_with_the_calls_own_access_token(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    env: dict[str, str],
+    call_params: dict[str, str],
+    expected_bearer: str,
+):
+    for name in ("GIGACHAT_ACCESS_TOKEN", "GIGACHAT_CREDENTIALS", "GIGACHAT_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    file_handler._file_cache.clear()
+    upload_route: Final = respx_mock.post("https://gigachat.example/api/v1/files").mock(
+        return_value=httpx.Response(200, json={"id": "file-1"})
+    )
+    chat_route: Final = respx_mock.post("https://gigachat.example/api/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    image_part: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+
+    litellm.completion(
+        model="gigachat/GigaChat",
+        messages=[{"role": "user", "content": [{"type": "text", "text": "describe"}, image_part]}],
+        api_base="https://gigachat.example/api/v1",
+        **call_params,
+    )
+
+    assert upload_route.calls.last.request.headers["authorization"] == f"Bearer {expected_bearer}"
+    assert json.loads(chat_route.calls.last.request.content)["messages"][0]["attachments"] == ["file-1"]

@@ -52,11 +52,7 @@ DAILY_SPEND_TABLES: Final[Mapping[DailySpendEntity, DailySpendTable]] = MappingP
             records_cache_cost=True,
         ),
         "user": DailySpendTable(name="LiteLLM_DailyUserSpend", entity_id_column="user_id"),
-        "team": DailySpendTable(
-            name="LiteLLM_DailyTeamSpend",
-            entity_id_column="team_id",
-            parent_id_columns=("user_id", "ai_tool"),
-        ),
+        "team": DailySpendTable(name="LiteLLM_DailyTeamSpend", entity_id_column="team_id"),
         "org": DailySpendTable(
             name="LiteLLM_DailyOrganizationSpend",
             entity_id_column="organization_id",
@@ -260,8 +256,13 @@ def _insert_columns(table: DailySpendTable) -> tuple[str, ...]:
 def build_bulk_upsert(
     table: DailySpendTable,
     batch: Sequence[tuple[tuple[str, ...], SpendRow]],
+    defaulted_key_columns: tuple[str, ...] = (),
 ) -> tuple[str, tuple[SqlValue, ...]]:
-    """The single statement writing one merged batch, plus its positional arguments."""
+    """The single statement writing one merged batch, plus its positional arguments.
+
+    ``defaulted_key_columns`` are columns of a wider unique key an older release still
+    writes against. They are left to their column default on insert and only named in the
+    conflict target, so the statement arbitrates on that key until its destructive migration runs."""
     columns: Final = _insert_columns(table)
     quoted_table: Final = f'"{table.name}"'
     rows: Final = ", ".join(
@@ -283,10 +284,11 @@ def build_bulk_upsert(
         if table.carries_request_id
         else ""
     )
+    conflict_columns: Final = ("id",) if table.hashed_identity else (*_identity_columns(table), *defaulted_key_columns)
     sql: Final = (
         f'INSERT INTO {quoted_table} ({_quoted(columns)}, "updated_at")\n'
         f"VALUES {rows}\n"
-        f"ON CONFLICT ({_quoted(('id',) if table.hashed_identity else _identity_columns(table))}) DO UPDATE SET\n"
+        f"ON CONFLICT ({_quoted(conflict_columns)}) DO UPDATE SET\n"
         f"  {increments}{request_id_update},\n"
         f"  \"updated_at\" = (NOW() AT TIME ZONE 'UTC')"
     )

@@ -145,6 +145,17 @@ impl<H: Host> Gateway<H> {
         }
     }
 
+    /// Tells `exchanges` how long each HTTP exchange a route makes with a provider took.
+    pub fn with_exchange_observer(
+        self,
+        exchanges: Arc<dyn litellm_inference::outbound::ExchangeObserver>,
+    ) -> Self {
+        Self {
+            messages: self.messages.with_exchange_observer(exchanges),
+            ..self
+        }
+    }
+
     pub fn with_cache(self, cache: ResponseCaching) -> Self {
         Self {
             cache: Some(cache),

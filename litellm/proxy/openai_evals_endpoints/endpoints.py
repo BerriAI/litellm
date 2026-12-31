@@ -4,12 +4,13 @@ OpenAI Evals API endpoints - /v1/evals
 
 from typing import Final
 
-import orjson
+import meteorjson
 from fastapi import APIRouter, Depends, Request, Response
 
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_utils.http_parsing_utils import read_json_route_body
 from litellm.types.llms.openai_evals import (
     CancelEvalResponse,
     CancelRunResponse,
@@ -73,8 +74,8 @@ async def create_eval(
     )
 
     # Read request body
-    body: Final = await request.body()
-    data: Final = orjson.loads(body) if body else {}
+    body: Final = await read_json_route_body(request)
+    data: Final = meteorjson.loads(body) if body else {}
 
     # Extract model for routing (header > query > body)
     # When using extra_body={"model": "..."}, the OpenAI SDK merges it into the body
@@ -163,8 +164,8 @@ async def list_evals(
     )
 
     # Read request body (optional for GET)
-    body: Final = await request.body()
-    data: Final = orjson.loads(body) if body else {}
+    body: Final = await read_json_route_body(request)
+    data: Final = meteorjson.loads(body) if body else {}
 
     # Use query params if not in body
     if "limit" not in data and limit is not None:
@@ -260,8 +261,8 @@ async def get_eval(
     )
 
     # Read request body (optional for GET)
-    body: Final = await request.body()
-    data: Final = orjson.loads(body) if body else {}
+    body: Final = await read_json_route_body(request)
+    data: Final = meteorjson.loads(body) if body else {}
 
     # Set eval_id from path parameter
     data["eval_id"] = eval_id
@@ -350,8 +351,8 @@ async def update_eval(
     )
 
     # Read request body
-    body: Final = await request.body()
-    data: Final = orjson.loads(body) if body else {}
+    body: Final = await read_json_route_body(request)
+    data: Final = meteorjson.loads(body) if body else {}
 
     # Set eval_id from path parameter
     data["eval_id"] = eval_id
@@ -438,8 +439,8 @@ async def delete_eval(
     )
 
     # Read request body (optional for DELETE)
-    body: Final = await request.body()
-    data: Final = orjson.loads(body) if body else {}
+    body: Final = await read_json_route_body(request)
+    data: Final = meteorjson.loads(body) if body else {}
 
     # Set eval_id from path parameter
     data["eval_id"] = eval_id
@@ -526,8 +527,8 @@ async def cancel_eval(
     )
 
     # Read request body (optional for cancel)
-    body: Final = await request.body()
-    data: Final = orjson.loads(body) if body else {}
+    body: Final = await read_json_route_body(request)
+    data: Final = meteorjson.loads(body) if body else {}
 
     # Set eval_id from path parameter
     data["eval_id"] = eval_id
@@ -625,8 +626,8 @@ async def create_run(
     )
 
     # Read request body
-    body: Final = await request.body()
-    data: Final = orjson.loads(body) if body else {}
+    body: Final = await read_json_route_body(request)
+    data: Final = meteorjson.loads(body) if body else {}
 
     # Set eval_id from path parameter
     data["eval_id"] = eval_id
@@ -898,8 +899,8 @@ async def cancel_run(
     )
 
     # Read request body (optional for cancel)
-    body: Final = await request.body()
-    data: Final = orjson.loads(body) if body else {}
+    body: Final = await read_json_route_body(request)
+    data: Final = meteorjson.loads(body) if body else {}
 
     # Set eval_id and run_id from path parameters
     data["eval_id"] = eval_id
@@ -987,8 +988,8 @@ async def delete_run(
     )
 
     # Read request body (optional for delete)
-    body: Final = await request.body()
-    data: Final = orjson.loads(body) if body else {}
+    body: Final = await read_json_route_body(request)
+    data: Final = meteorjson.loads(body) if body else {}
 
     # Set eval_id and run_id from path parameters
     data["eval_id"] = eval_id

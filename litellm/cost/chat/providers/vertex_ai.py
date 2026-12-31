@@ -5,11 +5,9 @@ from typing import Final, Literal
 
 import litellm
 from litellm import verbose_logger
-from litellm.cost.shared.utils import (
-    generic_cost_per_token,
-    get_vertex_regional_endpoint_uplift,
-    is_above_128k,
-)
+from litellm.cost.shared.rate_keys import is_above_128k
+from litellm.cost.shared.token_cost import generic_cost_per_token
+from litellm.cost.shared.uplifts import get_vertex_regional_endpoint_uplift
 from litellm.types.utils import ModelInfo, ModelResponse, Usage
 
 """
@@ -67,6 +65,7 @@ def cost_per_character(
     completion_characters: float | None = None,
     service_tier: str | None = None,
     vertex_location: str | None = None,
+    row: ModelInfo | None = None,
 ) -> tuple[float, float]:
     """
     Calculates the cost per character for a given VertexAI model, input messages, and response object.
@@ -80,6 +79,7 @@ def cost_per_character(
           ("priority" for ON_DEMAND_PRIORITY, "flex" for FLEX/batch).
         - vertex_location: the Vertex AI location serving the request; non-global
           locations apply the model's regional-endpoint uplift multiplier
+        - row: the prices to bill instead of the model's cost map row
 
     Returns:
         Tuple[float, float] - prompt_cost_in_usd, completion_cost_in_usd
@@ -88,7 +88,7 @@ def cost_per_character(
         Exception if model requires >128k pricing, but model cost not mapped
     """
     ## GET MODEL INFO
-    model_info = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+    model_info = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider) if row is None else row
 
     ## CALCULATE INPUT COST
     if prompt_characters is None:
@@ -97,6 +97,7 @@ def cost_per_character(
             custom_llm_provider=custom_llm_provider,
             usage=usage,
             service_tier=service_tier,
+            row=row,
         )
     else:
         try:
@@ -105,19 +106,21 @@ def cost_per_character(
                 and model not in models_without_dynamic_pricing
             ):
                 ## check if character pricing, else default to token pricing
-                assert (
+                if not (
                     "input_cost_per_character_above_128k_tokens" in model_info
                     and model_info["input_cost_per_character_above_128k_tokens"] is not None
-                ), (
-                    f"model info for model={model} does not have 'input_cost_per_character_above_128k_tokens'-pricing for > 128k tokens\nmodel_info={model_info}"
-                )
+                ):
+                    raise ValueError(
+                        f"model info for model={model} does not have 'input_cost_per_character_above_128k_tokens'-pricing for > 128k tokens\nmodel_info={model_info}"
+                    )
                 prompt_cost = prompt_characters * model_info["input_cost_per_character_above_128k_tokens"]
             else:
-                assert (
+                if not (
                     "input_cost_per_character" in model_info and model_info["input_cost_per_character"] is not None
-                ), (
-                    f"model info for model={model} does not have 'input_cost_per_character'-pricing\nmodel_info={model_info}"
-                )
+                ):
+                    raise ValueError(
+                        f"model info for model={model} does not have 'input_cost_per_character'-pricing\nmodel_info={model_info}"
+                    )
                 prompt_cost = prompt_characters * model_info["input_cost_per_character"]
         except Exception as e:
             verbose_logger.debug(
@@ -129,6 +132,7 @@ def cost_per_character(
                 custom_llm_provider=custom_llm_provider,
                 usage=usage,
                 service_tier=service_tier,
+                row=row,
             )
 
     ## CALCULATE OUTPUT COST
@@ -138,6 +142,7 @@ def cost_per_character(
             custom_llm_provider=custom_llm_provider,
             usage=usage,
             service_tier=service_tier,
+            row=row,
         )
     else:
         completion_tokens: Final = usage.completion_tokens
@@ -146,19 +151,21 @@ def cost_per_character(
                 is_above_128k(tokens=completion_characters * 4)  # 1 token = 4 char
                 and model not in models_without_dynamic_pricing
             ):
-                assert (
+                if not (
                     "output_cost_per_character_above_128k_tokens" in model_info
                     and model_info["output_cost_per_character_above_128k_tokens"] is not None
-                ), (
-                    f"model info for model={model} does not have 'output_cost_per_character_above_128k_tokens' pricing\nmodel_info={model_info}"
-                )
+                ):
+                    raise ValueError(
+                        f"model info for model={model} does not have 'output_cost_per_character_above_128k_tokens' pricing\nmodel_info={model_info}"
+                    )
                 completion_cost = completion_tokens * model_info["output_cost_per_character_above_128k_tokens"]
             else:
-                assert (
+                if not (
                     "output_cost_per_character" in model_info and model_info["output_cost_per_character"] is not None
-                ), (
-                    f"model info for model={model} does not have 'output_cost_per_character'-pricing\nmodel_info={model_info}"
-                )
+                ):
+                    raise ValueError(
+                        f"model info for model={model} does not have 'output_cost_per_character'-pricing\nmodel_info={model_info}"
+                    )
                 completion_cost = completion_characters * model_info["output_cost_per_character"]
         except Exception as e:
             verbose_logger.debug(
@@ -170,6 +177,7 @@ def cost_per_character(
                 custom_llm_provider=custom_llm_provider,
                 usage=usage,
                 service_tier=service_tier,
+                row=row,
             )
 
     vertex_uplift: Final = get_vertex_regional_endpoint_uplift(model_info, vertex_location)
@@ -208,6 +216,7 @@ def cost_per_token(
     usage: Usage,
     service_tier: str | None = None,
     vertex_location: str | None = None,
+    row: ModelInfo | None = None,
 ) -> tuple[float, float]:
     """
     Calculates the cost per token for a given model, prompt tokens, and completion tokens.
@@ -221,6 +230,7 @@ def cost_per_token(
           ("priority" for ON_DEMAND_PRIORITY, "flex" for FLEX/batch).
         - vertex_location: the Vertex AI location serving the request; non-global
           locations apply the model's regional-endpoint uplift multiplier
+        - row: the prices to bill instead of the model's cost map row
 
     Returns:
         Tuple[float, float] - prompt_cost_in_usd, completion_cost_in_usd
@@ -230,7 +240,9 @@ def cost_per_token(
     """
 
     ## GET MODEL INFO
-    model_info: Final = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+    model_info: Final = (
+        litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider) if row is None else row
+    )
 
     ## HANDLE 128k+ PRICING
     input_cost_per_token_above_128k_tokens: Final = model_info.get("input_cost_per_token_above_128k_tokens")
@@ -249,6 +261,7 @@ def cost_per_token(
         usage=usage,
         service_tier=service_tier,
         vertex_location=vertex_location,
+        model_info=row,
     )
 
 

@@ -2067,6 +2067,31 @@ async def test_the_logger_registry_and_the_borrowing_check_find_the_native(
     assert found == (True, True, True), found
 
 
+async def test_a_lookup_without_a_cache_returns_the_limiter_registered_at_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import (
+        _init_custom_logger_compatible_class,  # pyright: ignore[reportPrivateUsage]  # the registry's own builder
+    )
+    from litellm.proxy.hooks import model_capacity_native
+
+    monkeypatch.setattr(model_capacity_native, "_REGISTERED", type(model_capacity_native._REGISTERED)())  # pyright: ignore[reportPrivateUsage]  # a fresh registration for this test
+    before_startup: Final = _init_custom_logger_compatible_class(
+        "dynamic_rate_limiter_v3", internal_usage_cache=None, llm_router=None
+    )
+    at_startup: Final = _init_custom_logger_compatible_class(
+        "dynamic_rate_limiter_v3", internal_usage_cache=DualCache(), llm_router=None
+    )
+    after_startup: Final = _init_custom_logger_compatible_class(
+        "dynamic_rate_limiter_v3", internal_usage_cache=None, llm_router=None
+    )
+    assert (before_startup, isinstance(at_startup, NativeDynamicRateLimiter), after_startup is at_startup) == (
+        None,
+        True,
+        True,
+    ), (before_startup, at_startup, after_startup)
+
+
 async def test_the_router_fallback_check_holds_a_fallback_through_the_native_like_python(
     monkeypatch: pytest.MonkeyPatch, isolated: Clock
 ) -> None:
@@ -2162,9 +2187,7 @@ async def test_a_fallback_refused_after_admission_gives_back_its_hold_and_the_re
 async def test_a_released_hold_is_not_refunded_again_by_the_failure_line_like_python(
     monkeypatch: pytest.MonkeyPatch, isolated: Clock
 ) -> None:
-    from litellm.proxy.common_request_processing import (
-        _release_pre_call_hold,  # pyright: ignore[reportPrivateUsage]  # the release under test
-    )
+    from litellm.proxy.common_request_processing import release_pre_call_hold
 
     _borrowing(monkeypatch, 0.0)
     for name in ("success_callback", "failure_callback", "_async_success_callback", "_async_failure_callback"):
@@ -2177,7 +2200,7 @@ async def test_a_released_hold_is_not_refunded_again_by_the_failure_line_like_py
     monkeypatch.setattr(litellm, "callbacks", [side.logger])
     proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())  # pyright: ignore[reportArgumentType]  # the proxy builds it from a DualCache too
     native: Final = await asyncio.create_task(
-        _release_twice(side, proxy_logging, team, scopes, _release_pre_call_hold), context=contextvars.Context()
+        _release_twice(side, proxy_logging, team, scopes, release_pre_call_hold), context=contextvars.Context()
     )
     golden.check(native)
     assert [[entry[3] for entry in counters if entry[2] == "tokens"] for counters in native] == [  # pyright: ignore[reportIndexIssue, reportUnknownVariableType, reportAttributeAccessIssue]  # counter rows
@@ -2215,9 +2238,7 @@ async def _release_twice(
 async def test_the_hold_release_reaches_the_dynamic_limiter_once(
     monkeypatch: pytest.MonkeyPatch, isolated: Clock
 ) -> None:
-    from litellm.proxy.common_request_processing import (
-        _release_pre_call_hold,  # pyright: ignore[reportPrivateUsage]  # the release under test
-    )
+    from litellm.proxy.common_request_processing import release_pre_call_hold
 
     router: Final = _router(("busy", 1000, 4))
     limiter: Final = NativeSide(router, isolated).logger
@@ -2235,7 +2256,7 @@ async def test_the_hold_release_reaches_the_dynamic_limiter_once(
     monkeypatch.setattr(litellm, "callbacks", [limiter, limiter])
     monkeypatch.setattr(litellm, "_async_failure_callback", [limiter, limiter])
     data: Final = Request(_key("plain"), "busy", "x0").data()
-    await _release_pre_call_hold(
+    await release_pre_call_hold(
         ProxyLogging(user_api_key_cache=DualCache()),  # pyright: ignore[reportArgumentType]  # the proxy builds it from a DualCache too
         data,
         ProxyRateLimitError(detail="a later hook's limit", headers={}),

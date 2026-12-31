@@ -98,6 +98,22 @@ async def test_mint_carries_the_role_the_proxy_enforces_for_the_user(load_user, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored", "stated"),
+    [
+        ({"user_email": "ada@example.com", "user_alias": "Ada Lovelace"}, ("ada@example.com", "Ada Lovelace")),
+        ({}, (None, None)),
+    ],
+)
+async def test_mint_states_the_email_and_name_the_proxy_stores_for_the_user(load_user, fetch_teams, stored, stated):
+    """An application that signs people in here shows who they are, and a user with neither is still minted for."""
+    load_user.return_value = _user(**stored)
+    minted = await mint_proxy_credential("u1", "team-a")
+    assert isinstance(minted, MintedProxyCredential)
+    assert (minted.user_email, minted.user_alias) == stated
+
+
+@pytest.mark.asyncio
 async def test_mint_refuses_a_teamless_grant_for_a_team_member(load_user, fetch_teams):
     """The consent page is the only place a team gets chosen, so a grant sealed without one
     is refused for a user with teams instead of minting an unscoped credential or drifting

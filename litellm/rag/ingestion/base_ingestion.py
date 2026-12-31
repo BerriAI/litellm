@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 from typing_extensions import ReadOnly
 
 import litellm
-from litellm._logging import verbose_logger
+from litellm._logging import redact_aws_sigv4_echoes, verbose_logger
 from litellm._uuid import uuid4
 from litellm.constants import DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE
 from litellm.litellm_core_utils.core_helpers import has_attributes, require_attributes
@@ -64,6 +64,10 @@ class _OcrPage(Protocol):
 
 def _vector_store_provider(vector_store_config: Mapping[str, object]) -> object:
     return vector_store_config.get("custom_llm_provider", "openai")
+
+
+def _default_chunk_overlap(chunk_size: int) -> int:
+    return DEFAULT_CHUNK_OVERLAP if DEFAULT_CHUNK_OVERLAP < chunk_size else chunk_size // 5
 
 
 class BaseRAGIngestion(ABC):
@@ -263,7 +267,7 @@ class BaseRAGIngestion(ABC):
         # Extract RecursiveCharacterTextSplitter args
         splitter_args: Final = self.chunking_strategy or {}
         chunk_size: Final = splitter_args.get("chunk_size", DEFAULT_CHUNK_SIZE)
-        chunk_overlap: Final = splitter_args.get("chunk_overlap", DEFAULT_CHUNK_OVERLAP)
+        chunk_overlap: Final = splitter_args.get("chunk_overlap", _default_chunk_overlap(chunk_size))
         separators: Final = splitter_args.get("separators", None)
 
         text_splitter: Final = (
@@ -405,6 +409,6 @@ class BaseRAGIngestion(ABC):
                 status="failed",
                 vector_store_id="",
                 file_id=None,
-                error=str(e),
+                error=redact_aws_sigv4_echoes(str(e)),
                 error_status_code=error_status_code if isinstance(error_status_code, int) else None,
             )

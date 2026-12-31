@@ -141,8 +141,10 @@ pub use crate::{
     },
     call::RouterResponse,
     config::{Op, RouterConfig, RouterDynamicConfig},
-    error::{AttemptError, ConfigError, Error, FailureKind, RaisedAt, RaisedBy, Refused},
-    health::{Clock, Health, Outcome, SystemClock},
+    error::{
+        AttemptError, ConfigError, Error, FailedPod, FailureKind, RaisedAt, RaisedBy, Refused,
+    },
+    health::{Clock, Cooled, Health, Outcome, SystemClock},
     host::{
         Attempt, AttemptFailure, Blocked, BuildPath, Built, CallError, CallbackFiltered,
         DeploymentBuildCall, Provided, Raised, RegistryHost, RetryCause, RouterEvent, RouterHost,
@@ -232,7 +234,7 @@ impl<'a, H: RouterHost> Call<'a, H> {
             AttemptFailure::Failed { facts, raised: own } => (
                 own,
                 Error::Attempt {
-                    failure: facts,
+                    failure: Box::new(facts),
                     raised_by: RaisedBy::Host(slot),
                 },
             ),
@@ -321,10 +323,10 @@ impl Core {
         id: &str,
         failure: &AttemptError,
         report: &FailureReport,
-    ) -> Result<Option<std::time::Duration>, Error> {
+    ) -> Result<Option<Cooled>, Error> {
         let health = Health::new(cache, self.clock.clone());
         if !report.uncounted && !failure.outside_deployment {
-            health.count_failure(id).await?;
+            health.count_attempt_failure(id, failure).await?;
         }
         let Some(deployment) = snapshot.registry.deployment(id) else {
             return Ok(None);
@@ -499,6 +501,9 @@ impl Router {
                 name: &request.model,
                 fallback_depth: 0,
                 retry: 0,
+                excluded_ids: &request.excluded_ids,
+                skipped_ids: &request.retry_skipped_ids,
+                target_order: request.target_order,
             })
             .await?;
         let name = match routed {
@@ -669,7 +674,7 @@ impl Router {
         id: &str,
         failure: &AttemptError,
         report: FailureReport,
-    ) -> Result<Option<std::time::Duration>, Error> {
+    ) -> Result<Option<Cooled>, Error> {
         report
             .callbacks
             .record(

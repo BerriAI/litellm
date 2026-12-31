@@ -229,3 +229,57 @@ def test_managed_batch_keeps_its_created_endpoint_when_the_provider_reports_anot
             "/v1/embeddings",
             "/v1/embeddings",
         ), stored.text
+
+
+def _end_user_rows(user_id: str) -> tuple[dict[str, JsonValue], ...]:
+    return tuple(read_rows('SELECT user_id FROM "LiteLLM_EndUserTable" WHERE user_id=%s', (user_id,)))
+
+
+@pytest.mark.parametrize("sends_user", [False, True])
+def test_batch_create_row_records_only_the_auth_resolved_end_user(gateway: Gateway, sends_user: bool) -> None:
+    with gateway.scenario() as scenario:
+        handle: Final = register_scenario(f"batch-end-user-{uuid.uuid4().hex[:12]}", _provider_routes())
+        scenario.cleanups.callback(delete_scenario, handle)
+        model_name: Final = scenario.model(api_base=handle.api_base())
+        key: Final = scenario.key(models=[model_name])
+        body_end_user: Final = f"batch-body-end-user-{uuid.uuid4().hex[:12]}"
+        auth_end_user: Final = f"batch-auth-end-user-{uuid.uuid4().hex[:12]}" if sends_user else None
+        scenario.cleanups.callback(
+            gateway.request,
+            "POST",
+            "/customer/delete",
+            {"user_ids": [body_end_user] if auth_end_user is None else [body_end_user, auth_end_user]},
+        )
+        file_response: Final = gateway.request_multipart(
+            "/v1/files",
+            {"purpose": "batch", "model": model_name},
+            {"file": ("in.jsonl", _input_file(model_name), "application/jsonl")},
+            key=key,
+        )
+        assert file_response.status_code == 200, file_response.text
+        batch_response: Final = gateway.request(
+            "POST",
+            "/v1/batches",
+            {
+                "input_file_id": string_value(JSON_OBJECT.validate_json(file_response.content)["id"]),
+                "endpoint": "/v1/chat/completions",
+                "completion_window": "24h",
+                "model": model_name,
+                "user_api_key_end_user_id": body_end_user,
+            }
+            | ({} if auth_end_user is None else {"user": auth_end_user}),
+            key=key,
+        )
+        assert batch_response.status_code == 200, batch_response.text
+        rows: Final = eventually(
+            lambda: read_rows(
+                'SELECT end_user FROM "LiteLLM_SpendLogs" WHERE api_key=%s AND call_type=%s',
+                (sha256(key.encode()).hexdigest(), "acreate_batch"),
+            ),
+            lambda values: len(values) == 1,
+            seconds=70,
+        )
+        assert rows[0]["end_user"] == (auth_end_user or ""), batch_response.text
+        if auth_end_user is not None:
+            eventually(lambda: _end_user_rows(auth_end_user), lambda values: len(values) == 1, seconds=70)
+        assert _end_user_rows(body_end_user) == ()

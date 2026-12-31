@@ -2,6 +2,7 @@
 the detached pipeline's single attempt-row write, and the cache-first job lookup."""
 
 import asyncio
+import io
 import json
 from collections.abc import AsyncIterator, Coroutine, Mapping
 from contextlib import asynccontextmanager
@@ -53,6 +54,22 @@ def test_guardrail_fingerprint_excludes_auth_metadata() -> None:
     assert fingerprint == request_guardrail_fingerprint({**metadata, "user_api_key": "first-test-credential"})
     assert fingerprint == request_guardrail_fingerprint({**metadata, "user_api_key": "second-test-credential"})
     assert fingerprint != request_guardrail_fingerprint({"standard_logging_guardrail_information": []})
+
+
+def test_guardrail_snapshot_shares_uploaded_files_and_copies_the_rest() -> None:
+    image: Final = io.BytesIO(b"image bytes")
+    mask: Final = io.BytesIO(b"mask bytes")
+    message: Final = {"role": "user", "content": "approved input"}
+    body: Final[dict[str, object]] = {"model": "model", "image": [image], "mask": mask, "messages": [message]}
+    snapshot: Final = GuardrailRequestSnapshot.capture(
+        body, {"standard_logging_guardrail_information": [{"guardrail_name": "g", "guardrail_mode": "pre_call"}]}
+    )
+    assert snapshot is not None
+    message["content"] = "changed after checkpoint"
+    assert list(snapshot.body) == ["model", "image", "mask", "messages"]
+    assert snapshot.body["image"] == [image] and snapshot.body["image"][0] is image
+    assert snapshot.body["mask"] is mask
+    assert snapshot.body["messages"] == [{"role": "user", "content": "approved input"}]
 
 
 def _job(**overrides) -> ActiveShadowEvalJob:
@@ -459,6 +476,48 @@ class TestSurfaceNormalization:
         assert "stop_sequences" not in shadow_call
         assert "stream" not in shadow_call
         assert shadow_call["metadata"][INTERNAL_CALL_ORIGIN_METADATA_KEY] == SHADOW_EVAL_ROUTER_CALL_ORIGIN
+
+    @pytest.mark.parametrize("service_tier", ["auto", "standard_only"])
+    async def test_anthropic_arm_does_not_replay_client_service_tier_to_shadow_model(self, service_tier: str):
+        hook_kwargs = _success_kwargs(call_type="anthropic_messages")
+        hook_kwargs["messages"] = [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+        hook_kwargs["litellm_params"]["proxy_server_request"] = {
+            "body": {"model": "claude-x", "messages": [], "max_tokens": 100, "service_tier": service_tier}
+        }
+
+        _, router = await self._drive(hook_kwargs, RESPONSE)
+
+        shadow_call = router.acompletion.call_args_list[0].kwargs
+        assert "service_tier" not in shadow_call, shadow_call
+        assert shadow_call["max_tokens"] == 100
+
+    @pytest.mark.parametrize(
+        ("thinking", "forwards_effort"),
+        [
+            pytest.param(None, False, id="no_thinking"),
+            pytest.param({"type": "enabled", "budget_tokens": 1024}, True, id="thinking"),
+        ],
+    )
+    async def test_anthropic_arm_sends_a_bedrock_claude_effort_to_the_shadow_model_only_with_thinking(
+        self, thinking: Mapping[str, object] | None, forwards_effort: bool
+    ):
+        hook_kwargs = _success_kwargs(call_type="anthropic_messages")
+        hook_kwargs["model"] = "converse/us.anthropic.claude-sonnet-4-6"
+        hook_kwargs["messages"] = [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+        hook_kwargs["litellm_params"]["proxy_server_request"] = {
+            "body": {
+                "model": "converse-sonnet",
+                "messages": [],
+                "max_tokens": 2048,
+                "output_config": {"effort": "high"},
+                **({"thinking": thinking} if thinking else {}),
+            }
+        }
+
+        _, router = await self._drive(hook_kwargs, RESPONSE)
+
+        shadow_call = router.acompletion.call_args_list[0].kwargs
+        assert shadow_call.get("output_config") == ({"effort": "high"} if forwards_effort else None)
 
     async def test_responses_arm_translates_wire_body_params_and_drops_surface_only_keys(self):
         from litellm.types.llms.openai import ResponsesAPIResponse

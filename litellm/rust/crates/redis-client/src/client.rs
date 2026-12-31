@@ -10,8 +10,8 @@ use redis::{Cmd, ErrorKind, RedisError, ServerErrorKind, Value};
 use tokio::sync::OnceCell;
 
 use crate::{
-    CallEvent, Command, ConnectError, Error, FailureKind, Namespace, Operation, Outcome, Pipeline,
-    RedisBatch, RedisConfig, RedisEvents, ServerVersion,
+    CallEvent, Command, ConnectError, Error, FailureKind, Feature, Namespace, Operation, Outcome,
+    Pipeline, RedisBatch, RedisConfig, RedisEvents, ServerVersion, Timeouts,
     commands::{self, Op, Plan, Trips},
     connection::Connection,
     pubsub::{self, Subscriber, Subscription},
@@ -38,6 +38,7 @@ struct Shared {
     breaker: Option<Breaker>,
     events: Option<Arc<dyn RedisEvents>>,
     health_check: Option<Duration>,
+    timeouts: Timeouts,
     last_used: Mutex<Instant>,
     server_version: OnceCell<Option<ServerVersion>>,
     startup_connection: Mutex<Option<Connection>>,
@@ -77,9 +78,14 @@ impl RedisClient {
             breaker: config.breaker,
             events: config.events,
             health_check: config.health_check,
+            timeouts: config.timeouts,
             last_used: Mutex::new(Instant::now()),
             server_version: OnceCell::new(),
         })))
+    }
+
+    pub fn timeouts(&self) -> Timeouts {
+        self.0.timeouts
     }
 
     pub fn downgrade(&self) -> WeakRedisClient {
@@ -109,6 +115,16 @@ impl RedisClient {
             })
             .await
             .map(Option::as_ref)
+    }
+
+    /// Whether the server does `feature`, which is the one question a caller asks about its
+    /// version. A server with no version is taken to be current, so it does, which is what
+    /// `_parse_redis_major_version`'s default of 7 decides for `RedisCache`.
+    pub async fn supports(&self, feature: Feature) -> Result<bool, Error> {
+        Ok(self
+            .server_version()
+            .await?
+            .is_none_or(|version| version.supports(feature)))
     }
 
     /// [`Self::server_version`] for the host that builds the client, which is the read
@@ -170,6 +186,17 @@ impl RedisClient {
                         Ok(replies.into_iter().next().unwrap_or(Value::Nil))
                     }
                 },
+                Plan::Transaction(commands) => {
+                    let mut pipeline = redis::pipe();
+                    if !matches!(connection, Connection::Cluster(_)) {
+                        pipeline.atomic();
+                    }
+                    for command in commands {
+                        pipeline.add_command(command);
+                    }
+                    let replies: Vec<Value> = pipeline.query_async(&mut connection).await?;
+                    Ok(replies.into_iter().next().unwrap_or(Value::Nil))
+                }
                 Plan::Script(call) => {
                     call.script
                         .invocation(&call.keys, &call.args)

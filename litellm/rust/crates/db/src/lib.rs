@@ -15,5 +15,5 @@ pub use error::{Error, ErrorKind};
 pub use failure::DbFailure;
 pub use health::{Reachability, health_check};
 pub use observe::{Call, Observer, Outcome, QueryEvent, observe};
-pub use pools::Pools;
+pub use pools::{Checkout, Pools};
 pub use statements::Statements;

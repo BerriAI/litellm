@@ -6,13 +6,17 @@ Common naming + label helpers shared by gateway, backend, ui, and monolith templ
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- define "litellm.image.tag" -}}
+{{- .Values.image.tag | default .Chart.AppVersion -}}
+{{- end -}}
+
 {{/*
 The one image reference every container in the chart uses. `repository:tag`,
 or `repository:tag@digest` when image.digest is set; the tag falls back to
 the chart appVersion.
 */}}
 {{- define "litellm.image" -}}
-{{- $tag := .Values.image.tag | default .Chart.AppVersion -}}
+{{- $tag := include "litellm.image.tag" . -}}
 {{- if .Values.image.digest -}}
 {{- printf "%s:%s@%s" .Values.image.repository $tag .Values.image.digest -}}
 {{- else -}}
@@ -62,6 +66,20 @@ app.kubernetes.io/component: proxy
 {{- else -}}
 {{- include "litellm.gateway.fullname" . -}}
 {{- end -}}
+{{- end -}}
+
+{{- define "litellm.suffixedName" -}}
+{{- $full := printf "%s%s" .name .suffix -}}
+{{- if le (len $full) 63 -}}
+{{- $full -}}
+{{- else -}}
+{{- $keep := sub 54 (len .suffix) | int -}}
+{{- printf "%s-%s%s" (.name | trunc $keep | trimSuffix "-") (.name | sha256sum | trunc 8) .suffix -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "litellm.metricsServiceName" -}}
+{{- include "litellm.suffixedName" (dict "name" . "suffix" "-metrics") -}}
 {{- end -}}
 
 {{- define "litellm.workload.selectorLabels" -}}
@@ -132,6 +150,10 @@ Secret the chart generates when `masterKey.generate` is true.
 {{- printf "%s-ui" (include "litellm.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
+{{- define "litellm.controlPlane.fullname" -}}
+{{- printf "%s-control-plane" (include "litellm.fullname" . | trunc 49 | trimSuffix "-") -}}
+{{- end -}}
+
 {{- define "litellm.ui.publicOrigin" -}}
 {{- $origin := .Values.ui.publicUrl | trim | trimSuffix "/" -}}
 {{- if not (regexMatch "^https?://[^/\\s]+$" $origin) -}}
@@ -159,6 +181,10 @@ Secret the chart generates when `masterKey.generate` is true.
 {{- define "litellm.commonLabels" -}}
 app.kubernetes.io/name: {{ include "litellm.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
+{{ include "litellm.chartLabels" . }}
+{{- end -}}
+
+{{- define "litellm.chartLabels" -}}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 {{- end -}}
@@ -204,6 +230,29 @@ app.kubernetes.io/component: backend
 app.kubernetes.io/name: {{ include "litellm.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/component: ui
+{{- end -}}
+
+{{- define "litellm.quotedReleaseLabels" -}}
+app.kubernetes.io/name: {{ include "litellm.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name | quote }}
+{{- end -}}
+
+{{- define "litellm.controlPlane.selectorLabels" -}}
+{{ include "litellm.quotedReleaseLabels" . }}
+app.kubernetes.io/component: control-plane
+{{- end -}}
+
+{{- define "litellm.controlPlane.labels" -}}
+{{ include "litellm.controlPlane.selectorLabels" . }}
+{{ include "litellm.chartLabels" . }}
+{{- end -}}
+
+{{- define "litellm.controlPlane.probe" -}}
+{{- if and .tls .probe.httpGet -}}
+{{- toYaml (mergeOverwrite (deepCopy .probe) (dict "httpGet" (dict "scheme" "HTTPS"))) -}}
+{{- else -}}
+{{- toYaml .probe -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -594,6 +643,16 @@ harmless no-op for the Job and authoritative for the app pods.
 {{- end }}
 {{- end -}}
 
+{{- define "litellm.envValue" -}}
+{{- $rendered := toString . -}}
+{{- if kindIs "float64" . -}}
+{{- if and (eq . (floor .)) (lt . 9007199254740992.0) (gt . -9007199254740992.0) -}}
+{{- $rendered = printf "%.0f" . -}}
+{{- end -}}
+{{- end -}}
+{{- $rendered -}}
+{{- end -}}
+
 {{- define "litellm.extraEnv" -}}
 {{- $envMap := .extraEnvMap | default dict -}}
 {{- $listEntries := list -}}
@@ -610,7 +669,7 @@ harmless no-op for the Job and authoritative for the app pods.
 {{- $lines = append $lines (toYaml $listEntries) -}}
 {{- $listEntries = list -}}
 {{- end -}}
-{{- $lines = append $lines (printf "- name: %s\n  value: %s" (.name | quote) ($value | toString | quote)) -}}
+{{- $lines = append $lines (printf "- name: %s\n  value: %s" (.name | quote) (include "litellm.envValue" $value | quote)) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -619,7 +678,7 @@ harmless no-op for the Job and authoritative for the app pods.
 {{- end -}}
 {{- range $name, $value := $envMap -}}
 {{- if and (ne $value nil) (not (hasKey $replaced $name)) -}}
-{{- $lines = append $lines (printf "- name: %s\n  value: %s" ($name | quote) ($value | toString | quote)) -}}
+{{- $lines = append $lines (printf "- name: %s\n  value: %s" ($name | quote) (include "litellm.envValue" $value | quote)) -}}
 {{- end -}}
 {{- end -}}
 {{- join "\n" $lines -}}
