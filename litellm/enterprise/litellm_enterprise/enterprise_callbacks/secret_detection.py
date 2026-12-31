@@ -72,12 +72,66 @@ _masked_entity_count: ContextVar[Optional[dict[str, int]]] = ContextVar(
 # Set when a scan ran past scan_timeout_seconds under fail_open, so the run is logged as unscanned.
 _scan_timed_out: ContextVar[bool] = ContextVar("hide_secrets_scan_timed_out", default=False)
 
-# detect-secrets keeps its plugin and filter settings in a process-wide
-# singleton that transient_settings rewrites per scan, so scans cannot run
-# concurrently. One worker thread keeps that serialization while moving the
-# CPU-bound scan off the event loop, where it used to stall health checks.
-_scan_lock: Final = threading.Lock()
-_scan_executor: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hide-secrets-scan")
+# Requests with at most this many characters left to scan go to their own scan thread, so a small request never
+# waits behind a large one on its worker, where before this guardrail ran off the event loop the busy worker stopped
+# accepting and an idle worker took the small request.
+_SMALL_SCAN_CHARS: Final = 65536
+_small_scans: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hide-secrets-scan-small")
+_large_scans: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hide-secrets-scan-large")
+
+
+class _DetectSecretsSettings:
+    """detect-secrets keeps its plugin and filter settings in one process-wide object, so scans under the same config
+    share it while any of them runs, and a scan under another config waits until none does. A config that is waiting
+    holds back new scans of the active one, so it never starves."""
+
+    def __init__(self) -> None:
+        self._changed: Final = threading.Condition()
+        self._active: tuple[str, contextlib.AbstractContextManager[object]] | None = None
+        self._users = 0
+        self._waiting: Final[dict[str, int]] = {}  # mutable-ok: waiting scans per config key, read under the condition
+
+    def _must_wait(self, key: str) -> bool:
+        if self._active is None:
+            return False
+        return self._active[0] != key or any(count for other, count in self._waiting.items() if other != key)
+
+    @contextlib.contextmanager
+    def using(self, key: str, config: Mapping[str, object]) -> Generator[None, None, None]:
+        from detect_secrets.settings import transient_settings
+
+        with self._changed:
+            self._waiting[key] = self._waiting.get(key, 0) + 1  # rebind-ok: count of scans waiting on this config
+            try:
+                _ = self._changed.wait_for(lambda: not self._must_wait(key))
+            finally:
+                self._waiting[key] -= 1  # rebind-ok: count of scans waiting on this config
+            if self._active is None:
+                settings: Final = transient_settings(config)
+                _ = settings.__enter__()
+                try:
+                    _register_plugin_classes()
+                except BaseException:
+                    _ = settings.__exit__(None, None, None)
+                    raise
+                self._active = (key, settings)  # rebind-ok: the settings every running scan shares
+            self._users += 1  # rebind-ok: scans running under the active settings
+        try:
+            yield
+        finally:
+            self._release()
+
+    def _release(self) -> None:
+        with self._changed:
+            self._users -= 1  # rebind-ok: scans running under the active settings
+            if self._users or self._active is None:
+                return
+            _ = self._active[1].__exit__(None, None, None)
+            self._active = None  # rebind-ok: no scan runs, so the next config may take over
+            self._changed.notify_all()
+
+
+_detect_secrets_settings: Final = _DetectSecretsSettings()
 
 _T = TypeVar("_T")
 
@@ -936,6 +990,7 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         self._detect_secrets_config: Final = _resolve_detect_secrets_config(
             detect_secrets_config
         )
+        self._detect_secrets_config_key: Final = json.dumps(self._detect_secrets_config, sort_keys=True, default=str)
         with contextlib.suppress(ModuleNotFoundError):  # without detect-secrets installed each scan raises this
             _build_plugin_lookup()
         self._clean_scans: OrderedDict[bytes, None] = OrderedDict()
@@ -999,12 +1054,9 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
     def _scan_run(
         self, lines: Sequence[str], first_owned_line: int, abandoned: Callable[[], bool]
     ) -> frozenset[tuple[str, str]] | None:
-        from detect_secrets.settings import transient_settings
-
         if abandoned():
             return None
-        with _scan_lock, transient_settings(self._detect_secrets_config):
-            _register_plugin_classes()
+        with _detect_secrets_settings.using(self._detect_secrets_config_key, self._detect_secrets_config):
             return _scan_lines(lines) if first_owned_line == 1 else _scan_lines(lines, first_owned_line)
 
     def _scan_texts(self, texts: Mapping[bytes, str], budget: _ScanBudget) -> _ScanOutcome:
@@ -1071,7 +1123,8 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
             _ = loop.call_soon_threadsafe(started.set)
             return self._scan_texts(to_scan, budget)
 
-        scan: Final = loop.run_in_executor(_scan_executor, contextvars.copy_context().run, scan_once_started)
+        lane: Final = _small_scans if sum(map(len, to_scan.values())) <= _SMALL_SCAN_CHARS else _large_scans
+        scan: Final = loop.run_in_executor(lane, contextvars.copy_context().run, scan_once_started)
         scan.add_done_callback(self._share_clean)
         try:
             _ = await started.wait()

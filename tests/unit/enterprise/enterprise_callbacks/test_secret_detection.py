@@ -2302,7 +2302,8 @@ async def test_cancelled_pre_call_hook_finishes_redacting_before_cancellation_su
 
 
 async def _scan_thread_drained() -> None:
-    await asyncio.get_running_loop().run_in_executor(secret_detection._scan_executor, lambda: None)
+    loop: Final = asyncio.get_running_loop()
+    await asyncio.gather(*(loop.run_in_executor(lane, lambda: None) for lane in (secret_detection._small_scans, secret_detection._large_scans)))
 
 
 def _clean_message_request(*texts: str) -> dict:
@@ -2471,6 +2472,55 @@ def test_an_allowlist_pragma_covers_the_next_line_when_that_line_starts_a_new_sc
     assert [run[-1] for run in secret_detection._line_runs(lines)] == [marker, secret_line]
     redacted: Final = _guardrail().redact_text("\n".join(lines))
     assert ("hunter2brahms9xQ7Lm" in redacted) is pragma
+
+
+@pytest.mark.asyncio
+async def test_a_small_request_is_scanned_while_a_large_one_still_scans_on_the_same_worker(monkeypatch: pytest.MonkeyPatch):
+    """Before this guardrail left the event loop a busy worker stopped accepting, so an idle one took the small request."""
+    large_started: Final = threading.Event()
+    release_large: Final = threading.Event()
+    real_scan: Final = secret_detection._scan_lines
+
+    def scan(lines: Sequence[str], first_owned_line: int = 1) -> frozenset[tuple[str, str]]:
+        if lines[0].startswith("large"):
+            large_started.set()
+            release_large.wait(timeout=10)
+            return frozenset()
+        return real_scan(lines)
+
+    monkeypatch.setattr(secret_detection, "_scan_lines", scan)
+    guardrail: Final = _guardrail()
+    large: Final = asyncio.create_task(_pre_call(guardrail, _clean_message_request("large " + "x" * 100_000)))
+    try:
+        assert await asyncio.to_thread(large_started.wait, 5)
+        data: Final = _clean_message_request("password=hunter2hunter2")
+        await asyncio.wait_for(_pre_call(guardrail, data), timeout=5)
+        assert data["messages"][0]["content"] == "password=[REDACTED]"
+        assert not large.done()
+    finally:
+        release_large.set()
+    await large
+
+
+@pytest.mark.asyncio
+async def test_concurrent_scans_under_different_configs_each_use_their_own_detectors():
+    keyword_only: Final = 'db_password = "hunter2brahms9xQ7Lm"'
+    without_keywords: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="no-keywords",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_removed": [{"name": "CredentialKeywordDetector"}]},
+    )
+    full: Final = _guardrail()
+    padding: Final = "\n".join(f"step {n} of the build" for n in range(6000))
+    cases: Final = [
+        (guardrail, f"{padding}\n{keyword_only} {n}" if large else f"{keyword_only} {n}")
+        for n, (guardrail, large) in enumerate([(full, True), (without_keywords, False), (without_keywords, True), (full, False)] * 2)
+    ]
+    requests: Final = [_clean_message_request(text) for _, text in cases]
+    await asyncio.gather(*(_pre_call(guardrail, data) for (guardrail, _), data in zip(cases, requests)))
+    for (guardrail, _), data in zip(cases, requests):
+        assert ("hunter2brahms9xQ7Lm" in data["messages"][0]["content"]) is (guardrail is without_keywords)
 
 
 class _CleanScanStore:
