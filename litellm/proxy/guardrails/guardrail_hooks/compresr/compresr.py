@@ -39,6 +39,7 @@ from litellm.integrations.custom_guardrail import (
     is_server_classified_stream,
     log_guardrail_information,
 )
+from litellm.litellm_core_utils.agentic_loop_settings import is_last_agentic_follow_up
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     allowed_tools_tool_choice_with_function,
     allowed_tools_tool_choice_without_function,
@@ -1156,8 +1157,9 @@ class CompresrGuardrail(CustomGuardrail):
         store_key: Final = _scoped_store_key(logging_obj)
         retrieved, resolved_any = self._resolve_retrievals(store_key, tool_calls)
         request_params: Final = _REQUEST_PARAMS.validate_python(anthropic_messages_optional_request_params)
+        request: Final = _REQUEST_PARAMS.validate_python(kwargs)
         if not resolved_any and not self._answers_unknown_hashes(
-            _REQUEST_PARAMS.validate_python(kwargs), store_key, tool_calls, request_params.get("tool_choice")
+            request, store_key, tool_calls, request_params.get("tool_choice")
         ):
             return AgenticLoopPlan(run_agentic_loop=False)
 
@@ -1174,8 +1176,11 @@ class CompresrGuardrail(CustomGuardrail):
 
         anthropic_max: Final = anthropic_messages_optional_request_params.get("max_tokens")
         max_tokens: Final[int | None] = anthropic_max if anthropic_max is not None else kwargs.get("max_tokens")
+        keeps_retrieve_tool: Final = resolved_any and not is_last_agentic_follow_up(request)
         optional_params_without_max_tokens: Final = {
-            k: allowed_tools_tool_choice_without_function(v, COMPRESR_RETRIEVE_TOOL_NAME) if k == "tool_choice" else v
+            k: allowed_tools_tool_choice_without_function(v, COMPRESR_RETRIEVE_TOOL_NAME)
+            if k == "tool_choice" and not keeps_retrieve_tool
+            else v
             for k, v in request_params.items()
             if k != "max_tokens"
         }

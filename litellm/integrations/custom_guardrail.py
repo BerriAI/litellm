@@ -101,7 +101,7 @@ _WEB_SEARCH_DENIED_MARKER: Final = f"web_search_denied:{_PRE_CALL_EXECUTED_TOKEN
 _PRE_CALL_RAISED_TOKEN: Final = secrets.token_hex(16)
 _DEPLOYMENT_HOOK_RAN_TOKEN: Final = secrets.token_hex(16)
 _POST_CALL_CHECKED_TOKEN: Final = secrets.token_hex(16)
-_RETRIEVE_TOOL_ADDED_TOKEN: Final = secrets.token_hex(16)
+_RETRIEVE_TOOL_ADDED_TOKEN: Final = f"retrieve_tool_added:{_PRE_CALL_EXECUTED_TOKEN}"
 
 _GUARDRAIL_BLOCK_STATUS_CODES: Final = frozenset({400, 403, 422})
 

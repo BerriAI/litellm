@@ -1328,6 +1328,26 @@ async def test_agentic_plan_returns_stored_original(guardrail: CompresrGuardrail
     assert tool_result["content"] == TOOL_OUTPUT
 
 
+async def _plan_after_a_resolved_retrieve(
+    guardrail: CompresrGuardrail, tool_choice: Mapping[str, object], loop_kwargs: Mapping[str, object]
+) -> AgenticLoopPlan:
+    hash_value: Final = hashlib.sha256(TOOL_OUTPUT.encode()).hexdigest()[:24]
+    guardrail._store_originals(_scoped_store_key(_logging_obj("call-id-1")), {hash_value: TOOL_OUTPUT})
+    return await guardrail.async_build_agentic_loop_plan(
+        tools={"tool_calls": [_retrieve_tool_call(hash_value, "call_abc")]},
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "Refund the order"}],
+        response=_make_openai_response_with_tool_call(
+            COMPRESR_RETRIEVE_TOOL_NAME, {"hash": hash_value}, tool_id="call_abc"
+        ),
+        anthropic_messages_provider_config=None,
+        anthropic_messages_optional_request_params={"tool_choice": json.loads(json.dumps(tool_choice))},
+        logging_obj=_logging_obj("call-id-1"),
+        stream=False,
+        kwargs=dict(loop_kwargs),
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("tool_choice", "follow_up_choice"),
@@ -1359,32 +1379,56 @@ async def test_agentic_plan_returns_stored_original(guardrail: CompresrGuardrail
                 "type": "allowed_tools",
                 "allowed_tools": {"mode": "auto", "tools": [{"type": "function", "function": {"name": "issue_refund"}}]},
             },
-            id="auto_follow_up_cannot_retrieve_again",
+            id="auto_follow_up_must_answer",
         ),
     ],
 )
-async def test_retrieve_follow_up_sends_the_callers_allowed_tools_choice_without_the_retrieve_tool(
-    guardrail: CompresrGuardrail, tool_choice: dict[str, object], follow_up_choice: object
+@pytest.mark.parametrize(
+    "loop_kwargs",
+    [{"_agentic_loop_depth": 2}, {"max_agentic_loops": 1}],
+    ids=["third_round_of_the_default_cap", "configured_cap_of_one"],
+)
+async def test_last_follow_up_the_loop_allows_sends_the_callers_choice_without_the_retrieve_tool(
+    guardrail: CompresrGuardrail,
+    tool_choice: dict[str, object],
+    follow_up_choice: object,
+    loop_kwargs: dict[str, object],
 ):
-    hash_value: Final = hashlib.sha256(TOOL_OUTPUT.encode()).hexdigest()[:24]
-    guardrail._store_originals(_scoped_store_key(_logging_obj("call-id-1")), {hash_value: TOOL_OUTPUT})
-
-    plan: Final = await guardrail.async_build_agentic_loop_plan(
-        tools={"tool_calls": [_retrieve_tool_call(hash_value, "call_abc")]},
-        model="gpt-5.6",
-        messages=[{"role": "user", "content": "Refund the order"}],
-        response=_make_openai_response_with_tool_call(
-            COMPRESR_RETRIEVE_TOOL_NAME, {"hash": hash_value}, tool_id="call_abc"
-        ),
-        anthropic_messages_provider_config=None,
-        anthropic_messages_optional_request_params={"tool_choice": json.loads(json.dumps(tool_choice))},
-        logging_obj=_logging_obj("call-id-1"),
-        stream=False,
-        kwargs={},
-    )
+    plan: Final = await _plan_after_a_resolved_retrieve(guardrail, tool_choice, loop_kwargs)
 
     assert plan.request_patch is not None
     assert plan.request_patch.optional_params["tool_choice"] == follow_up_choice
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_choice",
+    [
+        {
+            "type": "allowed_tools",
+            "mode": "required",
+            "tools": [{"type": "function", "name": "issue_refund"}, {"type": "function", "name": COMPRESR_RETRIEVE_TOOL_NAME}],
+        },
+        {
+            "type": "allowed_tools",
+            "allowed_tools": {
+                "mode": "auto",
+                "tools": [
+                    {"type": "function", "function": {"name": "issue_refund"}},
+                    {"type": "function", "function": {"name": COMPRESR_RETRIEVE_TOOL_NAME}},
+                ],
+            },
+        },
+    ],
+    ids=["required", "auto"],
+)
+async def test_retrieve_follow_up_keeps_the_retrieve_tool_so_the_model_can_look_up_another_result(
+    guardrail: CompresrGuardrail, tool_choice: dict[str, object]
+):
+    plan: Final = await _plan_after_a_resolved_retrieve(guardrail, tool_choice, {})
+
+    assert plan.request_patch is not None
+    assert plan.request_patch.optional_params["tool_choice"] == tool_choice
 
 
 _ALLOWED_TOOLS_AUTO: Final = {

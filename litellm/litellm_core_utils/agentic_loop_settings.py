@@ -19,6 +19,7 @@ Anything that spells a whole number is still accepted, because the old
 string. Rejecting ``"5"`` would stop such a proxy from booting on upgrade.
 """
 
+from collections.abc import Mapping
 from typing import Final
 
 DEFAULT_MAX_AGENTIC_LOOPS: Final = 3
@@ -57,3 +58,11 @@ def validated_max_agentic_loops(max_agentic_loops: object, field: str) -> int | 
     if ceiling < 1:
         raise ValueError(f"{field} must be at least 1, got {ceiling}")
     return ceiling
+
+
+def is_last_agentic_follow_up(kwargs: Mapping[str, object]) -> bool:
+    depth: Final = _as_whole_number(kwargs.get("_agentic_loop_depth")) or 0
+    configured: Final = validated_max_agentic_loops(
+        kwargs.get("max_agentic_loops"), field="litellm_params.max_agentic_loops"
+    )
+    return depth + 1 >= (DEFAULT_MAX_AGENTIC_LOOPS if configured is None else configured)

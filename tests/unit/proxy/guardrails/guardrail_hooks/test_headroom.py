@@ -4663,33 +4663,14 @@ _AUTO_CHOICE_WITH_RETRIEVE: Final = {
 }
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("tool_choice", "follow_up_choice"),
-    [
-        pytest.param(
-            _REQUIRED_CHOICE_WITH_RETRIEVE,
-            {
-                "type": "allowed_tools",
-                "allowed_tools": {"mode": "required", "tools": [{"type": "function", "function": {"name": "issue_refund"}}]},
-            },
-            id="required_follow_up_must_call_a_caller_tool",
-        ),
-        pytest.param(
-            _AUTO_CHOICE_WITH_RETRIEVE,
-            {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "issue_refund"}]},
-            id="auto_follow_up_cannot_retrieve_again",
-        ),
-    ],
-)
-async def test_retrieve_follow_up_sends_the_callers_allowed_tools_choice_without_the_retrieve_tool(
-    guardrail: HeadroomGuardrail, tool_choice: object, follow_up_choice: object
-):
+async def _plan_after_a_resolved_retrieve(
+    guardrail: HeadroomGuardrail, tool_choice: object, loop_kwargs: Mapping[str, object]
+) -> AgenticLoopPlan:
     retrieve_hash: Final = "b573993006976af767214fac"
     with patch.object(
         guardrail.async_handler, "get", new_callable=AsyncMock, return_value=_make_retrieve_response("full rows")
     ):
-        plan: Final = await guardrail.async_build_agentic_loop_plan(
+        return await guardrail.async_build_agentic_loop_plan(
             tools={
                 "tool_calls": [
                     {
@@ -4709,8 +4690,51 @@ async def test_retrieve_follow_up_sends_the_callers_allowed_tools_choice_without
             anthropic_messages_optional_request_params={"tool_choice": json.loads(json.dumps(tool_choice)), "max_tokens": 64},
             logging_obj=None,
             stream=False,
-            kwargs={HEADROOM_REQUEST_CONTEXT_KEY: _issued_context(retrieve_hash)},
+            kwargs={HEADROOM_REQUEST_CONTEXT_KEY: _issued_context(retrieve_hash), **loop_kwargs},
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_choice", "follow_up_choice"),
+    [
+        pytest.param(
+            _REQUIRED_CHOICE_WITH_RETRIEVE,
+            {
+                "type": "allowed_tools",
+                "allowed_tools": {"mode": "required", "tools": [{"type": "function", "function": {"name": "issue_refund"}}]},
+            },
+            id="required_follow_up_must_call_a_caller_tool",
+        ),
+        pytest.param(
+            _AUTO_CHOICE_WITH_RETRIEVE,
+            {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "issue_refund"}]},
+            id="auto_follow_up_must_answer",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "loop_kwargs",
+    [{"_agentic_loop_depth": 2}, {"max_agentic_loops": 1}],
+    ids=["third_round_of_the_default_cap", "configured_cap_of_one"],
+)
+async def test_last_follow_up_the_loop_allows_sends_the_callers_choice_without_the_retrieve_tool(
+    guardrail: HeadroomGuardrail, tool_choice: object, follow_up_choice: object, loop_kwargs: dict[str, object]
+):
+    plan: Final = await _plan_after_a_resolved_retrieve(guardrail, tool_choice, loop_kwargs)
 
     assert plan.request_patch is not None
     assert plan.request_patch.optional_params["tool_choice"] == follow_up_choice
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_choice", [_REQUIRED_CHOICE_WITH_RETRIEVE, _AUTO_CHOICE_WITH_RETRIEVE], ids=["required", "auto"]
+)
+async def test_retrieve_follow_up_keeps_the_retrieve_tool_so_the_model_can_look_up_another_result(
+    guardrail: HeadroomGuardrail, tool_choice: object
+):
+    plan: Final = await _plan_after_a_resolved_retrieve(guardrail, tool_choice, {})
+
+    assert plan.request_patch is not None
+    assert plan.request_patch.optional_params["tool_choice"] == tool_choice

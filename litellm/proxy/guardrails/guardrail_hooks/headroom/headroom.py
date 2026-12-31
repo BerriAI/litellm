@@ -23,6 +23,7 @@ from litellm.integrations.custom_guardrail import (
     is_server_classified_stream,
     log_guardrail_information,
 )
+from litellm.litellm_core_utils.agentic_loop_settings import is_last_agentic_follow_up
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     allowed_tools_tool_choice_with_function,
     allowed_tools_tool_choice_without_function,
@@ -468,6 +469,10 @@ def _store_request_contexts(
         request_data[HEADROOM_REQUEST_CONTEXT_KEY] = contexts
         return
     request_data.pop(HEADROOM_REQUEST_CONTEXT_KEY, None)
+
+
+def _issued_in(hash_value: str, contexts: tuple[HeadroomRequestContext, ...]) -> bool:
+    return any(hash_value in c.issued_hashes for c in contexts)
 
 
 def _retrieve_hash(tool_call: Mapping[str, object]) -> str:
@@ -1247,9 +1252,8 @@ class HeadroomGuardrail(CustomGuardrail):
         tool_calls: Final[list[dict[str, object]]] = tools.get("tool_calls", [])
 
         now: Final = time.monotonic()
-        live_contexts: Final = tuple(
-            c for c in _request_contexts(_REQUEST_DATA_ADAPTER.validate_python(kwargs)) if c.expires_at > now
-        )
+        request: Final = _REQUEST_DATA_ADAPTER.validate_python(kwargs)
+        live_contexts: Final = tuple(c for c in _request_contexts(request) if c.expires_at > now)
         retrieved: Final[list[tuple[dict[str, object], str]]] = [
             (tc, await self._answer_retrieve(tc, live_contexts)) for tc in tool_calls
         ]
@@ -1268,9 +1272,12 @@ class HeadroomGuardrail(CustomGuardrail):
         max_tokens: Final[int | None] = anthropic_messages_optional_request_params.get("max_tokens") or kwargs.get(
             "max_tokens"
         )
+        keeps_retrieve_tool: Final = any(
+            _issued_in(_retrieve_hash(tc), live_contexts) for tc in tool_calls
+        ) and not is_last_agentic_follow_up(request)
         optional_params_without_max_tokens: Final = {
             k: allowed_tools_tool_choice_without_function(_DECODED_JSON.validate_python(v), HEADROOM_RETRIEVE_TOOL_NAME)
-            if k == "tool_choice"
+            if k == "tool_choice" and not keeps_retrieve_tool
             else v
             for k, v in anthropic_messages_optional_request_params.items()
             if k != "max_tokens"
@@ -1297,9 +1304,7 @@ class HeadroomGuardrail(CustomGuardrail):
                 optional_params=optional_params_without_max_tokens,
                 kwargs={
                     **{
-                        k: v
-                        for k, v in _REQUEST_DATA_ADAPTER.validate_python(kwargs).items()
-                        if not k.startswith("_headroom") and k != "litellm_logging_obj"
+                        k: v for k, v in request.items() if not k.startswith("_headroom") and k != "litellm_logging_obj"
                     },
                     **({HEADROOM_REQUEST_CONTEXT_KEY: live_contexts} if live_contexts else {}),
                 },
