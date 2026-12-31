@@ -37,6 +37,12 @@ def _truncate_text(text: str, max_chars: int = 30000) -> str:
 
 def _cosine_similarity(a: list[float], b: list[float]) -> float:
     """Compute cosine similarity between two vectors."""
+    from litellm.litellm_core_utils.nytro_accel import cosine_similarity_f64
+
+    if len(a) == len(b):
+        nytro_val = cosine_similarity_f64(a, b)
+        if nytro_val is not None:
+            return nytro_val
     dot: Final = sum(x * y for x, y in zip(a, b))
     norm_a: Final = math.sqrt(sum(x * x for x in a))
     norm_b: Final = math.sqrt(sum(x * x for x in b))
@@ -89,8 +95,14 @@ def embedding_score_messages(
     embeddings: Final = [item["embedding"] for item in response.data]
 
     query_embedding: Final = embeddings[0]
+    candidates: Final = embeddings[1:]
+    from litellm.litellm_core_utils.nytro_accel import batch_cosine_similarity_f64
+
+    batch_scores = batch_cosine_similarity_f64(query_embedding, candidates)
+    if batch_scores is not None:
+        return batch_scores
     scores: Final[list[float]] = []
-    for i in range(1, len(embeddings)):
-        scores.append(_cosine_similarity(query_embedding, embeddings[i]))
+    for cand in candidates:
+        scores.append(_cosine_similarity(query_embedding, cand))
 
     return scores

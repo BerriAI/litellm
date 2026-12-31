@@ -55,6 +55,11 @@ def _average_latency(samples: Sequence[float]) -> float:
 
 
 def _percentile_latency(samples: Sequence[float], percentile: float) -> float:
+    from litellm.litellm_core_utils.nytro_accel import nearest_rank_percentile_f64
+
+    nytro_val = nearest_rank_percentile_f64(samples, percentile)
+    if nytro_val is not None:
+        return nytro_val
     values: Final = sorted(samples)
     index: Final = ceil(len(values) * percentile) - 1
     return values[index]

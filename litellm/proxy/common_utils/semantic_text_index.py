@@ -76,6 +76,11 @@ class _EmbeddingRequest(LiteLLMBaseModel):
 
 
 def cosine_similarity(left: Vector, right: Vector) -> float:
+    from litellm.litellm_core_utils.nytro_accel import cosine_similarity_f64
+
+    nytro_val = cosine_similarity_f64(left, right)
+    if nytro_val is not None:
+        return nytro_val
     dot: Final = sum(a * b for a, b in zip(left, right, strict=True))
     norms: Final = math.sqrt(sum(a * a for a in left)) * math.sqrt(sum(b * b for b in right))
     return dot / norms if norms else 0.0
@@ -441,6 +446,17 @@ class SemanticTextIndex:
             return EmbeddingFailed(reason=f"embedding model {embedding_model} returned vectors of mixed dimensions")
         self._vectors = self._merged(embedding_model, embedded, texts)
         self._too_long = self._merged_too_long(embedding_model, embedded, texts, now)
+        from litellm.litellm_core_utils.nytro_accel import batch_cosine_similarity_f64
+
+        present_texts = [t for t in texts if t in embedded.vectors]
+        if len(present_texts) >= 4:
+            batch_scores = batch_cosine_similarity_f64(
+                embedded.query_vector,
+                [embedded.vectors[t] for t in present_texts],
+            )
+            if batch_scores is not None:
+                score_map = dict(zip(present_texts, batch_scores, strict=True))
+                return tuple(score_map.get(text) for text in texts)
         return tuple(
             cosine_similarity(embedded.query_vector, embedded.vectors[text]) if text in embedded.vectors else None
             for text in texts
