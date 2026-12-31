@@ -82,3 +82,14 @@ def test_deleting_a_waiting_submission_takes_what_rejecting_it_does(
         check_role_deletes(row, caller)
 
     assert answered.value.detail == {"error": refused}
+
+
+def test_a_holder_without_a_user_does_not_delete_a_waiting_submission() -> None:
+    key: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER).with_role_permissions(
+        frozenset({Permission.MCP_SERVER_DELETE, Permission.MCP_SUBMISSION_APPROVE, Permission.MCP_SUBMISSION_READ})
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        check_role_deletes(_row(approval_status="pending_review", submitted_by="author"), key)
+
+    assert (refused.value.status_code, refused.value.detail) == ADMIN_ONLY

@@ -41,8 +41,7 @@ IGNORE_FUNCTIONS = [
     "transform_prompt",
     "mask_dict",
     "_serialize",  # we now set a max depth for this
-    "_sanitize_request_body_for_spend_logs_payload",  # testing added for circular reference
-    "_sanitize_value",  # testing added for circular reference
+    "_walk_spend_log_body",  # max_depth bound (MAX_SPEND_LOG_JSON_DEPTH, at most 126), visited cuts mapping cycles.
     "set_schema_property_ordering",  # testing added for infinite recursion
     "process_items",  # testing added for infinite recursion + max depth set.
     "_can_object_call_model",  # max depth set.
@@ -106,12 +105,15 @@ IGNORE_FUNCTIONS = [
     "_redact_scanned_content",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH); fails closed by returning "[REDACTED]" at the cap.
     "replace_ciphertexts",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH); walks stored JSON, which has no cycles, and leaves values below the cap untouched.
     "_iter_fallback_targets",  # max depth set (2 * ROUTER_MAX_FALLBACKS); fails closed by raising ValueError at the cap.
+    "_fallbacks_without_target_metadata",  # max depth set (2 * ROUTER_MAX_FALLBACKS); fails closed by dropping fallbacks deeper than the router follows.
+    "_fallback_entry_without_target_metadata",  # max depth set (2 * ROUTER_MAX_FALLBACKS) through _fallbacks_without_target_metadata.
     "_mappings_within",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH); fails closed by raising ValueError at the cap.
     "_mergeable_branch",  # max depth set (_MAX_SCHEMA_FLATTEN_DEPTH=32) plus a seen_refs cycle guard; passes the schema through untouched at the cap.
     "json_string_leaves",  # max depth set (MAX_STRUCTURED_CONTENT_SCAN_DEPTH); fails closed by raising at the cap so nothing goes unscanned.
     "strict_json_schema",  # harness: max depth set (DEFAULT_MAX_RECURSE_DEPTH); fails closed by raising ValueError at the cap.
     "toml_value",  # harness/codex: max depth set (DEFAULT_MAX_RECURSE_DEPTH); fails closed by raising OptionsMismatch at the cap.
     "with_json_string_leaves",  # transitively bounded: only runs on a tree json_string_leaves already walked under the cap.
+    "_with_masked_url_credentials",  # transitively bounded: only walks mask_credentials_in_payload output, which replaces containers past DEFAULT_MAX_RECURSE_DEPTH.
     "_clean_extraction",  # ScaleDown: traverses the entity map built under MAX_SCHEMA_DEPTH=32 and MAX_ENTITIES=1000.
     "json_unrewritable_labels",  # max depth set (MAX_STRUCTURED_CONTENT_SCAN_DEPTH); returns the None sentinel at the cap so the caller blocks.
     "_flatten_form_field",  # bounded by the nesting depth of the already-parsed request body (a finite JSON tree, no cycles possible).
@@ -128,6 +130,7 @@ IGNORE_FUNCTIONS = [
     "_compact_actor_value",  # OCSF actors have schema-bounded depth.
     "_replace_string_leaves",  # bounded by the nesting depth of a safe_json_structure output (a finite JSON tree, no cycles possible).
     "_redacted_client_field",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH); fails closed by returning REDACTED for anything nested past the cap.
+    "_without_aws_sigv4_echoes",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH); fails closed with REDACTED past it.
     "_sort_processed_sets",  # bounded by the nesting depth of the log-record extra it walks (a finite JSON tree, no cycles possible).
     "scrub_json_strings",  # max depth set (MAX_SCRUB_DEPTH); fails closed by returning "[Filtered]" for anything nested past the cap.
     "_without_requester_ip_address",  # walks only the fresh tree _sanitize_request_body_for_spend_logs_payload returns (mapping cycles already cut), so it never goes deeper than that sanitizer did.
@@ -143,6 +146,9 @@ IGNORE_FUNCTIONS = [
     "_checked_schema_nodes",  # cohere v2 schema checks: max depth set (_SCHEMA_DEPTH_CHECKED); stops walking at the cap.
     "_data_holds_ref",  # cohere v2 schema inlining: max depth set (_SCHEMA_DEPTH_CHECKED); counts as holding a $ref past the cap.
     "_without_token_data",  # guardrail fingerprint: max depth set (DEFAULT_MAX_RECURSE_DEPTH); hashes the subtree as is at the cap.
+    "_node_events",  # config linter: stops at a node already on its path (a YAML alias that refers to itself), and lint_file turns a RecursionError from a deeper alias chain into an error finding.
+    "_config_strings",  # config linter: stops at a value already on its path (a YAML alias that refers to itself), and lint_file turns a RecursionError from a deeper alias chain into an error finding.
+    "_included_files",  # config linter: one call per include entry, each file read once, the list resolve_includes already walked.
     "_nests_deeper_than",  # vertex batch json_schema depth check: max depth set (DEFAULT_MAX_RECURSE_DEPTH); returns True at the cap.
     "_schema_json_bytes",  # vertex batch json_schema filler size: walks a filler copied from a schema _nests_deeper_than already capped.
     "_holds_schema_lists",  # vertex batch json_schema union check: max depth set (DEFAULT_MAX_RECURSE_DEPTH); returns True at the cap.
@@ -150,6 +156,7 @@ IGNORE_FUNCTIONS = [
     "_fits_schema",  # bedrock json_schema answer check: max depth set (DEFAULT_MAX_RECURSE_DEPTH calls), plus levels, a step budget and a seen-$ref cycle guard; fits at each cap.
     "_groups_reached_through",  # OCR fallback reach: max depth set (DEFAULT_MAX_RECURSE_DEPTH); each call adds unseen group names, so a finite config ends sooner.
     "_frozen",  # agent_snapshot: max depth set (MAX_NESTING_DEPTH=128); fails closed by raising ValueError at the cap.
+    "_descriptions_shortened_to_fit",  # codex catalog: max depth set (_SHORTENING_ROUNDS=3); rounds_left drops by one per call and the call at 0 returns.
 ]
 
 

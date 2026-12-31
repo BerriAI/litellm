@@ -8,7 +8,7 @@ import inspect
 import json
 import os
 import re
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import partial
 from types import MappingProxyType, UnionType
@@ -97,7 +97,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     user_api_key_has_admin_view,
 )
-from litellm.proxy.management_helpers.audit_logs import create_object_audit_log, is_audit_logging_enabled
+from litellm.proxy.management_helpers.audit_logs import create_object_audit_log, is_audit_logging_enabled, role_author
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import GuardrailsRepository
@@ -129,6 +129,7 @@ from litellm.types.llms.openai import (
     ChatCompletionTextObject,
     ChatCompletionUserMessage,
 )
+from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.proxy.guardrails.guardrail_hooks.hide_secrets import (
     HideSecretsGuardrailConfigModel,
 )
@@ -205,6 +206,7 @@ def _reject_encrypted_litellm_params(litellm_params: object) -> None:
 _AUDIT_JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _AUDITED_GUARDRAIL_FIELDS: Final = ("guardrail_id", "guardrail_name", "guardrail_info", "status", "team_id")
 _AUDITED_LITELLM_PARAMS: Final = ("guardrail", "mode", "default_on")
+_SIGNER_SWITCH_PARAMS: Final = frozenset({"default_on"})
 _NEW_GUARDRAIL_STATUS: Final = "active"
 
 
@@ -269,7 +271,7 @@ async def _audit_guardrail_change(
         action=action,
         litellm_changed_by=None,
         user_api_key_dict=user_api_key_dict,
-        litellm_proxy_admin_name=litellm_proxy_admin_name,
+        litellm_proxy_admin_name=role_author(user_api_key_dict) or litellm_proxy_admin_name,
         table_name=LitellmTableNames.GUARDRAILS_TABLE_NAME,
         before_value=None if before is None else safe_dumps(_guardrail_audit_snapshot(before)),
         after_value=None
@@ -326,7 +328,7 @@ async def _decide_submission(
             (_parse_json_field(row.guardrail_info) or {}).get("submitted_by_user_id"),
             caller.user_id,
             # A submission comes in on a team key, whose user need not be whoever held the key.
-            in_team=row.team_id in await _get_user_team_ids(caller, fresh=True),
+            in_team=row.team_id in (caller.team_id, *await _get_user_team_ids(caller, fresh=True)),
             approving=decision == "active",
             every_team=team_guardrails_apply_to_all_teams(),
         ),
@@ -634,6 +636,34 @@ async def list_guardrails_v2(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _signer_options_error(guardrail: Guardrail) -> str | None:
+    from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import invalid_options_reason
+
+    litellm_params: Final = guardrail["litellm_params"]
+    if litellm_params.guardrail != SupportedGuardrailIntegrations.MCP_JWT_SIGNER.value:
+        return None
+    return invalid_options_reason(litellm_params, guardrail)
+
+
+def _same_json(sent: object, stored: object) -> bool:
+    return json.dumps(sent, sort_keys=True, default=str) == json.dumps(stored, sort_keys=True, default=str)
+
+
+def _reject_invalid_signer_update(
+    guardrail: Guardrail, caller: UserAPIKeyAuth, *, changed_params: Iterable[str] | None = None
+) -> None:
+    changed: Final = None if changed_params is None else frozenset(changed_params)
+    switches_off: Final = changed == _SIGNER_SWITCH_PARAMS and not guardrail["litellm_params"].default_on
+    if changed is not None and (not changed or switches_off):
+        return
+    options_error: Final = _signer_options_error(guardrail)
+    if options_error is not None:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid guardrail configuration, update rejected: {_reason(options_error, caller)}",
+        )
+
+
 async def _save_admin_guardrail(
     guardrail: Guardrail,
     prisma_client: "PrismaClient",
@@ -753,6 +783,11 @@ async def create_guardrail(
     _reject_encrypted_litellm_params(guardrail.get("litellm_params"))
     if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
         require(user_api_key_dict, create_needs(_as_str_object_mapping(guardrail)))
+    options_error: Final = _signer_options_error(guardrail)
+    if options_error is not None:
+        raise HTTPException(
+            status_code=400, detail=f"Guardrail configuration error: {_reason(options_error, user_api_key_dict)}"
+        )
 
     try:
         result = await _save_admin_guardrail(guardrail=guardrail, prisma_client=prisma_client)
@@ -888,6 +923,7 @@ async def update_guardrail(
 
         if existing_guardrail is None:
             raise HTTPException(status_code=404, detail=f"Guardrail with ID {guardrail_id} not found")
+        _reject_invalid_signer_update(request.guardrail, user_api_key_dict)
 
         requested_guardrail: Final[Guardrail] = {
             **request.guardrail,
@@ -1249,15 +1285,18 @@ async def _get_user_team_ids(user_api_key_dict: UserAPIKeyAuth, *, fresh: bool =
 
     if not user_api_key_dict.user_id or prisma_client is None:
         return []
-    user_obj: Final = await get_user_object(
-        user_id=user_api_key_dict.user_id,
-        prisma_client=prisma_client,
-        user_api_key_cache=user_api_key_cache,
-        user_id_upsert=False,
-        parent_otel_span=user_api_key_dict.parent_otel_span,
-        proxy_logging_obj=proxy_logging_obj,
-        check_db_only=fresh or None,
-    )
+    try:
+        user_obj: Final = await get_user_object(
+            user_id=user_api_key_dict.user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            user_id_upsert=False,
+            parent_otel_span=user_api_key_dict.parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+            check_db_only=fresh or None,
+        )
+    except UserNotFoundError:
+        return []
     if user_obj is None or not user_obj.teams:
         return []
     return [t for t in user_obj.teams if t]
@@ -1793,6 +1832,15 @@ async def patch_guardrail(
             litellm_params=litellm_params,
             guardrail_info=guardrail_info,
             team_id=_as_str_object_mapping(existing_guardrail).get("team_id"),
+        )
+        _reject_invalid_signer_update(
+            guardrail,
+            user_api_key_dict,
+            changed_params=(
+                key
+                for key, value in requested_litellm_params.items()
+                if not _same_json(value, existing_litellm_params.get(key))
+            ),
         )
         result: Final = _as_str_object_mapping(
             await _save_admin_guardrail(

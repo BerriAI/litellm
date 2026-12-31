@@ -45,8 +45,6 @@ from litellm.proxy._types import PassThroughEndpointLoggingResultValues
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.llms.openai import (
-    InputTokensDetails,
-    OutputTokensDetails,
     ResponseAPIUsage,
     ResponsesAPIResponse,
 )
@@ -244,6 +242,10 @@ class _ClaimedTurn:
     def settled(self) -> bool:
         return self.turn.status in _TERMINAL_TURN_STATUSES and self.turn.usage is not None
 
+    @property
+    def items_path(self) -> str:
+        return f"{self.turns_path}/{self.turn.id}/items"
+
 
 @dataclass(frozen=True, slots=True)
 class _Claimed:
@@ -283,8 +285,13 @@ class _BilledTurn:
 
 @dataclass(frozen=True, slots=True)
 class _BilledTurns:
-    turns: tuple[_BilledTurn, ...]
+    root: _BilledTurn
+    subagent_items_paths: tuple[str, ...] = ()
     unsettled_reason: str | None = None
+
+    @property
+    def items_paths(self) -> tuple[str, ...]:
+        return (self.root.items_path, *self.subagent_items_paths)
 
 
 @dataclass(frozen=True, slots=True)
@@ -600,45 +607,39 @@ def _is_retryable(status_code: int) -> bool:
     return status_code >= 500 or status_code in _RETRYABLE_STATUS_CODES
 
 
-def _billed_turns(claimed: _Claimed) -> tuple[_BilledTurn, ...]:
-    return tuple(
-        _BilledTurn(
-            turn=claimed_turn.turn, usage=usage, items_path=f"{claimed_turn.turns_path}/{claimed_turn.turn.id}/items"
-        )
-        for claimed_turn in claimed.turns
-        if (usage := claimed_turn.turn.usage) is not None
+def _billed_turns(claimed: _Claimed, unsettled_reason: str | None = None) -> _BilledTurns | None:
+    root: Final = claimed.root
+    if root is None or root.turn.usage is None:
+        return None
+    return _BilledTurns(
+        root=_BilledTurn(turn=root.turn, usage=root.turn.usage, items_path=root.items_path),
+        subagent_items_paths=tuple(
+            claimed_turn.items_path for claimed_turn in claimed.subagent_turns if claimed_turn.settled
+        ),
+        unsettled_reason=unsettled_reason,
     )
 
 
 def _bill_reported(claimed: _Claimed, reason: str) -> _TurnOutcome:
-    reported: Final = _billed_turns(claimed)
-    return _BilledTurns(turns=reported, unsettled_reason=reason) if reported else _UnbilledTurn(reason=reason)
+    reported: Final = _billed_turns(claimed, reason)
+    return _UnbilledTurn(reason=reason) if reported is None else reported
+
+
+def _next_root_created_at(roots: _TurnsPage, root: _ClaimedTurn) -> float:
+    return min((turn.created_at for turn in roots.data if turn.created_at > root.turn.created_at), default=math.inf)
+
+
+def _reread_root(roots: _TurnsPage, root: _ClaimedTurn) -> _ClaimedTurn:
+    reread: Final = next(
+        (_ClaimedTurn(turn=turn, turns_path=root.turns_path) for turn in roots.data if turn.id == root.turn.id), root
+    )
+    return reread if reread.settled else root
 
 
 def _listed_turns(turns_paths: Sequence[str], pages: Sequence[_TurnsPage | _FetchFailed]) -> Iterator[_ClaimedTurn]:
     for turns_path, page in zip(turns_paths, pages, strict=True):
         if isinstance(page, _TurnsPage):
             yield from (_ClaimedTurn(turn=turn, turns_path=turns_path) for turn in page.data)
-
-
-def _cached_tokens(usage: ResponseAPIUsage) -> int:
-    return 0 if usage.input_tokens_details is None else usage.input_tokens_details.cached_tokens
-
-
-def _reasoning_tokens(usage: ResponseAPIUsage) -> int:
-    return 0 if usage.output_tokens_details is None else usage.output_tokens_details.reasoning_tokens or 0
-
-
-def _combined_usage(usages: Sequence[ResponseAPIUsage]) -> ResponseAPIUsage:
-    if len(usages) == 1:
-        return usages[0]
-    return ResponseAPIUsage(
-        input_tokens=sum(usage.input_tokens for usage in usages),
-        input_tokens_details=InputTokensDetails(cached_tokens=sum(_cached_tokens(usage) for usage in usages)),
-        output_tokens=sum(usage.output_tokens for usage in usages),
-        output_tokens_details=OutputTokensDetails(reasoning_tokens=sum(_reasoning_tokens(usage) for usage in usages)),
-        total_tokens=sum(usage.total_tokens for usage in usages),
-    )
 
 
 def _turn_cost(agent: AgentSpec, billed_turn: _BilledTurn, web_searches: int) -> float:
@@ -668,13 +669,13 @@ def _turn_cost(agent: AgentSpec, billed_turn: _BilledTurn, web_searches: int) ->
         return 0.0
 
 
-def _priced_at_shutdown(turn_start: AgentsTurnStart, turns: tuple[_BilledTurn, ...]) -> tuple[AgentSpec | None, float]:
+def _priced_at_shutdown(turn_start: AgentsTurnStart, billed: _BilledTurns) -> tuple[AgentSpec | None, float]:
     verbose_proxy_logger.warning(
         "OpenAI Agents passthrough: shutdown cut short pricing session %s, logging its turns without web search cost",
         turn_start.session_id,
     )
     agent: Final = turn_start.agent
-    return agent, 0.0 if agent is None else sum(_turn_cost(agent, billed_turn, 0) for billed_turn in turns)
+    return agent, 0.0 if agent is None else _turn_cost(agent, billed.root, 0)
 
 
 class OpenAIAgentsTurnBiller:
@@ -770,15 +771,15 @@ class OpenAIAgentsTurnBiller:
         self, turn_start: AgentsTurnStart, row: DeferredAgentsRow, outcome: _TurnOutcome
     ) -> Mapping[str, object]:
         match outcome:
-            case _BilledTurns(turns=turns, unsettled_reason=None):
-                return await self._billed_kwargs(turn_start, row, turns)
-            case _BilledTurns(turns=turns, unsettled_reason=reason):
+            case _BilledTurns(unsettled_reason=None):
+                return await self._billed_kwargs(turn_start, row, outcome)
+            case _BilledTurns(unsettled_reason=reason):
                 verbose_proxy_logger.warning(
                     "OpenAI Agents passthrough: billing session %s with the usage its turns reported so far, %s",
                     turn_start.session_id,
                     reason,
                 )
-                return await self._billed_kwargs(turn_start, row, turns)
+                return await self._billed_kwargs(turn_start, row, outcome)
             case _UnbilledTurn(reason=reason):
                 verbose_proxy_logger.warning(
                     "OpenAI Agents passthrough: logging session %s call without cost, %s",
@@ -823,8 +824,8 @@ class OpenAIAgentsTurnBiller:
         claimed: Final = polled.claimed
         if failure is not None and not failure.retryable:
             return _bill_reported(claimed, failure.reason)
-        if failure is None and claimed.settled:
-            return _BilledTurns(turns=_billed_turns(claimed))
+        if failure is None and claimed.settled and (billed := _billed_turns(claimed)) is not None:
+            return billed
         if failure is None and claimed.root is None and elapsed >= OPENAI_AGENTS_TURN_CLAIM_WINDOW_SECONDS:
             return _UnbilledTurn(reason="no turn started by the call showed up")
         if self._stopping.is_set():
@@ -841,10 +842,10 @@ class OpenAIAgentsTurnBiller:
             return _Polled(claimed=claimed, failure=root)
         if root is None or not root.settled:
             return _Polled(claimed=_Claimed(root=root))
-        subagent_turns: Final = await self._refreshed_subagent_turns(turn_start, claimant, root, claimed.subagent_turns)
-        if isinstance(subagent_turns, _FetchFailed):
-            return _Polled(claimed=_Claimed(root=root, subagent_turns=claimed.subagent_turns), failure=subagent_turns)
-        return _Polled(claimed=_Claimed(root=root, subagent_turns=subagent_turns))
+        with_subagents: Final = await self._with_subagent_turns(turn_start, claimant, root, claimed.subagent_turns)
+        if isinstance(with_subagents, _FetchFailed):
+            return _Polled(claimed=_Claimed(root=root, subagent_turns=claimed.subagent_turns), failure=with_subagents)
+        return _Polled(claimed=with_subagents)
 
     async def _refreshed_root(
         self, turn_start: AgentsTurnStart, claimant: str, root: _ClaimedTurn | None
@@ -898,9 +899,9 @@ class OpenAIAgentsTurnBiller:
             return False
         return await self._started_by_call(turn_start, turns_path, turn, items.last_id)
 
-    async def _refreshed_subagent_turns(
+    async def _with_subagent_turns(
         self, turn_start: AgentsTurnStart, claimant: str, root: _ClaimedTurn, known: tuple[_ClaimedTurn, ...]
-    ) -> tuple[_ClaimedTurn, ...] | _FetchFailed:
+    ) -> _Claimed | _FetchFailed:
         session_path: Final = f"agents/sessions/{turn_start.session_id}"
         subagents: Final = await self._subagents(turn_start, session_path)
         if isinstance(subagents, _FetchFailed):
@@ -918,10 +919,11 @@ class OpenAIAgentsTurnBiller:
             return failure
         listed: Final = tuple(_listed_turns(turns_paths, pages))
         if not listed:
-            return known
-        next_root_created_at: Final = await self._next_root_created_at(turn_start, root)
-        if isinstance(next_root_created_at, _FetchFailed):
-            return next_root_created_at
+            return _Claimed(root=root, subagent_turns=known)
+        roots: Final = await self._root_turns(turn_start, root)
+        if isinstance(roots, _FetchFailed):
+            return roots
+        next_root_created_at: Final = _next_root_created_at(roots, root)
         latest: Final = MappingProxyType({claimed_turn.turn.id: claimed_turn for claimed_turn in listed})
         known_ids: Final = frozenset(claimed_turn.turn.id for claimed_turn in known)
         claimed_now: Final = tuple(
@@ -933,7 +935,10 @@ class OpenAIAgentsTurnBiller:
                 and await self._claims.claim(claimed_turn.turn.id, claimant)
             ]
         )
-        return (*(latest.get(claimed_turn.turn.id, claimed_turn) for claimed_turn in known), *claimed_now)
+        return _Claimed(
+            root=_reread_root(roots, root),
+            subagent_turns=(*(latest.get(claimed_turn.turn.id, claimed_turn) for claimed_turn in known), *claimed_now),
+        )
 
     async def _subagents(
         self, turn_start: AgentsTurnStart, session_path: str, after: str | None = None
@@ -951,11 +956,8 @@ class OpenAIAgentsTurnBiller:
         older: Final = await self._subagents(turn_start, session_path, page.last_id)
         return older if isinstance(older, _FetchFailed) else (*page.data, *older)
 
-    async def _next_root_created_at(self, turn_start: AgentsTurnStart, root: _ClaimedTurn) -> float | _FetchFailed:
-        roots: Final = await self._fetch_turns(turn_start, root.turns_path, root.turn.created_at)
-        if isinstance(roots, _FetchFailed):
-            return roots
-        return min((turn.created_at for turn in roots.data if turn.created_at > root.turn.created_at), default=math.inf)
+    async def _root_turns(self, turn_start: AgentsTurnStart, root: _ClaimedTurn) -> _TurnsPage | _FetchFailed:
+        return await self._fetch_turns(turn_start, root.turns_path, root.turn.created_at)
 
     async def _fetch(self, turn_start: AgentsTurnStart, path: str) -> bytes | _FetchFailed:
         try:
@@ -1044,19 +1046,13 @@ class OpenAIAgentsTurnBiller:
         )
         return None if isinstance(session, _FetchFailed) else session.agent
 
-    async def _response_cost(
-        self, turn_start: AgentsTurnStart, agent: AgentSpec, turns: tuple[_BilledTurn, ...]
-    ) -> float:
-        return sum(
-            [
-                _turn_cost(agent, billed_turn, await self._web_search_calls(turn_start, billed_turn.items_path))
-                for billed_turn in turns
-            ]
+    async def _response_cost(self, turn_start: AgentsTurnStart, agent: AgentSpec, billed_turns: _BilledTurns) -> float:
+        web_searches: Final = sum(
+            [await self._web_search_calls(turn_start, items_path) for items_path in billed_turns.items_paths]
         )
+        return _turn_cost(agent, billed_turns.root, web_searches)
 
-    async def _priced(
-        self, turn_start: AgentsTurnStart, turns: tuple[_BilledTurn, ...]
-    ) -> tuple[AgentSpec | None, float]:
+    async def _priced(self, turn_start: AgentsTurnStart, billed_turns: _BilledTurns) -> tuple[AgentSpec | None, float]:
         agent: Final = await self._agent(turn_start)
         if agent is None:
             verbose_proxy_logger.warning(
@@ -1064,19 +1060,19 @@ class OpenAIAgentsTurnBiller:
                 turn_start.session_id,
             )
             return None, 0.0
-        return agent, await self._response_cost(turn_start, agent, turns)
+        return agent, await self._response_cost(turn_start, agent, billed_turns)
 
     async def _billed_kwargs(
-        self, turn_start: AgentsTurnStart, row: DeferredAgentsRow, turns: tuple[_BilledTurn, ...]
+        self, turn_start: AgentsTurnStart, row: DeferredAgentsRow, billed_turns: _BilledTurns
     ) -> Mapping[str, object]:
-        priced: Final = await _unless_set(self._priced(turn_start, turns), self._abandoning)
-        agent, response_cost = priced if priced is not None else _priced_at_shutdown(turn_start, turns)
+        priced: Final = await _unless_set(self._priced(turn_start, billed_turns), self._abandoning)
+        agent, response_cost = priced if priced is not None else _priced_at_shutdown(turn_start, billed_turns)
         billed: Final[Mapping[str, object]] = {
             **({} if agent is None else {"model": agent.model}),
             "custom_llm_provider": "openai",
             "response_cost": response_cost,
             "combined_usage_object": ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(
-                _combined_usage(tuple(billed_turn.usage for billed_turn in turns))
+                billed_turns.root.usage
             ),
         }
         row.logging_obj.model_call_details.update(billed)
