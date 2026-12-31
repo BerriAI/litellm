@@ -5374,15 +5374,18 @@ def test_a_chat_call_litellm_runs_on_responses_replaces_a_caller_header_in_any_l
 
 
 @pytest.mark.parametrize(
-    ("caller_org", "caller_failure"),
+    ("caller_org", "call_type", "caller_failure"),
     [
-        pytest.param("org-process", False, id="caller_sends_the_process_org"),
-        pytest.param("org-caller", True, id="caller_sends_its_own_org"),
+        pytest.param("org-process", "acompletion", False, id="chat_sends_the_process_org"),
+        pytest.param("org-caller", "acompletion", True, id="chat_caller_sends_its_own_org"),
+        pytest.param("org-process", "aresponses", True, id="responses_sends_no_process_org"),
+        pytest.param("org-process", "aembedding", True, id="embeddings_send_no_process_org"),
+        pytest.param("org-process", "aimage_generation", True, id="images_send_no_process_org"),
     ],
 )
 @pytest.mark.parametrize("source", ["litellm.organization", "OPENAI_ORGANIZATION"])
-def test_a_caller_org_header_equal_to_the_process_org_an_unconfigured_deployment_sends_is_the_deployment_own(
-    caller_org: str, caller_failure: bool, source: str, monkeypatch: pytest.MonkeyPatch
+def test_a_caller_org_header_equal_to_the_process_org_counts_as_the_deployment_own_only_where_it_is_sent(
+    caller_org: str, call_type: str, caller_failure: bool, source: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "organization", "org-process" if source == "litellm.organization" else None)
     if source == "OPENAI_ORGANIZATION":
@@ -5394,7 +5397,30 @@ def test_a_caller_org_header_equal_to_the_process_org_an_unconfigured_deployment
     )
     details: Final = {
         "litellm_params": {"extra_headers": {"OpenAI-Organization": caller_org}},
-        "call_type": "acompletion",
+        "call_type": call_type,
+    }
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _ORGANIZATION_REJECTED) is caller_failure
+
+
+@pytest.mark.parametrize(
+    ("call_type", "caller_failure"),
+    [
+        pytest.param("acompletion", False, id="chat_sends_the_deployment_org"),
+        pytest.param("aresponses", True, id="responses_sends_no_deployment_org"),
+        pytest.param("aembedding", True, id="embeddings_send_no_deployment_org"),
+    ],
+)
+def test_a_caller_org_header_equal_to_the_deployment_org_counts_as_the_deployment_own_only_where_it_is_sent(
+    call_type: str, caller_failure: bool
+) -> None:
+    deployment: Final = Deployment(
+        model_name="shared-model",
+        litellm_params={"model": "openai/gpt-6.2-sol", "api_key": "configured-key", "organization": "org-configured"},
+    )
+    details: Final = {
+        "litellm_params": {"extra_headers": {"OpenAI-Organization": "org-configured"}},
+        "call_type": call_type,
     }
 
     assert is_caller_credential_failure(deployment, {}, details, 401, _ORGANIZATION_REJECTED) is caller_failure

@@ -15,7 +15,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias
 
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
@@ -191,6 +191,7 @@ _API_KEY_HEADERS: Final = ("x-api-key", "x-goog-api-key")
 _HEADER_FIELDS: Final = ("extra_headers", "headers")
 _HEADERS_ADAPTER: Final = TypeAdapter(Mapping[object, object])
 _SCOPED_HEADER_ENTRIES_ADAPTER: Final = TypeAdapter(tuple[object, ...])
+_CallRoute: TypeAlias = Literal["responses", "chat", "other"]
 _OBJECTS_ADAPTER: Final = TypeAdapter(tuple[object, ...])
 
 
@@ -1171,6 +1172,9 @@ def is_caller_credential_failure(
     )
     rejected_accounts: Final = _rejected_account_headers(exception)
     call_type: Final = model_call_details.get("call_type")
+    route: Final[_CallRoute] = (
+        _call_route(call_type, provider or "", deployment, call_params) if _blamed(_AUTH_REJECTED, status) else "other"
+    )
     routed_headers: Final = (
         _caller_credential_headers(
             call_params,
@@ -1179,7 +1183,7 @@ def is_caller_credential_failure(
             deployment.litellm_params.model,
             call_type,
             _call_extra_header_names(call_params, router_defaults, deployment),
-            _merges_headers_in_any_case(call_type, provider or "", deployment, call_params),
+            route == "responses",
         )
         if _blamed(_AUTH_REJECTED, status)
         else ()
@@ -1203,6 +1207,7 @@ def is_caller_credential_failure(
         provider or "",
         deployment.litellm_params.model,
         call_type,
+        route == "chat",
     ).issuperset(sent_headers)
 
 
@@ -1305,7 +1310,7 @@ def _applied_provider_specific_entries(
 
 
 def _configured_credential_headers(
-    sources: Sequence[Mapping[str, object]], provider: str, model: str, call_type: object
+    sources: Sequence[Mapping[str, object]], provider: str, model: str, call_type: object, sends_organization: bool
 ) -> frozenset[tuple[str, str]]:
     explicit: Final = itertools.chain.from_iterable(headers.items() for headers in _credential_header_mappings(sources))
     scoped_entries: Final = itertools.chain.from_iterable(
@@ -1315,13 +1320,18 @@ def _configured_credential_headers(
     scoped: Final = itertools.chain.from_iterable(
         _credential_headers(entry.get("extra_headers")).items() for entry in scoped_entries
     )
-    from_params: Final = itertools.chain.from_iterable(map(_credential_params_as_headers, sources))
+    from_params: Final = itertools.chain.from_iterable(
+        _credential_params_as_headers(source, sends_organization) for source in sources
+    )
     return frozenset(itertools.chain(explicit, scoped, from_params))
 
 
-def _credential_params_as_headers(source: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
+def _credential_params_as_headers(
+    source: Mapping[str, object], sends_organization: bool
+) -> tuple[tuple[str, str], ...]:
+    """The headers configured params put on the wire, an ``organization`` only on a route that sends it."""
     api_key: Final = _resolved_text(source.get("api_key"))
-    organization: Final = _resolved_text(source.get("organization"))
+    organization: Final = _resolved_text(source.get("organization")) if sends_organization else None
     bearer_tokens: Final = tuple(
         token for token in (api_key, _resolved_text(source.get("azure_ad_token"))) if token is not None
     )
@@ -1515,17 +1525,19 @@ def _call_extra_header_names(
     )
 
 
-def _merges_headers_in_any_case(
+def _call_route(
     call_type: object, provider: str, deployment: Deployment, call_params: Mapping[str, object]
-) -> bool:
-    """Whether the call replaces a caller's ``headers`` entry with an ``extra_headers`` one in any letter case, as the
-    Responses API does, a chat or Messages call litellm sends there included. Elsewhere both spellings go out."""
+) -> _CallRoute:
+    """The wire the call goes out on. The Responses API replaces a caller's ``headers`` entry with an ``extra_headers``
+    one in any letter case and sends no configured organization. Chat and text completions keep both spellings and send
+    it. Other routes keep both spellings and send none. A chat, text, or Messages call litellm bridges goes by where it
+    lands."""
     if call_type in _RESPONSES_CALL_TYPES:
-        return True
+        return "responses"
     if call_type in _CHAT_CALL_TYPES or call_type in _TEXT_COMPLETION_CALL_TYPES:
-        return _chat_runs_on_responses(call_type, provider, deployment, call_params)
+        return "responses" if _chat_runs_on_responses(call_type, provider, deployment, call_params) else "chat"
     if call_type not in _NATIVE_MESSAGES_CALL_TYPES:
-        return False
+        return "other"
     from litellm.messages.dispatch import (
         _route_target,  # pyright: ignore[reportPrivateUsage]  # the dispatcher's own route choice
     )
@@ -1547,7 +1559,13 @@ def _merges_headers_in_any_case(
         call_params.get("compaction") is not None,
         stop_sequences or None,
     )
-    return target is Target.RESPONSES
+    match target:
+        case Target.RESPONSES:
+            return "responses"
+        case Target.CHAT_COMPLETIONS:
+            return "chat"
+        case _:
+            return "other"
 
 
 def _chat_runs_on_responses(
