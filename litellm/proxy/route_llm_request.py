@@ -93,6 +93,8 @@ def _async_endpoint(endpoint: object) -> Callable[..., Awaitable[object]]:
 
 
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
+_USER_CONFIG_KEY: Final = ("user_config",)
+_USER_CONFIG_AND_MODEL_KEYS: Final = ("user_config", "model")
 _PER_REQUEST_ROUTER_SETTINGS: Final = (
     "fallbacks",
     "context_window_fallbacks",
@@ -1329,13 +1331,9 @@ async def _route_request_single_attempt(
     request_fields: Final = _REQUEST_FIELDS.validate_python(data)
     if sets_own_credentials(request_fields):
         if llm_router is not None:
-            return _named_endpoint(llm_router, route_type)(
-                **{key: value for key, value in request_fields.items() if key != "user_config"}
-            )
+            return _named_endpoint(llm_router, route_type)(**_without_keys(request_fields, _USER_CONFIG_KEY))
         else:
-            return direct_litellm_endpoint()(
-                **{key: value for key, value in direct_litellm_kwargs().items() if key != "user_config"}
-            )
+            return direct_litellm_endpoint()(**_without_keys(direct_litellm_kwargs(), _USER_CONFIG_KEY))
 
     elif (
         route_type == "acompletion"
@@ -1349,13 +1347,15 @@ async def _route_request_single_attempt(
             fastest_router: Final = require_attributes(
                 llm_router, _FastestResponseRouter, "abatch_completion_fastest_response"
             )
-            return fastest_router.abatch_completion_fastest_response(**data)
+            return fastest_router.abatch_completion_fastest_response(**_without_keys(request_fields, _USER_CONFIG_KEY))
         if data.get("stream") is True:
             raise ProxyCommaSeparatedModelsStreamError()
         data.pop("model")
         models: Final = [model.strip() for model in comma_separated_models.split(",")]
         batch_router: Final = require_attributes(llm_router, _BatchCompletionRouter, "abatch_completion")
-        return batch_router.abatch_completion(models=models, **data)
+        return batch_router.abatch_completion(
+            models=models, **_without_keys(request_fields, _USER_CONFIG_AND_MODEL_KEYS)
+        )
 
     elif "user_config" in data:
         if route_type in ("adecisions", "asystemone"):
