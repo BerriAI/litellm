@@ -460,7 +460,9 @@ async def test_a_change_made_during_a_build_and_undone_after_it_is_not_kept(
     await started.wait()
     undo: Final = change(published, router)
     changed.set()
-    assert await reading != tuple(every_name)
+    mid_build: Final = await reading
+    assert isinstance(mid_build, tuple), mid_build
+    assert {row.info.model_group for row in mid_build} - set(every_name)
     undo()
 
     assert await _hub_names(monkeypatch, published) == every_name
