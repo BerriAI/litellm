@@ -2383,14 +2383,16 @@ def responses(
 
         # Get optional parameters for the responses API
         request_drop_params: Final = kwargs.get("drop_params")
-        responses_api_request_params: Final[dict] = ResponsesAPIRequestUtils.get_optional_params_responses_api(
-            model=model,
-            responses_api_provider_config=responses_api_provider_config,
-            response_api_optional_params=response_api_optional_params,
-            allowed_openai_params=allowed_openai_params,
-            drop_params=normalize_drop_params(request_drop_params),
-            declared_reasoning_efforts=deployment_reasoning_effort_levels(deployment_model_info) or (),
-            base_model=_deployment_base_model(request_kwargs, deployment_model_info),
+        responses_api_request_params: Final[dict[str, object]] = (
+            ResponsesAPIRequestUtils.get_optional_params_responses_api(
+                model=model,
+                responses_api_provider_config=responses_api_provider_config,
+                response_api_optional_params=response_api_optional_params,
+                allowed_openai_params=allowed_openai_params,
+                drop_params=normalize_drop_params(request_drop_params),
+                declared_reasoning_efforts=deployment_reasoning_effort_levels(deployment_model_info) or (),
+                base_model=_deployment_base_model(request_kwargs, deployment_model_info),
+            )
         )
 
         _remember_responses_format(litellm_logging_obj, responses_api_request_params, checked_extra_body)

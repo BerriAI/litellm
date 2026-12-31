@@ -3623,7 +3623,7 @@ def test_responses_cache_key_differs_when_only_the_storage_routing_key_differs()
 
 @pytest.mark.parametrize("format_type", [None, "text", "json_schema"])
 def test_old_responses_cache_entries_replay_only_when_the_late_prompt_format_is_known(format_type: str | None) -> None:
-    cache: Final = Cache(type="local")
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
     key: Final = uuid.uuid4().hex
     original: Final = 'A "quoted" name'
     raw: Final = '{"name":"<NAME>"}' if format_type == "json_schema" else "<NAME>"
