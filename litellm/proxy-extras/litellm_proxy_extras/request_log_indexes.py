@@ -80,6 +80,10 @@ END_USER_RESTRICTED_PREDICATE: Final = (
     "OR (default_model IS NOT NULL) OR (object_permission_id IS NOT NULL) OR (models <> '{}'::text[]))"
 )
 
+ARTIFACT_TAGS_INDEX: Final = RequestLogIndex(
+    "LiteLLM_ArtifactTable", "LiteLLM_ArtifactTable_tags_idx", 'USING GIN ("tags")'
+)
+
 REQUEST_LOG_INDEXES: Final = (
     RequestLogIndex("LiteLLM_SpendLogs", "LiteLLM_SpendLogs_api_key_startTime_idx", '("api_key", "startTime")'),
     RequestLogIndex("LiteLLM_SpendLogs", "LiteLLM_SpendLogs_litellm_call_id_idx", '("litellm_call_id")'),
@@ -115,6 +119,7 @@ REQUEST_LOG_INDEXES: Final = (
         "WHERE (metadata->'error_information'->>'error_code') IS NOT NULL",
         max_bytes=4 * 1024**3,
     ),
+    ARTIFACT_TAGS_INDEX,
 )
 
 _IDENTIFIER_MAX_BYTES: Final = 63

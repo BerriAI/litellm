@@ -32,6 +32,7 @@ from litellm_proxy_extras.replica_identity import (
     apply_replica_identity_full,
 )
 from litellm_proxy_extras.request_log_indexes import (
+    ARTIFACT_TAGS_INDEX,
     REQUEST_LOG_INDEXES,
     ensure_request_log_indexes,
     filter_request_log_index_diff,
@@ -96,6 +97,8 @@ class _InvalidIndex:
 
     @property
     def left_to_the_request_log_index_build(self) -> bool:
+        if self.table == ARTIFACT_TAGS_INDEX.table and self.name == ARTIFACT_TAGS_INDEX.name:
+            return True
         return any(self.name == index.partition_index_name(self.table) for index in _SIZE_CAPPED_REQUEST_LOG_INDEXES)
 
 

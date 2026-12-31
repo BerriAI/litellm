@@ -1348,6 +1348,37 @@ def test_the_serving_proxy_setup_applies_the_inert_migrations_and_builds_no_inde
 
 
 @requires_db
+@pytest.mark.parametrize("release", ("20261231035500_artifact_tags",))
+def test_artifact_tag_upgrade_leaves_the_index_to_the_online_builder(scratch_database: str) -> None:
+    index_name: Final = "LiteLLM_ArtifactTable_tags_idx"
+    owner: Final = "artifact-upgrade-owner"
+    with psycopg.connect(scratch_database) as conn:
+        conn.execute('INSERT INTO "LiteLLM_UserTable" (user_id) VALUES (%s)', (owner,))
+        conn.execute(
+            'INSERT INTO "LiteLLM_ArtifactTable" (artifact_id, user_id, title) VALUES (%s, %s, %s)',
+            (str(uuid.uuid4()), owner, "Saved report"),
+        )
+
+    assert ProxyExtrasDBManager.setup_database(use_migrate=True, use_v2_resolver=True) is True
+    assert _indexed_table(scratch_database, index_name) is None
+    with psycopg.connect(scratch_database) as conn:
+        saved: Final = conn.execute(
+            'SELECT title, tags FROM "LiteLLM_ArtifactTable" WHERE user_id = %s', (owner,)
+        ).fetchone()
+    assert saved == ("Saved report", [])
+
+    assert ProxyExtrasDBManager.build_request_log_indexes() is True
+    with psycopg.connect(scratch_database) as conn:
+        index: Final = conn.execute(
+            "SELECT i.indisvalid, am.amname FROM pg_index i "
+            "JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am am ON am.oid = c.relam "
+            "WHERE i.indexrelid = to_regclass(%s)",
+            (f'"{index_name}"',),
+        ).fetchone()
+    assert index == (True, "gin")
+
+
+@requires_db
 def test_a_role_that_may_not_create_indexes_is_logged_and_left_for_the_next_job_run(
     scratch_database: str, caplog: pytest.LogCaptureFixture
 ) -> None:
