@@ -526,7 +526,11 @@ def _is_tool_search_item(item: object) -> bool:
 
 
 def _joins_assistant_turn(item: object) -> bool:
-    return _is_tool_call_item(item) or _is_tool_search_item(item)
+    return (
+        _is_tool_call_item(item)
+        or _is_tool_search_item(item)
+        or stream_item_field(item, "type") == "code_interpreter_call"
+    )
 
 
 def _hosted_web_tool_call(item: object, index: int) -> ChatCompletionToolCallChunk | None:

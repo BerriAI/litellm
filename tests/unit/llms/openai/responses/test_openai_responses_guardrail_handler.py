@@ -9118,6 +9118,117 @@ async def test_headroom_compressing_a_long_code_output_sends_claude_the_compress
 
 
 @pytest.mark.asyncio
+async def test_headroom_compresses_the_result_of_a_code_call_claude_ran_a_reply_after_writing_it() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.headroom.headroom import HeadroomGuardrail
+
+    long_stdout: Final = "row of output\n" * 400
+    compressed: Final = "[compressed: 400 rows of output]"
+
+    def compress(*args: object, **kwargs: object) -> MagicMock:
+        posted: Final = cast(Mapping[str, Any], kwargs["json"])
+        messages: Final = [
+            {**message, "content": compressed}
+            if message.get("role") == "tool" and long_stdout in str(message.get("content"))
+            else message
+            for message in posted["messages"]
+        ]
+        response: Final = MagicMock()
+        response.status_code = 200
+        response.json.return_value = {"messages": messages, "tokens_before": 2000, "tokens_after": 100}
+        response.text = ""
+        return response
+
+    call_written: Final = [
+        {"type": "thinking", "thinking": "", "signature": "sig-plan"},
+        {
+            "type": "server_tool_use",
+            "id": _CARRIED_STEP,
+            "name": "bash_code_execution",
+            "input": {"command": "cat /tmp/note.txt"},
+        },
+    ]
+    result_ran: Final = [_carried_code_step(long_stdout)[2]]
+    request_input: Final = [
+        _input_carrying_a_code_step()[0],
+        {"type": "reasoning", "id": "rs_call", "summary": [], "encrypted_content": json.dumps(call_written)},
+        *_input_carrying_a_code_step()[2:4],
+        {"type": "reasoning", "id": "rs_result", "summary": [], "encrypted_content": json.dumps(result_ran)},
+        {"role": "user", "content": "What did the file say?"},
+    ]
+    guardrail: Final = HeadroomGuardrail(
+        api_base="http://headroom.test", api_key="headroom-test-key", guardrail_name="headroom", default_on=True
+    )
+    data: Final = {"model": "claude-opus-5-6", "input": request_input, "tools": _CODE_STEP_REQUEST_TOOLS}
+
+    with patch.object(guardrail.async_handler, "post", new_callable=AsyncMock, side_effect=compress):
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+    reasoning: Final = {item["id"]: item for item in result["input"] if item.get("type") == "reasoning"}
+    assert json.loads(reasoning["rs_call"]["encrypted_content"]) == call_written
+    assert json.loads(reasoning["rs_result"]["encrypted_content"])[0]["content"]["stdout"] == compressed
+
+
+@pytest.mark.asyncio
+async def test_headroom_keeps_the_reasoning_items_when_the_client_sends_back_the_code_interpreter_call() -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.headroom.headroom import HeadroomGuardrail
+
+    long_stdout: Final = "row of output\n" * 400
+    compressed: Final = "[compressed: 400 rows of output]"
+
+    def compress(*args: object, **kwargs: object) -> MagicMock:
+        posted: Final = cast(Mapping[str, Any], kwargs["json"])
+        messages: Final = [
+            {**message, "content": compressed}
+            if message.get("role") == "tool" and long_stdout in str(message.get("content"))
+            else message
+            for message in posted["messages"]
+        ]
+        response: Final = MagicMock()
+        response.status_code = 200
+        response.json.return_value = {"messages": messages, "tokens_before": 2000, "tokens_after": 100}
+        response.text = ""
+        return response
+
+    code_ran: Final = _carried_code_step(long_stdout)
+    request_input: Final = [
+        _input_carrying_a_code_step()[0],
+        {"type": "reasoning", "id": "rs_note", "summary": [], "encrypted_content": json.dumps(code_ran)},
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "The note names an item, so I will look it up."}],
+        },
+        {
+            "type": "code_interpreter_call",
+            "id": _CARRIED_STEP,
+            "code": "cat /tmp/note.txt",
+            "container_id": "cntr_note",
+            "outputs": [{"type": "logs", "logs": long_stdout}],
+            "status": "completed",
+        },
+        *_input_carrying_a_code_step()[2:],
+    ]
+    guardrail: Final = HeadroomGuardrail(
+        api_base="http://headroom.test", api_key="headroom-test-key", guardrail_name="headroom", default_on=True
+    )
+    data: Final = {"model": "claude-opus-5-6", "input": copy.deepcopy(request_input), "tools": _CODE_STEP_REQUEST_TOOLS}
+
+    with patch.object(guardrail.async_handler, "post", new_callable=AsyncMock, side_effect=compress):
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+    assert [item for item in result["input"] if item.get("type") != "reasoning"] == [
+        item for item in request_input if item.get("type") != "reasoning"
+    ]
+    sent_blocks: Final = json.loads(
+        next(item["encrypted_content"] for item in result["input"] if item.get("type") == "reasoning")
+    )
+    assert sent_blocks[2]["content"]["stdout"] == compressed
+    assert [block for index, block in enumerate(sent_blocks) if index != 2] == [
+        block for index, block in enumerate(code_ran) if index != 2
+    ]
+
+
+@pytest.mark.asyncio
 async def test_a_rewrite_that_no_longer_lines_up_with_a_carried_code_step_rejects_the_request() -> None:
     with pytest.raises(UnappliableRequestRewrite):
         await OpenAIResponsesHandler().process_input_messages(

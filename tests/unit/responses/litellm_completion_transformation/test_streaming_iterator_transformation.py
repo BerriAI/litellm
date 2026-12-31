@@ -4110,7 +4110,7 @@ def _completed_items(events: Sequence[BaseLiteLLMOpenAIResponseObject]) -> list[
         pytest.param(_finished_items, id="the-output-item-done-events"),
     ],
 )
-async def test_a_follow_up_to_a_streamed_claude_code_turn_runs_in_the_container_that_wrote_its_files(
+async def test_a_follow_up_to_a_finished_streamed_code_turn_gets_a_new_container(
     kept_items: Callable[[Sequence[BaseLiteLLMOpenAIResponseObject]], list[object]],
 ) -> None:
     server: Final = _ScriptedClaudeStream(_SCRIPT_WRITTEN_THEN_RUN_STREAMED)
@@ -4125,7 +4125,7 @@ async def test_a_follow_up_to_a_streamed_claude_code_turn_runs_in_the_container_
         **request,
     )
 
-    assert server.request_bodies[1].get("container") == "container_calc"
+    assert server.request_bodies[1].get("container") is None
 
 
 @pytest.mark.asyncio
@@ -4226,7 +4226,7 @@ async def test_a_streamed_code_call_beside_a_client_call_goes_back_unrun_and_its
         "role": "assistant",
         "content": list(_STREAMED_RESULT_OF_THE_EARLIER_CODE_CALL),
     }
-    assert server.request_bodies[2].get("container") == "container_calc"
+    assert [server.request_bodies[1].get("container"), server.request_bodies[2].get("container")] == [None, None]
 
 
 @pytest.mark.asyncio
