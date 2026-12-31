@@ -238,6 +238,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_box_questions: ReadOnly[bool | None]
     supports_embedding_image_input: bool | None
     supports_embedding_dimensions: ReadOnly[bool | None]
+    supports_embedding_mixed_input: ReadOnly[bool | None]
     supports_audio_output: bool | None
     supports_pdf_input: bool | None
     gemini_supports_global_media_resolution: ReadOnly[bool | None]
@@ -296,6 +297,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     token_count_responses_tool_framing: ReadOnly[int | None]
     token_count_user_turn_framing: ReadOnly[int | None]
     token_count_tool_call_framing: ReadOnly[int | None]
+    token_count_host_rendered_tool_framing: ReadOnly[int | None]
     token_count_thinking_framing: ReadOnly[int | None]
     token_count_non_thinking_framing: ReadOnly[int | None]
     token_count_thinking_on_by_default: ReadOnly[bool | None]
@@ -599,6 +601,7 @@ class CostMapCapabilityInfo(TypedDict, total=False):
     supports_bedrock_tool_cache_point: ReadOnly[bool | None]
     supports_continuous_language_detection: ReadOnly[bool | None]
     supports_embedding_dimensions: ReadOnly[bool | None]
+    supports_embedding_mixed_input: ReadOnly[bool | None]
     supports_fast_mode: ReadOnly[bool | None]
     supports_forced_tool_use: ReadOnly[bool | None]
     supports_image_input: ReadOnly[bool | None]
@@ -4166,6 +4169,7 @@ class StandardLoggingPayload(ClassifierAudit):
     trace_id: str  # Trace multiple LLM calls belonging to same overall request (e.g. fallbacks/retries)
     session_id: str  # End-user/conversation session id (litellm_session_id), independent of trace_id
     litellm_call_id: str | None  # UUID returned in x-litellm-call-id response header
+    litellm_version: ReadOnly[str]
     call_type: str
     stream: bool | None
     response_cost: float
@@ -4587,6 +4591,7 @@ DEPLOYMENT_SCOPED_TOKEN_COUNT_FIELDS: Final[frozenset[str]] = frozenset(
         "token_count_responses_tool_framing",
         "token_count_user_turn_framing",
         "token_count_tool_call_framing",
+        "token_count_host_rendered_tool_framing",
         "token_count_thinking_framing",
         "token_count_non_thinking_framing",
         "token_count_thinking_on_by_default",

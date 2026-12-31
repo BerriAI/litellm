@@ -193,6 +193,7 @@ mod _rust {
 
     #[pymodule_init]
     fn init(module: &Bound<'_, PyModule>) -> PyResult<()> {
+        module.add("__version__", env!("LITELLM_RUNTIME_VERSION"))?;
         let _ = crate::crypto_provider().install_default();
         litellm_gateway_auth_core::authn::jwt::install_crypto_provider()
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;

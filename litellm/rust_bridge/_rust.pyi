@@ -2016,7 +2016,13 @@ class RustAuth:
     ) -> RustAuth: ...
     @staticmethod
     def verify_jwt_assertion(
-        token: str, now: float, settings: RustAuthSettings, *, audience: list[str], required_claims: list[str]
+        token: str,
+        now: float,
+        settings: RustAuthSettings,
+        *,
+        audience: list[str],
+        required_claims: list[str],
+        issuers: list[tuple[str, str | None]] | None = None,
     ) -> RustAuth: ...
     def resume(self) -> RustAuthStep: ...
     def fail(self) -> None: ...
@@ -2059,6 +2065,7 @@ class RustAuth:
     def agent_failure(self, failure: _AgentFailure | None = None) -> None: ...
     def registered_agent(self, agent: _RegisteredAgent | None = None) -> None: ...
 
+__version__: Final[str]
 JWT_ID_JAG_TYP: Final[str]
 BOUND_DEFAULT_MAX_OUTPUT_TOKENS: Final[int]
 
