@@ -1022,6 +1022,26 @@ def test_a_model_message_masks_key_values_in_escaped_or_unclosed_quotes_and_keep
     assert message.endswith(' in us-east-1"}')
 
 
+@pytest.mark.parametrize("escape_depth", [0, 1, 2, 3, 4])
+def test_a_key_value_is_masked_at_every_json_escape_depth_of_its_quote(escape_depth):
+    escaped_quote: Final = "\\" * (2**escape_depth - 1) + '"'
+    error: Final = _masked(
+        _sagemaker_http_error(
+            424,
+            "ModelError",
+            {
+                "Message": "Received client error (422) from primary",
+                "OriginalStatusCode": 422,
+                "OriginalMessage": f"grammar is not valid: api_key={escaped_quote}SECRETVALUE{escaped_quote} or more",
+            },
+        )
+    )
+    status, message = client_error_details(error)
+    assert status == 422
+    assert "SECRETVALUE" not in message
+    assert message.endswith(" or more")
+
+
 def test_an_echo_with_long_escape_runs_after_key_is_mapped_in_linear_time():
     echoed_unit: Final = "key=" + "\\" * 2000 + "'" + "\\" * 4096 + "x "
     error: Final = _masked(
@@ -1031,7 +1051,7 @@ def test_an_echo_with_long_escape_runs_after_key_is_mapped_in_linear_time():
             {
                 "Message": "Received client error (422) from primary",
                 "OriginalStatusCode": 422,
-                "OriginalMessage": json.dumps({"error": "grammar is not valid: " + echoed_unit * 12}),
+                "OriginalMessage": json.dumps({"error": "grammar is not valid: " + echoed_unit * 24}),
             },
         )
     )

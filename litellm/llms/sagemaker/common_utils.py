@@ -264,8 +264,8 @@ _INFERENCE_COMPONENT_WITHOUT_CAPACITY: Final = "Inference Component has no capac
 _REDACTED_VALUE: Final = "[REDACTED_API_KEY]"
 _NAMED_KEY_VALUE: Final = re.compile(
     rf"""(?:(?<=key=)|(?<=key%3D))(?!{re.escape(_REDACTED_VALUE)})"""
-    + r"""(?:(?P<quote>\\{0,7}["'])(?!\[REDACTED)(?:(?!(?P=quote)|key=|key%3D)(?:\\[^\n]|[^\\\n])){0,4096}(?P=quote)"""
-    + r"""|(?P<open>\\{0,7}["'])(?!\[REDACTED)(?:(?!(?P=open))[^&,\s\\<>])+"""
+    + r"""(?:(?P<quote>\\{0,31}["'])(?!\[REDACTED)(?:(?!(?P=quote)|key=|key%3D)(?:\\[^\n]|[^\\\n])){0,4096}(?P=quote)"""
+    + r"""|(?P<open>\\{0,31}["'])(?!\[REDACTED)(?:(?!(?P=open))[^&,\s\\<>])+"""
     + r"""|(?!\[REDACTED)[^&,\s"'\\<>]+)""",
     re.IGNORECASE,
 )
