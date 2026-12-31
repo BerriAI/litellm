@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import json
 import os
+import resource
 import subprocess
 import sys
 import textwrap
 import threading
-from collections.abc import Generator, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -25,13 +26,16 @@ ROTATED_REFRESH_TOKEN: Final = "fixture-rotated-refresh"
 _REFRESH: Final = textwrap.dedent(
     """
     import sys, requests
+    from litellm.litellm_core_utils.cli_token_utils import probe_cli_token_store
     from litellm.proxy.client.cli.commands.auth import load_token, save_token
     from litellm.proxy.client.cli.commands.pkce_login import fresh_api_key
     record = load_token()
     assert record is not None
     print("ready", flush=True)
     sys.stdin.readline()
-    key = fresh_api_key(record, save_token, requests.Session(), reload=load_token)
+    key = fresh_api_key(
+        record, save_token, requests.Session(), reload=load_token, probe_store=probe_cli_token_store
+    )
     if key is None:
         raise SystemExit(1)
     print(key, flush=True)
@@ -192,7 +196,9 @@ def _worker(script: str, home: Path, args: tuple[str, ...] = ()) -> Generator[su
         process.communicate(timeout=20)
 
 
-def _print_token(home: Path, origin: str, script: str = _CLI) -> subprocess.CompletedProcess[str]:
+def _print_token(
+    home: Path, origin: str, script: str = _CLI, preexec_fn: Callable[[], None] | None = None
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         (sys.executable, "-P", "-c", script, "--base-url", origin, "auth", "print-token"),
         env=_environment(home),
@@ -200,7 +206,15 @@ def _print_token(home: Path, origin: str, script: str = _CLI) -> subprocess.Comp
         text=True,
         timeout=30,
         check=False,
+        preexec_fn=preexec_fn,
     )
+
+
+def _file_size_limit(limit: int) -> Callable[[], None]:
+    def apply() -> None:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+
+    return apply
 
 
 @pytest.mark.timeout(60)
@@ -306,3 +320,48 @@ def test_print_token_reports_lock_contention_and_can_retry_without_logging_in_ag
     assert retried.returncode == 0, retried.stderr
     assert retried.stdout == f"{FRESH_KEY}\n"
     assert len(token_endpoint.requests) == 1
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="a read-only directory needs POSIX modes and a non-root user"
+)
+def test_print_token_leaves_the_refresh_token_unspent_while_the_token_directory_is_read_only(
+    tmp_path: Path,
+    token_endpoint: _TokenEndpoint,
+) -> None:
+    _seed(tmp_path, token_endpoint.origin)
+    directory: Final = tmp_path / ".litellm"
+    directory.chmod(0o500)
+    try:
+        refused: Final = _print_token(tmp_path, token_endpoint.origin)
+    finally:
+        directory.chmod(0o700)
+    assert refused.returncode == 1
+    assert refused.stdout == ""
+    assert "Key expired and was not renewed, because" in refused.stderr
+    assert "refused a write (Permission denied)" in refused.stderr
+    assert "Run 'lite" not in refused.stderr
+    assert token_endpoint.requests == []
+    renewed: Final = _print_token(tmp_path, token_endpoint.origin)
+    assert renewed.returncode == 0, renewed.stderr
+    assert renewed.stdout == f"{FRESH_KEY}\n"
+    assert [form["refresh_token"] for form in token_endpoint.requests] == [[REFRESH_TOKEN]]
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("file_size_limit", [0, 128], ids=["no-file-may-grow", "smaller-than-a-token-record"])
+def test_print_token_leaves_the_refresh_token_unspent_when_files_cannot_grow_enough(
+    tmp_path: Path,
+    token_endpoint: _TokenEndpoint,
+    file_size_limit: int,
+) -> None:
+    _seed(tmp_path, token_endpoint.origin)
+    refused: Final = _print_token(tmp_path, token_endpoint.origin, preexec_fn=_file_size_limit(file_size_limit))
+    assert refused.returncode == 1
+    assert "refused a write (File too large)" in refused.stderr
+    assert token_endpoint.requests == []
+    renewed: Final = _print_token(tmp_path, token_endpoint.origin)
+    assert renewed.returncode == 0, renewed.stderr
+    assert renewed.stdout == f"{FRESH_KEY}\n"
+    assert [form["refresh_token"] for form in token_endpoint.requests] == [[REFRESH_TOKEN]]

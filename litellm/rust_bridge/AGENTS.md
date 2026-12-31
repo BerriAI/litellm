@@ -67,10 +67,10 @@
   - A `#[pyclass]` that names its module names `litellm.rust_bridge._rust`, so a native class keeps the `__module__` it had before the split. Only the module's own `__name__` reads `litellm_runtime._rust`
   - `_rust.pyi` stays in this package and is the stub for that name
   - Name `litellm_runtime` only in `__init__.py`, in packaging, and in the checks that load the extension file out of a wheel. Everything else imports `litellm.rust_bridge._rust`
-- `runtime_release.py` is the one place that decides whether an installed runtime loads. `judge` names the four cases and `refusal` turns the two refused ones into the import error
-  - The SDK loads only the runtime whose version string equals its own. An older runtime, a newer one, a prerelease, and a local build of the same version are all refused, with the command that installs the right one
-  - An SDK with no installed version, such as a source tree on the path, has nothing to compare and loads the installed runtime
-  - `__init__.py` asks before it loads the extension, and `import litellm` imports this package, so a missing or refused runtime fails `import litellm` with that error
+- `runtime_release.py` decides whether the SDK exposes the extension. `checked_runtime` returns the module or an import error
+  - Compare the SDK version with the loaded binary's `__version__`. A missing or unversioned binary always fails. An older runtime, a newer one, a prerelease, and a local build of the same version are refused with the command to reinstall the exact release
+  - A source SDK with no known version accepts a versioned runtime
+  - The extension initializes before this check. Register the SDK alias only after it passes. Never use runtime installation records to infer the binary's version
 - Import it with `from litellm.rust_bridge import _rust` and use the attributes `_rust.pyi` declares
 - Never add a `None` branch, `getattr` default or stand-in class for a missing extension. A missing runtime is the import error above, never a Python fallback
 
