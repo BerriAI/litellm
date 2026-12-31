@@ -48,9 +48,9 @@ def _substitutions(text: str, pattern: re.Pattern[str], values: Mapping[str, str
 
 def completed_positions(original: str, visible: str, tokens: TokenMap, *, structured: bool) -> Position:
     def passes() -> Iterator[tuple[_Edit, ...]]:
-        text = original
+        text = original  # rebind-ok: each guardrail restores the previous guardrail's output
         for lookup in tokens.in_json if structured else tokens.in_text:
-            text, edits = _substitutions(text, lookup.pattern, lookup.values)  # rebind-ok: restore the next guardrail
+            text, edits = _substitutions(text, lookup.pattern, lookup.values)
             if edits:
                 yield edits
         if text != visible:

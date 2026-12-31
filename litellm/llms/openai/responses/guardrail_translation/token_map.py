@@ -357,13 +357,9 @@ class _OrderedEvents:
         if not isinstance(raw, str) or not isinstance(visible, str):
             return
         key: Final = _channel(event, "response.output_text")
-        if (
-            ended is not None
-            and not ended.buffer_document
-            and ended.offsets is not None
-            and ended.offsets.position(len(raw), right=True) == len(visible)
-        ):
-            self._finish_annotations(key, ended.offsets.position)
+        offsets: Final = ended.offsets if ended is not None and not ended.buffer_document else None
+        if offsets is not None and offsets.position(len(raw), right=True) == len(visible):
+            self._finish_annotations(key, offsets.position)
         else:
             self._finish_annotations(
                 key, positions_at_end(raw, visible, self.restorer.token_map, structured=self.restorer.json_output)
