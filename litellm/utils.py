@@ -11871,6 +11871,10 @@ class ProviderConfigManager:
             return litellm.GenAIHubEmbeddingConfig()
         elif litellm.LlmProviders.INFINITY == provider:
             return litellm.InfinityEmbeddingConfig()
+        elif litellm.LlmProviders.TEXTMINE == provider:
+            from litellm.llms.textmine.embedding.transformation import TextMineEmbeddingConfig
+
+            return TextMineEmbeddingConfig()
         elif litellm.LlmProviders.SAMBANOVA == provider:
             return litellm.SambaNovaEmbeddingConfig()
         elif litellm.LlmProviders.OCI == provider:
@@ -11951,7 +11955,7 @@ class ProviderConfigManager:
         return None
 
     @staticmethod
-    def get_provider_rerank_config(
+    def get_provider_rerank_config(  # noqa: C901  # provider dispatch table, one branch per provider
         model: str,
         provider: LlmProviders,
         api_base: str | None,
@@ -11967,6 +11971,10 @@ class ProviderConfigManager:
             return litellm.AzureAIRerankConfig()
         elif litellm.LlmProviders.INFINITY == provider:
             return litellm.InfinityRerankConfig()
+        elif litellm.LlmProviders.TEXTMINE == provider:
+            from litellm.llms.textmine.rerank.transformation import TextMineRerankConfig
+
+            return TextMineRerankConfig()
         elif provider in (litellm.LlmProviders.JINA_AI, litellm.LlmProviders.SCALEWAY):
             return (
                 litellm.ScalewayRerankConfig()
