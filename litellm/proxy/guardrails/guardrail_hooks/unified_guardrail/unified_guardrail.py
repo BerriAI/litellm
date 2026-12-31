@@ -184,8 +184,10 @@ def _passthrough_delta(delta: object) -> Delta:
 def _with_stream_prompt_fields(
     chunk: ModelResponseStream, responses_so_far: Sequence[object], responses_yielded: Sequence[object]
 ) -> ModelResponseStream:
+    if responses_yielded:
+        return chunk
     prompt_fields: Final = streamed_prompt_fields(responses_so_far)
-    if responses_yielded or not prompt_fields:
+    if not prompt_fields:
         return chunk
     return chunk.model_copy(update=dict(prompt_fields))
 
