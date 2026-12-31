@@ -2851,6 +2851,54 @@ def test_batch_line_with_a_malformed_history_signature_is_refused_without_drop_p
     assert exc_info.value.status_code == 400
 
 
+_EMBEDDINGS_DEPLOYMENT: Final = MappingProxyType(
+    {"gcs_bucket_name": "my-bucket", "model": "vertex_ai/gemini-embedding-2"}
+)
+
+
+def _embeddings_entry_with(**body: object) -> dict[str, object]:
+    return _embeddings_entry(body={"model": "gemini-embedding-2", "input": "hello world", **body})
+
+
+@pytest.mark.parametrize(
+    ("entry_body", "deployment_params", "proxy_drop_params"),
+    [
+        pytest.param({"drop_params": True}, {}, False, id="line-drop-params"),
+        pytest.param({}, {"drop_params": True}, False, id="deployment-drop-params"),
+        pytest.param({}, {}, True, id="proxy-drop-params"),
+    ],
+)
+def test_embeddings_batch_line_drops_a_config_that_is_not_an_object_under_drop_params(
+    config: VertexAIFilesConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    entry_body: Mapping[str, object],
+    deployment_params: Mapping[str, object],
+    proxy_drop_params: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", proxy_drop_params)
+    deployment: Final = {**_EMBEDDINGS_DEPLOYMENT, **deployment_params}
+
+    (row,) = _uploaded_rows(
+        config, deployment, [_embeddings_entry_with(embedContentConfig="audioTrackExtraction", **entry_body)]
+    )
+
+    assert row == _uploaded_rows(config, deployment, [_embeddings_entry_with(**entry_body)])[0]
+
+
+def test_embeddings_batch_line_with_a_config_that_is_not_an_object_is_refused_without_drop_params(
+    config: VertexAIFilesConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.llms.vertex_ai.common_utils import VertexAIError
+
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(VertexAIError, match=r"line 1 .*embedContentConfig must be a JSON object") as exc_info:
+        _uploaded_rows(
+            config, _EMBEDDINGS_DEPLOYMENT, [_embeddings_entry_with(embedContentConfig="audioTrackExtraction")]
+        )
+    assert exc_info.value.status_code == 400
+
+
 _SAMPLING_KNOBS: Final = MappingProxyType({"temperature": 0, "top_p": 0.5, "top_k": 3})
 
 
