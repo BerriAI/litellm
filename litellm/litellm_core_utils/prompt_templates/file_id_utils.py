@@ -244,9 +244,30 @@ def configuration_update_tool_definitions(input: object) -> tuple[Mapping[str, o
     return tuple(definition for definition in map(_definition_of, entries) if definition is not None)
 
 
+def _is_tool_search_output(item: object) -> bool:
+    fields: Final = as_str_mapping(item)
+    return fields is not None and fields.get("type") == "tool_search_output"
+
+
+def _loaded_tool_definitions(item: object) -> tuple[Mapping[str, object], ...]:
+    tools: Final = as_object_list((as_str_mapping(item) or {}).get("tools")) or ()
+    return tuple(definition for tool in tools if (definition := as_str_mapping(tool)) is not None)
+
+
+def tool_search_output_tool_definitions(input: object) -> tuple[Mapping[str, object], ...]:
+    """Tool definitions that Responses ``tool_search_output`` input items load, whoever ran the search."""
+    outputs: Final = filter(_is_tool_search_output, as_object_list(input) or ())
+    return tuple(chain.from_iterable(map(_loaded_tool_definitions, outputs)))
+
+
 def input_tool_definitions(input: object) -> tuple[Mapping[str, object], ...]:
-    """Tool definitions that Responses input items declare: ``additional_tools`` and ``configuration_update`` items."""
-    return (*additional_tools_in_input(input), *configuration_update_tool_definitions(input))
+    """Tool definitions that Responses input items declare: ``additional_tools``, ``configuration_update``, and
+    ``tool_search_output`` items."""
+    return (
+        *additional_tools_in_input(input),
+        *configuration_update_tool_definitions(input),
+        *tool_search_output_tool_definitions(input),
+    )
 
 
 def _with_decoded_vector_store_ids(entry: object) -> object:

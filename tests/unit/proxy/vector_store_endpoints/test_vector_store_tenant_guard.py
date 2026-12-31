@@ -409,8 +409,19 @@ _OTHER_TEAM_FILE_SEARCH = {"type": "file_search", "vector_store_ids": ["vs_other
         {"input": [{"type": "configuration_update", "tools": {"add": [{"definition": _OTHER_TEAM_FILE_SEARCH}]}}]},
         {"input": [{"type": "configuration_update", "tools": {"replace": [{"definition": _OTHER_TEAM_FILE_SEARCH}]}}]},
         {"input": [{"type": "additional_tools", "tools": [_OTHER_TEAM_FILE_SEARCH]}, {"role": "user", "content": "hi"}]},
+        {
+            "input": [
+                {"type": "tool_search_output", "call_id": "ts_1", "execution": "client", "tools": [_OTHER_TEAM_FILE_SEARCH]}
+            ]
+        },
     ],
-    ids=["top-level-tools", "configuration-update-add", "configuration-update-replace", "additional-tools-item"],
+    ids=[
+        "top-level-tools",
+        "configuration-update-add",
+        "configuration-update-replace",
+        "additional-tools-item",
+        "tool-search-output-item",
+    ],
 )
 async def test_responses_file_search_denies_other_team_vector_store(request_body):
     from litellm.proxy.common_request_processing import (

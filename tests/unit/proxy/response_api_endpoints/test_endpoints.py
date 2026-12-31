@@ -4520,7 +4520,7 @@ class TestResponsesWSFirstFrameModelAuth:
         assert "vs_granted" in granted.frame
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("placement", ["tools", "add", "replace", "additional_tools"])
+    @pytest.mark.parametrize("placement", ["tools", "add", "replace", "additional_tools", "tool_search_output"])
     async def test_frame_guard_refuses_a_managed_file_search_store_of_another_team(self, placement: str):
         import base64
         from functools import partial
@@ -4541,6 +4541,9 @@ class TestResponsesWSFirstFrameModelAuth:
         turns: Final = {
             "tools": {"input": "hi", "tools": [file_search]},
             "additional_tools": {"input": [{"type": "additional_tools", "tools": [file_search]}]},
+            "tool_search_output": {
+                "input": [{"type": "tool_search_output", "call_id": "ts_1", "execution": "client", "tools": [file_search]}]
+            },
         }
         turn: Final = turns.get(placement) or {
             "input": [{"type": "configuration_update", "tools": {placement: [{"definition": file_search}]}}]
