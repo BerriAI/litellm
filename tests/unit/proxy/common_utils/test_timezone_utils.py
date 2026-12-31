@@ -13,6 +13,8 @@ from litellm.proxy.common_utils.timezone_utils import (
     get_budget_reset_timezone,
     get_budget_window_reset_fields,
     parse_budget_reset_time,
+    reporting_date,
+    reporting_date_from_start_time,
 )
 
 
@@ -191,3 +193,23 @@ def test_new_window_keeps_scheduled_start_once_reset_time_passed(duration: str) 
     now: Final = datetime(2025, 6, 10, 7, 0, tzinfo=timezone.utc)
     fields: Final = get_budget_window_reset_fields(duration, settings=settings, now=now)
     assert datetime.fromisoformat(fields["window_start"]) < now
+
+
+def test_reporting_date_uses_configured_reporting_timezone(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "reporting_timezone", "Asia/Kathmandu")
+
+    before_midnight: Final = datetime(2026, 12, 30, 18, 14, tzinfo=timezone.utc)
+    after_midnight: Final = datetime(2026, 12, 30, 18, 15, tzinfo=timezone.utc)
+
+    assert reporting_date(before_midnight) == "2026-12-30"
+    assert reporting_date(after_midnight) == "2026-12-31"
+    assert reporting_date_from_start_time("2026-12-30T18:30:00Z") == "2026-12-31"
+
+
+def test_reporting_date_defaults_to_utc(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.delitem(proxy_server.general_settings, "reporting_timezone", raising=False)
+    assert reporting_date(datetime(2026, 12, 30, 18, 30, tzinfo=timezone.utc)) == "2026-12-30"

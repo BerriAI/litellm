@@ -2,6 +2,7 @@ from collections.abc import Mapping
 from datetime import datetime, time, timedelta, timezone
 from types import MappingProxyType
 from typing import Final
+from zoneinfo import ZoneInfo
 
 from pydantic import ConfigDict
 
@@ -58,6 +59,28 @@ def get_budget_reset_timezone() -> str:
     by proxy_server.py at startup (via setattr(litellm, key, value)).
     """
     return getattr(litellm, "timezone", None) or "UTC"
+
+
+def get_reporting_timezone() -> str:
+    from litellm.proxy.proxy_server import current_general_settings
+
+    configured: Final = current_general_settings().get("reporting_timezone")
+    return configured if isinstance(configured, str) and configured else "UTC"
+
+
+def reporting_date(moment: datetime) -> str:
+    aware: Final = moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment
+    return aware.astimezone(ZoneInfo(get_reporting_timezone())).date().isoformat()
+
+
+def reporting_date_from_start_time(start_time: datetime | str) -> str | None:
+    try:
+        parsed: Final = (
+            datetime.fromisoformat(start_time.replace("Z", "+00:00")) if isinstance(start_time, str) else start_time
+        )
+    except ValueError:
+        return None
+    return reporting_date(parsed)
 
 
 def get_budget_reset_settings() -> BudgetResetSettings:
