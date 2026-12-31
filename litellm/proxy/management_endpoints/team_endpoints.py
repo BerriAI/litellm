@@ -44,7 +44,11 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.caching.redis_batch import active_request_redis_batches
-from litellm.constants import TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS, TEAM_MODEL_WILDCARDS_METADATA_KEY
+from litellm.constants import (
+    PROXY_ADMIN_WILDCARDS_METADATA_KEY,
+    TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS,
+    TEAM_MODEL_WILDCARDS_METADATA_KEY,
+)
 from litellm.integrations.lens.policy import keeping_lens_switch
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, subscript
@@ -756,7 +760,11 @@ class TeamMemberBudgetHandler:
 
     # Metadata keys that are owned and set by the server. Callers must not be
     # able to inject or overwrite these via request payloads.
-    SYSTEM_MANAGED_METADATA_KEYS = ("team_member_budget_id", TEAM_MODEL_WILDCARDS_METADATA_KEY)
+    SYSTEM_MANAGED_METADATA_KEYS = (
+        "team_member_budget_id",
+        TEAM_MODEL_WILDCARDS_METADATA_KEY,
+        PROXY_ADMIN_WILDCARDS_METADATA_KEY,
+    )
 
     @staticmethod
     def strip_system_managed_metadata_keys(metadata: dict[str, object] | None) -> None:
@@ -3251,7 +3259,7 @@ async def update_team(
                 }
 
         if isinstance(existing_team_row.metadata, dict) and isinstance(updated_kv.get("models"), list):
-            regranted_metadata: Final = _without_regranted_team_model_wildcards(
+            regranted_metadata: Final = _with_proxy_admin_wildcard_grants(
                 _TEAM_METADATA_ADAPTER.validate_python(
                     updated_kv["metadata"]
                     if isinstance(updated_kv.get("metadata"), dict)
@@ -7479,16 +7487,52 @@ async def team_model_add(
 _MODEL_NAMES: Final = TypeAdapter(tuple[str, ...])
 
 
-def _without_regranted_team_model_wildcards(
+def _recorded_names(metadata: Mapping[str, object], key: str) -> tuple[str, ...]:
+    try:
+        return _MODEL_NAMES.validate_python(metadata.get(key, ()))
+    except ValidationError:
+        return ()
+
+
+def _with_proxy_admin_wildcard_grants(
     metadata: Mapping[str, object], old_models: Sequence[str], new_models: Sequence[str]
 ) -> Mapping[str, object] | None:
-    try:
-        recorded: Final = _MODEL_NAMES.validate_python(metadata.get(TEAM_MODEL_WILDCARDS_METADATA_KEY))
-    except ValidationError:
+    listed: Final = frozenset(new_models)
+    granted_now: Final = frozenset(name for name in listed - frozenset(old_models) if "*" in name)
+    added_by_team_models: Final = _recorded_names(metadata, TEAM_MODEL_WILDCARDS_METADATA_KEY)
+    proxy_admin_wildcards: Final = _recorded_names(metadata, PROXY_ADMIN_WILDCARDS_METADATA_KEY)
+    kept_added: Final = tuple(name for name in added_by_team_models if name not in granted_now)
+    kept_granted: Final = tuple(
+        name for name in dict.fromkeys((*proxy_admin_wildcards, *granted_now)) if name in listed
+    )
+    if kept_added == added_by_team_models and kept_granted == proxy_admin_wildcards:
         return None
-    granted_now: Final = frozenset(new_models) - frozenset(old_models)
-    kept: Final = tuple(name for name in recorded if name not in granted_now)
-    return None if len(kept) == len(recorded) else {**metadata, TEAM_MODEL_WILDCARDS_METADATA_KEY: list(kept)}
+    unrecorded: Final = {
+        key: value
+        for key, value in metadata.items()
+        if key not in (TEAM_MODEL_WILDCARDS_METADATA_KEY, PROXY_ADMIN_WILDCARDS_METADATA_KEY)
+    }
+    return {
+        **unrecorded,
+        **({TEAM_MODEL_WILDCARDS_METADATA_KEY: list(kept_added)} if kept_added else {}),
+        **({PROXY_ADMIN_WILDCARDS_METADATA_KEY: list(kept_granted)} if kept_granted else {}),
+    }
+
+
+def _recorded_team_model_wildcards(key: str) -> str:
+    return (
+        "ARRAY(SELECT jsonb_array_elements_text("
+        f"CASE WHEN jsonb_typeof(team.metadata -> '{key}') = 'array' THEN team.metadata -> '{key}' "
+        "ELSE '[]'::jsonb END))"
+    )
+
+
+def _team_model_wildcard_records(added_by_team_models: str, proxy_admin_wildcards: str) -> str:
+    return (
+        "jsonb_strip_nulls(jsonb_build_object("
+        f"'{TEAM_MODEL_WILDCARDS_METADATA_KEY}', to_jsonb(NULLIF({added_by_team_models}, '{{}}'::text[])), "
+        f"'{PROXY_ADMIN_WILDCARDS_METADATA_KEY}', to_jsonb(NULLIF({proxy_admin_wildcards}, '{{}}'::text[]))))"
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -7508,39 +7552,52 @@ async def append_team_models(
     # BYOK model creates don't overwrite each other's team.models entries.
     # When the team currently has models=[] (unrestricted access), the
     # CASE expression inserts the 'all-proxy-models' sentinel first.
-    # The same statement records, in the team's metadata, the wildcard names a team model put on the list,
-    # since the team model limit lets only those reach just the team's own deployments; a name a proxy admin
-    # adds leaves that record.
+    # The same statement keeps two records in the team's metadata: the wildcard names team models put on the
+    # list, and the wildcard names a proxy admin granted, which stay plain patterns. A name a team model takes
+    # while it is already on the list, with no other team model of the team behind it, counts as granted.
     models_to_add: Final = list(data.models)
-    recorded: Final = f"metadata -> '{TEAM_MODEL_WILDCARDS_METADATA_KEY}'"
-    newly_added: Final = "NOT (added = ANY(COALESCE(models, ARRAY[]::text[])))"
+    old_models: Final = "COALESCE(team.models, ARRAY[]::text[])"
+    added_by_team_models: Final = _recorded_team_model_wildcards(TEAM_MODEL_WILDCARDS_METADATA_KEY)
+    proxy_admin_wildcards: Final = _recorded_team_model_wildcards(PROXY_ADMIN_WILDCARDS_METADATA_KEY)
+    wildcards_added: Final = "SELECT added FROM unnest($1::text[]) AS added WHERE strpos(added, '*') > 0"
     await _execute_raw(prisma_client)(
-        'UPDATE "LiteLLM_TeamTable" '
+        'UPDATE "LiteLLM_TeamTable" AS team '
         "SET metadata = CASE "
-        "  WHEN $3::boolean THEN jsonb_set("
-        "    COALESCE(metadata, '{}'::jsonb), "
-        f"    '{{{TEAM_MODEL_WILDCARDS_METADATA_KEY}}}', "
-        "    to_jsonb(ARRAY(SELECT DISTINCT unnest("
-        f"      CASE WHEN {recorded} IS NOT NULL "
-        f"           THEN ARRAY(SELECT jsonb_array_elements_text({recorded})) "
-        "           ELSE ARRAY("
-        "             SELECT model_info ->> 'team_public_model_name' FROM \"LiteLLM_ProxyModelTable\" "
-        "             WHERE starts_with(model_name, 'model_name_' || $2 || '_') "
-        "               AND model_info ->> 'team_id' = $2 "
-        "               AND strpos(model_info ->> 'team_public_model_name', '*') > 0 "
-        "               AND NOT (model_id = ANY($4::text[]))"
-        "           ) END "
-        "      || ARRAY(SELECT added FROM unnest($1::text[]) AS added "
-        f"               WHERE strpos(added, '*') > 0 AND {newly_added})"
-        "    )))"
+        "  WHEN $3::boolean THEN ("
+        "    SELECT (COALESCE(team.metadata, '{}'::jsonb) "
+        f"            - '{TEAM_MODEL_WILDCARDS_METADATA_KEY}' - '{PROXY_ADMIN_WILDCARDS_METADATA_KEY}') "
+        f"      || {_team_model_wildcard_records('names.added_by_team_models', 'names.granted')} "
+        "    FROM (SELECT "
+        "      ARRAY(SELECT DISTINCT unnest("
+        f"        {added_by_team_models} || ARRAY({wildcards_added} AND NOT (added = ANY({old_models})))"
+        "      )) AS added_by_team_models, "
+        "      ARRAY(SELECT DISTINCT unnest("
+        f"        ARRAY(SELECT granted FROM unnest({proxy_admin_wildcards}) AS granted "
+        f"              WHERE granted = ANY({old_models}) OR NOT (granted = ANY($1::text[]))) "
+        f"        || ARRAY({wildcards_added} "
+        f"                 AND added = ANY({old_models}) "
+        f"                 AND NOT (added = ANY({added_by_team_models})) "
+        '                 AND NOT EXISTS (SELECT 1 FROM "LiteLLM_ProxyModelTable" AS team_model '
+        "                   WHERE starts_with(team_model.model_name, 'model_name_' || $2 || '_') "
+        "                     AND team_model.model_info ->> 'team_id' = $2 "
+        "                     AND team_model.model_info ->> 'team_public_model_name' = added "
+        "                     AND NOT (team_model.model_id = ANY($4::text[]))))"
+        "      )) AS granted"
+        "    ) AS names"
         "  ) "
-        f"  WHEN {recorded} IS NOT NULL THEN jsonb_set("
-        "    metadata, "
-        f"    '{{{TEAM_MODEL_WILDCARDS_METADATA_KEY}}}', "
-        f"    to_jsonb(ARRAY(SELECT added FROM jsonb_array_elements_text({recorded}) AS added "
-        f"                   WHERE NOT (added = ANY($1::text[]) AND {newly_added})))"
+        "  ELSE ("
+        "    SELECT (COALESCE(team.metadata, '{}'::jsonb) "
+        f"            - '{TEAM_MODEL_WILDCARDS_METADATA_KEY}' - '{PROXY_ADMIN_WILDCARDS_METADATA_KEY}') "
+        f"      || {_team_model_wildcard_records('names.added_by_team_models', 'names.granted')} "
+        "    FROM (SELECT "
+        f"      ARRAY(SELECT added FROM unnest({added_by_team_models}) AS added "
+        f"            WHERE NOT (added = ANY($1::text[]) AND NOT (added = ANY({old_models})))) "
+        "        AS added_by_team_models, "
+        "      ARRAY(SELECT DISTINCT unnest("
+        f"        {proxy_admin_wildcards} || ARRAY({wildcards_added} AND NOT (added = ANY({old_models})))"
+        "      )) AS granted"
+        "    ) AS names"
         "  ) "
-        "  ELSE metadata "
         "END, "
         "models = ("
         "  SELECT ARRAY(SELECT DISTINCT unnest("

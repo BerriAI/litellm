@@ -1371,6 +1371,30 @@ async def test_a_team_models_wildcard_name_never_lends_a_proxy_admin_deployments
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("team_models", "expected_api_key"), [(["gpt-x", "*"], "gpt-x-key"), (["*"], None)])
+async def test_a_keys_own_wildcard_reaches_only_what_its_team_grants_beside_a_team_models_wildcard(
+    team_models: list[str], expected_api_key: str | None
+):
+    from litellm.constants import TEAM_MODEL_WILDCARDS_METADATA_KEY
+
+    router: Final = Router(
+        model_list=[_openai_deployment("admin-tagged", "admin-key"), _openai_deployment("gpt-x", "gpt-x-key")]
+    )
+    caller: Final = UserAPIKeyAuth(
+        api_key="test-key",
+        user_id="test-user",
+        team_id="team-x",
+        models=["*"],
+        team_models=team_models,
+        team_metadata={TEAM_MODEL_WILDCARDS_METADATA_KEY: ["*"]},
+    )
+
+    credentials: Final = await model_less_provider_credentials(router, caller, "openai")
+
+    assert (credentials or {}).get("api_key") == expected_api_key
+
+
+@pytest.mark.asyncio
 async def test_a_key_without_models_in_an_access_group_team_keeps_the_environment_credentials():
     router: Final = Router(model_list=[_openai_deployment("group-model", "group-key", access_groups=("my-group",))])
     caller: Final = UserAPIKeyAuth(api_key="test-key", user_id="test-user", team_id="team-a", team_models=["my-group"])

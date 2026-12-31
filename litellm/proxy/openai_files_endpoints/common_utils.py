@@ -1038,12 +1038,14 @@ def _accessible_provider_credentials(
     # get_complete_model_list, so normalize it to an empty allowlist, which
     # defers to the team-scoped proxy model list. A team or key with a
     # restricted allowlist (e.g. anthropic only) therefore never resolves
-    # another provider's key.
+    # another provider's key. A team's own team model wildcards reach only the
+    # team's own deployments, so with those on the team list the key's
+    # allowlist is intersected with the rest of the team's list instead.
     grants_all_models: Final = SpecialModelNames.all_proxy_models.value in team_models
-    key_allowlist: Final = _without_own_team_model_wildcards(
-        _key_model_allowlist(llm_router, user_api_key_dict), own_team_model_wildcards
+    key_allowlist: Final = _key_model_allowlist(llm_router, user_api_key_dict)
+    effective_team_models: Final = (
+        () if grants_all_models or (key_allowlist and not own_team_model_wildcards) else team_models
     )
-    effective_team_models: Final = () if grants_all_models or key_allowlist else team_models
 
     granted_models: Final = get_complete_model_list(
         key_models=key_allowlist,

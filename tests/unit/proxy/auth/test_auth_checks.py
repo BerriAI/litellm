@@ -1904,13 +1904,18 @@ async def test_a_team_models_wildcard_name_still_grants_what_the_team_model_serv
     )
 
 
-def _team_x_object(models: list[str], recorded: list[str] | None) -> LiteLLM_TeamTable:
-    from litellm.constants import TEAM_MODEL_WILDCARDS_METADATA_KEY
+def _team_x_object(
+    models: list[str], recorded: list[str] | None, proxy_admin_wildcards: list[str] | None = None
+) -> LiteLLM_TeamTable:
+    from litellm.constants import PROXY_ADMIN_WILDCARDS_METADATA_KEY, TEAM_MODEL_WILDCARDS_METADATA_KEY
 
     return LiteLLM_TeamTable(
         team_id="team-x",
         models=models,
-        metadata={} if recorded is None else {TEAM_MODEL_WILDCARDS_METADATA_KEY: recorded},
+        metadata={
+            **({} if recorded is None else {TEAM_MODEL_WILDCARDS_METADATA_KEY: recorded}),
+            **({} if proxy_admin_wildcards is None else {PROXY_ADMIN_WILDCARDS_METADATA_KEY: proxy_admin_wildcards}),
+        },
     )
 
 
@@ -1949,11 +1954,107 @@ async def test_a_proxy_admins_wildcard_grant_keeps_reaching_proxy_models_beside_
     assert (
         await can_team_access_model(
             model="admin-tagged",
-            team_object=_team_x_object(["global-untagged", public_name], []),
+            team_object=_team_x_object(["global-untagged", public_name], [], proxy_admin_wildcards=[public_name]),
             llm_router=_router_with_team_x_model_named(public_name),
         )
         is True
     )
+
+
+@pytest.mark.parametrize("recorded", [None, [], ["other-*"]])
+@pytest.mark.asyncio
+async def test_a_live_team_models_wildcard_reaches_no_proxy_admin_model_whatever_the_team_record_says(
+    recorded: list[str] | None,
+) -> None:
+    with pytest.raises(ProxyException) as denied:
+        await can_team_access_model(
+            model="admin-tagged",
+            team_object=_team_x_object(["global-untagged", "admin-*"], recorded),
+            llm_router=_router_with_team_x_model_named("admin-*"),
+            stored_team_model_wildcards={},
+        )
+
+    assert denied.value.type == ProxyErrorTypes.team_model_access_denied
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"team_model_wildcards": "unreadable"},
+        {"team_model_wildcards": ["admin-*"], "proxy_admin_granted_wildcards": "unreadable"},
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_unreadable_team_record_never_opens_proxy_admin_models(metadata: dict[str, object]) -> None:
+    with pytest.raises(ProxyException) as denied:
+        await can_team_access_model(
+            model="admin-tagged",
+            team_object=LiteLLM_TeamTable(team_id="team-x", models=["global-untagged", "admin-*"], metadata=metadata),
+            llm_router=_router_with_team_x_model_named("admin-*"),
+            stored_team_model_wildcards={},
+        )
+
+    assert denied.value.type == ProxyErrorTypes.team_model_access_denied
+
+
+@pytest.mark.asyncio
+async def test_a_team_models_wildcard_grants_no_name_the_router_cannot_route() -> None:
+    with pytest.raises(ProxyException) as denied:
+        await can_team_access_model(
+            model="admin-unserved",
+            team_object=_team_x_object(["global-untagged", "admin-*"], ["admin-*"]),
+            llm_router=_proxy_admin_router(),
+            stored_team_model_wildcards={},
+        )
+
+    assert denied.value.type == ProxyErrorTypes.team_model_access_denied
+
+
+def _stored_model_row(model_name: str, model_info: dict[str, str]) -> SimpleNamespace:
+    return SimpleNamespace(model_name=model_name, model_info=model_info)
+
+
+@pytest.mark.parametrize("public_name", ["admin-*", "*"])
+@pytest.mark.asyncio
+async def test_a_stored_team_model_the_router_cannot_load_keeps_its_wildcard_off_proxy_admin_models(
+    public_name: str,
+) -> None:
+    from litellm.proxy.auth.auth_checks import team_model_wildcards_by_team
+
+    stored: Final = team_model_wildcards_by_team(
+        [
+            _stored_model_row("admin-tagged", {}),
+            _stored_model_row("model_name_team-x_1", {"team_id": "team-x", "team_public_model_name": public_name}),
+        ]
+    )
+
+    with pytest.raises(ProxyException) as denied:
+        await can_team_access_model(
+            model="admin-tagged",
+            team_object=_team_x_object(["global-untagged", public_name], None),
+            llm_router=_proxy_admin_router(),
+            stored_team_model_wildcards=stored,
+        )
+
+    assert denied.value.type == ProxyErrorTypes.team_model_access_denied
+
+
+def test_stored_team_model_wildcards_come_only_from_team_model_rows_with_wildcard_public_names() -> None:
+    from litellm.proxy.auth.auth_checks import team_model_wildcards_by_team
+
+    stored: Final = team_model_wildcards_by_team(
+        [
+            _stored_model_row("model_name_team-x_1", {"team_id": "team-x", "team_public_model_name": "admin-*"}),
+            _stored_model_row("model_name_team-x_2", {"team_id": "team-x", "team_public_model_name": "*"}),
+            _stored_model_row("model_name_team-x_3", {"team_id": "team-x", "team_public_model_name": "exact"}),
+            _stored_model_row("model_name_team-y_1", {"team_id": "team-y", "team_public_model_name": "y-*"}),
+            _stored_model_row("model_name_team-y_2", {"team_id": "team-x", "team_public_model_name": "moved-*"}),
+            _stored_model_row("admin-*", {"team_public_model_name": "admin-*"}),
+            SimpleNamespace(model_name="model_name_team-z_1", model_info=None),
+        ]
+    )
+
+    assert dict(stored) == {"team-x": frozenset({"admin-*", "*"}), "team-y": frozenset({"y-*"})}
 
 
 def _router_with_a_proxy_pattern_deployment_and_team_x_model_named(*team_models: str) -> litellm.Router:

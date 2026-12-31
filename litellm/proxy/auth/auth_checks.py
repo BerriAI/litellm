@@ -41,6 +41,7 @@ from litellm.constants import (
     INVALID_API_KEY_ERROR_MESSAGE,
     LITELLM_PROXY_MASTER_KEY_ALIAS,
     MODEL_ACCESS_GROUP_REGISTRY_MAX_SIZE,
+    PROXY_ADMIN_WILDCARDS_METADATA_KEY,
     REGISTRY_ERROR_NEGATIVE_CACHE_TTL,
     TAG_REGISTRY_MAX_SIZE,
     TEAM_MODEL_WILDCARDS_METADATA_KEY,
@@ -48,7 +49,7 @@ from litellm.constants import (
 from litellm.cost.shared.decisions_pricing import decisions_pricing_fields, decisions_request_price
 from litellm.cost.shared.pricing_bridge import rate_card
 from litellm.litellm_core_utils.access_windows import filter_reserved_deployments
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
@@ -5235,6 +5236,7 @@ def _model_access_groups(
 
 
 TeamModelWildcardReach: TypeAlias = Literal["own_deployments", "nothing"]
+TeamModelWildcardsByTeam: TypeAlias = Mapping[str, frozenset[str]]
 
 
 def check_model_access_helper(
@@ -6200,6 +6202,7 @@ async def can_team_access_model(
     key_model_aliases: Mapping[str, str] | None = None,
     prisma_client: DatabaseClient | None = None,
     team_model_wildcards_reach: TeamModelWildcardReach = "own_deployments",
+    stored_team_model_wildcards: TeamModelWildcardsByTeam | None = None,
 ) -> Literal[True]:
     """
     Returns True if the team can access a specific model.
@@ -6214,6 +6217,7 @@ async def can_team_access_model(
             team_object.models,
             llm_router,
             team_model_aliases,
+            stored_team_model_wildcards,
         )
         if team_object
         else frozenset[str]()
@@ -6256,29 +6260,69 @@ async def can_team_access_model(
 _RECORDED_TEAM_MODEL_WILDCARDS: Final = TypeAdapter(tuple[str, ...])
 
 
+def _stored_team_model_wildcard(row: object) -> tuple[str, str] | None:
+    model_name: Final = attribute_or_none(row, "model_name")
+    model_info: Final = as_str_mapping(attribute_or_none(row, "model_info")) or {}
+    team_id: Final = model_info.get("team_id")
+    public_name: Final = model_info.get("team_public_model_name")
+    if not isinstance(model_name, str) or not isinstance(team_id, str) or not isinstance(public_name, str):
+        return None
+    if not _is_wildcard_pattern(public_name) or not model_name.startswith(f"model_name_{team_id}_"):
+        return None
+    return team_id, public_name
+
+
+def team_model_wildcards_by_team(stored_models: Sequence[object]) -> TeamModelWildcardsByTeam:
+    pairs: Final = frozenset(pair for row in stored_models if (pair := _stored_team_model_wildcard(row)) is not None)
+    return MappingProxyType(
+        {team_id: frozenset(name for owner, name in pairs if owner == team_id) for team_id in {t for t, _ in pairs}}
+    )
+
+
+def _proxy_stored_team_model_wildcards() -> TeamModelWildcardsByTeam:
+    from litellm.proxy.proxy_server import proxy_config
+
+    return proxy_config.team_model_wildcards_in_db
+
+
+def _recorded_team_model_wildcards(team_id: str, team_metadata: Mapping[str, object], key: str) -> frozenset[str]:
+    recorded: Final = team_metadata.get(key)
+    if recorded is None:
+        return frozenset[str]()
+    try:
+        return frozenset(_RECORDED_TEAM_MODEL_WILDCARDS.validate_python(recorded))
+    except ValidationError:
+        verbose_proxy_logger.warning("Team %s has an unreadable %s", team_id, key)
+        return frozenset[str]()
+
+
 def team_model_wildcards(
     team_id: str | None,
     team_metadata: object,
     team_models: Sequence[str],
     llm_router: RegistryReader | None,
     team_model_aliases: Mapping[str, object] | None = None,
+    stored_team_model_wildcards: TeamModelWildcardsByTeam | None = None,
 ) -> frozenset[str]:
     wildcards: Final = frozenset(filter(_is_wildcard_pattern, team_models))
     if team_id is None or not wildcards:
         return frozenset[str]()
-    recorded: Final = (as_str_mapping(team_metadata) or {}).get(TEAM_MODEL_WILDCARDS_METADATA_KEY)
-    if recorded is not None:
-        try:
-            return wildcards & frozenset(_RECORDED_TEAM_MODEL_WILDCARDS.validate_python(recorded))
-        except ValidationError:
-            verbose_proxy_logger.warning("Team %s has an unreadable %s", team_id, TEAM_MODEL_WILDCARDS_METADATA_KEY)
+    metadata: Final = as_str_mapping(team_metadata) or {}
+    stored_names: Final = (
+        stored_team_model_wildcards if stored_team_model_wildcards is not None else _proxy_stored_team_model_wildcards()
+    ).get(team_id, frozenset[str]())
     loaded_team_names: Final = llm_router.registry().index("team_model") if llm_router is not None else {}
     legacy_team_aliases: Final = frozenset(
         alias
         for alias, target in (team_model_aliases or {}).items()
         if isinstance(target, str) and target.startswith(f"model_name_{team_id}_")
     )
-    return frozenset(w for w in wildcards if (team_id, w) in loaded_team_names or w in legacy_team_aliases)
+    current_team_model_names: Final = frozenset(
+        w for w in wildcards if w in stored_names or (team_id, w) in loaded_team_names or w in legacy_team_aliases
+    )
+    added_by_team_models: Final = _recorded_team_model_wildcards(team_id, metadata, TEAM_MODEL_WILDCARDS_METADATA_KEY)
+    proxy_admin_wildcards: Final = _recorded_team_model_wildcards(team_id, metadata, PROXY_ADMIN_WILDCARDS_METADATA_KEY)
+    return wildcards & ((added_by_team_models | current_team_model_names) - proxy_admin_wildcards)
 
 
 def _group_grants_key(

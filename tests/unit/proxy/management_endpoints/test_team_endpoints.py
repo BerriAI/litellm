@@ -21596,22 +21596,98 @@ async def test_team_routes_hide_secret_manager_credentials(call_route: Callable[
 
 
 @pytest.mark.parametrize(
-    ("old_models", "new_models", "expected_record"),
+    ("old_models", "new_models", "expected_records"),
     [
-        (["global-untagged"], ["global-untagged", "admin-*"], ["team-*"]),
-        (["global-untagged", "admin-*"], ["global-untagged", "admin-*"], None),
-        (["global-untagged"], ["global-untagged", "other-*"], None),
+        (["g", "gone-*"], ["g", "gone-*", "admin-*"], (["team-*"], ["gone-*", "admin-*"])),
+        (["g", "gone-*", "admin-*"], ["g", "gone-*", "admin-*"], None),
+        (["g", "gone-*"], ["g", "gone-*", "other-*"], (["team-*", "admin-*"], ["gone-*", "other-*"])),
+        (["g", "gone-*"], ["g"], (["team-*", "admin-*"], None)),
     ],
 )
-def test_a_proxy_admin_granting_a_wildcard_clears_it_from_the_team_model_record(
-    old_models: list[str], new_models: list[str], expected_record: list[str] | None
+def test_a_proxy_admins_wildcard_grant_is_recorded_as_theirs_and_leaves_the_team_model_record(
+    old_models: list[str], new_models: list[str], expected_records: tuple[list[str], list[str] | None] | None
 ) -> None:
-    from litellm.constants import TEAM_MODEL_WILDCARDS_METADATA_KEY
-    from litellm.proxy.management_endpoints.team_endpoints import _without_regranted_team_model_wildcards
+    from litellm.constants import PROXY_ADMIN_WILDCARDS_METADATA_KEY, TEAM_MODEL_WILDCARDS_METADATA_KEY
+    from litellm.proxy.management_endpoints.team_endpoints import _with_proxy_admin_wildcard_grants
 
-    updated: Final = _without_regranted_team_model_wildcards(
-        {"owner": "eng", TEAM_MODEL_WILDCARDS_METADATA_KEY: ["team-*", "admin-*"]}, old_models, new_models
+    updated: Final = _with_proxy_admin_wildcard_grants(
+        {
+            "owner": "eng",
+            TEAM_MODEL_WILDCARDS_METADATA_KEY: ["team-*", "admin-*"],
+            PROXY_ADMIN_WILDCARDS_METADATA_KEY: ["gone-*"],
+        },
+        old_models,
+        new_models,
     )
 
-    assert (None if updated is None else updated[TEAM_MODEL_WILDCARDS_METADATA_KEY]) == expected_record
+    assert (
+        None
+        if updated is None
+        else (updated.get(TEAM_MODEL_WILDCARDS_METADATA_KEY), updated.get(PROXY_ADMIN_WILDCARDS_METADATA_KEY))
+    ) == expected_records
     assert updated is None or updated["owner"] == "eng"
+
+
+def test_an_unreadable_team_model_record_is_dropped_when_a_proxy_admin_grants_a_wildcard() -> None:
+    from litellm.constants import PROXY_ADMIN_WILDCARDS_METADATA_KEY, TEAM_MODEL_WILDCARDS_METADATA_KEY
+    from litellm.proxy.management_endpoints.team_endpoints import _with_proxy_admin_wildcard_grants
+
+    updated: Final = _with_proxy_admin_wildcard_grants(
+        {"owner": "eng", TEAM_MODEL_WILDCARDS_METADATA_KEY: "unreadable"}, ["g"], ["g", "admin-*"]
+    )
+
+    assert updated == {"owner": "eng", PROXY_ADMIN_WILDCARDS_METADATA_KEY: ["admin-*"]}
+
+
+@pytest.mark.asyncio
+async def test_update_team_records_a_proxy_admins_new_wildcard_grant_in_the_team_metadata(
+    mock_db_client: MagicMock,
+    mock_admin_auth: UserAPIKeyAuth,
+    disable_audit_logging_for_mocked_team: None,
+) -> None:
+    from litellm.constants import PROXY_ADMIN_WILDCARDS_METADATA_KEY, TEAM_MODEL_WILDCARDS_METADATA_KEY
+
+    stored_metadata: Final = {"owner": "eng", TEAM_MODEL_WILDCARDS_METADATA_KEY: ["admin-*", "team-*"]}
+    mock_cache: Final[MagicMock]
+    with (
+        patch("litellm.proxy.proxy_server.user_api_key_cache") as mock_cache,
+        patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"),
+        patch("litellm.proxy.proxy_server.create_audit_log_for_update", new=AsyncMock()),
+    ):
+        existing_team: Final[MagicMock] = MagicMock(
+            team_id="wildcard-team",
+            organization_id=None,
+            model_id=None,
+            metadata=stored_metadata,
+            members_with_roles=[],
+            models=["global-untagged", "team-*"],
+        )
+        existing_team.model_dump.return_value = {
+            "team_id": "wildcard-team",
+            "organization_id": None,
+            "metadata": stored_metadata,
+            "members_with_roles": [],
+            "models": ["global-untagged", "team-*"],
+        }
+        mock_db_client.db.litellm_teamtable.find_unique = AsyncMock(return_value=existing_team)
+        mock_db_client.jsonify_team_object = lambda db_data: db_data
+        mock_cache.async_get_cache = AsyncMock(return_value=None)
+        mock_cache.async_set_cache = AsyncMock()
+        updated_team: Final[MagicMock] = MagicMock(
+            team_id="wildcard-team", organization_id=None, litellm_model_table=None, metadata={}
+        )
+        updated_team.model_dump.return_value = {"team_id": "wildcard-team", "organization_id": None, "metadata": {}}
+        mock_db_client.db.litellm_teamtable.update = AsyncMock(return_value=updated_team)
+
+        await update_team(
+            data=UpdateTeamRequest(team_id="wildcard-team", models=["global-untagged", "team-*", "admin-*"]),
+            http_request=MagicMock(spec=Request),
+            user_api_key_dict=mock_admin_auth,
+        )
+
+    written: Final = mock_db_client.db.litellm_teamtable.update.call_args.kwargs["data"]["metadata"]
+    assert written == {
+        "owner": "eng",
+        TEAM_MODEL_WILDCARDS_METADATA_KEY: ["team-*"],
+        PROXY_ADMIN_WILDCARDS_METADATA_KEY: ["admin-*"],
+    }
