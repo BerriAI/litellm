@@ -75,7 +75,8 @@ _MIGRATION_LOCK_TIMEOUT_MARKER = "canceling statement due to lock timeout"
 INDEX_REPAIR_ADVISORY_LOCK_KEY: Final = int.from_bytes(b"litellm", "big")
 _TRANSIENT_INDEX_SUFFIX_RE: Final = re.compile(r"_cc(?:new|old)\d*$")
 _INVALID_LITELLM_INDEXES_SQL: Final = (
-    "SELECT n.nspname, c.relname, pg_size_pretty(pg_table_size(t.oid)), t.relname "
+    "SELECT n.nspname AS schema, c.relname AS name, pg_size_pretty(pg_table_size(t.oid)) AS table_size, "
+    't.relname AS "table" '
     "FROM pg_index i "
     "JOIN pg_class c ON c.oid = i.indexrelid "
     "JOIN pg_class t ON t.oid = i.indrelid "
@@ -97,11 +98,11 @@ class _InvalidIndex:
     table: str
 
     @property
-    def left_to_the_request_log_build(self) -> bool:
-        """A request-log index, on its table or one of its partitions. The request-log index build drops and
-        rebuilds an invalid one concurrently within the migration job's time limit, where a REINDEX here would
-        run with no limit before the proxy or the job gets any further."""
-        return any(self.name in (index.name, index.partition_index_name(self.table)) for index in REQUEST_LOG_INDEXES)
+    def left_to_the_request_log_index_build(self) -> bool:
+        """A request-log index or one of its partition copies, which the request-log index build drops and
+        rebuilds concurrently within the migration job's time budget, or leaves for an operator over its size
+        cap, where a REINDEX here would run with no limit before the proxy or the job gets any further."""
+        return any(self.name == index.partition_index_name(self.table) for index in REQUEST_LOG_INDEXES)
 
 
 MAX_MIGRATE_DEPLOY_ATTEMPTS = 4
@@ -881,9 +882,11 @@ class ProxyExtrasDBManager:
     def _invalid_litellm_indexes(
         conn: "psycopg.Connection[tuple[str, str, str]]", schema: str
     ) -> tuple[_InvalidIndex, ...]:
-        rows: Final = conn.execute(_INVALID_LITELLM_INDEXES_SQL, (schema, "LiteLLM\\_%")).fetchall()
-        found: Final = (_InvalidIndex(*row) for row in rows)
-        return tuple(index for index in found if not index.left_to_the_request_log_build)
+        from psycopg.rows import class_row
+
+        with conn.cursor(row_factory=class_row(_InvalidIndex)) as cursor:
+            invalid: Final = cursor.execute(_INVALID_LITELLM_INDEXES_SQL, (schema, "LiteLLM\\_%")).fetchall()
+        return tuple(index for index in invalid if not index.left_to_the_request_log_index_build)
 
     @staticmethod
     def _index_repair(index: _InvalidIndex) -> tuple["psycopg.sql.Composed", str]:

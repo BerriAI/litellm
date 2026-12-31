@@ -116,6 +116,8 @@ ALTER INDEX IF EXISTS "LiteLLM_SpendLogs_litellm_call_id_idx"
     RENAME TO "LiteLLM_SpendLogs_legacy_litellm_call_id_idx";
 ALTER INDEX IF EXISTS "LiteLLM_SpendLogs_user_startTime_idx"
     RENAME TO "LiteLLM_SpendLogs_legacy_user_startTime_idx";
+ALTER INDEX IF EXISTS "LiteLLM_SpendLogs_error_code_startTime_idx"
+    RENAME TO "LiteLLM_SpendLogs_legacy_error_code_startTime_idx";
 
 CREATE TABLE "LiteLLM_SpendLogs" (
     LIKE "LiteLLM_SpendLogs_legacy" INCLUDING DEFAULTS INCLUDING GENERATED

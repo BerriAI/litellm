@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
-from itertools import accumulate
+from itertools import accumulate, chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, TypeVar
 
@@ -44,11 +44,13 @@ _Outcome = TypeVar("_Outcome")
 
 class IndexBuild(Enum):
     """How one index build ended: in place, cut off by the migration job's time limit, which a rerun would
-    run into again, held back while another process holds the migration lock or a db push is running, or not
-    built for a reason the next index build can get past."""
+    run into again, left for an operator on a table over its `max_bytes`, held back while another process
+    holds the migration lock or a db push is running, or not built for a reason the next index build can
+    get past."""
 
     IN_PLACE = "in_place"
     OUT_OF_TIME = "out_of_time"
+    LEFT_FOR_OPERATOR = "left_for_operator"
     BUSY = "busy"
     NOT_BUILT = "not_built"
 
@@ -58,26 +60,38 @@ BACKGROUND_RETRY_SECONDS: Final = 30.0
 
 @dataclass(frozen=True, slots=True)
 class RequestLogIndex:
-    """One index the migration job owns: the table, the exact Prisma index name and the
-    column list as it would be written after `ON <table>`."""
+    """One index the migration job owns: the table, the exact Prisma index name, the
+    column list as it would be written after `ON <table>`, and the largest table the build
+    takes on by itself. An index whose build has to read each row's metadata takes time in
+    proportion to the table's size on disk, so above that size it is left for an operator to
+    build off-peak instead of holding the migration job past its deadline."""
 
     table: str
     name: str
     definition: str
+    max_bytes: int | None = None
 
     @property
     def columns(self) -> tuple[str, ...]:
-        keys: Final = re.split(r"\s+WHERE\s+", self.definition, maxsplit=1, flags=re.IGNORECASE)[0]
-        return tuple(re.findall(r'"([^"]+)"', keys))
+        return tuple(re.findall(r'"([^"]+)"', self._keys))
 
     @property
     def predicate(self) -> str | None:
         parts: Final = re.split(r"\s+WHERE\s+", self.definition, maxsplit=1, flags=re.IGNORECASE)
         return parts[1] if len(parts) == 2 else None
 
+    @property
+    def keyed_on_expression(self) -> bool:
+        return re.sub(r'"[^"]+"|[\s(),]', "", self._keys) != ""
+
+    @property
+    def _keys(self) -> str:
+        return re.split(r"\s+WHERE\s+", self.definition, maxsplit=1, flags=re.IGNORECASE)[0]
+
     def partition_index_name(self, partition: str) -> str:
-        """The child index name for one partition, built the way Postgres names the
-        children of a partitioned index, and kept within the 63 byte identifier limit."""
+        """The child index name this job builds on one partition, kept within the 63 byte
+        identifier limit. Postgres names the children it creates for a new partition after
+        their columns instead, so a partition's child is found by attachment, never by name."""
         name: Final = f"{partition}_{self.name.removeprefix(f'{self.table}_')}"
         if len(name.encode()) <= _IDENTIFIER_MAX_BYTES:
             return name
@@ -121,6 +135,13 @@ REQUEST_LOG_INDEXES: Final = (
         "LiteLLM_SpendLogDelivery_fresh_due_idx",
         '("next_attempt_at", "delivery_id") WHERE ((state = \'pending\'::"AccountingDeliveryState") AND (attempts <= 0))',
     ),
+    RequestLogIndex(
+        "LiteLLM_SpendLogs",
+        "LiteLLM_SpendLogs_error_code_startTime_idx",
+        "((left(metadata->'error_information'->>'error_code', 128)), \"startTime\") "
+        "WHERE (metadata->'error_information'->>'error_code') IS NOT NULL",
+        max_bytes=4 * 1024**3,
+    ),
 )
 
 _IDENTIFIER_MAX_BYTES: Final = 63
@@ -143,6 +164,12 @@ _PRISMA_MODEL: Final = re.compile(r"^model\s+(?P<model>\w+)\s*\{")
 _PRISMA_INDEX: Final = re.compile(r'^\s*@@index\(\[(?P<fields>[^\]]*)\](?:\s*,\s*map:\s*"(?P<map>[^"]+)")?\s*\)\s*$')
 _PRISMA_FIELD: Final = re.compile(r"(\w+)(?:\([^)]*\))?")
 _TABLE_KIND_SQL: Final = "SELECT c.relkind = 'p' AS partitioned FROM pg_class c WHERE c.oid = to_regclass(%s)"
+_TABLE_BYTES_SQL: Final = (
+    "WITH RECURSIVE tree(oid) AS (SELECT to_regclass(%(table)s)::oid "
+    "UNION ALL SELECT i.inhrelid FROM pg_inherits i JOIN tree ON i.inhparent = tree.oid) "
+    "SELECT COALESCE(SUM(pg_table_size(c.oid)), 0)::bigint AS total "
+    "FROM tree JOIN pg_class c ON c.oid = tree.oid WHERE c.relkind = 'r'"
+)
 _CHILDREN_WITHOUT_THE_INDEX_SQL: Final = (
     "SELECT child.relname AS name, n.nspname AS schema, child.relkind = 'p' AS partitioned "
     "FROM pg_inherits i JOIN pg_class child ON child.oid = i.inhrelid "
@@ -197,6 +224,11 @@ class _EquivalentIndex:
 @dataclass(frozen=True, slots=True)
 class _TableKind:
     partitioned: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _TableBytes:
+    total: int
 
 
 def filter_request_log_index_diff(diff_sql: str, indexes: tuple[RequestLogIndex, ...] = REQUEST_LOG_INDEXES) -> str:
@@ -317,12 +349,13 @@ def ensure_request_log_indexes(
     checks and builds of every index share one `time_limit_seconds` budget, 0 for no limit,
     so a run missing several indexes still ends within it. An index held back while another
     process holds the migration lock or a db push is running is tried again every
-    `retry_while_busy_seconds`, or left for the next index build when that is None. Any
-    failure is logged and left for the next index build. The result says whether every
-    index ended up valid or ran out of time, since a rerun would only run out of time again,
-    and the statement that builds such an index is logged. True without building when
-    psycopg cannot be imported, since it is an optional dependency and no rerun on this
-    node can change that. Never raises."""
+    `retry_while_busy_seconds`, or left for the next index build when that is None. An index
+    on a table over its `max_bytes` is logged and left for an operator. Any failure is logged
+    and left for the next index build. The result says whether every other index ended up
+    valid or ran out of time, since a rerun would only run out of time again, and the
+    statement that builds such an index is logged. True without building when psycopg cannot
+    be imported, since it is an optional dependency and no rerun on this node can change
+    that. Never raises."""
     try:
         import psycopg
         from psycopg import sql
@@ -350,8 +383,16 @@ def ensure_request_log_indexes(
     if IndexBuild.NOT_BUILT in results or IndexBuild.BUSY in results:
         logger.warning("Some request-log indexes are not in place yet, leaving them for the next index build")
         return False
+    left_for_operator: Final = tuple(
+        index.name for index, outcome in zip(indexes, results, strict=True) if outcome is IndexBuild.LEFT_FOR_OPERATOR
+    )
+    if left_for_operator:
+        logger.warning(
+            "Request-log indexes are in place except %s, left for an operator to build", ", ".join(left_for_operator)
+        )
     if IndexBuild.OUT_OF_TIME in results:
         logger.warning("Request-log indexes are in place apart from the ones above that ran out of time")
+    if left_for_operator or IndexBuild.OUT_OF_TIME in results:
         return True
     logger.info("Request-log indexes are all in place")
     return True
@@ -431,6 +472,8 @@ def _ensure_index(
     if table is None:
         logger.info("Table %s does not exist yet, skipping index %s", index.table, index.name)
         return IndexBuild.IN_PLACE
+    if _too_large_to_build(connection, schema, index, partitioned=table.partitioned):
+        return IndexBuild.LEFT_FOR_OPERATOR
     built: Final = (
         build_index_on_partitioned_table(connection, schema, index, deadline=deadline)
         if table.partitioned
@@ -495,6 +538,136 @@ def _report_out_of_time(
     )
 
 
+def _too_large_to_build(
+    connection: "psycopg.Connection[tuple[object, ...]]", schema: str, index: RequestLogIndex, partitioned: bool
+) -> bool:
+    if index.max_bytes is None:
+        return False
+    existing: Final = _index_state(connection, schema, index.name)
+    if existing is not None and existing.valid:
+        return False
+    size: Final = _bytes_left_to_read(connection, schema, index, parent_exists=partitioned and existing is not None)
+    if size <= index.max_bytes:
+        return False
+    logger.warning(
+        "Not building index %s on %s: what it still has to read takes %s on disk, more than the %s it builds by "
+        "itself. Build it off-peak by running each of these statements on its own, for example with psql -f, and the "
+        "next index build finds it in place:\n%s",
+        index.name,
+        index.table,
+        _gib(size),
+        _gib(index.max_bytes),
+        "".join(
+            f"{statement};\n"
+            for statement in _operator_build_statements(connection, schema, index, index.table, index.name, partitioned)
+        ),
+    )
+    return True
+
+
+def _bytes_left_to_read(
+    connection: "psycopg.Connection[tuple[object, ...]]", schema: str, index: RequestLogIndex, parent_exists: bool
+) -> int:
+    """Once a partitioned table's parent index exists, only the partitions still missing a finished copy are left to
+    read, so a partition added after an operator's build is finished by the next run instead of logged again, and a
+    finished copy that was never attached only costs its ATTACH."""
+    if not parent_exists:
+        return _table_bytes(connection, schema, index.table)
+    return sum(
+        _table_bytes(connection, child.schema, child.name)
+        for child in _children_without_the_index(connection, schema, index.table, index.name)
+        if not _has_finished_copy(connection, child, index)
+    )
+
+
+def _has_finished_copy(
+    connection: "psycopg.Connection[tuple[object, ...]]", child: _Relation, index: RequestLogIndex
+) -> bool:
+    existing: Final = _index_state(connection, child.schema, index.partition_index_name(child.name))
+    return existing is not None and existing.valid and existing.table == child.name
+
+
+def _gib(size: int) -> str:
+    return f"{size / 1024**3:.1f} GiB"
+
+
+def _table_bytes(connection: "psycopg.Connection[tuple[object, ...]]", schema: str, table: str) -> int:
+    """The table's size on disk across its partitions, TOAST and dead rows included: an upper bound on what a build
+    reads, known without ANALYZE, where a row count misses how large each row's metadata is."""
+    from psycopg.rows import class_row
+
+    with connection.cursor(row_factory=class_row(_TableBytes)) as cursor:
+        size: Final = cursor.execute(_TABLE_BYTES_SQL, {"table": _regclass_name(connection, schema, table)}).fetchone()
+    return size.total if size is not None else 0
+
+
+def _operator_build_statements(
+    connection: "psycopg.Connection[tuple[object, ...]]",
+    schema: str,
+    index: RequestLogIndex,
+    table: str,
+    name: str,
+    partitioned: bool,
+) -> tuple[str, ...]:
+    """What an operator runs by hand to finish the build from where it stands: the steps this job takes, so no
+    statement holds spend-log writes back for the length of a build. A partitioned table gets the metadata-only
+    parent index, then each partition still missing its child gets a CONCURRENTLY build and an ATTACH PARTITION that
+    refuses a child whose build failed, since psql -f goes on past an error and an attached invalid child would leave
+    the parent invalid with nothing left for the next run to build. An invalid index an interrupted build left gets
+    REINDEX CONCURRENTLY, which CREATE ... IF NOT EXISTS would skip."""
+    from psycopg import sql
+
+    found: Final = _index_state(connection, schema, name)
+    existing: Final = found if found is not None and found.table == table else None
+    if existing is not None and existing.valid:
+        return ()
+    if not partitioned and existing is not None:
+        return (sql.SQL("REINDEX INDEX CONCURRENTLY {}").format(sql.Identifier(schema, name)).as_string(connection),)
+    if not partitioned:
+        leaf: Final = sql.SQL("CREATE INDEX CONCURRENTLY IF NOT EXISTS {} ON {} ").format(
+            sql.Identifier(name), sql.Identifier(schema, table)
+        )
+        return (_create_index_statement(connection, leaf, index.definition).decode(),)
+    parent: Final = sql.SQL("CREATE INDEX IF NOT EXISTS {} ON ONLY {} ").format(
+        sql.Identifier(name), sql.Identifier(schema, table)
+    )
+    parent_statement: Final = (
+        () if existing is not None else (_create_index_statement(connection, parent, index.definition).decode(),)
+    )
+    children: Final = _children_without_the_index(connection, schema, table, name)
+    return parent_statement + tuple(
+        chain.from_iterable(_operator_child_statements(connection, schema, name, child, index) for child in children)
+    )
+
+
+def _operator_child_statements(
+    connection: "psycopg.Connection[tuple[object, ...]]",
+    schema: str,
+    parent_index: str,
+    child: _Relation,
+    index: RequestLogIndex,
+) -> tuple[str, ...]:
+    from psycopg import sql
+
+    child_index: Final = index.partition_index_name(child.name)
+    qualified_child: Final = sql.Identifier(child.schema, child_index).as_string(connection)
+    attach: Final = sql.SQL(
+        "DO $$ BEGIN IF NOT (SELECT indisvalid FROM pg_index WHERE indexrelid = {}::regclass) THEN "
+        "RAISE EXCEPTION {}; END IF; ALTER INDEX {} ATTACH PARTITION {}; END $$"
+    ).format(
+        sql.Literal(qualified_child),
+        sql.Literal(
+            f"{qualified_child} did not finish building, so it was not attached. The next index build finishes it"
+        ),
+        sql.Identifier(schema, parent_index),
+        sql.Identifier(child.schema, child_index),
+    )
+    built: Final = _operator_build_statements(
+        connection, child.schema, index, child.name, child_index, child.partitioned
+    )
+    return (*built, attach.as_string(connection))
+
+
 def _regclass_name(connection: "psycopg.Connection[tuple[object, ...]]", schema: str, name: str) -> str:
     from psycopg import sql
 
@@ -523,9 +696,12 @@ def _equivalent_indexes(
 ) -> tuple[_EquivalentIndex, ...]:
     """The indexes on `table` other than `name` with the same definition: default btree
     over the same columns in the same order and the same deparsed predicate, no expression, DESC or custom
-    opclass or collation, and not attached under a partitioned index. Valid ones first."""
+    opclass or collation, and not attached under a partitioned index. Valid ones first. Empty for an index
+    keyed on an expression, which this lookup cannot compare."""
     from psycopg.rows import class_row
 
+    if index.keyed_on_expression:
+        return ()
     with connection.cursor(row_factory=class_row(_EquivalentIndex)) as cursor:
         return tuple(
             cursor.execute(

@@ -36,7 +36,12 @@ from tests.unit.test_router.core.retries_health_helpers import (
     usage_since,
 )
 from tests.unit.test_router.core.scripted_host import Call, auth_error, deployment, server_error, timeout
-from tests.unit.test_router.core.streaming_helpers import chat_stream, collect_texts, collect_texts_sync, request_logging
+from tests.unit.test_router.core.streaming_helpers import (
+    chat_stream,
+    collect_texts,
+    collect_texts_sync,
+    request_logging,
+)
 
 USAGE: Final = {"prompt_tokens": 4, "completion_tokens": 8, "total_tokens": 12}
 PER_USER_COPILOT: Final = {
@@ -340,7 +345,9 @@ async def test_a_target_whose_stream_breaks_is_counted_past_a_logged_401(
     error: Final = builder()
     host.answer("openai/b", chat_stream("partial", error=error, model="b", logged=True))
 
-    stream: Final = await core.acompletion(model=model, messages=MESSAGES, stream=True, litellm_logging_obj=request_logging())  # pyright: ignore[reportAttributeAccessIssue]  # see above
+    stream: Final = await core.acompletion(
+        model=model, messages=MESSAGES, stream=True, litellm_logging_obj=request_logging()
+    )  # pyright: ignore[reportAttributeAccessIssue]  # see above
     with pytest.raises(type(error)):
         _ = await collect_texts(stream)
     await settle()
@@ -362,6 +369,74 @@ def test_a_sync_target_whose_stream_breaks_is_counted_past_a_logged_401(
         _ = collect_texts_sync(stream)
 
     assert core.health().failures_this_minute("b") == 1
+
+
+@pytest.mark.parametrize(
+    ("provider", "unrelated_key"),
+    [("openai", None), ("sambanova", None), ("gemini", None), ("opencode", "OPENAI_API_KEY")],
+)
+async def test_a_keyless_request_leaves_a_retry_target_that_takes_caller_keys_up(
+    provider: str,
+    unrelated_key: str | None,
+    make_core: MakeCore,
+    host: SharedLoggingHost,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENCODE_API_KEY", raising=False)
+    if unrelated_key is not None:
+        monkeypatch.setenv(unrelated_key, "another-provider's-key")
+    monkeypatch.delenv("SAMBANOVA_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    takes_caller_keys: Final = {"api_key": None, "configurable_clientside_auth_params": ["api_key"]}
+    core: Final = make_core(
+        model_list=[
+            deployment("g", "a", f"{provider}/a", order=1, **takes_caller_keys),
+            deployment("g", "b", f"{provider}/b", order=2, **takes_caller_keys),
+        ],
+        num_retries=2,
+        cooldown_time=60,
+    )
+    host.answer("*", fresh(auth_error))
+    host.unstamped_models = frozenset({f"{provider}/a", f"{provider}/b"})
+
+    result: Final = await attempt(core, "g", litellm_logging_obj=request_logging())
+
+    assert isinstance(result, litellm.AuthenticationError)
+    assert "b" in host.deployments_called()
+    assert "b" not in cooled_down(core, ["a", "b"])
+
+
+@pytest.mark.parametrize(
+    ("provider", "variable"),
+    [
+        ("openai", "OPENAI_API_KEY"),
+        ("gemini", "GOOGLE_API_KEY"),
+        ("cohere", "CO_API_KEY"),
+        ("sambanova", "SAMBANOVA_API_KEY"),
+        ("opencode", "OPENCODE_API_KEY"),
+    ],
+)
+async def test_a_keyless_request_cools_a_retry_target_whose_shared_environment_key_is_rejected(
+    provider: str, variable: str, make_core: MakeCore, host: SharedLoggingHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(variable, "rejected-by-the-provider")
+    takes_caller_keys: Final = {"api_key": None, "configurable_clientside_auth_params": ["api_key"]}
+    core: Final = make_core(
+        model_list=[
+            deployment("g", "a", f"{provider}/a", order=1, **takes_caller_keys),
+            deployment("g", "b", f"{provider}/b", order=2, **takes_caller_keys),
+        ],
+        num_retries=2,
+        cooldown_time=60,
+    )
+    host.answer("*", fresh(auth_error))
+    host.unstamped_models = frozenset({f"{provider}/a", f"{provider}/b"})
+
+    _ = await attempt(core, "g", litellm_logging_obj=request_logging())
+
+    assert sorted(cooled_down(core, ["a", "b"])) == ["a", "b"]
 
 
 def test_a_sync_failure_counts_no_request(make_core: MakeCore, host: SharedLoggingHost) -> None:

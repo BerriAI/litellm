@@ -75,12 +75,16 @@ MIGRATION_JOB_SECONDS: Final = 300
 INDEXES_IN_PLACE: Final = "Request-log indexes are all in place"
 INDEX_BUILD_LINES: Final = ("Building index", "Attached index")
 BUILD_SECONDS: Final = 60
-SPEND_LOGS_INDEXES: Final = (
+ORIGINAL_SPEND_LOGS_INDEXES: Final = (
     "LiteLLM_SpendLogs_api_key_startTime_idx",
     "LiteLLM_SpendLogs_litellm_call_id_idx",
     "LiteLLM_SpendLogs_session_id_idx",
     "LiteLLM_SpendLogs_startTime_request_id_idx",
+)
+SPEND_LOGS_INDEXES: Final = (
+    *ORIGINAL_SPEND_LOGS_INDEXES,
     "LiteLLM_SpendLogs_user_startTime_idx",
+    "LiteLLM_SpendLogs_error_code_startTime_idx",
 )
 JOB_ONLY_INDEXES: Final = tuple(
     index.name
