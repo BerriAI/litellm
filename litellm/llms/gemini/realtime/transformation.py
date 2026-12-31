@@ -292,9 +292,12 @@ def _token_count(value: object, minimum: int, maximum: int) -> int | float | str
         return value if whole and minimum <= value <= maximum else None
     if not isinstance(value, str) or not _TOKEN_COUNT.fullmatch(value):
         return None
-    digits: Final = value.lstrip("-").lstrip("0") or "0"
-    in_range: Final = len(digits) <= _INT64_DIGITS and minimum <= int(value) <= maximum
+    in_range: Final = len(_significant_digits(value)) <= _INT64_DIGITS and minimum <= _token_number(value) <= maximum
     return value if in_range else None
+
+
+def _significant_digits(count: str) -> str:
+    return count.lstrip("-").lstrip("0") or "0"
 
 
 def _cost_map_count(value: object) -> int | None:
@@ -314,7 +317,10 @@ def _count_expectation(minimum: int, maximum: int) -> str:
 
 
 def _token_number(count: float | str) -> int:
-    return int(count)
+    if not isinstance(count, str):
+        return int(count)
+    magnitude: Final = int(_significant_digits(count))
+    return -magnitude if count.startswith("-") else magnitude
 
 
 def _malformed_token_count(

@@ -4181,6 +4181,44 @@ def test_session_update_with_a_null_context_window_compression_is_not_rejected()
     assert GeminiRealtimeConfig().setup_session_update_rejection(_NATIVE_AUDIO_MODEL, session, setup_sent=False) is None
 
 
+_PADDED_TRIGGER: Final = "0" * 5000 + "6000"
+_PADDED_TARGET: Final = "0" * 5000 + "500"
+
+
+@pytest.mark.parametrize(
+    ("compression", "expected"),
+    [
+        ({"trigger_tokens": _PADDED_TRIGGER}, {"triggerTokens": _PADDED_TRIGGER, "slidingWindow": {}}),
+        (
+            {"trigger_tokens": 6000, "sliding_window": {"target_tokens": _PADDED_TARGET}},
+            {"triggerTokens": 6000, "slidingWindow": {"targetTokens": _PADDED_TARGET}},
+        ),
+    ],
+)
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_a_token_count_padded_with_thousands_of_zeros_is_accepted_and_sent_as_written(
+    compression: Mapping[str, object], expected: dict[str, object], drop_params: bool
+) -> None:
+    session: Final = {"context_window_compression": compression}
+    config: Final = GeminiRealtimeConfig(drop_params=drop_params)
+
+    assert config.setup_session_update_rejection(_NATIVE_AUDIO_MODEL, session, setup_sent=False) is None
+    assert _setup_for(session, config)["contextWindowCompression"] == expected
+
+
+def test_a_negative_target_padded_with_thousands_of_zeros_is_refused_without_crashing() -> None:
+    session: Final = {"context_window_compression": {"sliding_window": {"target_tokens": "-" + "0" * 5000 + "1"}}}
+    rejection: Final = GeminiRealtimeConfig().setup_session_update_rejection(
+        _NATIVE_AUDIO_MODEL, session, setup_sent=False
+    )
+
+    assert rejection is not None
+    assert rejection.param == "session.context_window_compression.sliding_window.target_tokens"
+    assert _setup_for(session, GeminiRealtimeConfig(drop_params=True))["contextWindowCompression"] == {
+        "slidingWindow": {}
+    }
+
+
 def test_a_token_count_with_thousands_of_digits_is_rejected_without_crashing() -> None:
     session: Final = {"context_window_compression": {"trigger_tokens": "1" * 5000}}
     rejection: Final = GeminiRealtimeConfig().setup_session_update_rejection(
