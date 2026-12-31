@@ -238,6 +238,10 @@ def _storage_is_failing(results: Sequence[AzureStorageLogQueueItem | None]) -> b
     return len(last) == _MAX_FAILED_UPLOADS_IN_A_ROW and None not in last
 
 
+def _retry_time(log: AzureStorageLogQueueItem) -> float:
+    return log.retry_at
+
+
 def _queued_log(kwargs: Mapping[str, object], payload: StandardLoggingPayload) -> AzureStorageLogQueueItem:
     payload_id: Final = payload.get("id")
     event_key: Final = payload_id and logged_event_key(kwargs, payload_id)
@@ -464,10 +468,9 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         await self._flush_data(async_client, base_url, len(payload_bytes))
 
     async def async_send_batch(self):
-        """Tries every queued log once, as before. A log whose upload failed leaves the queue for the held logs,
-        which `retry_held_logs` uploads outside the flush, so a retry never holds back new logs. With Entra ID a
-        flush used to end at its first failed upload. Now it goes on, stops trying after a few failed uploads in a
-        row and holds the rest untried"""
+        """Uploads the queued logs as before. A log whose upload failed leaves the queue for the held logs, which
+        `retry_held_logs` uploads outside the flush, so a retry never holds back new logs. With Entra ID a flush
+        ends at its first failed upload, as before, and the logs it did not reach are held untried instead of lost"""
         if not self.log_queue:
             verbose_logger.exception("Datadog: log_queue does not exist")
             return
@@ -480,19 +483,20 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         if not self._uploads_with_the_stock_methods():
             await self._send_batch_without_retries()
             return
-        results: Final[list[AzureStorageLogQueueItem | None]] = []  # mutable-ok: uploads run one at a time
+        results: Final[list[AzureStorageLogQueueItem]] = []  # mutable-ok: uploads run one at a time
         queue: Final = tuple(self.log_queue)
         try:
             for position, item in enumerate(queue):
-                if not self.azure_storage_account_key and _storage_is_failing(results):
-                    self._hold_untried(queue[position:])
-                    results.extend(queue[position:])
+                if await self._uploaded_or_held(item) is None:
+                    continue
+                results.append(item)
+                if not self.azure_storage_account_key:
+                    self._hold_untried(queue[position + 1 :])
+                    results.extend(queue[position + 1 :])
                     break
-                if (result := await self._uploaded_or_held(item, results)) is not None or results:
-                    results.append(result)
         except Exception as e:  # noqa: BLE001  # a flush that raises keeps its queue and uploads stored logs again
             verbose_logger.exception("AzureBlobStorageLogger Error sending batch API - %s", e)
-        not_uploaded: Final = sum(result is not None for result in results)
+        not_uploaded: Final = len(results)
         if not_uploaded:
             verbose_logger.error(
                 "AzureBlobStorageLogger Error sending batch API - %s logs were not uploaded, %s are held for retry and the %s oldest are dropped",
@@ -513,31 +517,18 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         except Exception as e:
             verbose_logger.exception("AzureBlobStorageLogger Error sending batch API - %s", e)
 
-    async def _uploaded_or_held(
-        self, item: AzureStorageLogQueueItem, earlier: Sequence[AzureStorageLogQueueItem | None]
-    ) -> AzureStorageLogQueueItem | None:
-        """With Entra ID a flush used to send nothing after its first failed upload, so the logs after one are
-        sent the way a retry is, and never write over a file that is already stored. Such a log may still replace
-        the empty file that a failed try of an older log of its file left. A retry of an older log of the file that
-        is in flight is stopped first, so this log is sent now, as it was before there were retries. A log that is
-        sent the way a retry is waits for that retry instead, and then replaces only what the retry left"""
-        after_a_failure: Final = not self.azure_storage_account_key and bool(earlier)
+    async def _uploaded_or_held(self, item: AzureStorageLogQueueItem) -> AzureStorageLogQueueItem | None:
+        """A retry of an older log of the file that is in flight is stopped first, so this log is sent now, as it
+        was before there were retries"""
         file_path: Final = self._file_path_of(item)
         older_retry: Final = self._retry_in_flight if (self._retry_in_flight or ("",))[0] == file_path else None
-        waits: Final = after_a_failure and older_retry is not None
-        tried: Final = not waits
-        if tried and older_retry is not None:
+        if older_retry is not None:
             _ = older_retry[1].cancel()
             _ = await asyncio.wait((older_retry[1],))
-        log: Final = (
-            replace(item, first_failed_at=self._clock(), created_etag=self._etag_an_older_try_left(item))
-            if after_a_failure
-            else item
-        )
-        kept: Final = await self._upload_or_keep(log) if tried else log
+        kept: Final = await self._upload_or_keep(item)
         if kept is not None:
-            self._hold(kept, tried)
-        return None if waits else kept
+            self._hold(kept, tried=True)
+        return kept
 
     def _hold(self, log: AzureStorageLogQueueItem, tried: bool) -> None:
         """A failed try may have reached storage, and an older log of the same file sent after it would write over
@@ -593,7 +584,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         async with self._retry_lock:
             now: Final = self._clock()
             results: Final[list[AzureStorageLogQueueItem | None]] = []  # mutable-ok: uploads run one at a time
-            for item in tuple(held for held in self._held if held.retry_at <= now):
+            for item in sorted((held for held in self._held if held.retry_at <= now), key=_retry_time):
                 if _storage_is_failing(results):
                     break
                 if any(held is item for held in self._held):
@@ -964,7 +955,8 @@ class AzureBlobStorageLogger(CustomBatchLogger):
     async def get_service_client(self) -> _DataLakeServiceClient:
         """The client uploads share, replaced once it is an hour old"""
         # expire old clients to recover from connection issues
-        if self._service_client_timeout and self._service_client and self._service_client_timeout <= self._clock():
+        expired: Final = self._service_client_timeout and self._service_client_timeout <= self._clock()
+        if expired and self._service_client and len(self._files_being_written) < 2:
             await self._service_client.close()
             self._service_client = None
         if not self._service_client:
