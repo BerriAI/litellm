@@ -1727,6 +1727,46 @@ async def test_sap_embedding_fallback_onto_another_provider_does_not_send_the_ca
     assert "caller-secret" not in f"{sent.headers} {sent.content.decode()}"
 
 
+@pytest.mark.asyncio
+async def test_sap_fallback_onto_a_deployment_with_its_own_authorization_header_sends_that_header_not_the_service_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {"model_name": "sap-embed", "litellm_params": {"model": "sap/text-embedding-3-small"}},
+            {
+                "model_name": "next-embed",
+                "litellm_params": {
+                    "model": "openai/text-embedding-3-small",
+                    "api_key": "own-deployment-key",
+                    "api_base": "https://next-provider.local/v1",
+                    "extra_headers": {"Authorization": "Bearer own-explicit-header"},
+                },
+            },
+        ],
+        fallbacks=[{"sap-embed": ["next-embed"]}],
+        num_retries=0,
+    )
+    next_provider: Final = respx_mock.post(host="next-provider.local").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+                "model": "text-embedding-3-small",
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            },
+        )
+    )
+
+    await router.aembedding(model="sap-embed", input="hi", api_key=_CALLER_SAP_SERVICE_KEY)
+
+    sent: Final = next_provider.calls[0].request
+    assert sent.headers["authorization"] == "Bearer own-explicit-header"
+    assert "caller-secret" not in f"{sent.headers} {sent.content.decode()}"
+
+
 @pytest.mark.parametrize(
     ("caller_key", "is_document"),
     (
