@@ -5053,3 +5053,83 @@ async def test_a_key_allowed_a_deployment_on_the_proxys_own_key_keeps_the_proxys
 
     assert response.status_code == 200, response.text
     assert _bearer_tokens(upstream_requests) == [_PROCESS_OPENAI_KEY]
+
+
+def _openai_deployment(model_name: str, deployment_id: str, **litellm_params: str) -> DeploymentTypedDict:
+    return {
+        "model_name": model_name,
+        "litellm_params": {"model": "openai/gpt-5.5", **litellm_params},
+        "model_info": {"id": deployment_id},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("allowed_models", "deployments"),
+    [
+        pytest.param(
+            ["gpt-mixed"],
+            (
+                _openai_deployment("gpt-mixed", "gpt-mixed-wrong-key", api_key="wrong-openai-key"),
+                _openai_deployment("gpt-mixed", "gpt-mixed-proxy-key", api_key="os.environ/OPENAI_API_KEY"),
+            ),
+            id="group_lists_a_wrong_key_first",
+        ),
+        pytest.param(
+            ["gpt-mixed"],
+            (
+                _openai_deployment("gpt-mixed", "gpt-mixed-other-project", api_key="other-project-openai-key"),
+                _openai_deployment("gpt-mixed", "gpt-mixed-proxy-key", api_key="os.environ/OPENAI_API_KEY"),
+            ),
+            id="group_lists_another_project_first",
+        ),
+        pytest.param(
+            ["gpt-other-project", "gpt-proxy-key-openai-endpoint"],
+            (
+                _openai_deployment("gpt-other-project", "gpt-other-project", api_key="other-project-openai-key"),
+                _openai_deployment(
+                    "gpt-proxy-key-openai-endpoint",
+                    "gpt-proxy-key-openai-endpoint",
+                    api_key="os.environ/OPENAI_API_KEY",
+                    api_base="https://api.openai.com/v1/",
+                ),
+            ),
+            id="proxy_key_deployment_names_the_openai_endpoint",
+        ),
+    ],
+)
+async def test_a_key_allowed_a_deployment_on_the_proxys_own_key_keeps_it_whichever_deployment_is_listed_first(
+    monkeypatch: pytest.MonkeyPatch, allowed_models: list[str], deployments: tuple[DeploymentTypedDict, ...]
+) -> None:
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="hashed-mixed-key", models=allowed_models),
+        "GET",
+        "/v1/vector_stores",
+        None,
+        model_list=(*_QA_MODEL_LIST, *deployments),
+    )
+
+    assert response.status_code == 200, response.text
+    assert _bearer_tokens(upstream_requests) == [_PROCESS_OPENAI_KEY]
+
+
+@pytest.mark.asyncio
+async def test_a_key_allowed_one_deployment_of_a_group_by_its_id_uses_that_deployments_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="hashed-deployment-id-key", models=["gpt-mixed-second"]),
+        "GET",
+        "/v1/vector_stores",
+        None,
+        model_list=(
+            *_QA_MODEL_LIST,
+            _openai_deployment("gpt-mixed", "gpt-mixed-first", api_key="first-deployment-key"),
+            _openai_deployment("gpt-mixed", "gpt-mixed-second", api_key="second-deployment-key"),
+        ),
+    )
+
+    assert response.status_code == 200, response.text
+    assert _bearer_tokens(upstream_requests) == ["second-deployment-key"]

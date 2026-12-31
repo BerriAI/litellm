@@ -43,6 +43,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.llms.base_llm.managed_resources.utils import is_base64_encoded_unified_id
 from litellm.llms.gemini.files.utils import gemini_file_id
+from litellm.llms.openai.common_utils import resolve_openai_compatible_api_base
 from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_V1_URI_PREFIX
 from litellm.proxy._types import ProxyException
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
@@ -907,6 +908,84 @@ def _names_the_caller_may_reach(
     )
 
 
+def _proxy_provider_api_base(custom_llm_provider: str) -> str | None:
+    if custom_llm_provider == "openai":
+        return resolve_openai_compatible_api_base(None)
+    return get_secret_str(f"{custom_llm_provider.upper()}_API_BASE")
+
+
+def _is_same_endpoint(api_base: object, proxy_provider_api_base: str | None) -> bool:
+    if not api_base:
+        return True
+    return (
+        isinstance(api_base, str)
+        and proxy_provider_api_base is not None
+        and api_base.rstrip("/") == proxy_provider_api_base.rstrip("/")
+    )
+
+
+def _deployments_serving(
+    registry: "RouterRegistry", model_name: str, team_id: str | None, custom_llm_provider: str
+) -> tuple[tuple[str, _DeploymentNames | None, Mapping[str, object]], ...]:
+    listed: Final = _DEPLOYMENTS.validate_python(registry.deployments(model_name, source="all", team_id=team_id) or ())
+    each_deployment: Final = tuple(
+        (model_name, deployment, credentials)
+        for deployment in listed
+        if deployment.model_info.id is not None
+        and (credentials := _provider_credentials(registry, deployment.model_info.id, team_id, custom_llm_provider))
+        is not None
+    )
+    if listed:
+        return each_deployment
+    group_credentials: Final = _provider_credentials(registry, model_name, team_id, custom_llm_provider)
+    return () if group_credentials is None else ((model_name, None, group_credentials),)
+
+
+def _names_reaching(
+    model_name: str,
+    deployment: _DeploymentNames | None,
+    aliases: Mapping[str, str],
+    identifiers_by_group: Mapping[str, frozenset[str]],
+) -> tuple[str, ...]:
+    own_names: Final = identifiers_by_group.get(model_name, ()) if deployment is None else _names_of(deployment)
+    return (model_name, *(alias for alias, target in aliases.items() if target == model_name), *own_names)
+
+
+_CandidateDeployment: TypeAlias = tuple[tuple[str, ...], Mapping[str, object]]
+
+
+def _in_preference_order(
+    team_deployments: Sequence[_CandidateDeployment],
+    provider_deployments: Sequence[_CandidateDeployment],
+    custom_llm_provider: str,
+) -> tuple[_CandidateDeployment, ...]:
+    proxy_provider_key: Final = get_secret_str(f"{custom_llm_provider.upper()}_API_KEY")
+    proxy_provider_api_base: Final = _proxy_provider_api_base(custom_llm_provider)
+
+    def on_the_providers_own_endpoint(candidate: _CandidateDeployment) -> bool:
+        return _is_same_endpoint(candidate[1].get("api_base"), proxy_provider_api_base)
+
+    def runs_on_the_proxys_own_account(candidate: _CandidateDeployment) -> bool:
+        return on_the_providers_own_endpoint(candidate) and candidate[1].get("api_key") in (None, proxy_provider_key)
+
+    candidates: Final = (
+        *team_deployments,
+        *filter(on_the_providers_own_endpoint, provider_deployments),
+        *itertools.filterfalse(on_the_providers_own_endpoint, provider_deployments),
+    )
+    return (
+        *filter(runs_on_the_proxys_own_account, candidates),
+        *itertools.filterfalse(runs_on_the_proxys_own_account, candidates),
+    )
+
+
+def _provider_deployments_named(
+    registry: "RouterRegistry", model_names: Sequence[str], team_id: str | None, custom_llm_provider: str
+) -> Iterator[tuple[str, _DeploymentNames | None, Mapping[str, object]]]:
+    for model_name in model_names:
+        yield from _deployments_serving(registry, model_name, team_id, custom_llm_provider)
+
+
 async def provider_credentials_the_caller_may_use(
     llm_router: Optional["Router"],
     user_api_key_dict: "UserAPIKeyAuth",
@@ -939,28 +1018,14 @@ async def provider_credentials_the_caller_may_use(
 
     identifiers_by_group: Final = _identifiers_by_group(llm_router)
 
-    async def caller_may_use(model_name: str, allowlist: Sequence[str] | None) -> bool:
-        names: Final = dict.fromkeys(
-            (
-                model_name,
-                *(alias for alias, target in aliases.items() if target == model_name),
-                *identifiers_by_group.get(model_name, ()),
-            )
-        )
-        for name in names:
+    async def caller_may_use(names: Sequence[str], allowlist: Sequence[str] | None) -> bool:
+        for name in dict.fromkeys(names):
             if await caller_may_use_by(name, allowlist):
                 return True
         return False
 
     registry: Final = llm_router.registry()
     team_id: Final = user_api_key_dict.team_id
-    proxy_provider_key: Final = get_secret_str(f"{custom_llm_provider.upper()}_API_KEY")
-
-    def runs_on_the_proxys_own_account(deployment_credentials: Mapping[str, object]) -> bool:
-        return not deployment_credentials.get("api_base") and deployment_credentials.get("api_key") in (
-            None,
-            proxy_provider_key,
-        )
 
     async def first_usable(allowlist: Sequence[str] | None) -> Mapping[str, object] | None:
         candidate_names: Final = _names_the_caller_may_reach(
@@ -970,31 +1035,19 @@ async def provider_credentials_the_caller_may_use(
             identifiers_by_group,
         )
         provider_deployments: Final = tuple(
-            (model_name, deployment_credentials)
-            for model_name in candidate_names
-            if (deployment_credentials := _provider_credentials(registry, model_name, team_id, custom_llm_provider))
-            is not None
+            (_names_reaching(model_name, deployment, aliases, identifiers_by_group), deployment_credentials)
+            for model_name, deployment, deployment_credentials in _provider_deployments_named(
+                registry, candidate_names, team_id, custom_llm_provider
+            )
         )
         team_deployments: Final = tuple(
-            (deployment.public_model_name, deployment.credentials)
+            (_names_reaching(deployment.public_model_name, None, aliases, identifiers_by_group), deployment.credentials)
             for deployment in _team_provider_deployments(llm_router, user_api_key_dict, custom_llm_provider)
         )
-        on_the_providers_own_endpoint: Final = tuple(
-            (model_name, deployment_credentials)
-            for model_name, deployment_credentials in provider_deployments
-            if not deployment_credentials.get("api_base")
-        )
-        on_another_endpoint: Final = tuple(
-            (model_name, deployment_credentials)
-            for model_name, deployment_credentials in provider_deployments
-            if deployment_credentials.get("api_base")
-        )
-        candidates: Final = (*team_deployments, *on_the_providers_own_endpoint, *on_another_endpoint)
-        for model_name, deployment_credentials in (
-            *(candidate for candidate in candidates if runs_on_the_proxys_own_account(candidate[1])),
-            *(candidate for candidate in candidates if not runs_on_the_proxys_own_account(candidate[1])),
+        for names, deployment_credentials in _in_preference_order(
+            team_deployments, provider_deployments, custom_llm_provider
         ):
-            if await caller_may_use(model_name, allowlist):
+            if await caller_may_use(names, allowlist):
                 return deployment_credentials
         return None
 
