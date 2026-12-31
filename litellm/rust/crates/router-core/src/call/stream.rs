@@ -507,7 +507,7 @@ impl<H: RouterHost> Call<'_, H> {
             }
             _ => 0,
         };
-        let declined_ids: Vec<String> = match (&refusal, failure.status, refused_by) {
+        let mut declined_ids: Vec<String> = match (&refusal, failure.status, refused_by) {
             (None, Some(status), Some(id)) if !should_retry_status(status) => vec![id.to_owned()],
             _ => Vec::new(),
         };
@@ -594,6 +594,14 @@ impl<H: RouterHost> Call<'_, H> {
             {
                 benched_ids.push(id.clone());
             }
+            let refused = refuses(failure);
+            let declined = !refused && failure.status.is_some_and(|s| !should_retry_status(s));
+            if declined
+                && let Some(id) = failed_on
+                && !declined_ids.contains(id)
+            {
+                declined_ids.push(id.clone());
+            }
             inputs.skipped_ids = retry_skips(
                 &declined_ids,
                 &benched_ids,
@@ -601,7 +609,6 @@ impl<H: RouterHost> Call<'_, H> {
                 &inputs.failed_ids,
             );
             level.failures.record(&failed);
-            let refused = refuses(failure);
             if refused {
                 refusal = refusal.or_else(|| context_window_refusal(&failed));
                 untried = match failed_on {
@@ -610,8 +617,9 @@ impl<H: RouterHost> Call<'_, H> {
                 };
             }
             // `_stream_fallback_error_for_raised`: a status the pre-stream retry rule would not
-            // retry ends the retries with that failure.
-            let stop = !refused && failure.status.is_some_and(|s| !should_retry_status(s));
+            // retry ends the retries with that failure, except a 401 or 403, which the next step
+            // retries on another deployment as the call without streaming does.
+            let stop = declined && !failure.status.is_some_and(|s| matches!(s, 401 | 403));
             newest = failed;
             if stop {
                 break;

@@ -4639,6 +4639,38 @@ async fn a_stream_refused_before_content_is_retried_on_another_deployment_of_its
     assert_eq!(served_by, vec!["a2".to_owned(); 16]);
 }
 
+#[rstest]
+#[case::permission_denied(failure(FailureKind::PermissionDenied, 403))]
+#[case::authentication(failure(FailureKind::Authentication, 401))]
+#[tokio::test]
+async fn a_stream_refused_on_two_deployments_is_answered_by_the_third_of_its_group(
+    #[case] refused: AttemptError,
+) {
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/a"}, "model_info": {"id": "a1"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/b"}, "model_info": {"id": "a2"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/c"}, "model_info": {"id": "a3"}},
+        ]
+    }))
+    .unwrap();
+    let host = Arc::new(ScriptedHost::failing("primary", vec![refused.clone()]));
+    let router = router(config, json!({"num_retries": 2}), host.clone());
+
+    let retried = router
+        .retry_stream(Op::from("aresponses"), request(), origin_on("a1"), refused)
+        .await
+        .unwrap();
+
+    let selected = host.selected();
+    let mut tried = selected.clone();
+    tried.sort();
+    assert_eq!(
+        (tried, Some(&retried.output.response)),
+        (vec!["a2".to_owned(), "a3".to_owned()], selected.last())
+    );
+}
+
 /// Take over a stream of `primary`, then the stream of every answer `primary` gives in turn,
 /// each failing with a server error before content: the deployments that answered, and how the
 /// take-over `primary` did not answer went.
