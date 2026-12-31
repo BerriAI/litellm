@@ -6493,6 +6493,7 @@ async def test_chat_bridge_tool_result_text_block_without_text_reaches_the_model
         ({"type": "any", "disable_parallel_tool_use": True}, "gpt-5.4", "openai", False),
         ({"type": "auto", "disable_parallel_tool_use": True}, "openai/gpt-oss-120b", "groq", False),
         ({"type": "auto", "disable_parallel_tool_use": True}, "gpt-oss-120b", "cerebras", False),
+        ({"type": "auto", "disable_parallel_tool_use": True}, "meta-llama/Llama-3.3-70B-Instruct", "crusoe", False),
         ({"type": "auto", "disable_parallel_tool_use": False}, "gpt-5.4", "openai", None),
         ({"type": "auto"}, "gpt-5.4", "openai", None),
         ({"type": "auto", "disable_parallel_tool_use": True}, "command-a-03-2025", "cohere_chat", None),
@@ -6505,6 +6506,7 @@ async def test_chat_bridge_tool_result_text_block_without_text_reaches_the_model
         "openai-any-disabled",
         "groq-auto-disabled",
         "cerebras-auto-disabled",
+        "json-provider-auto-disabled",
         "openai-auto-enabled",
         "openai-auto-omitted",
         "cohere-declares-no-parallel-tool-calls-dropped",
@@ -6562,9 +6564,16 @@ def test_disable_parallel_tool_use_without_drop_params_is_a_400_on_a_target_that
     assert "disable_parallel_tool_use" in raised.value.message
 
 
-def test_disable_parallel_tool_use_without_drop_params_still_turns_parallel_calls_off_where_the_target_can() -> None:
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    [("openai/gpt-oss-120b", "groq"), ("meta-llama/Llama-3.3-70B-Instruct", "crusoe")],
+    ids=["groq", "json-provider"],
+)
+def test_disable_parallel_tool_use_without_drop_params_still_turns_parallel_calls_off_where_the_target_can(
+    model: str, custom_llm_provider: str
+) -> None:
     translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
-        _parallel_tool_use_disabled_request("openai/gpt-oss-120b"), custom_llm_provider="groq", drop_params=False
+        _parallel_tool_use_disabled_request(model), custom_llm_provider=custom_llm_provider, drop_params=False
     )
 
     assert translated.get("parallel_tool_calls") is False

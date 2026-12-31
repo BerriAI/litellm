@@ -1427,9 +1427,9 @@ class LiteLLMAnthropicMessagesAdapter:
 
     @staticmethod
     def _target_ignores_disabled_parallel_tool_calls(model: str, custom_llm_provider: str) -> bool:
-        from litellm.utils import ProviderConfigManager
+        from litellm.utils import ProviderConfigManager, declared_chat_params
 
-        if not LiteLLMAnthropicMessagesAdapter._target_declares("parallel_tool_calls", model, custom_llm_provider):
+        if "parallel_tool_calls" not in declared_chat_params(model, custom_llm_provider):
             return True
         try:
             chat_config: Final = ProviderConfigManager.get_provider_chat_config(

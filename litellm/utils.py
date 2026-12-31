@@ -6811,6 +6811,10 @@ def _supported_chat_params(
     return tuple(fallback_config.get_supported_openai_params(model=model) or ())
 
 
+def declared_chat_params(model: str, custom_llm_provider: str) -> tuple[str, ...]:
+    return _supported_chat_params(model, custom_llm_provider, None, None, None)
+
+
 def supported_chat_params(
     model: str,
     custom_llm_provider: str,
