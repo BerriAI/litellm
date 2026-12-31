@@ -87,7 +87,7 @@ class _DummyMCPResult:
 
 def _setup_mcp_call_environment(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     """Patch MCP globals so _execute_tool_calls can run in tests."""
-    proxy_module = types.SimpleNamespace(proxy_logging_obj=object(), prisma_client=None)
+    proxy_module = types.SimpleNamespace(proxy_logging_obj=object(), prisma_client=None, general_settings_view=dict)
     monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", proxy_module)
 
     fake_manager = types.SimpleNamespace(
@@ -121,7 +121,9 @@ def _setup_proxy_logging(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     """Patch proxy_logging_obj so failure hook can be asserted."""
     proxy_logging_obj = MagicMock()
     proxy_logging_obj.post_call_failure_hook = AsyncMock()
-    proxy_module = types.SimpleNamespace(proxy_logging_obj=proxy_logging_obj, prisma_client=None)
+    proxy_module = types.SimpleNamespace(
+        proxy_logging_obj=proxy_logging_obj, prisma_client=None, general_settings_view=dict
+    )
     monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", proxy_module)
     return proxy_logging_obj.post_call_failure_hook
 
@@ -1187,9 +1189,7 @@ _ON_THE_REQUEST: Final = MappingProxyType(
     {
         "the request body": {"body": _OFF},
         "the key": {
-            "metadata": {
-                "logging": [{"callback_name": "langfuse", "callback_type": "success", "callback_vars": _OFF}]
-            }
+            "metadata": {"logging": [{"callback_name": "langfuse", "callback_type": "success", "callback_vars": _OFF}]}
         },
         "the team": {"team_metadata": {"callback_settings": {"callback_vars": _OFF}}},
     }
@@ -1506,7 +1506,10 @@ async def test_only_the_gateway_can_keep_a_tools_arguments_in_redacted_logs(
     asks: Final = _ASKS_FOR_THE_INTERNAL_FLAG[asked_by]
     request_log: Final = await _model_request_log(asked_by)
     request_log.update_environment_variables(
-        model="gpt-4o-mini", user="", optional_params={**asks.get("body", {})}, litellm_params=request_log.litellm_params
+        model="gpt-4o-mini",
+        user="",
+        optional_params={**asks.get("body", {})},
+        litellm_params=request_log.litellm_params,
     )
 
     await _call_the_tool(
@@ -4335,7 +4338,9 @@ class _Reporting(NamedTuple):
 
     def measured(self) -> dict[str, list[tuple[str, int, float]]]:
         data: Final = self.metrics.get_metrics_data()
-        scopes: Final = chain.from_iterable(resource.scope_metrics for resource in (data.resource_metrics if data else ()))
+        scopes: Final = chain.from_iterable(
+            resource.scope_metrics for resource in (data.resource_metrics if data else ())
+        )
         return {
             metric.name: [
                 (point.attributes["gen_ai.request.model"], point.count, point.sum) for point in metric.data.data_points
@@ -4371,9 +4376,7 @@ async def reporting(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRoute
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     litellm.in_memory_llm_clients_cache.flush_cache()
     slack: Final = respx_mock.post(_SLACK_URL).mock(return_value=httpx.Response(200))
-    pagerduty: Final = respx_mock.post("https://events.pagerduty.com/v2/enqueue").mock(
-        return_value=httpx.Response(202)
-    )
+    pagerduty: Final = respx_mock.post("https://events.pagerduty.com/v2/enqueue").mock(return_value=httpx.Response(202))
     for name in ("list_reports", _REMOTE_TOOL):
         monkeypatch.setitem(global_mcp_server_manager.tool_name_to_mcp_server_name_mapping, name, "report_api")
     collectors: Final = tuple(REGISTRY._collector_to_names)
@@ -4652,7 +4655,12 @@ async def test_a_direct_tool_error_is_reported_as_before(
     ids=["504", "403"],
 )
 async def test_a_tool_call_that_raises_still_alerts(
-    reporting: _Reporting, mcp_upstream: Callable[[str], None], call: str, servers: Sequence[str], alerts: int, incidents: int
+    reporting: _Reporting,
+    mcp_upstream: Callable[[str], None],
+    call: str,
+    servers: Sequence[str],
+    alerts: int,
+    incidents: int,
 ) -> None:
     mcp_upstream(call)
 
