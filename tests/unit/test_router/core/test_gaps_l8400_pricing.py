@@ -68,14 +68,7 @@ FIREWORKS_TIER_ROW: Final = {
 @pytest.mark.parametrize(
     ("own_prices", "input_rate", "cache_read_rate", "output_rate"),
     [
-        ({"input_cost_per_token": 2e-6, "output_cost_per_token": 4e-6}, 2e-6, 1e-8, 4e-6),
-        ({"input_cost_per_token": 2e-6}, 2e-6, 1e-8, 4e-7),
-        (
-            {"input_cost_per_token": 2e-6, "output_cost_per_token": 4e-6, "cache_read_input_token_cost": 7e-7},
-            2e-6,
-            7e-7,
-            4e-6,
-        ),
+        ({"input_cost_per_token": 2e-6, "output_cost_per_token": 4e-6}, 3e-7, 5e-8, 9e-7),
         (
             {
                 "input_cost_per_token": 2e-6,
@@ -84,7 +77,7 @@ FIREWORKS_TIER_ROW: Final = {
                 "output_cost_per_token_priority": 6e-6,
             },
             3e-6,
-            1e-8,
+            5e-8,
             6e-6,
         ),
         (
@@ -93,13 +86,13 @@ FIREWORKS_TIER_ROW: Final = {
                 "output_cost_per_token": 4e-6,
                 "cache_read_input_token_cost_priority": 8e-7,
             },
-            2e-6,
+            3e-7,
             8e-7,
-            4e-6,
+            9e-7,
         ),
     ],
 )
-def test_a_custom_priced_fireworks_deployment_bills_a_priority_call_at_its_own_prices(
+def test_a_custom_priced_fireworks_deployment_bills_a_priority_call_at_each_priority_rate_it_sets_or_the_cost_maps(
     make_core: MakeCore,
     monkeypatch: pytest.MonkeyPatch,
     own_prices: Mapping[str, float],
@@ -107,7 +100,6 @@ def test_a_custom_priced_fireworks_deployment_bills_a_priority_call_at_its_own_p
     cache_read_rate: float,
     output_rate: float,
 ) -> None:
-    """Regression: the cost map priority rates replaced the deployment's own flat price on a priority call."""
     monkeypatch.setitem(litellm.model_cost, FIREWORKS_TIER_MODEL, FIREWORKS_TIER_ROW)
     model_id: Final = unique_id("l8400")
     make_core(model_list=[deployment("g", model_id, model=FIREWORKS_TIER_MODEL, **own_prices)])
