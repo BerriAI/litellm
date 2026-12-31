@@ -4,7 +4,7 @@ import html
 import json
 import re
 from bisect import bisect_right
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from functools import reduce
 from itertools import chain, groupby
@@ -169,65 +169,23 @@ def _with_one_answer_undone(so_far: RestoredText, lookup: _Lookup) -> RestoredTe
     return RestoredText(_substitute(text[:cut], lookup) + ending, len(ending))
 
 
-class TextEdit(NamedTuple):
-    start: int
-    end: int
-    new_start: int
-    new_end: int
-
-
-def shifted_text_offset(index: int, edits: Sequence[TextEdit], *, right: bool) -> int:
-    at: Final = bisect_right(edits, index, key=lambda edit: edit.start)
-    if not at:
-        return index
-    edit: Final = edits[at - 1]
-    if index >= edit.end:
-        return index + edit.new_end - edit.end
-    return edit.new_end if right and index > edit.start else edit.new_start
-
-
 class _StreamingLookup:
-    def __init__(self, lookup: _Lookup, *, track_offsets: bool) -> None:
+    def __init__(self, lookup: _Lookup) -> None:
         self.lookup: Final = lookup
         self.pending: str = ""
-        self.consumed = 0
-        self.edits: Final = list[TextEdit]() if track_offsets else None
 
     def take(self, fragment: str, *, final: bool) -> str:
         raw: Final = self.pending + fragment
         cut: Final = len(raw) if final else _unsettled_start(raw, len(raw), self.lookup)
         self.pending = raw[cut:]
-        edits: Final = self.edits
-        if edits is None:
-            return _substitute(raw[:cut], self.lookup)
-
-        def replace(match: re.Match[str]) -> str:
-            value: Final = self.lookup.values[match.group()]
-            start: Final = self.consumed + match.start()
-            shift: Final = edits[-1].new_end - edits[-1].end if edits else 0
-            if value != match.group():
-                edits.append(TextEdit(start, self.consumed + match.end(), start + shift, start + shift + len(value)))
-            return value
-
-        visible: Final = self.lookup.pattern.sub(replace, raw[:cut])
-        self.consumed += cut
-        return visible
+        return _substitute(raw[:cut], self.lookup)
 
 
 class StreamingTokenText:
     """A stream field keeps each guardrail's original ambiguous suffix until the next fragment settles it."""
 
-    def __init__(self, token_map: TokenMap, *, as_json: bool = False, track_offsets: bool = False) -> None:
-        lookups: Final = token_map.in_json if as_json else token_map.in_text
-        self._lookups: Final = tuple(_StreamingLookup(lookup, track_offsets=track_offsets) for lookup in lookups)
-
-    def position(self, index: int, *, right: bool) -> int | None:
-        def project(offset: int | None, lookup: _StreamingLookup) -> int | None:
-            if offset is None or lookup.edits is None or offset > lookup.consumed:
-                return None
-            return shifted_text_offset(offset, lookup.edits, right=right)
-
-        return reduce(project, self._lookups, index)
+    def __init__(self, token_map: TokenMap, *, as_json: bool = False) -> None:
+        self._lookups: Final = tuple(map(_StreamingLookup, token_map.in_json if as_json else token_map.in_text))
 
     @property
     def has_pending(self) -> bool:

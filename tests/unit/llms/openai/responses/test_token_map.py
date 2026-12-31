@@ -208,7 +208,8 @@ async def test_citations_still_select_the_same_words_in_the_reply_and_event_stre
 
 
 @pytest.mark.asyncio
-async def test_annotation_after_a_split_alias_is_released_without_waiting_for_the_next_chunk() -> None:
+@pytest.mark.parametrize("early", [True, False])
+async def test_annotation_is_released_as_soon_as_its_split_alias_settles(early: bool) -> None:
     key: Final = {"item_id": "item_0", "output_index": 0, "content_index": 0}
     citation: Final = {"type": "file_citation", "index": len(_TOKEN), "file_id": "test"}
     added: Final = {
@@ -219,15 +220,17 @@ async def test_annotation_after_a_split_alias_is_released_without_waiting_for_th
     }
 
     async def source() -> AsyncIterator[object]:
+        if early:
+            yield added
         yield _delta("output_text", _TOKEN[:2], 0)
         yield _delta("output_text", _TOKEN[2:], 0)
-        yield added
+        if not early:
+            yield added
         pytest.fail("The stream waited after a settled citation")
 
     served: Final = _RESTORER.stream(source())
-    _ = await anext(served)
-    _ = await anext(served)
-    assert await anext(served) == {**added, "annotation": {**citation, "index": len(_VALUE)}}
+    first, _, third = await anext(served), await anext(served), await anext(served)
+    assert (first if early else third) == {**added, "annotation": {**citation, "index": len(_VALUE)}}
     await served.aclose()
 
 

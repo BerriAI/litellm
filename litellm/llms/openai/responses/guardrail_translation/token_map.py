@@ -24,6 +24,7 @@ from litellm.litellm_core_utils.internal_call_metadata import is_background_resp
 from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field, stream_item_items
 from litellm.llms.openai.responses.guardrail_translation.citation_offsets import (
     Position,
+    StreamPositions,
     completed_positions,
     positions_at_end,
 )
@@ -127,12 +128,12 @@ class _Event:
     def delta(self, text: str) -> None:
         self.value = _with_field(self.value, "delta", text)
 
-    def resolve_annotation(self, position: Position) -> None:
+    def resolve_annotation(self, position: Position, *, final: bool) -> None:
         annotation: Final = stream_item_field(self.value, "annotation")
         mapped: Final = _restored_annotation(annotation, position)
         if mapped is not None:
             self.value = _with_field(self.value, "annotation", mapped)
-        self.ready = True
+        self.ready = final or mapped is not None
 
 
 class _DeltaStream:
@@ -141,7 +142,8 @@ class _DeltaStream:
     def __init__(
         self, token_map: TokenMap, document: Callable[[str], str] | None, *, structured_text: bool, output_text: bool
     ) -> None:
-        self.cursor: Final = StreamingTokenText(token_map, as_json=structured_text, track_offsets=output_text)
+        self.cursor: Final = StreamingTokenText(token_map, as_json=structured_text)
+        self.offsets: Final = StreamPositions(token_map, structured=structured_text) if output_text else None
         self.buffer_document = document is not None and not structured_text
         self.released = 0
         self.document: Final = document
@@ -155,6 +157,8 @@ class _DeltaStream:
             _ = self.parts.write(text)
             self.buffer_document = self.buffer_document or "\\" in text
         settled: Final = "" if self.buffer_document else self.cursor.append(text)
+        if self.offsets is not None and not self.buffer_document:
+            self.offsets.append(text, settled, pending=self.cursor.has_pending)
         self.released += len(settled)
         event: Final = _Event(
             _with_field(value, "delta", settled), ready=not self.buffer_document and not self.cursor.has_pending
@@ -171,6 +175,8 @@ class _DeltaStream:
             if self.buffer_document and self.document is not None
             else self.cursor.finish()
         )
+        if self.offsets is not None and not self.buffer_document:
+            self.offsets.append("", suffix, pending=False)
         self.last.delta(f"{previous}{suffix}")
         self.last.ready = True
         self.last = None
@@ -292,7 +298,7 @@ class _OrderedEvents:
         self.restorer: Final = restorer
         self.pending: Final = deque[_Event]()
         self.channels: Final = dict[_ChannelKey, _DeltaStream]()
-        self.annotations: Final = dict[_ChannelKey, list[_Event]]()
+        self.annotations: Final = dict[_ChannelKey, deque[_Event]]()
         self.finished_text: Final = dict[_ChannelKey, Position]()
 
     def _annotation(self, event: object) -> _Event:
@@ -300,7 +306,9 @@ class _OrderedEvents:
         channel: Final = self.channels.get(key)
         known: Final = self.finished_text.get(key)
         position: Final = known or (
-            channel.cursor.position if channel is not None and not channel.buffer_document else None
+            channel.offsets.position
+            if channel is not None and channel.offsets is not None and not channel.buffer_document
+            else None
         )
         annotation: Final = stream_item_field(event, "annotation")
         if stream_item_field(annotation, "type") not in ("url_citation", "container_file_citation", "file_citation"):
@@ -309,13 +317,23 @@ class _OrderedEvents:
         if mapped is not None:
             return _Event(_with_field(event, "annotation", mapped))
         holder: Final = _Event(event, ready=False)
-        self.annotations.setdefault(key, []).append(holder)
+        self.annotations.setdefault(key, deque()).append(holder)
         return holder
 
     def _finish_annotations(self, key: _ChannelKey, position: Position) -> None:
         self.finished_text[key] = position
-        for holder in self.annotations.pop(key, []):
-            holder.resolve_annotation(position)
+        self._advance_annotations(key, position, final=True)
+
+    def _advance_annotations(self, key: _ChannelKey, position: Position, *, final: bool) -> None:
+        waiting: Final = self.annotations.get(key)
+        if waiting is None:
+            return
+        while waiting:
+            waiting[0].resolve_annotation(position, final=final)
+            if not waiting[0].ready:
+                return
+            _ = waiting.popleft()
+        del self.annotations[key]
 
     def _resolve_snapshots(self, event: object, event_type: object) -> None:
         def resolve(key: _ChannelKey) -> None:
@@ -342,9 +360,10 @@ class _OrderedEvents:
         if (
             ended is not None
             and not ended.buffer_document
-            and ended.cursor.position(len(raw), right=True) == len(visible)
+            and ended.offsets is not None
+            and ended.offsets.position(len(raw), right=True) == len(visible)
         ):
-            self._finish_annotations(key, ended.cursor.position)
+            self._finish_annotations(key, ended.offsets.position)
         else:
             self._finish_annotations(
                 key, positions_at_end(raw, visible, self.restorer.token_map, structured=self.restorer.json_output)
@@ -360,8 +379,8 @@ class _OrderedEvents:
             raw: Final = channel.parts.getvalue()
             position: Final = positions_at_end(raw, channel.document(raw), self.restorer.token_map, structured=True)
             self._finish_annotations(key, position)
-        else:
-            self._finish_annotations(key, channel.cursor.position)
+        elif channel.offsets is not None:
+            self._finish_annotations(key, channel.offsets.position)
 
     def _release(self) -> Iterator[object]:
         while self.pending and self.pending[0].ready:
@@ -392,21 +411,28 @@ class _OrderedEvents:
         for key in tuple(filter(ends, self.finished_text)):
             del self.finished_text[key]
 
+    def _append_delta(self, event: object, kind: str, delta: str) -> _Event:
+        key: Final = _channel(event, kind)
+        if key not in self.channels:
+            self.channels[key] = _DeltaStream(
+                self.restorer.token_map,
+                self.restorer.document(kind),
+                structured_text=kind == "response.output_text" and self.restorer.json_output,
+                output_text=kind == "response.output_text",
+            )
+        channel: Final = self.channels[key]
+        holder: Final = channel.append(event, delta)
+        if key in self.annotations and channel.offsets is not None and not channel.buffer_document:
+            self._advance_annotations(key, channel.offsets.position, final=False)
+        return holder
+
     def _stage(self, event: object, event_type: object) -> _Event:
         if event_type == "response.output_text.annotation.added":
             return self._annotation(event)
         kind, _, phase = event_type.rpartition(".") if isinstance(event_type, str) else ("", "", "")
         field: Final = _DELTA_FIELDS.get(kind)
         if field is not None and phase == "delta" and isinstance(delta := stream_item_field(event, "delta"), str):
-            key: Final = _channel(event, kind)
-            if key not in self.channels:
-                self.channels[key] = _DeltaStream(
-                    self.restorer.token_map,
-                    self.restorer.document(kind),
-                    structured_text=kind == "response.output_text" and self.restorer.json_output,
-                    output_text=kind == "response.output_text",
-                )
-            return self.channels[key].append(event, delta)
+            return self._append_delta(event, kind, delta)
         if field is not None and phase == "done":
             ended: Final = self.channels.pop(_channel(event, kind), None)
             if ended is not None:
