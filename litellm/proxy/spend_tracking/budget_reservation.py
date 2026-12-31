@@ -36,7 +36,7 @@ from litellm.litellm_core_utils.duration_parser import (
 )
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
 from litellm.litellm_core_utils.litellm_logging import resolve_vertex_location_for_cost
-from litellm.litellm_core_utils.token_counter import max_input_tokens, shared_pdf_reads
+from litellm.litellm_core_utils.token_counter import shared_pdf_reads
 from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
@@ -67,7 +67,7 @@ from litellm.proxy.spend_tracking.input_tokens import (
     count_input_token_bounds,
     count_input_tokens,
     count_input_tokens_for_model,
-    count_prompts_as_text,
+    count_settled_input_tokens,
     count_unread_input_tokens,
     deployment_count_names,
     gemini_body_has_inline_audio,
@@ -467,6 +467,7 @@ async def _estimate_hold(
                 input_token_counts=(
                     await _past_pdf_work_limit_floor_counts(
                         request_body=request_body,
+                        route=route,
                         llm_router=llm_router,
                         team_id=team_id,
                         input_token_counts=input_token_counts,
@@ -1854,7 +1855,7 @@ class _RequestInputTokens:
     by_model: Mapping[str, int | None]
     by_name: Mapping[str, int] = field(default_factory=lambda: _NO_NAMED_TOKENS)
     unread: Mapping[str, int | None] = field(default_factory=lambda: _NO_NAMED_TOKENS)
-    bounds: Mapping[str, int] = field(default_factory=lambda: _NO_NAMED_TOKENS)
+    bounds: Mapping[str, int] | None = None
 
 
 async def _count_request_input_tokens(
@@ -1879,11 +1880,7 @@ async def _count_request_input_tokens(
         models=tuple(dict.fromkeys(chain.from_iterable(counted_models.values()))),
         served_models=_served_models(request_body, models, llm_router, team_id),
     )
-    chat_pdf_files: Final = (
-        inline_pdf_file_count(request_body.get("messages"))
-        if CallTypes.acompletion in (get_call_types_for_route(route) or ())
-        else 0
-    )
+    chat_pdf_files: Final = _chat_pdf_file_count(request_body, route)
     by_name: Final = MappingProxyType(
         {name: tokens + openai_chat_pdf_file_tokens(name, chat_pdf_files) for name, tokens in counts.items()}
     )
@@ -1893,6 +1890,12 @@ async def _count_request_input_tokens(
         ),
         by_name=by_name,
     )
+
+
+def _chat_pdf_file_count(request_body: Mapping[str, object], route: str) -> int:
+    if CallTypes.acompletion not in (get_call_types_for_route(route) or ()):
+        return 0
+    return inline_pdf_file_count(request_body.get("messages"))
 
 
 async def hold_request_input_tokens(
@@ -1971,7 +1974,7 @@ def _deployment_input_tokens(
         _held_count(
             named.by_name.get(counted_name),
             named.unread.get(counted_name, 0),
-            0 if held_name is None or not named.bounds else named.bounds.get(held_name),
+            0 if held_name is None or named.bounds is None else named.bounds.get(held_name),
         )
         for counted_name, held_name in (
             deployment_count_names(model, deployment.deployment) for deployment in serving if deployment.deployment
@@ -2041,13 +2044,13 @@ async def _uncounted_past_pdf_work_limit(
 
 async def _past_pdf_work_limit_floor_counts(
     request_body: Mapping[str, object],
+    route: str,
     llm_router: Router | None,
     team_id: str | None,
     input_token_counts: Mapping[str, int | None],
 ) -> Mapping[str, int | None]:
-    """The input a cancelled call settles at for each model the PDF work limit left uncounted: its prompt counted as
-    text, as a Responses count read a PDF before the limit, within each deployment's input window, since a provider
-    refuses a longer prompt before it bills it."""
+    """The input a cancelled call settles at for each model the PDF work limit left uncounted, its PDFs past the limit
+    priced like PDFs the counter cannot read, as the base priced them, never the window its hold reserved."""
     names: Final = MappingProxyType(
         {
             model: models_counted_for(model, llm_router, team_id)
@@ -2055,25 +2058,18 @@ async def _past_pdf_work_limit_floor_counts(
             if tokens is None
         }
     )
-    as_text: Final = await count_prompts_as_text(
-        request_body, tuple(dict.fromkeys(chain.from_iterable(names.values())))
+    settled: Final = await count_settled_input_tokens(
+        request_body=request_body,
+        models=tuple(dict.fromkeys(chain.from_iterable(names.values()))),
+        served_models=_served_models(request_body, tuple(names), llm_router, team_id),
     )
+    chat_pdf_files: Final = _chat_pdf_file_count(request_body, route)
     return MappingProxyType(
         {
-            model: tokens if tokens is not None else _largest_within_window(as_text, names[model])
+            model: tokens if tokens is not None else _largest_count(settled, names[model], chat_pdf_files)
             for model, tokens in input_token_counts.items()
         }
     )
-
-
-def _largest_within_window(as_text: Mapping[str, int], names: Sequence[str]) -> int | None:
-    return max(
-        (_within_window(as_text[name], max_input_tokens(name)) for name in names if name in as_text), default=None
-    )
-
-
-def _within_window(tokens: int, window: int | None) -> int:
-    return tokens if window is None else min(tokens, window)
 
 
 def _bound_or_largest_input_window(bound: int | None) -> int | None:

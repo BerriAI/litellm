@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 import asyncio
-import random
 import base64
 import io
 import json
 import math
 import os
+import random
 import wave
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from datetime import time as dt_time
 from types import SimpleNamespace
@@ -2658,7 +2658,8 @@ _LONG_SCHEMA: Final = {"type": "object", "description": _LONG_PROMPT}
         ),
         (
             "/v1/responses",
-            _RESPONSES_QUESTION | {"text": {"format": {"type": "json_schema", "name": "answer", "schema": _LONG_SCHEMA}}},
+            _RESPONSES_QUESTION
+            | {"text": {"format": {"type": "json_schema", "name": "answer", "schema": _LONG_SCHEMA}}},
         ),
     ],
     ids=[
@@ -3069,21 +3070,77 @@ async def test_a_group_whose_deployments_count_a_pdf_differently_holds_the_deare
     )
 
 
+def _past_work_limit_pdf() -> str:
+    from tests.unit.proxy.spend_tracking.test_input_tokens import _FIRST_OBJECT_AFTER_ONE_PAGE, _font_mapping_a_to
+
+    padding_bytes: Final = random.Random(0).randbytes(300_000)
+    padding: Final = f"<< /Length {len(padding_bytes)} >>\nstream\n".encode() + padding_bytes + b"\nendstream"
+    return pdf_base64(
+        ("A" * (BUDGET_HOLD_MAX_PDF_WORK // 500),),
+        xobjects=(*_font_mapping_a_to("A " * 2_000, _FIRST_OBJECT_AFTER_ONE_PAGE + 1), padding),
+        page_resources=f"<< /Font << /F1 {_FIRST_OBJECT_AFTER_ONE_PAGE} 0 R >> >>",
+    )
+
+
+_UNREADABLE_PDF: Final = base64.b64encode(b"%PDF-1.7 truncated").decode()
+
+
+def _chat_pdf_body(group: str, pdf: str) -> dict[str, object]:
+    part: Final = {"type": "file", "file": {"filename": "r.pdf", "file_data": f"{PDF_DATA_URL_PREFIX}{pdf}"}}
+    return {"model": group, "messages": [{"role": "user", "content": [part]}], "max_tokens": 16}
+
+
+def _messages_pdf_body(group: str, pdf: str) -> dict[str, object]:
+    part: Final = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": pdf}}
+    return {"model": group, "messages": [{"role": "user", "content": [part]}], "max_tokens": 16}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_closed", [True, False])
+@pytest.mark.parametrize(
+    ("route", "backend_model", "body"),
+    [
+        ("/v1/chat/completions", "gemini/gemini-3.8-flash", _chat_pdf_body),
+        ("/v1/chat/completions", "openai/gpt-4o-mini", _chat_pdf_body),
+        ("/v1/messages", "anthropic/claude-haiku-5-5", _messages_pdf_body),
+    ],
+    ids=["chat-gemini", "chat-openai", "messages-anthropic"],
+)
+async def test_a_cancelled_chat_call_past_the_pdf_work_limit_settles_like_a_pdf_the_counter_cannot_read(
+    spend_counter_store: SpendCounterStore,
+    fail_closed: bool,
+    route: str,
+    backend_model: str,
+    body: Callable[[str, str], dict[str, object]],
+) -> None:
+    router: Final = _single_deployment_router("pdf-group", backend_model)
+    reservations: Final = {
+        shape: await _reserve_long_prompt(
+            router,
+            "pdf-group",
+            max_budget=1000.0,
+            fail_closed=fail_closed,
+            request_body=body("pdf-group", pdf),
+            route=route,
+        )
+        for shape, pdf in (("past-limit", _past_work_limit_pdf()), ("unreadable", _UNREADABLE_PDF))
+    }
+    await asyncio.gather(
+        *(reconcile_budget_reservation(held, actual_cost=0.0) for held in reservations.values() if held is not None)
+    )
+
+    assert reservations["past-limit"] is not None and reservations["unreadable"] is not None
+    assert reservations["past-limit"]["input_cost"] == pytest.approx(reservations["unreadable"]["input_cost"])
+    assert 0 < reservations["past-limit"]["input_cost"] < reservations["past-limit"]["reserved_cost"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fail_closed", [True, False])
 async def test_a_cancelled_call_past_the_pdf_work_limit_settles_like_its_pdf_sent_as_text(
     spend_counter_store: SpendCounterStore, fail_closed: bool
 ) -> None:
-    from tests.unit.proxy.spend_tracking.test_input_tokens import _FIRST_OBJECT_AFTER_ONE_PAGE, _font_mapping_a_to
-
     router: Final = _single_deployment_router("on-gemini", "gemini/gemini-3.8-flash")
-    padding_bytes: Final = random.Random(0).randbytes(300_000)
-    padding: Final = f"<< /Length {len(padding_bytes)} >>\nstream\n".encode() + padding_bytes + b"\nendstream"
-    pdf: Final = pdf_base64(
-        ("A" * (BUDGET_HOLD_MAX_PDF_WORK // 500),),
-        xobjects=(*_font_mapping_a_to("A " * 2_000, _FIRST_OBJECT_AFTER_ONE_PAGE + 1), padding),
-        page_resources=f"<< /Font << /F1 {_FIRST_OBJECT_AFTER_ONE_PAGE} 0 R >> >>",
-    )
+    pdf: Final = _past_work_limit_pdf()
     parts: Final = {
         "pdf": {"type": "input_file", "filename": "r.pdf", "file_data": f"{PDF_DATA_URL_PREFIX}{pdf}"},
         "text": {"type": "input_text", "text": f"{PDF_DATA_URL_PREFIX}{pdf}"},
@@ -3094,7 +3151,11 @@ async def test_a_cancelled_call_past_the_pdf_work_limit_settles_like_its_pdf_sen
             "on-gemini",
             max_budget=1000.0,
             fail_closed=fail_closed,
-            request_body={"model": "on-gemini", "input": [{"role": "user", "content": [part]}], "max_output_tokens": 16},
+            request_body={
+                "model": "on-gemini",
+                "input": [{"role": "user", "content": [part]}],
+                "max_output_tokens": 16,
+            },
             route="/v1/responses",
         )
         for shape, part in parts.items()
@@ -3121,15 +3182,7 @@ async def test_a_group_holds_at_least_its_uncounted_deployments_hold_when_anothe
             _priced_deployment("on-gemini", gemini, {}),
         ]
     )
-    from tests.unit.proxy.spend_tracking.test_input_tokens import _FIRST_OBJECT_AFTER_ONE_PAGE, _font_mapping_a_to
-
-    padding_bytes: Final = random.Random(0).randbytes(300_000)
-    padding: Final = f"<< /Length {len(padding_bytes)} >>\nstream\n".encode() + padding_bytes + b"\nendstream"
-    pdf: Final = pdf_base64(
-        ("A" * (BUDGET_HOLD_MAX_PDF_WORK // 500),),
-        xobjects=(*_font_mapping_a_to("A " * 2_000, _FIRST_OBJECT_AFTER_ONE_PAGE + 1), padding),
-        page_resources=f"<< /Font << /F1 {_FIRST_OBJECT_AFTER_ONE_PAGE} 0 R >> >>",
-    )
+    pdf: Final = _past_work_limit_pdf()
     pdf_part: Final = {"type": "input_file", "filename": "r.pdf", "file_data": f"{PDF_DATA_URL_PREFIX}{pdf}"}
     reservations: Final = {
         group: await _reserve_long_prompt(
@@ -3206,7 +3259,9 @@ async def test_a_strict_hold_on_a_group_whose_deployments_count_a_pdf_differentl
 ) -> None:
     router: Final = Router(
         model_list=[
-            _priced_deployment("mixed", _GPT_4O_MINI, {"input_cost_per_token": 1.5e-07, "output_cost_per_token": 6e-07}),
+            _priced_deployment(
+                "mixed", _GPT_4O_MINI, {"input_cost_per_token": 1.5e-07, "output_cost_per_token": 6e-07}
+            ),
             _priced_deployment("mixed", _vertex_claude("global"), _claude_prices(1e-07)),
         ]
     )
@@ -3219,7 +3274,11 @@ async def test_a_strict_hold_on_a_group_whose_deployments_count_a_pdf_differentl
             "mixed",
             max_budget=1000.0,
             fail_closed=True,
-            request_body={"model": "mixed", "input": [{"role": "user", "content": [pdf_part]}], "max_output_tokens": 16},
+            request_body={
+                "model": "mixed",
+                "input": [{"role": "user", "content": [pdf_part]}],
+                "max_output_tokens": 16,
+            },
             route="/v1/responses",
         )
     assert held is not None

@@ -100,9 +100,12 @@ class _Counting:
     custom_tokenizer: SelectTokenizerResponse | None = None
     use_default_image_token_count: bool = False
     max_pdf_work: int = BUDGET_HOLD_MAX_PDF_WORK
+    past_pdf_work_limit_unread: bool = False
 
 
 _ESTIMATE: Final = _Counting()
+
+_SETTLED: Final = _Counting(past_pdf_work_limit_unread=True)
 
 _UTF8_BYTE_BOUND: Final = _Counting(
     custom_tokenizer={"type": "openai_tokenizer", "tokenizer": UTF8_BYTE_ENCODING},
@@ -306,18 +309,21 @@ def _count_input_token_bounds(
     return MappingProxyType({model: tokens + unread_tokens for model, tokens in bounds.items()})
 
 
-async def count_prompts_as_text(request_body: Mapping[str, object], models: Sequence[str]) -> Mapping[str, int]:
-    """Each model's count of the request's prompt fields as plain text, a PDF as its base64 text the way a Responses
-    count read every PDF before it read their pages, with no PDF opened."""
-    count: Final = partial(_count_prompts_as_text, request_body=request_body, models=models)
+async def count_settled_input_tokens(
+    request_body: Mapping[str, object], models: Sequence[str], served_models: Sequence[str] = ()
+) -> Mapping[str, int]:
+    """Input tokens per model as a cancelled call settles them, a PDF past its work limit priced like a PDF the counter
+    cannot read, as the base priced one, where the hold's count has none."""
+    count: Final = partial(
+        _count_input_tokens_for_models,
+        request_body=request_body,
+        models=models,
+        served_models=served_models,
+        counting=_SETTLED,
+    )
     if _counts_on_event_loop(request_body):
         return count()
     return await asyncio.to_thread(count)
-
-
-def _count_prompts_as_text(request_body: Mapping[str, object], models: Sequence[str]) -> Mapping[str, int]:
-    prompt: Final = tuple(request_body[field] for field in chain.from_iterable(_PROMPT_FIELDS) if field in request_body)
-    return MappingProxyType({model: _count_text_tokens(model=model, text=prompt) for model in models})
 
 
 async def count_unread_input_tokens(
@@ -569,7 +575,7 @@ def _input_tokens_for_model(
     counting: _Counting,
 ) -> int | None:
     tokenizer: Final = counting.custom_tokenizer
-    with pdf_count_budget(counting.max_pdf_work):
+    with pdf_count_budget(counting.max_pdf_work, past_limit_unread=counting.past_pdf_work_limit_unread):
         if "messages" in request_body:
             messages: Final = _as_object(request_body.get("messages"))
             try:

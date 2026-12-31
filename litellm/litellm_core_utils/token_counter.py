@@ -2302,6 +2302,7 @@ class _PdfWidthScan:
 
 
 _pdf_reading: Final[ContextVar[_PdfReading | None]] = ContextVar("pdf_reading", default=None)
+_pdf_past_limit_unread: Final[ContextVar[bool]] = ContextVar("pdf_past_limit_unread", default=False)
 _pdf_reads: Final[ContextVar[Callable[[str, _PdfReading | None], _PdfRead] | None]] = ContextVar(
     "pdf_reads", default=None
 )
@@ -2349,15 +2350,18 @@ _PDF_MAX_CID_WIDTH_RANGE: Final = 65_536
 
 
 @contextmanager
-def pdf_count_budget(max_work: int) -> Generator[None]:
+def pdf_count_budget(max_work: int, *, past_limit_unread: bool = False) -> Generator[None]:
     """Counts inline PDFs only while reading their text takes at most `max_work` units, one per content, CMap or object
     stream byte pypdf parses plus more per content token, page, font and form, warning pypdf logs and entry it copies
     into a page, and two per read of the file and five per object stream token past a share of those every count gets
-    free."""
+    free. A PDF past that limit has no count, or with `past_limit_unread` is priced like a PDF the counter cannot
+    read."""
     token: Final = _pdf_reading.set(_PdfReading(max_work, _PDF_FREE_PARSE_WORK))
+    unread_token: Final = _pdf_past_limit_unread.set(past_limit_unread)
     try:
         yield
     finally:
+        _pdf_past_limit_unread.reset(unread_token)
         _pdf_reading.reset(token)
 
 
@@ -2946,16 +2950,24 @@ def _pdf_or_none(operation: Callable[[], T_Retval]) -> T_Retval | None:
     past the work limit whenever the work it took ran past it, even where pypdf carried on past that."""
     try:
         result: Final = operation()
-    except PdfCountBudgetExceeded:
-        raise
+    except PdfCountBudgetExceeded as e:
+        return _past_pdf_work_limit(e)
     except Exception as e:
         if _pdf_work_left() < 0:
-            raise PdfCountBudgetExceeded from e
+            return _past_pdf_work_limit(e)
         verbose_logger.debug("Could not read the PDF document's pages (%s), so it is priced like one image", e)
         return None
     if _pdf_work_left() < 0:
-        raise PdfCountBudgetExceeded
+        return _past_pdf_work_limit(None)
     return result
+
+
+def _past_pdf_work_limit(cause: Exception | None) -> None:
+    if _pdf_past_limit_unread.get():
+        return
+    if isinstance(cause, PdfCountBudgetExceeded):
+        raise cause
+    raise PdfCountBudgetExceeded from cause
 
 
 class _PdfFileBytes(io.BytesIO):
@@ -3076,7 +3088,7 @@ def _pdf_pages_read(data_url: str) -> tuple[_PdfPageText, ...] | None:
     if read.reading is not None:
         _ = _pdf_reading.set(read.reading)
     if _pdf_work_left() < 0:
-        raise PdfCountBudgetExceeded
+        return _past_pdf_work_limit(None)
     return read.pages
 
 
