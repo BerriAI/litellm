@@ -61,6 +61,7 @@ ADDRESSED_COMPARISON_RESPONSE_ID_FIELD: Final = "_litellm_addressed_comparison_r
 STREAM_USAGE_INJECTED_FIELD: Final = "_litellm_stream_usage_injected"
 STREAM_USAGE_STRIPPED_FIELD: Final = "_litellm_strip_stream_usage"
 STREAM_USAGE_EXTRA_BODY_FIELD: Final = "_litellm_extra_body_stream_usage"
+STREAM_USAGE_FIELDS: Final = (STREAM_USAGE_STRIPPED_FIELD, STREAM_USAGE_INJECTED_FIELD, STREAM_USAGE_EXTRA_BODY_FIELD)
 PROMPT_MANAGEMENT_APPLIED_FIELD: Final = "_litellm_prompt_management_applied"
 
 

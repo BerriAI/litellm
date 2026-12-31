@@ -447,7 +447,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     sanitize_for_log,
 )
 from litellm.proxy.policy_engine.response_retrieval import attach_post_call_pipelines_to_retrieval
-from litellm.types.litellm_params import STREAM_USAGE_EXTRA_BODY_FIELD, STREAM_USAGE_INJECTED_FIELD
+from litellm.types.litellm_params import STREAM_USAGE_EXTRA_BODY_FIELD, STREAM_USAGE_FIELDS, STREAM_USAGE_INJECTED_FIELD
 from litellm.types.utils import (
     CallTypes,
     Choices,
@@ -1183,7 +1183,6 @@ def model_deployments_support_stream_options(
     return all(_litellm_model_supports_stream_options(m) for m in candidate_models)
 
 
-_STREAM_USAGE_FLAGS: Final = ("_litellm_strip_stream_usage", STREAM_USAGE_INJECTED_FIELD, STREAM_USAGE_EXTRA_BODY_FIELD)
 _STREAM_USAGE_TRACKED_ROUTES: Final = frozenset({"acompletion", "atext_completion"})
 
 
@@ -1193,7 +1192,7 @@ def sent_body_stream_usage_updates(
     route_type: str,
     supports_stream_options: Callable[[], bool],
 ) -> Mapping[str, object]:
-    scrub: Final = {flag: False for flag in _STREAM_USAGE_FLAGS if flag in data}
+    scrub: Final = {flag: False for flag in STREAM_USAGE_FIELDS if flag in data}
     if data.get("stream", False) is not True:
         return scrub
     always_include: Final = general_settings.get("always_include_stream_usage")

@@ -5483,7 +5483,7 @@ def completion(
         )
         chat_params: Final = extra_body_for_deployment_stream_usage(
             reasoning_checked_params,
-            bills_stream_usage=routing_kwargs.get(STREAM_USAGE_EXTRA_BODY_FIELD) is True,
+            bills_stream_usage=stream is True and routing_kwargs.get(STREAM_USAGE_EXTRA_BODY_FIELD) is True,
             model=model,
             custom_llm_provider=custom_llm_provider,
         )
