@@ -6827,6 +6827,28 @@ def spend_log_writer(request: pytest.FixtureRequest) -> Iterator[None]:
     forget()
 
 
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize("client_provider", [123, 1.5, True, 0, False, ["anthropic"], {"name": "anthropic"}])
+def test_get_logging_payload_attributes_a_client_provider_that_is_not_a_string_to_the_model_group(
+    client_provider: object,
+):
+    payload: Final = get_logging_payload(
+        kwargs={
+            "model": "openai-group",
+            "custom_llm_provider": client_provider,
+            "litellm_params": {
+                "metadata": {"user_api_key": "test-key", "model_group": "openai-group", "status": "failure"}
+            },
+        },
+        response_obj={},
+        start_time=_ATTRIBUTION_TIME,
+        end_time=_ATTRIBUTION_TIME,
+        llm_router=_openai_and_anthropic_router(),
+    )
+
+    assert payload["custom_llm_provider"] == "openai"
+
+
 _RERANK_CONTENT: Final = MappingProxyType(
     {"query": "private query", "documents": ["private document"], "instruction": "private instruction"}
 )
@@ -10349,7 +10371,6 @@ def _logged_field_payload(kwargs: Mapping[str, object], response_obj: object = N
     [
         ("kwargs", "agent_id", "agent_id"),
         ("metadata", "agent_id", "agent_id"),
-        ("kwargs", "custom_llm_provider", "custom_llm_provider"),
         ("litellm_params", "api_base", "api_base"),
         ("metadata", "billing_agent_id", "billing_agent_id"),
         ("metadata", "user_api_key_team_id", "team_id"),
@@ -10362,6 +10383,16 @@ def test_a_list_in_a_request_field_is_written_as_an_empty_optional_column(where:
     payload: Final = _logged_field_payload(_kwargs_carrying_field(where, field, _LIST_OF_DICTS))
 
     assert payload[column] is None
+
+
+@patch("litellm.proxy.proxy_server.master_key", None)
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize("client_provider", [123, _LIST_OF_DICTS])
+def test_a_client_provider_that_is_not_a_string_is_written_like_a_missing_one(client_provider: object) -> None:
+    sent: Final = _logged_field_payload(_kwargs_carrying_field("kwargs", "custom_llm_provider", client_provider))
+    missing: Final = _logged_field_payload(_kwargs_carrying_field("kwargs", "x", None))
+
+    assert sent["custom_llm_provider"] == missing["custom_llm_provider"] == ""
 
 
 @patch("litellm.proxy.proxy_server.master_key", None)
