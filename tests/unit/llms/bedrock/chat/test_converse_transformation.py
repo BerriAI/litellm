@@ -12403,8 +12403,13 @@ def _converse_thinking_with_modify_params(
         ),
         pytest.param(
             {"thinking": {"type": "enabled", "budget_tokens": 8000}, "max_tokens": 1024},
-            None,
-            id="max-tokens-at-min-budget-drops-thinking",
+            {"type": "enabled", "budget_tokens": 8000},
+            id="max-tokens-at-min-budget-keeps-the-client-thinking",
+        ),
+        pytest.param(
+            {"thinking": {"type": "enabled", "budget_tokens": 8000}, "max_tokens": 1000},
+            {"type": "enabled", "budget_tokens": 8000},
+            id="max-tokens-below-min-budget-keeps-the-client-thinking",
         ),
         pytest.param(
             {"thinking": {"type": "enabled", "budget_tokens": 1499}, "max_tokens": 1500},

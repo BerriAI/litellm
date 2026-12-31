@@ -1578,7 +1578,15 @@ def test_map_openai_params_upgrades_legacy_thinking_on_adaptive_only_claude(
     ("modify_params", "max_tokens", "expected_thinking"),
     [
         pytest.param(True, 1500, {"type": "enabled", "budget_tokens": 1499}, id="modify-params-lowers-the-budget"),
-        pytest.param(True, 1000, None, id="modify-params-drops-thinking-below-the-min-budget"),
+        pytest.param(
+            True, 1024, {"type": "enabled", "budget_tokens": 8000}, id="modify-params-keeps-thinking-at-the-min-budget"
+        ),
+        pytest.param(
+            True,
+            1000,
+            {"type": "enabled", "budget_tokens": 8000},
+            id="modify-params-keeps-thinking-below-the-min-budget",
+        ),
         pytest.param(False, 1500, {"type": "enabled", "budget_tokens": 8000}, id="without-modify-params-forwarded"),
     ],
 )

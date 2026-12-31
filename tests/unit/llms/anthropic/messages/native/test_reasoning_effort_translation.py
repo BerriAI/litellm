@@ -613,14 +613,8 @@ def _transform_with_modify_params(
         pytest.param(
             "claude-sonnet-4-5",
             {"max_tokens": 1024, "thinking": {"type": "enabled", "budget_tokens": 8000}},
-            {"max_tokens": 1024},
-            id="max-tokens-at-min-budget-drops-thinking",
-        ),
-        pytest.param(
-            "claude-sonnet-4-5",
-            {"max_tokens": 1000, "temperature": 0.5, "thinking": {"type": "enabled", "budget_tokens": 8000}},
-            {"max_tokens": 1000, "temperature": 0.5},
-            id="dropped-thinking-keeps-the-temperature",
+            {"max_tokens": 1024, "thinking": {"type": "enabled", "budget_tokens": 8000}},
+            id="max-tokens-at-min-budget-keeps-the-client-thinking",
         ),
         pytest.param(
             "claude-sonnet-4-5",
@@ -631,8 +625,14 @@ def _transform_with_modify_params(
                     "edits": [{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]
                 },
             },
-            {"max_tokens": 1000, "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}},
-            id="dropped-thinking-takes-its-clear-thinking-edit",
+            {
+                "max_tokens": 1000,
+                "thinking": {"type": "enabled", "budget_tokens": 8000},
+                "context_management": {
+                    "edits": [{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]
+                },
+            },
+            id="max-tokens-below-min-budget-keeps-the-client-thinking-and-its-edits",
         ),
         pytest.param(
             "claude-sonnet-4-5",
@@ -747,7 +747,8 @@ def test_modify_params_leaves_the_thinking_budget_of_a_provider_that_is_no_claud
     ("max_tokens", "expected_thinking"),
     [
         pytest.param(1500, {"type": "enabled", "budget_tokens": 1499}, id="lowered"),
-        pytest.param(1000, None, id="dropped"),
+        pytest.param(1024, {"type": "enabled", "budget_tokens": 8000}, id="kept-at-the-min-budget"),
+        pytest.param(1000, {"type": "enabled", "budget_tokens": 8000}, id="kept-below-the-min-budget"),
     ],
 )
 @pytest.mark.parametrize(

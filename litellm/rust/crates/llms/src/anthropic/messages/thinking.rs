@@ -811,19 +811,10 @@ fn fit_client_budget_to_max_tokens(
     };
     let max_tokens = *max_tokens;
     let Some(fitted) = fit_budget_to_max_tokens(budget, Some(&Recognized::Known(max_tokens)))?
+        .filter(|fitted| *fitted != Recognized::Known(budget))
     else {
-        tracing::warn!(
-            "Dropping `thinking` for model={} (modify_params=True): max_tokens={max_tokens} is too small to fit the minimum thinking budget of {ANTHROPIC_MIN_THINKING_BUDGET_TOKENS}.",
-            request.model
-        );
-        return Ok(MessagesRequest {
-            params: without_thinking(request.params, context),
-            ..request
-        });
-    };
-    if fitted == Recognized::Known(budget) {
         return Ok(request);
-    }
+    };
     tracing::warn!(
         "Lowering thinking.budget_tokens from {budget} to {} for model={} (modify_params=True): Anthropic requires budget_tokens below max_tokens={max_tokens}.",
         python_str(&fitted),
@@ -2312,29 +2303,23 @@ mod tests {
         json!({"max_tokens": 4096, "thinking": {"type": "enabled", "budget_tokens": 8000, "display": "updates", "block_binding": "strict"}}),
         json!({"max_tokens": 4096, "thinking": {"type": "enabled", "budget_tokens": 4095, "display": "updates", "block_binding": "strict"}})
     )]
-    #[case::max_tokens_at_min_budget_drops_thinking(
+    #[case::max_tokens_at_min_budget_keeps_the_client_thinking(
         haiku_4_5(),
         json!({"max_tokens": 1024, "thinking": {"type": "enabled", "budget_tokens": 8000}}),
-        json!({"max_tokens": 1024})
+        json!({"max_tokens": 1024, "thinking": {"type": "enabled", "budget_tokens": 8000}})
     )]
-    #[case::max_tokens_below_min_budget_drops_thinking(
-        haiku_4_5(),
-        json!({"max_tokens": 1000, "thinking": {"type": "enabled", "budget_tokens": 8000}}),
-        json!({"max_tokens": 1000})
-    )]
-    #[case::dropped_thinking_keeps_the_temperature(
-        haiku_4_5(),
-        json!({"max_tokens": 1000, "temperature": 0.5, "thinking": {"type": "enabled", "budget_tokens": 8000}}),
-        json!({"max_tokens": 1000, "temperature": 0.5})
-    )]
-    #[case::dropped_thinking_takes_its_clear_thinking_edit(
+    #[case::max_tokens_below_min_budget_keeps_the_client_thinking_and_its_edits(
         haiku_4_5(),
         json!({
             "max_tokens": 1000,
             "thinking": {"type": "enabled", "budget_tokens": 8000},
             "context_management": {"edits": [{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]}
         }),
-        json!({"max_tokens": 1000, "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}})
+        json!({
+            "max_tokens": 1000,
+            "thinking": {"type": "enabled", "budget_tokens": 8000},
+            "context_management": {"edits": [{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]}
+        })
     )]
     #[case::budget_below_max_tokens_is_kept(
         haiku_4_5(),

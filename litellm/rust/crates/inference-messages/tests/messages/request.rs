@@ -729,7 +729,18 @@ async fn additional_drop_params_thinking_leaves_the_edit_to_the_effort_translati
 #[rstest]
 #[case::anthropic_lowers_the_budget("anthropic", true, 1500, json!({"type": "enabled", "budget_tokens": 1499}))]
 #[case::azure_ai_lowers_the_budget("azure_ai", true, 1500, json!({"type": "enabled", "budget_tokens": 1499}))]
-#[case::anthropic_drops_thinking_below_the_min_budget("anthropic", true, 1000, Value::Null)]
+#[case::anthropic_keeps_thinking_at_the_min_budget(
+    "anthropic",
+    true,
+    1024,
+    json!({"type": "enabled", "budget_tokens": 8000})
+)]
+#[case::anthropic_keeps_thinking_below_the_min_budget(
+    "anthropic",
+    true,
+    1000,
+    json!({"type": "enabled", "budget_tokens": 8000})
+)]
 #[case::minimax_keeps_the_budget_above_max_tokens(
     "minimax",
     true,

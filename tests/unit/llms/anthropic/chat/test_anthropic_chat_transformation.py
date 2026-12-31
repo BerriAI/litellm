@@ -4037,9 +4037,9 @@ def test_modify_params_lowers_a_client_thinking_budget_at_or_above_max_tokens(
         ),
         pytest.param(
             {"thinking": {"type": "enabled", "budget_tokens": 8000}, "max_tokens": 1000},
+            {"type": "enabled", "budget_tokens": 8000},
             None,
-            None,
-            id="max-tokens-below-min-budget-drops-thinking",
+            id="max-tokens-below-min-budget-keeps-the-client-thinking",
         ),
         pytest.param(
             {
@@ -4049,9 +4049,9 @@ def test_modify_params_lowers_a_client_thinking_budget_at_or_above_max_tokens(
                     "edits": [{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]
                 },
             },
-            None,
-            [{"type": "clear_tool_uses_20250919"}],
-            id="dropped-thinking-takes-its-clear-thinking-edit",
+            {"type": "enabled", "budget_tokens": 8000},
+            [{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}],
+            id="max-tokens-at-min-budget-keeps-the-client-thinking-and-its-edits",
         ),
         pytest.param(
             {"thinking": {"type": "enabled", "budget_tokens": 1499}, "max_tokens": 1500},

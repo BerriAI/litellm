@@ -933,11 +933,6 @@ LOWER_CLIENT_THINKING_BUDGET_WARNING: Final = (
     "Anthropic requires budget_tokens below max_tokens=%s."
 )
 
-DROP_UNFITTING_CLIENT_THINKING_WARNING: Final = (
-    "Dropping `thinking` for model=%s (modify_params=True): max_tokens=%s is too small to fit "
-    "the minimum thinking budget of %s."
-)
-
 
 @dataclass(frozen=True, slots=True)
 class ClientThinkingKept:
@@ -962,18 +957,7 @@ class ClientThinkingLowered:
         )
 
 
-@dataclass(frozen=True, slots=True)
-class ClientThinkingDropped:
-    model: str
-    max_tokens: int
-
-    def warn(self) -> None:
-        litellm.verbose_logger.warning(
-            DROP_UNFITTING_CLIENT_THINKING_WARNING, self.model, self.max_tokens, ANTHROPIC_MIN_THINKING_BUDGET_TOKENS
-        )
-
-
-ClientThinkingFit: TypeAlias = ClientThinkingKept | ClientThinkingLowered | ClientThinkingDropped
+ClientThinkingFit: TypeAlias = ClientThinkingKept | ClientThinkingLowered
 
 
 def _token_count(value: object) -> int | None:
@@ -2360,9 +2344,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         if budget is None or limit is None:
             return ClientThinkingKept()
         fitted: Final = AnthropicConfig.cap_thinking_budget_to_max_tokens(requested, limit)
-        if fitted is None:
-            return ClientThinkingDropped(model=model, max_tokens=limit)
-        if fitted.get("budget_tokens") == budget:
+        if fitted is None or fitted.get("budget_tokens") == budget:
             return ClientThinkingKept()
         return ClientThinkingLowered(thinking=fitted, requested_budget=budget, model=model, max_tokens=limit)
 
@@ -2381,8 +2363,6 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         match fit:
             case ClientThinkingLowered(thinking=lowered):
                 optional_params["thinking"] = dict(lowered)  # rebind-ok: map_openai_params fills its params in place
-            case ClientThinkingDropped():
-                optional_params.pop("thinking", None)
             case ClientThinkingKept():
                 pass
 
