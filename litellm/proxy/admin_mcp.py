@@ -222,6 +222,32 @@ def _operations(routes: Mapping[tuple[str, str], APIRoute]) -> Mapping[str, "Ope
     return MappingProxyType({op.name: op for op in map(named, generated)})
 
 
+def select_hosted_tools(app: object, allowed: frozenset[str], *, writable: bool) -> Mapping[str, Operation]:
+    routes: Final = dict(_admin_routes(app))
+    operations: Final = _operations(routes)
+    # A name the hosted server lists means that tool, so a connector name only adds its route when no hosted tool has it
+    connector_named: Final = frozenset(
+        route for name, route in CONNECTOR_TOOL_ROUTES.items() if name in allowed and name not in operations
+    )
+    marked: Final = frozenset(
+        key for key, route in routes.items() if (route.openapi_extra or {}).get("x-litellm-admin-mcp") is True
+    )
+    default: Final = frozenset(CONNECTOR_TOOL_ROUTES.values()) | marked
+    return MappingProxyType(
+        {
+            op.operation_id: op
+            for op in operations.values()
+            if (
+                "*" in allowed
+                or op.name in allowed
+                or (op.method, op.path) in connector_named
+                or (not allowed and (op.method, op.path) in default)
+            )
+            and (op.read_only or writable)
+        }
+    )
+
+
 async def get_admin_mcp_permissions(
     auth: UserAPIKeyAuth,
     request: Request,
@@ -237,13 +263,12 @@ async def get_admin_mcp_permissions(
         await load_lazy_features(app, _ADMIN_FEATURES)
     routes: Final = dict(_admin_routes(app))
     operations: Final = _operations(routes)
-    native: Final = {(operation.method, operation.path): operation for operation in operations.values()}
     # The hosted server lists its own names only: a connector name can match a hosted tool on another route
     aliases: Final = connector_names and QueryParams(request.url.query).get("mcp_names") != "native"
     connector: Final = tuple(
-        replace(native[target], name=name)
-        for name, target in (CONNECTOR_TOOL_ROUTES.items() if aliases else ())
-        if target in native
+        Operation(name, method, path, routes[(method, path)].unique_id)
+        for name, (method, path) in (CONNECTOR_TOOL_ROUTES.items() if aliases else ())
+        if (method, path) in routes
     )
     usable: Final = tuple(
         operation
@@ -409,11 +434,7 @@ def _create_http_app(
     if read_only not in {"true", "false", "0", "1"}:
         raise ValueError("LITELLM_ADMIN_READ_ONLY must be true or false")
     operations: Final = _operations(dict(_admin_routes(app)))
-    selected: Final = {
-        op.operation_id: op
-        for op in operations.values()
-        if (not allowed or op.name in allowed) and (op.read_only or read_only in {"false", "0"})
-    }
+    selected: Final = select_hosted_tools(app, allowed, writable=read_only in {"false", "0"})
     provider: Final = factory.from_openapi(
         app.openapi(),
         client=client,

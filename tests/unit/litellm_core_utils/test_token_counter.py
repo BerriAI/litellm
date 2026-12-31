@@ -39,6 +39,7 @@ from litellm.constants import (
     TOKEN_COUNTER_MAX_CONCURRENT_COUNTS,
     TRUNCATED_BASE64_MARKER,
 )
+from litellm.google_genai.adapters.transformation import generate_content_body_to_completion
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.token_counter import (
     PdfDocumentPricing,
@@ -1006,11 +1007,50 @@ def test_token_counter_counts_function_tools_like_chat_completions_tools_for_cha
     ) == token_counter_new(model=model, messages=list(_USER_MESSAGES), tools=[_openai_tool(function)])
 
 
-def test_token_counter_counts_a_gemini_parameters_json_schema_like_parameters():
+@pytest.mark.parametrize("model", ["DeepSeek-V4-Flash-0731", "databricks-qwen35-122b-a10b"])
+@pytest.mark.parametrize("schema_key", ["parametersJsonSchema", "parameters_json_schema", None])
+def test_token_counter_counts_a_gemini_declaration_schema_once_for_chat_template_families(
+    model: str, schema_key: str | None
+):
+    header: Final = {"name": _WEATHER_FUNCTION["name"], "description": _WEATHER_FUNCTION["description"]}
+    declaration: Final = header if schema_key is None else {**header, schema_key: _WEATHER_FUNCTION["parameters"]}
+    chat_function: Final = header if schema_key is None else _WEATHER_FUNCTION
+
+    assert token_counter_new(
+        model=model, messages=list(_USER_MESSAGES), tools=[_gemini_tool(declaration)]
+    ) == token_counter_new(model=model, messages=list(_USER_MESSAGES), tools=[_openai_tool(chat_function)])
+
+
+@pytest.mark.parametrize("model", ["DeepSeek-V4-Flash-0731", "databricks-qwen35-122b-a10b"])
+@pytest.mark.parametrize(
+    "schema_fields",
+    [
+        {"parameters": {}},
+        {"parametersJsonSchema": {}, "parameters": _WEATHER_FUNCTION["parameters"]},
+        {"parameters_json_schema": None, "parameters": _WEATHER_FUNCTION["parameters"]},
+        {"parameters": "not a schema"},
+    ],
+)
+def test_token_counter_counts_the_gemini_declaration_schema_the_generate_content_bridge_sends(
+    model: str, schema_fields: Mapping[str, object]
+):
+    google_tool: Final = _gemini_tool({"name": _WEATHER_FUNCTION["name"], **schema_fields})
+    bridged: Final = generate_content_body_to_completion(
+        {"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "tools": [google_tool]}, model
+    )
+    assert bridged is not None
+
+    assert token_counter_new(model=model, messages=list(_USER_MESSAGES), tools=[google_tool]) == token_counter_new(
+        model=model, messages=list(_USER_MESSAGES), tools=list(bridged["tools"])
+    )
+
+
+@pytest.mark.parametrize("schema_key", ["parametersJsonSchema", "parameters_json_schema"])
+def test_token_counter_counts_a_gemini_parameters_json_schema_like_parameters(schema_key: str):
     json_schema_function: Final = {
         "name": _WEATHER_FUNCTION["name"],
         "description": _WEATHER_FUNCTION["description"],
-        "parametersJsonSchema": _WEATHER_FUNCTION["parameters"],
+        schema_key: _WEATHER_FUNCTION["parameters"],
     }
 
     assert token_counter_new(
@@ -1018,6 +1058,29 @@ def test_token_counter_counts_a_gemini_parameters_json_schema_like_parameters():
     ) == token_counter_new(
         model="gemini-2.5-pro", messages=list(_USER_MESSAGES), tools=[_gemini_tool(_WEATHER_FUNCTION)]
     )
+
+
+@pytest.mark.parametrize("alias_key", ["parametersJsonSchema", "parameters_json_schema"])
+def test_token_counter_counts_a_chat_tools_parameters_not_a_schema_alias_beside_it(alias_key: str):
+    with_alias: Final = {**_WEATHER_FUNCTION, alias_key: {"type": "object"}}
+
+    assert token_counter_new(
+        model="gpt-4o", messages=list(_USER_MESSAGES), tools=[_openai_tool(with_alias)]
+    ) == token_counter_new(model="gpt-4o", messages=list(_USER_MESSAGES), tools=[_openai_tool(_WEATHER_FUNCTION)])
+
+
+@pytest.mark.parametrize("schema_key", ["parametersJsonSchema", "parameters_json_schema"])
+def test_token_counter_counts_the_json_schema_a_gemini_declaration_sends_over_its_parameters(schema_key: str):
+    json_schema_only: Final = {
+        "name": _WEATHER_FUNCTION["name"],
+        "description": _WEATHER_FUNCTION["description"],
+        schema_key: _WEATHER_FUNCTION["parameters"],
+    }
+    both: Final = {**json_schema_only, "parameters": {"type": "object"}}
+
+    assert token_counter_new(
+        model="gemini-2.5-pro", messages=list(_USER_MESSAGES), tools=[_gemini_tool(both)]
+    ) == token_counter_new(model="gemini-2.5-pro", messages=list(_USER_MESSAGES), tools=[_gemini_tool(json_schema_only)])
 
 
 # Azure AI Foundry DeepSeek-V4-Flash-0731 billed 295 prompt tokens for the weather tool with each of
