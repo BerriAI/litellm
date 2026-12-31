@@ -12,7 +12,7 @@ import litellm
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.kling.videos.transformation import KlingVideoConfig
 from litellm.llms.openai.common_utils import create_may_already_exist
 from litellm.types.router import GenericLiteLLMParams
@@ -232,3 +232,41 @@ def test_an_accepted_unreadable_create_is_unsafe_to_retry(task: Mapping[str, str
             client=HTTPHandler(client=client),
         )
     assert create_may_already_exist(failure.value)
+
+
+async def test_sync_and_async_download_follow_the_video_output_without_auth(log: Logging) -> None:
+    url: Final = "https://1.1.1.1/clip.mp4"
+    payload: Final = uuid4().bytes
+    task: Final = {"id": _TASK, "status": "succeeded", "outputs": [{"type": "video", "url": url}]}
+    response: Final = _response([task])
+
+    def download(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert str(request.url) == url
+        assert "authorization" not in request.headers
+        return httpx.Response(200, content=payload)
+
+    with httpx.Client(transport=httpx.MockTransport(download)) as sync:
+        assert _CONFIG.transform_video_content_response(response, log, HTTPHandler(client=sync)) == payload
+    async with httpx.AsyncClient(transport=httpx.MockTransport(download)) as client:
+        handler: Final = AsyncHTTPHandler(client=client)
+        assert await _CONFIG.async_transform_video_content_response(response, log, handler) == payload
+    with pytest.raises(UnsupportedParamsError, match="variant"):
+        _CONFIG.transform_video_content_request(_TASK, _BASE, GenericLiteLLMParams(), {}, "thumbnail")
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [('{"code":1102}', 402), ('{"code":1303}', 429), ("too many requests", 429)],
+)
+def test_only_insufficient_prepaid_balance_changes_a_429(body: str, expected: int) -> None:
+    result: Final = _CONFIG.get_error_class(body, 429, {})
+    assert result.status_code == expected
+    assert result.message == body
+
+
+def test_business_failure_in_successful_http_response_does_not_create_a_job(log: Logging) -> None:
+    response: Final = httpx.Response(200, json={"code": 1102, "message": "unfunded", "request_id": "r-01"})
+    with pytest.raises(BaseLLMException, match=r"1102.*r-01") as error:
+        _CONFIG.transform_video_create_response(_MODEL, response, log, "kling")
+    assert error.value.status_code == 402
