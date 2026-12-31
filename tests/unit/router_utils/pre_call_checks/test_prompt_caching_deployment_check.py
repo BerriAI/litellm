@@ -248,13 +248,20 @@ def test_bedrock_mantle_one_hour_pin_follows_the_deployment_flag_like_the_mantle
         {
             "custom_llm_provider": custom_llm_provider,
             "model": configured_model if logged_as == "configured" else resolved_model,
-            "model_map_information": {"model_map_value": dict(ONE_HOUR_CACHE_WRITE_PRICE) if model_map_prices_the_hour else {}},
+            "model_map_information": {
+                "model_map_value": dict(ONE_HOUR_CACHE_WRITE_PRICE) if model_map_prices_the_hour else {}
+            },
         },
     )
     deployment_info: Final = {"bedrock_supports_prompt_cache_ttl": declared}
     sent: Final = BedrockMantleAnthropicMessagesConfig().transform_anthropic_messages_request(
         model=resolved_model,
-        messages=[{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}],
+        messages=[
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+            }
+        ],
         anthropic_messages_optional_request_params={"max_tokens": 8},
         litellm_params=GenericLiteLLMParams(model_info=deployment_info),
         headers={},
@@ -982,9 +989,7 @@ async def test_async_log_success_event_counts_the_prompt_off_the_event_loop():
         [
             {
                 "role": "user",
-                "content": [
-                    {"type": "text", "text": uncounted_text(), "cache_control": {"type": "ephemeral"}}
-                ],
+                "content": [{"type": "text", "text": uncounted_text(), "cache_control": {"type": "ephemeral"}}],
             }
         ],
     )
@@ -2292,7 +2297,10 @@ async def test_responses_custom_tools_with_another_grammar_are_a_different_prefi
         "description": "Run a query",
         "format": {"type": "grammar", "syntax": "lark", "definition": "start: SELECT"},
     }
-    other_grammar: Final = {**custom_tool, "format": {"type": "grammar", "syntax": "lark", "definition": "start: UPDATE"}}
+    other_grammar: Final = {
+        **custom_tool,
+        "format": {"type": "grammar", "syntax": "lark", "definition": "start: UPDATE"},
+    }
 
     pinned = await _pinned_deployment_ids(
         {"input": _marked_responses_input(), "tools": [custom_tool]},
@@ -2815,3 +2823,162 @@ async def test_base64_documents_still_pin_their_deployment_when_logs_drop_attach
     assert later == (served_by,) * 4
     await _eventually(lambda: len(probe.logged_messages) == 5)
     assert [[part["type"] for part in logged[0][0]["content"]] for logged in probe.logged_messages] == [["text"]] * 5
+
+
+_CACHED_TEXT: Final = "stable prefix " * 1500
+_LAST_MESSAGE_POINT: Final = {"location": "message", "index": -1}
+_SYSTEM_POINT: Final = {"location": "message", "role": "system"}
+
+
+def _points_router(*deployment_points: list[dict[str, object]] | None) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": MODEL_GROUP_ALIAS,
+                "litellm_params": {
+                    "model": AUTO_CACHING_MODEL,
+                    "api_key": "<API_KEY>",
+                    **({"cache_control_injection_points": points} if points is not None else {}),
+                },
+                "model_info": {"id": f"dep-{index}"},
+            }
+            for index, points in enumerate(deployment_points)
+        ],
+        optional_pre_call_checks=["prompt_caching"],
+    )
+
+
+def _system_and_question(question: str) -> list[AllMessageValues]:
+    return cast(
+        list[AllMessageValues],
+        [{"role": "system", "content": _CACHED_TEXT}, {"role": "user", "content": question}],
+    )
+
+
+async def _served_by(router: litellm.Router, messages: list[AllMessageValues], **kwargs: object) -> str:
+    response: Final = await router.acompletion(
+        model=MODEL_GROUP_ALIAS, messages=copy.deepcopy(messages), mock_response="ok", **kwargs
+    )
+    return response._hidden_params["model_id"]
+
+
+async def _served_after_a_pin(
+    router: litellm.Router, turns: list[list[AllMessageValues]], **kwargs: object
+) -> tuple[str, list[str]]:
+    first: Final = await _served_by(router, turns[0], **kwargs)
+    pins: Final = router.prompt_caching_pin_cache.in_memory_cache.cache_dict
+    assert await _eventually(lambda: any(key.endswith(":prompt_caching") for key in pins))
+    return first, [await _served_by(router, turn, **kwargs) for turn in turns[1:]]
+
+
+@pytest.mark.asyncio
+async def test_configured_injection_points_pin_a_repeated_prefix_to_one_deployment():
+    router = _points_router(*([[_LAST_MESSAGE_POINT]] * 6))
+
+    first, rest = await _served_after_a_pin(router, [_system_and_question("q")] * 7)
+
+    assert rest == [first] * 6
+
+
+@pytest.mark.asyncio
+async def test_request_level_injection_points_pin_a_repeated_prefix_to_one_deployment():
+    router = _points_router(*([None] * 6))
+
+    first, rest = await _served_after_a_pin(
+        router, [_system_and_question("q")] * 7, cache_control_injection_points=[_LAST_MESSAGE_POINT]
+    )
+
+    assert rest == [first] * 6
+
+
+@pytest.mark.asyncio
+async def test_a_configured_system_point_pins_requests_that_only_share_the_system_prompt():
+    router = _points_router(*([[_SYSTEM_POINT]] * 6))
+
+    first, rest = await _served_after_a_pin(router, [_system_and_question(f"q{turn}") for turn in range(7)])
+
+    assert rest == [first] * 6
+
+
+@pytest.mark.asyncio
+async def test_configured_injection_points_pin_a_messages_request_with_a_top_level_system_prompt():
+    check = PromptCachingDeploymentCheck(cache=DualCache())
+    deployments = [
+        {
+            **deployment,
+            "litellm_params": {
+                **deployment["litellm_params"],
+                "cache_control_injection_points": [_SYSTEM_POINT, {"location": "message", "index": 0}],
+            },
+        }
+        for deployment in _deployments(AUTO_CACHING_MODEL, AUTO_CACHING_MODEL)
+    ]
+    sent, sent_system = AnthropicCacheControlHook.maybe_inject_cache_control(
+        [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}, {"role": "user", "content": "q2"}],
+        _CACHED_TEXT,
+        {"cache_control_injection_points": deployments[1]["litellm_params"]["cache_control_injection_points"]},
+        model=AUTO_CACHING_MODEL,
+    )
+    await PromptCachingCache(cache=check.cache).async_add_model_id(
+        model_id="dep-2",
+        messages=PromptCachingCache.prepend_system_prompt(cast(list[AllMessageValues], sent), sent_system),
+        tools=None,
+    )
+
+    preferred = await check.async_preferred_deployment_id(
+        MODEL_GROUP_ALIAS,
+        deployments,
+        cast(
+            list[AllMessageValues],
+            [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "a"},
+                {"role": "user", "content": "another question"},
+            ],
+        ),
+        {"system": _CACHED_TEXT},
+    )
+
+    assert preferred == "dep-2"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("pinned", "expected"), [("dep-1", "dep-1"), ("dep-2", None)])
+async def test_a_pin_counts_only_for_a_deployment_whose_own_points_mark_that_prefix(pinned: str, expected: str | None):
+    """dep-1 marks the system prompt and dep-2 marks nothing, so only dep-1 can have cached that prefix."""
+    check = PromptCachingDeploymentCheck(cache=DualCache())
+    marked, unmarked = _deployments(AUTO_CACHING_MODEL, AUTO_CACHING_MODEL)
+    deployments = [
+        {**marked, "litellm_params": {**marked["litellm_params"], "cache_control_injection_points": [_SYSTEM_POINT]}},
+        unmarked,
+    ]
+    await PromptCachingCache(cache=check.cache).async_add_model_id(
+        model_id=pinned,
+        messages=cast(
+            list[AllMessageValues],
+            [{"role": "system", "content": _CACHED_TEXT, "cache_control": {"type": "ephemeral"}}],
+        ),
+        tools=None,
+    )
+
+    assert (
+        await check.async_preferred_deployment_id(MODEL_GROUP_ALIAS, deployments, _system_and_question("q"), {})
+        == expected
+    )
+
+
+@pytest.mark.asyncio
+async def test_deriving_the_affinity_prefix_leaves_the_request_and_the_configured_points_unmarked():
+    check = PromptCachingDeploymentCheck(cache=DualCache())
+    points = [{"location": "message", "index": -1}]
+    deployments = [
+        {**deployment, "litellm_params": {**deployment["litellm_params"], "cache_control_injection_points": points}}
+        for deployment in _deployments(AUTO_CACHING_MODEL, AUTO_CACHING_MODEL)
+    ]
+    messages = _system_and_question("q")
+    request = {"metadata": {"user_api_key_alias": "alias"}, "tools": None}
+    before = copy.deepcopy((messages, request, points))
+
+    await check.async_preferred_deployment_id(MODEL_GROUP_ALIAS, deployments, messages, request)
+
+    assert (messages, request, points) == before
