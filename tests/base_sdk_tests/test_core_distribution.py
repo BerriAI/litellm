@@ -1,6 +1,7 @@
 import email
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -376,6 +377,89 @@ def test_python_distributions_are_universal_and_pin_the_built_runtime(
             requirements: Final = email.message_from_bytes(payload).get_all("Requires-Dist", ())
             pins: Final = tuple(req for req in map(Requirement, requirements) if req.name == "litellm-runtime")
             assert pins == (Requirement(f"litellm-runtime=={runtime.name.split('-')[1]}"),)
+
+
+@pytest.fixture(scope="module", params=["litellm", "litellm_core"])
+def wheel_pair(
+    distribution_directory: Path, request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> tuple[Path, str, str]:
+    distribution: Final[str] = request.param
+    (sdk,) = distribution_directory.glob(f"{distribution}-*.whl")
+    (runtime,) = distribution_directory.glob("litellm_runtime-*.whl")
+    target: Final = tmp_path_factory.mktemp(distribution) / "bundle"
+    subprocess.run(
+        ["uv", "pip", "install", "--python", sys.executable, "--target", str(target), str(sdk), str(runtime)],
+        check=True,
+    )
+    for name in (distribution, "litellm_runtime"):
+        (record,) = target.glob(f"{name}-*.dist-info")
+        record.rename(target.parent / record.name)
+    return target, distribution, sdk.name.split("-")[1]
+
+
+@pytest.mark.parametrize(
+    ("sdk_record", "runtime_record"),
+    [
+        ("stale", "current"),
+        ("current", "stale"),
+        ("current", None),
+        (None, "current"),
+        (None, None),
+    ],
+)
+def test_import_uses_the_wheel_pair_when_install_records_are_stale_or_absent(
+    wheel_pair: tuple[Path, str, str], tmp_path: Path, sdk_record: str | None, runtime_record: str | None
+) -> None:
+    target, distribution, release = wheel_pair
+    for name, record in ((distribution, sdk_record), ("litellm_runtime", runtime_record)):
+        if record is None:
+            continue
+        version: Final = release if record == "current" else "0"
+        info: Final = tmp_path / f"{name}-{version}.dist-info"
+        info.mkdir()
+        (info / "METADATA").write_text(f"Metadata-Version: 2.4\nName: {name.replace('_', '-')}\nVersion: {version}\n")
+    probe: Final = """
+import sys
+sys.path[:0] = sys.argv[1:]
+import litellm
+from litellm.rust_bridge import _rust
+from litellm_runtime import _rust as native
+assert _rust is native
+assert native.__version__ == litellm._version.version
+print(litellm._version.version)
+"""
+    command: Final = [sys.executable, "-ISB", "-c", probe, str(tmp_path), str(target)]
+    assert subprocess.check_output(command, text=True).strip() == release
+
+
+@pytest.mark.parametrize("incomplete", ["litellm", "litellm_runtime"])
+def test_install_records_cannot_replace_a_missing_sdk_release_or_runtime_binary(
+    wheel_pair: tuple[Path, str, str], tmp_path: Path, incomplete: str
+) -> None:
+    target, distribution, release = wheel_pair
+    missing: Final = "_release.py" if incomplete == "litellm" else "_rust.*"
+    shutil.copytree(target / incomplete, tmp_path / incomplete, ignore=shutil.ignore_patterns(missing))
+    name: Final = distribution if incomplete == "litellm" else incomplete
+    (record,) = target.parent.glob(f"{name}-*.dist-info")
+    shutil.copytree(record, tmp_path / record.name)
+    probe: Final = """
+import sys
+sys.path[:0] = sys.argv[1:]
+try:
+    import litellm
+except ImportError as error:
+    assert "litellm_runtime._rust" not in sys.modules
+    print(error)
+else:
+    raise AssertionError("An incomplete wheel loaded the native runtime")
+"""
+    command: Final = [sys.executable, "-ISB", "-c", probe, str(tmp_path), str(target)]
+    message: Final = subprocess.check_output(command, text=True).strip()
+    if incomplete == "litellm":
+        assert "litellm._release" in message
+    else:
+        assert "Missing LiteLLM runtime" in message
+        assert f"python -m pip install --force-reinstall litellm-runtime==={release}" in message
 
 
 def test_editable_sdk_pins_its_own_runtime_version(tmp_path: Path) -> None:

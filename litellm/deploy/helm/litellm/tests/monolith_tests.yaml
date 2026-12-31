@@ -472,6 +472,26 @@ tests:
           value: metrics
         template: monolith/deployment.yaml
 
+  - it: keeps the monolith metrics service name within 63 characters on a long release name and points the KEDA job selector at it
+    release:
+      name: customer-facing-inference-east-deployment-canary
+    set:
+      monolith.enabled: true
+      gateway.metricsServer.enabled: true
+      gateway.hpa.enabled: false
+      gateway.keda.enabled: true
+      gateway.keda.prometheus.serverAddress: http://prometheus:9090
+      gateway.keda.prometheus.targetRequestsPerSecond: 50
+    asserts:
+      - equal:
+          path: metadata.name
+          value: customer-facing-inference-east-deployment-cana-f6b14159-metrics
+        template: monolith/service-metrics.yaml
+      - equal:
+          path: spec.triggers[0].metadata.query
+          value: sum(rate(litellm_proxy_total_requests_metric_total{namespace="NAMESPACE",job="customer-facing-inference-east-deployment-cana-f6b14159-metrics"}[1m]))
+        template: monolith/keda.yaml
+
   - it: monolith collector sidecar runs the collector dispatcher from the same image
     set:
       monolith.enabled: true
