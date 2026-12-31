@@ -87,8 +87,8 @@ pub fn anthropic_model_capabilities(
         supports_adaptive_thinking: probe.supports("supports_adaptive_thinking"),
         thinking_always_on,
         supports_between_tools_thinking,
-        known_without_between_tools_thinking: !supports_between_tools_thinking
-            && probe.listed("supports_reasoning"),
+        known_without_between_tools_thinking: probe.stated("supports_between_tools_thinking")
+            == Some(false),
         thinking_on_by_default: thinking_always_on || probe.supports("thinking_on_by_default"),
         supports_legacy_thinking: probe.supports("supports_legacy_thinking"),
         supports_output_config: probe.supports("supports_output_config"),
@@ -341,14 +341,18 @@ impl<'a> Probe<'a> {
     }
 
     fn supports(&self, capability: &str) -> bool {
-        (self.declared)(capability).unwrap_or_else(|| self.listed(capability))
+        if let Some(supported) = (self.declared)(capability) {
+            return supported;
+        }
+        if let Some(supported) = flag(self.info.as_ref(), capability) {
+            return supported;
+        }
+        self.bare_supports(capability)
+            || backstop(self.catalog, &self.fallbacks, capability) == Some(true)
     }
 
-    fn listed(&self, capability: &str) -> bool {
-        flag(self.info.as_ref(), capability).unwrap_or_else(|| {
-            self.bare_supports(capability)
-                || backstop(self.catalog, &self.fallbacks, capability) == Some(true)
-        })
+    fn stated(&self, capability: &str) -> Option<bool> {
+        (self.declared)(capability).or_else(|| flag(self.info.as_ref(), capability))
     }
 
     fn factory(&self, capability: &str) -> bool {
@@ -774,54 +778,47 @@ mod tests {
     }
 
     #[rstest]
-    #[case::reasoning_row_without_it("anthropic/claude-listed-5", false, true)]
-    #[case::reasoning_row_with_it("anthropic/claude-between-5", true, false)]
-    #[case::row_without_reasoning("anthropic/claude-registered-alias", false, false)]
-    #[case::unlisted("anthropic/my-claude-alias", false, false)]
-    fn only_a_reasoning_model_is_known_to_lack_between_tools_thinking(
+    #[case::row_saying_it_does_not_take_it("anthropic/claude-flagged-off-5", &[], (false, true))]
+    #[case::reasoning_row_saying_nothing("anthropic/claude-listed-5", &[], (false, false))]
+    #[case::row_saying_it_takes_it("anthropic/claude-between-5", &[], (true, false))]
+    #[case::unlisted_name("anthropic/my-claude-alias", &[], (false, false))]
+    #[case::deployment_declaring_reasoning_on_an_unlisted_name(
+        "anthropic/my-claude-alias",
+        &[("supports_reasoning", true)],
+        (false, false)
+    )]
+    #[case::deployment_declaring_support_over_the_row(
+        "anthropic/claude-flagged-off-5",
+        &[("supports_between_tools_thinking", true)],
+        (true, false)
+    )]
+    fn only_a_row_or_deployment_saying_so_marks_a_model_as_lacking_between_tools_thinking(
         #[case] model: &str,
-        #[case] supports: bool,
-        #[case] known_without: bool,
+        #[case] declared: &[(&str, bool)],
+        #[case] expected: (bool, bool),
     ) {
         let catalog = Catalog::parse(
             br#"{
+                "claude-flagged-off-5": {"litellm_provider": "anthropic", "mode": "chat", "supports_reasoning": true, "thinking_always_on": true, "supports_between_tools_thinking": false},
                 "claude-listed-5": {"litellm_provider": "anthropic", "mode": "chat", "supports_reasoning": true, "thinking_always_on": true},
-                "claude-between-5": {"litellm_provider": "anthropic", "mode": "chat", "supports_reasoning": true, "thinking_always_on": true, "supports_between_tools_thinking": true},
-                "claude-registered-alias": {"litellm_provider": "anthropic", "mode": "chat"}
+                "claude-between-5": {"litellm_provider": "anthropic", "mode": "chat", "supports_reasoning": true, "thinking_always_on": true, "supports_between_tools_thinking": true}
             }"#,
         )
         .unwrap()
         .value;
-        let capabilities = anthropic_model_capabilities(&catalog, model, None, None, &|_| None);
+        let lookup = |capability: &str| {
+            declared
+                .iter()
+                .find(|(name, _)| *name == capability)
+                .map(|(_, supported)| *supported)
+        };
+        let capabilities = anthropic_model_capabilities(&catalog, model, None, None, &lookup);
         assert_eq!(
             (
                 capabilities.supports_between_tools_thinking,
                 capabilities.known_without_between_tools_thinking
             ),
-            (supports, known_without)
-        );
-    }
-
-    #[rstest]
-    #[case::unlisted_name("anthropic/my-claude-gateway", false)]
-    #[case::listed_reasoning_row("anthropic/claude-listed-5", true)]
-    fn a_deployment_declaring_reasoning_does_not_mark_a_name_the_catalog_lacks(
-        #[case] model: &str,
-        #[case] known_without: bool,
-    ) {
-        let catalog = Catalog::parse(
-            br#"{"claude-listed-5": {"litellm_provider": "anthropic", "mode": "chat", "supports_reasoning": true, "thinking_always_on": true}}"#,
-        )
-        .unwrap()
-        .value;
-        let declared = |capability: &str| (capability == "supports_reasoning").then_some(true);
-        let capabilities = anthropic_model_capabilities(&catalog, model, None, None, &declared);
-        assert_eq!(
-            (
-                capabilities.supports_reasoning,
-                capabilities.known_without_between_tools_thinking
-            ),
-            (true, known_without)
+            expected
         );
     }
 

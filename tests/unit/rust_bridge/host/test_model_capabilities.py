@@ -94,6 +94,25 @@ def test_only_a_reasoning_model_is_projected_as_lacking_between_tools_thinking(
     assert capabilities["known_without_between_tools_thinking"] is known_without
 
 
+
+@pytest.mark.parametrize(
+    ("model", "provider", "known_without"),
+    [
+        pytest.param("claude-sonnet-5-99", "anthropic", True, id="claude-id-newer-than-the-map"),
+        pytest.param("claude-sonnet-5-99", "vertex_ai", True, id="claude-id-newer-than-the-map-on-vertex"),
+        pytest.param("claude-haiku-5-5", "vertex_ai", True, id="mapped-vertex-row"),
+        pytest.param("us.anthropic.claude-haiku-5-5-20261001-v1:0", "bedrock", True, id="bedrock-profile-id"),
+        pytest.param("anthropic/claude-sonnet-5-5", "perplexity_orchestrator", False, id="sonnet-5-5-on-another-host"),
+        pytest.param("MiniMax-M3", "minimax", False, id="non-claude-reasoning-model"),
+    ],
+)
+def test_only_a_cost_map_answer_marks_a_model_as_lacking_between_tools_thinking_on_each_host(
+    model: str, provider: str, known_without: bool
+) -> None:
+    capabilities: Final = anthropic_model_capabilities(model, provider)
+
+    assert capabilities["known_without_between_tools_thinking"] is known_without
+
 def test_capability_source_observes_runtime_registration_changes(monkeypatch: pytest.MonkeyPatch) -> None:
     model: Final = "claude-test-runtime-registration"
     _flag_model(monkeypatch, model, supports_reasoning=True, supports_output_config=True)

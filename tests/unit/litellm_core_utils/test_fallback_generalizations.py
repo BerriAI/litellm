@@ -1093,6 +1093,7 @@ def test_shipped_claude_thinking_rules_backfill_only_anthropic(shipped_cost_map)
         "supports_adaptive_thinking": True,
         "supports_legacy_thinking": True,
         "supports_tool_search": True,
+        "supports_between_tools_thinking": False,
     }
     assert match_fill_missing_generalizations("claude-sonnet-4-6", "perplexity") is None
 
