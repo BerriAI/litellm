@@ -2,7 +2,6 @@
 For calculating cost of fireworks ai serverless inference models.
 """
 
-from collections.abc import Mapping
 from datetime import datetime
 from typing import Final
 
@@ -12,7 +11,6 @@ from litellm.constants import (
     FIREWORKS_AI_56_B_MOE,
     FIREWORKS_AI_176_B_MOE,
 )
-from litellm.cost.shared.rate_keys import get_service_tier_cost_key
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.types.utils import ModelInfo, Usage
 from litellm.utils import get_model_info
@@ -70,20 +68,6 @@ def _resolve_routed_model_info(model: str) -> ModelInfo:
     except Exception:
         base_model: Final = get_base_model_for_pricing(model_name=model)
         return get_model_info(model=base_model, custom_llm_provider="fireworks_ai")
-
-
-_FLAT_TOKEN_RATES: Final = ("input_cost_per_token", "output_cost_per_token")
-
-
-def service_tier_billed_on_a_custom_priced_deployment(
-    service_tier: str | None, configured_prices: Mapping[str, object]
-) -> str | None:
-    """The tier a deployment with prices of its own is billed on: a flat rate it sets covers every tier,
-    unless it also sets a rate for the tier the call was served on."""
-    if service_tier is None or all(configured_prices.get(rate) is None for rate in _FLAT_TOKEN_RATES):
-        return service_tier
-    tier_rates: Final = tuple(get_service_tier_cost_key(rate, service_tier) for rate in _FLAT_TOKEN_RATES)
-    return service_tier if any(configured_prices.get(rate) is not None for rate in tier_rates) else None
 
 
 def cost_per_token(

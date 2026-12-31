@@ -9,7 +9,6 @@ from httpx import Response
 from pydantic import BaseModel, TypeAdapter
 from typing_extensions import assert_never
 
-from litellm.cost.chat.providers import fireworks_ai as fireworks_ai_pricing
 from litellm.cost.chat.providers.anthropic_refusal import (
     is_unbilled_anthropic_refusal,
 )
@@ -61,7 +60,6 @@ from litellm.cost.shared.model_resolution import (
 )
 from litellm.cost.shared.model_resolution import response_api_base as _response_api_base
 from litellm.cost.shared.ptu import call_is_covered_by_ptu
-from litellm.cost.shared.ptu import deployment_model_info as router_deployment_model_info
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj
 from litellm.cost.shared.reported_cost import split_reported_cost_by_cost_map_ratio
 from litellm.cost.shared.response_costs import (
@@ -186,17 +184,6 @@ def _response_carries_usage(completion_response: object) -> bool:
 _SPEECH_PRICE_FIELDS: Final = frozenset({"input_cost_per_character", "input_cost_per_token", "output_cost_per_token"})
 
 
-def _deployment_configured_prices(litellm_logging_obj: LitellmLoggingObject | None) -> Mapping[str, object]:
-    """The prices the call's deployment set itself, in its ``litellm_params`` or its ``model_info``."""
-    litellm_params: Final = as_str_mapping(getattr(litellm_logging_obj, "litellm_params", None))
-    if litellm_params is None:
-        return {}
-    return {
-        **router_deployment_model_info(litellm_params),
-        **{field: price for field, price in litellm_params.items() if price is not None},
-    }
-
-
 def _bedrock_dropped_the_service_tier(
     litellm_logging_obj: LitellmLoggingObject | None, completion_response: object
 ) -> bool:
@@ -257,14 +244,6 @@ def _cost_request(
             ),
             served=served_service_tier(completion_response, cost_per_token_usage_object),
         )
-    )
-
-    priced_service_tier: Final = (
-        fireworks_ai_pricing.service_tier_billed_on_a_custom_priced_deployment(
-            billable_service_tier, _deployment_configured_prices(litellm_logging_obj)
-        )
-        if custom_pricing is True and custom_llm_provider == "fireworks_ai"
-        else billable_service_tier
     )
 
     priced_base_model: Final = base_model_for_pricing(base_model) or (
@@ -382,7 +361,7 @@ def _cost_request(
         router_model_id=router_model_id,
         standard_built_in_tools_params=standard_built_in_tools_params,
         litellm_logging_obj=litellm_logging_obj,
-        service_tier=priced_service_tier,
+        service_tier=billable_service_tier,
         completion_window=requested_completion_window(call_type, completion_response, optional_params),
         data_residency=data_residency,
         vertex_location=vertex_location,

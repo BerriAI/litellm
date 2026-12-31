@@ -409,6 +409,32 @@ def _inherited_service_tier_pricing(
     }
 
 
+_FLAT_TOKEN_RATE_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")
+_SERVICE_TIER_SUFFIX: Final = re.compile(rf"(?:{'|'.join(SERVICE_TIER_COST_KEY_SUFFIXES)})$")
+
+
+def _fireworks_service_tier_rates_at_the_own_price(
+    host: "PythonHost",
+    model_info: Mapping[str, object],
+    priced: Mapping[str, object],
+    backend_model: str,
+    provider: str | None,
+) -> Mapping[str, object]:
+    """A Fireworks deployment that sets a flat token price bills every service tier at the entry's base rates, so each
+    tier rate it leaves unset takes the base rate of the same field in place of the cost map's rate for that tier."""
+    if all(priced.get(field) is None for field in _FLAT_TOKEN_RATE_FIELDS):
+        return {}
+    backend_entry: Final = _backend_cost_entry(host, backend_model, provider)
+    if backend_entry is None or backend_entry.get("litellm_provider") != LlmProviders.FIREWORKS_AI.value:
+        return {}
+    base_rates: Final = {
+        field: model_info.get(_SERVICE_TIER_SUFFIX.sub("", field))
+        for field in (*backend_entry, *model_info)
+        if field.endswith(SERVICE_TIER_COST_KEY_SUFFIXES) and priced.get(field) is None
+    }
+    return {field: rate for field, rate in base_rates.items() if rate is not None}
+
+
 def _inherited_off_peak_base_rates(
     host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
 ) -> Mapping[str, object]:
@@ -730,7 +756,11 @@ def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) ->
         if tier_cache.get("input_cost_per_token") is not None
         else tier_cache
     )
-    tiers: Final = {**cached, **_inherited_service_tier_pricing(host, cached, rates_model, provider)}
+    inherited_tiers: Final = {**cached, **_inherited_service_tier_pricing(host, cached, rates_model, provider)}
+    tiers: Final = {
+        **inherited_tiers,
+        **_fireworks_service_tier_rates_at_the_own_price(host, inherited_tiers, priced, rates_model, provider),
+    }
     tiered_output: Final = {**tiers, **_inherited_tiered_output_rate(host, tiers, rates_model, provider)}
     return {
         **tiered_output,

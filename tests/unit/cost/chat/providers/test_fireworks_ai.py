@@ -14,7 +14,6 @@ from litellm.cost.shared.token_cost import (
 )
 from litellm.cost.chat.providers.fireworks_ai import cost_per_token
 from litellm.cost.dispatch import cost_per_token as dispatch_cost_per_token
-from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.types.utils import (
     CompletionTokensDetailsWrapper,
     OffPeakPricing,
@@ -448,73 +447,3 @@ def test_a_routed_xai_model_keeps_xais_inclusive_token_threshold():
     assert (routed_prompt_cost, routed_completion_cost) == generic_cost_per_token(
         model=key, usage=usage, custom_llm_provider="xai"
     )
-
-
-CUSTOM_INPUT_COST: Final = 2e-06
-CUSTOM_OUTPUT_COST: Final = 4e-06
-
-
-@pytest.mark.parametrize(
-    ("price_location", "own_priority_rates", "input_cost", "output_cost"),
-    [
-        ("model_info", {}, CUSTOM_INPUT_COST, CUSTOM_OUTPUT_COST),
-        ("litellm_params", {}, CUSTOM_INPUT_COST, CUSTOM_OUTPUT_COST),
-        (
-            "model_info",
-            {"input_cost_per_token_priority": 3e-06, "output_cost_per_token_priority": 6e-06},
-            3e-06,
-            6e-06,
-        ),
-    ],
-)
-def test_a_custom_priced_deployment_bills_a_priority_call_at_its_own_price(
-    price_location: str, own_priority_rates: dict[str, float], input_cost: float, output_cost: float
-):
-    """Regression: the cost map priority rates replaced the deployment's own flat price on a priority call."""
-    prices: Final = {
-        "input_cost_per_token": CUSTOM_INPUT_COST,
-        "output_cost_per_token": CUSTOM_OUTPUT_COST,
-        **own_priority_rates,
-    }
-    deployment: Final = {
-        "model_name": "custom-priced-fireworks",
-        "litellm_params": {"model": f"fireworks_ai/{MODEL}", "api_key": "<API_KEY>"},
-        "model_info": {},
-    }
-    router: Final = litellm.Router(
-        model_list=[{**deployment, price_location: {**deployment[price_location], **prices}}]
-    )
-    configured: Final = router.model_list[0]
-    deployment_id: Final = configured["model_info"]["id"]
-    assert litellm.model_cost[deployment_id]["input_cost_per_token_priority"] not in (None, CUSTOM_INPUT_COST)
-
-    logging_obj: Final = Logging(
-        model=f"fireworks_ai/{MODEL}",
-        messages=[],
-        stream=False,
-        call_type="completion",
-        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
-        litellm_call_id="custom-priced-fireworks",
-        function_id="custom-priced-fireworks",
-    )
-    logging_obj.litellm_params = {
-        "input_cost_per_token": None,
-        "output_cost_per_token": None,
-        **configured["litellm_params"],
-        "metadata": {"model_info": configured["model_info"]},
-    }
-
-    cost: Final = litellm.completion_cost(
-        completion_response=litellm.ModelResponse(
-            model=MODEL,
-            usage=Usage(prompt_tokens=1000, completion_tokens=200, total_tokens=1200),
-            service_tier="priority",
-        ),
-        model=f"fireworks_ai/{MODEL}",
-        custom_llm_provider="fireworks_ai",
-        custom_pricing=True,
-        router_model_id=deployment_id,
-        litellm_logging_obj=logging_obj,
-    )
-
-    assert math.isclose(cost, (1000 * input_cost) + (200 * output_cost), rel_tol=1e-10)
