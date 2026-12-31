@@ -221,8 +221,7 @@ class _MessageStream:
 async def restored_messages_stream(
     stream: AsyncGenerator[str, None], token_maps: GuardrailTokenMaps, request_data: Mapping[str, object]
 ) -> AsyncGenerator[str, None]:
-    token_maps.serves_a_stream = True
-    state: Final = _MessageStream(token_maps.restoring, json_text=_json_text(request_data))
+    state: Final = _MessageStream(token_maps.begin_stream(), json_text=_json_text(request_data))
     try:
         async with aclosing(stream):
             async for frame in _frames(stream):

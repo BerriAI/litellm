@@ -301,6 +301,10 @@ class GuardrailTokenMaps:
         left_to_earlier_answers: Final = {placeholder: placeholder for placeholder in token_map if placeholder in held}
         self.restoring = token_map_of({**token_map, **left_to_earlier_answers}, self.restoring)
 
+    def begin_stream(self) -> TokenMap:
+        self.serves_a_stream = True
+        return self.restoring
+
     def drop(self) -> None:
         self._returned = MappingProxyType(dict.fromkeys(self._returned, _NOTHING_TO_RESTORE.values))
         self.restoring = _NOTHING_TO_RESTORE
