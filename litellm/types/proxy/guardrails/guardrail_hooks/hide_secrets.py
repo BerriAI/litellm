@@ -50,13 +50,6 @@ class HideSecretsGuardrailConfigModel(GuardrailConfigModel):
             "with a 503. 'fail_open' logs a critical error and forwards the request unredacted"
         ),
     )
-    clean_scan_cache: HideSecretsCleanScanCache | None = Field(
-        default=None,
-        description=(
-            "Redis that shares the sha256 digests of texts that scanned clean across workers and pods, so a text "
-            "is scanned once. Holds no text and no secret. Unset keeps the cache per worker"
-        ),
-    )
 
     @staticmethod
     def ui_friendly_name() -> str:

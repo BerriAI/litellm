@@ -107,12 +107,12 @@ class _DetectSecretsSettings:
             finally:
                 self._waiting[key] -= 1  # rebind-ok: count of scans waiting on this config
             if self._active is None:
-                settings: Final = transient_settings(config)
-                _ = settings.__enter__()
+                settings: Final[contextlib.AbstractContextManager[object]] = transient_settings(config)  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+                _ = settings.__enter__()  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # detect-secrets is not installed for type checking
                 try:
                     _register_plugin_classes()
                 except BaseException:
-                    _ = settings.__exit__(None, None, None)
+                    _ = settings.__exit__(None, None, None)  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # detect-secrets is not installed for type checking
                     raise
                 self._active = (key, settings)  # rebind-ok: the settings every running scan shares
             self._users += 1  # rebind-ok: scans running under the active settings
@@ -853,7 +853,7 @@ def _scan_lines(lines: Sequence[str], first_owned_line: int = 1) -> frozenset[tu
         (found_secret.secret_value, found_secret.type)
         for file in secrets.files
         for found_secret in secrets[file]
-        if found_secret.secret_value is not None and found_secret.line_number >= first_owned_line
+        if found_secret.secret_value is not None and found_secret.line_number >= first_owned_line  # pyright: ignore[reportUnknownMemberType]  # detect-secrets is not installed for type checking
     )
 
 
