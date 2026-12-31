@@ -7,6 +7,7 @@ caller which of the names the route would list are kept; the rest disappear and
 `/v1/models/{id}` answers 404 for them.
 """
 
+import asyncio
 import json
 from collections.abc import Sequence
 
@@ -34,6 +35,34 @@ class _Gate(CustomLogger):
     ) -> Sequence[str]:
         self.seen.append(tuple(model_names))
         return [*(name for name in model_names if name not in self.hidden), *self.extra]
+
+
+class _QueueWorkAfterFiltering(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.progress = asyncio.Event()
+
+    async def async_filter_listed_models(
+        self, user_api_key_dict: UserAPIKeyAuth, model_names: Sequence[str]
+    ) -> Sequence[str]:
+        asyncio.get_running_loop().call_soon(self.progress.set)
+        return model_names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", [None, "expand"])
+async def test_other_requests_can_run_before_a_large_listing_returns(
+    monkeypatch: pytest.MonkeyPatch, scope: str | None
+) -> None:
+    names = tuple(f"catalog-{index:03}" for index in range(128))
+    _install_router(monkeypatch, *(_deployment(name) for name in names))
+    gate = _QueueWorkAfterFiltering()
+    _register(monkeypatch, gate)
+
+    listed = await _v1_models(_admin() if scope else _non_admin(), scope=scope)
+
+    assert gate.progress.is_set()
+    assert listed == list(names)
 
 
 class _InferenceOnlyGate(CustomLogger):

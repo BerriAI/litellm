@@ -14467,14 +14467,31 @@ def _row_listed_as(row: "ModelInfoResponse", response_id: str) -> "ModelInfoResp
     return {**copy.deepcopy(row), "id": response_id}
 
 
-def _listed_rows(
+_ListingItem = TypeVar("_ListingItem")
+_LISTING_ROWS_PER_TURN: Final = 16
+
+
+async def _cooperative_listing(items: Iterable[_ListingItem]) -> AsyncIterator[_ListingItem]:
+    """Keep registry reads on the router's thread while letting other requests run between batches."""
+    for index, item in enumerate(items):
+        if index and index % _LISTING_ROWS_PER_TURN == 0:
+            await asyncio.sleep(0)
+        yield item
+
+
+async def _listed_rows(
     entries: Sequence[tuple[str, str]], include_metadata: bool, fallback_type: str | None, team_id: str | None
 ) -> "tuple[ModelInfoResponse, ...]":
     rows_by_lookup_id: Final = {
         lookup_id: _listed_model_info(lookup_id, lookup_id, include_metadata, fallback_type, team_id)
-        for lookup_id in dict.fromkeys(lookup_id for _, lookup_id in entries)
+        async for lookup_id in _cooperative_listing(dict.fromkeys(lookup_id for _, lookup_id in entries))
     }
-    return tuple(_row_listed_as(rows_by_lookup_id[lookup_id], response_id) for response_id, lookup_id in entries)
+    return tuple(
+        [
+            _row_listed_as(rows_by_lookup_id[lookup_id], response_id)
+            async for response_id, lookup_id in _cooperative_listing(entries)
+        ]
+    )
 
 
 async def _key_model_listing(
@@ -14541,7 +14558,7 @@ async def _key_model_listing(
         alias_lookup_id,
     )
     return _KeyModelListing(
-        rows=_listed_rows(entries, include_metadata, fallback_type, team_id or user_api_key_dict.team_id),
+        rows=await _listed_rows(entries, include_metadata, fallback_type, team_id or user_api_key_dict.team_id),
         entries=entries,
         labels=label_entries(available.described_by_served_models(listed_entries, alias_lookup_id), entries),
     )
@@ -14743,7 +14760,7 @@ async def model_list(
         admin_entries: Final = await _entries_kept_by_listing_callbacks(
             TeamModelNameTranslator.listing_entries(all_models, llm_router, settings), user_api_key_dict
         )
-        for response_id, lookup_id in admin_entries:
+        async for response_id, lookup_id in _cooperative_listing(admin_entries):
             model_info = create_model_info_response(
                 model_id=lookup_id,
                 provider="openai",
