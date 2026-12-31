@@ -2261,7 +2261,7 @@ async def _tools_after_setup(
     route_type: str | None,
     body: Mapping[str, object],
 ) -> object:
-    updated = await add_litellm_data_to_request(
+    updated: Final = await add_litellm_data_to_request(
         data={"model": "gpt-5", "messages": [{"role": "user", "content": "hello"}], **copy.deepcopy(dict(body))},
         request=_request_for("/v1/chat/completions"),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", metadata=key_metadata, team_metadata=team_metadata),
@@ -2290,7 +2290,7 @@ async def test_mcp_auto_attach_gives_a_tool_less_chat_request_the_auto_executed_
 
     assert isinstance(tools, list) and len(tools) == 1
     assert names_whole_gateway(tools[0])
-    gateway_tools, other_tools = LiteLLM_Proxy_MCP_Handler._parse_mcp_tools(tools)
+    gateway_tools, other_tools = await LiteLLM_Proxy_MCP_Handler.split_mcp_tools(tools)
     assert other_tools == []
     assert LiteLLM_Proxy_MCP_Handler.should_auto_execute_tools(gateway_tools)
 

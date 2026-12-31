@@ -1071,6 +1071,16 @@ def _key_or_team_enables_mcp_auto_attach(user_api_key_dict: UserAPIKeyAuth) -> b
     return (user_api_key_dict.team_metadata or {}).get("mcp_auto_attach") is True
 
 
+def _attaches_gateway_mcp_tools(
+    data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth, route_type: str | None
+) -> bool:
+    return (
+        route_type == "acompletion"
+        and not (data.get("tools") or data.get("functions"))
+        and _key_or_team_enables_mcp_auto_attach(user_api_key_dict)
+    )
+
+
 def drop_client_set_user_api_key_fields(
     fields: MutableMapping[str, object],  # mutable-ok: strips the request dict later hooks and logging share
 ) -> None:
@@ -4485,12 +4495,7 @@ async def add_litellm_data_to_request(
         metadata=data[_metadata_variable_name],
     )
     team_metadata: Final = user_api_key_dict.team_metadata or {}
-    client_sent_tools: Final = bool(data.get("tools") or data.get("functions"))
-    if (
-        route_type == "acompletion"
-        and not client_sent_tools
-        and _key_or_team_enables_mcp_auto_attach(user_api_key_dict)
-    ):
+    if _attaches_gateway_mcp_tools(data, user_api_key_dict, route_type):
         data["tools"] = [  # rebind-ok: data is an out-param
             {"type": "mcp", "server_url": LITELLM_PROXY_MCP_SERVER_URL, "require_approval": "never"}
         ]
