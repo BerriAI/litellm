@@ -3444,14 +3444,14 @@ class TestToolPermissionGuardrailAnthropicMessages:
     @pytest.mark.parametrize(
         ("call_type", "tool_choice", "sent_choice"),
         [
-            ("acompletion", "required", "auto"),
-            ("anthropic_messages", {"type": "any"}, {"type": "auto"}),
-            ("pass_through_endpoint", {"type": "any"}, {"type": "auto"}),
-            ("anthropic_messages", {"type": "tool", "name": "get_time"}, {"type": "auto"}),
+            ("acompletion", "required", "none"),
+            ("anthropic_messages", {"type": "any"}, {"type": "any"}),
+            ("pass_through_endpoint", {"type": "any"}, {"type": "any"}),
+            ("anthropic_messages", {"type": "tool", "name": "get_time"}, {"type": "tool", "name": "get_time"}),
         ],
         ids=["chat_required", "messages_any", "pass_through_any", "messages_named_added_tool"],
     )
-    async def test_pre_call_rewrite_leaves_claude_free_to_call_an_added_tool_once_no_listed_tool_is_left(
+    async def test_pre_call_rewrite_keeps_a_forced_choice_on_an_added_tool_where_the_route_sends_it_to_claude(
         self, call_type: CallTypesLiteral, tool_choice: object, sent_choice: object
     ) -> None:
         guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "rewrite")

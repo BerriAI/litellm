@@ -97,6 +97,9 @@ _MCP_TOOLSET_TYPE: Final = "mcp_toolset"
 _HOSTED_SERVER_NAME_FIELDS: Final = MappingProxyType({"mcp": "server_label", _MCP_TOOLSET_TYPE: "mcp_server_name"})
 _TOOL_CARRYING_INPUT_TYPES: Final = frozenset({"tool_search_output", ADDITIONAL_TOOLS_INPUT_ITEM_TYPE})
 _TOOL_CHANGE_TYPES: Final = frozenset({"tool_addition", "tool_removal"})
+_ADDED_TOOL_CALL_TYPES: Final = frozenset(
+    {CallTypes.anthropic_messages.value, CallTypes.aanthropic_messages.value, CallTypes.pass_through.value}
+)
 _REFERENCE_NAME_KEYS: Final = MappingProxyType(
     {"tool_reference": "name", "mcp_toolset_reference": "server_name", "mcp_tool_reference": "server_name"}
 )
@@ -890,11 +893,6 @@ def _kept_members(group: _MemberGroup | None, is_denied: Callable[[_ToolTarget],
 def _none_tool_choice(tool_choice: object) -> object:
     choice: Final = _object_mapping(tool_choice)
     return {"type": "none"} if choice is not None and choice.get("type") in ("tool", "any") else "none"
-
-
-def _auto_tool_choice(tool_choice: object) -> object:
-    choice: Final = _object_mapping(tool_choice)
-    return {"type": "auto"} if choice is not None and choice.get("type") in ("tool", "any") else "auto"
 
 
 def _requires_a_tool(tool_choice: object) -> bool:
@@ -1908,8 +1906,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
         removed_names: frozenset[str],
         removed_types: frozenset[str],
         tools_remain: bool,
-        added_tools_remain: bool,
-        tools_were_listed: bool,
+        added_tool_can_be_forced: bool,
     ) -> object:
         named: Final = self._get_named_tool_choice(tool_choice)
         if named is not None and named in removed_names:
@@ -1922,11 +1919,10 @@ class ToolPermissionGuardrail(CustomGuardrail):
         if choice is not None and allowed is not None:
             kept: Final = [entry for entry in allowed if not _is_removed_entry(entry, removed_names, removed_types)]
             return _with_allowed_tool_entries(choice, kept) if kept and tools_remain else _none_tool_choice(choice)
-        if tools_remain or (named is None and not _requires_a_tool(tool_choice)):
+        a_tool_can_be_forced: Final = tools_remain or added_tool_can_be_forced
+        if a_tool_can_be_forced or (named is None and not _requires_a_tool(tool_choice)):
             return tool_choice
-        if not added_tools_remain:
-            return _none_tool_choice(tool_choice)
-        return _auto_tool_choice(tool_choice) if tools_were_listed else tool_choice
+        return _none_tool_choice(tool_choice)
 
     def _modify_request_with_permission_errors(
         self,
@@ -1934,6 +1930,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
         denied_targets: frozenset[_ToolTarget],
         added: Sequence[_AddedTool],
         judged: Sequence[_AddedTool],
+        call_type: str,
     ):
         """
         Remove denied tools from the request, and relax any tool_choice that would still require one
@@ -1969,13 +1966,14 @@ class ToolPermissionGuardrail(CustomGuardrail):
         removed_types: Final = self._tool_types_in(sent_tools) - kept_types
 
         tools_remain: Final = bool(kept_listed_tools) or bool(kept_sent.mcp_servers)
+        tools_were_listed: Final = bool(listed_tools) or bool(_request_list(sent_fields, "mcp_servers"))
         rewrite_choice: Final = partial(
             self._rewritten_tool_choice,
             removed_names=removed_names,
             removed_types=removed_types,
             tools_remain=tools_remain,
-            added_tools_remain=bool(kept_added_tools),
-            tools_were_listed=bool(listed_tools) or bool(_request_list(sent_fields, "mcp_servers")),
+            added_tool_can_be_forced=bool(kept_added_tools)
+            and (call_type in _ADDED_TOOL_CALL_TYPES or not tools_were_listed),
         )
         rewritten: Final = tuple(
             self._rewritten_layer_fields(kept, rewrite_choice, removed_names, "function" in kept_types)
@@ -2165,7 +2163,9 @@ class ToolPermissionGuardrail(CustomGuardrail):
             raise _policy_violation(detection_message)
 
         if denied:
-            self._modify_request_with_permission_errors(data, frozenset(target for target, _ in denied), added, judged)
+            self._modify_request_with_permission_errors(
+                data, frozenset(target for target, _ in denied), added, judged, call_type
+            )
 
         verbose_proxy_logger.debug("Tool Permission Guardrail Pre-Call Hook: All tools allowed")
 
