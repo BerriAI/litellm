@@ -5,6 +5,7 @@ Test guardrail load balancing through the Router and ProxyLogging.
 from collections.abc import AsyncIterator, Mapping
 from contextlib import nullcontext
 from logging import DEBUG, Handler, LogRecord
+from pathlib import Path
 from queue import SimpleQueue
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -979,6 +980,63 @@ async def test_a_parallel_copy_picked_from_a_mixed_pool_still_runs_after_the_seq
     assert sequential.seen == [[{"role": "user", "content": "raw"}]] * sequential.calls
     assert sequential.calls + parallel.calls == 20
     assert masker.calls == 20
+
+
+_COUNTING_GUARDRAIL_MODULE: Final = """
+from litellm.integrations.custom_guardrail import CustomGuardrail
+
+
+class CountingGuardrail(CustomGuardrail):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._checks = 0
+
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        self._checks += 1
+        return data
+"""
+
+
+@pytest.mark.asyncio
+async def test_a_mixed_pool_loaded_from_config_runs_exactly_one_copy_on_every_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ = (tmp_path / "counting_guardrail.py").write_text(_COUNTING_GUARDRAIL_MODULE)
+    router: Final = Router(model_list=[])
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    monkeypatch.setattr(guardrail_registry, "IN_MEMORY_GUARDRAIL_HANDLER", InMemoryGuardrailHandler())
+    monkeypatch.setattr(litellm, "callbacks", [])
+    init_guardrails_v2(
+        all_guardrails=[
+            {
+                "guardrail_name": "scanner",
+                "litellm_params": {
+                    "guardrail": "counting_guardrail.CountingGuardrail",
+                    "mode": "pre_call",
+                    "default_on": True,
+                    "run_in_parallel": run_in_parallel,
+                },
+            }
+            for run_in_parallel in (False, True)
+        ],
+        config_file_path=str(tmp_path / "config.yaml"),
+        llm_router=router,
+    )
+    logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    for _ in range(40):
+        await logging.pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            data={"model": "test", "messages": [{"role": "user", "content": "raw"}]},
+            call_type="completion",
+        )
+    checks: Final = {
+        callback.run_in_parallel: getattr(callback, "_checks")
+        for callback in litellm.callbacks
+        if isinstance(callback, CustomGuardrail) and callback.guardrail_name == "scanner"
+    }
+    assert sorted(checks) == [False, True]
+    assert sum(checks.values()) == 40
+    assert min(checks.values()) > 0
 
 
 @pytest.mark.asyncio
