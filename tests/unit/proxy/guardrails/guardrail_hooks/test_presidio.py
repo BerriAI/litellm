@@ -4432,6 +4432,39 @@ async def test_a_name_the_second_reading_finds_across_an_escaped_backslash_pair_
 
 
 @pytest.mark.asyncio
+async def test_a_block_names_the_higher_scored_entity_the_second_reading_finds_on_one_value():
+    as_a_phone: Final = re.compile(r"(?<=\n)212-555-0148")
+    as_an_nhs_number: Final = re.compile(r"(?<=\n)212-555-014\d")
+    scores: Final = MappingProxyType({as_a_phone.pattern: 0.75, as_an_nhs_number.pattern: 1.0})
+    async with TestServer(
+        _regex_presidio_app(
+            PiiEntityType.PHONE_NUMBER,
+            as_a_phone,
+            as_an_nhs_number,
+            score=lambda match: scores[match.re.pattern],
+            other_types={as_an_nhs_number.pattern: PiiEntityType.UK_NHS},
+        )
+    ) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.BLOCK, PiiEntityType.UK_NHS: PiiAction.BLOCK},
+        )
+        try:
+            with pytest.raises(BlockedPiiEntityError) as blocked:
+                await guardrail.check_pii(
+                    text="printf 'Phone:\\n212-555-0148\\n' > contact.txt",
+                    output_parse_pii=False,
+                    presidio_config=None,
+                    request_data={},
+                )
+        finally:
+            await guardrail._close_http_session()
+
+    assert blocked.value.entity_type == PiiEntityType.UK_NHS
+
+
+@pytest.mark.asyncio
 async def test_a_phone_the_second_reading_finds_as_two_overlapping_matches_is_masked_whole():
     after_a_line_break: Final = re.compile(r"(?<=\n)\d{3}-\d{3}")
     before_a_line_break: Final = re.compile(r"\d{3}-\d{4}(?=\n)")

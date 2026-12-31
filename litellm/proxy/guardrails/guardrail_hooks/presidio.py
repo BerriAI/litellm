@@ -854,6 +854,10 @@ def _detection_position(item: PresidioAnalyzeResponseItem) -> tuple[int, int]:
     return (_detection_start(item), item.get("end") or 0)
 
 
+def _detection_position_best_first(item: PresidioAnalyzeResponseItem) -> tuple[int, int, float]:
+    return (*_detection_position(item), -_detection_score(item))
+
+
 def _overlaps_joined(same_type: Sequence[PresidioAnalyzeResponseItem]) -> Iterator[PresidioAnalyzeResponseItem]:
     reach: Final = tuple(accumulate((item.get("end") or 0 for item in same_type), max))
     firsts: Final = (
@@ -1629,7 +1633,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
     ) -> Sequence[PresidioAnalyzeResponseItem]:
         joined: Final = tuple(map(_same_type_overlaps_joined, found))
         if len(joined) == 1:
-            return joined[0]
+            return sorted(joined[0], key=_detection_position_best_first)
         return _OPTIONAL_PresidioPIIMasking._merge_chunked_analyze_results(text_chunks=pieces, chunk_results=joined)
 
     @staticmethod
