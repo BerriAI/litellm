@@ -114,6 +114,12 @@ def _digest(text: str) -> bytes:
 
 
 @dataclass(frozen=True, slots=True)
+class _ScanOutcome:
+    findings: Mapping[bytes, _Findings]
+    complete: bool
+
+
+@dataclass(frozen=True, slots=True)
 class _ScanBudget:
     """A request's scan time, counted from when the scan thread starts on it, so time spent waiting behind other
     requests' scans never uses it up."""
@@ -1001,12 +1007,21 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
             _register_plugin_classes()
             return _scan_lines(lines) if first_owned_line == 1 else _scan_lines(lines, first_owned_line)
 
-    def _scan_texts(self, texts: Mapping[bytes, str], budget: _ScanBudget) -> Mapping[bytes, _Findings] | None:
+    def _scan_texts(self, texts: Mapping[bytes, str], budget: _ScanBudget) -> _ScanOutcome:
         """Scan each text in the scan thread, stopping between runs of lines once the request gave up on it."""
         abandoned: Final = budget.abandoned_after(time.monotonic())
         scanned: Final = tuple((digest, self._scan(text, digest, abandoned)) for digest, text in texts.items())
         finished: Final = {digest: findings for digest, findings in scanned if findings is not None}
-        return MappingProxyType(finished) if len(finished) == len(scanned) else None
+        return _ScanOutcome(findings=MappingProxyType(finished), complete=len(finished) == len(scanned))
+
+    def _share_clean(self, scan: "asyncio.Future[_ScanOutcome]") -> None:
+        """Share every text the scan finished clean, also when its request already timed out or was cancelled,
+        so a retry on another worker or pod does not scan it again."""
+        if self._shared_clean_scans is None or scan.cancelled() or scan.exception() is not None:
+            return
+        self._shared_clean_scans.share(
+            self._clean_scan_key_prefix, (digest for digest, findings in scan.result().findings.items() if not findings)
+        )
 
     def _on_scan_timeout(self) -> None:
         if self._scan_timeout_fallback == "fail_open":
@@ -1052,11 +1067,12 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         loop: Final = asyncio.get_running_loop()
         started: Final = asyncio.Event()
 
-        def scan_once_started() -> Mapping[bytes, _Findings] | None:
+        def scan_once_started() -> _ScanOutcome:
             _ = loop.call_soon_threadsafe(started.set)
             return self._scan_texts(to_scan, budget)
 
         scan: Final = loop.run_in_executor(_scan_executor, contextvars.copy_context().run, scan_once_started)
+        scan.add_done_callback(self._share_clean)
         try:
             _ = await started.wait()
             scanned: Final = await asyncio.wait_for(asyncio.shield(scan), timeout=self._scan_timeout_seconds)
@@ -1067,19 +1083,15 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
             # A cancelled request is still logged, so it finishes redacting before the cancellation surfaces.
             with contextlib.suppress(Exception):
                 late: Final = await asyncio.shield(scan)
-                if late is not None:
-                    _ = self._finish(redact, texts, late)
+                if late.complete:
+                    _ = self._finish(redact, texts, late.findings)
             budget.stop.set()
             raise
-        if scanned is None:
+        if not scanned.complete:
             return self._on_scan_timeout()
-        return self._finish(redact, texts, scanned)
+        return self._finish(redact, texts, scanned.findings)
 
     def _finish(self, redact: Callable[[], _T], texts: Mapping[bytes, str], scanned: Mapping[bytes, _Findings]) -> _T:
-        if self._shared_clean_scans is not None:
-            self._shared_clean_scans.share(
-                self._clean_scan_key_prefix, (digest for digest, findings in scanned.items() if not findings)
-            )
         with _planned(_UseScanResults(findings={**dict.fromkeys(texts, ()), **scanned})):
             return redact()
 

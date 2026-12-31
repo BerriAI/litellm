@@ -2533,6 +2533,33 @@ async def test_a_text_one_worker_scanned_clean_is_not_scanned_again_by_another(m
 
 
 @pytest.mark.asyncio
+async def test_a_text_scanned_clean_before_its_request_timed_out_is_a_hit_on_another_worker(monkeypatch: pytest.MonkeyPatch):
+    """A fail_closed retry that lands on another worker or pod must not scan again what the first one finished."""
+    from litellm.exceptions import GuardrailRaisedException
+
+    release_slow: Final = threading.Event()
+    scanned: Final[list[str]] = []
+
+    def scan(lines: Sequence[str]) -> frozenset[tuple[str, str]]:
+        scanned.append(lines[0])
+        if lines[0] == "slow":
+            release_slow.wait(timeout=5)
+        return frozenset()
+
+    monkeypatch.setattr(secret_detection, "_scan_lines", scan)
+    store: Final = _CleanScanStore()
+    try:
+        with pytest.raises(GuardrailRaisedException):
+            await _pre_call(_worker(store, scan_timeout_seconds=0.2), _clean_message_request("finished first", "slow"))
+    finally:
+        release_slow.set()
+    await _scan_thread_drained()
+    await _writes_settled()
+    await _pre_call(_worker(store), _clean_message_request("finished first"))
+    assert scanned == ["finished first", "slow"]
+
+
+@pytest.mark.asyncio
 async def test_the_shared_cache_holds_only_digests_of_clean_texts(monkeypatch: pytest.MonkeyPatch):
     store: Final = _CleanScanStore()
     clean: Final = "nothing sensitive here"
