@@ -238,6 +238,38 @@ def test_cohere_embed_passthrough_is_costed_from_billed_units(
 
 
 
+def test_cohere_v2_chat_passthrough_is_costed_from_billed_units() -> None:
+    url_route: Final = "https://api.cohere.com/v2/chat"
+    body: Final = {
+        "id": "0b6c2f4e-1a3d-4c5e-8f7a-9b0c1d2e3f4a",
+        "finish_reason": "COMPLETE",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": "Hi!"}]},
+        "usage": {
+            "billed_units": {"input_tokens": 15, "output_tokens": 3},
+            "tokens": {"input_tokens": 510, "output_tokens": 7},
+        },
+    }
+    model_info: Final = litellm.get_model_info("command-a-03-2025", custom_llm_provider="cohere_chat")
+
+    logged: Final = PassThroughEndpointLogging().normalize_llm_passthrough_logging_payload(
+        httpx_response=httpx.Response(200, json=body, request=httpx.Request("POST", url_route)),
+        response_body=dict(body),
+        request_body={"model": "command-a-03-2025", "messages": [{"role": "user", "content": "Say hi."}]},
+        logging_obj=_passthrough_logging_obj(),
+        url_route=url_route,
+        result="",
+        start_time=_CALL_START,
+        end_time=_CALL_END,
+        cache_hit=False,
+    )
+
+    usage: Final = logged["standard_logging_response_object"].usage
+    assert (usage.prompt_tokens, usage.completion_tokens) == (15, 3)
+    assert logged["kwargs"]["response_cost"] == pytest.approx(
+        15 * model_info["input_cost_per_token"] + 3 * model_info["output_cost_per_token"]
+    )
+
+
 def _normalize_cohere_embed(url_route: str, body: Mapping[str, object], model: str) -> Mapping[str, object]:
     return PassThroughEndpointLogging().normalize_llm_passthrough_logging_payload(
         httpx_response=httpx.Response(200, json=body, request=httpx.Request("POST", url_route)),

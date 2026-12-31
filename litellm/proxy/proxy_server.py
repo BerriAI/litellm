@@ -642,6 +642,7 @@ from litellm.proxy.common_utils.anthropic_error_payload import (
     anthropic_internal_server_error_response,
     anthropic_validation_error_response,
     keeps_raised_http_status,
+    route_error_content,
     uses_anthropic_error_envelope,
 )
 from litellm.proxy.common_utils.cache_invalidation_pubsub import publish_cache_invalidation
@@ -1040,6 +1041,10 @@ from litellm.proxy.middleware.budget_reservation_release_middleware import (
     BudgetReservationReleaseMiddleware,
 )
 from litellm.proxy.middleware.litellm_response_headers_middleware import LiteLLMResponseHeadersMiddleware
+from litellm.proxy.middleware.malformed_host_header_middleware import (
+    INVALID_HOST_MESSAGE,
+    MalformedHostHeaderMiddleware,
+)
 from litellm.proxy.middleware.redis_request_batch_middleware import RedisRequestBatchMiddleware
 from litellm.proxy.plugin_routes import (
     register_plugins_from_config,
@@ -1088,7 +1093,7 @@ except ImportError:
 from fastapi.exception_handlers import http_exception_handler
 from starlette.background import BackgroundTask
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.types import Receive, Scope, Send
+from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocketState
 
 from litellm.integrations.lens.config import LensController
@@ -25588,8 +25593,36 @@ app.add_middleware(
     get_settings=lambda: get_admission_control_settings(general_settings),
     state=admission_control_state,
 )
+
+
+def _invalid_host_response(scope: Scope) -> ASGIApp:
+    otlp_response: Final = tracing_endpoints.otlp_error_response(Request(scope), status.HTTP_400_BAD_REQUEST)
+    if otlp_response is not None:
+        return SecurityHeadersMiddleware(otlp_response)
+    return SecurityHeadersMiddleware(
+        JSONResponse(
+            route_error_content(
+                scope,
+                "invalid_request_error",
+                INVALID_HOST_MESSAGE,
+                {
+                    "error": {
+                        "message": INVALID_HOST_MESSAGE,
+                        "type": "invalid_request_error",
+                        "param": None,
+                        "code": "400",
+                    }
+                },
+            ),
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+    )
+
+
+app.add_middleware(MalformedHostHeaderMiddleware, invalid_host_response=_invalid_host_response)
 app.add_middleware(AccessLogMiddleware)
 app.add_middleware(LiteLLMResponseHeadersMiddleware, include_litellm_headers=_include_litellm_headers)
+
 
 # Added last on purpose - last-added is outermost, and the client-visible URL
 # prefix must be resolved into scope["root_path"] before any inner middleware

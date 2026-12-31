@@ -9049,6 +9049,7 @@ def _look_up_model_info(
                 supports_pdf_input=_model_info.get("supports_pdf_input", None),
                 supports_embedding_image_input=_model_info.get("supports_embedding_image_input", None),
                 supports_embedding_dimensions=_model_info.get("supports_embedding_dimensions", None),
+                supports_embedding_mixed_input=_model_info.get("supports_embedding_mixed_input", None),
                 supports_native_streaming=_model_info.get("supports_native_streaming", None),
                 supports_native_structured_output=native_structured_output_support(_model_info),
                 supports_bedrock_native_structured_output=_model_info.get(
@@ -9113,6 +9114,7 @@ def _look_up_model_info(
                 token_count_responses_tool_framing=_model_info.get("token_count_responses_tool_framing", None),
                 token_count_user_turn_framing=_model_info.get("token_count_user_turn_framing", None),
                 token_count_tool_call_framing=_model_info.get("token_count_tool_call_framing", None),
+                token_count_host_rendered_tool_framing=_model_info.get("token_count_host_rendered_tool_framing", None),
                 token_count_thinking_framing=_model_info.get("token_count_thinking_framing", None),
                 token_count_non_thinking_framing=_model_info.get("token_count_non_thinking_framing", None),
                 token_count_thinking_on_by_default=_model_info.get("token_count_thinking_on_by_default", None),
