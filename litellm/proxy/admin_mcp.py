@@ -222,6 +222,32 @@ def _operations(routes: Mapping[tuple[str, str], APIRoute]) -> Mapping[str, "Ope
     return MappingProxyType({op.name: op for op in map(named, generated)})
 
 
+def select_hosted_tools(app: object, allowed: frozenset[str], *, writable: bool) -> Mapping[str, Operation]:
+    routes: Final = dict(_admin_routes(app))
+    operations: Final = _operations(routes)
+    # A name the hosted server lists means that tool, so a connector name only adds its route when no hosted tool has it
+    connector_named: Final = frozenset(
+        route for name, route in CONNECTOR_TOOL_ROUTES.items() if name in allowed and name not in operations
+    )
+    marked: Final = frozenset(
+        key for key, route in routes.items() if (route.openapi_extra or {}).get("x-litellm-admin-mcp") is True
+    )
+    default: Final = frozenset(CONNECTOR_TOOL_ROUTES.values()) | marked
+    return MappingProxyType(
+        {
+            op.operation_id: op
+            for op in operations.values()
+            if (
+                "*" in allowed
+                or op.name in allowed
+                or (op.method, op.path) in connector_named
+                or (not allowed and (op.method, op.path) in default)
+            )
+            and (op.read_only or writable)
+        }
+    )
+
+
 async def get_admin_mcp_permissions(
     auth: UserAPIKeyAuth,
     request: Request,
@@ -407,24 +433,8 @@ def _create_http_app(
     read_only: Final = os.getenv("LITELLM_ADMIN_READ_ONLY", "false").strip().lower()
     if read_only not in {"true", "false", "0", "1"}:
         raise ValueError("LITELLM_ADMIN_READ_ONLY must be true or false")
-    admin_routes: Final = dict(_admin_routes(app))
-    operations: Final = _operations(admin_routes)
-    default_routes: Final = frozenset(CONNECTOR_TOOL_ROUTES.values()) | frozenset(
-        key for key, route in admin_routes.items() if (route.openapi_extra or {}).get("x-litellm-admin-mcp") is True
-    )
-    connector_named_routes: Final = frozenset(route for name, route in CONNECTOR_TOOL_ROUTES.items() if name in allowed)
-    selected: Final = {
-        op.operation_id: op
-        for op in operations.values()
-        if (
-            "*" in allowed
-            or op.name in allowed
-            or (op.method, op.path) in connector_named_routes
-            # No list set: the connector's tools plus marked routes, which fit a model provider's tool limit
-            or (not allowed and (op.method, op.path) in default_routes)
-        )
-        and (op.read_only or read_only in {"false", "0"})
-    }
+    operations: Final = _operations(dict(_admin_routes(app)))
+    selected: Final = select_hosted_tools(app, allowed, writable=read_only in {"false", "0"})
     provider: Final = factory.from_openapi(
         app.openapi(),
         client=client,

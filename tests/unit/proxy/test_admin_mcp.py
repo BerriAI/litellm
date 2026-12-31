@@ -19,6 +19,7 @@ from litellm.proxy.admin_mcp import (
     _authorize_hosted_caller,  # pyright: ignore[reportPrivateUsage]  # the in-process hosted auth path has no public entry
     admin_mcp_lifespan,
     get_admin_mcp_permissions,
+    select_hosted_tools,
 )
 from litellm.proxy.admin_mcp_connector_names import CONNECTOR_TOOL_ROUTES
 from litellm.proxy.auth.user_api_key_auth import get_api_key, get_api_key_from_custom_header, user_api_key_auth
@@ -927,6 +928,35 @@ async def test_hosted_server_offers_the_connector_tools_that_take_json(permissio
         "get_mcp_oauth_user_credential_status",
         "list_mcp_user_credentials",
     } <= set(hosted.tools)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+async def test_the_gateways_default_hosted_tool_list_keeps_the_marked_tools_and_fits_the_tool_limit(
+    permissions_request: Request,
+) -> None:
+    await get_admin_mcp_permissions(UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN), permissions_request)
+    tools: Final = {op.name for op in select_hosted_tools(proxy_server.app, frozenset(), writable=True).values()}
+    assert {
+        "update_router_settings",
+        "get_router_settings",
+        "create_fallback",
+        "get_fallback",
+        "delete_fallback",
+        "generate_service_account_key_fn",
+        "list_mcp_user_credentials",
+    } <= tools
+    # OpenAI Chat Completions answers 400 for more than 128 tools (seen 2026-12-30), and the server adds two helpers
+    assert len(tools) <= 126
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+@pytest.mark.parametrize(
+    "saved,listed", [("list_budgets", {"list_budgets"}), ("get_key", {"info_key_fn"}), ("list_teams,list_team", {"list_team"})]
+)
+async def test_a_saved_tool_name_picks_one_hosted_tool(permissions_request: Request, saved: str, listed: set[str]) -> None:
+    await get_admin_mcp_permissions(UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN), permissions_request)
+    tools: Final = select_hosted_tools(proxy_server.app, frozenset(saved.split(",")), writable=True)
+    assert {op.name for op in tools.values()} == listed
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
