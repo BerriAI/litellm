@@ -2,7 +2,6 @@ import contextlib
 import copy
 import importlib
 import json
-import time
 import tracemalloc
 import warnings
 from collections.abc import Callable, Mapping
@@ -1782,86 +1781,6 @@ def test_unpack_defs_checks_the_budget_before_a_ref_only_chain_reaches_a_definit
 
     with pytest.raises(ValueError, match="byte budget"):
         unpack_defs(schema, defs, max_inlined_bytes=1_000)
-
-
-def _alias_chain_schema(links: int) -> dict[str, object]:
-    return {
-        "type": "object",
-        "properties": {"x": {"$ref": "#/$defs/T0"}},
-        "$defs": {**{f"T{i}": {"$ref": f"#/$defs/T{i + 1}"} for i in range(links)}, f"T{links}": {"type": "string"}},
-    }
-
-
-def _chain_of_refs_with_own_defs_schema(links: int) -> dict[str, object]:
-    own: Final = {"Local": {"type": "string"}}
-    return {
-        "type": "object",
-        "properties": {"x": {"$ref": "#/$defs/T0"}},
-        "$defs": {
-            **{f"T{i}": {"$ref": f"#/$defs/T{i + 1}", "$defs": own} for i in range(links)},
-            f"T{links}": {"type": "string", "$defs": own},
-        },
-    }
-
-
-def _nested_alias_chain_schema(links: int) -> dict[str, object]:
-    chain: Final = {f"T{i}": {"$ref": f"#/$defs/T{i + 1}"} for i in range(links)}
-    return {
-        "type": "object",
-        "properties": {
-            "x": {
-                "type": "object",
-                "properties": {"y": {"$ref": "#/$defs/T0"}},
-                "$defs": {**chain, f"T{links}": {"type": "string"}},
-            },
-            "z": {"$ref": "#/$defs/Z"},
-        },
-        "$defs": {"Z": {"type": "integer"}},
-    }
-
-
-def _scopes_pointing_back_at_a_large_definition_schema(scopes: int) -> dict[str, object]:
-    large: Final = {
-        "type": "object",
-        "properties": {
-            f"n{i}": {"type": "object", "$defs": {"L": {"type": "string"}}, "properties": {"r": {"$ref": "#/$defs/B"}}}
-            for i in range(scopes)
-        },
-        "enum": [{"v": i} for i in range(10 * scopes)],
-    }
-    return {
-        "type": "object",
-        "properties": {"x": {"$ref": "#/$defs/A"}},
-        "$defs": {"A": {"$ref": "#/$defs/T"}, "B": {"$ref": "#/$defs/T"}, "T": large},
-    }
-
-
-def _unpack_defs_cpu_seconds(schema: dict[str, object]) -> float:
-    return min(_one_unpack_defs_cpu_seconds(copy.deepcopy(schema)) for _ in range(3))
-
-
-def _one_unpack_defs_cpu_seconds(schema: dict[str, object]) -> float:
-    defs: Final = cast(dict, schema.pop("$defs"))
-    start: Final = time.process_time()
-    unpack_defs(schema, defs)
-    return time.process_time() - start
-
-
-@pytest.mark.parametrize(
-    ("build", "size"),
-    [
-        (_alias_chain_schema, 5_000),
-        (_chain_of_refs_with_own_defs_schema, 2_000),
-        (_nested_alias_chain_schema, 400),
-        (_scopes_pointing_back_at_a_large_definition_schema, 300),
-    ],
-)
-def test_unpack_defs_cpu_time_grows_linearly_with_the_schema(
-    build: Callable[[int], dict[str, object]], size: int
-) -> None:
-    small: Final = _unpack_defs_cpu_seconds(build(size))
-    large: Final = _unpack_defs_cpu_seconds(build(4 * size))
-    assert large < 8 * small, f"4x the input took {large / small:.1f}x the CPU time ({small:.3f}s -> {large:.3f}s)"
 
 
 _FOLDER_DEFINITIONS: Final = {

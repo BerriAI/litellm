@@ -89,6 +89,28 @@ def test_defs_unpacked_with_a_long_ref_chain_inside_a_nested_defs_block() -> Non
     assert defs_unpacked(schema)["properties"]["x"]["properties"] == {"y": {"type": "string"}}
 
 
+NESTED_DEFS_BLOCKS: Final = 2_000
+
+
+@pytest.mark.benchmark
+def test_defs_unpacked_with_many_nested_defs_blocks_pointing_back_at_a_large_definition() -> None:
+    large: Final = {
+        "type": "object",
+        "properties": {
+            f"n{i}": {"type": "object", "$defs": {"L": {"type": "string"}}, "properties": {"r": {"$ref": "#/$defs/B"}}}
+            for i in range(NESTED_DEFS_BLOCKS)
+        },
+        "enum": [{"v": i} for i in range(10 * NESTED_DEFS_BLOCKS)],
+    }
+    schema: Final = {
+        "type": "object",
+        "properties": {"x": {"$ref": "#/$defs/A"}},
+        "$defs": {"A": {"$ref": "#/$defs/T"}, "B": {"$ref": "#/$defs/T"}, "T": large},
+    }
+
+    assert defs_unpacked(schema)["properties"]["x"]["properties"]["n0"]["properties"] == {"r": {"$ref": "#/$defs/T"}}
+
+
 CHAINED_CODE_RUNS: Final = 2_000
 
 
