@@ -379,15 +379,26 @@ class TestOutputConfigStructuredOutput:
             "title": "Root",
         }
 
-    @pytest.mark.parametrize("combiner", ["anyOf", "oneOf", "allOf"])
-    def test_chat_strict_schema_leaves_a_ref_next_to_a_combiner_as_sent(self, combiner: str):
-        """A second combiner next to the caller's own turns a schema Perplexity accepts into one it refuses."""
-        combined: Final = {"$ref": "#/$defs/Answer", combiner: [{"$ref": "#/$defs/Answer"}]}
-        schema: Final = {"type": "object", "properties": {"combined": combined}, "$defs": {"Answer": self._ANSWER}}
+    @pytest.mark.parametrize(
+        "sibling",
+        [
+            pytest.param({"allOf": [{"$ref": "#/$defs/Answer"}]}, id="combiner"),
+            pytest.param({"required": ["text"]}, id="required"),
+            pytest.param({"enum": [{"text": "yes"}], "description": "The answer"}, id="enum-and-description"),
+        ],
+    )
+    def test_chat_strict_schema_leaves_a_ref_next_to_a_constraint_as_sent(self, sibling: Dict[str, object]):
+        """Groq and Gemini accept a ``$ref`` next to ``enum`` or ``required`` and refuse it once it sits in ``anyOf``."""
+        constrained: Final = {"$ref": "#/$defs/Answer", **sibling}
+        schema: Final = {
+            "type": "object",
+            "properties": {"constrained": constrained},
+            "$defs": {"Answer": self._ANSWER},
+        }
         request: Final = _make_request(output_format={"type": "json_schema", "schema": schema})
         chat, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
 
-        assert chat["response_format"]["json_schema"]["schema"]["properties"]["combined"] == combined
+        assert chat["response_format"]["json_schema"]["schema"]["properties"]["constrained"] == constrained
 
     def test_chat_strict_schema_moves_a_ref_with_a_description_under_any_of(self):
         """The Anthropic SDK sends a nested pydantic model with a field description as ``$ref`` plus ``description``,

@@ -138,6 +138,7 @@ def json_copy_or_original(value: _JsonValue) -> _JsonValue:
 
 _SUBSCHEMA_LIST_KEYWORDS: Final = ("anyOf", "oneOf", "allOf")
 _SUBSCHEMA_MAP_KEYWORDS: Final = ("$defs", "definitions")
+_ANNOTATION_KEYWORDS: Final = frozenset({"title", "description", "default", "examples", "deprecated", "$comment"})
 
 
 _JSON_ARRAY: Final = TypeAdapter(list[object])
@@ -154,7 +155,7 @@ def openai_strict_json_schema(schema: object) -> object:
     """New copy of a JSON schema where every object with properties forbids extra keys and requires all of them.
 
     OpenAI strict structured outputs rejects any schema that leaves an object open or a property optional, and any
-    keyword next to a ``$ref`` below the root, such as the description the Anthropic SDK writes for a nested model.
+    annotation next to a ``$ref`` below the root, such as the description the Anthropic SDK writes for a nested model.
     That ``$ref`` moves into an ``anyOf`` of one, which accepts the same values. The root stays as it is, because
     providers refuse a root ``anyOf``.
     """
@@ -176,10 +177,8 @@ def _strict_nested_schema(schema: object) -> object:
 
 
 def _ref_under_any_of(source: Mapping[str, object]) -> Mapping[str, object]:
-    if "$ref" not in source or any(key in source for key in _SUBSCHEMA_LIST_KEYWORDS):
-        return source
     rest: Final = {key: value for key, value in source.items() if key != "$ref"}
-    if all(key in _SUBSCHEMA_MAP_KEYWORDS for key in rest):
+    if "$ref" not in source or not rest or any(key not in _ANNOTATION_KEYWORDS for key in rest):
         return source
     return {"anyOf": [{"$ref": source["$ref"]}], **rest}
 
