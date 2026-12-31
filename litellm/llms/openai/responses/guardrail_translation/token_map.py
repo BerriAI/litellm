@@ -15,7 +15,7 @@ from litellm.litellm_core_utils.guardrail_token_map import (
     TokenMap,
     asks_for_a_json_reply,
     executes_or_hides_tool_calls,
-    restored_json,
+    restored_json_fields,
     restored_json_reply,
     restored_text,
     token_maps_of,
@@ -42,7 +42,6 @@ def rejects_responses_token_map(request: Mapping[str, object]) -> bool:
         return True
     offered: Final = (as_str_mapping(tool) or {} for tool in as_object_list(effective.get("tools")) or ())
     return any(executes_or_hides_tool_calls(tool) for tool in offered if tool.get("type") == "namespace")
-
 
 
 def _with_field(item: object, field: str, value: object) -> object:
@@ -136,13 +135,44 @@ class _Event:
         self.ready = final or mapped is not None
 
 
+class _JsonPrefix:
+    """Delimiters and scalar values pass through. An escape switches the caller to whole-document restoration."""
+
+    def __init__(self, tokens: TokenMap) -> None:
+        self._value: Final = StreamingTokenText(tokens, as_json=True)
+        self._document: bool | None = None
+        self._quoted = False
+
+    @property
+    def has_pending(self) -> bool:
+        return self._value.has_pending
+
+    def append(self, text: str) -> str:
+        if self._document is None and (start := text.lstrip()):
+            self._document = start.startswith(("{", "["))
+        if self._document is not True:
+            return self._value.append(text)
+        visible: Final = StringIO()
+        for index, piece in enumerate(text.split('"')):
+            if index:
+                if self._quoted:
+                    _ = visible.write(self._value.finish())
+                _ = visible.write('"')
+                self._quoted = not self._quoted
+            _ = visible.write(self._value.append(piece) if self._quoted else piece)
+        return visible.getvalue()
+
+    def finish(self) -> str:
+        return self._value.finish()
+
+
 class _DeltaStream:
     """Retain the last unsettled event so finishing its field preserves the provider's event order and IDs."""
 
     def __init__(
         self, token_map: TokenMap, document: Callable[[str], str] | None, *, structured_text: bool, output_text: bool
     ) -> None:
-        self.cursor: Final = StreamingTokenText(token_map, as_json=structured_text)
+        self.cursor: Final = _JsonPrefix(token_map) if structured_text else StreamingTokenText(token_map)
         self.offsets: Final = StreamPositions(token_map, structured=structured_text) if output_text else None
         self.buffer_document = document is not None and not structured_text
         self.released = 0
@@ -205,9 +235,9 @@ class ResponsesTokenRestorer:
 
     def document(self, kind: str) -> Callable[[str], str] | None:
         if kind == "response.function_call_arguments":
-            return lambda text: restored_json(text, self.token_map)
+            return lambda text: restored_json_fields(text, self.token_map)
         if kind == "response.output_text" and self.json_output:
-            return lambda text: restored_json_reply(text, self.token_map)
+            return lambda text: restored_json_reply(text, self.token_map, strings_only=True)
         return None
 
     def _output_part(self, part: object) -> object:

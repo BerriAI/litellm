@@ -65,6 +65,7 @@ JSON_MODEL: Final = "token-map-json"
 PERMISSIVE_POLICY_MODEL: Final = "token-map-permissive-policy"
 RESPONSES_JSON_MODEL: Final = "token-map-responses-json"
 BACKGROUND_REPLY: Final = "respond with a background run"
+NUMERIC_ALIAS: Final = "return the numeric alias alongside its count"
 SLOW_READER: Final = "reads-a-slow-stream"
 THINK_FIRST: Final = "Think first."
 CITATIONS: Final[list[JsonValue]] = ["https://crm.example"]
@@ -139,6 +140,8 @@ def _unfinished(text: str, placeholder: str) -> int:
 
 def _found_by(kind: object, text: str) -> dict[str, str]:
     match kind:
+        case "numeric":
+            return {"42": "Alice"} if "Alice" in text else {}
         case "names":
             return _numbered([NAME] if NAME in text else [], "NAME")
         case "partly_masked":
@@ -290,6 +293,21 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
             return Reply(content_type="text/event-stream", chunks=(opening, b""), abort_after=1)
         sent: Final = json.dumps(body.get("messages") or body.get("input"), ensure_ascii=False)
         placeholders: Final = list(dict.fromkeys(_PLACEHOLDERS.findall(sent)))
+        if request.target == "/v1/responses" and NUMERIC_ALIAS in sent:
+            numeric_json: Final = '{"name":"42","count":42,"source":"Report"}'
+            start: Final = numeric_json.index("Report")
+            return responses_backend(
+                "numeric",
+                stream=body.get("stream") is True,
+                text=numeric_json,
+                citation={
+                    "type": "url_citation",
+                    "start_index": start,
+                    "end_index": start + 6,
+                    "url": "https://example.org/report",
+                    "title": "Report",
+                },
+            )(request)
         if request.target == "/v1/responses" and "cite the report" in sent:
             cited_text: Final = f"{EMAIL_PLACEHOLDER} Report"
             return responses_backend(
@@ -483,6 +501,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         _guardrail(TOKEN_MAP, pii.url),
                         _guardrail(TOKEN_MAP_QUOTED_TRUE, pii.url, settings={"supports_token_map": "true"}),
                         _guardrail(TOKEN_MAP_NAMES, pii.url, kind="names"),
+                        _guardrail("token-map-numeric", pii.url, kind="numeric"),
                         _guardrail(TOKEN_MAP_PARTLY_MASKED, pii.url, kind="partly_masked"),
                         _guardrail(TOKEN_MAP_DOMAINS, pii.url, kind="domains"),
                         _guardrail(TOKEN_MAP_BRACKETED, pii.url, kind="bracketed"),
@@ -1188,6 +1207,38 @@ def test_concurrent_responses_with_the_same_call_id_restore_each_requests_value(
     with ThreadPoolExecutor(max_workers=2) as pool:
         results: Final = tuple(pool.map(lookup, (EMAIL, OTHER_EMAIL)))
     assert results == ({"who": [EMAIL]}, {"who": [OTHER_EMAIL]})
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_numeric_aliases_in_responses_json_preserve_numeric_values(rig: Rig, stream: bool) -> None:
+    response: Final = rig.gateway.request(
+        "POST",
+        "/v1/responses",
+        {
+            "model": MODEL,
+            "input": f"Alice {NUMERIC_ALIAS}",
+            "stream": stream,
+            "text": {"format": {"type": "json_object"}},
+            "guardrails": ["token-map-numeric"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    events: Final = _payloads(response.text, stream)
+    terminal: Final = object_value(events[-1]["response"]) if stream else events[0]
+    (message,) = list_value(terminal["output"])
+    (part,) = list_value(object_value(message)["content"])
+    text: Final = ResponseOutputText.model_validate(part)
+    assert json.loads(text.text) == {"name": "Alice", "count": 42, "source": "Report"}
+    (citation,) = text.annotations
+    assert citation.type == "url_citation"
+    assert text.text[citation.start_index : citation.end_index] == "Report"
+    if stream:
+        pieces: Final = (str(event["delta"]) for event in events if event.get("type") == "response.output_text.delta")
+        assert "".join(pieces) == text.text
+        (added,) = (
+            event["annotation"] for event in events if event.get("type") == "response.output_text.annotation.added"
+        )
+        assert added == citation.model_dump(exclude_none=True)
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])

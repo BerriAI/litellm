@@ -234,8 +234,13 @@ def _restored_string(json_string: str, token_map: TokenMap) -> str:
     return json_string if restored == said else json.dumps(restored, ensure_ascii=False)
 
 
-def _restored_part(part: str, token_map: TokenMap) -> str:
+def _restored_part(part: str, token_map: TokenMap, *, strings_only: bool = False) -> str:
     held: Final = _json_held_in(part)
+    if strings_only:
+        if held is None or held in token_map.values:
+            return _restored_string(part, token_map)
+        restored: Final = restored_json_fields(held, token_map)
+        return part if restored == held else json.dumps(restored, ensure_ascii=False)
     rewritten: Final = part if held is None else json.dumps(restored_json(held, token_map), ensure_ascii=False)
     if held is None or _json_held_in(rewritten) in (None, held):
         return _restored_string(part, token_map)
@@ -257,11 +262,15 @@ def restored_json(document: str, token_map: TokenMap) -> str:
     return "".join(_restored_parts(parts, token_map, are_escaped=are_escaped) for are_escaped, parts in runs)
 
 
-def restored_json_reply(text: str, token_map: TokenMap) -> str:
+def restored_json_fields(document: str, token_map: TokenMap) -> str:
+    return _JSON_STRINGS.sub(lambda field: _restored_part(field.group(), token_map, strings_only=True), document)
+
+
+def restored_json_reply(text: str, token_map: TokenMap, *, strings_only: bool = False) -> str:
     """A model asked for JSON can still answer in prose, where quotes do not mark strings."""
     if not _is_json_document(text):
         return restored_text(text, token_map, as_json=True).text
-    return restored_json(text, token_map)
+    return restored_json_fields(text, token_map) if strings_only else restored_json(text, token_map)
 
 
 @dataclass(frozen=True, slots=True)
