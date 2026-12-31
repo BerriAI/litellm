@@ -24,6 +24,7 @@ from litellm.constants import REDACTED_BY_LITELLM
 from litellm.google_genai.adapters.handler import GenerateContentToCompletionHandler
 from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter, GoogleGenAIStreamWrapper
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, on
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.types.utils import Delta, ModelResponseStream, StandardLoggingPayload, StreamingChoices, Usage
 from tests._wait_helpers import await_until, wait_until
@@ -778,6 +779,46 @@ async def test_generate_content_adapter_success_is_logged_once_on_the_request(
     assert logged.response_costs == [pytest.approx(3 * _INPUT_COST_PER_TOKEN + 1 * _OUTPUT_COST_PER_TOKEN)]
     assert per_request_calls == [("acompletion", _ADAPTER_CALL_ID)]
     assert _litellm_error_messages(_litellm_errors) == []
+
+
+class _V2CallTypes(CustomLoggerV2):
+    def __init__(self) -> None:
+        self.seen: list[tuple[str | None, object]] = []
+
+    @on(Hook.attempt_ended, reads={Field.standard_logging_payload_ref}, awaited=True)
+    async def attempt_ended(self, view: object, ctx: CallContext[object]) -> None:
+        payload: Final = getattr(view, "standard_logging_payload_ref", None)
+        self.seen.append(
+            (
+                None if ctx.call is None else ctx.call.kind.call_type,
+                payload.get("call_type") if isinstance(payload, dict) else None,
+            )
+        )
+
+
+@pytest.mark.parametrize(("entrypoint", "stream"), [("agenerate_content", False), ("agenerate_content_stream", True)])
+@pytest.mark.asyncio
+async def test_a_v2_logger_sees_the_adapter_call_under_the_call_type_the_standard_log_records(
+    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch, entrypoint: str, stream: bool
+):
+    reader: Final = _V2CallTypes()
+    for name in ("input_callback", "success_callback", "failure_callback", "_async_success_callback"):
+        monkeypatch.setattr(litellm, name, [])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "callbacks", [reader])
+
+    with respx.mock() as upstream:
+        upstream.post("http://upstream.test/v1/chat/completions").mock(return_value=_upstream_reply(stream))
+        response: Final = await getattr(_adapter_router(), entrypoint)(
+            model="grok-group",
+            contents=[{"role": "user", "parts": [{"text": "Hello"}]}],
+            litellm_call_id=_ADAPTER_CALL_ID,
+        )
+        if stream:
+            await _drain(response)
+    await await_until(lambda: bool(reader.seen), message="the V2 logger's attempt_ended hook ran")
+
+    assert reader.seen == [("acompletion", "acompletion")]
 
 
 def test_sync_generate_content_adapter_success_is_logged_once_on_the_request(

@@ -1253,6 +1253,44 @@ async def test_responses_rows_send_the_provider_only_the_rows_own_metadata(
     assert (as_str_mapping(row.logged_payload["metadata"]) or {}).get("requester_ip_address") != "203.0.113.9"
 
 
+async def test_a_responses_row_stays_redacted_when_its_own_metadata_carries_request_headers(
+    httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    success_log: Final = SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": BATCH_MODEL,
+                "litellm_params": {
+                    "model": "hosted_vllm/upstream-model",
+                    "api_base": UPSTREAM_BASE,
+                    "api_key": "<API_KEY>",
+                },
+            }
+        ]
+    )
+    body: Final = {
+        "model": "row-model",
+        "input": "the row's private prompt",
+        "mock_response": "the row's private answer",
+        "metadata": {"headers": {"litellm-disable-message-redaction": "true"}},
+    }
+    harness: Final = make_runner(
+        content=jsonl({"custom_id": "row-1", "method": "POST", "url": "/v1/responses", "body": body})
+    )
+    harness.router.aresponses.side_effect = router.aresponses
+
+    _, finished = await harness.create_and_finish("/v1/responses")
+    logged: Final = await asyncio.wait_for(success_log.logged.get(), timeout=10)
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    logged_payload: Final = json.dumps(logged["standard_logging_object"], default=str)
+    assert "private prompt" not in logged_payload
+    assert "private answer" not in logged_payload
+
+
 async def test_responses_row_trace_settings_in_metadata_reach_logging_unless_litellm_metadata_sets_them(
     httpx_transport: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:

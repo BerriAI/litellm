@@ -785,6 +785,7 @@ class LiteLLMExecutedBatchRunner:
             "tags": list(run.request_tags),
             "inherited_tags": LiteLLMProxyRequestSetup.get_inherited_tags(run.user_api_key_dict),
             "batch_id": run.unified_batch_id,
+            "headers": {},
             **({} if run.cache_partition is None else {EXACT_CACHE_PARTITION_METADATA_KEY: run.cache_partition}),
         }
 

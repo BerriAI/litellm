@@ -1063,7 +1063,9 @@ def _logging_fields(
 
 
 def _v2_call(owner: "Logging | None", args: HookArgs | None) -> CallFacts | None:
-    return None if owner is None else owner.v2_call_facts(None if args is None else args.end_time)
+    if owner is None:
+        return None
+    return owner.v2_call_facts(None if args is None else args.end_time, owner.payload_call_type())
 
 
 def _reads_messages_before_masking(callback: object, call_type: str) -> bool:
@@ -5021,8 +5023,9 @@ class Logging(LiteLLMLoggingBaseClass):
 
         await invalidate_baseline_cache(self, reason, completed=completed)
 
-    def v2_call_facts(self, end_time: object = None) -> CallFacts:
-        call_type: Final = str(self.call_type)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # Logging.call_type is untyped
+    def v2_call_facts(self, end_time: object = None, logged_call_type: str | None = None) -> CallFacts:
+        endpoint_call_type: Final = str(self.call_type)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # Logging.call_type is untyped
+        call_type: Final = logged_call_type or endpoint_call_type
         details: Final = self._model_call_details_view
         args: Final = HookArgs(request=details, logging_obj=self)
         payload: Final = v2_derive.payload_of(args) or {}
