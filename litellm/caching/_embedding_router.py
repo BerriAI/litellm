@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Final
 
 import litellm
 from litellm.constants import SEMANTIC_CACHE_EMBEDDING_TIMEOUT_SECONDS
+from litellm.litellm_core_utils.internal_call_metadata import without_logging_record_ids
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -41,8 +42,8 @@ def resolve_embedding_router(
 def build_router_embedding_metadata(
     request_metadata: Mapping[str, object] | None,
 ) -> Mapping[str, object]:
-    """Forward the caller's full metadata, flagged as a semantic-cache embedding."""
-    metadata: Final = dict(request_metadata or {})
+    """Forward the caller's metadata minus its log record ids, flagged as a semantic-cache embedding."""
+    metadata: Final = without_logging_record_ids(request_metadata or {})
     metadata["semantic-cache-embedding"] = True
     return metadata
 

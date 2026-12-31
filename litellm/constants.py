@@ -87,15 +87,20 @@ LITELLM_TRACE_CONTROL_METADATA_FIELDS: Final = frozenset(
         "trace_version",
     }
 )
-LOGGING_INTEGRATION_ID_METADATA_KEYS: Final = frozenset(
+LOGGING_RECORD_ID_METADATA_KEYS: Final = frozenset(
+    {"generation_id", "id", "run_id", "dotted_order", "span_id", "step_id"}
+)
+"""Keys that name one log record (Langfuse, LangSmith, Braintrust, Datadog LLM Obs, Literal AI), so
+a sub-call that kept them would log under the request's own record id. Dropping them lets each logger mint the
+sub-call its own id, while trace and parent keys (``trace_id``, ``existing_trace_id``, ``parent_observation_id``,
+``parent_run_id``, ``session_id``, tags) keep it beside the request in the caller's trace. ``gcs_log_id`` stays because
+the GCS bucket logger already adds a fresh uuid to every object it names from it."""
+LOGGING_INTEGRATION_ID_METADATA_KEYS: Final = LOGGING_RECORD_ID_METADATA_KEYS | frozenset(
     {
         "conversation_id",
-        "dotted_order",
         "existing_trace_id",
         "external_reference_id",
         "gcs_log_id",
-        "generation_id",
-        "id",
         "literalai_parent_id",
         "literalai_root_run_id",
         "literalai_thread_id",
@@ -103,10 +108,7 @@ LOGGING_INTEGRATION_ID_METADATA_KEYS: Final = frozenset(
         "parent_observation_id",
         "parent_run_id",
         "root_span_id",
-        "run_id",
-        "span_id",
         "span_parents",
-        "step_id",
         "thread_id",
     }
 )
@@ -211,6 +213,8 @@ DEFAULT_MAX_RETRIES: Final = get_env_int("DEFAULT_MAX_RETRIES", 2)
 # radius: each record fans out to spend logs + every callback integration.
 MAX_CALLBACK_LOG_RECORDS: Final = 1000
 DEFAULT_MAX_RECURSE_DEPTH: Final = get_env_int("DEFAULT_MAX_RECURSE_DEPTH", 100)
+# Prisma refuses a JSON column nested 128 levels deep, and a cut at depth N stores N + 1 levels
+MAX_SPEND_LOG_JSON_DEPTH: Final = min(DEFAULT_MAX_RECURSE_DEPTH, 126)
 GUARDRAIL_ROTATION_ATTEMPTS: Final = 3
 DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER = get_env_int("DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER", 10)
 DEFAULT_FAILURE_THRESHOLD_PERCENT: Final = get_env_float(
