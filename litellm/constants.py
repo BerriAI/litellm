@@ -2073,6 +2073,7 @@ UI_THEME_ASSET_MAX_SIZE_BYTES: Final = 1024 * 1024
 UI_THEME_ASSET_CACHE_MAX_ITEMS: Final = 8
 UI_THEME_ASSET_CACHE_TTL_SECONDS: Final = 3600
 UI_THEME_ASSET_MISS_CACHE_TTL_SECONDS: Final = 60
+MODEL_HUB_CACHE_TTL_SECONDS: Final = 30
 EXACT_CACHE_PARTITION_METADATA_KEY: Final = "user_api_key_exact_cache_partition"
 # Stamped as the partition for a caller with no key or user of its own: exact-cache reads and writes are skipped.
 EXACT_CACHE_NO_PARTITION: Final = ""
