@@ -36,6 +36,7 @@ UNRESTORABLE_TOKEN_MAP: Final = (
 _HTML_SAFE: Final = str.maketrans({"<": "\\u003c", ">": "\\u003e", "&": "\\u0026"})
 _VALUES: Final = TypeAdapter(dict[Annotated[str, Field(min_length=1)], str], config=ConfigDict(strict=True))
 _JSON_STRINGS: Final = re.compile(r'("(?:[^"\\]+|\\.)*(?:"|\\?\Z))', re.DOTALL)
+_JSON_BOUNDARIES: Final = re.compile(r'(\\[\s\S]?|")')
 _MEMBER_SEPARATOR: Final = re.compile(r"\s*:")
 _JSON_STRING: Final = TypeAdapter(str)
 _JSON_DOCUMENT: Final[TypeAdapter[Mapping[str, object] | tuple[object, ...]]] = TypeAdapter(
@@ -295,45 +296,48 @@ class StreamingJsonReply:
         self._outside = ""
         self._released = 0
         self._document: bool | None = None
-        self._quoted = False
-        self._start_of_string = False
+        self._field: StringIO | None = None
+        self._field_released = 0
         self._possible_key = False
-        self._nested: StringIO | None = None
+        self._held = False
+        self._slash = ""
         self._wait = False
 
     @property
     def has_pending(self) -> bool:
-        return self._wait or self._nested is not None or self._value.has_pending
+        return self._wait or self._held or bool(self._slash) or self._value.has_pending
 
     def _piece(self, piece: str, *, boundary: bool) -> str:
-        if not self._quoted and (syntax := piece.rstrip()):
-            self._possible_key = syntax.endswith(("{", ","))
-        string_value: Final = self._quoted and not self._possible_key
-        if string_value and self._start_of_string and piece:
-            self._start_of_string = False
-            if piece[0].isspace():
-                self._wait = True
-                return ""
-            if piece.startswith(("[", "{")):
-                self._nested = StringIO()
-        if self._nested is not None:
-            _ = self._nested.write(piece)
-            if not boundary:
-                return ""
-            held: Final = self._nested.getvalue()
-            self._nested = None
-            candidate: Final = _restored_part(f'"{held}"', self._tokens, strings_only=True)[1:-1]
-            prose: Final = restored_text(held, self._tokens, as_json=True).text
-            self._wait = candidate != prose
-            return "" if self._wait else candidate
+        field: Final = self._field
+        if field is not None:
+            if not field.tell() and (piece.startswith(("[", "{")) or piece[:1].isspace()):
+                self._held = True
+            _ = field.write(piece)
+            if self._held:
+                if not boundary:
+                    return ""
+                raw: Final = field.getvalue()
+                prose: Final = restored_text(raw, self._tokens, as_json=True).text
+                candidate: Final = (
+                    raw if self._possible_key else _restored_part(f'"{raw}"', self._tokens, strings_only=True)[1:-1]
+                )
+                _ = self._value.finish()
+                self._held = False
+                self._wait = candidate != prose
+                return "" if self._wait else candidate[self._field_released :]
         settled: Final = self._value.append(piece) + (self._value.finish() if boundary else "")
-        if string_value:
+        if field is not None and not self._possible_key:
+            self._field_released += len(settled)
             return settled
-        raw: Final = self._outside + piece
-        if not raw.startswith(settled) or (not self._value.has_pending and raw != settled):
+        written: Final = self._outside + piece
+        if not written.startswith(settled) or (not self._value.has_pending and written != settled):
             self._wait = True
             return ""
-        self._outside = raw[len(settled) :]
+        self._outside = written[len(settled) :]
+        if field is not None:
+            self._field_released += len(settled)
+        elif syntax := piece.rstrip():
+            self._possible_key = syntax.endswith(("{", ","))
         return settled
 
     def _visible(self, text: str) -> str:
@@ -341,19 +345,26 @@ class StreamingJsonReply:
             self._document = start.startswith(("{", "["))
         if self._document is False:
             return self._value.append(text)
-        if "\\" in text:
-            self._wait = True
-            return ""
-        pieces: Final = text.split('"')
         visible: Final = StringIO()
-        for at, piece in enumerate(pieces):
-            _ = visible.write(self._piece(piece, boundary=(boundary := at < len(pieces) - 1)))
+        source: Final = self._slash + text
+        self._slash = ""
+        for part in _JSON_BOUNDARIES.split(source):
+            if part == "\\":
+                self._slash = part
+                break
+            if part.startswith("\\"):
+                if self._field is None:
+                    self._wait = True
+                    break
+                self._held = True
+            boundary: Final = part == '"'
+            _ = visible.write(self._piece("" if boundary else part, boundary=boundary))
             if self._wait:
                 break
             if boundary:
                 _ = visible.write('"')
-                self._quoted = not self._quoted
-                self._start_of_string = self._quoted
+                self._field = StringIO() if self._field is None else None
+                self._field_released = 0
         return visible.getvalue()
 
     def append(self, text: str) -> str:
