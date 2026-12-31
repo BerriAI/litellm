@@ -1660,7 +1660,15 @@ async def _get_tools_from_mcp_servers(
                 for key, outcome in server_outcomes.items()
             }
 
-            metadata_dict: Final = litellm_logging_obj.model_call_details.get("metadata")
+            raw_metadata: Final = litellm_logging_obj.model_call_details.get("metadata")
+            litellm_params: Final = litellm_logging_obj.model_call_details.get("litellm_params")
+            metadata_dict: Final = (
+                raw_metadata
+                if isinstance(raw_metadata, dict)
+                else litellm_params.get("metadata")
+                if isinstance(litellm_params, dict)
+                else None
+            )
             if isinstance(metadata_dict, dict):
                 spend_meta = metadata_dict.get("spend_logs_metadata")
                 if not isinstance(spend_meta, dict):

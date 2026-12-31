@@ -5925,7 +5925,14 @@ async def test_call_mcp_tool_logs_failure_via_post_call_failure_hook():
 
 
 @pytest.mark.asyncio
-async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enabled() -> None:
+@pytest.mark.parametrize(
+    "metadata_location",
+    [
+        pytest.param("top_level", id="top-level-metadata"),
+        pytest.param("litellm_params", id="litellm-params-metadata"),
+    ],
+)
+async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enabled(metadata_location: str) -> None:
     """
     Regression test for 872e5b98...:
     Ensure list-tools logging path calls `async_success_handler` when enabled.
@@ -5957,7 +5964,12 @@ async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enab
     )
 
     dummy_logging_obj = MagicMock()
-    dummy_logging_obj.model_call_details = {"metadata": {"spend_logs_metadata": {}}}
+    metadata_holder: dict[str, object] = {"spend_logs_metadata": {}}
+    dummy_logging_obj.model_call_details = (
+        {"metadata": metadata_holder}
+        if metadata_location == "top_level"
+        else {"litellm_params": {"metadata": metadata_holder}}
+    )
     callback_finished: Final = asyncio.Event()
     dummy_logging_obj.async_success_handler = AsyncMock(side_effect=lambda **_: callback_finished.set())
     function_setup_kwargs = {}
@@ -6009,7 +6021,7 @@ async def test_get_tools_from_mcp_servers_logs_list_tools_to_spendlogs_when_enab
     assert dummy_logging_obj.async_success_handler.await_args.kwargs["result"] == [tool_1.model_dump(mode="json")]
     assert function_setup_kwargs["metadata"]["tags"] == ["team-a"]
 
-    spend_meta = dummy_logging_obj.model_call_details["metadata"]["spend_logs_metadata"]
+    spend_meta = metadata_holder["spend_logs_metadata"]
     assert spend_meta["tool_count_total"] == 1
     assert spend_meta["allowed_server_count"] == 1
     assert spend_meta["per_server_tool_counts"]["server_a"] == 1
