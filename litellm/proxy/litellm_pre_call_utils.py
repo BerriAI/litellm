@@ -169,7 +169,6 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
 )
 from litellm.proxy.spend_tracking.carried_budget_state import carried_budget_metadata
 from litellm.types.caching import ExactCacheScope
-from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.integrations.anthropic_cache_control_hook import GATEWAY_INJECTED_CACHE_METADATA_KEY
 from litellm.types.proxy.auth.customer_hierarchy import customer_budget_scopes_metadata
 from litellm.types.proxy.auth.user_api_key_auth import jwt_session_key
@@ -1398,13 +1397,6 @@ def _nested_config_without_client_prompt_text(key: str, value: object) -> object
 
 
 def without_client_prompt_text_params(data: Mapping[str, object]) -> Mapping[str, object]:
-    stripped: Final = sorted(_CLIENT_PROMPT_TEXT_FIELDS & data.keys())
-    if stripped:
-        verbose_proxy_logger.debug(
-            "Stripped client-supplied prompt text fields from a guarded request: %s. Set "
-            "`allow_client_prompt_text_params: true` on the key or team metadata to keep them.",
-            ", ".join(stripped),
-        )
     return {
         key: _nested_config_without_client_prompt_text(key, value)
         if key in ("router_settings_override", "user_config")
@@ -1413,22 +1405,23 @@ def without_client_prompt_text_params(data: Mapping[str, object]) -> Mapping[str
     }
 
 
-def drop_unguarded_client_prompt_text(
+def drop_client_prompt_text_when_guarded(
     data: MutableMapping[str, object],  # mutable-ok: strips the request body every later pre-call step reads
     user_api_key_dict: UserAPIKeyAuth,
-    request_has_guardrails: Callable[[Mapping[str, object], GuardrailEventHooks], bool],
+    input_may_be_read: Callable[[Mapping[str, object]], bool],
 ) -> None:
-    """These params add text to the prompt inside the provider call, after the input guardrails ran, so a guarded
-    request drops the caller's values and keeps the deployment's. An unguarded request keeps them, since no
+    """These params add text to the prompt inside the provider call, after the input guardrails ran, so a request
+    something may read drops the caller's values and keeps the deployment's. Other requests keep them, since no
     guardrail is skipped."""
     if _key_or_team_allows_client_prompt_text_params(user_api_key_dict):
         return
-    if not (
-        request_has_guardrails(data, GuardrailEventHooks.pre_call)
-        or request_has_guardrails(data, GuardrailEventHooks.during_call)
-    ):
-        return
     kept: Final = without_client_prompt_text_params(data)
+    if kept == data or not input_may_be_read(data):
+        return
+    verbose_proxy_logger.debug(
+        "Dropped client-supplied prompt text params from a request a guardrail may read. Set "
+        "`allow_client_prompt_text_params: true` on the key or team metadata to keep them."
+    )
     data.clear()
     data.update(kept)
 

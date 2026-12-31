@@ -21091,19 +21091,35 @@ class _DefaultOnInputGuardrail(CustomGuardrail):
         return data
 
 
+def _input_guardrail(*, default_on: bool) -> CustomGuardrail:
+    from litellm.types.guardrails import GuardrailEventHooks
+
+    return _DefaultOnInputGuardrail(
+        guardrail_name="input-filter", event_hook=GuardrailEventHooks.pre_call, default_on=default_on
+    )
+
+
+class _ContentReadingHook(CustomLogger):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        return data
+
+
 async def _outbound_messages(
-    monkeypatch: pytest.MonkeyPatch, *, guarded: bool, caller: ProxyUserAPIKeyAuth, body: Mapping[str, object]
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    guarded: bool,
+    caller: ProxyUserAPIKeyAuth,
+    body: Mapping[str, object],
+    callbacks: Sequence[object] | None = None,
+    fallback_guardrails: Sequence[str] = (),
 ) -> tuple[str, str]:
     from litellm.proxy.proxy_server import ProxyConfig as RealProxyConfig
-    from litellm.types.guardrails import GuardrailEventHooks
 
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(
         litellm,
         "callbacks",
-        [_DefaultOnInputGuardrail(guardrail_name="input-filter", event_hook=GuardrailEventHooks.pre_call, default_on=True)]
-        if guarded
-        else [],
+        list(callbacks) if callbacks is not None else [_input_guardrail(default_on=True)] if guarded else [],
     )
     router: Final = Router(
         model_list=[
@@ -21123,6 +21139,7 @@ async def _outbound_messages(
                     "api_base": _PROMPT_TEXT_FALLBACK_API_BASE,
                     "ensure_alternating_roles": True,
                     "assistant_continue_message": {"role": "assistant", "content": "deployment continue"},
+                    **({"guardrails": list(fallback_guardrails)} if fallback_guardrails else {}),
                 },
             },
         ],
@@ -21233,3 +21250,53 @@ async def test_a_guarded_request_drops_prompt_text_from_the_keys_router_settings
 
     assert "zebracorn" not in fallback
     assert "deployment continue" in fallback
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_can_fall_back_to_a_model_with_its_own_guardrail_drops_the_callers_continue_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary, fallback = await _outbound_messages(
+        monkeypatch,
+        guarded=False,
+        caller=ProxyUserAPIKeyAuth(api_key="hashed-key"),
+        body=_CLIENT_CONTINUE_BODY,
+        callbacks=[_input_guardrail(default_on=False)],
+        fallback_guardrails=("input-filter",),
+    )
+
+    assert "zebracorn" not in primary
+    assert "zebracorn" not in fallback
+    assert "deployment continue" in fallback
+
+
+@pytest.mark.asyncio
+async def test_a_custom_pre_call_hook_counts_as_reading_the_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    primary, fallback = await _outbound_messages(
+        monkeypatch,
+        guarded=False,
+        caller=ProxyUserAPIKeyAuth(api_key="hashed-key"),
+        body=_CLIENT_CONTINUE_BODY,
+        callbacks=[_ContentReadingHook()],
+    )
+
+    assert "zebracorn" not in primary
+    assert "zebracorn" not in fallback
+
+
+@pytest.mark.asyncio
+async def test_a_pre_call_hook_that_ships_with_litellm_does_not_count_as_reading_the_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.hooks.cache_control_check import _PROXY_CacheControlCheck
+
+    primary, fallback = await _outbound_messages(
+        monkeypatch,
+        guarded=False,
+        caller=ProxyUserAPIKeyAuth(api_key="hashed-key"),
+        body=_CLIENT_CONTINUE_BODY,
+        callbacks=[_PROXY_CacheControlCheck()],
+    )
+
+    assert "zebracorn" in primary
+    assert "zebracorn" in fallback

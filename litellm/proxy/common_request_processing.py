@@ -440,7 +440,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     bind_v2_request_scope,
     check_customer_request_model_access,
     customer_request_auth,
-    drop_unguarded_client_prompt_text,
+    drop_client_prompt_text_when_guarded,
     get_metadata_variable_name,
     global_then_key_alias_target,
     is_custom_guardrail_billing_prepared,
@@ -4216,10 +4216,10 @@ class ProxyBaseLLMRequestProcessing:
         prefetch_model = self.data.get("model")
         if llm_router is not None and isinstance(prefetch_model, str):
             RoutingContext(llm_router).arm_read_prefetch(prefetch_model, self.data)
-        drop_unguarded_client_prompt_text(
+        drop_client_prompt_text_when_guarded(
             cast("MutableMapping[str, object]", self.data),  # cast-ok: the request body is an untyped JSON dict
             user_api_key_dict,
-            proxy_logging_obj.request_has_pre_call_guardrails,
+            partial(proxy_logging_obj.request_input_may_be_read, llm_router=llm_router),
         )
         messages_before_hooks: Final = _messages_beside_responses_input(
             cast("Mapping[str, object]", self.data),  # cast-ok: the request body is an untyped JSON dict
