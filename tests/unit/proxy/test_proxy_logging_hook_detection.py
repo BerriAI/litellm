@@ -1189,6 +1189,18 @@ async def test_post_call_stream_guardrail_serves_no_chunk_left_empty_by_the_toke
 
 
 @pytest.mark.asyncio
+async def test_post_call_stream_guardrail_serves_the_first_prompt_token_ids_a_held_back_choice_sent(monkeypatch):
+    held_back = (
+        _completion_chunk("", [11], prompt_token_ids=[9707, 11, 220]),
+        _completion_chunk("", [220], prompt_token_ids=[9707]),
+    )
+
+    served = [chunk async for chunk in _guarded_completions_stream(monkeypatch, "MASK", held_back)]
+
+    assert [getattr(chunk.choices[0], "prompt_token_ids", None) for chunk in served] == [[9707, 11, 220]]
+
+
+@pytest.mark.asyncio
 async def test_iterator_stream_guardrail_moves_each_choices_prompt_token_ids_to_its_first_served_chunk(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

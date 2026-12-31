@@ -282,6 +282,15 @@ _COUNT_PROMPT_IDS: Final = [2507, 311, 2326, 25]
             [(0, _SAY_HI_PROMPT_IDS), (1, _COUNT_PROMPT_IDS)],
         ),
         (
+            (
+                _completion_chunk(" What", "length", index=0, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[3555]),
+                _completion_chunk("", None, index=1, prompt_token_ids=_COUNT_PROMPT_IDS, token_ids=[11]),
+                _completion_chunk("", None, index=1, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[12]),
+                _completion_chunk(" 5", "stop", index=1, prompt_token_ids=None, token_ids=[20]),
+            ),
+            [(0, _SAY_HI_PROMPT_IDS), (1, _COUNT_PROMPT_IDS)],
+        ),
+        (
             (_completion_chunk(" What", None, token_ids=[3555]), _completion_chunk(" is", "length", token_ids=[374])),
             [],
         ),
@@ -293,6 +302,7 @@ _COUNT_PROMPT_IDS: Final = [2507, 311, 2326, 25]
         "two-prompts-interleaved",
         "second-choice-starts-after-the-first-finishes",
         "held-chunks-repeat-the-ids",
+        "held-chunks-send-another-list",
         "not-asked-for",
     ],
 )
@@ -365,7 +375,7 @@ def test_text_completion_stream_relays_vllm_prompt_token_ids_but_holds_back_toke
         for choice in choices
         if choice.get("prompt_token_ids") is not None
     ) == list(expected)
-    assert [choice.get("token_ids") for choice in choices if choice.get("token_ids") is not None] == []
+    assert [choice.index for choice in choices if "token_ids" in choice] == []
     assert all(
         choice.get("text") or choice.get("finish_reason")
         for choice in choices

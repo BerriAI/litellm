@@ -3369,8 +3369,15 @@ _COUNT_PROMPT_IDS: Final = [2507, 311, 2326, 25]
             ),
             [_SAY_HI_PROMPT_IDS, _COUNT_PROMPT_IDS],
         ),
+        (
+            (
+                _vllm_chat_chunk(0, " What", token_ids=[3555], prompt_token_ids=_SAY_HI_PROMPT_IDS),
+                _vllm_chat_chunk(0, " is", "length", token_ids=[374], prompt_token_ids=_COUNT_PROMPT_IDS),
+            ),
+            [_SAY_HI_PROMPT_IDS],
+        ),
     ],
-    ids=["one-choice", "two-choices"],
+    ids=["one-choice", "two-choices", "a-later-chunk-sends-another-list"],
 )
 def test_stream_chunk_builder_keeps_each_choices_vllm_prompt_token_ids_from_its_first_chunk(
     chunks: Sequence[ModelResponseStream], expected: Sequence[Sequence[int]]
