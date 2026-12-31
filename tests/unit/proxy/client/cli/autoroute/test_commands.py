@@ -60,6 +60,7 @@ def _silence_signal_handling(monkeypatch):
 
 
 def _record_a_crashed_session_whose_pid_another_account_now_owns(monkeypatch, tmp_path, *, port_is_free: bool):
+    monkeypatch.setattr(process_module, "_command_line", lambda pid: None)
     _config_path, _log_path, claude_settings_path, backup_path, pid_record_path = _patch_paths(monkeypatch, tmp_path)
     write_backup(ClaudeBackupRecord(existed=True, content={"theme": "dark"}), backup_path)
     claude_settings_path.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1234"}}))
@@ -844,6 +845,21 @@ class TestStopCommand:
         assert not backup_path.exists()
         assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
 
+    def test_clears_a_pid_record_with_a_port_out_of_range_and_still_restores_settings(self, monkeypatch, tmp_path):
+        _config_path, _log_path, claude_settings_path, backup_path, pid_record_path = _patch_paths(
+            monkeypatch, tmp_path
+        )
+        write_backup(ClaudeBackupRecord(existed=True, content={"theme": "dark"}), backup_path)
+        claude_settings_path.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1234"}}))
+        pid_record_path.write_text(json.dumps({"pid": 4242, "port": 65536, "config_path": "c", "log_path": "l"}))
+
+        result = self.runner.invoke(stop)
+
+        assert result.exit_code == 0, result.output
+        assert "invalid or unexpected JSON" in result.output
+        assert not pid_record_path.exists()
+        assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
+
     @pytest.mark.parametrize("recorded_pid", [1, 0, -1])
     def test_never_signals_a_pid_record_naming_init_or_a_process_group_and_still_restores_settings(
         self, monkeypatch, tmp_path, recorded_pid
@@ -884,6 +900,34 @@ class TestStopCommand:
         assert not backup_path.exists()
         assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
 
+    def test_never_signals_a_process_that_took_the_pid_even_while_another_program_holds_the_port(
+        self, monkeypatch, tmp_path
+    ):
+        _config_path, _log_path, claude_settings_path, backup_path, pid_record_path = _patch_paths(
+            monkeypatch, tmp_path
+        )
+        write_backup(ClaudeBackupRecord(existed=True, content={"theme": "dark"}), backup_path)
+        claude_settings_path.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1234"}}))
+        write_pid_record(PidRecord(pid=4242, port=1234, config_path="c", log_path="l"), pid_record_path)
+        signalled: list[int] = []
+
+        def _record(_pid: int, sig: int) -> None:
+            if sig != 0:
+                signalled.append(sig)
+
+        monkeypatch.setattr(process_module.os, "getsid", lambda pid: pid, raising=False)
+        monkeypatch.setattr(process_module.os, "killpg", _record, raising=False)
+        monkeypatch.setattr(process_module.os, "kill", _record)
+        monkeypatch.setattr(process_module, "_command_line", lambda pid: "-zsh")
+        monkeypatch.setattr(process_module, "is_port_available", lambda port: False)
+
+        result = self.runner.invoke(stop)
+
+        assert result.exit_code == 0, result.output
+        assert signalled == []
+        assert not pid_record_path.exists()
+        assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
+
     @pytest.mark.parametrize(
         ("record_age_seconds", "port_is_free", "expected_signals"),
         [(120, True, []), (120, False, [signal.SIGTERM]), (0, True, [signal.SIGTERM])],
@@ -916,6 +960,7 @@ class TestStopCommand:
         monkeypatch.setattr(process_module.os, "killpg", _record_then_exit, raising=False)
         monkeypatch.setattr(process_module.os, "kill", _record_then_exit)
         monkeypatch.setattr(process_module, "is_port_available", lambda port: port_is_free)
+        monkeypatch.setattr(process_module, "_command_line", lambda pid: None)
 
         result = self.runner.invoke(stop)
 

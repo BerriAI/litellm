@@ -3,6 +3,7 @@ import locale
 import os
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -522,6 +523,11 @@ class TestLaunchProxy:
         assert proxy_environment["SSL_CERT_FILE"] == "corp-ca.pem"
 
 
+@pytest.fixture
+def platform_shows_no_command(monkeypatch):
+    monkeypatch.setattr(process_module, "_command_line", lambda pid: None)
+
+
 def _raise_process_lookup(_pid: int) -> int:
     raise ProcessLookupError
 
@@ -614,6 +620,77 @@ def test_terminate_does_not_escalate_once_the_proxy_has_stopped(monkeypatch):
     assert [sig for sig in sent if sig != 0] == [signal.SIGTERM]
 
 
+_PROXY_ON_4321 = "/usr/bin/python3 -m litellm.proxy.proxy_cli --config /h/config.yaml --port 4321 --host 127.0.0.1"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
+@pytest.mark.parametrize(
+    ("signal_answer", "command", "port_is_free", "expected"),
+    [
+        (None, _PROXY_ON_4321, True, True),
+        (None, "-zsh", False, False),
+        (None, _PROXY_ON_4321.replace("4321", "43210"), False, False),
+        (PermissionError, _PROXY_ON_4321, False, True),
+        (PermissionError, "/usr/sbin/sshd -D", False, False),
+    ],
+    ids=[
+        "proxy_still_starting_before_it_binds_its_port",
+        "own_shell_that_took_the_pid_while_another_program_holds_the_port",
+        "another_proxy_on_a_different_port",
+        "another_accounts_proxy_on_the_recorded_port",
+        "another_accounts_daemon_while_another_program_holds_the_port",
+    ],
+)
+def test_a_recorded_pid_counts_as_running_only_when_it_runs_the_proxy_on_the_recorded_port(
+    monkeypatch, signal_answer, command, port_is_free, expected
+):
+    def _answer(_pgid: int, _sig: int) -> None:
+        if signal_answer is not None:
+            raise signal_answer
+
+    monkeypatch.setattr(process_module.os, "getsid", lambda pid: pid)
+    monkeypatch.setattr(process_module.os, "killpg", _answer)
+    monkeypatch.setattr(process_module, "_command_line", lambda pid: command)
+    monkeypatch.setattr(process_module, "is_port_available", lambda port: port_is_free)
+
+    assert is_running(4242, 4321) is expected
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_the_command_line_names_a_live_process_and_nothing_for_a_zombie_or_a_gone_pid():
+    child = subprocess.Popen([sys.executable, "-I", "-c", "pass"])
+    try:
+        assert "pytest" in (process_module._command_line(os.getpid()) or "")
+        deadline = time.monotonic() + 30
+        while Path(f"/proc/{child.pid}/stat").read_text().split(") ", 1)[1][0] != "Z" and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+        assert process_module._command_line(child.pid) is None
+    finally:
+        child.wait()
+    assert process_module._command_line(child.pid) is None
+
+
+@pytest.mark.parametrize(
+    ("stdout", "returncode", "expected"),
+    [
+        ("Ss   " + _PROXY_ON_4321 + "\n", 0, _PROXY_ON_4321),
+        ("Z    (python3.12)\n", 0, None),
+        ("", 1, None),
+    ],
+    ids=["live_proxy", "zombie", "gone"],
+)
+def test_macos_reads_the_command_line_from_ps(monkeypatch, stdout, returncode, expected):
+    monkeypatch.setattr(process_module.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        process_module.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(a[0], returncode, stdout=stdout, stderr=""),
+    )
+
+    assert process_module._command_line(4242) == expected
+
+
 class _ProxyHeldUnreapedByAnotherLite:
     """What `lite autoroute stop` sees while a `lite autoroute start` in another terminal still holds the proxy: SIGTERM
     makes it exit, and from then on macOS refuses its group with EPERM while its zombie still accepts a signal by
@@ -678,7 +755,7 @@ def _refuse(_pid: int, _sig: int) -> None:
     ],
 )
 def test_a_recorded_pid_this_user_may_not_signal_counts_as_running_only_while_the_proxy_port_is_held(
-    monkeypatch, session_of, port_is_free, expected
+    monkeypatch, platform_shows_no_command, session_of, port_is_free, expected
 ):
     monkeypatch.setattr(process_module.os, "getsid", session_of)
     monkeypatch.setattr(process_module.os, "killpg", _refuse)
@@ -695,7 +772,7 @@ def test_a_recorded_pid_this_user_may_not_signal_counts_as_running_only_while_th
     ids=["proxy_holding_its_port", "pid_reused_after_the_proxy_exited", "proxy_still_starting"],
 )
 def test_a_live_recorded_pid_this_user_may_signal_counts_as_running_only_while_the_port_is_in_use_or_it_is_starting(
-    monkeypatch, starting, port_is_free, expected
+    monkeypatch, platform_shows_no_command, starting, port_is_free, expected
 ):
     monkeypatch.setattr(process_module.os, "getsid", lambda pid: pid)
     monkeypatch.setattr(process_module.os, "killpg", lambda _pgid, _sig: None)
@@ -910,6 +987,14 @@ class TestPidRecordRoundTrip:
         with pytest.raises(UpError, match="names a pid of 1 or below"):
             read_pid_record(path)
 
+    @pytest.mark.parametrize("recorded_port", [0, 65536])
+    def test_read_refuses_a_port_no_proxy_can_listen_on(self, tmp_path, recorded_port):
+        path = tmp_path / "pid.json"
+        path.write_text(json.dumps({"pid": 123, "port": recorded_port, "config_path": "c", "log_path": "l"}))
+
+        with pytest.raises(UpError, match="invalid or unexpected JSON"):
+            read_pid_record(path)
+
     @pytest.mark.parametrize(("age_seconds", "expected"), [(0, True), (120, False)], ids=["just_written", "stale"])
     def test_a_record_counts_as_fresh_only_while_its_proxy_may_still_be_starting(self, tmp_path, age_seconds, expected):
         path = tmp_path / "pid.json"
@@ -943,7 +1028,7 @@ class TestPidRecordRoundTrip:
 
 
 class TestIsRunning:
-    def test_current_process_holding_the_port_is_running(self):
+    def test_current_process_holding_the_port_is_running(self, platform_shows_no_command):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen()

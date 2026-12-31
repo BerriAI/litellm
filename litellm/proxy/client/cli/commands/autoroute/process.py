@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Annotated, Final
+from typing import Annotated, Final, Literal
 
 import click
 import requests
@@ -37,7 +37,7 @@ class PidRecord:
     the user owns, since killpg(1) is kill(-1)."""
 
     pid: Annotated[int, Field(gt=1)]
-    port: int
+    port: Annotated[int, Field(ge=1, le=65535)]
     config_path: str
     log_path: str
 
@@ -393,17 +393,58 @@ def _responds(pid: int, *, whole_group: bool, refusal_means_exited: bool = False
     return True
 
 
-def is_running(pid: int, port: int, *, starting: bool = False) -> bool:
-    """A recorded pid counts as the proxy only while the proxy's port is in use, since a free port means the proxy is
-    gone and another process got its pid. A proxy still starting has not bound its port yet, so then a live pid this
-    user may signal counts."""
+_PROXY_MODULE: Final = "litellm.proxy.proxy_cli"
+
+
+def _command_line(pid: int) -> str | None:
+    """What a live process with this pid runs, or None when it is gone, a zombie, or the platform does not say."""
+    if sys.platform.startswith("linux"):
+        try:
+            command: Final = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        except OSError:
+            return None
+        return command.strip() or None
+    if sys.platform != "darwin":
+        return None
+    try:
+        shown: Final = subprocess.run(
+            ["ps", "-o", "stat=,command=", "-p", str(pid)], capture_output=True, text=True, timeout=5, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    state, _, listed = shown.stdout.strip().partition(" ")
+    return listed.strip() if shown.returncode == 0 and not state.startswith("Z") and listed.strip() else None
+
+
+def _runs_the_proxy(pid: int, port: int) -> bool | None:
+    command: Final = _command_line(pid)
+    if command is None:
+        return None
+    return _PROXY_MODULE in command and f" --port {port} " in f" {command} "
+
+
+def _answer_to_signal_zero(pid: int, port: int) -> Literal["gone", "refused", "alive"]:
     try:
         _signal_proxy(pid, 0, whole_group=_leads_proxy_session(pid, port))
     except ProcessLookupError:
-        return False
+        return "gone"
     except PermissionError:
-        return not is_port_available(port)
-    return starting or not is_port_available(port)
+        return "refused"
+    return "alive"
+
+
+def is_running(pid: int, port: int, *, starting: bool = False) -> bool:
+    """A recorded pid counts as the proxy when its process runs the proxy on the recorded port, since a pid another
+    process took after the proxy exited can still lead a session and find its port busy. Where the platform does not
+    show the command, it counts only while the port is in use, or while a proxy this user may signal is still starting
+    and has not bound it yet."""
+    answer: Final = _answer_to_signal_zero(pid, port)
+    if answer == "gone":
+        return False
+    runs_proxy: Final = _runs_the_proxy(pid, port)
+    if runs_proxy is not None:
+        return runs_proxy
+    return (answer == "alive" and starting) or not is_port_available(port)
 
 
 def _stop(running: Callable[[bool], bool], send: Callable[[int], None], grace_period: float) -> None:
