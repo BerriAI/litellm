@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
 from typing import Final
 
 import pytest
@@ -8,93 +7,37 @@ from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
-from litellm.proxy._types import ConfigGeneralSettings
-from litellm.proxy.agent_endpoints.change_request_flag import ChangeRequestGatedRoute, change_requests_enabled
-from litellm.proxy.config_resolvers.settings_store import SettingsStore
+from litellm.proxy import proxy_server
+from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
+from litellm.proxy.agent_endpoints.change_request_route import ChangeRequestGatedRoute
+from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 
 
-class _UnreadableMapping(Mapping[str, object]):
-    def __getitem__(self, key: str) -> object:
-        raise RuntimeError("settings store unavailable")
-
-    def __iter__(self) -> Iterator[str]:
-        raise RuntimeError("settings store unavailable")
-
-    def __len__(self) -> int:
-        raise RuntimeError("settings store unavailable")
+_OFF_VALUES: Final = (None, False, "false", "FALSE", "0", 0, "", "unreadable", "truthy", (), {})
 
 
-@pytest.mark.parametrize(
-    ("raw_value", "expected"),
-    [
-        (True, True),
-        (1, True),
-        ("1", True),
-        ("true", True),
-        ("True", True),
-        ("TRUE", True),
-        ("t", True),
-        ("T", True),
-        ("yes", True),
-        ("Yes", True),
-        ("y", True),
-        ("Y", True),
-        ("on", True),
-        ("On", True),
-        ("ON", True),
-        (False, False),
-        (0, False),
-        ("0", False),
-        ("false", False),
-        ("False", False),
-        ("FALSE", False),
-        ("f", False),
-        ("F", False),
-        ("no", False),
-        ("No", False),
-        ("n", False),
-        ("N", False),
-        ("off", False),
-        ("Off", False),
-        ("OFF", False),
-    ],
-)
-def test_boolean_aliases_match_config_general_settings(raw_value: object, expected: bool) -> None:
-    validated: Final = ConfigGeneralSettings.model_validate({"enable_change_requests": raw_value})
-    assert validated.enable_change_requests is expected
-    assert change_requests_enabled({"enable_change_requests": raw_value}) is expected
+@pytest.mark.parametrize("value", _OFF_VALUES)
+def test_change_requests_are_off_unless_the_setting_says_true(monkeypatch: pytest.MonkeyPatch, value: object) -> None:
+    monkeypatch.setitem(proxy_server.general_settings, "enable_change_requests", value)
 
-
-@pytest.mark.parametrize("invalid_value", [None, "", " on ", "maybe", 2, -1, [], {}])
-def test_invalid_or_unreadable_flag_values_fail_closed(invalid_value: object) -> None:
-    assert change_requests_enabled({"enable_change_requests": invalid_value}) is False
-
-
-def test_default_off_and_unreadable_settings_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert ConfigGeneralSettings().enable_change_requests is False
-    assert change_requests_enabled({}) is False
-    assert change_requests_enabled(_UnreadableMapping()) is False
-
-    def _raise_unreadable() -> Mapping[str, object]:
-        raise RuntimeError("corrupt settings")
-
-    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings_view", _raise_unreadable)
     assert change_requests_enabled() is False
 
 
-def test_yaml_and_db_settings_store_aliases_and_precedence() -> None:
-    store: Final = SettingsStore("general_settings", managed_db_keys=frozenset({"enable_change_requests"}))
-    assert change_requests_enabled(store) is False
+@pytest.mark.parametrize("value", [True, "true", "TRUE"])
+def test_change_requests_follow_the_setting_without_a_restart(monkeypatch: pytest.MonkeyPatch, value: object) -> None:
+    switch_change_requests(monkeypatch, None)
+    assert change_requests_enabled() is False
 
-    store.apply_db_row("general_settings", {"enable_change_requests": True})
-    assert change_requests_enabled(store) is True
+    monkeypatch.setitem(proxy_server.general_settings, "enable_change_requests", value)
 
-    store.load_yaml({"enable_change_requests": "off"})
-    assert change_requests_enabled(store) is False
+    assert change_requests_enabled() is True
 
-    store.load_yaml({"enable_change_requests": "on"})
-    store.apply_db_row("general_settings", {"enable_change_requests": False})
-    assert change_requests_enabled(store) is True
+
+@pytest.mark.parametrize("settings", [None, "enable_change_requests"])
+def test_settings_that_are_not_a_mapping_turn_nothing_on(monkeypatch: pytest.MonkeyPatch, settings: object) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+
+    assert change_requests_enabled() is False
 
 
 class _SamplePayload(BaseModel, frozen=True):
@@ -136,17 +79,13 @@ def _client(lookups: list[str]) -> TestClient:
     return TestClient(app)
 
 
-def _unreadable_settings() -> Mapping[str, object]:
-    raise RuntimeError("unreadable")
-
-
-@pytest.mark.parametrize("settings", [dict, _unreadable_settings])
+@pytest.mark.parametrize("value", [None, False])
 @pytest.mark.parametrize("valid", [True, False])
 @pytest.mark.parametrize(("method", "path"), _ROUTES)
 def test_a_route_that_is_off_answers_like_one_that_does_not_exist(
-    monkeypatch: pytest.MonkeyPatch, settings: Callable[[], Mapping[str, object]], valid: bool, method: str, path: str
+    monkeypatch: pytest.MonkeyPatch, value: bool | None, valid: bool, method: str, path: str
 ) -> None:
-    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings_view", settings)
+    switch_change_requests(monkeypatch, value)
     lookups: Final[list[str]] = []
     client: Final = _client(lookups)
     query: Final = {"limit": "1" if valid else "not-an-int"}
@@ -160,7 +99,7 @@ def test_a_route_that_is_off_answers_like_one_that_does_not_exist(
 
 @pytest.mark.parametrize(("method", "path"), _ROUTES)
 def test_a_route_that_is_on_answers(monkeypatch: pytest.MonkeyPatch, method: str, path: str) -> None:
-    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings_view", lambda: {"enable_change_requests": True})
+    switch_change_requests(monkeypatch, True)
     lookups: Final[list[str]] = []
     answer: Final = _client(lookups).request(
         method, path, params={"limit": "7"}, json={"version": 7} if method == "POST" else None
@@ -170,7 +109,7 @@ def test_a_route_that_is_on_answers(monkeypatch: pytest.MonkeyPatch, method: str
 
 
 def test_gated_route_off_does_not_leak_405_or_307(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings_view", lambda: {})
+    switch_change_requests(monkeypatch, None)
     test_app: Final = FastAPI()
     router: Final = APIRouter(route_class=ChangeRequestGatedRoute)
 
@@ -199,3 +138,35 @@ def test_gated_route_off_does_not_leak_405_or_307(monkeypatch: pytest.MonkeyPatc
     assert rollback_wrong_method.status_code == 404
     assert "allow" not in rollback_wrong_method.headers
     assert rollback_wrong_method.json() == {"detail": "Not Found"}
+
+
+@pytest.mark.parametrize("value", [None, True])
+@pytest.mark.parametrize("includes", [0, 1, 2])
+def test_the_api_docs_list_a_gated_route_whether_it_is_on_or_off(
+    monkeypatch: pytest.MonkeyPatch, value: bool | None, includes: int
+) -> None:
+    switch_change_requests(monkeypatch, value)
+    router: Final = APIRouter(route_class=ChangeRequestGatedRoute)
+
+    @router.get("/v1/gated", include_in_schema=True)
+    async def _gated() -> dict[str, str]:
+        return {"ok": "yes"}
+
+    app: Final = FastAPI()
+
+    @app.get("/v1/open")
+    async def _open() -> dict[str, str]:
+        return {"ok": "yes"}
+
+    if includes == 0:
+        app.router.routes.extend(router.routes)
+    elif includes == 1:
+        app.include_router(router)
+    else:
+        outer: Final = APIRouter()
+        outer.include_router(router)
+        app.include_router(outer)
+
+    client: Final = TestClient(app)
+    assert client.get("/v1/gated").status_code == (200 if value else 404)
+    assert sorted(client.get("/openapi.json").json()["paths"]) == ["/v1/gated", "/v1/open"]

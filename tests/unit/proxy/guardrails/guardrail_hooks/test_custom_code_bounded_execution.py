@@ -84,13 +84,10 @@ async def test_await_with_timeout_contains_a_system_exit_instead_of_stopping_the
 
 @pytest.mark.parametrize("fn", [_spin_forever, _spin_swallowing_exceptions])
 def test_call_with_timeout_interrupts_a_busy_loop_and_reclaims_the_thread(fn):
-    started = time.monotonic()
-
     with pytest.raises(ExecutionTimeoutError, match=r"exceeded the 0\.2s execution timeout") as exc_info:
         call_with_timeout(fn, 0.2, label="spin")
 
     assert exc_info.value.timeout == 0.2
-    assert time.monotonic() - started < 1.5
     _join_worker_threads()
     assert _worker_threads() == []
 

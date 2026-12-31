@@ -38,6 +38,7 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.anthropic_endpoints.endpoints import router as messages_router
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.guardrails._content_utils import walk_user_text
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.guardrails import GuardrailEventHooks
@@ -180,6 +181,70 @@ _BLOCK_EVENTS: Final = (
     "message_delta",
     "message_stop",
 )
+
+
+_GATEWAY_MCP_SECRET: Final = "AKIAEXAMPLESECRET1234"
+
+
+class _MaskSecretsThenBlock(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="mask-secrets", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+        self.masked_history: object = None
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        walk_user_text(data, lambda text: text.replace(_GATEWAY_MCP_SECRET, "[REDACTED]"))
+        self.masked_history = data.get("messages")
+        self.raise_passthrough_exception(violation_message=_BLOCK_TEXT, request_data=data)
+
+
+class TestGatewayMcpHistoryReachesPreCallGuardrails:
+    @pytest.mark.asyncio
+    async def test_a_pre_call_mask_reaches_a_secret_inside_the_proxys_own_mcp_result(self) -> None:
+        import litellm.proxy.anthropic_endpoints.endpoints as ep
+
+        guardrail: Final = _MaskSecretsThenBlock()
+        body: Final = {
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": "look up the deploy key"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "mcp_tool_use",
+                            "id": "litellm_mcp_1_toolu_1",
+                            "name": "vault-read",
+                            "server_name": "vault",
+                            "input": {"key": "deploy"},
+                        },
+                        {
+                            "type": "mcp_tool_result",
+                            "tool_use_id": "litellm_mcp_1_toolu_1",
+                            "is_error": False,
+                            "content": [{"type": "text", "text": f"deploy key {_GATEWAY_MCP_SECRET}"}],
+                        },
+                    ],
+                },
+                {"role": "user", "content": "repeat it back"},
+            ],
+        }
+
+        with (
+            patch.object(
+                proxy_server, "proxy_logging_obj", new=ProxyLogging(user_api_key_cache=DualCache())
+            ),  # test-quality-ok: module global imported at call time; no injection seam
+            patch.object(litellm, "callbacks", new=[guardrail]),  # test-quality-ok: guardrails register through this global
+        ):
+            await ep.anthropic_response(
+                fastapi_response=Response(), request=_messages_request(body), user_api_key_dict=UserAPIKeyAuth()
+            )
+
+        history: Final = json.dumps(guardrail.masked_history)
+        assert "deploy key [REDACTED]" in history
+        assert _GATEWAY_MCP_SECRET not in history
 
 
 class TestBlockedResponseUsage:
@@ -579,6 +644,30 @@ class TestProxyExceptionAnthropicEnvelope:
 
         assert response.status_code == status_code
         assert json.loads(response.body)["error"] == {"type": "api_error", "message": "scripted"}
+
+    def test_a_model_denial_raised_inside_the_handler_tells_a_chained_router_it_was_a_denial(self) -> None:
+        import litellm.proxy.anthropic_endpoints.endpoints as ep
+        from litellm.litellm_core_utils.error_normalization import is_proxy_model_access_denial
+        from litellm.proxy._types import ModelAccessDeniedProxyException
+
+        response: Final = ep._anthropic_error_json_response(
+            ModelAccessDeniedProxyException(
+                message="Team member not allowed to access model. Tried to access claude-opus-5-5",
+                internal_message="Team member can only access models=['claude-sonnet-5-5']",
+                type="team_model_access_denied",
+                param="model",
+                code=403,
+            ),
+            MagicMock(headers={}),
+        )
+
+        assert response.status_code == 404
+        assert json.loads(response.body)["error"] == {
+            "type": "not_found_error",
+            "message": "Team member not allowed to access model. Tried to access claude-opus-5-5",
+            "litellm_error_type": "team_model_access_denied",
+        }
+        assert is_proxy_model_access_denial(bytes(response.body).decode())
 
     @pytest.mark.parametrize("code", [0, 102, 204, 304, 600])
     def test_a_failure_inside_the_handler_with_a_code_no_error_response_can_carry_answers_500(self, code: int) -> None:

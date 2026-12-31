@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Final
 
 import pytest
+import respx
 
 import litellm
 from litellm.llms.mistral.chat.transformation import MistralConfig
@@ -13,6 +14,9 @@ REPO_ROOT = Path(__file__).parents[2]
 MODELS = ("mistral/mistral-large-4", "mistral/mistral-large-4-0")
 # Probed against api.mistral.ai on 2026-11-13: both ids take these three levels and answer 400 to none.
 ACCEPTED_EFFORTS: Final = ("low", "medium", "high")
+# Probed against api.mistral.ai on 2026-12-25: 262144 answers 200 and 262145 answers 400 on all three ids.
+# Mistral's docs give no output limit for this model.
+MISTRAL_OUTPUT_LIMIT: Final = 262144
 
 
 @pytest.fixture(autouse=True)
@@ -132,6 +136,32 @@ async def test_completion_contract(model, sync_mode, effort, respx_mock):
     assert payload["reasoning_effort"] == effort
     assert payload["max_tokens"] == 64
     assert payload["messages"] == kwargs["messages"]
+
+
+@pytest.mark.parametrize("model", (*MODELS, "mistral/mistral-large-latest"))
+@pytest.mark.parametrize("requested", (MISTRAL_OUTPUT_LIMIT + 1, 1048576))
+def test_modify_params_lowers_max_tokens_to_what_mistral_accepts(
+    model: str, requested: int, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", True)
+    route: Final = respx_mock.post("https://api.mistral.ai/v1/chat/completions").respond(
+        json={
+            "id": "test-output-limit",
+            "object": "chat.completion",
+            "created": 1,
+            "model": model.split("/", 1)[1],
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11},
+        }
+    )
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "Hello"}],
+        max_tokens=requested,
+        api_key="test-key",
+        num_retries=0,
+    )
+    assert json.loads(route.calls[0].request.content)["max_tokens"] == MISTRAL_OUTPUT_LIMIT
 
 
 @pytest.mark.parametrize("model", MODELS)
