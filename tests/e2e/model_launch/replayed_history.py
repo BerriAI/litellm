@@ -13,7 +13,10 @@ from typing import Final, Protocol, cast
 
 import anthropic
 import openai
-from e2e_metadata import step
+from anthropic.types import MessageParam
+from e2e_metadata import STEPS, step
+from model_launch.launch_models import LAUNCH_MODELS
+from model_launch.launch_params import KnownFailure
 from model_launch.conversations import (
     MAX_OUTPUT_TOKENS,
     MAX_REQUESTS_PER_TURN,
@@ -23,6 +26,7 @@ from model_launch.conversations import (
     RESPONSES_REASONING,
     RESPONSES_TOOL,
     USER_TURNS,
+    ShapeNotProduced,
     ChatTurn,
     Conversation,
     ConversationStalled,
@@ -58,6 +62,7 @@ SWITCH_TURN: Final = 2
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _JSON_OBJECTS: Final = TypeAdapter(tuple[dict[str, object], ...])
 _OUTPUT_ITEM_TYPES: Final = frozenset({"reasoning", "message", "function_call"})
+_THINKING_BLOCK_TYPES: Final = frozenset({"thinking", "redacted_thinking"})
 
 
 class _Turn(Protocol):
@@ -66,6 +71,11 @@ class _Turn(Protocol):
 
     @property
     def text(self) -> str: ...
+
+
+class _HttpTurn(_Turn, Protocol):
+    @property
+    def recovered_provider_errors(self) -> int: ...
 
 
 def _without_text_offset(block: Mapping[str, object]) -> dict[str, object]:
@@ -94,6 +104,34 @@ def chat_history_rewrites_a_tool_turn(history: Sequence[ChatCompletionMessagePar
         for message in history
         if "tool_calls" in _JSON_OBJECT.validate_python(message)
     )
+
+
+def _thinking_first(message: MessageParam) -> MessageParam:
+    fields: Final = _JSON_OBJECT.validate_python(message)
+    content: Final = fields.get("content")
+    if fields.get("role") != "assistant" or isinstance(content, str):
+        return message
+    blocks: Final = _JSON_OBJECTS.validate_python(content)
+    thinking: Final = tuple(block for block in blocks if block.get("type") in _THINKING_BLOCK_TYPES)
+    rest: Final = tuple(block for block in blocks if block.get("type") not in _THINKING_BLOCK_TYPES)
+    return cast(MessageParam, {**fields, "content": [*thinking, *rest]})
+
+
+def messages_history_before_written_order(history: Sequence[MessageParam]) -> tuple[MessageParam, ...]:
+    """Releases before #61118 answered a Bedrock Claude turn on /v1/messages with every thinking block ahead of its
+    text, wherever Claude wrote the block."""
+    return tuple(map(_thinking_first, history))
+
+
+def _calls_a_messages_tool(message: MessageParam) -> bool:
+    content: Final = _JSON_OBJECT.validate_python(message).get("content")
+    return not isinstance(content, str) and any(
+        block.get("type") == "tool_use" for block in _JSON_OBJECTS.validate_python(content)
+    )
+
+
+def messages_history_rewrites_a_tool_turn(history: Sequence[MessageParam]) -> bool:
+    return any(_thinking_first(message) != message for message in history if _calls_a_messages_tool(message))
 
 
 def _is_output_item(item: ResponseInputItemParam) -> bool:
@@ -261,6 +299,44 @@ def continue_chat_conversation_from_previous_release(
     )
 
 
+@step(
+    "Hold three turns with {model} on /v1/messages, put each turn's thinking ahead of its text the way the previous "
+    "release returned a Bedrock turn, and hold two more turns"
+)
+def continue_messages_conversation_from_previous_release(
+    client: anthropic.Anthropic, model: str
+) -> UpgradedConversation:
+    units: Final = fresh_units()
+
+    def send(prompt: str, before: MessagesTurn) -> MessagesTurn:
+        return messages_turn(client, model, prompt, units, before)
+
+    written: Final = _hold_turns(NO_MESSAGES_TURN, USER_TURNS[:UPGRADE_TURN], send)
+    upgraded: Final = replace(written, history=messages_history_before_written_order(written.history))
+    recalled: Final = send(USER_TURNS[UPGRADE_TURN], upgraded)
+    called: Final = send(TOOL_AGAIN_TURN, recalled)
+    return UpgradedConversation(
+        messages_history_rewrites_a_tool_turn(written.history),
+        written.tool_calls,
+        recalled.text,
+        called.tool_calls - recalled.tool_calls,
+        units,
+    )
+
+
+def misplaced_thinking_gap(model: str, raises: type[Exception]) -> KnownFailure | None:
+    return (
+        KnownFailure(
+            "a turn the previous release wrote puts thinking back ahead of the text it followed, so a Claude model that "
+            "binds thinking blocks answers 400",
+            raises,
+            "bound to a different conversation",
+        )
+        if model in LAUNCH_MODELS.thinks_after_text
+        else None
+    )
+
+
 def assert_upgraded_conversation_continues(
     hold_conversation: Callable[[], UpgradedConversation], *, needs_rewrite: bool
 ) -> None:
@@ -274,10 +350,11 @@ def assert_upgraded_conversation_continues(
             and (held.rewrote_a_tool_turn or not needs_rewrite)
         ),
     )
-    assert conversation.rewrote_a_tool_turn or not needs_rewrite, (
-        "shape not produced: the model wrote no thinking after text on a turn that called the tool in any of the "
-        "attempts, so no tool turn held anything the previous release wrote differently"
-    )
+    if needs_rewrite and not conversation.rewrote_a_tool_turn:
+        raise ShapeNotProduced(
+            "the model wrote no thinking after text on a turn that called the tool in any of the attempts, so no tool "
+            "turn held anything the previous release wrote differently"
+        )
     assert conversation.tool_calls_before_upgrade, "the model never called the tool before the upgrade"
     assert str(conversation.units) in conversation.recall, (
         f"the tool returned {conversation.units} units in the first turn, and the first answer after the upgrade does "
@@ -291,32 +368,41 @@ class SwitchedConversation:
     written_tool_calls: int
     last_answer: str
     units: int
+    recovered_provider_errors: int
 
 
-def _switched[T: _Turn](
+def _switched[T: _HttpTurn](
     start: T, writer: str, reader: str, units: int, send: Callable[[str, str, T], T]
 ) -> SwitchedConversation:
     written: Final = _hold_turns(start, USER_TURNS[:SWITCH_TURN], lambda prompt, before: send(writer, prompt, before))
     read: Final = _hold_turns(written, USER_TURNS[SWITCH_TURN:], lambda prompt, before: send(reader, prompt, before))
-    return SwitchedConversation(written.tool_calls, read.text, units)
+    return SwitchedConversation(
+        written.tool_calls, read.text, units, read.recovered_provider_errors - written.recovered_provider_errors
+    )
 
 
-@step("Hold two turns with {writer} and two more with {reader} on /v1/responses, streamed, resending the history")
-def hold_switched_responses_conversation(client: openai.OpenAI, writer: str, reader: str) -> SwitchedConversation:
+@step(
+    "Hold two turns with {writer} and two more with {reader} on /v1/responses, stream: {stream}, resending the history"
+)
+def hold_switched_responses_conversation(
+    client: openai.OpenAI, writer: str, reader: str, *, stream: bool
+) -> SwitchedConversation:
     units: Final = fresh_units()
 
     def send(model: str, prompt: str, before: ResponsesTurn) -> ResponsesTurn:
-        return responses_turn(client, model, prompt, units, before, stream=True, resend_history=True)
+        return responses_turn(client, model, prompt, units, before, stream=stream, resend_history=True)
 
     return _switched(NO_RESPONSES_TURN, writer, reader, units, send)
 
 
-@step("Hold two turns with {writer} and two more with {reader} on /v1/chat/completions, streamed")
-def hold_switched_chat_conversation(client: openai.OpenAI, writer: str, reader: str) -> SwitchedConversation:
+@step("Hold two turns with {writer} and two more with {reader} on /v1/chat/completions, stream: {stream}")
+def hold_switched_chat_conversation(
+    client: openai.OpenAI, writer: str, reader: str, *, stream: bool
+) -> SwitchedConversation:
     units: Final = fresh_units()
 
     def send(model: str, prompt: str, before: ChatTurn) -> ChatTurn:
-        return chat_turn(client, model, prompt, units, before, stream=True)
+        return chat_turn(client, model, prompt, units, before, stream=stream)
 
     return _switched(NO_CHAT_TURN, writer, reader, units, send)
 
@@ -334,14 +420,23 @@ def hold_switched_messages_conversation(client: anthropic.Anthropic, writer: str
 def assert_switched_conversation_continues(hold_conversation: Callable[[], SwitchedConversation]) -> None:
     """The writer must call the tool, else the reader replays no foreign tool turn, so only that run is held again."""
     conversation: Final = retry_model_choice(hold_conversation, lambda held: held.written_tool_calls > 0)
-    assert conversation.written_tool_calls, (
-        "shape not produced: the model that wrote the first two turns never called the tool, so no tool turn it wrote "
-        "was replayed to the other model"
+    STEPS.record(
+        f"The gateway sent {conversation.recovered_provider_errors} requests again after the provider rejected the "
+        "switched history, per x-litellm-recovered-provider-errors"
     )
+    if not conversation.written_tool_calls:
+        raise ShapeNotProduced(
+            "the model that wrote the first two turns never called the tool, so no tool turn it wrote was replayed to "
+            "the other model"
+        )
     assert str(conversation.units) in conversation.last_answer, (
         f"the tool returned {conversation.units} units in the first turn, and the model that took over does not "
         f"repeat it, so it lost the tool result the other model received: {conversation.last_answer!r}"
     )
+
+
+class SocketTurnRejected(AssertionError):
+    """The gateway answered a WebSocket turn with an error event instead of a response."""
 
 
 def _socket_reply(
@@ -362,7 +457,8 @@ def _socket_reply(
     for event in connection:
         if isinstance(event, (ResponseCompletedEvent, ResponseIncompleteEvent)):
             return event.response
-        assert event.type not in ("error", "response.failed"), f"the socket answered the turn with {event!r}"
+        if event.type in ("error", "response.failed"):
+            raise SocketTurnRejected(f"the socket answered the turn with {event!r}")
     raise AssertionError("the gateway closed the socket before the response completed")
 
 
@@ -389,6 +485,7 @@ def _socket_turn(
         response = _socket_reply(connection, model, pending if previous else (*history, *pending), previous)
         if refused(response):
             raise ModelRefused(repr(response.output))
+        assert response.status == "completed", f"response did not complete: {response!r}"
         calls = tuple(item for item in response.output if isinstance(item, ResponseFunctionToolCall))
         history = (
             *history,

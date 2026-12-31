@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import secrets
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, cast
 
@@ -16,6 +16,7 @@ import anthropic
 import openai
 from e2e_metadata import step
 from anthropic.types import MessageParam, ToolParam
+from openai.lib.streaming.chat import ChatCompletionStreamState
 from openai.types.chat import ChatCompletionMessage, ChatCompletionMessageParam, ChatCompletionToolParam
 from openai.types.shared_params import Reasoning
 from openai.types.responses import (
@@ -27,7 +28,7 @@ from openai.types.responses import (
     ResponseInputItemParam,
     ResponseOutputMessage,
 )
-from llm_translation.sdk_clients import NO_PROXY_CACHE
+from llm_translation.sdk_clients import NO_PROXY_CACHE, response_header
 
 TOOL_NAME: Final = "get_inventory"
 TOOL_DESCRIPTION: Final = "Look up the units in stock for one warehouse."
@@ -45,6 +46,7 @@ RESPONSES_TOOL: Final[FunctionToolParam] = {
 }
 RESPONSES_REASONING: Final[Reasoning] = {"effort": "high", "summary": "auto"}
 MAX_REQUESTS_PER_TURN: Final = 6
+RECOVERED_PROVIDER_ERRORS_HEADER: Final = "x-litellm-recovered-provider-errors"
 MAX_OUTPUT_TOKENS: Final = 16000
 
 USER_TURNS: Final = (
@@ -89,6 +91,10 @@ class ConversationStalled(AssertionError):
     pass
 
 
+class ShapeNotProduced(AssertionError):
+    """No attempt wrote the shape the case needs, so the case never reached what it tests."""
+
+
 class ModelRefused(AssertionError):
     """The model's own safety filter declined the prompt, which says nothing about the history LiteLLM replayed."""
 
@@ -103,6 +109,11 @@ def _has_refusal(message: ResponseOutputMessage) -> bool:
     return any(part.type == "refusal" for part in message.content)
 
 
+def recovered_provider_errors(headers: Mapping[str, str]) -> int:
+    """How many provider errors the gateway answered by changing the request and sending it again."""
+    return int(response_header(headers, RECOVERED_PROVIDER_ERRORS_HEADER) or 0)
+
+
 def _responses_reply(
     client: openai.OpenAI,
     model: str,
@@ -110,9 +121,9 @@ def _responses_reply(
     previous_response_id: str | None,
     *,
     stream: bool,
-) -> Response:
+) -> tuple[Response, int]:
     if not stream:
-        return client.responses.create(
+        reply: Final = client.responses.with_raw_response.create(
             model=model,
             input=list(items),
             previous_response_id=previous_response_id,
@@ -122,24 +133,25 @@ def _responses_reply(
             max_output_tokens=MAX_OUTPUT_TOKENS,
             extra_body=NO_PROXY_CACHE,
         )
-    events: Final = tuple(
-        client.responses.create(
-            model=model,
-            input=list(items),
-            previous_response_id=previous_response_id,
-            tools=[RESPONSES_TOOL],
-            reasoning=RESPONSES_REASONING,
-            include=["reasoning.encrypted_content"],
-            max_output_tokens=MAX_OUTPUT_TOKENS,
-            stream=True,
-            extra_body=NO_PROXY_CACHE,
-        )
+        return reply.parse(), recovered_provider_errors(reply.headers)
+    streamed: Final = client.responses.with_raw_response.create(
+        model=model,
+        input=list(items),
+        previous_response_id=previous_response_id,
+        tools=[RESPONSES_TOOL],
+        reasoning=RESPONSES_REASONING,
+        include=["reasoning.encrypted_content"],
+        max_output_tokens=MAX_OUTPUT_TOKENS,
+        stream=True,
+        extra_body=NO_PROXY_CACHE,
     )
+    with streamed.parse() as stream_events:
+        events: Final = tuple(stream_events)
     last: Final = events[-1] if events else None
     assert isinstance(last, (ResponseCompletedEvent, ResponseIncompleteEvent)), (
         f"responses stream did not complete: {events[-3:]!r}"
     )
-    return last.response
+    return last.response, recovered_provider_errors(streamed.headers)
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,11 +160,16 @@ class ResponsesTurn:
     response_id: str | None
     tool_calls: int
     text: str
+    recovered_provider_errors: int = 0
 
 
 NO_RESPONSES_TURN: Final = ResponsesTurn(history=(), response_id=None, tool_calls=0, text="")
 
 
+@step(
+    "Send a user turn to {model} on /v1/responses and answer its tool calls, stream: {stream}, resend history: "
+    "{resend_history}"
+)
 def responses_turn(
     client: openai.OpenAI,
     model: str,
@@ -167,9 +184,10 @@ def responses_turn(
     history = before.history  # rebind-ok: the conversation grows by one request at a time
     previous = before.response_id  # rebind-ok: each request points at the response before it
     tool_calls = 0  # rebind-ok: a count kept across the requests of the turn
+    recovered = before.recovered_provider_errors  # rebind-ok: a count kept across the requests of the conversation
     pending: tuple[ResponseInputItemParam, ...] = ({"role": "user", "content": prompt},)  # rebind-ok: tool outputs
     for _ in range(MAX_REQUESTS_PER_TURN):
-        response = _responses_reply(
+        response, recovered_now = _responses_reply(
             client,
             model,
             (*history, *pending) if resend_history else pending,
@@ -187,8 +205,9 @@ def responses_turn(
         )
         previous = response.id
         tool_calls += len(calls)
+        recovered += recovered_now
         if not calls:
-            return ResponsesTurn(history, previous, before.tool_calls + tool_calls, response.output_text)
+            return ResponsesTurn(history, previous, before.tool_calls + tool_calls, response.output_text, recovered)
         pending = tuple(
             {"type": "function_call_output", "call_id": call.call_id, "output": tool_result(units)} for call in calls
         )
@@ -210,35 +229,41 @@ def hold_responses_conversation(
 
 def _chat_reply(
     client: openai.OpenAI, model: str, messages: Sequence[ChatCompletionMessageParam], *, stream: bool
-) -> ChatCompletionMessage:
+) -> tuple[ChatCompletionMessage, int]:
     tool: Final[ChatCompletionToolParam] = {
         "type": "function",
         "function": {"name": TOOL_NAME, "description": TOOL_DESCRIPTION, "parameters": TOOL_SCHEMA},
     }
     if not stream:
-        choice: Final = client.chat.completions.create(
+        reply: Final = client.chat.completions.with_raw_response.create(
             model=model,
             messages=list(messages),
             tools=[tool],
             reasoning_effort="high",
             max_completion_tokens=MAX_OUTPUT_TOKENS,
             extra_body=NO_PROXY_CACHE,
-        ).choices[0]
+        )
+        choice: Final = reply.parse().choices[0]
         if choice.finish_reason == "content_filter":
             raise ModelRefused(repr(choice))
-        return choice.message
-    with client.chat.completions.stream(
+        return choice.message, recovered_provider_errors(reply.headers)
+    streamed: Final = client.chat.completions.with_raw_response.create(
         model=model,
         messages=list(messages),
         tools=[tool],
         reasoning_effort="high",
         max_completion_tokens=MAX_OUTPUT_TOKENS,
+        stream=True,
         extra_body=NO_PROXY_CACHE,
-    ) as events:
-        try:
-            return events.get_final_completion().choices[0].message
-        except openai.ContentFilterFinishReasonError as refusal:
-            raise ModelRefused(str(refusal)) from refusal
+    )
+    state: Final = ChatCompletionStreamState()
+    with streamed.parse() as chunks:
+        for chunk in chunks:
+            _ = state.handle_chunk(chunk)
+    try:
+        return state.get_final_completion().choices[0].message, recovered_provider_errors(streamed.headers)
+    except openai.ContentFilterFinishReasonError as refusal:
+        raise ModelRefused(str(refusal)) from refusal
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,11 +271,13 @@ class ChatTurn:
     history: tuple[ChatCompletionMessageParam, ...]
     tool_calls: int
     text: str
+    recovered_provider_errors: int = 0
 
 
 NO_CHAT_TURN: Final = ChatTurn(history=(), tool_calls=0, text="")
 
 
+@step("Send a user turn to {model} on /v1/chat/completions and answer its tool calls, stream: {stream}")
 def chat_turn(
     client: openai.OpenAI, model: str, prompt: str, units: int, before: ChatTurn, *, stream: bool
 ) -> ChatTurn:
@@ -260,8 +287,9 @@ def chat_turn(
         {"role": "user", "content": prompt},
     )
     tool_calls = 0  # rebind-ok: a count kept across the requests of the turn
+    recovered = before.recovered_provider_errors  # rebind-ok: a count kept across the requests of the conversation
     for _ in range(MAX_REQUESTS_PER_TURN):
-        message = _chat_reply(client, model, history, stream=stream)
+        message, recovered_now = _chat_reply(client, model, history, stream=stream)
         calls = tuple(message.tool_calls or ())
         history = (
             *history,
@@ -275,8 +303,9 @@ def chat_turn(
             ),
         )
         tool_calls += len(calls)
+        recovered += recovered_now
         if not calls:
-            return ChatTurn(history, before.tool_calls + tool_calls, message.content or "")
+            return ChatTurn(history, before.tool_calls + tool_calls, message.content or "", recovered)
     raise ConversationStalled(f"{model} was still calling tools after {MAX_REQUESTS_PER_TURN} requests")
 
 
@@ -294,11 +323,13 @@ class MessagesTurn:
     history: tuple[MessageParam, ...]
     tool_calls: int
     text: str
+    recovered_provider_errors: int = 0
 
 
 NO_MESSAGES_TURN: Final = MessagesTurn(history=(), tool_calls=0, text="")
 
 
+@step("Stream a user turn to {model} on /v1/messages and answer its tool calls")
 def messages_turn(
     client: anthropic.Anthropic, model: str, prompt: str, units: int, before: MessagesTurn
 ) -> MessagesTurn:
@@ -309,6 +340,7 @@ def messages_turn(
         {"role": "user", "content": prompt},
     )
     tool_calls = 0  # rebind-ok: a count kept across the requests of the turn
+    recovered = before.recovered_provider_errors  # rebind-ok: a count kept across the requests of the conversation
     for _ in range(MAX_REQUESTS_PER_TURN):
         with client.messages.stream(
             model=model,
@@ -320,6 +352,7 @@ def messages_turn(
             extra_body=NO_PROXY_CACHE,
         ) as events:
             message = events.get_final_message()
+            recovered += recovered_provider_errors(events.response.headers)
         if message.stop_reason == "refusal":
             raise ModelRefused(repr(message))
         calls = tuple(block for block in message.content if block.type == "tool_use")
@@ -333,7 +366,7 @@ def messages_turn(
         tool_calls += len(calls)
         if not calls:
             text = "".join(block.text for block in message.content if block.type == "text")
-            return MessagesTurn(history, before.tool_calls + tool_calls, text)
+            return MessagesTurn(history, before.tool_calls + tool_calls, text, recovered)
         history = (
             *history,
             {

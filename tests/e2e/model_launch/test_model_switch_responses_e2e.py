@@ -25,5 +25,5 @@ class TestModelSwitch:
     ) -> None:
         writer, reader = register_switch(proxy, resources, switch)
         assert_switched_conversation_continues(
-            lambda: hold_switched_responses_conversation(sdk.openai(resources.key()), writer, reader)
+            lambda: hold_switched_responses_conversation(sdk.openai(resources.key()), writer, reader, stream=True)
         )

@@ -2,26 +2,71 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Final
 
 import pytest
-from e2e_config import unique_marker
-from e2e_metadata import Capability, Domain, Mode, Route, Subject, meta
+from e2e_config import MASTER_KEY, unique_marker
+from e2e_http import NoBody, unwrap
+from e2e_metadata import Capability, Domain, Mode, Route, Subject, meta, step
 from lifecycle import ResourceManager
-from model_launch.launch_models import LAUNCH_MODELS, LaunchRoute, Switch, deployment_params, provider_for
+from model_launch.conversations import ShapeNotProduced
+from model_launch.launch_models import LAUNCH_MODELS, LaunchRoute, Switch, deployment_params, launch_id, provider_for
+from models import ReadinessDetailsResponse
 from proxy_client import ProxyClient
 
+type GatewayRelease = tuple[int, int]
 
-def _known_failure(reason: str | None) -> tuple[pytest.MarkDecorator, ...]:
-    return () if reason is None else (pytest.mark.xfail(strict=True, reason=reason),)
+
+@dataclass(frozen=True, slots=True)
+class KnownFailure:
+    """An open bug that fails a leg with `raises` carrying `says`, on every gateway or on releases before `fixed_in`.
+
+    Any other error still fails the leg. A leg that never wrote the shape it needs never reached the bug, so that
+    failure counts as the expected one too."""
+
+    reason: str
+    raises: type[Exception] | tuple[type[Exception], ...]
+    says: str
+    fixed_in: GatewayRelease | None = None
+
+    def seen_in(self, error: BaseException) -> bool:
+        return isinstance(error, ShapeNotProduced) or (isinstance(error, self.raises) and self.says in str(error))
+
+    def expected_on(self, gateway: GatewayRelease) -> bool:
+        return self.fixed_in is None or gateway < self.fixed_in
+
+
+class KnownFailureSeen(AssertionError):
+    """The leg failed with the error its open bug causes."""
+
+
+def _known_failure(failure: KnownFailure | None) -> tuple[pytest.MarkDecorator, ...]:
+    return () if failure is None else (pytest.mark.known_failure(failure),)
+
+
+@step("Read the gateway's release from /health/readiness/details")
+def read_gateway_release(proxy: ProxyClient) -> GatewayRelease:
+    details: Final = unwrap(
+        proxy.transport.get(
+            "/health/readiness/details",
+            headers=proxy.transport.bearer(MASTER_KEY),
+            params=NoBody(),
+            response_type=ReadinessDetailsResponse,
+        )
+    )
+    release: Final = re.match(r"(\d+)\.(\d+)", details.litellm_version or "")
+    assert release is not None, f"the gateway reports no release: {details.litellm_version!r}"
+    return int(release[1]), int(release[2])
 
 
 def launches(
     route: Route,
     mode: Mode,
     only: frozenset[LaunchRoute] | None = None,
-    known_failure: Callable[[str, LaunchRoute], str | None] = lambda _model, _route: None,
+    known_failure: Callable[[str, LaunchRoute], KnownFailure | None] = lambda _model, _route: None,
 ) -> pytest.MarkDecorator:
     return pytest.mark.parametrize(
         ("model", "provider_route"),
@@ -29,7 +74,7 @@ def launches(
             pytest.param(
                 model,
                 provider_route,
-                id=f"{model}-{provider_route}",
+                id=launch_id(model, provider_route),
                 marks=(
                     *_known_failure(known_failure(model, provider_route)),
                     meta(
@@ -53,7 +98,7 @@ def switches(
     route: Route,
     mode: Mode,
     cases: Sequence[Switch] = LAUNCH_MODELS.switches(),
-    known_failure: Callable[[Switch], str | None] = lambda _switch: None,
+    known_failure: Callable[[Switch], KnownFailure | None] = lambda _switch: None,
 ) -> pytest.MarkDecorator:
     return pytest.mark.parametrize(
         "switch",

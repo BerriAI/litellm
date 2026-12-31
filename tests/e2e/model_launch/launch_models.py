@@ -22,6 +22,10 @@ ROUTER_FALLBACK_ROUTES: Final = MappingProxyType[LaunchRoute, LaunchRoute](
 )
 
 
+def launch_id(model: str, route: LaunchRoute) -> str:
+    return f"{model}-{route}"
+
+
 @dataclass(frozen=True, slots=True)
 class Switch:
     """A conversation that `writer` starts on `writer_route` and `reader` continues on `reader_route`."""
@@ -33,7 +37,12 @@ class Switch:
 
     @property
     def id(self) -> str:
-        return f"{self.writer}-{self.writer_route}-then-{self.reader}-{self.reader_route}"
+        return f"{launch_id(self.writer, self.writer_route)}-then-{launch_id(self.reader, self.reader_route)}"
+
+    @property
+    def launch_ids(self) -> frozenset[str]:
+        """The ids of the launches on both sides, which a launch build selects with `-k '[<launch id>]'`."""
+        return frozenset({launch_id(self.writer, self.writer_route), launch_id(self.reader, self.reader_route)})
 
 
 class PreviousModel(BaseModel):

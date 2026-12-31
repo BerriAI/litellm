@@ -14,8 +14,9 @@ from lifecycle import ResourceManager
 from llm_translation.sdk_clients import SdkClients
 from model_launch.conversations import assert_agent_finishes
 from model_launch.launch_models import LAUNCH_MODELS, LAUNCH_ROUTES, LaunchRoute, Switch
-from model_launch.launch_params import launches, register, register_switch, switches
+from model_launch.launch_params import KnownFailure, launches, register, register_switch, switches
 from model_launch.replayed_history import (
+    SocketTurnRejected,
     hold_responses_websocket_conversation,
     hold_responses_websocket_conversation_on_a_new_socket,
     hold_responses_websocket_conversation_on_the_same_socket,
@@ -35,19 +36,25 @@ MANAGED_SOCKET_SWITCHES: Final = tuple(
 )
 
 
-def _foreign_history_on_a_native_socket(switch: Switch) -> str | None:
+def _foreign_history_on_a_native_socket(switch: Switch) -> KnownFailure | None:
     return (
-        "the native socket forwards the reasoning items another provider wrote to OpenAI, which answers 400, while "
-        "HTTP drops them"
+        KnownFailure(
+            "the native socket forwards the reasoning items another provider wrote to OpenAI, which answers 400, "
+            "while HTTP drops them",
+            SocketTurnRejected,
+            "Missing required parameter",
+        )
         if switch.reader_route in NATIVE_SOCKET_ROUTES and switch.writer_route not in NATIVE_SOCKET_ROUTES
         else None
     )
 
 
-def _another_group_on_the_same_socket(_switch: Switch) -> str:
-    return (
+def _another_group_on_the_same_socket(_switch: Switch) -> KnownFailure:
+    return KnownFailure(
         "a managed socket serves one model group, so a later response.create naming another group answers 400 until "
-        "managed socket turns are routed the way HTTP requests are"
+        "managed socket turns are routed the way HTTP requests are",
+        SocketTurnRejected,
+        "LLM Provider NOT provided",
     )
 
 
