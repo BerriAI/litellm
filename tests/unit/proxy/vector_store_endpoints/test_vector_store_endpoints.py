@@ -3326,6 +3326,7 @@ def test_a_callers_query_survives_a_stores_own_extra_body(caller_param: str):
     searched: Final = with_caller_extra_body(
         {"custom_llm_provider": "bedrock", "extra_body": {"retrievalConfiguration": "from the store"}},
         {caller_param: caller_value, "retrievalConfiguration": "from the caller", "other": "from the caller"},
+        {"retrievalConfiguration": "from the store"},
         merged_extra_body,
     )
 
@@ -3338,6 +3339,8 @@ def test_a_callers_query_survives_a_stores_own_extra_body(caller_param: str):
 
 _MODALITY: Final = "x-amz-bedrock-kb-source-file-modality"
 _TEXT_ONLY: Final = {"equals": {"key": _MODALITY, "value": "TEXT"}}
+_IMAGE_ONLY: Final = {"equals": {"key": _MODALITY, "value": "IMAGE"}}
+_NOT_IMAGE: Final = {"notEquals": {"key": _MODALITY, "value": "IMAGE"}}
 _NOT_TEXT: Final = {"orAll": [{"notEquals": {"key": _MODALITY, "value": "TEXT"}}, {"equals": {"key": _MODALITY, "value": "IMAGE"}}]}
 
 
@@ -3413,6 +3416,56 @@ def _search_through_the_proxy(store_params: dict[str, object], body: dict[str, o
             _vector_search(filter=_NOT_TEXT),
             _vector_search(filter=_NOT_TEXT),
             id="bedrock uses the caller's filter when the store's is null",
+        ),
+        pytest.param(
+            {
+                "custom_llm_provider": "bedrock",
+                "extra_body": _vector_search(filter={"andAll": [_TEXT_ONLY, {"orAll": [_TEXT_ONLY, _IMAGE_ONLY]}]}),
+            },
+            _vector_search(filter=_NOT_IMAGE),
+            _vector_search(filter={"andAll": [_TEXT_ONLY, {"orAll": [_TEXT_ONLY, _IMAGE_ONLY]}, _NOT_IMAGE]}),
+            id="bedrock joins both filters into one andAll so they stay within its nesting limit",
+        ),
+        pytest.param(
+            {"custom_llm_provider": "bedrock", "extra_body": _vector_search(filter=_TEXT_ONLY)},
+            _vector_search(filter={"orAll": [{"andAll": [_TEXT_ONLY, _NOT_IMAGE]}, _IMAGE_ONLY]}),
+            _vector_search(filter=_TEXT_ONLY),
+            id="bedrock keeps the store's filter when the two together would nest too deep",
+        ),
+        pytest.param(
+            {"custom_llm_provider": "bedrock", "extra_body": _vector_search(numberOfResults=3)},
+            _vector_search(
+                rerankingConfiguration={"type": "BEDROCK_RERANKING_MODEL"},
+                implicitFilterConfiguration={"metadataAttributes": []},
+                overrideSearchType="SEMANTIC",
+            ),
+            _vector_search(numberOfResults=3, overrideSearchType="SEMANTIC"),
+            id="bedrock drops a caller's model settings on a store that sets extra_body",
+        ),
+        pytest.param(
+            {"custom_llm_provider": "bedrock", "extra_body": _vector_search(numberOfResults=3)},
+            {
+                "retrievalConfiguration": {
+                    "vector_search_configuration": {
+                        "reranking_configuration": {"type": "BEDROCK_RERANKING_MODEL"},
+                        "overrideSearchType": "SEMANTIC",
+                    }
+                }
+            },
+            _vector_search(numberOfResults=3, overrideSearchType="SEMANTIC"),
+            id="bedrock drops a caller's model settings in snake_case too",
+        ),
+        pytest.param(
+            {"custom_llm_provider": "bedrock"},
+            _vector_search(rerankingConfiguration={"type": "BEDROCK_RERANKING_MODEL"}),
+            _vector_search(rerankingConfiguration={"type": "BEDROCK_RERANKING_MODEL"}),
+            id="bedrock passes a caller's extra_body untouched on a store without extra_body",
+        ),
+        pytest.param(
+            {"custom_llm_provider": "vertex_ai/search_api", "extra_body": {"filter": 'land: ANY("A")'}},
+            {"filter": 'kind: ANY("ride")', "offset": 1},
+            {"filter": '(land: ANY("A")) AND (kind: ANY("ride"))', "offset": 1},
+            id="vertex applies the store's filter and the caller's together",
         ),
         pytest.param(
             {

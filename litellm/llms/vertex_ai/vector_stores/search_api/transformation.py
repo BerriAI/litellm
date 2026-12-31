@@ -8,6 +8,7 @@ from typing_extensions import ReadOnly, TypedDict
 from litellm import get_model_info
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment
+from litellm.llms.base_llm.vector_store.extra_body_merge import CombinedValues, merged_extra_body
 from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.types.router import GenericLiteLLMParams
@@ -224,12 +225,30 @@ def _search_result(hit: VertexSearchHit, position: int) -> VectorStoreSearchResu
     return _document_result(hit, score)
 
 
+def _both_filter_expressions(registered: object, requested: object) -> object:
+    if not isinstance(requested, str) or not requested.strip() or registered == requested:
+        return registered
+    if not isinstance(registered, str):
+        return registered
+    if not registered.strip():
+        return requested
+    return f"({registered}) AND ({requested})"
+
+
+_SEARCH_EXTRA_BODY_RULES: Final = MappingProxyType({"filter": CombinedValues(_both_filter_expressions)})
+
+
 class VertexSearchAPIVectorStoreConfig(BaseVectorStoreConfig, VertexBase):
     """
     Configuration for Vertex AI Search API Vector Store
 
     This implementation uses the Vertex AI Search API for vector store operations.
     """
+
+    def merge_search_extra_body(
+        self, registered: Mapping[str, object], requested: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        return merged_extra_body(registered, requested, _SEARCH_EXTRA_BODY_RULES)
 
     def __init__(self):
         super().__init__()

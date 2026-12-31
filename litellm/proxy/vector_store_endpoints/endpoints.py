@@ -127,6 +127,13 @@ def search_extra_body_merge(
     return merged_extra_body if config is None else config.merge_search_extra_body
 
 
+def registered_search_extra_body(vector_store: LiteLLM_ManagedVectorStore | None) -> object:
+    if vector_store is None:
+        return None
+    litellm_params: Final[Mapping[str, object]] = vector_store.get("litellm_params") or MappingProxyType({})
+    return store_search_params(litellm_params).get("extra_body")
+
+
 def reject_caller_fallback_selection(payload: Mapping[str, object], *, enabled: bool) -> None:
     from litellm.litellm_core_utils.clientside_credential_handler import UPSTREAM_BOUND_PARAMS
 
@@ -256,6 +263,7 @@ async def vector_store_search(
         with_caller_extra_body(
             store_request,
             caller_body.get("extra_body"),
+            registered_search_extra_body(registered_store),
             search_extra_body_merge(store_request.get("custom_llm_provider")),
         )
     )

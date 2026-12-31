@@ -123,17 +123,19 @@ def store_search_params(litellm_params: Mapping[str, object]) -> Mapping[str, ob
 def with_caller_extra_body(
     request: Mapping[str, object],
     caller_extra_body: object,
+    registered_extra_body: object,
     merge: Callable[[Mapping[str, object], Mapping[str, object]], Mapping[str, object]],
 ) -> Mapping[str, object]:
     caller: Final = as_str_mapping(caller_extra_body)
-    store_extra_body: Final = request.get("extra_body")
-    store: Final[Mapping[str, object] | None] = (
-        MappingProxyType({}) if store_extra_body is None else as_str_mapping(store_extra_body)
-    )
-    if caller is None or store is None:
+    if caller is None:
+        return request
+    if registered_extra_body is None:
+        return {**request, "extra_body": caller}
+    registered: Final = as_str_mapping(registered_extra_body)
+    if registered is None:
         return request
     query_params: Final = {key: caller[key] for key in _CALLER_QUERY_PARAMS if key in caller}
-    merged: Final = merge(store, {key: value for key, value in caller.items() if key not in _CALLER_QUERY_PARAMS})
+    merged: Final = merge(registered, {key: value for key, value in caller.items() if key not in _CALLER_QUERY_PARAMS})
     return {**request, "extra_body": {**merged, **query_params}}
 
 

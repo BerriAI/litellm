@@ -12,7 +12,13 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.exceptions import BadRequestError
-from litellm.litellm_core_utils.core_helpers import decoded_json_object, drops_unsupported_params, keyword_arguments
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    decoded_json_object,
+    drops_unsupported_params,
+    keyword_arguments,
+)
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.llms.base_llm.vector_store.extra_body_merge import CombinedValues, NestedKeys, merged_extra_body
 from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig
@@ -278,12 +284,62 @@ def _canonical_extra_body(extra_body: Mapping[str, object]) -> Mapping[str, obje
     }
 
 
+_MAX_FILTER_NESTING: Final = 2
+_LOGICAL_FILTER_KEYS: Final = ("andAll", "orAll")
+_CALLER_MODEL_SETTINGS: Final = frozenset({"rerankingconfiguration", "implicitfilterconfiguration"})
+
+
+def _spelled(key: str) -> str:
+    return key.replace("_", "").lower()
+
+
+def _and_members(bedrock_filter: object) -> tuple[object, ...]:
+    group: Final = as_str_mapping(bedrock_filter)
+    members: Final = None if group is None or set(group) != {"andAll"} else as_object_list(group["andAll"])
+    return (bedrock_filter,) if members is None else tuple(members)
+
+
+def _filter_nesting(bedrock_filter: object) -> int:
+    group: Final = as_str_mapping(bedrock_filter)
+    members: Final = (
+        None
+        if group is None
+        else next((as_object_list(group[key]) for key in _LOGICAL_FILTER_KEYS if key in group), None)
+    )
+    return 0 if members is None else 1 + max((_filter_nesting(member) for member in members), default=0)
+
+
 def _both_filters(registered: object, requested: object) -> object:
     if requested is None or registered == requested:
         return registered
     if registered is None:
         return requested
-    return {"andAll": [registered, requested]}
+    combined: Final = {"andAll": [*_and_members(registered), *_and_members(requested)]}
+    return combined if _filter_nesting(combined) <= _MAX_FILTER_NESTING else registered
+
+
+def _vector_search_without_models(vector_search: object) -> object:
+    settings: Final = as_str_mapping(vector_search)
+    if settings is None:
+        return vector_search
+    return {key: value for key, value in settings.items() if _spelled(key) not in _CALLER_MODEL_SETTINGS}
+
+
+def _retrieval_without_models(retrieval: object) -> object:
+    settings: Final = as_str_mapping(retrieval)
+    if settings is None:
+        return retrieval
+    return {
+        key: _vector_search_without_models(value) if _spelled(key) == "vectorsearchconfiguration" else value
+        for key, value in settings.items()
+    }
+
+
+def _without_caller_models(extra_body: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        key: _retrieval_without_models(value) if _spelled(key) == "retrievalconfiguration" else value
+        for key, value in extra_body.items()
+    }
 
 
 _SEARCH_EXTRA_BODY_RULES: Final = MappingProxyType(
@@ -392,7 +448,9 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
         self, registered: Mapping[str, object], requested: Mapping[str, object]
     ) -> Mapping[str, object]:
         return merged_extra_body(
-            _canonical_extra_body(registered), _canonical_extra_body(requested), _SEARCH_EXTRA_BODY_RULES
+            _canonical_extra_body(registered),
+            _without_caller_models(_canonical_extra_body(requested)),
+            _SEARCH_EXTRA_BODY_RULES,
         )
 
     def combine_search_filters(self, registered: object, requested: object) -> object:
