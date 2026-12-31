@@ -191,7 +191,7 @@ _API_KEY_HEADERS: Final = ("x-api-key", "x-goog-api-key")
 _HEADER_FIELDS: Final = ("extra_headers", "headers")
 _HEADERS_ADAPTER: Final = TypeAdapter(Mapping[object, object])
 _SCOPED_HEADER_ENTRIES_ADAPTER: Final = TypeAdapter(tuple[object, ...])
-_CallRoute: TypeAlias = Literal["responses", "chat", "other"]
+_CallRoute: TypeAlias = Literal["responses", "chat", "image", "other"]
 _OBJECTS_ADAPTER: Final = TypeAdapter(tuple[object, ...])
 
 
@@ -1203,16 +1203,18 @@ def is_caller_credential_failure(
     return any(
         call_params.get(field.name) != _configured_value(configured_by_precedence, field) for field in sent
     ) or not _configured_credential_headers(
-        _with_process_credentials(configured_by_precedence, deployment, provider or ""),
+        _with_process_credentials(
+            configured_by_precedence, deployment, provider or "", sends_process_org=route == "chat"
+        ),
         provider or "",
         deployment.litellm_params.model,
         call_type,
-        route == "chat",
+        route in ("chat", "image"),
     ).issuperset(sent_headers)
 
 
 def _with_process_credentials(
-    sources: tuple[Mapping[str, object], ...], deployment: Deployment, provider: str
+    sources: tuple[Mapping[str, object], ...], deployment: Deployment, provider: str, *, sends_process_org: bool
 ) -> tuple[Mapping[str, object], ...]:
     """The configured sources, plus what the process holds for every call when none of them sets it: its shared
     provider keys for a keyless deployment, and for OpenAI its global organization. A caller header holding the same
@@ -1220,7 +1222,7 @@ def _with_process_credentials(
     keys: Final = () if _first_configured(sources, "api_key") is not None else _local_shared_provider_keys(deployment)
     orgs: Final = (
         _local_process_organizations()
-        if provider in _OPENAI_PROVIDERS and _first_configured(sources, "organization") is None
+        if sends_process_org and provider in _OPENAI_PROVIDERS and _first_configured(sources, "organization") is None
         else ()
     )
     return (
@@ -1529,11 +1531,13 @@ def _call_route(
     call_type: object, provider: str, deployment: Deployment, call_params: Mapping[str, object]
 ) -> _CallRoute:
     """The wire the call goes out on. The Responses API replaces a caller's ``headers`` entry with an ``extra_headers``
-    one in any letter case and sends no configured organization. Chat and text completions keep both spellings and send
-    it. Other routes keep both spellings and send none. A chat, text, or Messages call litellm bridges goes by where it
-    lands."""
+    one in any letter case and sends no organization. Chat and text completions keep both spellings and send the
+    configured organization, else the process one. Image generation sends only the configured one, and other routes
+    none. A chat, text, or Messages call litellm bridges goes by where it lands."""
     if call_type in _RESPONSES_CALL_TYPES:
         return "responses"
+    if call_type in _IMAGE_GENERATION_CALL_TYPES:
+        return "image"
     if call_type in _CHAT_CALL_TYPES or call_type in _TEXT_COMPLETION_CALL_TYPES:
         return "responses" if _chat_runs_on_responses(call_type, provider, deployment, call_params) else "chat"
     if call_type not in _NATIVE_MESSAGES_CALL_TYPES:
@@ -1573,7 +1577,8 @@ def _chat_runs_on_responses(
 ) -> bool:
     """Whether completion sends this chat or text completion to the Responses API, read with the same bridge check from
     the deployment and the request's own tools and reasoning effort."""
-    from litellm.responses.bridge_check import responses_api_bridge_check
+    from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
+    from litellm.responses.bridge_check import bridge_reasoning_effort, responses_api_bridge_check
 
     model: Final = deployment.litellm_params.model.removeprefix(f"{provider}/")
     runs_under: Final = (
@@ -1590,7 +1595,13 @@ def _chat_runs_on_responses(
         model=model,
         custom_llm_provider=runs_under,
         tools=tools or None,
-        reasoning_effort=effort if isinstance(effort, str) else None,
+        reasoning_effort=bridge_reasoning_effort(
+            effort if isinstance(effort, str) else None,
+            call_params.get("extra_body"),
+            custom_llm_provider=runs_under,
+            api_base=deployment.litellm_params.api_base,
+        ),
+        reasoning_summary=peek_reasoning_summary_aliases(call_params),
         api_base=deployment.litellm_params.api_base,
         deployment_model_info=deployment.model_info.model_dump(exclude_none=True),
         model_is_provider_local=True,
