@@ -8010,13 +8010,14 @@ async def test_stream_chunk_builder_raise_and_usage_recovery_failure_does_not_cr
 
 
 class TransportErrorAfterChunksIterator:
-    """Yields the given chunks, then raises the given exception once, then StopAsyncIteration."""
+    """Yields the given chunks, then raises the given exception once, then StopAsyncIteration or StopIteration."""
 
     def __init__(self, model_responses, exception):
         self.model_responses = model_responses
         self.exception = exception
         self.index = 0
         self.raised = False
+        self.closed = False
 
     def __aiter__(self):
         return self
@@ -8031,8 +8032,25 @@ class TransportErrorAfterChunksIterator:
             raise self.exception
         raise StopAsyncIteration
 
+    def __iter__(self) -> "TransportErrorAfterChunksIterator":
+        return self
 
-def _reset_test_chunk(content: Optional[str] = None, finish_reason: Optional[str] = None) -> ModelResponseStream:
+    def __next__(self) -> ModelResponseStream:
+        if self.index < len(self.model_responses):
+            self.index += 1
+            return self.model_responses[self.index - 1]
+        if not self.raised:
+            self.raised = True
+            raise self.exception
+        raise StopIteration
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _reset_test_chunk(
+    content: Optional[str] = None, finish_reason: Optional[str] = None, index: int = 0
+) -> ModelResponseStream:
     return ModelResponseStream(
         id="chatcmpl-reset-test",
         created=1783458104,
@@ -8040,7 +8058,7 @@ def _reset_test_chunk(content: Optional[str] = None, finish_reason: Optional[str
         object="chat.completion.chunk",
         choices=[
             StreamingChoices(
-                index=0,
+                index=index,
                 delta=Delta(content=content),
                 finish_reason=finish_reason,
             )
@@ -8151,6 +8169,70 @@ async def test_transport_read_error_before_finish_reason_raises(logging_obj: Log
         if chunk.choices and chunk.choices[0].finish_reason
     ]
     assert fabricated_finish_reasons == []
+
+
+class _RecordingLogging(Logging):
+    def __init__(self) -> None:
+        super().__init__(
+            "stub-model", [{"role": "user", "content": "Hi"}], True, "completion", datetime.datetime(2026, 1, 1), "id",
+            "id")
+        self.outcomes: tuple[str, ...] = ()
+        self.ended: Final = threading.Event()
+
+    def success_handler(self, *_args: object, ends_stream: bool = False, **_kwargs: object) -> None:
+        if ends_stream:
+            self.outcomes += ("success",)
+            self.ended.set()
+
+    def failure_handler(self, *_args: object, **_kwargs: object) -> None:
+        self.outcomes += ("failure",)
+        self.ended.set()
+
+
+@pytest.mark.parametrize("error_type", (httpx.ReadError, httpx.RemoteProtocolError))
+@pytest.mark.parametrize("deltas", (
+    (("Hello", None, 0), (None, "stop", 0)), (("Hello", "stop", 0),),
+    (("He", None, 0), ("llo", None, 1), (None, "stop", 0), (None, "stop", 1))))
+@pytest.mark.parametrize("stream_options", (None, {"include_usage": True}))
+def test_sync_transport_drop_after_finish_reason_ends_stream(
+    error_type: type[httpx.TransportError], deltas: tuple[tuple[str | None, str | None, int], ...],
+    stream_options: dict[str, bool] | None, caplog: pytest.LogCaptureFixture,
+) -> None:
+    source: Final = TransportErrorAfterChunksIterator(tuple(_reset_test_chunk(*d) for d in deltas), error_type("reset"))
+    recorder: Final = _RecordingLogging()
+    stream: Final = CustomStreamWrapper(
+        source, model="stub-model", custom_llm_provider="openai", logging_obj=recorder, stream_options=stream_options
+    )
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        received: Final = tuple(stream)
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in received))
+    assert "".join(c.delta.content for c in choices if c.delta.content) == "Hello"
+    assert tuple(c.finish_reason for c in choices if c.finish_reason) == ("stop",) * len({d[2] for d in deltas})
+    assert sum(getattr(chunk, "usage", None) is not None for chunk in received) == int(stream_options is not None)
+    msgs: Final = (r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+    logged: Final = tuple(m for m in msgs if "lost its upstream" in m)
+    assert len(logged) == 1 and "openai" in logged[0] and "finish_reason=stop" in logged[0]
+    assert f"{error_type.__name__}: reset" in logged[0] and recorder.ended.wait(timeout=5)
+    assert recorder.outcomes == ("success",) and source.closed is True
+
+
+@pytest.mark.parametrize(("deltas", "error", "open_idx"), (
+    ((("Hel", None, 0),), httpx.ReadError("reset"), 0),
+    ((("Hel", "stop", 0),), httpx.ReadTimeout("timed out"), 0),
+    ((("A", None, 0), ("B", None, 1), (None, "stop", 0), ("B2", None, 1)), httpx.ReadError("reset"), 1),
+    ((("A", None, 0), ("B", None, 1), (None, "stop", 1)), httpx.ReadError("reset"), 0)))
+def test_sync_stream_error_still_raises(
+    deltas: tuple[tuple[str | None, str | None, int], ...], error: httpx.TransportError, open_idx: int,
+) -> None:
+    source: Final = TransportErrorAfterChunksIterator(tuple(_reset_test_chunk(*d) for d in deltas), error)
+    recorder: Final = _RecordingLogging()
+    stream: Final = CustomStreamWrapper(source, model="stub-model", custom_llm_provider="openai", logging_obj=recorder)
+    received: Final[list[ModelResponseStream]] = []
+    with pytest.raises(MidStreamFallbackError, match=str(error)):
+        received.extend(stream)
+    open_choices: Final = tuple(c for c in chain.from_iterable(ch.choices for ch in received) if c.index == open_idx)
+    assert open_choices and all(c.finish_reason is None for c in open_choices)
+    assert recorder.ended.wait(timeout=5) and recorder.outcomes == ("failure",) and source.closed is True
 
 
 def test_openai_custom_tool_call_stream_deltas_survive_conversion(logging_obj: Logging):

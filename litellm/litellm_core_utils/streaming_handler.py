@@ -1245,6 +1245,30 @@ class CustomStreamWrapper:
     def _next_sync_upstream_chunk(self) -> object:
         return next(self.completion_stream)
 
+    def _all_started_choices_finished(self) -> bool:
+        if self.received_finish_reason is None:
+            return False
+        for chunk in self.chunks:
+            for choice in chunk.choices:
+                if choice.index != _CLOSING_CHOICE_INDEX and choice.index not in self.received_finish_reasons:
+                    return False
+        return True
+
+    def _read_sync_chunk(self) -> object:
+        try:
+            return self._finish_holder.read(self._next_sync_upstream_chunk)
+        except (httpx.ReadError, httpx.RemoteProtocolError) as e:
+            if not self._all_started_choices_finished():
+                raise
+            verbose_logger.warning(
+                "%s stream lost its upstream connection after finish_reason=%s, ending it normally: %s: %s",
+                self.custom_llm_provider,
+                self.received_finish_reason,
+                type(e).__name__,
+                e,
+            )
+            raise StopIteration from e
+
     async def _anext_upstream_chunk(self) -> object:
         stream: Final[object] = self.completion_stream
         if not isinstance(stream, AsyncIterable):
@@ -3276,7 +3300,7 @@ class CustomStreamWrapper:
                 ):
                     chunk = self.completion_stream
                 else:
-                    chunk = self._finish_holder.read(self._next_sync_upstream_chunk)
+                    chunk = self._read_sync_chunk()
                 if chunk is not None and chunk != b"":
                     print_verbose(
                         f"PROCESSED CHUNK PRE CHUNK CREATOR: {chunk.decode('utf-8', errors='replace') if isinstance(chunk, bytes) else chunk}; custom_llm_provider: {self.custom_llm_provider}"
