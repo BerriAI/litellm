@@ -104,6 +104,8 @@ _POST_CALL_CHECKED_TOKEN: Final = secrets.token_hex(16)
 
 _GUARDRAIL_BLOCK_STATUS_CODES: Final = frozenset({400, 403, 422})
 
+GUARDRAIL_REFUSAL_ERRORS: Final = (GuardrailRaisedException, BlockedPiiEntityError)
+
 DEFAULT_ADVISORY_MESSAGE: Final = (
     "The user's latest message was flagged for {reason} by a content safety "
     "guardrail. This may be a false positive. Use your judgment: respond "
@@ -431,6 +433,33 @@ def get_session_id_from_request_data(request_data: Mapping[str, object]) -> str 
     return None
 
 
+_ROUTE_HAS_NO_DURING_CALL_STEP: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "guardrail_route_has_no_during_call_step", default=False
+)
+
+
+@contextlib.contextmanager
+def route_without_during_call_step() -> Generator[None]:
+    token: Final = _ROUTE_HAS_NO_DURING_CALL_STEP.set(True)
+    try:
+        yield
+    finally:
+        _ROUTE_HAS_NO_DURING_CALL_STEP.reset(token)
+
+
+_RunsByTag: TypeAlias = Callable[[Mapping[str, object], Mode, GuardrailEventHooks], bool | None]
+
+
+def _header_tag_moved_check_to_during_call(data: object, mode: Mode, runs_by_tag: _RunsByTag) -> bool:
+    """Whether only a tag read from the request headers moves a guardrail from pre_call to during_call."""
+    request: Final[Mapping[str, object]] = _str_keyed_dict(data) or MappingProxyType({})
+    without_headers: Final[Mapping[str, object]] = {**request, "proxy_server_request": {}}
+    return bool(
+        runs_by_tag(request, mode, GuardrailEventHooks.during_call)
+        and runs_by_tag(without_headers, mode, GuardrailEventHooks.pre_call)
+    )
+
+
 _REALTIME_STREAMING_HOOKS: Final = frozenset({GuardrailEventHooks.realtime_input_transcription})
 
 
@@ -496,7 +525,7 @@ def _superseded_guardrail_entry(
     return bool(settings_names[index]) and settings_names[index] <= frozenset[str]().union(*settings_names[:index])
 
 
-def _request_is_streaming(data: object, event_type: GuardrailEventHooks | None = None) -> bool:
+def request_is_streaming(data: object, event_type: GuardrailEventHooks | None = None) -> bool:
     if event_type in _REALTIME_STREAMING_HOOKS:
         return True
     if not isinstance(data, Mapping):
@@ -1650,6 +1679,9 @@ class CustomGuardrail(CustomLogger):
     def supports_scan_tool_calls_as_text(self) -> bool:
         return False
 
+    def supports_token_map(self) -> bool:
+        return False
+
     def supports_scan_only_tool_results(self) -> bool:
         """Whether this guardrail can scan tool-result content.
 
@@ -1719,7 +1751,7 @@ class CustomGuardrail(CustomLogger):
         )
         if scope == "both":
             return True
-        is_streaming: Final = _request_is_streaming(data, event_type)
+        is_streaming: Final = request_is_streaming(data, event_type)
         if scope == "streaming":
             return is_streaming
         return not is_streaming
@@ -1788,7 +1820,16 @@ class CustomGuardrail(CustomLogger):
                 )
             result = EnterpriseCustomGuardrailHelper._should_run_if_mode_by_tag(data, self.event_hook, event_type)
             if result is not None:
-                return bool(cast(object, result)) and self.stream_scope_allows(data, event_type)  # cast-ok: helper
+                runs: Final = bool(cast(object, result)) or (  # cast-ok: helper
+                    event_type is GuardrailEventHooks.pre_call
+                    and _ROUTE_HAS_NO_DURING_CALL_STEP.get()
+                    and _header_tag_moved_check_to_during_call(
+                        data,
+                        self.event_hook,
+                        cast(_RunsByTag, EnterpriseCustomGuardrailHelper._should_run_if_mode_by_tag),  # cast-ok: helper
+                    )
+                )
+                return runs and self.stream_scope_allows(data, event_type)
         return self.stream_scope_allows(data, event_type)
 
     def runs_on_mcp_events(self, events: Iterable[GuardrailEventHooks]) -> bool:

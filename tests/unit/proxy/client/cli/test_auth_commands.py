@@ -18,7 +18,7 @@ import pytest
 import requests
 import responses
 import time_machine
-from click.testing import CliRunner
+from click.testing import CliRunner, Result
 from responses import matchers
 
 from litellm.litellm_core_utils.cli_keyring import (
@@ -30,10 +30,12 @@ from litellm.litellm_core_utils.cli_keyring import (
     SecretStored,
 )
 from litellm.litellm_core_utils.cli_token_utils import (
+    CLI_TOKEN_FRESHNESS_BUFFER_SECONDS,
     CliTokenRecord,
     CredentialNotRecorded,
     CredentialNotSaved,
     cli_token_lock,
+    load_cli_token,
     save_cli_token,
 )
 from litellm.proxy.client.cli import cli
@@ -1463,6 +1465,7 @@ class TestFileFallbackStorage:
 
 
 RELOGIN_CLOCK: Final = 1_800_000_000.0
+RENEWAL_CLOCK: Final = 1_800_000_000.0
 
 
 class TestKeychainBackedCommands:
@@ -2091,9 +2094,9 @@ class _FakeSession:
 
     instances = []
 
-    def __init__(self):
+    def __init__(self, response: _FakeHttpResponse | None = None):
         self.posts = []
-        self.response = _FakeHttpResponse(200, {})
+        self.response = response or _FakeHttpResponse(200, {})
         _FakeSession.instances.append(self)
 
     def post(self, url, *, data=None, json=None, timeout, allow_redirects):
@@ -2956,6 +2959,129 @@ class TestPkcePrintToken:
         saved = save.call_args.args[0]
         assert saved["key"] == "sk-cli-rotated"
         assert saved["refresh_token"] == "llm_srefresh_rotated"
+
+    def _renew_read_only_then_writable(
+        self,
+        token_dir: Path,
+        vault: FakeSecretVault,
+        through_the_cli_group: bool = False,
+        read_only_mode: int = 0o500,
+    ) -> tuple[Result, Result]:
+        renewing_session: Final = functools.partial(_FakeSession, _FakeHttpResponse(200, PKCE_TOKEN_RESPONSE))
+
+        def run_print_token() -> Result:
+            if through_the_cli_group:
+                return self.runner.invoke(
+                    cli, ["--base-url", PKCE_BASE_URL, "auth", "print-token"], obj={"secret_vault": vault}
+                )
+            return self.runner.invoke(print_token, obj={"secret_vault": vault})
+
+        with patch("litellm.proxy.client.cli.commands.auth.requests.Session", renewing_session):
+            token_dir.chmod(read_only_mode)
+            try:
+                while_read_only: Final = run_print_token()
+                assert stat.S_IMODE(token_dir.stat().st_mode) == read_only_mode
+            finally:
+                token_dir.chmod(0o700)
+            once_writable: Final = run_print_token()
+        return while_read_only, once_writable
+
+    def _assert_renewed_with_the_unspent_refresh_token(
+        self, once_writable: Result, token_dir: Path, vault: FakeSecretVault
+    ) -> None:
+        assert once_writable.exit_code == 0, once_writable.output
+        assert once_writable.stdout == "sk-cli-rotated\n"
+        posts: Final = itertools.chain.from_iterable(session.posts for session in _FakeSession.instances)
+        assert [post["refresh_token"] for _, post in posts] == ["llm_srefresh_old"]
+        stored: Final = load_cli_token(vault=vault)
+        assert stored is not None
+        assert stored.refresh_token == "llm_srefresh_rotated"
+        assert sorted(path.name for path in token_dir.iterdir()) == ["token.json"]
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+    @pytest.mark.parametrize("read_only_mode", [0o500, 0o555], ids=["owner-only", "group-readable"])
+    @time_machine.travel(RENEWAL_CLOCK, tick=False)
+    def test_print_token_keeps_the_refresh_token_while_the_token_directory_is_read_only(
+        self, isolated_home: Path, secret_vault_factory: type[FakeSecretVault], read_only_mode: int
+    ) -> None:
+        vault: Final = secret_vault_factory()
+        due_for_renewal: Final = _pkce_record(expires_at=RENEWAL_CLOCK + CLI_TOKEN_FRESHNESS_BUFFER_SECONDS / 2)
+        save_cli_token(CliTokenRecord(**due_for_renewal), vault=vault)
+        token_dir: Final = isolated_home / ".litellm"
+
+        while_read_only, once_writable = self._renew_read_only_then_writable(
+            token_dir, vault, read_only_mode=read_only_mode
+        )
+
+        assert while_read_only.exit_code == 0, while_read_only.output
+        assert while_read_only.stdout == "sk-cli-old\n"
+        assert f"{token_dir} refused a write" in while_read_only.stderr
+        self._assert_renewed_with_the_unspent_refresh_token(once_writable, token_dir, vault)
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+    @pytest.mark.parametrize("through_the_cli_group", [False, True], ids=["print-token", "lite-auth-print-token"])
+    @time_machine.travel(RENEWAL_CLOCK, tick=False)
+    def test_print_token_after_expiry_in_a_read_only_token_directory_asks_for_a_writable_folder_not_a_new_sign_in(
+        self, isolated_home: Path, secret_vault_factory: type[FakeSecretVault], through_the_cli_group: bool
+    ) -> None:
+        vault: Final = secret_vault_factory()
+        save_cli_token(CliTokenRecord(**_pkce_record(expires_at=RENEWAL_CLOCK - 1)), vault=vault)
+        token_dir: Final = isolated_home / ".litellm"
+
+        while_read_only, once_writable = self._renew_read_only_then_writable(token_dir, vault, through_the_cli_group)
+
+        assert while_read_only.exit_code == 1
+        assert while_read_only.stdout == ""
+        assert f"Key expired and was not renewed, because {token_dir} refused a write" in while_read_only.stderr
+        assert "Fix that and run this command again" in while_read_only.stderr
+        assert "Run 'lite" not in while_read_only.stderr
+        self._assert_renewed_with_the_unspent_refresh_token(once_writable, token_dir, vault)
+
+    @time_machine.travel(RENEWAL_CLOCK, tick=False)
+    def test_print_token_leaves_the_token_directory_mode_alone_when_the_proxy_refuses_the_refresh(
+        self, isolated_home: Path, secret_vault_factory: type[FakeSecretVault]
+    ) -> None:
+        vault: Final = secret_vault_factory()
+        due_for_renewal: Final = _pkce_record(expires_at=RENEWAL_CLOCK + CLI_TOKEN_FRESHNESS_BUFFER_SECONDS / 2)
+        save_cli_token(CliTokenRecord(**due_for_renewal), vault=vault)
+        token_dir: Final = isolated_home / ".litellm"
+        token_dir.chmod(0o755)
+        refusing_session: Final = functools.partial(
+            _FakeSession, _FakeHttpResponse(400, {"error": "invalid_grant", "error_description": "revoked"})
+        )
+
+        with patch("litellm.proxy.client.cli.commands.auth.requests.Session", refusing_session):
+            result: Final = self.runner.invoke(print_token, obj={"secret_vault": vault})
+
+        assert result.exit_code == 0, result.output
+        assert result.stdout == "sk-cli-old\n"
+        assert "Could not renew the key: token request failed with 400: revoked" in result.stderr
+        assert stat.S_IMODE(token_dir.stat().st_mode) == 0o755
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+    @time_machine.travel(RENEWAL_CLOCK, tick=False)
+    def test_commands_and_key_providers_keep_working_after_expiry_in_a_read_only_token_directory(
+        self, isolated_home: Path, secret_vault_factory: type[FakeSecretVault]
+    ) -> None:
+        vault: Final = secret_vault_factory()
+        save_cli_token(CliTokenRecord(**_pkce_record(expires_at=RENEWAL_CLOCK - 1)), vault=vault)
+        token_dir: Final = isolated_home / ".litellm"
+        provider: Final = stored_pkce_key_provider(PKCE_BASE_URL, "sk-cli-old", vault)
+        assert provider is not None
+
+        with patch("litellm.proxy.client.cli.commands.auth.requests.Session", _FakeSession):
+            token_dir.chmod(0o500)
+            try:
+                whoami_result: Final = self.runner.invoke(
+                    cli, ["--base-url", PKCE_BASE_URL, "whoami"], obj={"secret_vault": vault}
+                )
+                provided_key: Final = provider()
+            finally:
+                token_dir.chmod(0o700)
+
+        assert whoami_result.exit_code == 0, whoami_result.output
+        assert provided_key is None
+        assert [session.posts for session in _FakeSession.instances] == [[] for _ in _FakeSession.instances]
 
     def test_print_token_prints_a_fresh_pkce_key_without_a_request(self):
         with (

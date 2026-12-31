@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
+from litellm.integrations.custom_guardrail import GUARDRAIL_REFUSAL_ERRORS, guardrail_request_data_with_streaming
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, http_response_status, keyword_arguments, require_get
 from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str
 from litellm.litellm_core_utils.url_utils import SSRFError, validate_url
@@ -52,7 +53,11 @@ from litellm.proxy.agent_endpoints.utils import merge_agent_headers
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
 from litellm.proxy.common_utils.http_parsing_utils import form_labelled_body_error
-from litellm.proxy.common_utils.openai_error_payload import sendable_headers, status_typed_proxy_exception
+from litellm.proxy.common_utils.openai_error_payload import (
+    proxy_exception_for,
+    sendable_headers,
+    status_typed_proxy_exception,
+)
 from litellm.proxy.common_utils.sse_keepalive import (
     SSE_COMMENT_PING,
     coerce_keepalive_interval,
@@ -130,6 +135,11 @@ _PASCAL_TO_WIRE: Final[Mapping[str, str]] = {
 
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_STREAMING_METHODS: Final = frozenset({"message/stream", "tasks/resubscribe"})
+
+
+def _without_client_stream_flag(body: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType({key: value for key, value in body.items() if key != "stream"})
 
 
 def _httpx_url(url: object) -> str | httpx.URL:
@@ -326,6 +336,22 @@ def _jsonrpc_error(
     )
 
 
+def _jsonrpc_stream_error(request_id: object, error: ProxyException) -> Mapping[str, object]:
+    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32603, "message": error.message}}
+
+
+def _jsonrpc_stream_guardrail_error(request_id: object, error: ProxyException) -> Mapping[str, object]:
+    return {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "error": {
+            "code": -32000 if int(error.code) < 500 else -32603,
+            "message": error.message,
+            "data": {"type": error.type, "param": error.param, "code": error.code},
+        },
+    }
+
+
 class _JsonRpcRequestId(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -340,6 +366,12 @@ async def _jsonrpc_request_id(request: Request) -> str | int | None:
 
 
 async def _jsonrpc_refusal(request: Request, refusal: ProxyException | HTTPException) -> JSONResponse:
+    return _jsonrpc_refusal_with_id(request, await _jsonrpc_request_id(request), refusal)
+
+
+def _jsonrpc_refusal_with_id(
+    request: Request, request_id: object, refusal: ProxyException | HTTPException
+) -> JSONResponse:
     from litellm.proxy.proxy_server import (
         _close_dangling_otel_server_span,  # pyright: ignore[reportPrivateUsage]  # proxy_server keeps the span-close helper private; a route that answers an error itself must stamp the OTel server span like the global ProxyException handler does
     )
@@ -351,7 +383,7 @@ async def _jsonrpc_refusal(request: Request, refusal: ProxyException | HTTPExcep
     return JSONResponse(
         content={
             "jsonrpc": "2.0",
-            "id": await _jsonrpc_request_id(request),
+            "id": request_id,
             "error": {
                 "code": -32000,
                 "message": error.message,
@@ -552,21 +584,11 @@ async def _forward_jsonrpc_sse(
         served_version=served_version,
     )
 
-    def _serialize_error(proxy_exc: object) -> str:
-        return (
-            "data: "
-            + json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": request_id,
-                    "error": {
-                        "code": -32603,
-                        "message": getattr(proxy_exc, "message", str(proxy_exc)),
-                    },
-                }
-            )
-            + "\n\n"
-        )
+    def _serialize_error(proxy_exc: ProxyException) -> str:
+        return _sse_event(_jsonrpc_stream_error(request_id, proxy_exc))
+
+    def _serialize_guardrail_error(proxy_exc: ProxyException) -> str:
+        return _sse_event(_jsonrpc_stream_guardrail_error(request_id, proxy_exc))
 
     if proxy_logging_obj is not None and user_api_key_dict is not None and request_data is not None:
         # Route streamed events through the shared streaming generator so the
@@ -583,6 +605,7 @@ async def _forward_jsonrpc_sse(
             proxy_logging_obj=proxy_logging_obj,
             serialize_chunk=_sse_event,
             serialize_error=_serialize_error,
+            serialize_guardrail_error=_serialize_guardrail_error,
         )
     else:
 
@@ -641,7 +664,9 @@ async def _handle_stream_message(
 
     from a2a.compat.v0_3.types import SendStreamingMessageRequest
 
-    use_proxy_hooks = user_api_key_dict is not None and request_data is not None and proxy_logging_obj is not None
+    use_proxy_hooks: Final = (
+        user_api_key_dict is not None and request_data is not None and proxy_logging_obj is not None
+    )
 
     try:
         message_send_params: Final = _build_message_send_params(params)
@@ -692,21 +717,11 @@ async def _handle_stream_message(
                     ProxyBaseLLMRequestProcessing,
                 )
 
-                def _sse_error(proxy_exc: object) -> str:
-                    return _sse_event(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": request_id,
-                            "error": {
-                                "code": -32603,
-                                "message": getattr(
-                                    proxy_exc,
-                                    "message",
-                                    f"Streaming error: {proxy_exc}",
-                                ),
-                            },
-                        }
-                    )
+                def _sse_error(proxy_exc: ProxyException) -> str:
+                    return _sse_event(_jsonrpc_stream_error(request_id, proxy_exc))
+
+                def _sse_guardrail_error(proxy_exc: ProxyException) -> str:
+                    return _sse_event(_jsonrpc_stream_guardrail_error(request_id, proxy_exc))
 
                 async for line in ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
                     response=a2a_stream,
@@ -715,6 +730,7 @@ async def _handle_stream_message(
                     proxy_logging_obj=proxy_logging_obj,
                     serialize_chunk=_sse_chunk,
                     serialize_error=_sse_error,
+                    serialize_guardrail_error=_sse_guardrail_error,
                 ):
                     yield line
             else:
@@ -1015,7 +1031,10 @@ async def invoke_agent_a2a(
         )
 
         caller_identity: Final = _caller_identity_headers(user_api_key_dict)
-        processor: Final = ProxyBaseLLMRequestProcessing(data=body)
+        request_data = guardrail_request_data_with_streaming(
+            _without_client_stream_flag(body), is_streaming=method in _STREAMING_METHODS
+        )
+        processor: Final = ProxyBaseLLMRequestProcessing(data=request_data)
         data, logging_obj = await processor.common_processing_pre_call_logic(
             request=request,
             general_settings=general_settings,
@@ -1161,7 +1180,7 @@ async def invoke_agent_a2a(
                 agent_extra_headers=agent_extra_headers,
                 agent_name=str(agent_name),
                 user_api_key_dict=user_api_key_auth_for_call,
-                request_data=data,
+                request_data=guardrail_request_data_with_streaming(data, is_streaming=True),
                 proxy_logging_obj=proxy_logging_obj,
                 served_version=served_version,
             )
@@ -1277,6 +1296,8 @@ async def invoke_agent_a2a(
             pass
         if isinstance(e, UnappliableRequestRewrite):
             return _jsonrpc_error(body.get("id"), -32000, str(e), 400)
+        if isinstance(e, GUARDRAIL_REFUSAL_ERRORS):
+            return _jsonrpc_refusal_with_id(request, body.get("id"), proxy_exception_for(e, 500))
         if isinstance(e, litellm.BadRequestError):
             return _jsonrpc_error(body.get("id"), -32602, e.message, 400)
         if isinstance(e, litellm.AuthenticationError) and caused_by_entra_rejection(e):

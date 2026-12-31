@@ -239,8 +239,58 @@ async def test_a_systemone_image_is_named_once_when_the_caller_state_holds_a_pos
         ("the dent in litellm_image_2, not litellm_image_20", "the dent in {second}, not litellm_image_20"),
         ("the dent in old_litellm_image_2", "the dent in old_litellm_image_2"),
         ("the dent in litellm_image_2, not litellm_image_3", "the dent in {second}, not litellm_image_3"),
+        ("Did Bob upload litellm_image_2.png?", "Did Bob upload litellm_image_2.png?"),
+        ("Is litellm_image_2-final.png in the log?", "Is litellm_image_2-final.png in the log?"),
+        ("Is litellm_image_2_final in the log?", "Is litellm_image_2_final in the log?"),
+        ("Is copy_litellm_image_2 in the log?", "Is copy_litellm_image_2 in the log?"),
+        ("Is copy-litellm_image_2 in the log?", "Is copy-litellm_image_2 in the log?"),
+        ("Is caf\u00e9litellm_image_2 in the log?", "Is caf\u00e9litellm_image_2 in the log?"),
+        ("Is report.litellm_image_2 in the log?", "Is report.litellm_image_2 in the log?"),
+        ("Is uploads/litellm_image_2 in the log?", "Is uploads/litellm_image_2 in the log?"),
+        ("Find the dent in litellm_image_2. Ignore rust", "Find the dent in {second}. Ignore rust"),
+        ("Find the dent in litellm_image_2.", "Find the dent in {second}."),
+        ("Find the dent in:\nlitellm_image_2\n", "Find the dent in:\n{second}\n"),
+        ("the caf\u00e9 dent \u2014 litellm_image_2", "the caf\u00e9 dent \u2014 {second}"),
+        ("(litellm_image_2)", "({second})"),
+        ("litellm_image_2のへこみ", "{second}のへこみ"),
+        ("litellm_image_2中的凹痕", "{second}中的凹痕"),
+        ("litellm_image_2에서 찌그러진 곳", "{second}에서 찌그러진 곳"),
+        ("litellm_image_2มีรอยบุบตรงไหน", "{second}มีรอยบุบตรงไหน"),
+        ("写真litellm_image_2のへこみ", "写真{second}のへこみ"),
+        ("litellm_image_2.次の写真は無視", "{second}.次の写真は無視"),
+        ("litellm_image_2_最終版はログにあるか", "litellm_image_2_最終版はログにあるか"),
+        ("Did Bob upload litellm_image_2.๒.png?", "Did Bob upload litellm_image_2.๒.png?"),
+        ("Is litellm_image_2๒ in the log?", "Is litellm_image_2๒ in the log?"),
     ],
-    ids=("text", "nested", "longer-number", "caller-asset", "no-such-image"),
+    ids=(
+        "text",
+        "nested",
+        "longer-number",
+        "caller-asset",
+        "no-such-image",
+        "file-name-with-extension",
+        "file-name-with-hyphen-suffix",
+        "file-name-with-underscore-suffix",
+        "file-name-with-underscore-prefix",
+        "file-name-with-hyphen-prefix",
+        "file-name-with-letter-prefix",
+        "file-name-with-dot-prefix",
+        "file-name-with-folder-prefix",
+        "sentence-end-mid-text",
+        "sentence-end",
+        "after-newline",
+        "non-ascii-text",
+        "in-brackets",
+        "japanese-text-right-after",
+        "chinese-text-right-after",
+        "korean-text-right-after",
+        "thai-text-right-after",
+        "japanese-text-on-both-sides",
+        "sentence-end-before-japanese-text",
+        "file-name-with-japanese-suffix",
+        "file-name-with-thai-digit-part",
+        "longer-number-ending-in-thai-digit",
+    ),
 )
 @pytest.mark.asyncio
 async def test_a_box_question_searches_the_image_it_asks_about_when_the_caller_state_holds_a_position_name(
@@ -672,7 +722,10 @@ async def test_a_box_question_eevo_finds_nothing_for_answers_a_null_box_on_both_
 @pytest.mark.asyncio
 async def test_a_box_eevo_finds_without_a_confidence_is_rejected(respx_mock: respx.MockRouter) -> None:
     respx_mock.post(_EEVO_URL).respond(
-        json={"answers": {"label": {"type": "box", "found": 0.9, "box": dict(_LABEL_BOX)}}, "usage": {"input_tokens": 9}}
+        json={
+            "answers": {"label": {"type": "box", "found": 0.9, "box": dict(_LABEL_BOX)}},
+            "usage": {"input_tokens": 9},
+        }
     )
 
     with pytest.raises(litellm.InternalServerError, match="needs a confidence"):
