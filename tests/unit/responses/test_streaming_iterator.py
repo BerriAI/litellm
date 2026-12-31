@@ -1545,6 +1545,7 @@ async def test_cache_hit_on_a_faked_azure_stream_shows_only_what_the_deployment_
         logging_obj.llm_caching_handler = SimpleNamespace(
             request_kwargs={"model": deployment, "input": "hello", "stream": True},
             preset_cache_key="faked-azure-stream",
+            cached_upstream_model=None,
             original_function=litellm.aresponses,
             _should_store_result_in_cache=lambda original_function, kwargs: True,
         )
