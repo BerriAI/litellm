@@ -147,9 +147,6 @@ _Row = TypeVar("_Row", bound=Mapping[str, object])
 def _copilot_wildcard_credential_name(deployment: object, per_user_creds: frozenset[str]) -> str | None:
     if not is_str_keyed_mapping(deployment):
         return None
-    model_name: Final = deployment.get("model_name")
-    if not isinstance(model_name, str) or not _check_wildcard_routing(model_name):
-        return None
     params: Final = deployment.get("litellm_params")
     if not is_str_keyed_mapping(params):
         return None
@@ -157,9 +154,12 @@ def _copilot_wildcard_credential_name(deployment: object, per_user_creds: frozen
     if not isinstance(cred_name, str) or cred_name not in per_user_creds:
         return None
     dep_model: Final = params.get("model")
+    if not isinstance(dep_model, str) or not _check_wildcard_routing(dep_model):
+        return None
     is_copilot: Final = (
-        isinstance(dep_model, str) and dep_model.startswith(f"{LlmProviders.GITHUB_COPILOT.value}/")
-    ) or params.get("custom_llm_provider") == LlmProviders.GITHUB_COPILOT.value
+        dep_model.startswith(f"{LlmProviders.GITHUB_COPILOT.value}/")
+        or params.get("custom_llm_provider") == LlmProviders.GITHUB_COPILOT.value
+    )
     dep_check: Final = params.get("check_provider_endpoint")
     live_enabled: Final = dep_check if isinstance(dep_check, bool) else bool(litellm.check_provider_endpoint)
     return cred_name if is_copilot and live_enabled else None

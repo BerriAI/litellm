@@ -4916,6 +4916,88 @@ async def test_proxy_v1_models_per_user_github_copilot_isolation_and_graceful_de
 
 
 @pytest.mark.asyncio
+async def test_team_scoped_per_user_github_copilot_wildcard_lists_the_members_copilot_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from functools import partial
+    from unittest.mock import AsyncMock
+
+    from litellm import utils as litellm_utils
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+    from litellm.llms.github_copilot.per_user_auth import _SESSION_CACHE
+    from litellm.proxy.auth.model_checks import get_complete_model_list, run_model_listing
+    from litellm.proxy.credential_endpoints import user_provider_credentials
+    from litellm.types.utils import CredentialItem
+
+    litellm_utils._model_cache.flush_cache()
+    _SESSION_CACHE.flush_cache()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://api.github.com/copilot_internal/user":
+            return httpx.Response(200, json={"endpoints": {"api": "https://api.githubcopilot.com"}}, request=request)
+        if str(request.url) == "https://api.githubcopilot.com/models":
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "claude-opus-4", "model_picker_enabled": True, "capabilities": {"type": "chat"}}]},
+                request=request,
+            )
+        pytest.fail(f"unexpected request to {request.url}")
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", False)
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="copilot-per-user",
+                credential_values={"github_copilot_auth_type": "per_user_oauth"},
+                credential_info={},
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handler)))
+    )
+    monkeypatch.setattr(
+        user_provider_credentials,
+        "aget_user_provider_credentials",
+        AsyncMock(return_value={"copilot-per-user": {"access_token": "token-a", "github_host": "github.com"}}),
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "model_name_team-a_0001",
+                "litellm_params": {
+                    "model": "github_copilot/*",
+                    "litellm_credential_name": "copilot-per-user",
+                    "check_provider_endpoint": True,
+                },
+                "model_info": {"id": "team-copilot", "team_id": "team-a", "team_public_model_name": "copilot-user/*"},
+            }
+        ]
+    )
+
+    listed: Final = await run_model_listing(
+        partial(
+            get_complete_model_list,
+            key_models=[],
+            team_models=["copilot-user/*"],
+            proxy_model_list=router.registry().names(team_id="team-a"),
+            user_model=None,
+            infer_model_from_keys=False,
+            llm_router=router,
+            team_id="team-a",
+        ),
+        user_id="user-a",
+        llm_router=router,
+        prisma_client=object(),
+        user_api_key_cache=object(),
+    )
+
+    assert "copilot-user/claude-opus-4" in listed
+
+
+@pytest.mark.asyncio
 async def test_agent_access_group_ceiling_preserves_per_user_copilot_models_and_skips_db_when_disabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
