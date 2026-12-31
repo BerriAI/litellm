@@ -444,6 +444,10 @@ def _proxy_model_table(prisma_client: PrismaClient) -> _ProxyModelTable:
     return ModelRepository(prisma_client).table
 
 
+def _writer_proxy_model_table(prisma_client: PrismaClient) -> _ProxyModelTable:
+    return ModelRepository(WriterPinnedClient(prisma_client.db)).table
+
+
 def _repo_team_table(prisma_client: PrismaClient) -> _TeamLookupTable:
     return TeamRepository(WriterPinnedClient(prisma_client.db)).table
 
@@ -2559,8 +2563,23 @@ async def add_team_model_to_db(
     # Set team_public_model_name in model_info using the captured original_model_name
     # This must happen BEFORE mutating model_params.model_name so _add_model_to_db
     # serializes the correct team_public_model_name (not the internal UUID name)
-    if original_model_name:
-        model_params.model_info.team_public_model_name = original_model_name
+    added_public_name: Final = (
+        await _team_model_adds_public_name(
+            team_id=_team_id,
+            team_models=await _stored_team_models(_team_id, prisma_client),
+            public_name=original_model_name,
+            prisma_client=prisma_client,
+            model_id=None,
+        )
+        if original_model_name
+        else None
+    )
+    model_params.model_info = model_params.model_info.model_copy(
+        update={
+            "team_public_model_name": original_model_name or None,
+            "team_model_added_public_name": added_public_name,
+        }
+    )
 
     # Generate and assign unique internal model_name LAST
     # (after team_public_model_name is safely stored)
@@ -2638,6 +2657,9 @@ async def _update_team_model_in_db(
         _validate_ptu_model_info(_merged_ptu_model_info(db_model=db_model, patch_data=patch_data))
         await _raise_if_ptu_share_teams_missing(incoming_model_info, partial(_repo_team_table, prisma_client))
 
+    stored_public_name: Final = db_model.model_info.team_public_model_name if db_model.model_info else None
+    stored_added_public_name: Final = db_model.model_info.team_model_added_public_name if db_model.model_info else None
+
     # No team_id in patch, proceed with standard update
     if patch_team_id is None:
         return await write_row(
@@ -2645,7 +2667,7 @@ async def _update_team_model_in_db(
                 partial(
                     update_db_model,
                     db_model=db_model,
-                    updated_patch=patch_data,
+                    updated_patch=_with_stored_team_name(patch_data, stored_public_name, stored_added_public_name),
                     llm_router=llm_router,
                     caller_aliases=caller_aliases,
                 )
@@ -2661,13 +2683,28 @@ async def _update_team_model_in_db(
     # Check if team assignment is new or changed
     db_team_id: Final = db_model.model_info.team_id if db_model.model_info else None
     is_new_team_assignment: Final = db_team_id != patch_team_id
+    added_public_name: Final = (
+        await _team_model_adds_public_name(
+            team_id=patch_team_id,
+            team_models=(
+                authorized_destination.models
+                if authorized_destination is not None and authorized_destination.team_id == patch_team_id
+                else await _stored_team_models(patch_team_id, prisma_client)
+            ),
+            public_name=public_model_name,
+            prisma_client=prisma_client,
+            model_id=db_model.model_info.id if db_model.model_info else None,
+        )
+        if is_new_team_assignment or public_model_name != stored_public_name
+        else stored_added_public_name
+    )
 
     # Team rows keep their internal UUID-based model_name; the public name lives in model_info
     team_patch: Final = patch_data.model_copy(
         update={
             "model_name": f"model_name_{patch_team_id}_{uuid.uuid4()}" if is_new_team_assignment else None,
             "model_info": (patch_data.model_info or ModelInfo()).model_copy(
-                update={"team_public_model_name": public_model_name}
+                update={"team_public_model_name": public_model_name, "team_model_added_public_name": added_public_name}
             ),
         }
     )
@@ -2748,6 +2785,51 @@ def _get_public_model_name(
         return db_model.model_info.team_public_model_name
 
     return db_model.model_name
+
+
+def _with_stored_team_name(
+    patch: updateDeployment, public_name: str | None, added_public_name: bool | None
+) -> updateDeployment:
+    if patch.model_info is None:
+        return patch
+    return patch.model_copy(
+        update={
+            "model_info": patch.model_info.model_copy(
+                update={"team_public_model_name": public_name, "team_model_added_public_name": added_public_name}
+            )
+        }
+    )
+
+
+async def _stored_team_models(team_id: str, prisma_client: PrismaClient) -> Sequence[str] | None:
+    team_row: Final = await _repo_team_table(prisma_client).find_unique(where={"team_id": team_id})
+    return None if team_row is None else team_row.models
+
+
+async def _team_model_adds_public_name(
+    team_id: str,
+    team_models: Sequence[str] | None,
+    public_name: str,
+    prisma_client: PrismaClient,
+    model_id: str | None,
+) -> bool:
+    """Whether a team model with this public name is what grants the team that name.
+
+    False only when the name is already on the team's list and no other team model that added it backs it there,
+    so the grant came from a proxy admin and outlives the team model.
+    """
+    if team_models is None or public_name not in team_models:
+        return True
+    siblings: Final = await _get_team_deployments(
+        team_id, prisma_client, table=_writer_proxy_model_table(prisma_client)
+    )
+    sibling_infos: Final = tuple(model_info_as_mapping(row.model_info) for row in siblings if row.model_id != model_id)
+    return any(
+        info is not None
+        and info.get("team_public_model_name") == public_name
+        and info.get("team_model_added_public_name") is True
+        for info in sibling_infos
+    )
 
 
 async def _setup_new_team_model_assignment(
@@ -2856,7 +2938,9 @@ async def _get_team_public_model_names(
     load-balanced across several deployments stays in team.models while a replica
     still serves it.
     """
-    deployments: Final = await _get_team_deployments(team_id, prisma_client)
+    deployments: Final = await _get_team_deployments(
+        team_id, prisma_client, table=_writer_proxy_model_table(prisma_client)
+    )
     public_names: Final[set[str]] = set()
     for row in deployments:
         model_info = model_info_as_mapping(row.model_info)
@@ -2891,7 +2975,9 @@ async def _remove_unbacked_team_models(
 
     A public name that still resolves to a live router deployment (e.g. a gateway-level
     model group shared with the team) is kept in team.models, so deleting a per-team
-    duplicate does not revoke the team's access to the shared deployment.
+    duplicate does not revoke the team's access to the shared deployment, unless the
+    team model is what added the name, which would leave the team a grant to the shared
+    deployment that no proxy admin gave.
     """
     team_id: Final = model_params.model_info.team_id
     if team_id is None:
@@ -2918,8 +3004,14 @@ async def _remove_unbacked_team_models(
         return
 
     team_backed_names: Final = await _get_team_public_model_names(team_id=team_id, prisma_client=prisma_client)
+    added_names: Final[frozenset[str]] = (
+        frozenset({model_params.model_info.team_public_model_name})
+        if model_params.model_info.team_model_added_public_name is True
+        and model_params.model_info.team_public_model_name is not None
+        else frozenset()
+    )
     router_served_names: Final = (
-        frozenset(name for name in candidate_names if name in llm_router.registry().index("model_name"))
+        frozenset(name for name in candidate_names - added_names if name in llm_router.registry().index("model_name"))
         if llm_router is not None
         else frozenset()
     )
@@ -2927,7 +3019,7 @@ async def _remove_unbacked_team_models(
     if not names_to_remove:
         return
 
-    existing_team_row: Final = await _db_team_table(prisma_client).find_unique(where={"team_id": team_id})
+    existing_team_row: Final = await _repo_team_table(prisma_client).find_unique(where={"team_id": team_id})
     if existing_team_row is None:
         return
 
@@ -2994,7 +3086,7 @@ async def _update_existing_team_model_assignment(
             user_api_key_dict=user_api_key_dict,
         )
 
-        if not other_deployments_with_old_name:
+        if not other_deployments_with_old_name and db_model.model_info.team_model_added_public_name is not False:
             await team_model_delete(
                 data=TeamModelDeleteRequest(
                     team_id=team_id,

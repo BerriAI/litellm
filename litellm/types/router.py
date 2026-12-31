@@ -369,6 +369,9 @@ class ModelInfo(MirroredPricingParams):
 
     # the model_name that can be used by the team when making LLM calls
     team_public_model_name: str | None = None
+    # whether the team's access to team_public_model_name came from its team models rather than a proxy admin grant;
+    # set by the proxy on every team model write, None on rows written before it existed
+    team_model_added_public_name: bool | None = None
     member_auto_router: bool = False
 
     # admin-toggled pause flag; mirrors LiteLLM_ProxyModelTable.blocked
