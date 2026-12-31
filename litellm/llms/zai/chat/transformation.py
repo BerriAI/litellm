@@ -44,9 +44,10 @@ def _json_field(value: object, key: str) -> object:
     return value.get(key) if _is_json_object(value) else None
 
 
-def _exceeds_output_limit(model: str, max_tokens: object) -> bool:
+def _exceeds_output_limit(model: str, max_tokens: object, own_max_output_tokens: int | None) -> bool:
     info: Final = lookup_model_info_for_registration(model=model, custom_llm_provider="zai")
-    limit: Final = None if isinstance(info, ModelInfoLookupMiss) else info.get("max_output_tokens")
+    catalog_limit: Final = None if isinstance(info, ModelInfoLookupMiss) else info.get("max_output_tokens")
+    limit: Final = catalog_limit if isinstance(catalog_limit, int) else own_max_output_tokens
     return isinstance(max_tokens, int) and isinstance(limit, int) and max_tokens > limit
 
 
@@ -175,13 +176,14 @@ class ZAIChatConfig(OpenAIGPTConfig):
         drop_params: bool,
         reasoning_effort_rounding: ReasoningEffortRounding | None = None,
         declared_reasoning_efforts: Sequence[str] | None = None,
+        own_max_output_tokens: int | None = None,
     ) -> dict[str, object]:  # mutable-ok: request pipeline adds parameters to the returned body
         supported_params: Final = self.get_supported_openai_params(model)
         sent: Final = {param: value for param, value in non_default_params.items() if param in supported_params}
         drops_unsupported: Final = litellm.drop_params or drop_params
         max_completion_tokens: Final = sent.get("max_completion_tokens")
         falls_back_to_max_tokens: Final = max_completion_tokens is None or (
-            drops_unsupported and _exceeds_output_limit(model, max_completion_tokens)
+            drops_unsupported and _exceeds_output_limit(model, max_completion_tokens, own_max_output_tokens)
         )
         max_tokens: Final = sent.get("max_tokens") if falls_back_to_max_tokens else max_completion_tokens
         requested_effort: Final = sent.get("reasoning_effort")

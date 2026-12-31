@@ -30,6 +30,7 @@ from litellm.constants import MAX_FILE_LIST_LIMIT, UNPOLLED_BATCH_STATUSES
 from litellm.cost.shared.guardrail_cost import guardrail_share_of_spend
 from litellm.litellm_core_utils import file_id_codec
 from litellm.litellm_core_utils.batch_utils import BATCH_COST_REQUEST_ID_SUFFIX, batch_cost_is_final
+from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
@@ -1172,7 +1173,11 @@ def prepare_data_with_credentials(
     """
     request_fields: Final = _REQUEST_FIELDS.validate_python(data) if keep_request_buckets else _NO_REQUEST_FIELDS
     request_buckets: Final = MappingProxyType(
-        {key: request_fields[key] for key in REQUEST_S3_BUCKET_PARAMS if key in request_fields}
+        {
+            key: request_fields[key]
+            for key in REQUEST_S3_BUCKET_PARAMS
+            if key in request_fields and not is_blank_credential(request_fields[key])
+        }
     )
     data.update({**credentials, **request_buckets})
     data.pop("custom_llm_provider", None)
