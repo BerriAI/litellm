@@ -7,8 +7,10 @@ from fastapi import HTTPException
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
 from litellm.proxy.management_helpers.access_group_key_sync import attach_new_key_to_groups, missing_access_groups
+from litellm.proxy.management_helpers.holder_permissions import unset_server_list, without_unset_server_list
 from litellm.proxy.management_helpers.object_permission_utils import (
     ObjectPermissionUpsert,
+    has_own_mcp_scope,
     prepare_object_permission_upsert,
 )
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
@@ -54,6 +56,7 @@ class GrantedKeyWriter:
                 )
                 if written != 1:
                     raise HTTPException(status_code=409, detail="Could not save MCP grants. Retry key creation.")
+                await unset_server_list(tx, self.permission)
                 if self.budget is not None:
                     await tx.litellm_budgettable.create(data=self.budget)
                 key: Final = await tx.litellm_verificationtoken.create(
@@ -84,9 +87,7 @@ async def granted_key_writer(
 
     if client is None:
         raise HTTPException(status_code=503, detail="MCP grants require a database.")
-    if data.object_permission is None or not grants.keys() <= set(data.object_permission.mcp_servers or ()):
-        raise HTTPException(status_code=400, detail="List each MCP grant's server ID in mcp_servers.")
-    permission: Final = await prepare_object_permission_upsert(fields, None, client)
+    permission: Final = await prepare_object_permission_upsert(without_unset_server_list(fields), None, client)
     pending: Final = UserAPIKeyAuth(
         user_role=effective_user_role(owner_role),
         user_id=data.user_id,
@@ -95,7 +96,11 @@ async def granted_key_writer(
         agent_id=data.agent_id,
         access_group_ids=data.access_group_ids or [],
         object_permission=LiteLLM_ObjectPermissionTable.model_validate(
-            {**fields, "object_permission_id": permission.object_permission_id}
+            {
+                "mcp_servers": [] if has_own_mcp_scope(fields) else None,
+                **without_unset_server_list(fields),
+                "object_permission_id": permission.object_permission_id,
+            }
         ),
     ).model_copy(update={"requires_fresh_policy": True, "via_virtual_key": True})
     # Key defaults can supply a team after the endpoint has loaded the requested team.

@@ -27,6 +27,11 @@ class ObjectPermissionRepository(BaseRepository[LiteLLM_ObjectPermissionTable]):
         return _ObjectPermissionTable(self._prisma_client).table
 
     @property
+    def writer_table(self) -> TableActions["prisma_models.LiteLLM_ObjectPermissionTable"]:
+        """For a read a write is merged over, which a lagging replica would get wrong."""
+        return _ObjectPermissionTable(self._prisma_client, use_writer=True).table
+
+    @property
     def model_class(self) -> type[LiteLLM_ObjectPermissionTable]:
         return LiteLLM_ObjectPermissionTable
 

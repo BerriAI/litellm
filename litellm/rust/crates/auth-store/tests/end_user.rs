@@ -71,7 +71,7 @@ const BARE_PERMISSION_ROW: &str = concat!(
     r#"{"user_id":"bare_permission","alias":null,"spend":0.0,"allowed_model_region":null,"#,
     r#""default_model":null,"models":[],"budget_id":null,"litellm_budget_table":null,"#,
     r#""object_permission_id":"bare","object_permission":{"object_permission_id":"bare","#,
-    r#""mcp_servers":[],"mcp_access_groups":[],"mcp_tool_permissions":null,"vector_stores":[],"#,
+    r#""mcp_servers":null,"mcp_access_groups":[],"mcp_tool_permissions":null,"vector_stores":[],"#,
     r#""agents":[],"agent_access_groups":[],"models":[],"blocked_tools":[],"mcp_toolsets":[],"#,
     r#""search_tools":[],"mcp_tool_search_enabled":null,"mcp_tool_search_ranking":null,"mcp_tool_search_embedding_model":null,"skills":[],"mcp_auth_profiles":null},"blocked":false}"#,
 );
@@ -79,7 +79,7 @@ const BARE_PERMISSION_ENTRY: &str = concat!(
     r#"{"user_id": "bare_permission", "blocked": false, "alias": null, "spend": 0.0,"#,
     r#" "allowed_model_region": null, "default_model": null, "models": [], "budget_id": null,"#,
     r#" "litellm_budget_table": null, "object_permission_id": "bare","#,
-    r#" "object_permission": {"object_permission_id": "bare", "mcp_servers": [],"#,
+    r#" "object_permission": {"object_permission_id": "bare", "mcp_servers": null,"#,
     r#" "mcp_access_groups": [], "mcp_tool_permissions": null, "vector_stores": [],"#,
     r#" "agents": [], "agent_access_groups": [], "models": [], "mcp_toolsets": [],"#,
     r#" "blocked_tools": [], "search_tools": [], "mcp_tool_search_enabled": null,"#,

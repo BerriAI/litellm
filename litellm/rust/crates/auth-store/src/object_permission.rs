@@ -74,10 +74,10 @@ pub(crate) fn object_permission_entry(
         mcp_tool_search_embedding_model,
         skills,
         mcp_auth_profiles,
-    } = row;
+    } = row.as_read(); // a row nested in another row comes here unread
     Ok(ObjectPermissionEntry {
         object_permission_id,
-        mcp_servers: Some(mcp_servers),
+        mcp_servers,
         mcp_access_groups: Some(mcp_access_groups),
         mcp_tool_permissions: nullable("mcp_tool_permissions", mcp_tool_permissions.as_ref())?,
         vector_stores: Some(vector_stores),

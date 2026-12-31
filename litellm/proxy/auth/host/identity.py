@@ -183,8 +183,10 @@ async def _virtual_key(host: PythonAuthHost, token: UserAPIKeyAuth, context: Rus
     end_user_params: Final[EndUserParams] = (
         context.end_user.params if end_user is not None or litellm.max_end_user_budget_id is not None else {}
     )
+    permission: Final = token.object_permission  # dumping it loses a null ``mcp_servers``, which reads back as ``[]``
     valid_token_dict: Final = {
         **dumped,
+        **({} if permission is None else {"object_permission": permission.model_copy()}),
         **({} if token.budget_throttle_pct is None else {"budget_throttle_pct": token.budget_throttle_pct}),
         **end_user_params,
         **({} if end_user is None else {"end_user_object_permission": end_user.object_permission}),

@@ -1,5 +1,5 @@
 SELECT object_permission_id,
-       COALESCE(mcp_servers, '{}') AS "mcp_servers!",
+       mcp_servers AS "mcp_servers?",
        COALESCE(mcp_access_groups, '{}') AS "mcp_access_groups!",
        mcp_tool_permissions AS "mcp_tool_permissions: RawJson",
        COALESCE(vector_stores, '{}') AS "vector_stores!",

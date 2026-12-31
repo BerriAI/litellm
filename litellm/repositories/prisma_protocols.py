@@ -25,6 +25,10 @@ class DatabaseClient(Protocol):
 class TransactionDatabase:
     db: "PrismaTransaction"
 
+    @property
+    def writer_db(self) -> "PrismaTransaction":
+        return self.db
+
 
 class TableActions(Protocol[RowT_co]):
     """The prisma-client-py per-model action surface, keyed to the row it returns.

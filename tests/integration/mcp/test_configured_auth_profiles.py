@@ -155,7 +155,7 @@ def test_unknown_profile_leaves_no_key_permission_or_soft_budget(
     assert _row_counts(gateway) == before
 
 
-def test_every_grant_requires_an_explicit_server_on_the_key(
+def test_a_grant_for_a_server_the_key_cannot_reach_is_refused(
     tickets: tuple[Gateway, McpPeer, AuthorizationServer],
 ) -> None:
     gateway, _, _ = tickets
@@ -166,7 +166,7 @@ def test_every_grant_requires_an_explicit_server_on_the_key(
     }
     response: Final = gateway.request("POST", "/key/generate", {"object_permission": permission, "soft_budget": 20})
     assert response.status_code == 400, response.text
-    assert "mcp_servers" in response.text
+    assert "accessible server ID" in response.text
     assert _row_counts(gateway) == before
 
 

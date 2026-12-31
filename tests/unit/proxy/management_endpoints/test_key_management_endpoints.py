@@ -1362,7 +1362,7 @@ async def test_key_update_recreates_missing_object_permission_with_existing_id()
 
 
 @pytest.mark.asyncio
-async def test_key_update_answers_a_vanished_key_as_main_does():
+async def test_key_update_without_accounts_answers_a_vanished_key_as_main_does():
     """A key deleted mid-request is answered with no fields and no error, permission or not."""
     from litellm.proxy.management_endpoints.key_management_endpoints import _update_key_row_in_transaction
 
@@ -1391,7 +1391,9 @@ async def _plan_key_permission(
 ) -> PermissionEdit:
     from litellm.proxy.management_endpoints.key_management_endpoints import _plan_key_permission_edit
 
-    edit: Final = await _plan_key_permission_edit(sent, existing_key_row, prisma_client)
+    edit: Final = await _plan_key_permission_edit(
+        sent, None, existing_key_row, _make_regenerate_user_api_key_dict(), prisma_client
+    )
     assert edit is not None
     return edit
 
@@ -1421,7 +1423,7 @@ def _save_permissions_on_db(prisma_client: AsyncMock, held_permission_id: str | 
     _run_transactions_on_db(prisma_client)
 
     async def query_raw(query: str, *_args: object) -> list[dict[str, str | None]]:
-        locks: Final = query.startswith("SELECT object_permission_id ")
+        locks: Final = "token = $1 FOR UPDATE" in query
         return [{"object_permission_id": held_permission_id}] if locks else []
 
     prisma_client.db.query_raw = AsyncMock(side_effect=query_raw)
@@ -24952,7 +24954,7 @@ async def test_key_regeneration_invalidates_cached_object_permission(
         existing_key.object_permission_id = permission_id
 
     async def lock_row(query: str, *_args: object) -> list[dict[str, str | None]]:
-        locks: Final = query.startswith("SELECT object_permission_id ")
+        locks: Final = "token = $1 FOR UPDATE" in query
         return [{"object_permission_id": existing_key.object_permission_id}] if locks else []
 
     mock_prisma_client.db.query_raw = AsyncMock(side_effect=lock_row)
@@ -26918,7 +26920,8 @@ async def test_a_permission_save_that_finds_its_key_gone_writes_nothing():
     tx: Final = MagicMock()
     tx.query_raw = AsyncMock(return_value=[])
     tx.litellm_objectpermissiontable.upsert = AsyncMock()
-    edit: Final = PermissionEdit(PermissionHolder("key", "hashed", "linked"), {"vector_stores": ["new"]}, MagicMock())
+    holder: Final = PermissionHolder("key", "hashed", "linked")
+    edit: Final = PermissionEdit(holder, MagicMock(), MagicMock(), MagicMock(), {"server": "build"})
 
     with pytest.raises(HTTPException) as refused:
         await save_permission_edit(tx, edit)
