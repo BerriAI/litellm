@@ -432,6 +432,16 @@
       "/v1/responses"
     ]
   },
+  "plixt": {
+    "base_url": "https://api.plixt.ai/v1",
+    "api_key_env": "PLIXT_API_KEY",
+    "supported_endpoints": ["/v1/chat/completions", "/v1/messages"],
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_tool_choice": true,
+      "supports_reasoning": true
+    }
+  },
   "kyma": {
     "base_url": "https://kymaapi.com/v1",
     "api_key_env": "KYMA_API_KEY",
