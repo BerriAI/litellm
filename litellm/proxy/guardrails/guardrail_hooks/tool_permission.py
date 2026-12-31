@@ -38,7 +38,11 @@ from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_calls,
     without_anthropic_server_tool_calls,
 )
-from litellm.llms.base_llm.guardrail_translation.utils import anthropic_inline_tool_definition, anthropic_tool_names
+from litellm.llms.base_llm.guardrail_translation.utils import (
+    anthropic_inline_tool_definition,
+    anthropic_inline_tool_definitions,
+    anthropic_tool_names,
+)
 from litellm.llms.gemini.google_genai.guardrail_translation.handler import (
     generate_content_sse_function_calls,
     generate_content_sse_with_parts_replaced,
@@ -831,6 +835,14 @@ def _added_tools(data: object) -> tuple[_AddedTool, ...]:
     last_changes: Final = _last_reference_changes(changes)
     added: Final = (_added_tool_at(position, change, last_changes) for position, change in enumerate(changes))
     return tuple(tool for tool in added if tool is not None)
+
+
+def _every_added_tool(data: object, added: Sequence[_AddedTool]) -> tuple[_AddedTool, ...]:
+    definitions: Final = anthropic_inline_tool_definitions(data)
+    return (
+        *(_AddedTool(definition, anthropic_tool_names(definition), False) for definition in definitions),
+        *(tool for tool in added if tool.recorded),
+    )
 
 
 def _sent_tools(data: object, added: Sequence[_AddedTool]) -> tuple[object, ...]:
@@ -1844,7 +1856,6 @@ class ToolPermissionGuardrail(CustomGuardrail):
         denied_targets: frozenset[_ToolTarget],
         denied_names: frozenset[str],
         removed_names: frozenset[str],
-        effective_definition_ids: frozenset[int],
     ) -> tuple[object, ...]:
         if not _is_tool_change(block):
             return (_without_references_in_block(block, removed_names),)
@@ -1857,8 +1868,6 @@ class ToolPermissionGuardrail(CustomGuardrail):
             return (block,)
         if not removed_names.isdisjoint(anthropic_tool_names(definition)):
             return ()
-        if id(definition) not in effective_definition_ids:
-            return (block,)
         kept: Final = self._kept_tool_list((definition,), denied_targets, denied_names)
         if kept == (definition,):
             return (block,)
@@ -1870,7 +1879,6 @@ class ToolPermissionGuardrail(CustomGuardrail):
         denied_targets: frozenset[_ToolTarget],
         denied_names: frozenset[str],
         removed_names: frozenset[str],
-        effective_definition_ids: frozenset[int],
     ) -> tuple[object, ...]:
         fields: Final = _object_mapping(message)
         content: Final = _object_list(fields.get("content")) if fields is not None else None
@@ -1883,7 +1891,6 @@ class ToolPermissionGuardrail(CustomGuardrail):
             denied_targets=denied_targets,
             denied_names=denied_names,
             removed_names=removed_names,
-            effective_definition_ids=effective_definition_ids,
         )
         kept: Final = list(chain.from_iterable(map(kept_block, content)))
         if kept or not any(map(_is_tool_change, content)):
@@ -1902,6 +1909,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
         removed_types: frozenset[str],
         tools_remain: bool,
         added_tools_remain: bool,
+        tools_were_listed: bool,
     ) -> object:
         named: Final = self._get_named_tool_choice(tool_choice)
         if named is not None and named in removed_names:
@@ -1914,15 +1922,18 @@ class ToolPermissionGuardrail(CustomGuardrail):
         if choice is not None and allowed is not None:
             kept: Final = [entry for entry in allowed if not _is_removed_entry(entry, removed_names, removed_types)]
             return _with_allowed_tool_entries(choice, kept) if kept and tools_remain else _none_tool_choice(choice)
-        if not tools_remain and (named is not None or _requires_a_tool(tool_choice)):
-            return _auto_tool_choice(tool_choice) if added_tools_remain else _none_tool_choice(tool_choice)
-        return tool_choice
+        if tools_remain or (named is None and not _requires_a_tool(tool_choice)):
+            return tool_choice
+        if not added_tools_remain:
+            return _none_tool_choice(tool_choice)
+        return _auto_tool_choice(tool_choice) if tools_were_listed else tool_choice
 
     def _modify_request_with_permission_errors(
         self,
         data: dict[str, object],
         denied_targets: frozenset[_ToolTarget],
         added: Sequence[_AddedTool],
+        judged: Sequence[_AddedTool],
     ):
         """
         Remove denied tools from the request, and relax any tool_choice that would still require one
@@ -1937,13 +1948,20 @@ class ToolPermissionGuardrail(CustomGuardrail):
         kept_layers: Final = tuple(
             self._kept_layer(layer, denied_targets, denied_names) for layer in _request_layers(request)
         )
-        inline_tools: Final = tuple(tool.definition for tool in added)
+        inline_tools: Final = tuple(tool.definition for tool in judged)
 
-        sent_tools: Final = (*_layer_sent_tools(_sent_fields(request)), *inline_tools)
+        sent_fields: Final = _sent_fields(request)
+        listed_tools: Final = _layer_sent_tools(sent_fields)
+        sent_tools: Final = (*listed_tools, *inline_tools)
         kept_sent: Final = reduce(_KeptLayer.overlaid_by, kept_layers)
         kept_listed_tools: Final = kept_sent.sent_tools()
-        kept_added_tools: Final = self._kept_tool_list(inline_tools, denied_targets, denied_names)
-        kept_sent_tools: Final = (*kept_listed_tools, *kept_added_tools)
+        kept_added_tools: Final = self._kept_tool_list(
+            tuple(tool.definition for tool in added), denied_targets, denied_names
+        )
+        kept_sent_tools: Final = (
+            *kept_listed_tools,
+            *self._kept_tool_list(inline_tools, denied_targets, denied_names),
+        )
         removed_names: Final = denied_names | (
             self._referable_names_in(sent_tools) - self._referable_names_in(kept_sent_tools)
         )
@@ -1957,6 +1975,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
             removed_types=removed_types,
             tools_remain=tools_remain,
             added_tools_remain=bool(kept_added_tools),
+            tools_were_listed=bool(listed_tools) or bool(_request_list(sent_fields, "mcp_servers")),
         )
         rewritten: Final = tuple(
             self._rewritten_layer_fields(kept, rewrite_choice, removed_names, "function" in kept_types)
@@ -1973,7 +1992,6 @@ class ToolPermissionGuardrail(CustomGuardrail):
                 denied_targets=denied_targets,
                 denied_names=denied_names,
                 removed_names=removed_names,
-                effective_definition_ids=frozenset(map(id, inline_tools)),
             )
             data["messages"] = list(  # rebind-ok: rewrite mode edits the request in place
                 chain.from_iterable(map(kept_message, messages))
@@ -2109,16 +2127,18 @@ class ToolPermissionGuardrail(CustomGuardrail):
         if data.get("web_search_options") is not None and self._denies_web_search():
             record_web_search_denied(data)
 
-        added: Final = _added_tools(_REQUEST_DATA.validate_python(data))
-        new_tools: Final = self._collect_request_tools(data, added)
+        request: Final = _REQUEST_DATA.validate_python(data)
+        added: Final = _added_tools(request)
+        judged: Final = added if self.on_disallowed_action == "block" else _every_added_tool(request, added)
+        new_tools: Final = self._collect_request_tools(data, judged)
         if not new_tools:
             verbose_proxy_logger.debug(
                 "Tool Permission Guardrail: not running guardrail. No tools or functions in data"
             )
             return data
 
-        bridged: Final = _bridged_tools(_REQUEST_DATA.validate_python(data))
-        sent_tools: Final = _with_implied_code_execution(_sent_tools(_REQUEST_DATA.validate_python(data), added))
+        bridged: Final = _bridged_tools(request)
+        sent_tools: Final = _with_implied_code_execution(_sent_tools(request, judged))
         member_names: Final = (
             *chain.from_iterable(map(self._bare_member_names, sent_tools)),
             *chain.from_iterable(map(_code_execution_call_names, sent_tools)),
@@ -2145,7 +2165,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
             raise _policy_violation(detection_message)
 
         if denied:
-            self._modify_request_with_permission_errors(data, frozenset(target for target, _ in denied), added)
+            self._modify_request_with_permission_errors(data, frozenset(target for target, _ in denied), added, judged)
 
         verbose_proxy_logger.debug("Tool Permission Guardrail Pre-Call Hook: All tools allowed")
 

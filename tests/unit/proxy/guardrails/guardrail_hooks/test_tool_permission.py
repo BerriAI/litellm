@@ -3468,6 +3468,46 @@ class TestToolPermissionGuardrailAnthropicMessages:
         assert (result["tools"], result["tool_choice"]) == ([], sent_choice)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("call_type", "tool_choice", "added_names", "sent_choice"),
+        [
+            ("anthropic_messages", {"type": "any"}, ["get_time", "delete_user"], {"type": "any"}),
+            ("pass_through_endpoint", {"type": "any"}, ["get_time", "delete_user"], {"type": "any"}),
+            ("anthropic_messages", {"type": "tool", "name": "get_time"}, ["get_time", "delete_user"], None),
+            ("acompletion", "required", ["get_time", "delete_user"], "required"),
+            ("anthropic_messages", {"type": "any"}, ["delete_user"], {"type": "none"}),
+            ("acompletion", "required", ["delete_user"], "none"),
+        ],
+        ids=[
+            "messages_any",
+            "pass_through_any",
+            "messages_named_allowed_tool",
+            "chat_required",
+            "messages_any_no_tool_left",
+            "chat_required_no_tool_left",
+        ],
+    )
+    async def test_pre_call_rewrite_keeps_a_forced_choice_on_added_tools_when_the_request_listed_none(
+        self, call_type: CallTypesLiteral, tool_choice: object, added_names: list[str], sent_choice: object
+    ) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "rewrite")
+        data = {
+            **self._request_adding_tools(
+                *(self._tool_addition({"name": name, "input_schema": {"type": "object"}}) for name in added_names)
+            ),
+            "tool_choice": tool_choice,
+        }
+
+        result = await self._run_pre_call(guardrail, data, call_type)
+
+        assert result["tool_choice"] == (tool_choice if sent_choice is None else sent_choice)
+        assert result["messages"][1:] == (
+            [{"role": "system", "content": [self._tool_addition({"name": "get_time", "input_schema": {"type": "object"}})]}]
+            if "get_time" in added_names
+            else []
+        )
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("block_type", [["text"], {"kind": "text"}], ids=["list", "dict"])
     @pytest.mark.parametrize(
         ("on_disallowed_action", "tool_names"),
@@ -3607,29 +3647,66 @@ class TestToolPermissionGuardrailAnthropicMessages:
         assert result["messages"] == [message for message in messages if message["role"] != "system"]
 
     @pytest.mark.asyncio
-    async def test_pre_call_rewrite_leaves_a_removed_tool_alone_when_it_only_takes_out_a_later_one(self) -> None:
-        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^code_execution$", "decision": "deny"}], "rewrite")
-        code_only = {"input_schema": {"type": "object"}, "allowed_callers": ["code_execution_20250825"]}
-        removed_earlier = [
+    @pytest.mark.parametrize(
+        ("rule", "definition"),
+        [
+            (
+                {"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"},
+                {"name": "delete_user", "input_schema": {"type": "object"}},
+            ),
+            (
+                {"id": "deny", "tool_name": r"^code_execution$", "decision": "deny"},
+                {"name": "delete_user", "input_schema": {"type": "object"}, "allowed_callers": ["code_execution_20250825"]},
+            ),
+            (
+                {"id": "deny", "tool_name": r"^code_execution$", "decision": "deny"},
+                {
+                    "name": "delete_user",
+                    "input_schema": {"type": "object"},
+                    "allowed_callers": ["code_execution_20250825", "direct"],
+                },
+            ),
+        ],
+        ids=["denied_by_name", "code_only_caller", "code_and_direct_callers"],
+    )
+    @pytest.mark.parametrize(
+        "later_change",
+        [
+            {"type": "tool_removal", "tool": {"type": "tool_reference", "name": "delete_user"}},
+            {
+                "type": "tool_addition",
+                "tool": {"type": "tool_definition", "definition": {"name": "lookup", "input_schema": {"type": "object"}}},
+            },
+        ],
+        ids=["client_removes_it", "client_adds_another_tool"],
+    )
+    async def test_pre_call_rewrite_sends_earlier_turns_unchanged_as_the_conversation_grows(
+        self, rule: dict[str, str], definition: dict[str, object], later_change: dict[str, object]
+    ) -> None:
+        guardrail = self._pre_call([rule], "rewrite")
+        first_turns = [
             {"role": "user", "content": "Start."},
-            {"role": "system", "content": [self._tool_addition({"name": "get_time", **code_only})]},
-            {"role": "assistant", "content": "Ready."},
-            {"role": "user", "content": "Drop that one."},
-            {"role": "system", "content": [self._tool_change("tool_removal", "get_time")]},
-            {"role": "assistant", "content": "OK."},
-            {"role": "user", "content": "Use the weather tool."},
+            {"role": "system", "content": [self._tool_addition(definition), self._tool_addition({"name": "get_time"})]},
         ]
-        data = {
-            "model": "claude-opus-5-6",
-            "messages": [
-                *removed_earlier,
-                {"role": "system", "content": [self._tool_addition({"name": "get_weather", **code_only})]},
-            ],
-        }
+        later_turns = [
+            {"role": "assistant", "content": "Ready."},
+            {"role": "user", "content": "Change the tools."},
+            {"role": "system", "content": [later_change]},
+            {"role": "assistant", "content": "Done."},
+            {"role": "user", "content": "What time is it?"},
+        ]
 
-        result = await self._run_pre_call(guardrail, data, "anthropic_messages")
+        first = await self._run_pre_call(
+            guardrail, {"model": "claude-opus-5-6", "messages": copy.deepcopy(first_turns)}, "anthropic_messages"
+        )
+        grown = await self._run_pre_call(
+            guardrail,
+            {"model": "claude-opus-5-6", "messages": copy.deepcopy([*first_turns, *later_turns])},
+            "anthropic_messages",
+        )
 
-        assert result["messages"] == removed_earlier
+        assert first["messages"] != first_turns
+        assert grown["messages"][: len(first["messages"])] == first["messages"]
 
     @pytest.mark.asyncio
     async def test_pre_call_rewrite_rejects_a_compaction_summary_that_names_a_tool_it_would_remove(self) -> None:
