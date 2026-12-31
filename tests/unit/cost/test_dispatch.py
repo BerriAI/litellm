@@ -4164,6 +4164,56 @@ def test_speech_on_an_off_catalog_model_bills_the_character_price_its_deployment
     assert billed == pytest.approx(1000 * 0.001)
 
 
+def _speech_reporting_billed_seconds(seconds: float) -> litellm.HttpxBinaryResponseContent:
+    speech: Final = litellm.HttpxBinaryResponseContent(httpx.Response(status_code=200, content=b"audio"))
+    speech.hidden_params = {"billed_seconds": seconds}
+    return speech
+
+
+@pytest.mark.parametrize("deployment_id", ("effects-deployment", "eleven_text_to_sound_v3"))
+def test_speech_whose_provider_reports_billed_seconds_bills_the_per_second_price_its_deployment_sets(
+    monkeypatch: pytest.MonkeyPatch, deployment_id: str
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "effects",
+                "litellm_params": {
+                    "model": "elevenlabs/eleven_text_to_sound_v3",
+                    "api_key": "<API_KEY>",
+                    "output_cost_per_second": 0.5,
+                },
+                "model_info": {"id": deployment_id},
+            }
+        ]
+    )
+
+    billed: Final = completion_cost(
+        completion_response=_speech_reporting_billed_seconds(3),
+        model="eleven_text_to_sound_v3",
+        custom_llm_provider="elevenlabs",
+        call_type="aspeech",
+        prompt="door knock",
+        custom_pricing=True,
+        router_model_id=deployment_id,
+    )
+
+    assert billed == pytest.approx(1.5)
+
+
+def test_speech_on_a_character_priced_model_ignores_billed_seconds(local_model_cost_map: None) -> None:
+    billed: Final = completion_cost(
+        completion_response=_speech_reporting_billed_seconds(3),
+        model="tts-1",
+        custom_llm_provider="openai",
+        call_type="speech",
+        prompt="a" * 1000,
+    )
+
+    assert billed == pytest.approx(1000 * litellm.model_cost["tts-1"]["input_cost_per_character"])
+
+
 @pytest.mark.parametrize("id_naming_a_catalog_model", ("tts-1", "tts-1-hd"))
 @pytest.mark.parametrize("per_second_price", ("output_cost_per_second", "input_cost_per_second"))
 def test_speech_on_a_per_second_only_deployment_missing_from_the_catalog_bills_the_catalog_model_its_id_names(

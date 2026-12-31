@@ -13445,11 +13445,17 @@ class ProviderConfigManager:
 
                 return AzureAVATextToSpeechConfig()
         elif litellm.LlmProviders.ELEVENLABS == provider:
+            from litellm.llms.elevenlabs.common_utils import supports_sound_generation
+            from litellm.llms.elevenlabs.sound_generation.transformation import ElevenLabsSoundGenerationConfig
             from litellm.llms.elevenlabs.text_to_speech.transformation import (
                 ElevenLabsTextToSpeechConfig,
             )
 
-            return ElevenLabsTextToSpeechConfig()
+            return (
+                ElevenLabsSoundGenerationConfig()
+                if supports_sound_generation(model)
+                else ElevenLabsTextToSpeechConfig()
+            )
         elif litellm.LlmProviders.GNANI == provider:
             from litellm.llms.gnani.text_to_speech.transformation import GnaniTextToSpeechConfig
 

@@ -42,7 +42,7 @@ from litellm.cost.shared.duration import (
 )
 from litellm.cost.shared.model_resolution import bedrock_pricing_info as _bedrock_pricing_info
 from litellm.cost.shared.token_cost import generic_cost_per_token
-from litellm.cost.speech.calculator import speech_cost
+from litellm.cost.speech.calculator import speech_cost, speech_cost_per_billed_second
 from litellm.cost.transcription.calculator import calculate_transcription_cost, deployment_row_transcription_cost
 from litellm.cost.vector_store_search.calculator import vector_store_search_cost
 from litellm.litellm_core_utils.core_helpers import claude_subscription_covers_cost, claude_subscription_usage
@@ -355,6 +355,11 @@ def _override_row_cost(
     character_price: Final = row.get("input_cost_per_character")
     if call_type in _SPEECH_CALL_TYPES and character_price is not None:
         return (prompt_characters or 0) * character_price, 0.0
+    speech_seconds_cost: Final = (
+        speech_cost_per_billed_second(row, response) if call_type in _SPEECH_CALL_TYPES else None
+    )
+    if speech_seconds_cost is not None:
+        return 0.0, speech_seconds_cost
     transcription_priced: Final = (
         deployment_row_transcription_cost(
             deployment_row,
@@ -539,6 +544,7 @@ def _call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
                 service_tier=call.service_tier,
                 data_residency=call.data_residency,
                 call_type=call.call_type,
+                response=call.response,
             )
         case "rerank" | "arerank":
             return rerank_cost(
