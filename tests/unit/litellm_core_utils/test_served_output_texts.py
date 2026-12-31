@@ -666,6 +666,10 @@ def test_a_bridged_custom_tool_call_keeps_the_logged_key_order_and_characters(
 
 
 def _served_thinking_reply(thinking: str, signature: str) -> ResponsesAPIResponse:
+    return _served_thinking_blocks_reply(((thinking, signature),))
+
+
+def _served_thinking_blocks_reply(blocks: tuple[tuple[str, str], ...]) -> ResponsesAPIResponse:
     return ResponsesAPIResponse(
         id="resp-1",
         created_at=1,
@@ -676,7 +680,9 @@ def _served_thinking_reply(thinking: str, signature: str) -> ResponsesAPIRespons
                 "type": "reasoning",
                 "id": "rs-1",
                 "summary": [],
-                "encrypted_content": json.dumps([{"type": "thinking", "thinking": thinking, "signature": signature}]),
+                "encrypted_content": json.dumps(
+                    [{"type": "thinking", "thinking": thinking, "signature": signature} for thinking, signature in blocks]
+                ),
             },
             {
                 "type": "message",
@@ -690,6 +696,10 @@ def _served_thinking_reply(thinking: str, signature: str) -> ResponsesAPIRespons
 
 
 def _bridged_thinking_log(thinking: str) -> ModelResponse:
+    return _bridged_thinking_blocks_log(((thinking, "sig-1"),))
+
+
+def _bridged_thinking_blocks_log(blocks: tuple[tuple[str, str], ...]) -> ModelResponse:
     return ModelResponse(
         choices=[
             Choices(
@@ -698,8 +708,11 @@ def _bridged_thinking_log(thinking: str) -> ModelResponse:
                 message=Message(
                     content=RAW,
                     role="assistant",
-                    reasoning_content=thinking,
-                    thinking_blocks=[{"type": "thinking", "thinking": thinking, "signature": "sig-1"}],
+                    reasoning_content="".join(thinking for thinking, _ in blocks),
+                    thinking_blocks=[
+                        {"type": "thinking", "thinking": thinking, "signature": signature}
+                        for thinking, signature in blocks
+                    ],
                 ),
             )
         ]
@@ -732,3 +745,238 @@ def test_a_served_thinking_block_with_another_signature_leaves_the_bridged_chat_
     expected: Final = ("They mean Paris.", ("They mean Paris.",))
     assert _logged_thinking(with_served_output_texts(logged, served)) == expected
     assert _logged_thinking(overlay_served_output_texts(logged.model_dump(), served)) == expected
+
+
+@pytest.mark.parametrize(
+    ("logged_blocks", "served_blocks", "expected_reasoning"),
+    [
+        (
+            (("Paris", "sig-1"), ("Paris and Berlin", "sig-2")),
+            (("<CITY>", "sig-1"), ("<CITY> and <CITY>", "sig-2")),
+            "<CITY><CITY> and <CITY>",
+        ),
+        (
+            (("Paris and Berlin", "sig-1"), ("Paris", "sig-2")),
+            (("Paris and Berlin", "sig-1"), ("<CITY>", "sig-2")),
+            "Paris and Berlin<CITY>",
+        ),
+    ],
+)
+def test_bridged_chat_reasoning_takes_each_served_thinking_block_in_place_when_block_texts_overlap(
+    logged_blocks: tuple[tuple[str, str], ...],
+    served_blocks: tuple[tuple[str, str], ...],
+    expected_reasoning: str,
+) -> None:
+    served: Final = served_stream_output_texts(_served_reply_stream(_served_thinking_blocks_reply(served_blocks)))
+    logged: Final = _bridged_thinking_blocks_log(logged_blocks)
+
+    expected: Final = (expected_reasoning, tuple(thinking for thinking, _ in served_blocks))
+    assert _logged_thinking(with_served_output_texts(logged, served)) == expected
+    assert _logged_thinking(overlay_served_output_texts(logged.model_dump(), served)) == expected
+
+
+def _web_search_action(query: str) -> dict[str, object]:
+    return {
+        "type": "search",
+        "query": query,
+        "queries": [query],
+        "sources": [{"type": "url", "url": "https://example.com/paris"}],
+    }
+
+
+def _served_web_search_reply(query: str, text: str) -> ResponsesAPIResponse:
+    return ResponsesAPIResponse(
+        id="resp-1",
+        created_at=1,
+        object="response",
+        status="completed",
+        output=[
+            {
+                "type": "web_search_call",
+                "id": "ws_srvtoolu_1",
+                "status": "completed",
+                "action": _web_search_action(query),
+            },
+            {
+                "type": "message",
+                "id": "msg-1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": text, "annotations": []}],
+            },
+        ],
+    )
+
+
+def _bridged_web_search_log(arguments: str, query: str, citations: object = None) -> ModelResponse:
+    return ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="stop",
+                message=Message(
+                    content=RAW,
+                    role="assistant",
+                    provider_specific_fields={
+                        "server_tool_calls": [
+                            {
+                                "id": "srvtoolu_1",
+                                "type": "function",
+                                "function": {"name": "web_search", "arguments": arguments},
+                                "index": 0,
+                                "tool_calls_before": 0,
+                            }
+                        ],
+                        "web_search_calls": {
+                            "srvtoolu_1": {
+                                "id": "ws_srvtoolu_1",
+                                "type": "web_search_call",
+                                "status": "completed",
+                                "action": _web_search_action(query),
+                            }
+                        },
+                        **({"citations": citations} if citations is not None else {}),
+                    },
+                ),
+            )
+        ]
+    )
+
+
+def _logged_provider_fields(response: object) -> dict[str, object]:
+    reply: Final = TypeAdapter(dict[str, object]).validate_python(
+        response.model_dump() if isinstance(response, ModelResponse) else response
+    )
+    choices: Final = TypeAdapter(list[dict[str, object]]).validate_python(reply["choices"])
+    message: Final = TypeAdapter(dict[str, object]).validate_python(choices[0]["message"])
+    return TypeAdapter(dict[str, object]).validate_python(message["provider_specific_fields"])
+
+
+def _logged_web_search(response: object) -> tuple[object, object]:
+    fields: Final = _logged_provider_fields(response)
+    server_tool_calls: Final = TypeAdapter(list[object]).validate_python(fields["server_tool_calls"])
+    web_search_calls: Final = TypeAdapter(dict[str, dict[str, object]]).validate_python(fields["web_search_calls"])
+    return server_tool_calls[0], web_search_calls["srvtoolu_1"]["action"]
+
+
+def test_a_served_web_search_query_overwrites_both_logged_copies_of_the_bridged_search():
+    served: Final = served_stream_output_texts(
+        _served_reply_stream(_served_web_search_reply("<CITY> population", MASKED))
+    )
+    logged: Final = _bridged_web_search_log('{"query": "Paris population"}', "Paris population")
+
+    expected: Final = (
+        {
+            "id": "srvtoolu_1",
+            "type": "function",
+            "function": {"name": "web_search", "arguments": '{"query": "<CITY> population"}'},
+            "index": 0,
+            "tool_calls_before": 0,
+        },
+        _web_search_action("<CITY> population"),
+    )
+    assert _logged_web_search(with_served_output_texts(logged, served)) == expected
+    assert _logged_web_search(overlay_served_output_texts(logged.model_dump(), served)) == expected
+
+
+def test_a_web_search_query_the_guardrail_left_alone_keeps_the_logged_arguments_string():
+    served: Final = served_stream_output_texts(
+        _served_reply_stream(_served_web_search_reply("Zürich population", MASKED))
+    )
+    logged: Final = _bridged_web_search_log('{"query":"Zürich population"}', "Zürich population")
+
+    expected: Final = _logged_web_search(logged)
+    assert _logged_web_search(with_served_output_texts(logged, served)) == expected
+    assert _logged_web_search(overlay_served_output_texts(logged.model_dump(), served)) == expected
+
+
+@pytest.mark.parametrize(
+    ("served_text", "expected_citation"),
+    [
+        (MASKED, {"type": "web_search_result_location", "url": "https://example.com/paris", "title": "Paris"}),
+        (
+            RAW,
+            {
+                "type": "web_search_result_location",
+                "url": "https://example.com/paris",
+                "title": "Paris",
+                "supported_text": RAW,
+            },
+        ),
+    ],
+)
+def test_a_bridged_citation_drops_its_copy_of_the_answer_only_when_the_served_answer_was_rewritten(
+    served_text: str, expected_citation: dict[str, object]
+) -> None:
+    citation: Final = {
+        "type": "web_search_result_location",
+        "url": "https://example.com/paris",
+        "title": "Paris",
+        "supported_text": RAW,
+    }
+    served: Final = served_stream_output_texts(
+        _served_reply_stream(_served_web_search_reply("Paris population", served_text))
+    )
+    logged: Final = _bridged_web_search_log('{"query": "Paris population"}', "Paris population", [[citation]])
+
+    for overlaid in (
+        with_served_output_texts(logged, served),
+        overlay_served_output_texts(logged.model_dump(), served),
+    ):
+        assert _logged_provider_fields(overlaid)["citations"] == [[expected_citation]]
+
+
+def _grounding_metadata() -> list[dict[str, object]]:
+    return [
+        {
+            "webSearchQueries": ["Paris population"],
+            "searchEntryPoint": {"renderedContent": "<div>Paris population</div>"},
+            "groundingSupports": [
+                {"segment": {"startIndex": 0, "endIndex": len(RAW), "text": RAW}, "groundingChunkIndices": [0]}
+            ],
+            "groundingChunks": [{"web": {"uri": "https://example.com/paris", "title": "example.com"}}],
+        }
+    ]
+
+
+def _bridged_grounded_log() -> ModelResponse:
+    return ModelResponse(
+        choices=[Choices(index=0, finish_reason="stop", message=Message(content=RAW, role="assistant"))],
+        vertex_ai_grounding_metadata=_grounding_metadata(),
+    )
+
+
+def _logged_grounding(response: object) -> object:
+    reply: Final = TypeAdapter(dict[str, object]).validate_python(
+        response.model_dump() if isinstance(response, ModelResponse) else response
+    )
+    return reply["vertex_ai_grounding_metadata"]
+
+
+@pytest.mark.parametrize(
+    ("served_text", "expected_grounding"),
+    [
+        (
+            MASKED,
+            [
+                {
+                    "groundingSupports": [
+                        {"segment": {"startIndex": 0, "endIndex": len(RAW)}, "groundingChunkIndices": [0]}
+                    ],
+                    "groundingChunks": [{"web": {"uri": "https://example.com/paris", "title": "example.com"}}],
+                }
+            ],
+        ),
+        (RAW, _grounding_metadata()),
+    ],
+)
+def test_grounding_metadata_drops_its_copies_of_the_reply_only_when_the_served_reply_was_rewritten(
+    served_text: str, expected_grounding: list[dict[str, object]]
+) -> None:
+    served: Final = served_stream_output_texts(
+        _served_reply_stream(_served_web_search_reply("Paris population", served_text))
+    )
+    logged: Final = _bridged_grounded_log()
+
+    assert _logged_grounding(with_served_output_texts(logged, served)) == expected_grounding
+    assert _logged_grounding(overlay_served_output_texts(logged.model_dump(), served)) == expected_grounding
