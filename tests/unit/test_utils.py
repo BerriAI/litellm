@@ -708,7 +708,6 @@ def _priced_row_or_error(model: str) -> tuple[object, ...]:
 @pytest.mark.parametrize(
     ("routed_model", "plain_model"),
     [
-        ("ai21/responses/jamba-1.5", "ai21/jamba-1.5"),
         ("azure/responses/mistral-large-latest", "azure/mistral-large-latest"),
         ("openai/responses/gpt-4o", "openai/gpt-4o"),
     ],
@@ -726,6 +725,7 @@ def test_routed_name_never_resolves_to_a_row_its_plain_model_does_not(
         ("azure/chat_completions/gpt-4o", "azure/gpt-4o"),
         ("anthropic/responses/claude-sonnet-4-5", "anthropic/claude-sonnet-4-5"),
         ("mistral/responses/mistral-large-latest", "mistral/mistral-large-latest"),
+        ("ai21/responses/jamba-1.5", "ai21/jamba-1.5"),
     ],
 )
 def test_only_the_responses_prefix_of_openai_and_azure_falls_back_to_the_plain_model(
