@@ -52,6 +52,10 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
     response_holds_compaction_block,
 )
 from litellm.responses.litellm_completion_transformation.custom_tools import extract_custom_tool_names
+from litellm.responses.litellm_completion_transformation.reasoning_items import (
+    decode_late_hosted_tool_results,
+    encode_thinking_blocks,
+)
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import (
     ALL_RESPONSES_API_TOOL_PARAMS,
@@ -810,6 +814,22 @@ def _is_reasoning_cut_for_spend_logs(item: object) -> bool:
     )
 
 
+def _with_only_hosted_tool_results(reasoning_item: Mapping[str, object]) -> Mapping[str, object]:
+    encrypted_content: Final = reasoning_item.get("encrypted_content")
+    hosted_tool_results: Final = encode_thinking_blocks(
+        (),
+        decode_late_hosted_tool_results(
+            ResponsesAPIRequestUtils.unwrap_encrypted_content_with_model_id(encrypted_content)[1]
+            if isinstance(encrypted_content, str)
+            else encrypted_content
+        ),
+    )
+    return {
+        **{key: value for key, value in reasoning_item.items() if key != "encrypted_content"},
+        **({} if hosted_tool_results is None else {"encrypted_content": hosted_tool_results}),
+    }
+
+
 def _without_thinking_when_an_item_was_cut(stored_input: str | ResponseInputParam) -> str | ResponseInputParam:
     """
     A reasoning item cut for the spend log lost blocks, so the blocks left are not the ones the answer was
@@ -818,10 +838,10 @@ def _without_thinking_when_an_item_was_cut(stored_input: str | ResponseInputPara
     items: Final = as_object_list(stored_input)
     if items is None or not any(map(_is_reasoning_cut_for_spend_logs, items)):
         return stored_input
-    return cast(  # cast-ok: the stored items with one key removed
+    return cast(  # cast-ok: the stored items with the thinking removed
         ResponseInputParam,
         [
-            {key: value for key, value in fields.items() if key != "encrypted_content"}
+            _with_only_hosted_tool_results(fields)
             if (fields := as_str_mapping(item)) is not None and fields.get("type") == "reasoning"
             else item
             for item in items
@@ -1188,6 +1208,7 @@ class ResponsesSessionHandler:
                 input=bridged_client_tool_search_input(
                     _without_thinking_when_an_item_was_cut(response_input_param)
                     if ran_on_a_model_that_binds_thinking_blocks
+                    and _ran_on_a_route_reading_a_whole_tool_turn_as_one_with_a_remote_mcp_step(spend_log)
                     else response_input_param
                 ),
                 responses_api_request={},
