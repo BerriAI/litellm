@@ -1763,7 +1763,7 @@ def _timed_out_earlier_records(
     return tuple(record for identity, record in by_identity.items() if identity != final_identity)
 
 
-_UNBILLED_BEDROCK_RUNTIME_ROUTES: Final = frozenset({"converse", "invoke", "chat_completions"})
+_UNBILLED_BEDROCK_RUNTIME_ROUTES: Final = frozenset({"converse", "invoke"})
 _TIMEOUT_CAUSES_THAT_NEVER_REACHED_THE_PROVIDER: Final = frozenset(
     {httpx.ConnectTimeout.__name__, httpx.PoolTimeout.__name__, httpx.WriteTimeout.__name__}
 )
@@ -1782,20 +1782,21 @@ def _record_provider(model_call_details: Mapping[str, object], record: Mapping[s
 
 
 def _bills_nothing_for_a_stream_closed_before_output(provider: str | None, record: Mapping[str, object]) -> bool:
-    """OpenAI's own API and Bedrock's runtime bill nothing for a stream closed before its first output, while
-    Anthropic's API bills the prompt and the tokens generated so far, Claude Platform on AWS included. Every
-    other host keeps the charge, since none was measured."""
+    """OpenAI's own API and Anthropic's models on Bedrock's Converse and Invoke routes bill nothing for a stream
+    closed before its first output, while Anthropic's API bills the prompt and the tokens generated so far, Claude
+    Platform on AWS included. Every other host, route, and model keeps the charge, since none was measured."""
     if provider == "openai":
-        from litellm.responses.bridge_check import is_openai_compatible_backend
-
-        api_base: Final = record.get("api_base")
-        return not is_openai_compatible_backend("openai", api_base if isinstance(api_base, str) else None)
+        return record.get("openai_compatible_backend") is False
     model: Final = record.get("model")
     if provider != "bedrock" or not isinstance(model, str):
         return False
+    from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
     from litellm.llms.bedrock.common_utils import BedrockModelInfo
 
-    return BedrockModelInfo.get_bedrock_route(model) in _UNBILLED_BEDROCK_RUNTIME_ROUTES
+    return (
+        BedrockModelInfo.get_bedrock_route(model) in _UNBILLED_BEDROCK_RUNTIME_ROUTES
+        and BaseAWSLLM.get_bedrock_invoke_provider(model) == "anthropic"
+    )
 
 
 def _record_is_billed_timeout(record: Mapping[str, object], provider: str | None) -> bool:

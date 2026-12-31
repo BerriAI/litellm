@@ -4596,16 +4596,16 @@ def test_an_earlier_timeout_is_billed_unless_it_never_reached_the_provider(
             raise litellm.Timeout("Request timed out.", model=FAILURE_USAGE_MODEL, llm_provider="openai") from inner
     except litellm.Timeout as timeout:
         timed_out: Final = timeout
-    retry_kwargs: dict[str, object] = {
+    retry_kwargs: Final[dict[str, object]] = {
         "model": "primary",
         "metadata": {"model_info": {"id": deployment_id}, "attempted_retries": 0},
     }
     log_retry_into(retry_kwargs, timed_out, lambda _model_id: None)
-    metadata = retry_kwargs["metadata"]
+    metadata: Final = retry_kwargs["metadata"]
     assert isinstance(metadata, dict)
     (record,) = metadata["previous_models"]
 
-    attempts = _billed_earlier_attempts(
+    attempts: Final = _billed_earlier_attempts(
         model_call_details={"model": FAILURE_USAGE_MODEL, "custom_llm_provider": "openai"},
         litellm_params={
             "metadata": {
@@ -4626,18 +4626,11 @@ def test_an_earlier_timeout_is_billed_unless_it_never_reached_the_provider(
 
 
 @pytest.mark.parametrize(
-    ("provider", "deployment_model", "api_base", "expected_attempts"),
+    ("provider", "deployment_model", "sent_to_a_compatible_backend", "expected_attempts"),
     (
-        pytest.param(
-            "openai", "openai/gpt-6.2-sol", None, 0, id="openai-does-not-bill-a-stream-closed-before-output"
-        ),
-        pytest.param(
-            "openai",
-            "openai/claude-opus-5-6",
-            "https://api.anthropic.com/v1/",
-            1,
-            id="an-openai-compatible-host-keeps-the-charge",
-        ),
+        pytest.param("openai", "openai/gpt-6.2-sol", False, 0, id="openai-does-not-bill-a-stream-closed-before-output"),
+        pytest.param("openai", "openai/claude-opus-5-6", True, 1, id="an-openai-compatible-host-keeps-the-charge"),
+        pytest.param("openai", "openai/gpt-6.2-sol", None, 1, id="an-openai-record-without-its-host-keeps-the-charge"),
         pytest.param(
             "bedrock",
             "bedrock/global.anthropic.claude-opus-5-6",
@@ -4650,6 +4643,20 @@ def test_an_earlier_timeout_is_billed_unless_it_never_reached_the_provider(
         ),
         pytest.param(
             "bedrock",
+            "bedrock/us.meta.llama4-maverick-17b-instruct-v1:0",
+            None,
+            1,
+            id="an-unmeasured-bedrock-model-keeps-the-charge",
+        ),
+        pytest.param(
+            "bedrock",
+            "bedrock/global.openai.gpt-6.2-sol",
+            None,
+            1,
+            id="bedrock-chat-completions-keeps-the-charge",
+        ),
+        pytest.param(
+            "bedrock",
             "bedrock/claude_platform/claude-opus-5-6",
             None,
             1,
@@ -4658,13 +4665,7 @@ def test_an_earlier_timeout_is_billed_unless_it_never_reached_the_provider(
         pytest.param(
             "bedrock", "bedrock/mantle/anthropic.claude-opus-5-6", None, 1, id="bedrock-mantle-keeps-the-charge"
         ),
-        pytest.param(
-            "bedrock",
-            "bedrock/converse_like/my-model",
-            "https://converse-like.example.invalid",
-            1,
-            id="a-converse-like-host-keeps-the-charge",
-        ),
+        pytest.param("bedrock", "bedrock/converse_like/my-model", None, 1, id="a-converse-like-host-keeps-the-charge"),
         pytest.param(
             "anthropic", "anthropic/claude-opus-5-6", None, 1, id="anthropic-bills-a-stream-closed-before-output"
         ),
@@ -4672,7 +4673,7 @@ def test_an_earlier_timeout_is_billed_unless_it_never_reached_the_provider(
     ),
 )
 def test_an_earlier_stream_ttft_timeout_expiry_is_billed_only_where_the_provider_bills_it(
-    monkeypatch, provider: str, deployment_model: str, api_base: str | None, expected_attempts: int
+    monkeypatch, provider: str, deployment_model: str, sent_to_a_compatible_backend: bool | None, expected_attempts: int
 ) -> None:
     from litellm.exceptions import MidStreamFallbackError
     from litellm.proxy.utils import _billed_earlier_attempts
@@ -4688,14 +4689,11 @@ def test_an_earlier_stream_ttft_timeout_expiry_is_billed_only_where_the_provider
         message="No model output within stream_ttft_timeout=1.0s", model=FAILURE_USAGE_MODEL, llm_provider=provider
     )
     expiry.stream_ttft_expired = True  # pyright: ignore[reportAttributeAccessIssue]  # the router's own expiry marker
-    retry_kwargs: dict[str, object] = {
+    if sent_to_a_compatible_backend is not None:
+        expiry.openai_compatible_backend = sent_to_a_compatible_backend  # pyright: ignore[reportAttributeAccessIssue]  # the router's mark of where the attempt went
+    retry_kwargs: Final[dict[str, object]] = {
         "model": "primary",
-        "metadata": {
-            "model_info": {"id": deployment_id},
-            "attempted_retries": 0,
-            "deployment": deployment_model,
-            "api_base": api_base,
-        },
+        "metadata": {"model_info": {"id": deployment_id}, "attempted_retries": 0, "deployment": deployment_model},
     }
     log_retry_into(
         retry_kwargs,
@@ -4708,11 +4706,11 @@ def test_an_earlier_stream_ttft_timeout_expiry_is_billed_only_where_the_provider
         ),
         lambda _model_id: None,
     )
-    metadata = retry_kwargs["metadata"]
+    metadata: Final = retry_kwargs["metadata"]
     assert isinstance(metadata, dict)
     (record,) = metadata["previous_models"]
 
-    attempts = _billed_earlier_attempts(
+    attempts: Final = _billed_earlier_attempts(
         model_call_details={"model": FAILURE_USAGE_MODEL, "custom_llm_provider": provider},
         litellm_params={
             "metadata": {
@@ -4742,7 +4740,8 @@ def test_an_earlier_ttft_expiry_keeps_its_own_provider_after_a_fallback_to_anoth
         message="No model output within stream_ttft_timeout=1.0s", model=unlisted_model, llm_provider="openai"
     )
     expiry.stream_ttft_expired = True  # pyright: ignore[reportAttributeAccessIssue]  # the router's own expiry marker
-    retry_kwargs: dict[str, object] = {
+    expiry.openai_compatible_backend = False  # pyright: ignore[reportAttributeAccessIssue]  # the router's mark of where the attempt went
+    retry_kwargs: Final[dict[str, object]] = {
         "model": "primary",
         "metadata": {"model_info": {"id": "dep-unlisted-openai"}, "attempted_retries": 0, "deployment": unlisted_model},
     }
@@ -4757,11 +4756,11 @@ def test_an_earlier_ttft_expiry_keeps_its_own_provider_after_a_fallback_to_anoth
         ),
         lambda _model_id: None,
     )
-    metadata = retry_kwargs["metadata"]
+    metadata: Final = retry_kwargs["metadata"]
     assert isinstance(metadata, dict)
     (record,) = metadata["previous_models"]
 
-    attempts = _billed_earlier_attempts(
+    attempts: Final = _billed_earlier_attempts(
         model_call_details={"model": "claude-haiku-4-5", "custom_llm_provider": "anthropic"},
         litellm_params={
             "metadata": {

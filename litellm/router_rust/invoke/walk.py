@@ -44,7 +44,7 @@ _WALK_KEYS: Final = (
     "request_retry_count",
 )
 # What a breadcrumb reads from the last attempt a scope made.
-_SERVED_KEYS: Final = ("model_info", "deployment", "api_base")
+_SERVED_KEYS: Final = ("model_info", "deployment")
 # The walk state `run_async_fallback` hands every hop as kwargs.
 _HOP_KWARGS: Final = ("fallback_depth", "max_fallbacks", "attempted_targets", "include_fallback_errors")
 _RETRY_RECORD_KEYS: Final = (
@@ -105,7 +105,6 @@ def _breadcrumb(
     )
     deployment: Final = metadata.get("deployment")
     attempted: Final = metadata.get("attempted_retries")
-    api_base: Final = metadata.get("api_base")
     provider_failure: Final = provider_error(error)
     return {
         "model_group": model,
@@ -118,7 +117,7 @@ def _breadcrumb(
                 "exception_cause_type": _timeout_cause_type(provider_failure),
                 "stream_ttft_expired": is_stream_ttft_expiry(provider_failure),
                 "llm_provider": provider_failure.llm_provider or None,
-                "api_base": api_base if isinstance(api_base, str) else None,
+                "openai_compatible_backend": _sent_to_an_openai_compatible_backend(provider_failure),
             }
             if isinstance(provider_failure, Timeout)
             else {}
@@ -126,6 +125,11 @@ def _breadcrumb(
         "exception_string": str(error),
         "attempted_retries": attempted if type(attempted) is int else None,
     }
+
+
+def _sent_to_an_openai_compatible_backend(timeout: Timeout) -> bool | None:
+    marked: Final[object] = getattr(timeout, "openai_compatible_backend", None)
+    return marked if isinstance(marked, bool) else None
 
 
 def _kept_breadcrumbs(earlier: object) -> tuple[object, ...]:

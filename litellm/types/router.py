@@ -1382,7 +1382,7 @@ class RetryAttemptRecord(TypedDict):
     exception_cause_type: NotRequired[ReadOnly[str | None]]
     stream_ttft_expired: NotRequired[ReadOnly[bool]]
     llm_provider: NotRequired[ReadOnly[str | None]]
-    api_base: NotRequired[ReadOnly[str | None]]
+    openai_compatible_backend: NotRequired[ReadOnly[bool | None]]
     exception_string: ReadOnly[str]
     attempted_retries: ReadOnly[int | None]
 

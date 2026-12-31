@@ -116,8 +116,8 @@ BEDROCK_INVOKE: Final = _Provider(
     deployment=MappingProxyType(
         {
             "model": f"bedrock/invoke/{BEDROCK_MODEL}",
-            "aws_access_key_id": "AKIASCRIPTEDPROVIDER",
-            "aws_secret_access_key": "scripted-secret",
+            "aws_access_key_id": "scripted-access-key-id",
+            "aws_secret_access_key": "scripted-secret-access-key",
             "aws_region_name": "us-east-1",
         }
     ),
