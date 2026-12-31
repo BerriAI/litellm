@@ -23,7 +23,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
-from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
+from litellm.integrations.custom_logger import LITELLM_PACKAGES, CustomLogger, subclass_overrides_hook
 from litellm.integrations.custom_logger_v2 import CustomLoggerV2, Field, Hook
 from litellm.integrations.custom_logger_v2.legacy import hook_subscribers
 from litellm.litellm_core_utils.agentic_loop_settings import DEFAULT_MAX_AGENTIC_LOOPS, validated_max_agentic_loops
@@ -117,7 +117,7 @@ _UNTRANSLATABLE: Final = (ValueError, TypeError, KeyError, AttributeError, litel
 # stalled service holds the caller's request and a pooled connection for 600s or more.
 _COMPRESS_TIMEOUT_SECONDS: Final = 60.0
 HEADROOM_RETRIEVE_TOOL_NAME: Final = "headroom_retrieve"
-_REQUEST_INPUT_FIELDS: Final = frozenset((Field.messages, Field.input, Field.tools))
+_REQUEST_INPUT_FIELDS: Final = frozenset((Field.messages, Field.input, Field.tools, Field.deprecated_kwargs))
 _THINKING_BLOCK_TYPES: Final = frozenset(("thinking", "redacted_thinking"))
 _HASH_PATTERN: Final = re.compile(r"[a-f0-9]{12,24}")
 _HASH_CACHE_TTL_SECONDS: Final = 15 * 60
@@ -441,7 +441,9 @@ def _inspects_input_after(callback: object, headroom: CustomGuardrail, request_d
     if callback is headroom:
         return False
     if isinstance(callback, CustomLoggerV2):
-        return _v2_pre_call_touches_input(callback)
+        return type(callback).__module__.partition(".")[0] not in LITELLM_PACKAGES and _v2_pre_call_touches_input(
+            callback
+        )
     if not isinstance(callback, CustomGuardrail):
         return isinstance(callback, CustomLogger) and (
             subclass_overrides_hook(type(callback), "async_moderation_hook")

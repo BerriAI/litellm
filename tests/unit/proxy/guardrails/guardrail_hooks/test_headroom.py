@@ -4850,6 +4850,11 @@ class _V2InputCheck(CustomLoggerV2):
     async def check_input(self, view: object, ctx: CallContext[None]) -> Abort | None: ...
 
 
+class _V2RequestCheck(CustomLoggerV2):
+    @on(Hook.pre_call, reads={Field.deprecated_kwargs}, may_abort=True)
+    async def check_request(self, view: object, ctx: CallContext[None]) -> Abort | None: ...
+
+
 class _V2ModelCheck(CustomLoggerV2):
     @on(Hook.pre_call, reads={Field.model}, may_abort=True)
     async def check_model(self, view: object, ctx: CallContext[None]) -> Abort | None: ...
@@ -4889,6 +4894,7 @@ async def _offers_redrive(
         (_RequestCounter(), True),
         (CustomLogger(), True),
         (_V2InputCheck(), False),
+        (_V2RequestCheck(), False),
         (_V2ModelCheck(), True),
         (_V2CostLogger(), True),
     ],
@@ -4898,6 +4904,7 @@ async def _offers_redrive(
         "pre_call_counter",
         "logger",
         "v2_input_check",
+        "v2_request_check",
         "v2_model_check",
         "v2_logger",
     ],
@@ -4906,6 +4913,18 @@ async def test_gateway_turn_offers_no_redrive_while_a_moderation_callback_checks
     monkeypatch: pytest.MonkeyPatch, callback: CustomLogger | CustomLoggerV2, can_redrive: bool
 ) -> None:
     assert await _offers_redrive(monkeypatch, [callback], {}) is can_redrive
+
+
+@pytest.mark.asyncio
+async def test_gateway_turn_offers_a_redrive_beside_the_proxys_own_rate_limiter(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import PROXY_MaxParallelRequestsHandler_v3
+    from litellm.proxy.hooks.parallel_request_limiter_v3_native import native_parallel_request_limiter
+    from litellm.proxy.utils import InternalUsageCache
+
+    limiter: Final = PROXY_MaxParallelRequestsHandler_v3(internal_usage_cache=InternalUsageCache(DualCache()))
+
+    assert await _offers_redrive(monkeypatch, [native_parallel_request_limiter(limiter), limiter], {}) is True
 
 
 @pytest.mark.asyncio
