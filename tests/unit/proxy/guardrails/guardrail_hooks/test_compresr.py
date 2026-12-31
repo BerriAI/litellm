@@ -1546,6 +1546,28 @@ async def test_unknown_hash_follow_up_cannot_call_the_retrieve_tool_again(
 
 
 @pytest.mark.asyncio
+async def test_stale_hash_in_the_follow_up_after_a_found_one_is_answered_instead_of_reaching_the_client(
+    guardrail: CompresrGuardrail, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    request: Final = await _compressed_request(guardrail)
+    hash_value: Final = hashlib.sha256(TOOL_OUTPUT.encode()).hexdigest()[:24]
+    first_round: Final = await _plan_for_hash(guardrail, hash_value, request=request)
+    assert first_round.request_patch is not None
+
+    follow_up_round: Final = await _plan_for_hash(
+        guardrail,
+        "e" * 24,
+        first_round.request_patch.optional_params["tool_choice"],
+        request=first_round.request_patch.kwargs,
+    )
+
+    assert follow_up_round.run_agentic_loop is True
+    assert follow_up_round.request_patch is not None
+    assert "not found" in follow_up_round.request_patch.messages[-1]["content"]
+
+
+@pytest.mark.asyncio
 async def test_allowed_tools_retrieve_call_is_answered_after_its_originals_were_evicted(
     guardrail: CompresrGuardrail, monkeypatch: pytest.MonkeyPatch
 ):

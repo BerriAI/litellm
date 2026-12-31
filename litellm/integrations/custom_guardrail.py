@@ -1313,10 +1313,13 @@ class CustomGuardrail(CustomLogger):
         self,
         data: dict[str, object],  # mutable-ok: the request payload the marker is recorded on
     ) -> None:
-        _record_guardrail_marker(data, self._marker(_RETRIEVE_TOOL_ADDED_TOKEN))
+        _record_guardrail_marker(data, self._retrieve_tool_added_marker())
 
     def retrieve_tool_added(self, data: Mapping[str, object]) -> bool:
-        return _request_carries_marker(data, self._marker(_RETRIEVE_TOOL_ADDED_TOKEN))
+        return _request_carries_marker(data, self._retrieve_tool_added_marker())
+
+    def _retrieve_tool_added_marker(self) -> str | None:
+        return self._marker(_RETRIEVE_TOOL_ADDED_TOKEN)
 
     def _record_deployment_hook_run(
         self,
