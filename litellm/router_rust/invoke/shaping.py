@@ -30,6 +30,7 @@ from litellm.constants import (
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
 from litellm.litellm_core_utils.clientside_credential_handler import (
     FALLBACK_ENTRY_CREDENTIALS_KWARG,
+    ProxyServedEndpoints,
     blank_request_credentials_over_configured,
     configures_credential,
     get_dynamic_litellm_params,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
@@ -39,8 +40,6 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     provider_of,
     redirects_api_base,
     uses_claude_subscription,
-    vouching_fallback_targets,
-    vouching_litellm_params,
     without_credential_and_endpoint_params,
     without_fallback_entry_holdings,
 )
@@ -130,6 +129,10 @@ class Shaping:
     host: "PythonHost"
     served_deployments: Callable[[], Iterable[object]] = lambda: ()
     fallback_targets: tuple[Mapping[str, object], ...] = ()
+    fallback_aliases: Mapping[str, object] = dataclasses.field(default_factory=lambda: MappingProxyType({}))
+
+    def served_endpoints(self) -> ProxyServedEndpoints:
+        return ProxyServedEndpoints(tuple(self.served_deployments()), self.fallback_targets, self.fallback_aliases)
 
 
 def as_dict(value: object) -> dict[str, object]:  # mutable-ok: a fresh dict of a request mapping
@@ -868,13 +871,7 @@ def _request_chose_api_base(
     )
     if patterns and all(_matches_admin_pattern(value, patterns) for value in sent):
         return False
-    served: Final = tuple(shaping.served_deployments())
-    provider: Final = provider_of(deployment_params)
-    return redirects_api_base(
-        kwargs,
-        *vouching_litellm_params(served, provider),
-        *vouching_fallback_targets(shaping.fallback_targets, served, provider),
-    )
+    return redirects_api_base(kwargs, *shaping.served_endpoints().vouching(provider_of(deployment_params)))
 
 
 def update_kwargs_with_deployment(

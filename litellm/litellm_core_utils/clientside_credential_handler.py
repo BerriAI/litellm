@@ -13,6 +13,7 @@ Ensures cooldowns are applied correctly.
 
 import re
 from collections.abc import Iterable, Mapping, MutableMapping
+from dataclasses import dataclass, field
 from itertools import chain
 from types import MappingProxyType
 from typing import Final, cast  # noqa: TID251  # narrows the untyped request dict for mutation
@@ -249,8 +250,18 @@ def redirects_api_base(request_kwargs: Mapping[str, object], *configured: Mappin
     return any(not is_blank_credential(value) and _endpoint(value) not in own for value in sent)
 
 
-def provider_of(params: Mapping[str, object]) -> object:
-    return params.get("custom_llm_provider") or str(params.get("model") or "").partition("/")[0]
+def provider_of(params: Mapping[str, object]) -> str | None:
+    provider: Final = params.get("custom_llm_provider")
+    if provider:
+        return provider if isinstance(provider, str) else None
+    return str(params.get("model") or "").partition("/")[0]
+
+
+def _named_provider(params: Mapping[str, object]) -> str | None:
+    model: Final = params.get("model")
+    if params.get("custom_llm_provider") or (isinstance(model, str) and "/" in model):
+        return provider_of(params)
+    return None
 
 
 def vouches_for_proxy_credentials(deployment: object) -> bool:
@@ -272,6 +283,8 @@ def _vouching_params(deployment: object) -> Mapping[str, object] | None:
 
 def vouching_litellm_params(deployments: Iterable[object], provider: object) -> tuple[Mapping[str, object], ...]:
     candidates: Final = (_vouching_params(deployment) for deployment in deployments)
+    if provider is None:
+        return ()
     return tuple(params for params in candidates if params is not None and provider_of(params) == provider)
 
 
@@ -290,21 +303,46 @@ def fallback_entry_targets(*fallback_lists: object) -> tuple[Mapping[str, object
     return tuple(entry for entry in entries if entry is not None)
 
 
-def _target_providers(target: Mapping[str, object], deployments: tuple[Mapping[str, object], ...]) -> frozenset[object]:
+def _alias_group(aliases: Mapping[str, object], name: object) -> object:
+    alias: Final = aliases.get(name) if isinstance(name, str) else None
+    target: Final = as_str_mapping(alias)
+    return target.get("model") if target is not None else alias
+
+
+def fallback_target_providers(
+    target: Mapping[str, object], deployments: Iterable[object], aliases: Mapping[str, object]
+) -> frozenset[str]:
+    model: Final = target.get("model")
+    names: Final = tuple(name for name in (model, _alias_group(aliases, model)) if isinstance(name, str))
+    stored: Final = (as_str_mapping(deployment) or {} for deployment in deployments)
     group: Final = (
-        as_str_mapping(stored.get("litellm_params")) or {}
-        for stored in deployments
-        if stored.get("model_name") == target.get("model")
+        as_str_mapping(params.get("litellm_params")) or {} for params in stored if params.get("model_name") in names
     )
-    return frozenset((provider_of(target), *map(provider_of, group)))
+    return frozenset(provider for provider in (_named_provider(target), *map(provider_of, group)) if provider)
 
 
 def vouching_fallback_targets(
-    targets: Iterable[Mapping[str, object]], deployments: Iterable[object], provider: object
+    targets: Iterable[Mapping[str, object]],
+    deployments: Iterable[object],
+    provider: object,
+    aliases: Mapping[str, object],
 ) -> tuple[Mapping[str, object], ...]:
-    stored: Final = tuple(as_str_mapping(deployment) or {} for deployment in deployments)
+    stored: Final = tuple(deployments)
     keyless: Final = (target for target in targets if vouches_for_proxy_credentials({"litellm_params": target}))
-    return tuple(target for target in keyless if provider in _target_providers(target, stored))
+    return tuple(target for target in keyless if provider in fallback_target_providers(target, stored, aliases))
+
+
+@dataclass(frozen=True, slots=True)
+class ProxyServedEndpoints:
+    deployments: tuple[object, ...] = ()
+    fallback_targets: tuple[Mapping[str, object], ...] = ()
+    aliases: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))
+
+    def vouching(self, provider: object) -> tuple[Mapping[str, object], ...]:
+        return (
+            *vouching_litellm_params(self.deployments, provider),
+            *vouching_fallback_targets(self.fallback_targets, self.deployments, provider, self.aliases),
+        )
 
 
 def client_chose_api_base(litellm_params: Mapping[str, object] | None) -> bool:

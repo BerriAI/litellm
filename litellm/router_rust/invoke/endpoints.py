@@ -2200,6 +2200,7 @@ class RustEndpoints:
             fallback_targets=fallback_entry_targets(
                 resolved.fallbacks, resolved.context_window_fallbacks, resolved.content_policy_fallbacks
             ),
+            fallback_aliases=resolved.model_group_alias,
         )
 
     def default_litellm_params(self, resolved: "Resolved") -> Mapping[str, object]:

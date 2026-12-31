@@ -498,21 +498,36 @@ async def test_a_request_api_base_never_gets_the_proxys_litellm_wide_key(
 _SECOND_ADMIN_WORKSPACE: Final = "https://second-admin-workspace.example"
 
 
-def _router_with_fallback_entry(fallback_api_base: str) -> litellm.Router:
+def _router_with_fallback_entry(
+    fallback_api_base: str, entry_model: str = "backup", model_group_alias: dict[str, object] | None = None
+) -> litellm.Router:
     return litellm.Router(
         model_list=[
             {"model_name": "chat", "litellm_params": {"model": "databricks/databricks-claude-sonnet-5-5"}},
             {"model_name": "backup", "litellm_params": {"model": "databricks/databricks-claude-sonnet-5-5"}},
         ],
-        fallbacks=[{"chat": [{"model": "backup", "api_base": fallback_api_base}]}],
+        fallbacks=[{"chat": [{"model": entry_model, "api_base": fallback_api_base}]}],
+        model_group_alias=model_group_alias or {},
         num_retries=0,
     )
 
 
+@pytest.mark.parametrize(
+    ("entry_model", "model_group_alias"),
+    [
+        pytest.param("backup", None, id="group-name"),
+        pytest.param("backup-alias", {"backup-alias": "backup"}, id="alias"),
+        pytest.param("backup-hidden", {"backup-hidden": {"model": "backup", "hidden": True}}, id="hidden-alias"),
+    ],
+)
 @pytest.mark.asyncio
 @pytest.mark.respx(assert_all_called=False)
 async def test_an_admin_fallback_entry_api_base_still_runs_on_the_env_oauth_token(
-    _env_oauth_m2m: responses.RequestsMock, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    entry_model: str,
+    model_group_alias: dict[str, object] | None,
+    _env_oauth_m2m: responses.RequestsMock,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     _env_oauth_m2m.post(
@@ -524,7 +539,9 @@ async def test_an_admin_fallback_entry_api_base_still_runs_on_the_env_oauth_toke
         json=_CHAT_RESPONSE
     )
 
-    await _ROUTES["chat"](_router_with_fallback_entry(f"{_SECOND_ADMIN_WORKSPACE}/serving-endpoints"), {})
+    await _ROUTES["chat"](
+        _router_with_fallback_entry(f"{_SECOND_ADMIN_WORKSPACE}/serving-endpoints", entry_model, model_group_alias), {}
+    )
 
     assert backup.calls.last.request.headers["Authorization"] == f"Bearer minted-at-{_SECOND_ADMIN_WORKSPACE}"
 
