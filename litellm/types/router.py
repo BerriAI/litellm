@@ -47,7 +47,7 @@ from typing_extensions import Protocol, ReadOnly, Required, TypedDict, runtime_c
 from litellm._logging import verbose_logger, verbose_router_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
-from litellm.litellm_core_utils.core_helpers import apply_best_effort_alias, lax_bool, normalize_drop_params
+from litellm.litellm_core_utils.core_helpers import apply_best_effort_alias, normalize_drop_params
 from litellm.litellm_core_utils.provider_affinity import validate_provider_affinity_header_name
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.router_weights import RouterWeights
@@ -736,7 +736,9 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
         default=None,
         description="Send the LiteLLM user id of the calling key as the `user` field on Fireworks AI chat, responses and messages requests.",
     )
-    fit_thinking_budget_to_max_tokens: Annotated[bool | None, BeforeValidator(lax_bool)] = Field(
+    fit_thinking_budget_to_max_tokens: Annotated[
+        bool | None, WrapValidator(_none_when_malformed_outside_strict_validation)
+    ] = Field(
         default=None,
         description="Set on a deployment or a request whose upstream enforces Anthropic's "
         "1024 <= thinking.budget_tokens < max_tokens rule, even with the interleaved-thinking beta. LiteLLM raises a "

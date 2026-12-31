@@ -20697,6 +20697,66 @@ def test_router_carries_a_deployment_thinking_budget_fit_into_its_calls(
     assert "fit_thinking_budget_to_max_tokens" not in sent
 
 
+def test_router_rejects_a_deployment_thinking_budget_fit_that_is_not_a_boolean() -> None:
+    with pytest.raises(ValueError, match="fit_thinking_budget_to_max_tokens"):
+        Router(
+            model_list=[
+                {
+                    "model_name": "anthropic-model",
+                    "litellm_params": {
+                        "model": "anthropic/claude-haiku-4-5-20251001",
+                        "fit_thinking_budget_to_max_tokens": "nonsense",
+                    },
+                }
+            ]
+        )
+
+
+def test_router_keeps_a_deployment_thinking_budget_fit_when_drop_params_drops_a_malformed_request_value(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg-router",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-4-5-20251001",
+                "content": [{"type": "text", "text": "anthropic reply"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 2, "output_tokens": 2},
+            },
+        )
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "anthropic-model",
+                "litellm_params": {
+                    "model": "anthropic/claude-haiku-4-5-20251001",
+                    "api_key": "model-list-anthropic-key",
+                    "fit_thinking_budget_to_max_tokens": True,
+                },
+            }
+        ],
+        num_retries=0,
+    )
+
+    router.completion(
+        model="anthropic-model",
+        messages=[{"role": "user", "content": "think"}],
+        thinking={"type": "enabled", "budget_tokens": 8000},
+        max_tokens=1500,
+        fit_thinking_budget_to_max_tokens="nonsense",
+        drop_params=True,
+    )
+
+    assert json.loads(route.calls[0].request.content)["thinking"] == {"type": "enabled", "budget_tokens": 1499}
+
+
 def test_router_does_not_cool_down_api_connection_errors() -> None:
     router: Final = Router()
 
