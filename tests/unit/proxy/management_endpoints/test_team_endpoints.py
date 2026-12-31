@@ -21593,3 +21593,25 @@ async def test_team_routes_hide_secret_manager_credentials(call_route: Callable[
     serialized: Final = json.dumps(jsonable_encoder(response))
     assert "stored-secret" not in serialized
     assert '"aws_region_name": "us-gov-west-1"' in serialized
+
+
+@pytest.mark.parametrize(
+    ("old_models", "new_models", "expected_record"),
+    [
+        (["global-untagged"], ["global-untagged", "admin-*"], ["team-*"]),
+        (["global-untagged", "admin-*"], ["global-untagged", "admin-*"], None),
+        (["global-untagged"], ["global-untagged", "other-*"], None),
+    ],
+)
+def test_a_proxy_admin_granting_a_wildcard_clears_it_from_the_team_model_record(
+    old_models: list[str], new_models: list[str], expected_record: list[str] | None
+) -> None:
+    from litellm.constants import TEAM_MODEL_WILDCARDS_METADATA_KEY
+    from litellm.proxy.management_endpoints.team_endpoints import _without_regranted_team_model_wildcards
+
+    updated: Final = _without_regranted_team_model_wildcards(
+        {"owner": "eng", TEAM_MODEL_WILDCARDS_METADATA_KEY: ["team-*", "admin-*"]}, old_models, new_models
+    )
+
+    assert (None if updated is None else updated[TEAM_MODEL_WILDCARDS_METADATA_KEY]) == expected_record
+    assert updated is None or updated["owner"] == "eng"

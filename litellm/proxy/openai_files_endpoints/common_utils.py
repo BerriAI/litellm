@@ -1000,17 +1000,34 @@ def _team_provider_deployments(
     )
 
 
+def _without_own_team_model_wildcards(
+    models: Sequence[str], own_team_model_wildcards: frozenset[str]
+) -> tuple[str, ...]:
+    from litellm.proxy._types import SpecialModelNames
+
+    kept: Final = tuple(model for model in models if model not in own_team_model_wildcards)
+    return kept if kept or len(kept) == len(models) else (SpecialModelNames.no_default_models.value,)
+
+
 def _accessible_provider_credentials(
     llm_router: "Router",
     user_api_key_dict: "UserAPIKeyAuth",
     custom_llm_provider: str,
 ) -> Mapping[str, object] | None:
     from litellm.proxy._types import SpecialModelNames
-    from litellm.proxy.auth.auth_checks import is_model_allowed_by_pattern
+    from litellm.proxy.auth.auth_checks import is_model_allowed_by_pattern, team_model_wildcards
     from litellm.proxy.auth.model_checks import get_complete_model_list
 
     team_id: Final = user_api_key_dict.team_id
-    team_models: Final = user_api_key_dict.team_models or []
+    listed_team_models: Final = user_api_key_dict.team_models or []
+    own_team_model_wildcards: Final = team_model_wildcards(
+        team_id,
+        user_api_key_dict.team_metadata,
+        listed_team_models,
+        llm_router,
+        user_api_key_dict.team_model_aliases,
+    )
+    team_models: Final = _without_own_team_model_wildcards(listed_team_models, own_team_model_wildcards)
     registry: Final = llm_router.registry()
     proxy_model_list: Final = registry.names(team_id=team_id)
 
@@ -1023,8 +1040,10 @@ def _accessible_provider_credentials(
     # restricted allowlist (e.g. anthropic only) therefore never resolves
     # another provider's key.
     grants_all_models: Final = SpecialModelNames.all_proxy_models.value in team_models
-    key_allowlist: Final = list(_key_model_allowlist(llm_router, user_api_key_dict))
-    effective_team_models: Final = [] if grants_all_models or key_allowlist else team_models
+    key_allowlist: Final = _without_own_team_model_wildcards(
+        _key_model_allowlist(llm_router, user_api_key_dict), own_team_model_wildcards
+    )
+    effective_team_models: Final = () if grants_all_models or key_allowlist else team_models
 
     granted_models: Final = get_complete_model_list(
         key_models=key_allowlist,

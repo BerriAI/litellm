@@ -705,7 +705,6 @@ def client_header_forwarding_admits(group: str, request: Mapping[str, object], r
         models=scope,
         team_model_aliases=caller.team_model_aliases if caller is not None else None,
         team_id=caller.team_id if caller is not None else None,
-        team_model_wildcards_reach="any_model",
     )
 
 

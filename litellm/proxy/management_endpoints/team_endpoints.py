@@ -44,7 +44,7 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.caching.redis_batch import active_request_redis_batches
-from litellm.constants import TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS
+from litellm.constants import TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS, TEAM_MODEL_WILDCARDS_METADATA_KEY
 from litellm.integrations.lens.policy import keeping_lens_switch
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, subscript
@@ -756,7 +756,7 @@ class TeamMemberBudgetHandler:
 
     # Metadata keys that are owned and set by the server. Callers must not be
     # able to inject or overwrite these via request payloads.
-    SYSTEM_MANAGED_METADATA_KEYS = ("team_member_budget_id",)
+    SYSTEM_MANAGED_METADATA_KEYS = ("team_member_budget_id", TEAM_MODEL_WILDCARDS_METADATA_KEY)
 
     @staticmethod
     def strip_system_managed_metadata_keys(metadata: dict[str, object] | None) -> None:
@@ -3249,6 +3249,19 @@ async def update_team(
                         if key in existing_team_row.metadata
                     },
                 }
+
+        if isinstance(existing_team_row.metadata, dict) and isinstance(updated_kv.get("models"), list):
+            regranted_metadata: Final = _without_regranted_team_model_wildcards(
+                _TEAM_METADATA_ADAPTER.validate_python(
+                    updated_kv["metadata"]
+                    if isinstance(updated_kv.get("metadata"), dict)
+                    else existing_team_row.metadata
+                ),
+                existing_team.models,
+                _MODEL_NAMES.validate_python(updated_kv["models"]),
+            )
+            if regranted_metadata is not None:
+                updated_kv["metadata"] = dict(regranted_metadata)
 
         _current_member_budget_id: Final = (existing_team_row.metadata or {}).get("team_member_budget_id")
         if "team_member_budget_duration" in _team_member_fields_in_request:
@@ -7463,21 +7476,73 @@ async def team_model_add(
     )
 
 
+_MODEL_NAMES: Final = TypeAdapter(tuple[str, ...])
+
+
+def _without_regranted_team_model_wildcards(
+    metadata: Mapping[str, object], old_models: Sequence[str], new_models: Sequence[str]
+) -> Mapping[str, object] | None:
+    try:
+        recorded: Final = _MODEL_NAMES.validate_python(metadata.get(TEAM_MODEL_WILDCARDS_METADATA_KEY))
+    except ValidationError:
+        return None
+    granted_now: Final = frozenset(new_models) - frozenset(old_models)
+    kept: Final = tuple(name for name in recorded if name not in granted_now)
+    return None if len(kept) == len(recorded) else {**metadata, TEAM_MODEL_WILDCARDS_METADATA_KEY: list(kept)}
+
+
+@dataclass(frozen=True, slots=True)
+class AddedByTeamModel:
+    team_model_ids: tuple[str, ...] = ()
+
+
 async def append_team_models(
     *,
     data: TeamModelAddRequest,
     prisma_client: PrismaClient,
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
+    added_by_team_model: AddedByTeamModel | None = None,
 ) -> "prisma_models.LiteLLM_TeamTable":
     # Atomic array append with dedup at the database level so concurrent
     # BYOK model creates don't overwrite each other's team.models entries.
     # When the team currently has models=[] (unrestricted access), the
     # CASE expression inserts the 'all-proxy-models' sentinel first.
+    # The same statement records, in the team's metadata, the wildcard names a team model put on the list,
+    # since the team model limit lets only those reach just the team's own deployments; a name a proxy admin
+    # adds leaves that record.
     models_to_add: Final = list(data.models)
+    recorded: Final = f"metadata -> '{TEAM_MODEL_WILDCARDS_METADATA_KEY}'"
+    newly_added: Final = "NOT (added = ANY(COALESCE(models, ARRAY[]::text[])))"
     await _execute_raw(prisma_client)(
         'UPDATE "LiteLLM_TeamTable" '
-        "SET models = ("
+        "SET metadata = CASE "
+        "  WHEN $3::boolean THEN jsonb_set("
+        "    COALESCE(metadata, '{}'::jsonb), "
+        f"    '{{{TEAM_MODEL_WILDCARDS_METADATA_KEY}}}', "
+        "    to_jsonb(ARRAY(SELECT DISTINCT unnest("
+        f"      CASE WHEN {recorded} IS NOT NULL "
+        f"           THEN ARRAY(SELECT jsonb_array_elements_text({recorded})) "
+        "           ELSE ARRAY("
+        "             SELECT model_info ->> 'team_public_model_name' FROM \"LiteLLM_ProxyModelTable\" "
+        "             WHERE starts_with(model_name, 'model_name_' || $2 || '_') "
+        "               AND model_info ->> 'team_id' = $2 "
+        "               AND strpos(model_info ->> 'team_public_model_name', '*') > 0 "
+        "               AND NOT (model_id = ANY($4::text[]))"
+        "           ) END "
+        "      || ARRAY(SELECT added FROM unnest($1::text[]) AS added "
+        f"               WHERE strpos(added, '*') > 0 AND {newly_added})"
+        "    )))"
+        "  ) "
+        f"  WHEN {recorded} IS NOT NULL THEN jsonb_set("
+        "    metadata, "
+        f"    '{{{TEAM_MODEL_WILDCARDS_METADATA_KEY}}}', "
+        f"    to_jsonb(ARRAY(SELECT added FROM jsonb_array_elements_text({recorded}) AS added "
+        f"                   WHERE NOT (added = ANY($1::text[]) AND {newly_added})))"
+        "  ) "
+        "  ELSE metadata "
+        "END, "
+        "models = ("
         "  SELECT ARRAY(SELECT DISTINCT unnest("
         "    CASE WHEN cardinality(COALESCE(models, ARRAY[]::text[])) = 0 "
         "         THEN ARRAY['all-proxy-models']::text[] "
@@ -7488,6 +7553,8 @@ async def append_team_models(
         "WHERE team_id = $2",
         models_to_add,
         data.team_id,
+        added_by_team_model is not None,
+        list(added_by_team_model.team_model_ids if added_by_team_model is not None else ()),
     )
     # Re-fetch via update (write-routed) instead of find_unique (read-routed)
     # to avoid returning stale data from a read replica. The models column

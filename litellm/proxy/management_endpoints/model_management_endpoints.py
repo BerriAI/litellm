@@ -113,10 +113,10 @@ from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
 from litellm.proxy.management.teams.authz import TEAM_ADMIN_ONLY, is_team_admin
 from litellm.proxy.management.teams.dependencies import get_team_access
 from litellm.proxy.management_endpoints.team_endpoints import (  # noqa: F401  # legacy module exports
+    AddedByTeamModel,
     _refresh_cached_team,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     append_team_models,
     refresh_cached_team,
-    team_model_add,
     team_model_delete,
 )
 from litellm.proxy.management_endpoints.team_endpoints import (
@@ -2547,8 +2547,6 @@ async def add_team_model_to_db(
     - store the model in the db with the unique 'model_name'
     - add the public model name to the team's allowed models list
     """
-    from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
-
     _team_id: Final = model_params.model_info.team_id
     if _team_id is None:
         return None
@@ -2576,14 +2574,11 @@ async def add_team_model_to_db(
     )
 
     if original_model_name:
-        await append_team_models(
-            data=TeamModelAddRequest(
-                team_id=_team_id,
-                models=[original_model_name],
-            ),
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            proxy_logging_obj=proxy_logging_obj,
+        await _put_team_model_name_on_team(
+            _team_id,
+            original_model_name,
+            model_response.model_id,
+            prisma_client,
         )
 
     return model_response
@@ -2690,7 +2685,8 @@ async def _update_team_model_in_db(
         await _setup_new_team_model_assignment(
             team_id=patch_team_id,
             public_model_name=public_model_name,
-            user_api_key_dict=user_api_key_dict,
+            team_model_id=db_model.model_info.id if db_model.model_info else None,
+            prisma_client=prisma_client,
         )
     else:
         await _update_existing_team_model_assignment(
@@ -2753,17 +2749,11 @@ def _get_public_model_name(
 async def _setup_new_team_model_assignment(
     team_id: str,
     public_model_name: str,
-    user_api_key_dict: UserAPIKeyAuth,
+    team_model_id: str | None,
+    prisma_client: PrismaClient,
 ) -> None:
     """Register a newly team-assigned model's public name on the team."""
-    await team_model_add(
-        data=TeamModelAddRequest(
-            team_id=team_id,
-            models=[public_model_name],
-        ),
-        http_request=Request(scope={"type": "http"}),
-        user_api_key_dict=user_api_key_dict,
-    )
+    await _put_team_model_name_on_team(team_id, public_model_name, team_model_id, prisma_client)
 
 
 async def _get_team_deployments(
@@ -2867,13 +2857,22 @@ async def _get_team_public_model_names(
     return public_names
 
 
-async def team_model_public_names(team_id: str, prisma_client: PrismaClient) -> frozenset[str]:
-    rows: Final = await _get_team_deployments(team_id, prisma_client, table=ModelRepository(prisma_client).writer_table)
-    return frozenset(name for name in map(_row_team_public_model_name, rows) if isinstance(name, str) and name)
+async def _put_team_model_name_on_team(
+    team_id: str, public_model_name: str, team_model_id: str | None, prisma_client: PrismaClient | None
+) -> None:
+    from litellm.proxy.proxy_server import prisma_client as proxy_prisma_client
+    from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
 
-
-def _row_team_public_model_name(row: _ProxyModelRow) -> object:
-    return (model_info_as_mapping(row.model_info) or {}).get("team_public_model_name")
+    client: Final = prisma_client or proxy_prisma_client
+    if client is None:
+        raise HTTPException(status_code=500, detail={"error": "No db connected"})
+    _ = await append_team_models(
+        data=TeamModelAddRequest(team_id=team_id, models=[public_model_name]),
+        prisma_client=client,
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=proxy_logging_obj,
+        added_by_team_model=AddedByTeamModel(team_model_ids=(team_model_id,) if team_model_id else ()),
+    )
 
 
 async def _remove_unbacked_team_models(
@@ -2994,14 +2993,7 @@ async def _update_existing_team_model_assignment(
         ]
 
         # Add new name first, then delete old name to prevent access loss on partial failure
-        await team_model_add(
-            data=TeamModelAddRequest(
-                team_id=team_id,
-                models=[public_model_name],
-            ),
-            http_request=Request(scope={"type": "http"}),
-            user_api_key_dict=user_api_key_dict,
-        )
+        await _put_team_model_name_on_team(team_id, public_model_name, db_model.model_info.id, prisma_client)
 
         if not other_deployments_with_old_name:
             await team_model_delete(
@@ -3015,14 +3007,7 @@ async def _update_existing_team_model_assignment(
     elif not old_public_name and public_model_name:
         # First-time assignment of public name on an existing team deployment:
         # ensure the team's models list is updated so team routing can resolve it.
-        await team_model_add(
-            data=TeamModelAddRequest(
-                team_id=team_id,
-                models=[public_model_name],
-            ),
-            http_request=Request(scope={"type": "http"}),
-            user_api_key_dict=user_api_key_dict,
-        )
+        await _put_team_model_name_on_team(team_id, public_model_name, db_model.model_info.id, prisma_client)
     # else: old_public_name == public_model_name (no rename needed)
     # No team_model_add/delete calls required; public name is already registered
 
