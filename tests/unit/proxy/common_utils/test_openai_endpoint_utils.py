@@ -233,6 +233,10 @@ def test_model_info_masks_an_apikey_header_and_keeps_plain_headers_readable():
         "passwd",
         "XAPIKEY",
         "x-authtoken",
+        "X-Signature",
+        "x-pass",
+        "X-Api-Key",
+        "Authorization",
     ],
 )
 def test_model_info_masks_a_header_whose_name_joins_credential_words(field: str, name: str):
@@ -249,7 +253,10 @@ def test_model_info_masks_a_header_whose_name_joins_credential_words(field: str,
     assert sanitized["litellm_params"][field]["X-Request-Source"] == "dashboard"
 
 
-@pytest.mark.parametrize("name", ["X-Request-Source", "X-Keyspace", "X-Accessibility-Mode"])
+@pytest.mark.parametrize(
+    "name",
+    ["X-Request-Source", "X-Keyspace", "X-Accessibility-Mode", "X-Author", "x-max-tokens", "x-bypass-cache"],
+)
 def test_model_info_keeps_a_header_name_without_a_credential_word_readable(name: str):
     sanitized: Final = remove_sensitive_info_from_deployment(
         {"model_name": "gpt", "litellm_params": {"model": "openai/gpt-5.6", "extra_headers": {name: "dashboard"}}}
@@ -374,6 +381,13 @@ def test_restoring_reaches_the_deepest_masked_value_and_writes_deeper_values_as_
     assert restored == {"routing": _nested(8, {"token": secret, "note": "edited"}), "deep": sent["deep"]}
 
 
+def test_a_shortened_list_nested_past_the_masking_depth_is_saved_as_sent():
+    stored: Final = {"routing": _nested(8, {"tools": [{"headers": {"Authorization": _probe()}}, {"note": "removed"}]})}
+    sent: Final = {"routing": _nested(8, {"tools": [{"headers": {"Authorization": "edited"}}]})}
+
+    assert litellm_params_with_stored_secrets(sent, stored, stored) == sent
+
+
 def test_a_classifier_config_cleared_to_null_is_saved_as_sent():
     stored: Final = {
         "complexity_router_config": {
@@ -391,3 +405,10 @@ def test_a_classifier_config_cleared_to_null_is_saved_as_sent():
     }
 
     assert litellm_params_with_stored_secrets(sent, stored, stored) == sent
+
+
+@pytest.mark.parametrize("model", ["*", "openai/*"])
+def test_a_wildcard_model_is_saved_as_sent_rather_than_taken_for_a_mask(model: str):
+    stored: Final = {"model": "openai/gpt-5.6"}
+
+    assert litellm_params_with_stored_secrets({"model": model}, stored, stored) == {"model": model}

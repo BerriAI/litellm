@@ -2,11 +2,13 @@
 Contains utils used by OpenAI compatible endpoints
 """
 
-from collections.abc import Mapping, Sequence
+import re
+from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from functools import partial, reduce
-from typing import Final
+from itertools import chain
+from typing import Final, TypeAlias
 
 from fastapi import Request
 
@@ -20,9 +22,22 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
 
 SENSITIVE_DATA_MASKER: Final = SensitiveDataMasker(extra_sensitive_patterns=frozenset({"apikey"}))
 _HEADER_MASKER: Final = SensitiveDataMasker(
-    extra_sensitive_patterns=frozenset({"apikey"}),
+    extra_sensitive_patterns=frozenset({"apikey", "signature", "pass"}),
     split_camel_case=True,
-    sensitive_substrings=frozenset({"apikey", "token", "secret", "passw", "auth", "credential", "cookie"}),
+    sensitive_suffixes=frozenset(
+        {
+            "apikey",
+            "token",
+            "secret",
+            "secretkey",
+            "accesskey",
+            "passwd",
+            "password",
+            "credential",
+            "credentials",
+            "cookie",
+        }
+    ),
 )
 MODEL_INFO_EXCLUDED_KEYS: Final = frozenset({"litellm_credential_name"})
 _REMOVED_LITELLM_PARAMS: Final = frozenset(
@@ -37,8 +52,10 @@ _REMOVED_LITELLM_PARAMS: Final = frozenset(
 )
 _RATE_LIMIT_CONFIG_KEYS: Final = frozenset({"default_api_key_tpm_limit", "default_api_key_rpm_limit"})
 _HEADER_PARAMS: Final = frozenset({"extra_headers", "headers"})
+_MASKED_CONTAINER_TYPES: Final = frozenset((dict, list))
 _CLASSIFIER_CONNECTION_CONFIGS: Final = frozenset({"opensource_classifier_config", "jev_classifier_config"})
 _NOTHING: Final = object()
+_MASK_SHAPE: Final = re.compile(r"\*{2,}|.{4}\*{3,}.{4}", re.DOTALL)
 
 
 def _masked_header_param(value: object, masked: object, excluded_keys: AbstractSet[str]) -> object:
@@ -57,7 +74,11 @@ def _fields_with_header_params_masked(
         name: (
             _masked_header_param(original[name], value, excluded_keys)
             if name in _HEADER_PARAMS
-            else _with_header_params_masked(original[name], value, excluded_keys, depth + 1)
+            else (
+                _with_header_params_masked(original[name], value, excluded_keys, depth + 1)
+                if type(value) in _MASKED_CONTAINER_TYPES
+                else value
+            )
         )
         for name, value in masked.items()
     }
@@ -124,6 +145,35 @@ def _field(tree: object, key: str, ignore_case: bool) -> object:
     return fields.get(_matching_key(key, fields, ignore_case), _NOTHING)
 
 
+def _item(items: Sequence[object], index: int) -> object:
+    return items[index] if index < len(items) else _NOTHING
+
+
+def _masked_leaf_echoes(sent: object, stored: object, shown: object, depth: int) -> tuple[bool, ...]:
+    if depth >= DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER:
+        return ()
+    stored_fields: Final = as_str_mapping(stored)
+    shown_fields: Final = as_str_mapping(shown)
+    if stored_fields is not None and shown_fields is not None:
+        return tuple(
+            chain.from_iterable(
+                _masked_leaf_echoes(_field(sent, key, False), stored_fields.get(key, _NOTHING), value, depth + 1)
+                for key, value in shown_fields.items()
+            )
+        )
+    stored_items: Final = as_object_list(stored)
+    shown_items: Final = as_object_list(shown)
+    if stored_items is not None and shown_items is not None:
+        sent_items: Final = as_object_list(sent) or ()
+        return tuple(
+            chain.from_iterable(
+                _masked_leaf_echoes(_item(sent_items, index), stored_item, shown_item, depth + 1)
+                for index, (stored_item, shown_item) in enumerate(zip(stored_items, shown_items))
+            )
+        )
+    return (sent == shown,) if shown != stored else ()
+
+
 @dataclass(frozen=True, slots=True)
 class _SavedValue:
     stored: object
@@ -163,43 +213,86 @@ class _SavedValue:
             for index, (stored_item, shown_item) in enumerate(zip(stored_items, shown_items))
         )
 
+    def masked_leaves_echoed_by(self, sent: object, depth: int) -> bool:
+        echoes: Final = _masked_leaf_echoes(sent, self.stored, self.shown, depth)
+        return bool(echoes) and all(echoes)
+
+
+@dataclass(frozen=True, slots=True)
+class _EchoOf:
+    saved: _SavedValue
+
+
+@dataclass(frozen=True, slots=True)
+class _EditOf:
+    saved: _SavedValue
+
+
+_Counterpart: TypeAlias = _EchoOf | _EditOf | None
+
 
 @dataclass(frozen=True, slots=True)
 class _ItemMatches:
-    indexes: tuple[int | None, ...] = ()
+    counterparts: tuple[_Counterpart, ...] = ()
     used: frozenset[int] = frozenset()
 
 
-def _with_whole_item_match(saved_items: Sequence[_SavedValue], matches: _ItemMatches, item: object) -> _ItemMatches:
-    index: Final = next(
-        (
-            position
-            for position, saved in enumerate(saved_items)
-            if position not in matches.used and item == saved.shown
-        ),
-        None,
+def _first_unused(
+    saved_items: Sequence[_SavedValue], used: frozenset[int], matches: Callable[[_SavedValue], bool]
+) -> int | None:
+    return next(
+        (position for position, saved in enumerate(saved_items) if position not in used and matches(saved)), None
+    )
+
+
+def _with_echo_match(saved_items: Sequence[_SavedValue], matches: _ItemMatches, item: object) -> _ItemMatches:
+    index: Final = _first_unused(saved_items, matches.used, lambda saved: item == saved.shown)
+    if index is None:
+        return _ItemMatches((*matches.counterparts, None), matches.used)
+    return _ItemMatches((*matches.counterparts, _EchoOf(saved_items[index])), matches.used | frozenset((index,)))
+
+
+def _with_edit_match(
+    saved_items: Sequence[_SavedValue], depth: int, matches: _ItemMatches, sent: tuple[object, _Counterpart]
+) -> _ItemMatches:
+    item, echo = sent
+    index: Final = (
+        None
+        if echo is not None
+        else _first_unused(saved_items, matches.used, lambda saved: saved.masked_leaves_echoed_by(item, depth))
     )
     if index is None:
-        return _ItemMatches((*matches.indexes, None), matches.used)
-    return _ItemMatches((*matches.indexes, index), matches.used | frozenset((index,)))
+        return _ItemMatches((*matches.counterparts, echo), matches.used)
+    return _ItemMatches((*matches.counterparts, _EditOf(saved_items[index])), matches.used | frozenset((index,)))
 
 
-def _restored_item(
-    item: object, match: int | None, position: int, saved_items: Sequence[_SavedValue], positional: bool, depth: int
-) -> object:
-    if match is not None:
-        return saved_items[match].stored
-    if not positional:
-        return item
-    return _stored_where_masked_view_sent(item, saved_items[position], depth)
+def _counterparts(
+    sent_items: Sequence[object], saved_items: Sequence[_SavedValue], depth: int
+) -> tuple[_Counterpart, ...]:
+    echoes: Final = reduce(partial(_with_echo_match, saved_items), sent_items, _ItemMatches())
+    if len(sent_items) == len(saved_items):
+        return tuple(echo or _EditOf(saved) for echo, saved in zip(echoes.counterparts, saved_items))
+    return reduce(
+        partial(_with_edit_match, saved_items, depth),
+        zip(sent_items, echoes.counterparts),
+        _ItemMatches(used=echoes.used),
+    ).counterparts
+
+
+def _restored_item(item: object, counterpart: _Counterpart, depth: int) -> object:
+    match counterpart:
+        case _EchoOf(saved=saved):
+            return saved.stored
+        case _EditOf(saved=saved):
+            return _stored_where_masked_view_sent(item, saved, depth)
+        case None:
+            return item
 
 
 def _restored_items(sent_items: Sequence[object], saved_items: Sequence[_SavedValue], depth: int) -> Sequence[object]:
-    matches: Final = reduce(partial(_with_whole_item_match, saved_items), sent_items, _ItemMatches()).indexes
-    positional: Final = len(sent_items) == len(saved_items)
     return [
-        _restored_item(item, match, position, saved_items, positional, depth)
-        for position, (item, match) in enumerate(zip(sent_items, matches))
+        _restored_item(item, counterpart, depth)
+        for item, counterpart in zip(sent_items, _counterparts(sent_items, saved_items, depth))
     ]
 
 
@@ -242,16 +335,57 @@ def _restored_param(name: str, sent: object, saved: _SavedValue) -> object:
     return _stored_where_masked_view_sent(_without_echoed_classifier_connection(router_config, saved), saved)
 
 
+@dataclass(frozen=True, slots=True)
+class MaskedValuesSent:
+    paths: tuple[str, ...]
+
+
+def _looks_masked(value: object) -> bool:
+    return isinstance(value, str) and _MASK_SHAPE.fullmatch(value) is not None
+
+
+def _masked_value_paths(sent: object, stored: object, path: str, depth: int, header_names: bool) -> tuple[str, ...]:
+    if depth >= DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER:
+        return ()
+    sent_fields: Final = as_str_mapping(sent)
+    if sent_fields is not None:
+        return tuple(
+            chain.from_iterable(
+                _masked_value_paths(
+                    value, _field(stored, key, header_names), f"{path}.{key}", depth + 1, key in _HEADER_PARAMS
+                )
+                for key, value in sent_fields.items()
+            )
+        )
+    sent_items: Final = as_object_list(sent)
+    if sent_items is not None:
+        stored_items: Final = as_object_list(stored) or ()
+        return tuple(
+            chain.from_iterable(
+                _masked_value_paths(item, _item(stored_items, index), f"{path}[{index}]", depth + 1, False)
+                for index, item in enumerate(sent_items)
+            )
+        )
+    return (path,) if _looks_masked(sent) and sent != stored else ()
+
+
 def litellm_params_with_stored_secrets(
     sent: Mapping[str, object], stored: Mapping[str, object], served: Mapping[str, object]
-) -> Mapping[str, object]:
+) -> Mapping[str, object] | MaskedValuesSent:
     saved: Final = _SavedValue(
         stored,
         masked_litellm_params(stored, MODEL_INFO_EXCLUDED_KEYS),
         served,
         masked_litellm_params(served, MODEL_INFO_EXCLUDED_KEYS),
     )
-    return {name: _restored_param(name, value, saved.field(name, False)) for name, value in sent.items()}
+    restored: Final = {name: _restored_param(name, value, saved.field(name, False)) for name, value in sent.items()}
+    masked_paths: Final = tuple(
+        chain.from_iterable(
+            _masked_value_paths(value, stored.get(name, _NOTHING), f"litellm_params.{name}", 0, name in _HEADER_PARAMS)
+            for name, value in restored.items()
+        )
+    )
+    return MaskedValuesSent(masked_paths) if masked_paths else restored
 
 
 async def get_custom_llm_provider_from_request_body(request: Request) -> str | None:

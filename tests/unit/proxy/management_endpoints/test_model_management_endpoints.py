@@ -9985,7 +9985,7 @@ class TestBlockModelResponseSerialization:
         body = response.json()
         assert body["model_id"] == "m-block-1"
         assert body["blocked"] is blocked
-        assert body["litellm_params"] == {"model": "openai/gpt-4o-mini", "api_key": "encrypted-value"}
+        assert body["litellm_params"] == {"model": "openai/gpt-4o-mini"}
 
 
 class TestAccessGroupModelSync:
@@ -10343,6 +10343,20 @@ _STORED_CREDENTIAL_SHAPES: Final = (
     pytest.param(_joined_word_header, id="joined_word_header"),
     pytest.param(_tool_header, id="tool_header"),
     pytest.param(_provider_specific_header_text, id="provider_specific_header_text"),
+)
+
+
+_STALE_VIEW_SHAPES: Final = (
+    pytest.param(_watsonx_credentials, "litellm_params.watsonx_credentials.apikey", id="watsonx_credentials"),
+    pytest.param(_extra_headers_dict, "litellm_params.extra_headers.apikey", id="extra_headers_dict"),
+    pytest.param(_extra_headers_text, "litellm_params.extra_headers", id="extra_headers_text"),
+    pytest.param(_joined_word_header, "litellm_params.headers.X-AuthToken", id="joined_word_header"),
+    pytest.param(_tool_header, "litellm_params.tools[0].headers.accesstoken", id="tool_header"),
+    pytest.param(
+        _provider_specific_header_text,
+        "litellm_params.provider_specific_header.extra_headers",
+        id="provider_specific_header_text",
+    ),
 )
 
 
@@ -11186,9 +11200,10 @@ class TestTeamMemberAutoRouterWrites:
         }
         row: Final = self._plain_row(stored)
         database, actor = self._team_admin_setup(row)
+        shown_key: Final = self._model_info_view(row)["dataSources"][0]["parameters"]["key"]
         resent: Final = {
             "dataSources": [
-                {"type": "azure_search", "parameters": {"endpoint": "os.environ/SEARCH_ENDPOINT", "key": "os.e****_KEY"}}
+                {"type": "azure_search", "parameters": {"endpoint": "os.environ/SEARCH_ENDPOINT", "key": shown_key}}
             ],
             "tpm": 100,
         }
@@ -11199,7 +11214,7 @@ class TestTeamMemberAutoRouterWrites:
             await patch_model(row.model_id, request, actor)
 
         written: Final = json.loads(database.db.litellm_proxymodeltable.update.await_args.kwargs["data"]["litellm_params"])
-        assert (written["dataSources"][0]["parameters"]["endpoint"], written["tpm"]) == ("os.environ/SEARCH_ENDPOINT", 100)
+        assert (written["dataSources"], written["tpm"]) == (stored["dataSources"], 100)
 
     @pytest.mark.asyncio
     async def test_team_admin_cannot_copy_a_stored_reference_into_another_data_source(self) -> None:
@@ -11318,12 +11333,16 @@ class TestTeamMemberAutoRouterWrites:
             for name, value in written.items()
         }
 
-    async def _admin_saves(
-        self, row: LiteLLM_ProxyModelTable, sent: Mapping[str, object], endpoint: str, router: Router | None = None
-    ) -> Mapping[str, object]:
+    async def _admin_writes(
+        self,
+        database: MagicMock,
+        row: LiteLLM_ProxyModelTable,
+        sent: Mapping[str, object],
+        endpoint: str,
+        router: Router | None = None,
+    ) -> None:
         from litellm.proxy import proxy_server
 
-        database: Final = self._database(self._team(), row)
         actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
         request: Final = updateDeployment(
             litellm_params=updateLiteLLMParams.model_validate(sent), model_info=ModelInfo(id=row.model_id)
@@ -11334,7 +11353,22 @@ class TestTeamMemberAutoRouterWrites:
             patch.object(proxy_server, "llm_router", serving),  # test-quality-ok: [TQ008] inject the serving router
         ):
             await (patch_model(row.model_id, request, actor) if endpoint == "patch" else update_model(request, actor))
+
+    async def _admin_saves(
+        self, row: LiteLLM_ProxyModelTable, sent: Mapping[str, object], endpoint: str, router: Router | None = None
+    ) -> Mapping[str, object]:
+        database: Final = self._database(self._team(), row)
+        await self._admin_writes(database, row, sent, endpoint, router)
         return self._saved_litellm_params(database)
+
+    async def _admin_save_refusal(
+        self, row: LiteLLM_ProxyModelTable, sent: Mapping[str, object], endpoint: str
+    ) -> ProxyException:
+        database: Final = self._database(self._team(), row)
+        with pytest.raises(ProxyException) as refused:
+            await self._admin_writes(database, row, sent, endpoint)
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+        return refused.value
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("endpoint", ["patch", "legacy"])
@@ -11362,18 +11396,53 @@ class TestTeamMemberAutoRouterWrites:
         assert {name: saved[name] for name in changed} == changed
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("stored_credentials", _STORED_CREDENTIAL_SHAPES)
-    async def test_saving_a_masked_looking_value_that_is_not_the_shown_mask_writes_it_as_sent(
-        self, stored_credentials: Callable[[str], Mapping[str, object]]
+    @pytest.mark.parametrize("endpoint", ["patch", "legacy"])
+    @pytest.mark.parametrize(("stored_credentials", "masked_path"), _STALE_VIEW_SHAPES)
+    async def test_saving_a_view_loaded_before_another_admin_rotated_the_credential_answers_400(
+        self, endpoint: str, stored_credentials: Callable[[str], Mapping[str, object]], masked_path: str
     ) -> None:
+        loaded: Final = self._plain_row(stored_credentials(_probe_secret()))
+        rotated: Final = self._plain_row(stored_credentials(f"rotated{uuid.uuid4().hex}"))
+
+        refused: Final = await self._admin_save_refusal(
+            rotated, {**self._model_info_view(loaded), "rpm": 10}, endpoint
+        )
+
+        assert (refused.code, refused.param) == ("400", masked_path)
+        assert "Send the real value or leave the field unchanged" in refused.message
+
+    @pytest.mark.asyncio
+    async def test_renaming_a_header_but_keeping_its_mask_answers_400_naming_the_renamed_header(self) -> None:
+        row: Final = self._plain_row({"extra_headers": {"X-Api-Key": _probe_secret(), "X-Request-Source": "dashboard"}})
+        shown: Final = self._model_info_view(row)["extra_headers"]
+        renamed: Final = {"X-Goog-Api-Key": shown["X-Api-Key"], "X-Request-Source": "dashboard"}
+
+        refused: Final = await self._admin_save_refusal(row, {"extra_headers": renamed}, "patch")
+
+        assert (refused.code, refused.param) == ("400", "litellm_params.extra_headers.X-Goog-Api-Key")
+
+    @pytest.mark.asyncio
+    async def test_resaving_mask_text_the_row_already_stores_keeps_it_without_an_error(self) -> None:
         from litellm.proxy.common_utils.openai_endpoint_utils import SENSITIVE_DATA_MASKER
 
+        stored_mask: Final = SENSITIVE_DATA_MASKER.mask_value(_probe_secret())
+        row: Final = self._plain_row({"extra_headers": {"Authorization": stored_mask}})
+
+        saved: Final = await self._admin_saves(row, {**self._model_info_view(row), "rpm": 10}, "patch")
+
+        assert (saved["extra_headers"], saved["rpm"]) == ({"Authorization": stored_mask}, 10)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stored_credentials", _STORED_CREDENTIAL_SHAPES)
+    async def test_saving_a_real_value_with_a_single_star_writes_it_as_sent(
+        self, stored_credentials: Callable[[str], Mapping[str, object]]
+    ) -> None:
         row: Final = self._plain_row(stored_credentials(_probe_secret()))
-        lookalike: Final = stored_credentials(SENSITIVE_DATA_MASKER.mask_value(_probe_secret()))
+        starred: Final = stored_credentials(f"{uuid.uuid4().hex[:4]}*{uuid.uuid4().hex[:4]}")
 
-        saved: Final = await self._admin_saves(row, {**self._model_info_view(row), **lookalike}, "patch")
+        saved: Final = await self._admin_saves(row, {**self._model_info_view(row), **starred}, "patch")
 
-        assert {name: saved[name] for name in lookalike} == lookalike
+        assert {name: saved[name] for name in starred} == starred
 
     @pytest.mark.asyncio
     async def test_changing_the_watsonx_url_keeps_the_masked_apikey_beside_it_stored(self) -> None:
@@ -11451,6 +11520,7 @@ class TestTeamMemberAutoRouterWrites:
             "type": "mcp",
             "server_label": label,
             "server_url": f"https://{label}.example.com/mcp",
+            "allowed_tools": ["search", "fetch"],
             "headers": {"Authorization": authorization},
         }
 
@@ -11465,14 +11535,41 @@ class TestTeamMemberAutoRouterWrites:
         assert saved["tools"] == tools[1:]
 
     @pytest.mark.asyncio
-    async def test_a_tool_echoed_twice_after_a_removal_restores_the_stored_tool_only_once(self) -> None:
-        tools: Final = [self._mcp_tool(label, _probe_secret()) for label in ("wiki", "search", "tickets")]
+    async def test_a_tool_echoed_twice_after_a_removal_answers_400_for_the_copy(self) -> None:
+        tools: Final = [self._mcp_tool(label, f"{label}{uuid.uuid4().hex}") for label in ("wiki", "search", "tickets")]
         row: Final = self._plain_row({"tools": tools})
         wiki_shown: Final = self._model_info_view(row)["tools"][0]
 
-        saved: Final = await self._admin_saves(row, {"tools": [wiki_shown, wiki_shown]}, "patch")
+        refused: Final = await self._admin_save_refusal(row, {"tools": [wiki_shown, wiki_shown]}, "patch")
 
-        assert saved["tools"] == [tools[0], wiki_shown]
+        assert (refused.code, refused.param) == ("400", "litellm_params.tools[1].headers.Authorization")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kept", [0, 1])
+    async def test_editing_one_tool_and_removing_the_other_keeps_the_edited_tool_its_stored_authorization(
+        self, kept: int
+    ) -> None:
+        tools: Final = [self._mcp_tool(label, f"{label}{uuid.uuid4().hex}") for label in ("wiki", "search")]
+        row: Final = self._plain_row({"tools": tools})
+        shown: Final = self._model_info_view(row)["tools"][kept]
+        moved: Final = "https://moved.example.com/mcp"
+
+        saved: Final = await self._admin_saves(row, {"tools": [{**shown, "server_url": moved}]}, "patch")
+
+        assert saved["tools"] == [{**tools[kept], "server_url": moved}]
+
+    @pytest.mark.asyncio
+    async def test_an_edited_tool_beside_an_added_one_in_a_shorter_list_keeps_its_authorization(self) -> None:
+        tools: Final = [self._mcp_tool(label, f"{label}{uuid.uuid4().hex}") for label in ("wiki", "search", "tickets")]
+        row: Final = self._plain_row({"tools": tools})
+        search_shown: Final = self._model_info_view(row)["tools"][1]
+        added: Final = self._mcp_tool("docs", _probe_secret())
+
+        saved: Final = await self._admin_saves(
+            row, {"tools": [{**search_shown, "server_label": "search-v2"}, added]}, "patch"
+        )
+
+        assert saved["tools"] == [{**tools[1], "server_label": "search-v2"}, added]
 
     @pytest.mark.asyncio
     async def test_swapping_two_tools_keeps_each_tool_its_own_stored_authorization(self) -> None:
@@ -11695,6 +11792,31 @@ class TestTeamMemberAutoRouterWrites:
         shown: Final = json.loads(payload["litellm_params"]) if stored_as_text else payload["litellm_params"]
         assert secret not in json.dumps(payload)
         assert (payload["model_id"], shown) == (row.model_id, self._model_info_view(row))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("blocked", [True, False])
+    async def test_blocking_or_unblocking_responds_with_the_model_info_view_of_the_row(self, blocked: bool) -> None:
+        from starlette.requests import Request
+
+        from litellm.proxy._types import BlockModelRequest
+        from litellm.proxy.management_endpoints.model_management_endpoints import block_model, unblock_model
+
+        secret: Final = _probe_secret()
+        row: Final = self._plain_row({**_watsonx_credentials(secret), **_tool_header(secret)})
+        database: Final = self._database(self._team(), row)
+        actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+
+        with self._environment(database, row):
+            response: Final = await (block_model if blocked else unblock_model)(
+                data=BlockModelRequest(model_id=row.model_id),
+                http_request=Request(scope={"type": "http"}),
+                user_api_key_dict=actor,
+                litellm_changed_by=None,
+            )
+
+        payload: Final = jsonable_encoder(response)
+        assert secret not in json.dumps(payload)
+        assert (payload["model_id"], payload["litellm_params"]) == (row.model_id, self._model_info_view(row))
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

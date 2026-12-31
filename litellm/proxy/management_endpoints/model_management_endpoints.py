@@ -109,6 +109,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
 from litellm.proxy.common_utils.model_listing_utils import CallerAliases
 from litellm.proxy.common_utils.openai_endpoint_utils import (
     MODEL_INFO_EXCLUDED_KEYS,
+    MaskedValuesSent,
     litellm_params_with_stored_secrets,
     masked_litellm_params,
 )
@@ -386,6 +387,26 @@ def _model_update_response(
     if member_write is not None:
         return _model_write_response(row, member_write)
     return _row_with_litellm_params_view(row, _model_info_view_of_stored)
+
+
+def _model_table_view(row: _ProxyModelRow) -> LiteLLM_ProxyModelTable:
+    return LiteLLM_ProxyModelTable.model_validate(_row_with_litellm_params_view(row, _model_info_view_of_stored))
+
+
+def _restored_litellm_params_or_raise(restored: Mapping[str, object] | MaskedValuesSent) -> Mapping[str, object]:
+    match restored:
+        case MaskedValuesSent(paths=paths):
+            raise ProxyException(
+                message=(
+                    f"The masked value shown by model info was sent for {', '.join(paths)}, which would replace "
+                    "the stored value. Send the real value or leave the field unchanged."
+                ),
+                type=ProxyErrorTypes.validation_error.value,
+                code=status.HTTP_400_BAD_REQUEST,
+                param=paths[0],
+            )
+        case _:
+            return restored
 
 
 class _ProxyModelTable(Protocol):
@@ -1726,10 +1747,12 @@ def update_db_model(
     if updated_patch.litellm_params:
         # Encrypt any sensitive values
         encrypted_params: Final = _encrypted_litellm_params(
-            litellm_params_with_stored_secrets(
-                updated_patch.litellm_params.model_dump(exclude_none=True, exclude_unset=True),
-                _decrypted_litellm_params(db_model.litellm_params),
-                _served_litellm_params(db_model, llm_router),
+            _restored_litellm_params_or_raise(
+                litellm_params_with_stored_secrets(
+                    updated_patch.litellm_params.model_dump(exclude_none=True, exclude_unset=True),
+                    _decrypted_litellm_params(db_model.litellm_params),
+                    _served_litellm_params(db_model, llm_router),
+                )
             ),
             db_model.litellm_params,
         )
@@ -2442,7 +2465,7 @@ async def _set_model_blocked_status(
             live_after=reload_outcome.live_after,
         )
 
-        return updated_model  # pyright: ignore[reportReturnType]  # prisma row, coerced by this route's response_model
+        return None if updated_model is None else _model_table_view(updated_model)
 
     except Exception as e:
         verbose_proxy_logger.exception("Error in model %s: %s", action, e)

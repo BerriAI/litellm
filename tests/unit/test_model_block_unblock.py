@@ -5,6 +5,7 @@ import pytest
 import litellm
 from litellm.proxy._types import (
     BlockModelRequest,
+    LiteLLM_ProxyModelTable,
     LitellmUserRoles,
     ProxyException,
     ReconcileOutcome,
@@ -24,9 +25,12 @@ def _setup_model_block_mocks(monkeypatch, *, updated_blocked: bool):
         "model_info": {"id": model_id},
     }
 
-    updated_row = MagicMock()
-    updated_row.model_id = model_id
-    updated_row.blocked = updated_blocked
+    updated_row = LiteLLM_ProxyModelTable(
+        model_id=model_id,
+        model_name="gpt-4o",
+        litellm_params={"model": "openai/gpt-4o"},
+        blocked=updated_blocked,
+    )
 
     model_table = MagicMock()
     model_table.find_unique = AsyncMock(return_value=existing_row)

@@ -49,7 +49,7 @@ class SensitiveDataMasker:
         mask_short_values: bool = True,
         extra_sensitive_patterns: AbstractSet[str] | None = None,
         split_camel_case: bool = False,
-        sensitive_substrings: AbstractSet[str] = frozenset(),
+        sensitive_suffixes: AbstractSet[str] = frozenset(),
     ):
         self.sensitive_patterns = (sensitive_patterns or _DEFAULT_SENSITIVE_PATTERNS) | (
             extra_sensitive_patterns or frozenset()
@@ -66,7 +66,7 @@ class SensitiveDataMasker:
         self.mask_char = mask_char
         self.mask_short_values = mask_short_values
         self.split_camel_case = split_camel_case
-        self.sensitive_substrings = sensitive_substrings
+        self.sensitive_suffixes = tuple(sorted(sensitive_suffixes))
 
     def mask_value(self, value: str) -> str:
         value_str: Final = str(value)
@@ -104,8 +104,8 @@ class SensitiveDataMasker:
         if any(override in key_segments for override in self.non_sensitive_overrides):
             return False
 
-        result: Final = any(pattern in key_segments for pattern in self.sensitive_patterns) or any(
-            word in key_lower.replace("_", "") for word in self.sensitive_substrings
+        result: Final = any(pattern in key_segments for pattern in self.sensitive_patterns) or (
+            bool(self.sensitive_suffixes) and any(segment.endswith(self.sensitive_suffixes) for segment in key_segments)
         )
         return result
 
