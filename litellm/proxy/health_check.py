@@ -100,12 +100,11 @@ _MAX_TOKEN_SUPPORT_MODES: Final[frozenset[str]] = frozenset({"chat", "completion
 
 def _resolved_model_and_provider(model: str, provider_param: object) -> tuple[str, str] | None:
     try:
-        resolved_model, custom_llm_provider, _, _ = litellm.get_llm_provider(
-            model=model, custom_llm_provider=provider_param if isinstance(provider_param, str) else None
+        return resolve_model_and_provider_for_metadata(
+            model, custom_llm_provider=provider_param if isinstance(provider_param, str) else None
         )
     except Exception:
         return None
-    return resolved_model, custom_llm_provider
 
 
 def _native_health_check_mode(model: str, health_check_model: str | None, provider_param: object) -> str | None:
@@ -384,14 +383,12 @@ def _resolved_probe_model(probe_params: Mapping[str, object]) -> tuple[str, str,
     """The requested model, the model and the provider `litellm.ahealth_check` resolves these probe params to."""
     provider: Final = probe_params.get("custom_llm_provider")
     api_base: Final = probe_params.get("api_base")
-    api_key: Final = probe_params.get("api_key")
     try:
         model: Final = _STR.validate_python(probe_params.get("model"))
-        resolved_model, custom_llm_provider, _, _ = litellm.get_llm_provider(
-            model=model,
+        resolved_model, custom_llm_provider = resolve_model_and_provider_for_metadata(
+            model,
             custom_llm_provider=provider if isinstance(provider, str) else None,
             api_base=api_base if isinstance(api_base, str) else None,
-            api_key=api_key if isinstance(api_key, str) else None,
         )
     except (ValidationError, litellm.BadRequestError):
         return None

@@ -3,6 +3,7 @@ import copy
 import io
 import json
 import logging
+import pathlib
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1383,6 +1384,26 @@ def test_the_skip_follows_a_cost_map_row_that_changes_after_a_check(monkeypatch:
         }
     )
     assert hc_module.bills_media_on_probe(deployment) is True
+
+
+def test_deciding_the_skip_for_a_disabled_chatgpt_deployment_never_refreshes_its_token(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    (tmp_path / "auth.json").write_text(
+        json.dumps({"access_token": "expired-access", "refresh_token": "refresh-123", "expires_at": 0})
+    )
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.delenv("CHATGPT_AUTH_FILE", raising=False)
+    deployment: Final = {
+        "litellm_params": {"model": "chatgpt/gpt-5.4"},
+        "model_info": {"id": f"chatgpt-{tmp_path.name}", "disable_background_health_check": True},
+    }
+
+    with respx.mock(assert_all_mocked=False, assert_all_called=False) as transport:
+        sign_in: Final = transport.route(host="auth.openai.com").respond(400)
+        assert hc_module.billed_media_model_ids((deployment,)) == ()
+
+    assert sign_in.call_count == 0
 
 
 @pytest.mark.parametrize(
