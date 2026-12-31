@@ -12,8 +12,8 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Optional, TypeAlias, Type
 from openai.types.chat import ChatCompletionToolParam
 from openai.types.responses.function_tool_param import FunctionToolParam
 from pydantic import BaseModel, TypeAdapter, ValidationError
+from typing_extensions import NotRequired, ReadOnly, Unpack
 from typing_extensions import TypedDict as ExtraItemsTypedDict
-from typing_extensions import Unpack
 
 from litellm._internal_context import nested_tool_call_failure
 from litellm._logging import verbose_logger
@@ -90,6 +90,7 @@ class MCPToolResult(TypedDict):
     tool_call_id: str | None
     result: str
     name: str | None
+    is_error: NotRequired[ReadOnly[bool]]
 
 
 class _AresponsesOptions(ExtraItemsTypedDict, total=False, extra_items=object):
@@ -1058,6 +1059,7 @@ class LiteLLM_Proxy_MCP_Handler:
     ) -> list[MCPToolResult]:
         """Execute tool calls and return results."""
         from fastapi import HTTPException
+        from mcp.types import CallToolResult
 
         from litellm._uuid import uuid
         from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
@@ -1306,11 +1308,9 @@ class LiteLLM_Proxy_MCP_Handler:
                 # Format result for inclusion in response
                 result_text = LiteLLM_Proxy_MCP_Handler._parse_mcp_result(result)
                 tool_results.append(
-                    {
-                        "tool_call_id": tool_call_id,
-                        "result": result_text,
-                        "name": tool_name,
-                    }
+                    {"tool_call_id": tool_call_id, "result": result_text, "name": tool_name, "is_error": True}
+                    if isinstance(result, CallToolResult) and result.is_error
+                    else {"tool_call_id": tool_call_id, "result": result_text, "name": tool_name}
                 )
 
             except BlockedPiiEntityError as e:
@@ -1329,6 +1329,7 @@ class LiteLLM_Proxy_MCP_Handler:
                         "tool_call_id": tool_call_id,
                         "result": error_message,
                         "name": tool_name,
+                        "is_error": True,
                     }
                 )
             except GuardrailRaisedException as e:
@@ -1349,6 +1350,7 @@ class LiteLLM_Proxy_MCP_Handler:
                         "tool_call_id": tool_call_id,
                         "result": error_message,
                         "name": tool_name,
+                        "is_error": True,
                     }
                 )
             except HTTPException as e:
@@ -1367,6 +1369,7 @@ class LiteLLM_Proxy_MCP_Handler:
                         "tool_call_id": tool_call_id,
                         "result": error_message,
                         "name": tool_name,
+                        "is_error": True,
                     }
                 )
             except Exception as e:
@@ -1382,6 +1385,7 @@ class LiteLLM_Proxy_MCP_Handler:
                         "tool_call_id": tool_call_id,
                         "result": f"Error executing tool: {e}",
                         "name": tool_name,
+                        "is_error": True,
                     }
                 )
 
