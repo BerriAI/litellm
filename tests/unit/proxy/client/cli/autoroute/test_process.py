@@ -7,7 +7,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Final, Optional
 from unittest.mock import patch
@@ -656,17 +656,30 @@ def test_a_recorded_pid_counts_as_running_only_when_it_runs_the_proxy_on_the_rec
     assert is_running(4242, 4321) is expected
 
 
+def _holds_within_30_seconds(condition: Callable[[], bool]) -> bool:
+    deadline: Final = time.monotonic() + 30
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return condition()
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
 def test_the_command_line_names_a_live_process_and_nothing_for_a_zombie_or_a_gone_pid():
-    child = subprocess.Popen([sys.executable, "-I", "-c", "pass"])
+    child = subprocess.Popen(
+        [sys.executable, "-I", "-c", "import time; time.sleep(120)", "autoroute-command-line-marker"],
+    )
     try:
-        assert "pytest" in (process_module._command_line(os.getpid()) or "")
-        deadline = time.monotonic() + 30
-        while Path(f"/proc/{child.pid}/stat").read_text().split(") ", 1)[1][0] != "Z" and time.monotonic() < deadline:
-            time.sleep(0.05)
+        assert _holds_within_30_seconds(
+            lambda: "autoroute-command-line-marker" in (process_module._command_line(child.pid) or "")
+        )
+        child.kill()
+        assert _holds_within_30_seconds(
+            lambda: Path(f"/proc/{child.pid}/stat").read_text().split(") ", 1)[1][0] == "Z"
+        )
 
         assert process_module._command_line(child.pid) is None
     finally:
+        child.kill()
         child.wait()
     assert process_module._command_line(child.pid) is None
 
