@@ -306,6 +306,20 @@ def _count_input_token_bounds(
     return MappingProxyType({model: tokens + unread_tokens for model, tokens in bounds.items()})
 
 
+async def count_prompts_as_text(request_body: Mapping[str, object], models: Sequence[str]) -> Mapping[str, int]:
+    """Each model's count of the request's prompt fields as plain text, a PDF as its base64 text the way a Responses
+    count read every PDF before it read their pages, with no PDF opened."""
+    count: Final = partial(_count_prompts_as_text, request_body=request_body, models=models)
+    if _counts_on_event_loop(request_body):
+        return count()
+    return await asyncio.to_thread(count)
+
+
+def _count_prompts_as_text(request_body: Mapping[str, object], models: Sequence[str]) -> Mapping[str, int]:
+    prompt: Final = tuple(request_body[field] for field in chain.from_iterable(_PROMPT_FIELDS) if field in request_body)
+    return MappingProxyType({model: _count_text_tokens(model=model, text=prompt) for model in models})
+
+
 async def count_unread_input_tokens(
     request_body: Mapping[str, object], models: Sequence[str], served_models: Sequence[str] = ()
 ) -> Mapping[str, int | None]:

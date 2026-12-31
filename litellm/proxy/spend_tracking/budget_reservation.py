@@ -36,7 +36,7 @@ from litellm.litellm_core_utils.duration_parser import (
 )
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
 from litellm.litellm_core_utils.litellm_logging import resolve_vertex_location_for_cost
-from litellm.litellm_core_utils.token_counter import shared_pdf_reads
+from litellm.litellm_core_utils.token_counter import max_input_tokens, shared_pdf_reads
 from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
@@ -67,6 +67,7 @@ from litellm.proxy.spend_tracking.input_tokens import (
     count_input_token_bounds,
     count_input_tokens,
     count_input_tokens_for_model,
+    count_prompts_as_text,
     count_unread_input_tokens,
     deployment_count_names,
     gemini_body_has_inline_audio,
@@ -436,12 +437,10 @@ async def _estimate_hold(
             named_input_tokens=held,
             model_shapes=model_shapes,
         )
-        bounds_uncounted: Final = reservation_cost is None and (
-            fail_closed_budget_enforcement
-            or await _uncounted_past_pdf_work_limit(
-                request_body=request_body, llm_router=llm_router, team_id=team_id, input_token_counts=input_token_counts
-            )
+        past_pdf_work_limit: Final = await _uncounted_past_pdf_work_limit(
+            request_body=request_body, llm_router=llm_router, team_id=team_id, input_token_counts=input_token_counts
         )
+        bounds_uncounted: Final = reservation_cost is None and (fail_closed_budget_enforcement or past_pdf_work_limit)
         return _HoldEstimate(
             input_token_counts=input_token_counts,
             reservation_cost=(
@@ -465,7 +464,16 @@ async def _estimate_hold(
                 request_body=request_body,
                 route=route,
                 llm_router=llm_router,
-                input_token_counts=input_token_counts,
+                input_token_counts=(
+                    await _past_pdf_work_limit_floor_counts(
+                        request_body=request_body,
+                        llm_router=llm_router,
+                        team_id=team_id,
+                        input_token_counts=input_token_counts,
+                    )
+                    if past_pdf_work_limit
+                    else input_token_counts
+                ),
                 path_params=path_params,
                 named_input_tokens=counted,
                 model_shapes=model_shapes,
@@ -2029,6 +2037,43 @@ async def _uncounted_past_pdf_work_limit(
         ),
         served_models=_served_models(request_body, uncounted, llm_router, team_id),
     )
+
+
+async def _past_pdf_work_limit_floor_counts(
+    request_body: Mapping[str, object],
+    llm_router: Router | None,
+    team_id: str | None,
+    input_token_counts: Mapping[str, int | None],
+) -> Mapping[str, int | None]:
+    """The input a cancelled call settles at for each model the PDF work limit left uncounted: its prompt counted as
+    text, as a Responses count read a PDF before the limit, within each deployment's input window, since a provider
+    refuses a longer prompt before it bills it."""
+    names: Final = MappingProxyType(
+        {
+            model: models_counted_for(model, llm_router, team_id)
+            for model, tokens in input_token_counts.items()
+            if tokens is None
+        }
+    )
+    as_text: Final = await count_prompts_as_text(
+        request_body, tuple(dict.fromkeys(chain.from_iterable(names.values())))
+    )
+    return MappingProxyType(
+        {
+            model: tokens if tokens is not None else _largest_within_window(as_text, names[model])
+            for model, tokens in input_token_counts.items()
+        }
+    )
+
+
+def _largest_within_window(as_text: Mapping[str, int], names: Sequence[str]) -> int | None:
+    return max(
+        (_within_window(as_text[name], max_input_tokens(name)) for name in names if name in as_text), default=None
+    )
+
+
+def _within_window(tokens: int, window: int | None) -> int:
+    return tokens if window is None else min(tokens, window)
 
 
 def _bound_or_largest_input_window(bound: int | None) -> int | None:

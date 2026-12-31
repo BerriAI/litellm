@@ -3071,6 +3071,45 @@ async def test_a_group_whose_deployments_count_a_pdf_differently_holds_the_deare
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fail_closed", [True, False])
+async def test_a_cancelled_call_past_the_pdf_work_limit_settles_like_its_pdf_sent_as_text(
+    spend_counter_store: SpendCounterStore, fail_closed: bool
+) -> None:
+    from tests.unit.proxy.spend_tracking.test_input_tokens import _FIRST_OBJECT_AFTER_ONE_PAGE, _font_mapping_a_to
+
+    router: Final = _single_deployment_router("on-gemini", "gemini/gemini-3.8-flash")
+    padding_bytes: Final = random.Random(0).randbytes(300_000)
+    padding: Final = f"<< /Length {len(padding_bytes)} >>\nstream\n".encode() + padding_bytes + b"\nendstream"
+    pdf: Final = pdf_base64(
+        ("A" * (BUDGET_HOLD_MAX_PDF_WORK // 500),),
+        xobjects=(*_font_mapping_a_to("A " * 2_000, _FIRST_OBJECT_AFTER_ONE_PAGE + 1), padding),
+        page_resources=f"<< /Font << /F1 {_FIRST_OBJECT_AFTER_ONE_PAGE} 0 R >> >>",
+    )
+    parts: Final = {
+        "pdf": {"type": "input_file", "filename": "r.pdf", "file_data": f"{PDF_DATA_URL_PREFIX}{pdf}"},
+        "text": {"type": "input_text", "text": f"{PDF_DATA_URL_PREFIX}{pdf}"},
+    }
+    reservations: Final = {
+        shape: await _reserve_long_prompt(
+            router,
+            "on-gemini",
+            max_budget=1000.0,
+            fail_closed=fail_closed,
+            request_body={"model": "on-gemini", "input": [{"role": "user", "content": [part]}], "max_output_tokens": 16},
+            route="/v1/responses",
+        )
+        for shape, part in parts.items()
+    }
+    await asyncio.gather(
+        *(reconcile_budget_reservation(held, actual_cost=0.0) for held in reservations.values() if held is not None)
+    )
+
+    assert reservations["pdf"] is not None and reservations["text"] is not None
+    assert reservations["pdf"]["input_cost"] == pytest.approx(reservations["text"]["input_cost"], rel=0.01)
+    assert reservations["pdf"]["input_cost"] < reservations["pdf"]["reserved_cost"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_closed", [True, False])
 async def test_a_group_holds_at_least_its_uncounted_deployments_hold_when_another_deployment_counts_the_pdf(
     spend_counter_store: SpendCounterStore, fail_closed: bool
 ) -> None:
