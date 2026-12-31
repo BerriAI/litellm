@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
@@ -25,6 +26,11 @@ from litellm.types.utils import DEPLOYMENT_SCOPED_PRICING_FIELDS, CustomPricingL
 
 if TYPE_CHECKING:
     from litellm.router import Router
+
+
+@dataclass(frozen=True, slots=True)
+class VertexCooldown:
+    retry_after: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -484,7 +490,7 @@ class PassthroughEndpointRouter:
 
     async def get_vertex_interaction_credentials(
         self, project_id: str | None, location: str | None, team_id: str | None
-    ) -> VertexPassThroughCredentials | None:
+    ) -> VertexPassThroughCredentials | VertexCooldown | None:
         router: Final = self.llm_router_getter()
         if router is None or not project_id or not location:
             return self.default_vertex_config
@@ -517,7 +523,13 @@ class PassthroughEndpointRouter:
         ids: Final = tuple(key for key, _, _ in eligible)
         cooling: Final = await health.cooldowns.async_get_active_cooldowns(ids, parent_otel_span=None)
         unavailable: Final = frozenset(key for key, _ in cooling)
-        return next((value for key, _, value in eligible if key not in unavailable), self.default_vertex_config)
+        for key, _, credentials in eligible:
+            if key not in unavailable:
+                return credentials
+        if self.default_vertex_config and self.default_vertex_config.vertex_project:
+            return self.default_vertex_config
+        earliest: Final = min(entry["timestamp"] + entry["cooldown_time"] for _, entry in cooling)
+        return VertexCooldown(max(1.0, earliest - time.time()))
 
     def _get_region_name_from_api_base(
         self,

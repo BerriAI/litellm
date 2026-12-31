@@ -250,7 +250,7 @@ from litellm.types.vector_stores import LiteLLM_ManagedVectorStore, LiteLLM_Mana
 from litellm.utils import ProviderConfigManager, aresolve_api_key_secret_reference, with_named_credential
 from litellm.vector_stores.fallbacks import native_store_id
 
-from .passthrough_endpoint_router import PassthroughEndpointRouter
+from .passthrough_endpoint_router import PassthroughEndpointRouter, VertexCooldown
 
 if TYPE_CHECKING:
     from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig
@@ -3755,14 +3755,24 @@ async def caller_headers_without_litellm_secrets(
     return MappingProxyType(await filter_iap_provider_headers(request, caller_headers, general_settings_view()))
 
 
+def _vertex_capacity_error(retry: float) -> HTTPException:
+    return HTTPException(
+        status_code=429,
+        detail="No Vertex deployment is available. Please retry later.",
+        headers={"Retry-After": str(math.ceil(retry))} if retry > 0 else None,
+    )
+
+
 async def _forwarded_headers_for_credentialless_vertex_passthrough(
-    request: Request, user_api_key_dict: UserAPIKeyAuth
+    request: Request, user_api_key_dict: UserAPIKeyAuth, cooldown: VertexCooldown | None = None
 ) -> Mapping[str, str]:
     """Caller headers to forward on the bring-your-own-credentials Vertex branch, minus LiteLLM secrets."""
     forwarded: Final = await caller_headers_without_litellm_secrets(
         request, user_api_key_dict, _HEADERS_NEVER_FORWARDED_TO_VERTEX
     )
     if _VERTEX_UPSTREAM_CREDENTIAL_HEADERS.isdisjoint(forwarded):
+        if cooldown is not None:
+            raise _vertex_capacity_error(cooldown.retry_after)
         raise HTTPException(status_code=401, detail=_CREDENTIALLESS_VERTEX_MISSING_CREDENTIAL_DETAIL)
     return forwarded
 
@@ -3828,6 +3838,7 @@ async def _prepare_vertex_auth_headers(
     vertex_location: str | None,
     user_api_key_dict: UserAPIKeyAuth,
     interaction_route: InteractionRoute | None = None,
+    cooldown: VertexCooldown | None = None,
 ) -> tuple[Mapping[str, str], bool, str | None, str | None]:
     """
     Prepare authentication headers for Vertex AI pass-through requests.
@@ -3841,6 +3852,7 @@ async def _prepare_vertex_auth_headers(
         user_api_key_dict: The caller's resolved authentication, so only the secret that
             authenticated them is stripped on the credential-less branch
         interaction_route: The origin a follow-up request must retain
+        cooldown: Retry delay when the caller has no Google credentials and all matching deployments are cooling
 
     Returns:
         tuple containing:
@@ -3854,7 +3866,7 @@ async def _prepare_vertex_auth_headers(
 
     # Use headers from the incoming request if no vertex credentials are found
     if (vertex_credentials is None or vertex_credentials.vertex_project is None) and router_credentials is None:
-        headers = await _forwarded_headers_for_credentialless_vertex_passthrough(request, user_api_key_dict)
+        headers = await _forwarded_headers_for_credentialless_vertex_passthrough(request, user_api_key_dict, cooldown)
         headers_passed_through = True
         verbose_proxy_logger.debug(
             "default_vertex_config not set, forwarding caller-provided headers %s", tuple(headers.keys())
@@ -4013,11 +4025,7 @@ async def _resolve_interactions_input_routing(
     )
     if isinstance(route, (RouterRateLimitError, litellm.RateLimitError)):
         retry: Final = route.cooldown_time if isinstance(route, RouterRateLimitError) else 0
-        raise HTTPException(
-            status_code=429,
-            detail="No Vertex deployment is available. Please retry later.",
-            headers={"Retry-After": str(math.ceil(retry))} if retry > 0 else None,
-        )
+        raise _vertex_capacity_error(retry)
     if isinstance(route, InvalidInteractionId):
         raise HTTPException(status_code=400, detail=route.detail)
     _set_vertex_deployment_metadata(request, route.deployment)
@@ -4158,7 +4166,8 @@ async def _relay_vertex_call(
         vertex_location,
     ) = await _prepare_vertex_auth_headers(
         request=request,
-        vertex_credentials=vertex_credentials,
+        vertex_credentials=None if isinstance(vertex_credentials, VertexCooldown) else vertex_credentials,
+        cooldown=vertex_credentials if isinstance(vertex_credentials, VertexCooldown) else None,
         router_credentials=router_credentials,
         vertex_project=routed_project,
         vertex_location=routed_location,

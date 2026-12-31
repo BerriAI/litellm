@@ -81,7 +81,11 @@ def proxy(monkeypatch: pytest.MonkeyPatch, httpx_transport: None) -> Iterator[Te
                 "model_info": {"id": "cold-poll"},
                 "litellm_params": {**revoked, "vertex_project": "cooling"},
             },
-            {"model_name": "poll-cooling", "litellm_params": {**params, **origin, "vertex_project": "cooling"}},
+            {
+                "model_name": "poll-cooling",
+                "model_info": {"id": "second-poll"},
+                "litellm_params": {**params, **origin, "vertex_project": "cooling"},
+            },
             {"model_name": "cooling", "model_info": {"id": "cold"}, "litellm_params": {**params, **origin}},
             {"model_name": "paused", "model_info": {"blocked": True}, "litellm_params": {**params, **origin}},
             {"model_name": "paused", "litellm_params": {**params, **origin, "vertex_project": "other"}},
@@ -700,3 +704,28 @@ def test_poll_skips_unavailable_credentials_at_the_same_origin(
     assert poll.status_code == 200, poll.text
     assert poll.json() == create.json()
     assert upstream.calls.last.request.headers["authorization"] == " ".join(("Bearer", _TOKEN))
+
+
+@pytest.mark.parametrize(("method", "suffix"), [("GET", ""), ("POST", "/cancel"), ("POST", ":cancel"), ("DELETE", "")])
+def test_item_cooldown_preserves_retry_and_caller_credentials(
+    proxy: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, method: str, suffix: str
+) -> None:
+    collection: Final = _UPSTREAM.replace("/origin/", "/cooling/")
+    respx_mock.post(collection).respond(json={"id": _RAW})
+    created: Final = proxy.post(_SHORT, json={"model": "poll-cooling", "input": "new"})
+    assert created.status_code == 200, created.text
+    router: Final = proxy_server.llm_router
+    assert router is not None
+    router.health().cooldowns.add_deployment_to_cooldown("second-poll", ValueError("busy"), 429, 120)
+    key: Final = uuid4().hex
+    monkeypatch.setattr(proxy_server, "master_key", key)
+    path: Final = f"{_SHORT}/{created.json()['id']}{suffix}"
+    upstream: Final = respx_mock.request(method, f"{collection}/{_RAW}{suffix}").respond(json={"id": _RAW})
+    denied: Final = proxy.request(method, path, headers={"Authorization": "Bearer " + key})
+    assert denied.status_code == 429, denied.text
+    assert 0 < int(denied.headers["retry-after"]) <= 120
+    assert not upstream.called
+    caller: Final = "Bearer " + uuid4().hex
+    result: Final = proxy.request(method, path, headers={"x-litellm-api-key": key, "Authorization": caller})
+    assert result.status_code == 200, result.text
+    assert upstream.calls.last.request.headers["authorization"] == caller
