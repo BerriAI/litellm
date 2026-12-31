@@ -3181,6 +3181,40 @@ async def test_user_max_budget_update_on_a_user_without_a_rollover_cap_opens_no_
     )
 
 
+class _CapClearedRightAfterTheWrite(UserTable):
+    async def update_many(self, where: Mapping[str, object], data: Mapping[str, object]) -> int:
+        written: Final = await super().update_many(where, data)
+        if written == 0:
+            _ = await self.update({"user_id": where["user_id"]}, {"rollover_max_budget": None})
+        return written
+
+
+@pytest.mark.asyncio
+async def test_user_max_budget_update_read_with_a_rollover_cap_saves_even_when_the_cap_is_cleared_meanwhile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _update_single_user_helper
+
+    saved: Final = LiteLLM_UserTable(
+        user_id="user-spruce",
+        max_budget=10.0,
+        rollover_max_budget=20.0,
+        budget_duration="30d",
+        metadata={"region": "us", "blocked_ai_tools": ["copilot"]},
+    )
+    table: Final = _user_table_database(monkeypatch, saved, _CapClearedRightAfterTheWrite(saved))
+
+    await _update_single_user_helper(
+        user_request=UpdateUserRequest(user_id="user-spruce", max_budget=15.0),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin-spruce", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    assert (table.row("user-spruce").max_budget, table.row("user-spruce").metadata) == (
+        15.0,
+        {"region": "us", "blocked_ai_tools": ["copilot"]},
+    )
+
+
 @pytest.mark.asyncio
 async def test_user_max_budget_update_on_a_user_with_a_rollover_cap_is_still_checked_against_it(
     monkeypatch: pytest.MonkeyPatch,

@@ -6,13 +6,17 @@ from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import Final
 from urllib.parse import urlsplit, urlunsplit
 
+import psycopg
 import pytest
 import pytest_asyncio
 from prisma.errors import PrismaError
 
+from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.management_endpoints.common_utils import BlockedAiToolsWrite
 from litellm.proxy.management_endpoints.internal_user_endpoints import _write_user_update
+from litellm.proxy.management_endpoints.scim.scim_v2 import patch_user
+from litellm.types.proxy.management_endpoints.scim_v2 import SCIMPatchOp, SCIMPatchOperation
 from litellm.proxy.utils import PrismaClient
 from tests.integration._support.client import eventually
 from tests.integration._support.database import read_rows, write_rows
@@ -178,4 +182,46 @@ async def test_user_write_waits_for_a_busy_connection_instead_of_failing_to_star
     assert written is not None
     assert _stored_user(user_id, database_url) == [
         {"user_alias": "after", "max_budget": None, "metadata": {"region": "eu", "blocked_ai_tools": ["copilot"]}}
+    ]
+
+
+def _sessions_blocked_by(blocker_pid: int) -> list[dict[str, object]]:
+    return [
+        dict(row)
+        for row in read_rows(
+            "SELECT pid FROM pg_stat_activity WHERE %s::int = ANY(pg_blocking_pids(pid))", (str(blocker_pid),)
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_scim_user_patch_keeps_a_block_an_admin_stored_while_it_waited_for_the_row(
+    user: tuple[PrismaClient, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, user_id = user
+    monkeypatch.setattr(proxy_server, "prisma_client", client)
+
+    with psycopg.connect(os.environ["DATABASE_URL"]) as admin:
+        _ = admin.execute(
+            'UPDATE "LiteLLM_UserTable" SET metadata = metadata || %s::jsonb WHERE user_id = %s',
+            (json.dumps({"blocked_ai_tools": ["cursor"]}), user_id),
+        )
+        patching: Final = asyncio.create_task(
+            patch_user(
+                user_id=user_id,
+                patch_ops=SCIMPatchOp(Operations=[SCIMPatchOperation(op="replace", path="displayName", value="after")]),
+            )
+        )
+        _ = await asyncio.to_thread(
+            eventually, lambda: _sessions_blocked_by(admin.info.backend_pid), lambda blocked: len(blocked) == 1
+        )
+        admin.commit()
+    _ = await patching
+
+    assert _stored_user(user_id) == [
+        {
+            "user_alias": "after",
+            "max_budget": None,
+            "metadata": {"region": "us", "scim_metadata": {}, "blocked_ai_tools": ["cursor"]},
+        }
     ]

@@ -58,11 +58,11 @@ from litellm.proxy.management.teams.dependencies import get_team_access
 from litellm.proxy.management_endpoints.team_endpoints import (  # noqa: F401  # legacy module exports
     _refresh_cached_team,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     refresh_cached_team,
+    update_team_keeping_stored_tool_block,
 )
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.proxy.management_helpers.team_secret_manager_settings import team_without_secrets
 from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
-from litellm.repositories.team_repository import TeamRepository
 from litellm.types.utils import OTEL_DESTINATION_VARS
 
 if TYPE_CHECKING:
@@ -465,13 +465,8 @@ async def add_team_callbacks(
         encrypted_metadata: Final = _DECODED_JSON.validate_python(encrypt_callback_vars(team_metadata))
         team_metadata_json: Final = json.dumps(encrypted_metadata)
 
-        new_team_row: Final = await TeamRepository(prisma_client).table.update(
-            where={"team_id": team_id},
-            data={"metadata": team_metadata_json},
-            # `object_permission` is included so `_refresh_cached_team` doesn't
-            # write a cached team with the relation nulled out — see
-            # team_model_add for the full rationale.
-            include={"object_permission": True},
+        new_team_row: Final = await update_team_keeping_stored_tool_block(
+            prisma_client, team_id, {"metadata": team_metadata_json}
         )
 
         if new_team_row is None:
@@ -593,12 +588,8 @@ async def delete_team_callback(
         encrypted_metadata: Final = _DECODED_JSON.validate_python(encrypt_callback_vars(updated_metadata))
         team_metadata_json: Final = json.dumps(encrypted_metadata)
 
-        updated_team: Final = await TeamRepository(prisma_client).table.update(
-            where={"team_id": team_id},
-            data={"metadata": team_metadata_json},
-            # `object_permission` is included so `_refresh_cached_team` doesn't write a
-            # cached team with the relation nulled out, see team_model_add for the rationale.
-            include={"object_permission": True},
+        updated_team: Final = await update_team_keeping_stored_tool_block(
+            prisma_client, team_id, {"metadata": team_metadata_json}
         )
 
         if updated_team is None:
@@ -732,14 +723,8 @@ async def disable_team_logging(
         encrypted_metadata: Final = _DECODED_JSON.validate_python(encrypt_callback_vars(team_metadata))
         team_metadata_json: Final = json.dumps(encrypted_metadata)
 
-        # Update team in database
-        updated_team: Final = await TeamRepository(prisma_client).table.update(
-            where={"team_id": team_id},
-            data={"metadata": team_metadata_json},
-            # `object_permission` is included so `_refresh_cached_team` doesn't
-            # write a cached team with the relation nulled out — see
-            # team_model_add for the full rationale.
-            include={"object_permission": True},
+        updated_team: Final = await update_team_keeping_stored_tool_block(
+            prisma_client, team_id, {"metadata": team_metadata_json}
         )
 
         if updated_team is None:

@@ -1903,6 +1903,20 @@ async def _batch_user_update_keeping_stored_block(
     }
 
 
+async def write_user_keeping_stored_tool_block(
+    prisma_client: "PrismaClient", user_id: str, data: Mapping[str, object]
+) -> None:
+    other_fields: Final = fields_besides_metadata(data)
+    async with prisma_client.db.batch_() as batch:
+        if other_fields:
+            batch.litellm_usertable.update(where={"user_id": user_id}, data=other_fields)
+        batch.execute_raw(
+            _WRITE_USER_METADATA_KEEPING_TOOL_BLOCK_SQL,
+            *metadata_keeping_stored_tool_block_args(data["metadata"]),
+            user_id,
+        )
+
+
 async def _batch_uncapped_user_update_keeping_stored_block(
     prisma_client: "PrismaClient", user_id: str, data: Mapping[str, object]
 ) -> "prisma_models.LiteLLM_UserTable | None":
@@ -1936,7 +1950,8 @@ async def _write_user_update(
             "Mapping[str, object] | None",
             await prisma_client.update_data(user_id=user_id, data=data, table_name="user"),
         )
-    if data.keys() & ROLLOVER_BUDGET_FIELDS == {"max_budget"} and "budget_limits" not in data:
+    read_uncapped: Final = original is None or original.rollover_max_budget is None
+    if data.keys() & ROLLOVER_BUDGET_FIELDS == {"max_budget"} and "budget_limits" not in data and read_uncapped:
         uncapped: Final = (
             await _batch_uncapped_user_update_keeping_stored_block(prisma_client, user_id, data)
             if keeps_stored_block

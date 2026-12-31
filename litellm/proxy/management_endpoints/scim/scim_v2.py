@@ -31,7 +31,6 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.constants import SCIM_GROUP_MEMBER_LOOKUP_BATCH_SIZE
-from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.models.user import SCIMPlaceholder
 from litellm.proxy._types import (
@@ -54,7 +53,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     delete_cache_team_object,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.common_utils.ai_tool_identity import BLOCKED_AI_TOOLS_METADATA_KEY, blocked_ai_tools
+from litellm.proxy.common_utils.ai_tool_identity import BLOCKED_AI_TOOLS_METADATA_KEY
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     broadcast_evictions,
     evict_and_broadcast,
@@ -69,9 +68,8 @@ from litellm.proxy.litellm_pre_call_utils import sanitize_for_log
 from litellm.proxy.management_endpoints.common_utils import (
     invalid_blocked_ai_tools,
     refuse_blocked_ai_tools_failure,
-    with_blocked_ai_tools,
 )
-from litellm.proxy.management_endpoints.internal_user_endpoints import new_user
+from litellm.proxy.management_endpoints.internal_user_endpoints import new_user, write_user_keeping_stored_tool_block
 from litellm.proxy.management_endpoints.scim.scim_errors import ScimError, ScimRoute, scim_detail_of
 from litellm.proxy.management_endpoints.scim.scim_transformations import (
     ScimTransformations,
@@ -82,6 +80,7 @@ from litellm.proxy.management_endpoints.team_endpoints import (
     new_team,
     team_member_add,
     team_member_delete,
+    write_team_keeping_stored_tool_block,
 )
 from litellm.proxy.management_helpers.access_group_team_sync import (
     DETACH_TEAM_FROM_USERS_SQL,
@@ -265,17 +264,13 @@ class UserProvisionerHelpers:
             new_teams=new_teams,
         )
 
-        stored_block: Final = blocked_ai_tools(attribute_or_none(existing_user, "metadata"))
-        updated_user: Final = await _table(UserRepository(prisma_client)).update(
-            where={"user_id": existing_user.user_id},
-            data={
+        updated_user: Final = await _update_user_keeping_stored_tool_block(
+            prisma_client,
+            existing_user.user_id,
+            {
                 "user_email": new_user_request.user_email,
                 "user_alias": new_user_request.user_alias,
-                "metadata": safe_dumps(
-                    with_blocked_ai_tools(new_user_request.metadata, stored_block)
-                    if stored_block
-                    else new_user_request.metadata
-                ),
+                "metadata": safe_dumps(new_user_request.metadata),
                 **({"user_role": new_user_request.user_role} if admin_group is not None else {}),
             },
         )
@@ -341,6 +336,18 @@ async def _check_user_exists(user_id: str) -> LiteLLM_UserTable:
         raise HTTPException(status_code=404, detail={"error": f"User not found with ID: {user_id}"})
 
     return user
+
+
+async def _update_user_keeping_stored_tool_block(
+    prisma_client: PrismaClient, user_id: str, data: Mapping[str, object]
+) -> LiteLLM_UserTable:
+    await write_user_keeping_stored_tool_block(prisma_client, user_id, data)
+    updated: Final = await _table(UserRepository(prisma_client, use_writer=True)).find_unique(
+        where={"user_id": user_id}
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail={"error": f"User not found with ID: {user_id}"})
+    return updated
 
 
 async def _check_team_exists(team_id: str) -> LiteLLM_TeamTable:
@@ -2035,9 +2042,7 @@ async def update_user(
             "user_email": user_data["user_email"],
             "user_alias": user_data["user_alias"],
             "sso_user_id": user_data["sso_user_id"],
-            "metadata": safe_dumps(
-                with_blocked_ai_tools(metadata, blocked_ai_tools(attribute_or_none(existing_user, "metadata")))
-            ),
+            "metadata": safe_dumps(metadata),
         }
 
         admin_group: Final = await _get_scim_admin_group()
@@ -2046,10 +2051,7 @@ async def update_user(
                 user.groups or [], admin_group, _default_scim_user_role()
             )
 
-        updated_user: Final = await _table(UserRepository(prisma_client)).update(
-            where={"user_id": user_id},
-            data=update_data,
-        )
+        updated_user: Final = await _update_user_keeping_stored_tool_block(prisma_client, user_id, update_data)
         from litellm.proxy.proxy_server import user_api_key_cache
 
         await evict_and_broadcast(cache_keys=(user_id,), user_api_key_cache=user_api_key_cache)
@@ -2860,6 +2862,10 @@ async def patch_team_membership(
     return True
 
 
+def _user_patch_sends_blocked_ai_tools(operations: Sequence[SCIMPatchOperation]) -> bool:
+    return any(isinstance(op.path, str) and op.path.lower() == BLOCKED_AI_TOOLS_METADATA_KEY for op in operations)
+
+
 @scim_router.patch(
     "/Users/{user_id}",
     response_model=SCIMUser,
@@ -2914,9 +2920,10 @@ async def patch_user(
 
             update_data["metadata"] = safe_dumps(update_data["metadata"])
 
-        updated_user: Final = await _table(UserRepository(prisma_client)).update(
-            where={"user_id": user_id},
-            data=update_data,
+        updated_user: Final = (
+            await _table(UserRepository(prisma_client)).update(where={"user_id": user_id}, data=update_data)
+            if _user_patch_sends_blocked_ai_tools(patch_ops.Operations)
+            else await _update_user_keeping_stored_tool_block(prisma_client, user_id, update_data)
         )
         from litellm.proxy.proxy_server import user_api_key_cache
 
@@ -3152,11 +3159,7 @@ async def update_group(
             "metadata": safe_dumps(updated_metadata),
         }
 
-        # Update team in database
-        await _table(TeamRepository(prisma_client)).update(
-            where={"team_id": group_id},
-            data=update_data,
-        )
+        await write_team_keeping_stored_tool_block(prisma_client, group_id, update_data)
         await _evict_group_cache(group_id, existing_team.team_alias)
 
         sync: Final = await _sync_group_roster(
@@ -3269,6 +3272,13 @@ def _validate_sent_blocked_ai_tools(operations: Sequence[SCIMPatchOperation]) ->
     )
     failures: Final = (invalid_blocked_ai_tools(None, {BLOCKED_AI_TOOLS_METADATA_KEY: value}) for value in sent_blocks)
     refuse_blocked_ai_tools_failure(next((failure for failure in failures if failure is not None), None))
+
+
+def _group_patch_sends_blocked_ai_tools(operations: Sequence[SCIMPatchOperation]) -> bool:
+    return any(
+        attribute == BLOCKED_AI_TOOLS_METADATA_KEY
+        for attribute, _ in chain.from_iterable(map(_group_patch_attribute_values, operations))
+    )
 
 
 def _sets_member_roster(op: SCIMPatchOperation) -> bool:
@@ -3432,7 +3442,11 @@ async def _evict_group_cache(group_id: str, team_alias: str | None) -> None:
 
 
 async def _apply_group_patch_updates(
-    group_id: str, update_data: dict[str, object], prisma_client: PrismaClient, team_alias: str | None
+    group_id: str,
+    update_data: dict[str, object],
+    prisma_client: PrismaClient,
+    team_alias: str | None,
+    sends_block: bool = False,
 ):
     """Apply the group's metadata/displayName patch updates to the database.
 
@@ -3449,6 +3463,10 @@ async def _apply_group_patch_updates(
 
     if not update_data:
         return await TeamRepository(prisma_client).table.find_unique(where={"team_id": group_id})
+    if "metadata" in update_data and not sends_block:
+        await write_team_keeping_stored_tool_block(prisma_client, group_id, update_data)
+        await _evict_group_cache(group_id, team_alias)
+        return None
     updated: Final = await TeamRepository(prisma_client).table.update(where={"team_id": group_id}, data=update_data)
     await _evict_group_cache(group_id, team_alias)
     return updated
@@ -3582,7 +3600,13 @@ async def patch_group(
         )
 
         # Apply the metadata/displayName updates to the database
-        await _apply_group_patch_updates(group_id, update_data, prisma_client, existing_team.team_alias)
+        await _apply_group_patch_updates(
+            group_id,
+            update_data,
+            prisma_client,
+            existing_team.team_alias,
+            _group_patch_sends_blocked_ai_tools(patch_ops.Operations),
+        )
 
         sync: Final = await _sync_group_roster(group_id, plan, "scim_group_patch", prisma_client)
 

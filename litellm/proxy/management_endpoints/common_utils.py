@@ -101,7 +101,7 @@ _DEFAULT_INTERNAL_USER_PARAMS: Final = TypeAdapter(dict[str, object])
 _JSON_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 SET_METADATA_KEEPING_STORED_TOOL_BLOCK_SQL: Final = (
-    "updated_at = CURRENT_TIMESTAMP, metadata = ("
+    "updated_at = (NOW() AT TIME ZONE 'UTC'), metadata = ("
     " SELECT CASE WHEN kept.block IS NULL THEN $1::text::jsonb"
     " ELSE COALESCE($1::text::jsonb, '{}'::jsonb) || jsonb_build_object($2::text, kept.block) END"
     " FROM (SELECT jsonb_agg(listed.entry ORDER BY listed.position) AS block"

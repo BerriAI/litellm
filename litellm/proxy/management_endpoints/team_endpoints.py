@@ -1761,7 +1761,7 @@ async def _write_team_update(
                 return await _write_team_update_keeping_stored_block(tx, team_id, rebased, max_budget_guard)
             return await _write_team_update_on_table(tx.litellm_teamtable, team_id, rebased, max_budget_guard)
     if writes_metadata_keeping_block and prisma_client is not None:
-        return await _batch_team_update_keeping_stored_block(prisma_client, team_id, team_update_data)
+        return await update_team_keeping_stored_tool_block(prisma_client, team_id, team_update_data)
     return await _write_team_update_on_table(_team_db(prisma_client), team_id, team_update_data, max_budget_guard)
 
 
@@ -1783,9 +1783,9 @@ async def _write_team_update_keeping_stored_block(
     return await tx.litellm_teamtable.find_unique(where=by_id, include=_TEAM_UPDATE_INCLUDE)
 
 
-async def _batch_team_update_keeping_stored_block(
+async def write_team_keeping_stored_tool_block(
     prisma_client: PrismaClient, team_id: str, team_update_data: Mapping[str, object]
-) -> "prisma_models.LiteLLM_TeamTable | None":
+) -> None:
     by_id: Final[_TeamIdWhere] = {"team_id": team_id}
     other_fields: Final = fields_besides_metadata(team_update_data)
     async with prisma_client.db.batch_() as batch:
@@ -1796,6 +1796,13 @@ async def _batch_team_update_keeping_stored_block(
             *metadata_keeping_stored_tool_block_args(team_update_data["metadata"]),
             team_id,
         )
+
+
+async def update_team_keeping_stored_tool_block(
+    prisma_client: PrismaClient, team_id: str, team_update_data: Mapping[str, object]
+) -> "prisma_models.LiteLLM_TeamTable | None":
+    await write_team_keeping_stored_tool_block(prisma_client, team_id, team_update_data)
+    by_id: Final[_TeamIdWhere] = {"team_id": team_id}
     return await TeamRepository(prisma_client, use_writer=True).table.find_unique(
         where=by_id, include=_TEAM_UPDATE_INCLUDE
     )
