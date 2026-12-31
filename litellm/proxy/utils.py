@@ -88,6 +88,7 @@ from litellm.cost.shared.model_resolution import (
     base_model_pricing_provider,
     billed_base_model,
     get_hidden_str_for_cost_calc,
+    recorded_invoked_model_id,
 )
 from litellm.cost.shared.ptu import is_covered_by_ptu
 from litellm.cost.shared.response_usage import served_service_tier
@@ -1789,6 +1790,7 @@ def _with_deployment_model_id(details: Mapping[str, object], model_id: str | Non
     return {
         **{key: value for key, value in details.items() if key != "model_id"},
         "optional_params": _with_model_id(details.get("optional_params"), model_id),
+        "litellm_params": _with_model_id(details.get("litellm_params"), None),
     }
 
 
@@ -1974,7 +1976,7 @@ def _estimated_input_cost(
             provider if isinstance(provider, str) else None,
             None,
             get_hidden_str_for_cost_calc(model_call_details.get("optional_params"), "model_id")
-            or get_hidden_str_for_cost_calc(model_call_details, "model_id"),
+            or recorded_invoked_model_id(model_call_details),
             _control_plane_endpoint(model_call_details, deployment_id),
         )
     )

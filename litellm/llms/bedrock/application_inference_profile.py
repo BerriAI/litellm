@@ -13,7 +13,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import ClassVar, Final, Protocol, TypeAlias
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -50,6 +50,9 @@ PROFILE_LOOKUP_FAILED_WARNING: Final = (
     "model_info.base_model on the deployment, to send the thinking shape of the model it fronts."
 )
 _AWS_ERROR_TYPE_HEADER: Final = "x-amzn-errortype"
+_AWS_BEDROCK_CONTROL_PLANE_HOST: Final = re.compile(
+    r"(?:vpce-[a-z0-9-]+\.)?bedrock(?:-fips)?\.[a-z0-9-]+\.(?:amazonaws\.com(?:\.cn)?|vpce\.amazonaws\.com)"
+)
 _APPLICATION_INFERENCE_PROFILE_ARN: Final = re.compile(
     r"arn:aws[a-z-]*:bedrock:(?P<region>[a-z0-9-]+):\d{12}:application-inference-profile/[A-Za-z0-9._:-]+"
 )
@@ -174,7 +177,11 @@ class ApplicationInferenceProfileLookup(BaseAWSLLM):
         self._base_url: Final = base_url
         self.asks_aws_control_plane: Final = base_url == bedrock_control_plane_base_url(None, aws_region_name)
         self.found_model_key: Final = (
-            profile_arn if self.asks_aws_control_plane else _own_control_plane_found_model_key(profile_arn, base_url)
+            profile_arn
+            if self.asks_aws_control_plane
+            else _own_control_plane_found_model_key(profile_arn, base_url)
+            if _is_aws_bedrock_control_plane(base_url)
+            else None
         )
         self._client: Final = client
         self.cache_key: Final = (
@@ -332,6 +339,15 @@ def _found_pricing_model(
 
 def _own_control_plane_found_model_key(profile_arn: str, control_plane_base_url: str) -> str:
     return f"{profile_arn}@{control_plane_base_url}"
+
+
+def _is_aws_bedrock_control_plane(url: str) -> bool:
+    parsed: Final = urlparse(url)
+    return (
+        parsed.scheme == "https"
+        and parsed.hostname is not None
+        and _AWS_BEDROCK_CONTROL_PLANE_HOST.fullmatch(parsed.hostname) is not None
+    )
 
 
 def _copied_geography(regions: frozenset[str], profile_region: str) -> str | None:
@@ -651,7 +667,8 @@ def _store(
 ) -> _CachedLookup:
     match looked_up:
         case FoundationModelFound():
-            found_models.set_cache(lookup.found_model_key, looked_up, ttl=math.inf)
+            if lookup.found_model_key is not None:
+                found_models.set_cache(lookup.found_model_key, looked_up, ttl=math.inf)
             lookups.set_cache(lookup.cache_key, looked_up, ttl=math.inf)
             return looked_up
         case ProfileLookupFailed(reason=reason):

@@ -560,6 +560,18 @@ def test_a_control_plane_endpoint_answer_prices_only_deployments_that_set_that_e
     assert found_profile_pricing_models(model, gateway, worker.found_models) == (f"us.{HAIKU_5_5}", HAIKU_5_5)
 
 
+def test_a_control_plane_endpoint_aws_does_not_serve_prices_no_deployment() -> None:
+    gateway: Final = "https://bedrock-gateway.example.com"
+    answer: Final = httpx.Response(200, json=_get_inference_profile_answer("gateway", "a5md7k8bk571", SONNET_4_6))
+    worker: Final = _worker(lambda request: answer)
+    model: Final = f"bedrock/converse/{HAIKU_PROFILE_ARN}"
+
+    looked_up: Final = worker.resolve({**STATIC_KEYS, "aws_bedrock_control_plane_endpoint": gateway})
+
+    assert looked_up == SONNET_4_6
+    assert found_profile_pricing_models(model, gateway, worker.found_models) == ()
+
+
 def _control_plane_listing(*regions: str) -> Callable[[httpx.Request], httpx.Response]:
     def answer(request: httpx.Request) -> httpx.Response:
         listed: Final = [{"modelArn": f"arn:aws:bedrock:{region}::foundation-model/{HAIKU_5_5}"} for region in regions]

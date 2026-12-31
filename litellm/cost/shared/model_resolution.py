@@ -14,7 +14,7 @@ from litellm.cost.shared.model_info import base_model_info_for_cost
 from litellm.cost.shared.model_info import model_info_for_cost as cost_map_model_info
 from litellm.cost.shared.response_usage import get_response_model as _get_response_model
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
-from litellm.litellm_core_utils.core_helpers import attribute_or_none
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     declared_provider,
     resolve_model_and_provider_for_metadata,
@@ -344,9 +344,16 @@ def invoked_model_id_for_cost(
     optional_params: object,
     logging_obj: LitellmLoggingObject | None,
 ) -> str | None:
-    recorded: Final[object] = getattr(logging_obj, "model_call_details", None)
-    return get_hidden_str_for_cost_calc(optional_params, "model_id") or get_hidden_str_for_cost_calc(
-        recorded, "model_id"
+    return get_hidden_str_for_cost_calc(optional_params, "model_id") or recorded_invoked_model_id(
+        getattr(logging_obj, "model_call_details", None)
+    )
+
+
+def recorded_invoked_model_id(model_call_details: object) -> str | None:
+    """A pass-through call keeps its deployment's ``model_id`` in ``litellm_params`` rather than its optional params."""
+    litellm_params: Final = (as_str_mapping(model_call_details) or {}).get("litellm_params")
+    return get_hidden_str_for_cost_calc(model_call_details, "model_id") or get_hidden_str_for_cost_calc(
+        litellm_params, "model_id"
     )
 
 

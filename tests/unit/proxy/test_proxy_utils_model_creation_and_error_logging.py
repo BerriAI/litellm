@@ -5847,8 +5847,9 @@ def test_a_bedrock_profile_with_no_base_model_is_estimated_at_the_profile_its_lo
     assert lifted["response_cost"] == pytest.approx(copied_profile_cost)
 
 
+@pytest.mark.parametrize("model_id_in", ["optional_params", "litellm_params"], ids=["chat", "pass_through"])
 def test_a_failed_bedrock_profile_call_that_runs_another_model_is_not_estimated_at_the_looked_up_profile(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, model_id_in: str
 ) -> None:
     from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
     from litellm.llms.bedrock.application_inference_profile import FOUND_PROFILE_MODELS, FoundationModelFound
@@ -5877,7 +5878,10 @@ def test_a_failed_bedrock_profile_call_that_runs_another_model_is_not_estimated_
         get_litellm_params(metadata={"model_group": "opus-profile", "model_info": {"id": "dep-bedrock-profile-model-id"}}),
     )
     logging_obj.model_call_details["custom_llm_provider"] = "bedrock"
-    logging_obj.model_call_details["optional_params"] = {"model_id": "anthropic.claude-sonnet-4-5-20250929-v1:0"}
+    logging_obj.model_call_details[model_id_in] = {
+        **(logging_obj.model_call_details.get(model_id_in) or {}),
+        "model_id": "anthropic.claude-sonnet-4-5-20250929-v1:0",
+    }
 
     lifted = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
 

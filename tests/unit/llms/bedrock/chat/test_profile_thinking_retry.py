@@ -810,6 +810,22 @@ def test_profile_looked_up_through_its_own_control_plane_endpoint_is_billed_only
     assert not without_that_endpoint
 
 
+def test_a_profile_looked_up_through_a_control_plane_endpoint_aws_does_not_serve_is_not_billed_from_that_answer(
+    router: respx.MockRouter,
+) -> None:
+    gateway: Final = "bedrock-gateway.example.com"
+    _bedrock(router)
+    gateway_lookups: Final = router.get(host=gateway).mock(side_effect=_control_plane_at(gateway))
+    deployment: Final = {"aws_bedrock_control_plane_endpoint": f"https://{gateway}"}
+    profile: Final = f"bedrock/converse/{HAIKU_PROFILE_ARN}"
+
+    retried: Final = _cost(profile, {**BUDGET_THINKING, **deployment})
+    later_without_thinking: Final = _cost(profile, deployment)
+
+    assert gateway_lookups.called
+    assert not retried and not later_without_thinking
+
+
 def _control_plane_listing(*regions: str) -> Callable[[httpx.Request], httpx.Response]:
     def answer(request: httpx.Request) -> httpx.Response:
         model_id: Final = next(
@@ -891,6 +907,45 @@ def test_a_profile_call_that_runs_another_model_through_model_id_is_billed_as_th
 
     assert sonnet != pytest.approx(looked_up)
     assert (through_the_profile_arn, through_another_model) == pytest.approx((looked_up, sonnet))
+
+
+def test_a_pass_through_call_on_a_looked_up_profile_is_billed_as_the_model_its_deployment_model_id_names(
+    router: respx.MockRouter,
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.types.utils import ModelResponse, Usage
+
+    _bedrock(router)
+    profile: Final = f"bedrock/converse/{HAIKU_PROFILE_ARN}"
+    _cost(profile, BUDGET_THINKING)
+
+    def pass_through_cost(model_id: str) -> float | None:
+        logging_obj: Final = Logging(
+            model=profile,
+            messages=[],
+            stream=False,
+            call_type="pass_through_endpoint",
+            start_time=1.0,
+            litellm_call_id=f"pass-through-{model_id}",
+            function_id="pass-through",
+        )
+        logging_obj.update_environment_variables(
+            model=profile, litellm_params={"model_id": model_id}, optional_params={}, custom_llm_provider="bedrock"
+        )
+        return logging_obj.response_cost_calculator(
+            ModelResponse(model=profile, usage=Usage(prompt_tokens=1000, completion_tokens=1000, total_tokens=2000))
+        )
+
+    def priced(model: str) -> float:
+        prompt_cost, completion_cost = litellm.cost_per_token(
+            model=model, custom_llm_provider="bedrock", prompt_tokens=1000, completion_tokens=1000
+        )
+        return prompt_cost + completion_cost
+
+    assert priced(HAIKU_5_5) != pytest.approx(priced(SONNET_4_5))
+    assert (pass_through_cost(HAIKU_PROFILE_ARN), pass_through_cost(SONNET_4_5)) == pytest.approx(
+        (priced(HAIKU_5_5), priced(SONNET_4_5))
+    )
 
 
 def test_a_direct_cost_estimate_for_a_profile_ignores_the_model_a_served_call_looked_up(
