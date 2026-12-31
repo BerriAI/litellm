@@ -8116,7 +8116,7 @@ def moderation(
         litellm_params=kwargs,
     )
 
-    timeout: Final = _moderation_timeout(kwargs)
+    timeout: Final = _moderation_timeout(_MODERATION_TIMEOUT_PARAMS.validate_python(kwargs))
     if model is not None:
         response = openai_client.moderations.create(input=input, model=model, timeout=timeout)
     else:
@@ -8161,8 +8161,16 @@ def _moderation_api_key(key_provider: str | None, api_key: str | None, dynamic_a
     return api_key or litellm.api_key or dynamic_api_key or _openai_key_fallback(key_provider)
 
 
-def _moderation_timeout(kwargs: Mapping[str, object]) -> float | httpx.Timeout | openai.NotGiven:
-    configured: Final = (kwargs.get("timeout"), kwargs.get("request_timeout"), get_configured_request_timeout())
+class _ModerationTimeoutParams(ExtraItemsTypedDict, total=False):
+    timeout: object
+    request_timeout: object
+
+
+_MODERATION_TIMEOUT_PARAMS: Final = TypeAdapter(_ModerationTimeoutParams)
+
+
+def _moderation_timeout(params: _ModerationTimeoutParams) -> float | httpx.Timeout | openai.NotGiven:
+    configured: Final = (params.get("timeout"), params.get("request_timeout"), get_configured_request_timeout())
     timeout: Final = next((value for value in configured if value is not None), None)
     return openai.NOT_GIVEN if timeout is None else CompletionTimeout.as_limit(timeout)
 
@@ -8232,7 +8240,7 @@ async def amoderation(
             },
         )
 
-    timeout: Final = _moderation_timeout(kwargs)
+    timeout: Final = _moderation_timeout(_MODERATION_TIMEOUT_PARAMS.validate_python(kwargs))
     if model is not None:
         response = await _openai_client.moderations.create(input=input, model=model, timeout=timeout)
     else:
