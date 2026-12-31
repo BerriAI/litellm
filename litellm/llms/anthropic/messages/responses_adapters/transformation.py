@@ -62,6 +62,7 @@ from litellm.llms.anthropic.messages.utils import (
     openai_strict_json_schema,
     prompt_cache_key_from_user_id,
     reject_malformed_anthropic_tool_choice,
+    requested_output_format,
     requested_reasoning_summary,
 )
 from litellm.llms.base_llm.base_utils import as_json_object
@@ -338,19 +339,11 @@ def _object_map(value: object) -> Mapping[str, object] | None:
         return None
 
 
-def _requested_output_format(request: Mapping[str, object]) -> Mapping[str, object] | None:
-    output_format: Final = _object_map(request.get("output_format"))
-    if output_format is not None:
-        return output_format
-    output_config: Final = _object_map(request.get("output_config"))
-    return None if output_config is None else _object_map(output_config.get("format"))
-
-
 def _field_translations(request: Mapping[str, object]) -> tuple[_Translation, ...]:
     return (
         _parallel_tool_calls(_object_map(request.get("tool_choice"))),
         _service_tier(request.get("speed")),
-        _text_format(_requested_output_format(request)),
+        _text_format(requested_output_format(request)),
         *(_no_equivalent(request, field) for field in _FIELDS_WITHOUT_EQUIVALENT),
     )
 

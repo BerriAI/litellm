@@ -6,7 +6,7 @@ from typing import Final, TypeAlias, cast  # noqa: TID251  # native binding sele
 from litellm.exceptions import BadRequestError, UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import apply_best_effort_alias
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
-from litellm.litellm_core_utils.guardrail_token_map import refuse_unrestorable_native_tools
+from litellm.litellm_core_utils.guardrail_token_map import token_maps_of
 from litellm.llms.anthropic.messages.deferred_tools import usable_deferred_tools_mode
 from litellm.llms.anthropic.messages.native import handler as main
 from litellm.llms.anthropic.messages.native.utils import provider_messages_config
@@ -326,7 +326,8 @@ def anthropic_messages_handler(
 async def anthropic_messages(*args: object, **kwargs: object) -> MessagesResult:  # kwargs-ok: public call shape
     apply_best_effort_alias(kwargs)
     call_args, call_kwargs = _positionals_as_keywords(_AMESSAGES, args, _FLAG.dropped(kwargs))
-    refuse_unrestorable_native_tools(call_kwargs)
+    if (logging_obj := call_kwargs.get("litellm_logging_obj")) is not None:
+        token_maps_of(logging_obj).prepare_native_request(call_kwargs)
 
     async def dispatched(request: Mapping[str, object]) -> MessagesResult:
         return await _ADISPATCH.arun(

@@ -55,6 +55,7 @@ BLOCKED_REPLY: Final = "the reply names a recipient"
 HIDDEN_WORD: Final = "[HIDDEN]"
 MODEL: Final = "token-map-model"
 MESSAGES_MODEL: Final = "token-map-messages"
+MESSAGES_SCHEMA_MODEL: Final = "token-map-messages-schema"
 MESSAGES_MCP_MODEL: Final = "token-map-messages-with-mcp"
 DOWN_MODEL: Final = "token-map-down"
 CUT_MODEL: Final = "token-map-cut"
@@ -341,7 +342,7 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
         identity: Final = "chatcmpl-" + next(iter(_MARKERS.findall(sent)), "unmarked")
         text: Final = (
             json.dumps({"recipients": placeholders})
-            if "response_format" in body
+            if "response_format" in body or "format" in object_value(body.get("output_config") or {})
             else ""
             if body.get("tools") == TOOLS_CALLED_WITHOUT_A_WORD
             else "Writing to " + " and ".join(placeholders) + "."
@@ -470,6 +471,22 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                     "model_list": [
                         _model(MODEL, provider.url),
                         _model(MESSAGES_MODEL, provider.url, model="anthropic/claude-opus-5-6"),
+                        _model(
+                            MESSAGES_SCHEMA_MODEL,
+                            provider.url,
+                            model="anthropic/claude-opus-5-6",
+                            output_config={
+                                "format": {
+                                    "type": "json_schema",
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {"recipients": {"type": "array", "items": {"type": "string"}}},
+                                        "required": ["recipients"],
+                                        "additionalProperties": False,
+                                    },
+                                }
+                            },
+                        ),
                         _model(
                             MESSAGES_MCP_MODEL,
                             provider.url,
@@ -764,6 +781,24 @@ def test_messages_without_restoration_opt_in_return_the_masked_tool_input(rig: R
     )
     assert [part.input for part in answer.content if part.type == "tool_use"] == [{"who": [EMAIL_PLACEHOLDER]}]
     assert _guardrail_calls(rig) == ["request"]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_messages_restore_json_strings_in_the_format_supplied_by_the_deployment(rig: Rig, stream: bool) -> None:
+    marker: Final = _marker()
+
+    def recipients(email: str) -> list[str]:
+        reply: Final = _messages(rig, MESSAGES_SCHEMA_MODEL, marker, email, stream=stream, call_id=str(uuid.uuid4()))
+        text: Final = "".join(part.text for part in reply.content if part.type == "text")
+        return TypeAdapter(dict[str, list[str]]).validate_json(text)["recipients"]
+
+    _ = rig.provider.drain()
+    assert recipients(EMAIL) == [EMAIL, NAME]
+    sent: Final = _provider_bodies(rig)
+    assert len(sent) == 1 and "json_schema" in sent[0]
+    _ = eventually(lambda: recipients(EMAIL), lambda _: not _provider_bodies(rig))
+    assert recipients(OTHER_EMAIL) == [OTHER_EMAIL, NAME]
+    assert not _provider_bodies(rig)
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])

@@ -20,6 +20,7 @@ from litellm.litellm_core_utils.guardrail_token_map import (
 )
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler, is_server_tool_use
 from litellm.llms.anthropic.messages.stream_assembly import anthropic_sse_frames
+from litellm.llms.anthropic.messages.utils import requested_output_format
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines
 
 _STRING: Final = TypeAdapter(str)
@@ -56,19 +57,22 @@ def _restored_block(block: object, token_map: TokenMap, *, json_text: bool) -> o
             return block
 
 
-def _json_text(request_data: Mapping[str, object]) -> bool:
-    config: Final = as_str_mapping(request_data.get("output_config")) or {}
-    fmt: Final = as_str_mapping(config.get("format") or request_data.get("output_format")) or {}
-    return fmt.get("type") == "json_schema"
+def _json_format(params: Mapping[str, object]) -> bool:
+    fmt: Final = requested_output_format(params)
+    return fmt is not None and fmt.get("type") == "json_schema"
+
+
+def _json_text(request_data: Mapping[str, object], logging_obj: object) -> bool:
+    return token_maps_of(logging_obj).native_json_reply or _json_format(request_data)
 
 
 def restored_messages_reply(
-    response: object, token_map: TokenMap, request_data: Mapping[str, object], _logging_obj: object = None
+    response: object, token_map: TokenMap, request_data: Mapping[str, object], logging_obj: object = None
 ) -> object:
     blocks: Final = AnthropicMessagesHandler.response_content(response)
     if not blocks:
         return response
-    json_text: Final = _json_text(request_data)
+    json_text: Final = _json_text(request_data, logging_obj)
     content: Final = [_restored_block(block, token_map, json_text=json_text) for block in blocks]
     return _with_fields(response, {"content": content})
 
@@ -229,7 +233,8 @@ class _MessageStream:
 async def restored_messages_stream(
     stream: AsyncGenerator[str, None], token_maps: GuardrailTokenMaps, request_data: Mapping[str, object]
 ) -> AsyncGenerator[str, None]:
-    state: Final = _MessageStream(token_maps.begin_stream(), json_text=_json_text(request_data))
+    json_text: Final = _json_text(request_data, request_data.get("litellm_logging_obj"))
+    state: Final = _MessageStream(token_maps.begin_stream(), json_text=json_text)
     try:
         async with aclosing(stream):
             async for frame in _frames(stream):
@@ -254,4 +259,6 @@ def _rejects_tools(data: Mapping[str, object]) -> bool:
     return any(tool.get("type") not in (None, "custom") or "input_schema" not in tool for tool in tools)
 
 
-MESSAGES_TOKEN_MAP_ROUTE: Final = NativeTokenMapRoute("anthropic_messages", restored_messages_reply, _rejects_tools)
+MESSAGES_TOKEN_MAP_ROUTE: Final = NativeTokenMapRoute(
+    "anthropic_messages", restored_messages_reply, _rejects_tools, _json_format
+)

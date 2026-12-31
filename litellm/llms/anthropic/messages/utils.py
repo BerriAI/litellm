@@ -500,6 +500,14 @@ def object_mapping(value: object) -> Mapping[str, object] | None:
         return None
 
 
+def requested_output_format(request: Mapping[str, object]) -> Mapping[str, object] | None:
+    output_format: Final = object_mapping(request.get("output_format"))
+    if output_format is not None:
+        return output_format
+    output_config: Final = object_mapping(request.get("output_config"))
+    return None if output_config is None else object_mapping(output_config.get("format"))
+
+
 def litellm_logging_obj_from_kwargs(kwargs: Mapping[str, object]) -> "LiteLLMLoggingObject | None":
     """The logging object the bridged call logs through, when the caller supplied one."""
     from litellm.litellm_core_utils.litellm_logging import Logging
