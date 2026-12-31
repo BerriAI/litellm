@@ -34,6 +34,7 @@ _CHART_PREFIX_GROUPS: Final = tuple(
 )
 _CHART_PREFIXES: Final = _quoted_paths(_template_block("gatewayPrefixGroups"))
 _CHART_EXACT_PATHS: Final = _quoted_paths(_template_block("gatewayExactPaths"))
+_CHART_NATIVE_WEBSOCKET_PATHS: Final = _quoted_paths(_template_block("nativeWebSocketExactPaths"))
 
 
 def _backend_keeps(path: str) -> bool:
@@ -72,7 +73,7 @@ def test_ingress_sends_every_gateway_only_prefix_to_the_gateway(prefix: str) -> 
 
 @pytest.mark.parametrize("path", _GATEWAY_ONLY_EXACT_PATHS)
 def test_ingress_sends_every_gateway_only_exact_path_to_the_gateway(path: str) -> None:
-    assert path in _CHART_EXACT_PATHS or _routed_to_gateway_by_chart_prefix(path)
+    assert path in _CHART_EXACT_PATHS | _CHART_NATIVE_WEBSOCKET_PATHS or _routed_to_gateway_by_chart_prefix(path)
 
 
 @pytest.mark.parametrize("chart_prefix", sorted(_CHART_PREFIXES))
@@ -138,9 +139,14 @@ def test_appgw_sends_every_gateway_only_prefix_to_the_gateway(prefix: str) -> No
     assert _routed_to_gateway_by_appgw(prefix)
 
 
-@pytest.mark.parametrize("path", _GATEWAY_ONLY_EXACT_PATHS)
+@pytest.mark.parametrize("path", sorted(set(_GATEWAY_ONLY_EXACT_PATHS) - _CHART_NATIVE_WEBSOCKET_PATHS))
 def test_appgw_sends_every_gateway_only_exact_path_to_the_gateway(path: str) -> None:
     assert _routed_to_gateway_by_appgw(path)
+
+
+@pytest.mark.parametrize("path", sorted(_CHART_NATIVE_WEBSOCKET_PATHS))
+def test_appgw_leaves_each_native_websocket_path_to_extra_paths(path: str) -> None:
+    assert not _routed_to_gateway_by_appgw(path)
 
 
 @pytest.mark.parametrize("route", _GATEWAY_LLM_API_ROUTES)

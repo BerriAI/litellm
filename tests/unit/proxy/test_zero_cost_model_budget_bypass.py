@@ -1,3 +1,4 @@
+import contextvars
 """
 Tests for zero-cost model budget bypass functionality.
 
@@ -14,6 +15,7 @@ from starlette.requests import Request as StarletteRequest
 from starlette.routing import Route
 
 import litellm
+from litellm.proxy.common_utils.realtime_utils import mark_native_websocket_connection
 from litellm.constants import MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY
 from litellm.caching.caching import DualCache
 from litellm.proxy._types import (
@@ -813,11 +815,16 @@ async def test_budget_waiver_judges_the_model_request_preparation_serves(
     assert skip is expected_skip
 
 
-def test_soniox_stream_still_checks_budgets_when_token_prices_are_zero(free_and_paid_router: Router) -> None:
+def test_only_the_native_soniox_stream_checks_budgets_when_token_prices_are_zero(free_and_paid_router: Router) -> None:
     from litellm.proxy.auth.auth_checks import request_skips_budget_checks
 
+    def on_the_native_socket() -> bool:
+        mark_native_websocket_connection()
+        return request_skips_budget_checks("/soniox", "free-model", free_and_paid_router)
+
     assert request_skips_budget_checks("/chat/completions", "free-model", free_and_paid_router)
-    assert not request_skips_budget_checks("/soniox", "free-model", free_and_paid_router)
+    assert request_skips_budget_checks("/soniox", "free-model", free_and_paid_router)
+    assert not contextvars.copy_context().run(on_the_native_socket)
 
 
 @pytest.mark.asyncio

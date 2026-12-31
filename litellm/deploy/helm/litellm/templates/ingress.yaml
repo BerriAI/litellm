@@ -154,7 +154,24 @@
 {{- end -}}
 {{- end -}}
 {{- $renderedGatewayPrefixes := ternary $appgwPrefixes $gatewayPrefixes (eq $controller "appgw") -}}
-{{- $gatewayExactPaths := list "/test" "/debug/memory/summary" "/eu_jev/v1/systemone" "/soniox" -}}
+{{/*
+  /soniox, the native Soniox WebSocket, is added on alb and nginx unless an
+  ingress.extraPaths entry already routes it, so an existing values file
+  renders as before. Application Gateway allows 100 path rules per URL map,
+  so there /soniox comes only from an extraPaths entry and a chart upgrade
+  never adds a rule to a values file already at that limit.
+*/}}
+{{- $nativeWebSocketExactPaths := list "/soniox" -}}
+{{- $operatorRoutesNativeWebSocket := false -}}
+{{- range .Values.ingress.extraPaths -}}
+{{- if and (kindIs "map" .) (has (toString .path) $nativeWebSocketExactPaths) -}}
+{{- $operatorRoutesNativeWebSocket = true -}}
+{{- end -}}
+{{- end -}}
+{{- $gatewayExactPaths := list "/test" "/debug/memory/summary" "/eu_jev/v1/systemone" -}}
+{{- if not (or $operatorRoutesNativeWebSocket (eq $controller "appgw")) -}}
+{{- $gatewayExactPaths = concat $gatewayExactPaths $nativeWebSocketExactPaths -}}
+{{- end -}}
 {{- $renderedGatewayExactPaths := ternary (concat $gatewayExactPaths $appgwExactPaths) $gatewayExactPaths (eq $controller "appgw") -}}
 {{/*
   /test is gateway-only as an EXACT path (GATEWAY_EXACT_PATHS), but its

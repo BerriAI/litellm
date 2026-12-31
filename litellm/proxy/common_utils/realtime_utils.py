@@ -20,6 +20,15 @@ def on_native_websocket_connection() -> bool:
     return _NATIVE_WEBSOCKET_CONNECTION.get()
 
 
+NATIVE_WEBSOCKET_ROUTES: Final = frozenset({"/soniox"})
+
+
+def is_native_websocket_route(route: str) -> bool:
+    """Whether ``route`` is a native WebSocket path served on this very connection, the only place it is an LLM
+    route, so an operator's HTTP pass-through on the same path keeps every check it had before."""
+    return route in NATIVE_WEBSOCKET_ROUTES and on_native_websocket_connection()
+
+
 def is_fixed_model_websocket(request: object) -> bool:
     scope: Final = as_str_mapping(attribute_or_none(request, "scope"))
     return scope is not None and scope.get(FIXED_MODEL_WEBSOCKET_SCOPE_KEY) is True

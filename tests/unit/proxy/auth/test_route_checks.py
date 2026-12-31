@@ -572,6 +572,24 @@ def test_virtual_key_llm_api_routes_allows_get_mcp_server_discovery(route):
     assert result is True
 
 
+@pytest.mark.parametrize("native", [False, True])
+def test_an_llm_api_routes_key_reaches_soniox_only_on_its_native_websocket(native: bool) -> None:
+    valid_token: Final = UserAPIKeyAuth(user_id="test_user", allowed_routes=["llm_api_routes"])
+
+    def call_soniox() -> bool:
+        if native:
+            mark_native_websocket_connection()
+        return RouteChecks.is_virtual_key_allowed_to_call_route(
+            route="/soniox", valid_token=valid_token, request=_mock_request("GET")
+        )
+
+    if native:
+        assert contextvars.copy_context().run(call_soniox) is True
+        return
+    with pytest.raises(HTTPException):
+        contextvars.copy_context().run(call_soniox)
+
+
 @pytest.mark.parametrize(
     "route",
     [

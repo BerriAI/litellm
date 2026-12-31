@@ -131,7 +131,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_query_params,
 )
 from litellm.proxy.common_utils.model_listing_utils import alias_map
-from litellm.proxy.common_utils.realtime_utils import is_fixed_model_websocket
+from litellm.proxy.common_utils.realtime_utils import is_fixed_model_websocket, is_native_websocket_route
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import (
     AUTH_OBJECTS_TARGET,
@@ -1271,7 +1271,7 @@ def request_skips_budget_checks(
     request_body: Mapping[str, object] | None = None,
     http_method: str | None = None,
 ) -> bool:
-    if route == "/soniox":
+    if is_native_websocket_route(route):
         # The native stream is billed by elapsed time, regardless of token prices.
         return False
     if route_skips_budget_checks(route=route) or is_video_retrieval_request(route=route, http_method=http_method):

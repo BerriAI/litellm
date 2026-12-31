@@ -1236,6 +1236,9 @@ async def is_key_context_model_authorized(
     return True
 
 
+_is_fallback_model_authorized: Final = is_key_context_model_authorized
+
+
 async def _is_within_all_fallback_model_budgets(
     valid_token: UserAPIKeyAuth,
     model_max_budget_limiter: _EveryModelBudgetLimiter,
