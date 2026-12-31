@@ -1,10 +1,12 @@
 import itertools
 import json
+import re
 import threading
 from collections.abc import Iterator
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final
 from unittest.mock import patch
 from urllib.parse import parse_qs
@@ -23,6 +25,7 @@ from litellm.completion_extras.litellm_responses_transformation.handler import (
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.types.utils import ModelResponse
 
 MODEL = "openai.gpt-5.5"
@@ -316,14 +319,14 @@ _SECRET_VALUES: Final = (
 )
 
 
-class _StartsWith(str):
+class _Matches(str):
     def __eq__(self, other: object, /) -> bool:
-        return isinstance(other, str) and other.startswith(self)
+        return isinstance(other, str) and re.fullmatch(self, other) is not None
 
     __hash__ = str.__hash__
 
 
-_ANY_TEXT: Final = _StartsWith("")
+_ANY_TEXT: Final = _Matches(r"(?s).+")
 
 
 def _bearer(token: str) -> dict[str, str]:
@@ -332,7 +335,10 @@ def _bearer(token: str) -> dict[str, str]:
 
 def _sigv4(access_key_id: str, session_token: str) -> dict[str, str]:
     return {
-        "authorization": _StartsWith(f"AWS4-HMAC-SHA256 Credential={access_key_id}/"),
+        "authorization": _Matches(
+            rf"AWS4-HMAC-SHA256 Credential={re.escape(access_key_id)}/\d{{8}}/us-east-1/bedrock/aws4_request, "
+            r"SignedHeaders=\S+, Signature=[0-9a-f]{64}"
+        ),
         "x-amz-security-token": session_token,
     }
 
@@ -379,7 +385,19 @@ _AZURE_BRIDGE: Final = {
     "api_base": _BRIDGED_HOST,
     "api_version": "2025-04-01-preview",
 }
+_AZURE_O_SERIES_BRIDGE: Final = {**_AZURE_BRIDGE, "model": "azure/responses/o4-mini"}
 _AZURE_AI_BRIDGE: Final = {"model": "azure_ai/responses/gpt-6.2-sol", "api_base": f"{_BRIDGED_HOST}/openai/v1"}
+_FOUNDRY_AGENT_BRIDGE: Final = {
+    "model": "azure_ai/agents/unit-agent",
+    "api_base": f"{_BRIDGED_HOST}/api/projects/unit-project",
+}
+_FOUNDRY_AGENT_FIELDS: Final = {"agent_reference": {"type": "agent_reference", "name": "unit-agent"}}
+_JSON_BRIDGED_PROVIDERS: Final = tuple(
+    slug
+    for slug in JSONProviderRegistry.list_providers()
+    if JSONProviderRegistry.serves_endpoint(slug, None, "/v1/responses")
+)
+_JSON_BRIDGED_FIELDS: Final = MappingProxyType({"parasail": {"store": False}})
 _BEDROCK_BRIDGE: Final = {"model": "bedrock/in.openai.gpt-5.6-luna", "aws_bedrock_runtime_endpoint": _BRIDGED_HOST}
 _BEDROCK_MANTLE_BRIDGE: Final = {"model": "bedrock_mantle/openai.gpt-6.3-astra", "api_base": f"{_BRIDGED_HOST}/v1"}
 _VERTEX_MUSE_BRIDGE: Final = {
@@ -496,12 +514,6 @@ def _offline_logins(
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
 
 
-_TOKEN_ALIAS_LEAKS: Final = pytest.mark.xfail(
-    strict=True,
-    reason="BUG: the token alias reaches the request body as token and no Authorization header is sent",
-)
-
-
 def _bridged_call(call: dict[str, object]) -> dict[str, object]:
     return {
         **call,
@@ -515,12 +527,16 @@ def _bridged_call(call: dict[str, object]) -> dict[str, object]:
 def _assert_credentials_only_in_auth_headers(
     request: httpx.Request, sent_headers: dict[str, str], sent_fields: dict[str, object]
 ) -> None:
-    other_headers: Final = [value for name, value in request.headers.items() if name not in sent_headers]
+    unsigned_parts: Final = "\n".join(
+        (
+            str(request.url),
+            request.content.decode(),
+            *(value for name, value in request.headers.items() if name not in sent_headers),
+        )
+    )
     assert request.url.path.endswith("/responses"), request.url
     assert {name: request.headers.get(name) for name in sent_headers} == sent_headers
-    assert [
-        secret for secret in _SECRET_VALUES if secret in str(request.url) or secret in "\n".join(other_headers)
-    ] == []
+    assert [secret for secret in _SECRET_VALUES if secret in unsigned_parts] == []
     assert json.loads(request.content) == {
         **sent_fields,
         "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
@@ -572,24 +588,10 @@ def _assert_credentials_only_in_auth_headers(
             id="azure-entra_token_provider",
         ),
         pytest.param(
-            {**_AZURE_BRIDGE, "token": _UNIT_ENTRA_TOKEN},
-            _ENTRA_BEARER,
-            {"model": "gpt-6.2-sol"},
-            id="azure-entra_token_alias",
-            marks=_TOKEN_ALIAS_LEAKS,
-        ),
-        pytest.param(
             {**_AZURE_AI_BRIDGE, "api_key": _UNIT_API_KEY},
             _AZURE_API_KEY,
             {"model": "gpt-6.2-sol"},
             id="azure_ai-api_key",
-        ),
-        pytest.param(
-            {**_AZURE_AI_BRIDGE, "token": _UNIT_ENTRA_TOKEN},
-            _ENTRA_BEARER,
-            {"model": "gpt-6.2-sol"},
-            id="azure_ai-entra_token_alias",
-            marks=_TOKEN_ALIAS_LEAKS,
         ),
         pytest.param(
             {**_AZURE_AI_BRIDGE, "azure_ad_token": _UNIT_ENTRA_TOKEN},
@@ -614,6 +616,36 @@ def _assert_credentials_only_in_auth_headers(
             _ENTRA_BEARER,
             {"model": "gpt-6.2-sol"},
             id="azure_ai-entra_token_provider",
+        ),
+        pytest.param(
+            {**_AZURE_O_SERIES_BRIDGE, "azure_ad_token": _UNIT_ENTRA_TOKEN},
+            _ENTRA_BEARER,
+            {"model": "o4-mini"},
+            id="azure_o_series-entra_token",
+        ),
+        pytest.param(
+            {**_AZURE_O_SERIES_BRIDGE, **_ENTRA_SERVICE_PRINCIPAL},
+            _ENTRA_BEARER,
+            {"model": "o4-mini"},
+            id="azure_o_series-entra_service_principal",
+        ),
+        pytest.param(
+            {**_FOUNDRY_AGENT_BRIDGE, "api_key": _UNIT_API_KEY},
+            _API_KEY_BEARER,
+            _FOUNDRY_AGENT_FIELDS,
+            id="azure_ai_agent-api_key",
+        ),
+        pytest.param(
+            {**_FOUNDRY_AGENT_BRIDGE, "azure_ad_token": _UNIT_ENTRA_TOKEN},
+            _ENTRA_BEARER,
+            _FOUNDRY_AGENT_FIELDS,
+            id="azure_ai_agent-entra_token",
+        ),
+        pytest.param(
+            {**_FOUNDRY_AGENT_BRIDGE, **_ENTRA_SERVICE_PRINCIPAL},
+            _ENTRA_BEARER,
+            _FOUNDRY_AGENT_FIELDS,
+            id="azure_ai_agent-entra_service_principal",
         ),
         pytest.param(
             {**_BEDROCK_BRIDGE, **_AWS_SESSION},
@@ -763,10 +795,55 @@ def _assert_credentials_only_in_auth_headers(
             id="fireworks_ai-api_key",
         ),
         pytest.param(
+            {
+                "model": "volcengine/responses/doubao-seed-2-0-pro",
+                "api_base": f"{_BRIDGED_HOST}/api/v3",
+                "api_key": _UNIT_API_KEY,
+            },
+            _API_KEY_BEARER,
+            {"model": "doubao-seed-2-0-pro"},
+            id="volcengine-api_key",
+        ),
+        pytest.param(
+            {"model": "manus/responses/manus-1.6", "api_base": f"{_BRIDGED_HOST}/v1", "api_key": _UNIT_API_KEY},
+            {"api_key": _UNIT_API_KEY},
+            {"model": "manus-1.6", "task_mode": "agent", "agent_profile": "manus-1.6"},
+            id="manus-api_key",
+        ),
+        pytest.param(
+            {
+                "model": "edenai/responses/openai/gpt-6.2-sol",
+                "api_base": f"{_BRIDGED_HOST}/v3/llm",
+                "api_key": _UNIT_API_KEY,
+            },
+            _API_KEY_BEARER,
+            {"model": "openai/gpt-6.2-sol"},
+            id="edenai-api_key",
+        ),
+        pytest.param(
+            {
+                "model": "bigmodel/responses/glm-5.3",
+                "api_base": f"{_BRIDGED_HOST}/api/paas/v4",
+                "api_key": _UNIT_API_KEY,
+            },
+            _API_KEY_BEARER,
+            {"model": "glm-5.3"},
+            id="bigmodel-api_key",
+        ),
+        pytest.param(
             {"model": "meta/sam-3.1", "api_base": f"{_BRIDGED_HOST}/v1", "api_key": _UNIT_API_KEY},
             _API_KEY_BEARER,
             {"model": "sam-3.1"},
-            id="meta-api_key",
+            id="meta-api_key-default_route",
+        ),
+        *(
+            pytest.param(
+                {"model": f"{slug}/responses/unit-model", "api_base": f"{_BRIDGED_HOST}/v1", "api_key": _UNIT_API_KEY},
+                _API_KEY_BEARER,
+                {"model": "unit-model", **_JSON_BRIDGED_FIELDS.get(slug, {})},
+                id=f"{slug}-api_key",
+            )
+            for slug in _JSON_BRIDGED_PROVIDERS
         ),
         pytest.param(
             {"model": "chatgpt/gpt-5.5"},
@@ -804,6 +881,73 @@ async def test_bridged_responses_request_carries_credentials_only_in_its_auth_he
     _assert_credentials_only_in_auth_headers(route.calls.last.request, sent_headers, sent_fields)
 
 
+@pytest.mark.parametrize("sync", [True, False], ids=["completion", "acompletion"])
+@pytest.mark.parametrize(
+    ("deployment", "sent_headers", "sent_fields"),
+    [
+        pytest.param(
+            {**_AZURE_BRIDGE, **_ENTRA_SERVICE_PRINCIPAL},
+            _ENTRA_BEARER,
+            {"model": "gpt-6.2-sol"},
+            id="azure-entra_service_principal",
+        ),
+        pytest.param(
+            {**_BEDROCK_BRIDGE, **_AWS_SESSION},
+            _SIGV4_HEADERS,
+            {"model": "in.openai.gpt-5.6-luna"},
+            id="bedrock-aws_sigv4",
+        ),
+    ],
+)
+@pytest.mark.usefixtures("_offline_logins")
+async def test_router_deployment_settings_stay_out_of_the_bridged_body(
+    deployment: dict[str, object], sent_headers: dict[str, str], sent_fields: dict[str, object], sync: bool
+) -> None:
+    llm_router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "bridged",
+                "litellm_params": {**deployment, "tpm": 1000, "rpm": 10, "tags": ["unit-tag"]},
+                "model_info": {"id": "unit-deployment", "base_model": "unit-base-model"},
+            }
+        ]
+    )
+    with respx.mock(assert_all_called=True) as router:
+        route: Final = router.post(url__startswith=_BRIDGED_HOST).mock(
+            return_value=httpx.Response(200, json=_AZURE_RESPONSES_REPLY)
+        )
+        if sync:
+            llm_router.completion(**_bridged_call({"model": "bridged"}))
+        else:
+            await llm_router.acompletion(**_bridged_call({"model": "bridged"}))
+
+    _assert_credentials_only_in_auth_headers(
+        route.calls.last.request, sent_headers, sent_fields if sync else {**sent_fields, "stream": False}
+    )
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="BUG: the Azure token alias reaches the request body. Once it is sent as a header or refused, "
+    "make this a normal test of that behavior",
+)
+@pytest.mark.parametrize("sync", [True, False], ids=["completion", "acompletion"])
+@pytest.mark.usefixtures("_offline_logins")
+async def test_bridged_azure_token_alias_stays_out_of_the_request_body(sync: bool) -> None:
+    call: Final = _bridged_call({**_AZURE_BRIDGE, "token": _UNIT_ENTRA_TOKEN})
+    with respx.mock(assert_all_called=False) as router:
+        route: Final = router.post(url__startswith=_BRIDGED_HOST).mock(
+            return_value=httpx.Response(200, json=_AZURE_RESPONSES_REPLY)
+        )
+        if sync:
+            litellm.completion(**call)
+        else:
+            await litellm.acompletion(**call)
+
+    assert [sent.request.url for sent in route.calls if _UNIT_ENTRA_TOKEN in sent.request.content.decode()] == []
+
+
 async def _streamed_chunks(call: dict[str, object], sync: bool) -> list[object]:
     if sync:
         return list(litellm.completion(**call, stream=True))
@@ -828,6 +972,12 @@ _STREAMED_REPLY: Final = "".join(
             _API_KEY_BEARER,
             {"model": "gpt-6.2-sol"},
             id="openai-api_key",
+        ),
+        pytest.param(
+            {**_AZURE_BRIDGE, "azure_ad_token": _UNIT_ENTRA_TOKEN},
+            _ENTRA_BEARER,
+            {"model": "gpt-6.2-sol"},
+            id="azure-entra_token",
         ),
         pytest.param(
             {**_AZURE_BRIDGE, **_ENTRA_SERVICE_PRINCIPAL},
@@ -869,6 +1019,74 @@ async def test_streamed_bridged_responses_request_carries_credentials_only_in_it
 
     assert chunks
     _assert_credentials_only_in_auth_headers(route.calls.last.request, sent_headers, {**sent_fields, "stream": True})
+
+
+_MESSAGES_PROXY_ADDED_FIELDS: Final = {
+    "litellm_metadata": {"user_api_key_alias": "unit-key", "headers": _CALLER_HEADERS},
+    "proxy_server_request": {
+        "url": "http://0.0.0.0:4000/v1/messages",
+        "method": "POST",
+        "headers": _CALLER_HEADERS,
+        "body": {},
+    },
+    "secret_fields": {"raw_headers": _CALLER_HEADERS},
+}
+
+
+@pytest.mark.parametrize(
+    ("call", "sent_headers", "sent_fields"),
+    [
+        pytest.param(
+            {"model": "openai/responses/gpt-6.2-sol", "api_base": f"{_BRIDGED_HOST}/v1", "api_key": _UNIT_API_KEY},
+            _API_KEY_BEARER,
+            {"model": "gpt-6.2-sol", "include": ["reasoning.encrypted_content"]},
+            id="openai-api_key",
+        ),
+        pytest.param(
+            {**_AZURE_BRIDGE, "azure_ad_token": _UNIT_ENTRA_TOKEN},
+            _ENTRA_BEARER,
+            {"model": "gpt-6.2-sol"},
+            id="azure-entra_token",
+        ),
+        pytest.param(
+            {**_AZURE_BRIDGE, **_ENTRA_SERVICE_PRINCIPAL},
+            _ENTRA_BEARER,
+            {"model": "gpt-6.2-sol"},
+            id="azure-entra_service_principal",
+        ),
+        pytest.param(
+            {**_BEDROCK_BRIDGE, **_AWS_SESSION},
+            _SIGV4_HEADERS,
+            {"model": "in.openai.gpt-5.6-luna"},
+            id="bedrock-aws_sigv4",
+        ),
+        pytest.param(
+            {**_VERTEX_MUSE_BRIDGE, "vertex_credentials": _VERTEX_AUTHORIZED_USER},
+            _GOOGLE_BEARER,
+            {"model": "muse-spark-1.3", "store": False},
+            id="vertex_ai-vertex_credentials",
+        ),
+    ],
+)
+@pytest.mark.usefixtures("_offline_logins")
+async def test_anthropic_messages_call_reaches_the_bridge_with_credentials_only_in_its_auth_headers(
+    call: dict[str, object], sent_headers: dict[str, str], sent_fields: dict[str, object]
+) -> None:
+    with respx.mock(assert_all_called=True) as router:
+        route: Final = router.post(url__startswith=_BRIDGED_HOST).mock(
+            return_value=httpx.Response(200, json=_AZURE_RESPONSES_REPLY)
+        )
+        await litellm.anthropic.messages.acreate(
+            **call,
+            **_MESSAGES_PROXY_ADDED_FIELDS,
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=16,
+            extra_body={"custom_key": "kept"},
+        )
+
+    _assert_credentials_only_in_auth_headers(
+        route.calls.last.request, sent_headers, {**sent_fields, "max_output_tokens": 16}
+    )
 
 
 @pytest.mark.parametrize(
