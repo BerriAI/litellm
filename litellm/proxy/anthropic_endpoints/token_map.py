@@ -11,6 +11,7 @@ from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mappi
 from litellm.litellm_core_utils.guardrail_token_map import (
     GuardrailTokenMaps,
     NativeTokenMapRoute,
+    StreamingJsonReply,
     StreamingTokenText,
     TokenMap,
     restored_json,
@@ -108,55 +109,12 @@ def _event_frame(event: Mapping[str, object], raw: str = "") -> str:
     return "\n".join((*header, f"data: {json.dumps(event, ensure_ascii=False)}", "", ""))
 
 
-class _StructuredText:
-    """A quoted JSON value can contain JSON of its own. Its closing quote settles the escaping level."""
-
-    def __init__(self, token_map: TokenMap) -> None:
-        self._tokens: Final = token_map
-        self._prose: Final = StreamingTokenText(token_map, as_json=True)
-        self._document: bool | None = None
-        self._quoted: io.StringIO | None = None
-        self._escaped: bool = False
-
-    def append(self, text: str) -> str:
-        if self._document is None:
-            start: Final = text.lstrip()
-            if not start:
-                return text
-            self._document = start.startswith(("{", "["))
-        if not self._document:
-            return self._prose.append(text)
-        visible: Final = io.StringIO()
-        for char in text:
-            if self._quoted is None:
-                if char != '"':
-                    _ = visible.write(char)
-                    continue
-                self._quoted = io.StringIO()
-                _ = self._quoted.write(char)
-                continue
-            _ = self._quoted.write(char)
-            if self._escaped:
-                self._escaped = False
-            elif char == "\\":
-                self._escaped = True
-            elif char == '"':
-                _ = visible.write(restored_json_fields(self._quoted.getvalue(), self._tokens))
-                self._quoted = None
-        return visible.getvalue()
-
-    def finish(self) -> str:
-        if self._quoted is not None:
-            return restored_json_fields(self._quoted.getvalue(), self._tokens)
-        return self._prose.finish()
-
-
 class _Block:
     def __init__(self, kind: str, token_map: TokenMap, *, json_text: bool) -> None:
         self.kind: Final = kind
         self._tokens: Final = token_map
         self._document: Final = io.StringIO() if kind == "tool_use" else None
-        self._text: Final = _StructuredText(token_map) if json_text else StreamingTokenText(token_map)
+        self._text: Final = StreamingJsonReply(token_map) if json_text else StreamingTokenText(token_map)
 
     def append(self, piece: str) -> str:
         if self._document is None:

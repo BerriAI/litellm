@@ -7,6 +7,7 @@ from bisect import bisect_right
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from functools import reduce
+from io import StringIO
 from itertools import chain, groupby
 from types import MappingProxyType
 from typing import Annotated, Final, NamedTuple
@@ -251,6 +252,88 @@ def restored_json_reply(text: str, token_map: TokenMap, *, strings_only: bool = 
     if not _is_json_document(text):
         return restored_text(text, token_map, as_json=True).text
     return restored_json_fields(text, token_map) if strings_only else restored_json(text, token_map)
+
+
+class StreamingJsonReply:
+    """Release the prefix shared by JSON and prose. If their restorations differ, the completed text decides."""
+
+    def __init__(self, token_map: TokenMap) -> None:
+        self._tokens: Final = token_map
+        self._value: Final = StreamingTokenText(token_map, as_json=True)
+        self._raw: Final = StringIO()
+        self._outside = ""
+        self._released = 0
+        self._document: bool | None = None
+        self._quoted = False
+        self._start_of_string = False
+        self._nested: StringIO | None = None
+        self._wait = False
+
+    @property
+    def has_pending(self) -> bool:
+        return self._wait or self._nested is not None or self._value.has_pending
+
+    def _piece(self, piece: str, *, boundary: bool) -> str:
+        if self._quoted and self._start_of_string and piece:
+            self._start_of_string = False
+            if piece[0].isspace():
+                self._wait = True
+                return ""
+            if piece.startswith(("[", "{")):
+                self._nested = StringIO()
+        if self._nested is not None:
+            _ = self._nested.write(piece)
+            if not boundary:
+                return ""
+            held: Final = self._nested.getvalue()
+            self._nested = None
+            candidate: Final = _restored_part(f'"{held}"', self._tokens, strings_only=True)[1:-1]
+            prose: Final = restored_text(held, self._tokens, as_json=True).text
+            self._wait = candidate != prose
+            return "" if self._wait else candidate
+        settled: Final = self._value.append(piece) + (self._value.finish() if boundary else "")
+        if self._quoted:
+            return settled
+        raw: Final = self._outside + piece
+        if not raw.startswith(settled) or (not self._value.has_pending and raw != settled):
+            self._wait = True
+            return ""
+        self._outside = raw[len(settled) :]
+        return settled
+
+    def _visible(self, text: str) -> str:
+        if self._document is None and (start := text.lstrip()):
+            self._document = start.startswith(("{", "["))
+        if self._document is False:
+            return self._value.append(text)
+        if "\\" in text:
+            self._wait = True
+            return ""
+        pieces: Final = text.split('"')
+        visible: Final = StringIO()
+        for at, piece in enumerate(pieces):
+            _ = visible.write(self._piece(piece, boundary=(boundary := at < len(pieces) - 1)))
+            if self._wait:
+                break
+            if boundary:
+                _ = visible.write('"')
+                self._quoted = not self._quoted
+                self._start_of_string = self._quoted
+        return visible.getvalue()
+
+    def append(self, text: str) -> str:
+        if self._document is not False:
+            _ = self._raw.write(text)
+        if self._wait:
+            return ""
+        visible: Final = self._visible(text)
+        self._released += len(visible)
+        return visible
+
+    def finish(self) -> str:
+        if self._document is not False and self.has_pending:
+            return restored_json_reply(self._raw.getvalue(), self._tokens, strings_only=True)[self._released :]
+        return self._value.finish()
 
 
 @dataclass(frozen=True, slots=True)

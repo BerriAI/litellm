@@ -329,6 +329,16 @@ def _native_messages(identity: str, text: str, placeholders: list[str], stream: 
     return Reply(content_type="text/event-stream", chunks=sse_chunks(events))
 
 
+def _schema_reply(sent: str, placeholders: Sequence[str]) -> str:
+    if "bracket-prose" in sent:
+        return "[DOMAIN_1] is missing"
+    if "numeric-prose" in sent:
+        return "[42] is missing"
+    if "numbered-json" in sent:
+        return json.dumps({"name": "42", "count": 42, "nested": json.dumps({"42": "42", "count": 42})})
+    return json.dumps({"recipients": placeholders})
+
+
 def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
     def respond(request: Request) -> Reply:
         if request.method == "GET":
@@ -343,13 +353,8 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
         sent: Final = json.dumps(body.get("messages") or body.get("input"), ensure_ascii=False)
         placeholders: Final = list(dict.fromkeys(_PLACEHOLDERS.findall(sent)))
         identity: Final = "chatcmpl-" + next(iter(_MARKERS.findall(sent)), "unmarked")
-        schema_text: Final = (
-            json.dumps({"name": "42", "count": 42, "nested": json.dumps({"42": "42", "count": 42})})
-            if "numbered-json" in sent
-            else json.dumps({"recipients": placeholders})
-        )
         text: Final = (
-            schema_text
+            _schema_reply(sent, placeholders)
             if "response_format" in body or "format" in object_value(body.get("output_config") or {})
             else ""
             if body.get("tools") == TOOLS_CALLED_WITHOUT_A_WORD
@@ -835,6 +840,29 @@ def test_messages_restores_a_numeric_alias_only_in_strings(rig: Rig, stream: boo
     fields: Final = _JSON.validate_json(text)
     assert fields["name"] == NAME and fields["count"] == 42
     assert _JSON.validate_json(str(fields["nested"])) == {NAME: NAME, "count": 42}
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+@pytest.mark.parametrize(
+    ("marker", "guard", "expected"),
+    [
+        ("bracket-prose", TOKEN_MAP_DOMAINS, EMAIL.partition("@")[2] + " is missing"),
+        ("numeric-prose", TOKEN_MAP_NUMBER, "[" + json.dumps(NAME, ensure_ascii=False)[1:-1] + "] is missing"),
+    ],
+)
+def test_messages_restores_prose_starting_with_an_array_after_requesting_json(
+    rig: Rig, stream: bool, marker: str, guard: str, expected: str
+) -> None:
+    message: Final = _messages(
+        rig,
+        MESSAGES_SCHEMA_MODEL,
+        f"{marker}-{_marker()}",
+        EMAIL,
+        stream=stream,
+        call_id=str(uuid.uuid4()),
+        guardrails=(guard,),
+    )
+    assert "".join(block.text for block in message.content if block.type == "text") == expected
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
