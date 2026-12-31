@@ -1193,7 +1193,14 @@ def test_responses_refuse_a_custom_tool_inside_a_namespace(rig: Rig) -> None:
             "model": MODEL,
             "input": f"Look up {EMAIL}",
             "guardrails": [TOKEN_MAP],
-            "tools": [{"type": "namespace", "name": "contacts", "tools": [{"type": "custom", "name": "lookup"}]}],
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": "contacts",
+                    "description": "Contact lookup tools",
+                    "tools": [{"type": "custom", "name": "lookup"}],
+                }
+            ],
         },
     )
     assert response.status_code == 400 and "returned a token_map" in response.text, response.text
