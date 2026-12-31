@@ -1,7 +1,7 @@
 import json
 import re
 from collections.abc import AsyncGenerator, AsyncIterable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import partial, reduce
 from itertools import chain, compress, groupby
 from types import MappingProxyType
@@ -98,7 +98,6 @@ _REFERENCE_NAME_KEYS: Final = MappingProxyType(
 )
 _COMPACTION_BLOCK_TYPE: Final = "compaction"
 _DIRECTIVE_FIELD: Final = "output_config"
-_CHAT_CALL_TYPES: Final = frozenset({CallTypes.completion, CallTypes.acompletion})
 _DECLARATION_KEYS: Final = ("functionDeclarations", "function_declarations")
 _NON_TOOL_PART_KEYS: Final = frozenset({*_DECLARATION_KEYS, "cachePoint", "type"})
 _TOOL_CONFIG_KEYS: Final = ("toolConfig", "tool_config")
@@ -625,13 +624,6 @@ def _layer_sent_tools(layer: Mapping[str, object]) -> tuple[object, ...]:
     )
 
 
-def _sent_tools(data: object) -> tuple[object, ...]:
-    return (
-        *chain.from_iterable(map(_layer_sent_tools, _request_layers(data))),
-        *_added_tool_definitions(data),
-    )
-
-
 def _sent_fields(data: object) -> Mapping[str, object]:
     return dict(chain.from_iterable(layer.items() for layer in _request_layers(data)))
 
@@ -760,7 +752,8 @@ def _without_references_in_block(block: object, names: frozenset[str]) -> object
 
 def _is_tool_change(block: object) -> bool:
     fields: Final = _object_mapping(block)
-    return fields is not None and fields.get("type") in _TOOL_CHANGE_TYPES
+    block_type: Final = fields.get("type") if fields is not None else None
+    return isinstance(block_type, str) and block_type in _TOOL_CHANGE_TYPES
 
 
 def _changed_tool_reference(block: object) -> str | None:
@@ -784,11 +777,9 @@ class _AddedTool:
     definition: object
     names: tuple[str, ...]
     recorded: bool
-    active: bool = True
 
 
-def _with_activity(tool: _AddedTool, name: str, active: bool) -> _AddedTool:
-    return replace(tool, active=active) if name in tool.names else tool
+_LastReferenceChanges: TypeAlias = Mapping[str, tuple[int, str]]
 
 
 def _recorded_tool_changes(block: object) -> Sequence[object]:
@@ -804,16 +795,31 @@ def _tool_changes_in(block: object) -> tuple[tuple[object, bool], ...]:
     return ((block, False),) if _is_tool_change(block) else ()
 
 
-def _after_tool_change(added: tuple[_AddedTool, ...], change: tuple[object, bool]) -> tuple[_AddedTool, ...]:
+def _last_reference_changes(changes: Sequence[tuple[object, bool]]) -> _LastReferenceChanges:
+    references: Final = (
+        (position, reference)
+        for position, (block, _) in enumerate(changes)
+        if (reference := _tool_reference_change(block)) is not None
+    )
+    return MappingProxyType({name: (position, action) for position, (action, name) in references})
+
+
+def _still_added(position: int, names: Sequence[str], last_changes: _LastReferenceChanges) -> bool:
+    later: Final = tuple(
+        last_changes[name] for name in names if name in last_changes and last_changes[name][0] > position
+    )
+    return max(later)[1] == "tool_addition" if later else True
+
+
+def _added_tool_at(
+    position: int, change: tuple[object, bool], last_changes: _LastReferenceChanges
+) -> _AddedTool | None:
     block, recorded = change
     definition: Final = anthropic_inline_tool_definition(block)
-    if definition is not None:
-        return (*added, _AddedTool(definition, anthropic_tool_names(definition), recorded))
-    reference: Final = _tool_reference_change(block)
-    if reference is None:
-        return added
-    action, name = reference
-    return tuple(_with_activity(tool, name, action == "tool_addition") for tool in added)
+    if definition is None:
+        return None
+    names: Final = anthropic_tool_names(definition)
+    return _AddedTool(definition, names, recorded) if _still_added(position, names, last_changes) else None
 
 
 def _content_blocks(data: object) -> Iterable[object]:
@@ -821,19 +827,17 @@ def _content_blocks(data: object) -> Iterable[object]:
 
 
 def _added_tools(data: object) -> tuple[_AddedTool, ...]:
-    initial: Final[tuple[_AddedTool, ...]] = ()
-    added: Final = reduce(
-        _after_tool_change, chain.from_iterable(map(_tool_changes_in, _content_blocks(data))), initial
+    changes: Final = tuple(chain.from_iterable(map(_tool_changes_in, _content_blocks(data))))
+    last_changes: Final = _last_reference_changes(changes)
+    added: Final = (_added_tool_at(position, change, last_changes) for position, change in enumerate(changes))
+    return tuple(tool for tool in added if tool is not None)
+
+
+def _sent_tools(data: object, added: Sequence[_AddedTool]) -> tuple[object, ...]:
+    return (
+        *chain.from_iterable(map(_layer_sent_tools, _request_layers(data))),
+        *(tool.definition for tool in added),
     )
-    return tuple(tool for tool in added if tool.active)
-
-
-def _is_one_of(value: object, candidates: Sequence[object]) -> bool:
-    return any(value is candidate for candidate in candidates)
-
-
-def _added_tool_definitions(data: object) -> tuple[object, ...]:
-    return tuple(tool.definition for tool in _added_tools(data))
 
 
 def _allowed_tool_entries(tool_choice: Mapping[str, object]) -> Sequence[object] | None:
@@ -1472,14 +1476,16 @@ class ToolPermissionGuardrail(CustomGuardrail):
         bridged_calls: Final = MappingProxyType(
             {sent_name: ((tool.full_name, tool.name),) for sent_name, tool in _bridged_tools(data).items()}
         )
-        sent_tools: Final = _sent_tools(_REQUEST_DATA.validate_python(data))
+        request: Final = _REQUEST_DATA.validate_python(data)
+        added: Final = _added_tools(request)
+        sent_tools: Final = _sent_tools(request, added)
         code_execution_calls: Final = _code_execution_judged_calls(_with_implied_code_execution(sent_tools))
         member_names: Final = tuple(chain.from_iterable(map(self._bare_member_names, sent_tools)))
         if not member_names:
             return _ReturnedCalls(named=bridged_calls, code_execution=code_execution_calls)
         top_level_tools: Final = (tool for tool in sent_tools if not _is_namespace(tool))
         top_level_names: Final = frozenset(name for name in map(declared_function_name, top_level_tools) if name)
-        listed: Final = frozenset(name for name, _ in self._collect_request_tools(data) if name is not None)
+        listed: Final = frozenset(name for name, _ in self._collect_request_tools(data, added) if name is not None)
         own_names: Final = frozenset(bare for _, bare in member_names if bare in listed) | top_level_names
         returned_members: Final = _grouped_values(
             chain(
@@ -1676,18 +1682,20 @@ class ToolPermissionGuardrail(CustomGuardrail):
     def _forced_layer_names(self, layer: Mapping[str, object]) -> tuple[str | None, ...]:
         return (self._get_named_tool_choice(layer.get("tool_choice")), self._get_named_function_call(layer))
 
-    def _collect_request_tools(self, data: Mapping[str, object]) -> tuple[_ToolTarget, ...]:
+    def _collect_request_tools(
+        self, data: Mapping[str, object], added: Sequence[_AddedTool]
+    ) -> tuple[_ToolTarget, ...]:
         request: Final = _REQUEST_DATA.validate_python(data)
         layers: Final = _request_layers(request)
         listed: Final = (
             *chain.from_iterable(map(self._listed_layer_targets, layers)),
-            *chain.from_iterable(map(self._get_request_tool_targets, _added_tool_definitions(request))),
+            *chain.from_iterable(self._get_request_tool_targets(tool.definition) for tool in added),
         )
         listed_names: Final = frozenset(name for name, _ in listed)
         forced: Final = chain.from_iterable(map(self._forced_layer_names, layers))
         replayed: Final = map(_function_tool_name, replayed_tool_search_tools(request))
         input_tools: Final = _tools_in_items(tuple(chain.from_iterable(map(_input_items, layers))))
-        implied_tools: Final = _implied_code_execution_tools(_sent_tools(request))
+        implied_tools: Final = _implied_code_execution_tools(_sent_tools(request, added))
         return (
             *listed,
             *((name, "function") for name in forced if name is not None and name not in listed_names),
@@ -1831,7 +1839,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
         denied_targets: frozenset[_ToolTarget],
         denied_names: frozenset[str],
         removed_names: frozenset[str],
-        effective_definitions: Sequence[object],
+        effective_definition_ids: frozenset[int],
     ) -> tuple[object, ...]:
         if not _is_tool_change(block):
             return (_without_references_in_block(block, removed_names),)
@@ -1844,7 +1852,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
             return (block,)
         if not removed_names.isdisjoint(anthropic_tool_names(definition)):
             return ()
-        if not _is_one_of(definition, effective_definitions):
+        if id(definition) not in effective_definition_ids:
             return (block,)
         kept: Final = self._kept_tool_list((definition,), denied_targets, denied_names)
         if kept == (definition,):
@@ -1857,7 +1865,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
         denied_targets: frozenset[_ToolTarget],
         denied_names: frozenset[str],
         removed_names: frozenset[str],
-        effective_definitions: Sequence[object],
+        effective_definition_ids: frozenset[int],
     ) -> tuple[object, ...]:
         fields: Final = _object_mapping(message)
         content: Final = _object_list(fields.get("content")) if fields is not None else None
@@ -1870,7 +1878,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
             denied_targets=denied_targets,
             denied_names=denied_names,
             removed_names=removed_names,
-            effective_definitions=effective_definitions,
+            effective_definition_ids=effective_definition_ids,
         )
         kept: Final = list(chain.from_iterable(map(kept_block, content)))
         if kept or not any(map(_is_tool_change, content)):
@@ -1904,7 +1912,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
         self,
         data: dict[str, object],
         denied_targets: frozenset[_ToolTarget],
-        added_tools_reach_the_model: bool,
+        added: Sequence[_AddedTool],
     ):
         """
         Remove denied tools from the request, and relax any tool_choice that would still require one
@@ -1919,7 +1927,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
         kept_layers: Final = tuple(
             self._kept_layer(layer, denied_targets, denied_names) for layer in _request_layers(request)
         )
-        inline_tools: Final = _added_tool_definitions(request)
+        inline_tools: Final = tuple(tool.definition for tool in added)
 
         sent_tools: Final = (*_layer_sent_tools(_sent_fields(request)), *inline_tools)
         kept_sent: Final = reduce(_KeptLayer.overlaid_by, kept_layers)
@@ -1932,11 +1940,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
         kept_types: Final = self._tool_types_in(kept_sent_tools)
         removed_types: Final = self._tool_types_in(sent_tools) - kept_types
 
-        tools_remain: Final = (
-            bool(kept_listed_tools)
-            or bool(kept_sent.mcp_servers)
-            or (added_tools_reach_the_model and bool(kept_added_tools))
-        )
+        tools_remain: Final = bool(kept_listed_tools) or bool(kept_sent.mcp_servers)
         rewrite_choice: Final = partial(
             self._rewritten_tool_choice,
             removed_names=removed_names,
@@ -1958,7 +1962,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
                 denied_targets=denied_targets,
                 denied_names=denied_names,
                 removed_names=removed_names,
-                effective_definitions=inline_tools,
+                effective_definition_ids=frozenset(map(id, inline_tools)),
             )
             data["messages"] = list(  # rebind-ok: rewrite mode edits the request in place
                 chain.from_iterable(map(kept_message, messages))
@@ -2094,7 +2098,8 @@ class ToolPermissionGuardrail(CustomGuardrail):
         if data.get("web_search_options") is not None and self._denies_web_search():
             record_web_search_denied(data)
 
-        new_tools: Final = self._collect_request_tools(data)
+        added: Final = _added_tools(_REQUEST_DATA.validate_python(data))
+        new_tools: Final = self._collect_request_tools(data, added)
         if not new_tools:
             verbose_proxy_logger.debug(
                 "Tool Permission Guardrail: not running guardrail. No tools or functions in data"
@@ -2102,7 +2107,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
             return data
 
         bridged: Final = _bridged_tools(_REQUEST_DATA.validate_python(data))
-        sent_tools: Final = _with_implied_code_execution(_sent_tools(_REQUEST_DATA.validate_python(data)))
+        sent_tools: Final = _with_implied_code_execution(_sent_tools(_REQUEST_DATA.validate_python(data), added))
         member_names: Final = (
             *chain.from_iterable(map(self._bare_member_names, sent_tools)),
             *chain.from_iterable(map(_code_execution_call_names, sent_tools)),
@@ -2123,15 +2128,13 @@ class ToolPermissionGuardrail(CustomGuardrail):
         detection_message: Final = (
             denied[0][1]
             if denied and self.on_disallowed_action == "block"
-            else _container_denial(data, denied) or self._compacted_tool_denial(data, denied)
+            else _container_denial(data, denied) or self._compacted_tool_denial(data, denied, added)
         )
         if detection_message is not None:
             raise _policy_violation(detection_message)
 
         if denied:
-            self._modify_request_with_permission_errors(
-                data, frozenset(target for target, _ in denied), call_type not in _CHAT_CALL_TYPES
-            )
+            self._modify_request_with_permission_errors(data, frozenset(target for target, _ in denied), added)
 
         verbose_proxy_logger.debug("Tool Permission Guardrail Pre-Call Hook: All tools allowed")
 
@@ -2139,11 +2142,10 @@ class ToolPermissionGuardrail(CustomGuardrail):
         return data
 
     def _compacted_tool_denial(
-        self, data: Mapping[str, object], denied: Sequence[tuple[_ToolTarget, str]]
+        self, data: Mapping[str, object], denied: Sequence[tuple[_ToolTarget, str]], added: Sequence[_AddedTool]
     ) -> str | None:
         if not denied:
             return None
-        added: Final = _added_tools(_REQUEST_DATA.validate_python(data))
         recorded: Final = tuple(tool.definition for tool in added if tool.recorded)
         targets: Final = frozenset(
             chain.from_iterable(map(self._get_request_tool_targets, _with_implied_code_execution(recorded)))

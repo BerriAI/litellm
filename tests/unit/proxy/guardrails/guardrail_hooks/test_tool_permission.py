@@ -3445,12 +3445,13 @@ class TestToolPermissionGuardrailAnthropicMessages:
         ("call_type", "tool_choice", "sent_choice"),
         [
             ("acompletion", "required", "none"),
-            ("anthropic_messages", {"type": "any"}, {"type": "any"}),
-            ("pass_through_endpoint", {"type": "any"}, {"type": "any"}),
+            ("anthropic_messages", {"type": "any"}, {"type": "none"}),
+            ("pass_through_endpoint", {"type": "any"}, {"type": "none"}),
+            ("anthropic_messages", {"type": "tool", "name": "get_time"}, {"type": "none"}),
         ],
-        ids=["chat_drops_the_added_tool", "messages_keeps_it", "pass_through_keeps_it"],
+        ids=["chat_required", "messages_any", "pass_through_any", "messages_named_added_tool"],
     )
-    async def test_pre_call_rewrite_keeps_a_forced_choice_only_where_a_tool_addition_tool_reaches_claude(
+    async def test_pre_call_rewrite_relaxes_a_forced_choice_once_no_listed_tool_is_left(
         self, call_type: CallTypesLiteral, tool_choice: object, sent_choice: object
     ) -> None:
         guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "rewrite")
@@ -3467,22 +3468,26 @@ class TestToolPermissionGuardrailAnthropicMessages:
         assert (result["tools"], result["tool_choice"]) == ([], sent_choice)
 
     @pytest.mark.asyncio
-    async def test_pre_call_rewrite_keeps_a_forced_choice_naming_an_allowed_tool_addition_tool(self) -> None:
-        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], "rewrite")
-        get_time = self._tool_addition({"name": "get_time", "input_schema": {"type": "object"}})
+    @pytest.mark.parametrize("block_type", [["text"], {"kind": "text"}], ids=["list", "dict"])
+    @pytest.mark.parametrize(
+        ("on_disallowed_action", "tool_names"),
+        [("block", ["get_time"]), ("rewrite", ["get_time", "delete_user"])],
+        ids=["block", "rewrite"],
+    )
+    async def test_pre_call_leaves_a_block_with_a_malformed_type_for_the_provider_to_reject(
+        self, block_type: object, on_disallowed_action: Literal["block", "rewrite"], tool_names: list[str]
+    ) -> None:
+        guardrail = self._pre_call([{"id": "deny", "tool_name": r"^delete_user$", "decision": "deny"}], on_disallowed_action)
+        malformed = {"role": "user", "content": [{"type": block_type, "text": "hi"}]}
         data = {
-            **self._request_adding_tools(
-                get_time, self._tool_addition({"name": "delete_user", "input_schema": {"type": "object"}})
-            ),
-            "tool_choice": {"type": "tool", "name": "get_time"},
+            "model": "claude-opus-5-6",
+            "tools": [{"name": name, "input_schema": {"type": "object"}} for name in tool_names],
+            "messages": [malformed],
         }
 
-        result = await self._run_pre_call(guardrail, data, "anthropic_messages")
+        result = await self._run_pre_call(guardrail, copy.deepcopy(data), "anthropic_messages")
 
-        assert (result["tool_choice"], result["messages"][1]["content"]) == (
-            {"type": "tool", "name": "get_time"},
-            [get_time],
-        )
+        assert result["messages"] == [malformed]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("action", ["tool_addition", "tool_removal"])
