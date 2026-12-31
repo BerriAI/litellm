@@ -5309,6 +5309,51 @@ def test_a_header_the_named_credential_fills_or_a_null_request_field_keeps_off_i
 
 
 @pytest.mark.parametrize(
+    ("caller_header", "call_type", "caller_failure"),
+    [
+        pytest.param("openai-organization", "acompletion", True, id="other_spelling_goes_out_beside_it_on_chat"),
+        pytest.param("OpenAI-Organization", "acompletion", False, id="same_spelling_is_replaced_on_chat"),
+        pytest.param("openai-organization", "aresponses", False, id="any_spelling_is_replaced_on_responses"),
+    ],
+)
+def test_a_caller_header_the_deployment_extra_headers_set_is_judged_by_how_the_route_merges_them(
+    caller_header: str, call_type: str, caller_failure: bool
+) -> None:
+    deployment: Final = Deployment(
+        model_name="shared-model",
+        litellm_params={
+            "model": "openai/gpt-6.2-sol",
+            "api_key": "configured-key",
+            "extra_headers": {"OpenAI-Organization": "org-configured"},
+        },
+    )
+    details: Final = {"litellm_params": {"headers": {caller_header: "org-caller"}}, "call_type": call_type}
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _ORGANIZATION_REJECTED) is caller_failure
+
+
+@pytest.mark.parametrize(
+    ("caller_key", "caller_failure"),
+    [
+        pytest.param("process-revoked-key", False, id="caller_sends_the_process_key"),
+        pytest.param("caller-key", True, id="caller_sends_its_own_key"),
+    ],
+)
+def test_a_caller_key_header_equal_to_the_process_key_a_keyless_deployment_uses_is_the_deployment_own(
+    caller_key: str, caller_failure: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "api_key", None)
+    monkeypatch.setenv("OPENAI_API_KEY", "process-revoked-key")
+    deployment: Final = Deployment(model_name="shared-model", litellm_params={"model": "openai/gpt-6.2-sol"})
+    details: Final = {
+        "litellm_params": {"extra_headers": {"Authorization": f"Bearer {caller_key}"}},
+        "call_type": "acompletion",
+    }
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is caller_failure
+
+
+@pytest.mark.parametrize(
     "api_key",
     [
         pytest.param("os.environ/QA_DEPLOYMENT_KEY", id="env_reference"),

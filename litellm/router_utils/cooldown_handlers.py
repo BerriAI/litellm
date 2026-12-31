@@ -1082,31 +1082,40 @@ def is_missing_caller_api_key_failure(
 
 
 def _has_shared_provider_key(deployment: Deployment) -> bool:
-    """Whether a keyless call to the deployment still authenticates with a key the process holds for everyone:
-    a global litellm key, or a key one of the provider's own lookups resolves from the environment."""
+    return bool(_shared_provider_keys(deployment))
+
+
+def _shared_provider_keys(deployment: Deployment) -> tuple[str, ...]:
+    """The keys a keyless call to the deployment still authenticates with, which the process holds for everyone: a
+    global litellm key, or a key one of the provider's own lookups resolves from the environment."""
     model: Final = deployment.litellm_params.model
     provider: Final = deployment.litellm_params.custom_llm_provider or inferred_provider(model)
-    if litellm.api_key:
-        return True
     if provider is None:
-        return False
+        return _non_blank_keys((litellm.api_key,))
     from litellm.utils import (
         _ALTERNATE_KEY_ENV_VARS,  # pyright: ignore[reportPrivateUsage]  # the names validate_environment accepts
     )
 
     variable: Final = f"{provider.upper()}_API_KEY"
-    if getattr(litellm, f"{provider}_key", None) or any(
-        os.environ.get(name) for name in (variable, *_ALTERNATE_KEY_ENV_VARS.get(variable, ()))
-    ):
-        return True
-    return any(_resolves_a_key(lookup, model, provider) for lookup in (_routing_key, _model_info_key))
+    return _non_blank_keys(
+        (
+            litellm.api_key,
+            getattr(litellm, f"{provider}_key", None),
+            *(os.environ.get(name) for name in (variable, *_ALTERNATE_KEY_ENV_VARS.get(variable, ()))),
+            *(_resolved_key(lookup, model, provider) for lookup in (_routing_key, _model_info_key)),
+        )
+    )
 
 
-def _resolves_a_key(lookup: Callable[[str, str], object], model: str, provider: str) -> bool:
+def _non_blank_keys(candidates: Sequence[object]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(key for key in candidates if isinstance(key, str) and key.strip()))
+
+
+def _resolved_key(lookup: Callable[[str, str], object], model: str, provider: str) -> object:
     try:
-        return bool(lookup(model, provider))
+        return lookup(model, provider)
     except Exception:  # noqa: BLE001  # a provider the lookup does not know resolves no key
-        return False
+        return None
 
 
 def _routing_key(model: str, provider: str) -> object:
@@ -1173,8 +1182,21 @@ def is_caller_credential_failure(
     return any(
         call_params.get(field.name) != _configured_value(configured_by_precedence, field) for field in sent
     ) or not _configured_credential_headers(
-        configured_by_precedence, provider or "", deployment.litellm_params.model, call_type
+        _with_shared_provider_keys(configured_by_precedence, deployment),
+        provider or "",
+        deployment.litellm_params.model,
+        call_type,
     ).issuperset(sent_headers)
+
+
+def _with_shared_provider_keys(
+    sources: tuple[Mapping[str, object], ...], deployment: Deployment
+) -> tuple[Mapping[str, object], ...]:
+    """The configured sources, plus the process's shared provider keys a call authenticates with when none of them sets
+    an ``api_key``, so a caller header holding the deployment's own process key counts as the deployment's."""
+    if _first_configured(sources, "api_key") is not None:
+        return sources
+    return (*sources, *(MappingProxyType({"api_key": key}) for key in _shared_provider_keys(deployment)))
 
 
 def _caller_credential_headers(
@@ -1193,11 +1215,12 @@ def _caller_credential_headers(
     read_by_provider: Final = (
         caller_headers.names if caller_headers is not None and call_type in caller_headers.call_types else _NO_HEADERS
     )
+    replaced: Final = _replaced_header_names(deployment_header_names, call_type)
     headers_field: Final = MappingProxyType(
         {
             name: value
             for name, value in _spelled_credential_headers(call_params.get("headers")).items()
-            if name.lower() not in deployment_header_names
+            if _header_key(name, call_type) not in replaced
         }
     )
     scoped: Final = tuple(
@@ -1454,8 +1477,20 @@ def _uses_openai_workload_identity(sources: tuple[Mapping[str, object], ...]) ->
 def _call_extra_header_names(
     call_params: Mapping[str, object], router_defaults: Mapping[str, object], deployment: Deployment
 ) -> frozenset[str]:
-    """The headers the call's ``extra_headers`` set, which litellm applies over a caller's ``headers``."""
-    return frozenset(_credential_headers(_call_value("extra_headers", call_params, router_defaults, deployment)))
+    """The header names, as spelled, that the call's ``extra_headers`` set over a caller's ``headers``."""
+    return frozenset(
+        _spelled_credential_headers(_call_value("extra_headers", call_params, router_defaults, deployment))
+    )
+
+
+def _header_key(name: str, call_type: object) -> str:
+    """How the route merges ``extra_headers`` over ``headers``: by exact spelling, so two spellings of one header both go
+    out, except on Responses, which replaces a header in any letter case."""
+    return name.lower() if call_type in _RESPONSES_CALL_TYPES else name
+
+
+def _replaced_header_names(names: frozenset[str], call_type: object) -> frozenset[str]:
+    return frozenset(_header_key(name, call_type) for name in names)
 
 
 def _blamed(blamed_for: _AnyFailure | _OnlyStatuses, status: int) -> bool:
