@@ -50,6 +50,7 @@ from litellm import _logging as litellm_logger_settings
 from litellm._internal_context import current_request_parent_otel_span, in_post_response_phase
 from litellm._logging import format_base64_size, session_id_var, trace_id_var, verbose_logger
 from litellm._service_logger import ServiceLogging
+from litellm._version import version as litellm_version
 from litellm.caching.caching import Cache, DualCache
 from litellm.constants import (
     FAILED_PROMPT_TOKEN_ESTIMATE_KEY,
@@ -75,7 +76,7 @@ from litellm.integrations.custom_prompt_management import CustomPromptManagement
 from litellm.integrations.opentelemetry import OpenTelemetry
 from litellm.integrations.otel.logger import OpenTelemetryV2
 from litellm.integrations.prompt_cache_alerts.detector import PromptCacheAlertLogger
-from litellm.litellm_core_utils import litellm_logging, streaming_handler
+from litellm.litellm_core_utils import litellm_logging, streaming_handler, thread_pool_executor
 from litellm.litellm_core_utils.litellm_logging import (
     BilledRoundsSpend,
     Logging,
@@ -2870,6 +2871,27 @@ class TestGetRouterDeploymentModelInfo:
             info = logging_obj.get_router_deployment_model_info()
             assert info is not None
             assert info["input_cost_per_token"] == 7e-06
+        finally:
+            litellm.model_cost.pop(deployment_id, None)
+
+    @pytest.mark.parametrize("price_key", ["ocr_add_on_cost_per_page", "ocr_query_fields_cost_per_page"])
+    def test_add_on_only_deployment_pricing_counts_as_declared_pricing(self, logging_obj, price_key: str) -> None:
+        deployment_id = "deploy-ocr-add-on-only-pricing-1"
+        litellm.model_cost[deployment_id] = {
+            "id": deployment_id,
+            "litellm_provider": "azure_ai",
+            "mode": "ocr",
+            price_key: 0.5,
+        }
+        logging_obj.litellm_params = {
+            "litellm_metadata": {"model_info": {"id": deployment_id}},
+            "model": "azure_ai/doc-intelligence/prebuilt-layout",
+        }
+        logging_obj.model_call_details["model"] = "azure_ai/doc-intelligence/prebuilt-layout"
+        try:
+            info = logging_obj.get_router_deployment_model_info()
+            assert info is not None
+            assert info[price_key] == 0.5
         finally:
             litellm.model_cost.pop(deployment_id, None)
 
@@ -9424,6 +9446,69 @@ def test_a_sync_stream_whose_response_builder_fails_calls_a_success_callback_fun
     assert calls == ["ModelResponseStream"]
 
 
+def test_stream_end_success_handler_sends_a_chunk_to_a_string_callback_integration_once(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    integration: Final = _SyncStringCallbackIntegrationRecorder()
+    monkeypatch.setattr(litellm_logging, "promptLayerLogger", integration, raising=False)
+    monkeypatch.setattr("litellm.utils.callback_list", ["promptlayer"])
+    monkeypatch.setattr(litellm, "success_callback", ["promptlayer"])
+    logging_obj: Final = Logging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="completion",
+        start_time=dt_object(2026, 1, 1),
+        litellm_call_id="stream-end",
+        function_id="stream-end",
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-4o", user=None, optional_params={}, litellm_params={"litellm_call_id": "stream-end"}
+    )
+
+    logging_obj.stream_end_success_handler(ModelResponseStream(), None)
+
+    assert integration.logged_responses == ["ModelResponseStream"]
+
+
+@pytest.mark.parametrize(
+    ("callback", "integration_global"),
+    [
+        ("promptlayer", "promptLayerLogger"),
+        ("athina", "athinaLogger"),
+        ("wandb", "weightsBiasesLogger"),
+        ("traceloop", "traceloopLogger"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_async_stream_whose_response_builder_fails_sends_a_string_callback_integration_one_success(
+    monkeypatch: pytest.MonkeyPatch, callback: str, integration_global: str
+):
+    integration: Final = _SyncStringCallbackIntegrationRecorder()
+
+    def fail_to_build(**_: object) -> None:
+        raise ValueError("assembly failed")
+
+    monkeypatch.setattr(litellm_logging, integration_global, integration, raising=False)
+    monkeypatch.setattr("litellm.utils.callback_list", [callback])
+    monkeypatch.setattr(thread_pool_executor, "executor", _InlineExecutor())
+    monkeypatch.setattr(litellm, "stream_chunk_builder", fail_to_build)
+    monkeypatch.setattr(litellm, "success_callback", [callback])
+
+    stream: Final = await litellm.acompletion(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="Hello there, how are you today?",
+        stream=True,
+    )
+    assert isinstance(stream, litellm.CustomStreamWrapper)
+    async for _ in stream:
+        pass
+    await stream.logging_obj.stream_success_logged()
+
+    assert integration.logged_responses == ["ModelResponseStream"]
+
+
 @pytest.mark.asyncio
 async def test_async_success_handler_sets_standard_logging_object_for_streaming_pass_through():
     """
@@ -10752,6 +10837,26 @@ def test_get_standard_logging_object_payload_includes_litellm_call_id(logging_ob
 
     assert payload is not None
     assert payload["litellm_call_id"] == call_id
+
+
+@pytest.mark.parametrize("status", ["success", "failure"])
+def test_get_standard_logging_object_payload_names_the_running_litellm_version(
+    logging_obj: LitellmLogging, status: Literal["success", "failure"]
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+
+    now: Final = dt_object(2026, 1, 1, 12, 0, 0)
+    payload: Final = get_standard_logging_object_payload(
+        kwargs={"model": "gpt-4o", "messages": []},
+        init_response_obj={},
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status=status,
+    )
+
+    assert payload is not None
+    assert payload["litellm_version"] == litellm_version
 
 
 @pytest.mark.parametrize(
@@ -12361,6 +12466,20 @@ def test_interactions_response_is_recognized_for_logging(call_type):
         status="completed",
         usage=dict(INTERACTIONS_USAGE_BLOCK),
     )
+    assert logging_obj._is_recognized_call_type_for_logging(logging_result=response) is True
+
+
+@pytest.mark.parametrize("call_type", ["create", "acreate", "create_interaction", "acreate_interaction"])
+def test_a_completed_interaction_that_reports_no_usage_is_recognized_for_logging(call_type):
+    from litellm.types.interactions import InteractionsAPIResponse
+
+    logging_obj = _interactions_logging_obj(stream=False, call_type=call_type)
+    response = InteractionsAPIResponse(
+        model="lyria-3-clip-preview",
+        status="completed",
+        outputs=[{"type": "audio", "mime_type": "audio/mpeg", "data": "c29uZw=="}],
+    )
+
     assert logging_obj._is_recognized_call_type_for_logging(logging_result=response) is True
 
 
