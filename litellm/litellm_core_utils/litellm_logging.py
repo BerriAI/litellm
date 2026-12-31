@@ -49,6 +49,7 @@ from litellm._logging import (
     verbose_logger,
 )
 from litellm._uuid import uuid
+from litellm._version import version as litellm_version
 from litellm.batches.batch_utils import RecordedBatchCost, handle_completed_batch
 from litellm.caching.caching import DualCache
 from litellm.caching.caching_handler import LLMCachingHandler
@@ -191,6 +192,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.error_normalization import normalize_error
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+from litellm.litellm_core_utils.guardrail_token_map import GuardrailTokenMaps
 from litellm.litellm_core_utils.hidden_params import (
     HIDDEN_PARAMS_ATTR,
     get_hidden_params,
@@ -1848,6 +1850,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.failed_attempts_billed_on_success: tuple[ServedRound, ...] = ()
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
         self.logging_only_guardrail_masked: bool = False
+        self.guardrail_token_maps: GuardrailTokenMaps = GuardrailTokenMaps()
 
     def copy_for_new_call(self, litellm_call_id: str, start_time: datetime.datetime) -> "Logging":
         """One turn of a long-lived connection: the connection's deployment, key and metadata under its own call id,
@@ -8056,7 +8059,7 @@ def start_sentry(dsn: str) -> None:
         import sentry_sdk
     except ImportError:
         print_verbose("Package 'sentry_sdk' is missing. Installing it...")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "sentry_sdk"])
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "sentry-sdk==2.21.0"])
         import sentry_sdk
     from litellm.litellm_core_utils.sentry_scrubbing import build_sentry_init_options
 
@@ -8112,7 +8115,7 @@ def set_callbacks(
                     from slack_bolt import App
                 except ImportError:
                     print_verbose("Package 'slack_bolt' is missing. Installing it...")
-                    subprocess.check_call([sys.executable, "-m", "pip", "install", "slack_bolt"])
+                    subprocess.check_call([sys.executable, "-m", "pip", "install", "slack-bolt==1.30.0"])
                     from slack_bolt import App
                 slack_app = App(
                     token=os.environ.get("SLACK_API_TOKEN"),
@@ -8470,6 +8473,7 @@ def build_custom_logger_compatible_class(
                 OpenTelemetryV2Config,
                 background_service_spans_from_yaml,
                 otel_v2_yaml_settings,
+                provider_model_as_request_model_from_yaml,
                 server_span_metadata_keys_from_yaml,
             )
 
@@ -8477,8 +8481,13 @@ def build_custom_logger_compatible_class(
             yaml_server_span_keys: Final = server_span_metadata_keys_from_yaml(
                 (litellm.callback_settings or {}).get("otel")
             )
+            yaml_provider_model: Final = provider_model_as_request_model_from_yaml(
+                (litellm.callback_settings or {}).get("otel")
+            )
             for callback in _in_memory_loggers:
                 if isinstance(callback, OpenTelemetryV2):
+                    if yaml_provider_model is not None:
+                        callback.config.provider_model_as_request_model = yaml_provider_model
                     if yaml_setting is not None:
                         callback.config.emit_background_service_spans = yaml_setting
                         callback.background_service_spans_db_override = None
@@ -10657,6 +10666,7 @@ def get_standard_logging_object_payload(
                 logging_obj=logging_obj,
                 litellm_params=litellm_params,
             ),
+            litellm_version=litellm_version,
             call_type=call_type or "",
             cache_hit=cache_hit,
             stream=stream,

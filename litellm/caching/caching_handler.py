@@ -273,6 +273,28 @@ def _choices_carry_output(choices: object) -> bool:
     return any(_choice_carries_output(choice) for choice in as_object_list(choices) or ())
 
 
+def _as_tool_sequence(value: object) -> Sequence[object] | None:
+    return value if isinstance(value, (list, tuple)) else None  # pyright: ignore[reportUnknownVariableType]  # narrowed from object
+
+
+def _web_search_tool_types(tools: object) -> frozenset[str]:
+    return frozenset(
+        tool_type
+        for tool in _as_tool_sequence(tools) or ()
+        if isinstance(tool_type := (as_str_mapping(tool) or {}).get("type", getattr(tool, "type", None)), str)
+        and tool_type.startswith("web_search")
+    )
+
+
+def is_response_missing_dropped_web_search(result: object, kwargs: Mapping[str, object]) -> bool:
+    from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
+
+    if not drops_unsupported_params(kwargs.get("drop_params")) or not _web_search_tool_types(kwargs.get("tools")):
+        return False
+    answered_with: Final = result.tools if isinstance(result, ResponsesAPIResponse) else None
+    return isinstance(answered_with, (list, tuple)) and not _web_search_tool_types(answered_with)
+
+
 def is_response_without_output(result: object) -> bool:
     if isinstance(result, (ModelResponse, TextCompletionResponse)):
         return not _choices_carry_output(result.choices)
@@ -1537,6 +1559,9 @@ class LLMCachingHandler:
                 args,
             )
         )
+        if is_response_missing_dropped_web_search(result, new_kwargs):
+            verbose_logger.debug("LiteLLM Cache: not caching a response answered without the requested web search")
+            return
         parent_otel_span: Final = get_parent_otel_span_from_kwargs(new_kwargs)
         new_kwargs["parent_otel_span"] = parent_otel_span
         # [OPTIONAL] ADD TO CACHE
@@ -1598,6 +1623,9 @@ class LLMCachingHandler:
                 args,
             )
         )
+        if is_response_missing_dropped_web_search(result, new_kwargs):
+            verbose_logger.debug("LiteLLM Cache: not caching a response answered without the requested web search")
+            return
 
         if self.should_store_result_in_cache(original_function=self.original_function, kwargs=new_kwargs):
             with response_cache_phase("set"):

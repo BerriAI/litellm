@@ -5,7 +5,10 @@ from typing import TYPE_CHECKING, Any, Final
 from httpx._models import Headers, Response
 
 import litellm
-from litellm.integrations.anthropic_cache_control_hook import deployment_prompt_cache_breakpoint_support
+from litellm.integrations.anthropic_cache_control_hook import (
+    AnthropicCacheControlHook,
+    deployment_prompt_cache_breakpoint_support,
+)
 from litellm.litellm_core_utils.allowed_tools_tool_choice import azure_api_version_takes_tool_choice
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
@@ -305,11 +308,7 @@ class AzureOpenAIConfig(BaseConfig):
         headers: dict[str, object],
     ) -> dict[str, object]:
         ordered_messages: Final = system_messages_first(messages) if litellm.openai_system_messages_first else messages
-        wire_messages: Final = (
-            self._with_wire_safe_prompt_cache_breakpoints(model, ordered_messages, litellm_params)
-            if drops_unsupported_params(litellm_params.get("drop_params"))
-            else ordered_messages
-        )
+        wire_messages: Final = self._with_wire_safe_prompt_cache_breakpoints(model, ordered_messages, litellm_params)
         stripped_messages: Final = drop_tool_reference_parts_from_tool_messages(wire_messages)
         filled_messages: Final = fill_empty_content_on_reasoning_only_assistant_messages(stripped_messages)
         azure_messages: Final = convert_to_azure_openai_messages(hoist_images_from_tool_messages(filled_messages))
@@ -331,7 +330,18 @@ class AzureOpenAIConfig(BaseConfig):
     def _with_wire_safe_prompt_cache_breakpoints(
         model: str, messages: list[AllMessageValues], litellm_params: Mapping[str, object]
     ) -> list[AllMessageValues]:
-        if deployment_prompt_cache_breakpoint_support(model, "azure", litellm_params) is False:
+        reads_breakpoints: Final = deployment_prompt_cache_breakpoint_support(model, "azure", litellm_params)
+        drop_params: Final = drops_unsupported_params(litellm_params.get("drop_params"))
+        if reads_breakpoints is True:
+            return [
+                AnthropicCacheControlHook.cache_control_as_prompt_cache_breakpoints(
+                    chat_completion_prompt_cache_breakpoints_for_wire(message, drop_params)
+                )
+                for message in messages
+            ]
+        if not drop_params:
+            return messages
+        if reads_breakpoints is False:
             return [without_prompt_cache_breakpoints(message) for message in messages]
         return [chat_completion_prompt_cache_breakpoints_for_wire(message, drop_params=True) for message in messages]
 
