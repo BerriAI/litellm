@@ -4244,6 +4244,31 @@ async def test_a_cached_stream_records_the_model_the_provider_returned(
     assert replay.logging_obj.model_call_details["provider_response_model"] == "gpt-4o-mini-2024-07-18"
 
 
+def test_an_uncached_call_after_a_cache_hit_records_the_model_its_own_reply_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    messages: Final = _unique_messages()
+
+    def send(model: str, caching: bool, **shared: object) -> CustomStreamWrapper:
+        client: Final = openai.OpenAI(api_key="k", http_client=httpx.Client(transport=_provider_streaming_as(model)))
+        stream: Final = litellm.completion(
+            model="openai/gpt-4o-mini", messages=messages, stream=True, caching=caching, client=client, **shared
+        )
+        tuple(stream)
+        return stream
+
+    send("gpt-4o-mini-2024-07-18", caching=True)
+    replay: Final = send("gpt-4o-mini-2024-07-18", caching=True)
+    assert replay.custom_llm_provider == "cached_response"
+
+    live: Final = send("gpt-4o-mini-2025-01-01", caching=False, litellm_logging_obj=replay.logging_obj)
+    live.logging_obj._client_facing_streaming_response(litellm.stream_chunk_builder(live.chunks))
+
+    assert live.logging_obj is replay.logging_obj
+    assert live.logging_obj.model_call_details["provider_response_model"] == "gpt-4o-mini-2025-01-01"
+
+
 def _closing_chunk_with_only_a_thought_signature() -> ModelResponseStream:
     return _stream_chunk(
         [

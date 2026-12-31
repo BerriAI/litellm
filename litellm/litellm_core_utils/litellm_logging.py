@@ -1585,7 +1585,6 @@ class Logging(LiteLLMLoggingBaseClass):
     success_logged_by_inner_completion: bool = False
     failed_call_response: object = None
     cached_model_prefix: str | None = None
-    cached_upstream_model: str | None = None
     parked_response_model: str | None = None
     _native_messages_logging_override: "tuple[Response, AnthropicConfig] | None" = None
     classifier_input: Mapping[str, JsonValue] | None = None
@@ -5122,7 +5121,7 @@ class Logging(LiteLLMLoggingBaseClass):
         hidden_params: Final = get_hidden_params(returned) or {}
         fields: Final = as_str_mapping(returned)
         model: Final = (
-            self.cached_upstream_model
+            (self.llm_caching_handler.cached_upstream_model if self.llm_caching_handler is not None else None)
             or hidden_params.get(UPSTREAM_RESPONSE_MODEL_HIDDEN_PARAM)
             or (hidden_params.get("provider_response_model") if self.stream else None)
             or self.parked_response_model
@@ -7723,9 +7722,6 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def record_cached_model_prefix(self, model_prefix: str) -> None:
         self.cached_model_prefix = model_prefix
-
-    def record_cached_upstream_model(self, upstream_model: str | None) -> None:
-        self.cached_upstream_model = upstream_model
 
     def record_bridged_chat_request(
         self, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]

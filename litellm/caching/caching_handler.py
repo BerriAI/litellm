@@ -563,6 +563,7 @@ class LLMCachingHandler:
         self.sync_streaming_chunks: list[object] = []
         self.request_kwargs = _drop_logging_obj_from_kwargs(request_kwargs)
         self.preset_cache_key: object = None
+        self.cached_upstream_model: str | None = None
         self.original_function = original_function
         self.start_time = start_time
         if litellm.cache is not None and isinstance(litellm.cache.cache, RedisCache):
@@ -711,7 +712,7 @@ class LLMCachingHandler:
             args=args,
         )
         cache_check_end_time: Final = time.perf_counter()
-        logging_obj.record_cached_upstream_model(_stored_upstream_model(stored))
+        self.cached_upstream_model = _stored_upstream_model(stored)
         if _is_cache_miss(stored):
             return CacheRead(kwargs=read_kwargs, checked=True, cached_result=stored)
         cached_result: Final = _without_stored_entry_fields(stored)
@@ -795,7 +796,7 @@ class LLMCachingHandler:
             if is_response_without_output(cached_result):
                 verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
                 return CachingHandlerResponse(cached_result=None)
-            logging_obj.record_cached_upstream_model(_stored_upstream_model(cached_result))
+            self.cached_upstream_model = _stored_upstream_model(cached_result)
             if cached_result is not None:
                 if json_contains(cached_result, "detail"):
                     # implies an error occurred
