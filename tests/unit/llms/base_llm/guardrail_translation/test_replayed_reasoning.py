@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping
 from copy import deepcopy
 from itertools import chain
@@ -3853,3 +3854,63 @@ async def test_a_guardrails_replayed_reasoning_scan_emits_one_span_that_errors_o
         for span in exporter.get_finished_spans()
         if span.name == "execute_guardrail timed-canary replayed_reasoning"
     ] == spans
+
+
+class PausingDuringCallGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="pausing", event_hook=GuardrailEventHooks.during_call)
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        started: Final = time.time()
+        await asyncio.sleep(0.2 if guardrail_scope.get() == REPLAYED_REASONING_SCOPE else 0.01)
+        ended: Final = time.time()
+        self.add_standard_logging_guardrail_information_to_request_data(
+            guardrail_json_response={},
+            request_data=request_data,
+            guardrail_status="success",
+            start_time=started,
+            end_time=ended,
+            duration=ended - started,
+        )
+        return inputs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_seconds", "least", "most"),
+    [
+        pytest.param(30.0, 0.0, 0.1, id="the-call-outlasts-both-scans"),
+        pytest.param(0.0, 0.19, 1.0, id="the-call-ends-before-the-reasoning-scan"),
+    ],
+)
+async def test_a_during_call_guardrail_logs_the_latency_its_main_and_reasoning_scans_added_together(
+    call_seconds: float, least: float, most: float, targets: litellm.Router
+) -> None:
+    from litellm.proxy.guardrails.latency_added import CallBeside, GuardrailRun
+
+    beside: Final = CallBeside()
+    data: Final = _chat_request("deepseek", deepcopy(REASONING_CONTENT))
+    await _chat_handler(targets).process_input_messages(
+        data=_chat_request("deepseek", deepcopy(REASONING_CONTENT)), guardrail_to_apply=PausingDuringCallGuardrail()
+    )
+
+    async def hook() -> None:
+        await GuardrailRun(beside).timed(
+            _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=PausingDuringCallGuardrail())
+        )
+
+    started: Final = time.time()
+    await beside.start_during(hook())
+    beside.ended_at = started + call_seconds
+    beside.record_latency_added()
+
+    (entry,) = guardrail_log_entries(data)
+    added: Final = entry["latency_added"]
+    assert isinstance(added, float)
+    assert least <= added <= most

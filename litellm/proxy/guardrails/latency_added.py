@@ -1,9 +1,9 @@
 """The wait a during_call or during_mcp_call guardrail adds: the part of its run past the end of the call it runs
 beside, since the caller waits for both, plus the time its own steps held the event loop before that call ended, which
-held the call back too. Only guardrails litellm ships are timed this way, and only runs that keep their work in the hook's own task. Custom Code
-runs user code in tasks and threads of its own, any other guardrail class may too, and a shipped run that waits on a
-task or on gathered tasks hands its work to them. Step timing cannot see that work, so those runs count their whole
-duration."""
+held the call back too. Only guardrails litellm ships are timed this way, and only runs that keep their work in the hook's own task, or in tasks
+the run started alongside itself, whose steps it times as its own. Custom Code runs user code in tasks and threads of its
+own, any other guardrail class may too, and a shipped run that waits on any other task or on gathered tasks hands its
+work to them. Step timing cannot see that work, so those runs count their whole duration."""
 
 import asyncio
 import math
@@ -30,6 +30,16 @@ def _records(
     runs: Sequence[object],
 ) -> Iterator[dict[str, object]]:  # mutable-ok: the logged record is stamped in place
     return (run for run in runs if is_str_keyed_dict(run))
+
+
+def _folded_into(runs: Sequence[object], records: Sequence[object], record: object) -> list[object]:  # mutable-ok: kept
+    folded: Final = frozenset(map(id, records))
+    first: Final = next((index for index, run in enumerate(runs) if id(run) in folded), None)
+    if first is None:
+        return list(runs)
+    return [
+        record if index == first else run for index, run in enumerate(runs) if index == first or id(run) not in folded
+    ]
 
 
 def _hooks_in(mode: object) -> Sequence[object]:
@@ -110,6 +120,15 @@ class CallBeside:
         """Note when the guardrail run that logged ``record`` held the event loop."""
         if self._collecting:
             self._holds[id(record)] = holds
+
+    def replace(self, records: Sequence[object], record: object) -> None:
+        """Keep the one record a guardrail folded ``records`` into in their place."""
+        if self._collecting:
+            self._during_runs[:] = _folded_into(self._during_runs, records, record)
+
+    def start_alongside(self, run: Coroutine[object, object, _T]) -> "asyncio.Task[_T]":
+        """A guardrail run beside this call that is not timed starts its own work in a plain task."""
+        return asyncio.ensure_future(run)
 
     def start_during(self, during: Coroutine[object, object, _T]) -> "asyncio.Task[_T]":
         """Start the during hook in a task whose guardrail runs report their records here; the call itself is
@@ -199,7 +218,7 @@ class GuardrailRun:
     such as building the logged record, is too. A run that never yields holds the loop, and the call beside it, for its
     whole run."""
 
-    __slots__ = ("_beside", "_clock", "_collecting", "_records", "_steps", "handed_off", "yielded")
+    __slots__ = ("_beside", "_clock", "_collecting", "_own_tasks", "_records", "_steps", "handed_off", "yielded")
 
     def __init__(self, beside: CallBeside, clock: Callable[[], float] = time.time) -> None:
         self._beside: Final = beside
@@ -207,6 +226,7 @@ class GuardrailRun:
         self._collecting: bool = True
         self._records: Final[list[object]] = []  # mutable-ok: the records this run logs
         self._steps: Final[list[tuple[float, float]]] = []  # mutable-ok: when each step began and ended
+        self._own_tasks: Final[set[asyncio.Future[object]]] = set()  # mutable-ok: tasks whose steps this run times
         self.yielded: bool = False
         self.handed_off: bool = False
 
@@ -223,6 +243,29 @@ class GuardrailRun:
         if self._collecting:
             self._records.append(record)
         self._beside.add(record)
+
+    def replace(self, records: Sequence[object], record: object) -> None:
+        """Keep the one record a guardrail folded ``records`` into in their place, charged for all of their work."""
+        if is_str_keyed_dict(record):
+            record.setdefault("latency_added", None)
+        if self._collecting:
+            self._records[:] = _folded_into(self._records, records, record)
+        self._beside.replace(records, record)
+
+    def start_alongside(self, run: Coroutine[object, object, _T]) -> "asyncio.Task[_T]":
+        """Start ``run`` in a task of its own whose steps this run times as its own, so waiting on it hands no work
+        off and the records it logs are this run's."""
+        collecting: Final = during_records.set(self)
+        try:
+            task: Final = asyncio.ensure_future(self._own_steps(run))
+        finally:
+            during_records.reset(collecting)
+        self._own_tasks.add(task)
+        task.add_done_callback(self._own_tasks.discard)
+        return task
+
+    async def _own_steps(self, run: Coroutine[object, object, _T]) -> _T:
+        return await self._timed_steps(run)
 
     async def timed(self, run: Awaitable[_T]) -> _T:
         """Await ``run``, timing its steps when it is a native coroutine; any other awaitable runs untimed."""
@@ -256,7 +299,7 @@ class GuardrailRun:
             finally:
                 self._steps.append((began, self._clock()))
             self.yielded = True
-            self.handed_off = self.handed_off or _hands_work_off(yielded)
+            self.handed_off = self.handed_off or (_hands_work_off(yielded) and yielded not in self._own_tasks)
             try:
                 reply, error = (yield yielded), None
             except GeneratorExit:

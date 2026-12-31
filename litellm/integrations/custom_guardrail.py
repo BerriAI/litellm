@@ -8,7 +8,7 @@ import os
 import secrets
 import threading
 import weakref
-from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Mapping, Sequence
 from datetime import datetime
 from functools import reduce
 from itertools import chain
@@ -23,6 +23,7 @@ from typing import (
     Optional,
     Protocol,
     TypeAlias,
+    TypeVar,
     cast,
     get_args,
 )
@@ -145,8 +146,15 @@ def _scanned_texts_lock(cache_key: str) -> asyncio.Lock:
         return created
 
 
+_Started = TypeVar("_Started")
+
+
 class DuringRunCollector(Protocol):
     def add(self, record: object) -> None: ...
+
+    def replace(self, records: Sequence[object], record: object) -> None: ...
+
+    def start_alongside(self, run: Coroutine[object, object, _Started]) -> "asyncio.Task[_Started]": ...
 
 
 # Set while a during_call or during_mcp_call hook task starts, so the records its guardrail runs log are collected
@@ -2676,14 +2684,12 @@ def fold_replayed_reasoning_scans(
         base,
     )
     first: Final = main if main is not None else scans[0]
-    _rewrite_guardrail_logs(
-        request_data,
-        first,
-        _logged_with_span(
-            _kept_proxy_recorded(folded, (first, *scans)), span, held=_holds_back_a_block(scans, unapplied)
-        ),
-        tuple(scan for scan in scans if scan is not first),
+    logged_entry: Final = _logged_with_span(
+        _kept_proxy_recorded(folded, (first, *scans)), span, held=_holds_back_a_block(scans, unapplied)
     )
+    _rewrite_guardrail_logs(request_data, first, logged_entry, tuple(scan for scan in scans if scan is not first))
+    if (collector := during_records.get()) is not None:
+        collector.replace((first, *scans), logged_entry)
 
 
 def _already_one_entry(

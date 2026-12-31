@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from functools import lru_cache, reduce
@@ -33,6 +33,7 @@ from litellm._logging import verbose_logger, verbose_proxy_logger, verbose_route
 from litellm.constants import REPLAYED_REASONING_GUARDRAIL_SCOPE, UNSCANNED_REASONING_KWARG
 from litellm.integrations.custom_guardrail import (
     count_replayed_reasoning_block,
+    during_records,
     fold_replayed_reasoning_scans,
     guardrail_entry_scope,
     guardrail_log_entries,
@@ -91,6 +92,7 @@ _MARKER_PATTERN: Final = re.compile(r"\[litellm-replayed-reasoning-(\d+)\]")
 _OFF_LOOP_ENTRIES: Final = 64
 _MainResult = TypeVar("_MainResult")
 _Walked = TypeVar("_Walked")
+_Ran = TypeVar("_Ran")
 _UNREACHED: Final = object()
 _probing: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
     "litellm_replayed_reasoning_probe", default=False
@@ -1566,8 +1568,8 @@ async def _scanned(
         await _guardrailed(guardrail, reasoning.sent, request_data, logging_obj, model) if reasoning.sent else ()
     )
     applied: Final = _reasoning_entries_since(request_data, before_sent, guardrail)
-    alone: Final = await asyncio.gather(
-        *(_scanned_alone(guardrail, item, request_data, logging_obj, model) for item in reasoning.fallback_only)
+    alone: Final = await _all_of(
+        tuple(_scanned_alone(guardrail, item, request_data, logging_obj, model) for item in reasoning.fallback_only)
     )
     return _ScanOutcome(
         (
@@ -1581,6 +1583,21 @@ async def _scanned(
         next((text for text in alone if isinstance(text, Exception)), None),
         _reasoning_entries_since(request_data, logged_before, guardrail) - applied,
     )
+
+
+def _started_alongside(run: Coroutine[object, object, _Ran]) -> "asyncio.Task[_Ran]":
+    collector: Final = during_records.get()
+    return asyncio.ensure_future(run) if collector is None else collector.start_alongside(run)
+
+
+async def _all_of(runs: Sequence[Coroutine[object, object, _Ran]]) -> tuple[_Ran, ...]:
+    tasks: Final = tuple(map(_started_alongside, runs))
+    try:
+        return tuple([await task for task in tasks])
+    except BaseException:
+        for task in tasks:
+            _ = task.cancel()
+        raise
 
 
 def _retrieve_exception(task: "asyncio.Task[_ScanOutcome]") -> None:
@@ -1931,7 +1948,7 @@ def start_reasoning_scan(
         return ReasoningScan(texts, None, request_data)
     logged_before: Final = guardrail_log_entries(request_data)
     shared_metadata: Final = _shared_metadata(request_data)
-    task: Final = asyncio.ensure_future(_scanned(guardrail, reasoning, request_data, logging_obj, model))
+    task: Final = _started_alongside(_scanned(guardrail, reasoning, request_data, logging_obj, model))
     task.add_done_callback(_retrieve_exception)
     return ReasoningScan(texts, task, request_data, logged_before, guardrail.guardrail_name, reasoning, shared_metadata)
 
