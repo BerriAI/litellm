@@ -10,7 +10,8 @@ legacy internal names with `general_settings.use_team_public_model_name: false`.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Container, Mapping, Sequence
+import asyncio
+from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import reduce
 from itertools import chain
@@ -26,9 +27,12 @@ from litellm.rust_bridge import _rust
 
 if TYPE_CHECKING:
     from litellm.router import Router
+    from litellm.router_api import RouterRegistry
     from litellm.types.proxy.model_listing import ModelInfoResponse
+    from litellm.types.router import DeploymentTypedDict
 
 _ALIAS_ENTRIES: Final = TypeAdapter(Mapping[object, object])
+_DESCRIPTION_BATCH: Final = 256
 _NO_ALIASES: Final[Mapping[str, str]] = MappingProxyType({})
 claude_code_looks_listed: Final = _rust.claude_code_looks_listed
 claude_code_picker_accepts: Final = _rust.claude_code_picker_accepts
@@ -64,38 +68,116 @@ def configured_descriptions(
     team_id: str | None,
     include_all_teams: bool = False,
 ) -> Mapping[str, str]:
+    """response_id -> the first non-empty `model_info.description` of an active deployment `team_id` may use,
+    read the way the router resolves the name, a `model_group_alias` first, then the team's own deployments of the
+    name, else the shared ones. The router sends a team's requests to its own deployments of the name whenever it
+    has any, paused ones included, so those alone describe it, and the name has no description when none of the
+    active ones sets one. A wildcard route keeps its own description, and the names it expands to have none.
+    Entries with none are omitted."""
     if llm_router is None:
         return MappingProxyType({})
     registry: Final = llm_router.registry()
-    deployments: Final = (
-        (
-            response_id,
-            next(
-                (
-                    deployment
-                    for deployment in registry.deployments(lookup_id, source="named") or ()
-                    if include_all_teams or registry.includes(deployment, team_id=team_id)
-                ),
-                None,
-            ),
-        )
+    team_positions: Final[Mapping[tuple[str, str], Sequence[int]]] = (
+        MappingProxyType({}) if team_id is None else registry.index("team_model")
+    )
+    aliases: Final = registry.aliases()
+    descriptions: Final = (
+        (response_id, _description(registry, team_positions, aliases, lookup_id, team_id, include_all_teams))
         for response_id, lookup_id in entries
     )
-    descriptions: Final = (
-        (
-            response_id,
-            cast(Mapping[object, object], deployment["model_info"]).get("description"),  # cast-ok: dict field
-        )
-        for response_id, deployment in deployments
-        if deployment is not None and "model_info" in deployment
-    )
     return MappingProxyType(
-        {
-            response_id: description
-            for response_id, description in descriptions
-            if isinstance(description, str) and description
-        }
+        {response_id: description for response_id, description in descriptions if description is not None}
     )
+
+
+async def configured_descriptions_in_batches(
+    entries: Sequence[tuple[str, str]],
+    llm_router: Router | None,
+    *,
+    team_id: str | None,
+    include_all_teams: bool = False,
+) -> Mapping[str, str]:
+    """`configured_descriptions` read a batch at a time on the event loop with a yield before each batch, so a large
+    listing never holds the loop for long and the router's indexes, which reload in place, are only read from its
+    thread."""
+    parts: Final = tuple(
+        [
+            await _described_batch(entries[start : start + _DESCRIPTION_BATCH], llm_router, team_id, include_all_teams)
+            for start in range(0, len(entries), _DESCRIPTION_BATCH)
+        ]
+    )
+    return MappingProxyType(dict(chain.from_iterable(part.items() for part in parts)))
+
+
+async def _described_batch(
+    batch: Sequence[tuple[str, str]], llm_router: Router | None, team_id: str | None, include_all_teams: bool
+) -> Mapping[str, str]:
+    await asyncio.sleep(0)
+    return configured_descriptions(batch, llm_router, team_id=team_id, include_all_teams=include_all_teams)
+
+
+def _model_info(deployment: Mapping[str, object]) -> Mapping[object, object]:
+    model_info: Final = deployment.get("model_info")
+    if not isinstance(model_info, Mapping):
+        return MappingProxyType({})
+    return cast(Mapping[object, object], model_info)  # cast-ok: dict field
+
+
+def _team_rows(
+    registry: RouterRegistry,
+    team_positions: Mapping[tuple[str, str], Sequence[int]],
+    lookup_id: str,
+    team_id: str | None,
+) -> tuple[DeploymentTypedDict, ...]:
+    if team_id is None or (team_id, lookup_id) not in team_positions:
+        return ()
+    return tuple(
+        deployment
+        for deployment in registry.deployments(lookup_id, source="group", team_id=team_id) or ()
+        if _model_info(deployment).get("team_id") == team_id
+    )
+
+
+def _description(
+    registry: RouterRegistry,
+    team_positions: Mapping[tuple[str, str], Sequence[int]],
+    aliases: Mapping[str, object],
+    lookup_id: str,
+    team_id: str | None,
+    include_all_teams: bool,
+) -> str | None:
+    target: Final = resolve_model_group_alias(aliases, lookup_id)
+    own: Final = _usable(
+        registry, _team_rows(registry, team_positions, target or lookup_id, team_id), team_id, include_all_teams
+    )
+    if own:
+        return _first_description(own)
+    shared: Final = (
+        registry.deployments(lookup_id, source="named")
+        if target is None
+        else registry.deployments(lookup_id, source="alias", team_id=team_id)
+    )
+    return _first_description(_usable(registry, tuple(shared or ()), team_id, include_all_teams))
+
+
+def _usable(
+    registry: RouterRegistry,
+    deployments: Sequence[DeploymentTypedDict],
+    team_id: str | None,
+    include_all_teams: bool,
+) -> tuple[DeploymentTypedDict, ...]:
+    return tuple(
+        deployment for deployment in deployments if include_all_teams or registry.includes(deployment, team_id=team_id)
+    )
+
+
+def _first_description(deployments: Iterable[Mapping[str, object]]) -> str | None:
+    descriptions: Final = (
+        _model_info(deployment).get("description")
+        for deployment in deployments
+        if _model_info(deployment).get("blocked") is not True
+    )
+    return next((description for description in descriptions if isinstance(description, str) and description), None)
 
 
 def is_claude_code_client(headers: Mapping[str, str]) -> bool:

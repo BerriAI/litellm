@@ -212,6 +212,14 @@ def annotate_principal(principal: Principal, identity: bool) -> None:
     span.set_attribute(ENDUSER_ROLE, tuple(sorted(principal.roles)))
 
 
+def _url_with_unvalidated_host(url: str, path: str) -> str:
+    scheme, separator, rest = url.partition("://")
+    if not separator:
+        return path
+    netloc: Final = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    return f"{scheme}://{netloc.rpartition('@')[2]}{path}"
+
+
 def _url_with_path(attributes: Mapping[str, object], path: str) -> str | None:
     url: Final = next(
         (value for key in FULL_URL_ATTRIBUTES if isinstance(value := attributes.get(key), str)),
@@ -219,7 +227,10 @@ def _url_with_path(attributes: Mapping[str, object], path: str) -> str | None:
     )
     if url is None:
         return None
-    parts: Final = urlsplit(url)
+    try:
+        parts: Final = urlsplit(url)
+    except ValueError:
+        return _url_with_unvalidated_host(url, path)
     if not parts.scheme or not parts.netloc:
         return None
     return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
