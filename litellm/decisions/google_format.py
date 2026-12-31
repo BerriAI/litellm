@@ -177,10 +177,9 @@ def _instruction_blocks(instructions: GoogleDecisionsInstructions | None) -> tup
 def _mime_type(block: GoogleDecisionsMedia) -> str | None:
     if block.mime_type is not None or block.type != "image" or block.data is None:
         return block.mime_type
+    prefix: Final = "".join(block.data[:_TYPE_SCAN_CHARS].lstrip()[:256].split())[:64]
     try:
-        head: Final = base64.b64decode(
-            "".join(block.data[:_TYPE_SCAN_CHARS].lstrip()[:256].split())[:64].translate(_URL_SAFE_TO_STANDARD_BASE64)
-        )
+        head: Final = base64.b64decode(prefix[: len(prefix) - len(prefix) % 4].translate(_URL_SAFE_TO_STANDARD_BASE64))
     except ValueError:
         return None
     detected: Final = get_image_type(head) or _bmp_or_tiff(head)

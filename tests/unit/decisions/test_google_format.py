@@ -254,6 +254,12 @@ def test_a_guardrail_attachment_check_sees_every_google_document_block_it_would_
     assert carried.unsupported == ("document block `uri` that is not an http(s) URL",)
 
 
+_ONE_PIXEL_GIF: Final = (
+    b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00!\xf9\x04\x01\x00\x00\x00\x00"
+    b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
+)
+
+
 def _wrapped(text: str, width: int) -> tuple[str, ...]:
     return tuple(text[start : start + width] for start in range(0, len(text), width))
 
@@ -268,6 +274,8 @@ def _wrapped(text: str, width: int) -> tuple[str, ...]:
         ("\n".join(_wrapped(base64.b64encode(b"\xff\xd8\xff\xe0" + bytes(60)).decode(), 60)), "image/jpeg"),
         (" " + base64.b64encode(b"\xff\xd8\xff\xe0" + bytes(60)).decode(), "image/jpeg"),
         (" " * 300 + base64.b64encode(b"\xff\xd8\xff\xe0" + bytes(60)).decode(), "image/jpeg"),
+        (base64.b64encode(_ONE_PIXEL_GIF).decode().rstrip("="), "image/gif"),
+        (base64.b64encode(_ONE_PIXEL_GIF).decode(), "image/gif"),
     ),
     ids=(
         "url_safe_jpeg",
@@ -277,6 +285,8 @@ def _wrapped(text: str, width: int) -> tuple[str, ...]:
         "wrapped_at_60_chars",
         "leading_space",
         "long_leading_whitespace",
+        "tiny_gif_without_padding",
+        "tiny_gif_with_padding",
     ),
 )
 def test_an_untyped_google_image_has_its_type_read_so_a_guardrail_sees_it(data: str, content_type: str) -> None:
