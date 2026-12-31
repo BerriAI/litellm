@@ -1941,7 +1941,7 @@ async def _hold_request_input_tokens(
                 model: _held_count(
                     tokens,
                     _largest_unread(unread, counted_models.get(model, ())),
-                    _largest_count(bounds, held_models.get(model, ()), 0),
+                    _held_bound(bounds, held_models.get(model, ())),
                 )
                 for model, tokens in counted.by_model.items()
             }
@@ -1963,7 +1963,7 @@ def _deployment_input_tokens(
         _held_count(
             named.by_name.get(counted_name),
             named.unread.get(counted_name, 0),
-            None if held_name is None else named.bounds.get(held_name),
+            0 if held_name is None or not named.bounds else named.bounds.get(held_name),
         )
         for counted_name, held_name in (
             deployment_count_names(model, deployment.deployment) for deployment in serving if deployment.deployment
@@ -2042,7 +2042,7 @@ def _bound_or_largest_input_window(bound: int | None) -> int | None:
 
 
 def _held_count(counted: int | None, unread: int | None, bound: int | None) -> int | None:
-    return None if counted is None or unread is None else max(counted + unread, bound or 0)
+    return None if counted is None or unread is None or bound is None else max(counted + unread, bound)
 
 
 def _largest_unread(unread: Mapping[str, int | None], names: Sequence[str]) -> int | None:
@@ -2059,10 +2059,13 @@ def _served_models(
 
 
 def _largest_count(counts: Mapping[str, int], names: Sequence[str], chat_pdf_files: int) -> int | None:
-    return max(
-        (counts[name] + openai_chat_pdf_file_tokens(name, chat_pdf_files) for name in names if name in counts),
-        default=None,
-    )
+    if any(name not in counts for name in names):
+        return None
+    return max((counts[name] + openai_chat_pdf_file_tokens(name, chat_pdf_files) for name in names), default=None)
+
+
+def _held_bound(bounds: Mapping[str, int], names: Sequence[str]) -> int | None:
+    return _largest_count(bounds, names, 0) if names else 0
 
 
 def _model_input_tokens(

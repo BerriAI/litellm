@@ -3773,6 +3773,22 @@ def test_openai_model_reads_a_shown_string_as_text_that_neither_draws_nor_hides_
     assert cost(shown + b" /X0 Do") - cost(shown) == _rendered_page_cost() - 13
 
 
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [(b"BT <%> Tj ET ", b""), (b"BT <(> Tj ET ", b" BT <)> Tj ET")],
+    ids=["percent-sign", "parentheses"],
+)
+def test_openai_model_reads_a_hex_string_in_a_drawn_form_as_text_that_hides_no_later_draw(before: bytes, after: bytes):
+    """A hex string is text, so a `%` or `(` inside its angle brackets starts no comment or string that hides the image
+    a drawn form draws after it."""
+
+    def cost(form_drawing: bytes) -> int:
+        form: Final = (_form_xobject(7, form_drawing), _xobject_resources(8), _ONE_PIXEL_IMAGE)
+        return _pdf_cost("gpt-4o", _pdf_base64(("",), xobjects=form, drawing=_DRAW_X0))
+
+    assert cost(before + _DRAW_X1 + after) - cost(before + after) == _rendered_page_cost()
+
+
 @pytest.mark.parametrize("nesting", [4, 5, 40])
 def test_openai_model_prices_a_draw_after_a_nested_string_like_a_draw_before_it(nesting: int):
     """However deep a shown string nests its parentheses, a `%` in it hides no image drawn later on its line."""

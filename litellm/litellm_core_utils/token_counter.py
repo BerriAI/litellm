@@ -2101,7 +2101,7 @@ _PDF_STRING_BODY: Final = reduce(
     lambda inner, _: rb"(?:[^()\\]|\\.|\(" + inner + rb"\))*", range(_PDF_STRING_NESTING_DEPTH), rb"(?:[^()\\]|\\.)*"
 )
 _PDF_STRING_OR_COMMENT: Final = re.compile(
-    rb"%[^\r\n]*|\(" + _PDF_STRING_BODY + rb"\)|(?P<unread_from>\().*", re.DOTALL
+    rb"%[^\r\n]*|(?<!<)<(?!<)[^<>]*>|\(" + _PDF_STRING_BODY + rb"\)|(?P<unread_from>\().*", re.DOTALL
 )
 _PDF_XOBJECT_DRAW: Final = re.compile(
     rb"/([^" + _PDF_TOKEN_END + rb"]*)[" + _PDF_WHITESPACE + rb"]+Do(?![^" + _PDF_TOKEN_END + rb"])"

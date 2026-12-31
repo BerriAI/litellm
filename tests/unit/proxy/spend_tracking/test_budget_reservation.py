@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import base64
 import io
 import json
@@ -3066,6 +3067,48 @@ async def test_a_group_whose_deployments_count_a_pdf_differently_holds_the_deare
     assert reservations["dear-claude-regional"]["reserved_cost"] == pytest.approx(
         reservations["dear-claude-global"]["reserved_cost"] * 1.1
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_closed", [True, False])
+async def test_a_group_holds_at_least_its_uncounted_deployments_hold_when_another_deployment_counts_the_pdf(
+    spend_counter_store: SpendCounterStore, fail_closed: bool
+) -> None:
+    gemini: Final = {"model": "gemini/gemini-3.8-flash", "api_key": "<API_KEY>"}
+    router: Final = Router(
+        model_list=[
+            _priced_deployment("mixed", _GPT_4O_MINI, {}),
+            _priced_deployment("mixed", gemini, {}),
+            _priced_deployment("on-gemini", gemini, {}),
+        ]
+    )
+    from tests.unit.proxy.spend_tracking.test_input_tokens import _FIRST_OBJECT_AFTER_ONE_PAGE, _font_mapping_a_to
+
+    padding_bytes: Final = random.Random(0).randbytes(300_000)
+    padding: Final = f"<< /Length {len(padding_bytes)} >>\nstream\n".encode() + padding_bytes + b"\nendstream"
+    pdf: Final = pdf_base64(
+        ("A" * (BUDGET_HOLD_MAX_PDF_WORK // 500),),
+        xobjects=(*_font_mapping_a_to("A " * 2_000, _FIRST_OBJECT_AFTER_ONE_PAGE + 1), padding),
+        page_resources=f"<< /Font << /F1 {_FIRST_OBJECT_AFTER_ONE_PAGE} 0 R >> >>",
+    )
+    pdf_part: Final = {"type": "input_file", "filename": "r.pdf", "file_data": f"{PDF_DATA_URL_PREFIX}{pdf}"}
+    reservations: Final = {
+        group: await _reserve_long_prompt(
+            router,
+            group,
+            max_budget=1000.0,
+            fail_closed=fail_closed,
+            request_body={"model": group, "input": [{"role": "user", "content": [pdf_part]}], "max_output_tokens": 16},
+            route="/v1/responses",
+        )
+        for group in ("mixed", "on-gemini")
+    }
+    await asyncio.gather(
+        *(reconcile_budget_reservation(held, actual_cost=0.0) for held in reservations.values() if held is not None)
+    )
+
+    assert reservations["mixed"] is not None and reservations["on-gemini"] is not None
+    assert reservations["mixed"]["reserved_cost"] >= reservations["on-gemini"]["reserved_cost"] > 0
 
 
 @pytest.mark.asyncio
