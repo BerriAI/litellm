@@ -3,6 +3,7 @@ import copy
 import hashlib
 import itertools
 import json
+import os
 import re
 import secrets
 import time
@@ -350,6 +351,19 @@ def _trace_id_from_otel_span(span: "OtelSpan | None") -> str | None:
     return format(trace_id, "032x")
 
 
+def _ignored_caller_trace_id(span: "OtelSpan | None") -> str | None:
+    """The caller's trace id the request's server span did not continue because the proxy ignores context
+    propagation, so LiteLLM's trace id still follows the caller."""
+    if str_to_bool(os.getenv("OTEL_IGNORE_CONTEXT_PROPAGATION")) is not True:
+        return None
+    try:
+        from litellm.integrations.otel.plumbing.named_trace import ignored_caller_trace_id
+    except ImportError:
+        return None
+    trace_id: Final = ignored_caller_trace_id(span)
+    return None if trace_id is None else format(trace_id, "032x")
+
+
 def add_otel_trace_id_to_request(
     data: dict[str, object], _metadata_variable_name: str, parent_otel_span: "OtelSpan | None"
 ) -> None:
@@ -359,7 +373,7 @@ def add_otel_trace_id_to_request(
     requester_metadata: Final = data.get("metadata")
     if any(isinstance(m, dict) and m.get("trace_id") for m in (metadata, requester_metadata)):
         return
-    trace_id: Final = _trace_id_from_otel_span(parent_otel_span)
+    trace_id: Final = _ignored_caller_trace_id(parent_otel_span) or _trace_id_from_otel_span(parent_otel_span)
     if trace_id is None:
         return
     data["litellm_trace_id"] = trace_id  # rebind-ok: data is an out-param
@@ -1095,6 +1109,14 @@ def client_pricing_metadata_fields_stripped_for(user_api_key_dict: UserAPIKeyAut
         if _key_or_team_allows_client_pricing_override(user_api_key_dict)
         else _CLIENT_PRICING_METADATA_FIELDS
     )
+
+
+def without_client_callback_credentials(body: Mapping[str, object]) -> Mapping[str, object]:
+    cleaned: Final[dict[str, object]] = copy.deepcopy(  # mutable-ok: _strip_client_callback_credentials strips in place
+        dict(body)
+    )
+    _strip_client_callback_credentials(cleaned)
+    return MappingProxyType(cleaned)
 
 
 def _opts_out_of_message_redaction(fields: Mapping[str, object]) -> bool:
