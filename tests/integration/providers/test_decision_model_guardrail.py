@@ -166,7 +166,7 @@ def test_a_judge_that_refuses_the_check_is_asked_once_and_blocks_the_request(gat
         )
         chat_model: Final = scenario.model(api_base=f"{handle.api_base()}/v1", api_key=handle.scenario_id)
         guard: Final = f"dm-refuse-{uuid.uuid4().hex[:8]}"
-        _add_guardrail(gateway, guard, judge)
+        scenario.cleanups.callback(_delete_guardrail, gateway, _add_guardrail(gateway, guard, judge))
 
         response: Final = gateway.request(
             "POST",
