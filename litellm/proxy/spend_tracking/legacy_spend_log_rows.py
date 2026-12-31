@@ -890,7 +890,7 @@ def logging_payload(
     upstream_provider: Final = upstream_provider_value if isinstance(upstream_provider_value, str) else None
 
     logged_provider: Final = (
-        kwargs.get("custom_llm_provider")
+        _string_or_empty(kwargs.get("custom_llm_provider"))
         or _sl_attribution_fallback(standard_logging_payload, "custom_llm_provider")
         or None
     )

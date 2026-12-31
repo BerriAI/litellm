@@ -6,6 +6,7 @@ import hashlib
 import itertools
 import json
 import math
+import os
 import re
 import secrets
 import time
@@ -23,7 +24,7 @@ from typing import (
     TypeAlias,
     cast,  # noqa: TID251  # narrows untyped deployment and credential payloads
 )
-from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, unquote_plus, urlencode, urlsplit, urlunsplit
 from weakref import WeakSet
 
 from fastapi import HTTPException, Request, status
@@ -44,6 +45,7 @@ from litellm.constants import (
     CLIENT_OUTPUT_CEILING_METADATA_KEY,
     COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
     CONSUMED_REQUEST_TAGS_METADATA_KEY,
+    DEFAULT_MAX_RECURSE_DEPTH,
     EXACT_CACHE_NO_PARTITION,
     EXACT_CACHE_PARTITION_METADATA_KEY,
     GOOGLE_DECISIONS_REQUEST_KWARG,
@@ -82,6 +84,7 @@ from litellm.integrations.custom_logger_v2.host import enter_request_scope
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
 from litellm.litellm_core_utils.clientside_credential_handler import (
+    FALLBACK_ENTRY_CREDENTIALS_KWARG,
     is_blank_configurable_credential,
     is_blank_credential,
     is_whitespace_only,
@@ -110,7 +113,8 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.redact_messages import is_redacted_no_log_call, redacts_no_log_request
-from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
+from litellm.litellm_core_utils.safe_json_loads import safe_json_loads, safe_json_loads_value
+from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker, mask_credentials_in_payload
 from litellm.litellm_core_utils.url_utils import (
     is_url_destination_allowed_by_host,
     provider_url_destination_candidates,
@@ -136,6 +140,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_utils import (
     caller_aws_field_paths,
+    coerce_user_id_to_str,
     get_request_route,
     get_request_route_template,
     reject_unopted_credential_document,
@@ -353,6 +358,19 @@ def _trace_id_from_otel_span(span: "OtelSpan | None") -> str | None:
     return format(trace_id, "032x")
 
 
+def _ignored_caller_trace_id(span: "OtelSpan | None") -> str | None:
+    """The caller's trace id the request's server span did not continue because the proxy ignores context
+    propagation, so LiteLLM's trace id still follows the caller."""
+    if str_to_bool(os.getenv("OTEL_IGNORE_CONTEXT_PROPAGATION")) is not True:
+        return None
+    try:
+        from litellm.integrations.otel.plumbing.named_trace import ignored_caller_trace_id
+    except ImportError:
+        return None
+    trace_id: Final = ignored_caller_trace_id(span)
+    return None if trace_id is None else format(trace_id, "032x")
+
+
 def add_otel_trace_id_to_request(
     data: dict[str, object], _metadata_variable_name: str, parent_otel_span: "OtelSpan | None"
 ) -> None:
@@ -362,7 +380,7 @@ def add_otel_trace_id_to_request(
     requester_metadata: Final = data.get("metadata")
     if any(isinstance(m, dict) and m.get("trace_id") for m in (metadata, requester_metadata)):
         return
-    trace_id: Final = _trace_id_from_otel_span(parent_otel_span)
+    trace_id: Final = _ignored_caller_trace_id(parent_otel_span) or _trace_id_from_otel_span(parent_otel_span)
     if trace_id is None:
         return
     data["litellm_trace_id"] = trace_id  # rebind-ok: data is an out-param
@@ -515,7 +533,10 @@ def sanitize_for_log(value: object) -> str:
     return _sanitize_for_log(value)
 
 
-from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
+from litellm.litellm_core_utils.routing_common_utils import (
+    metadata_defaults_under_request,
+    resolve_model_group_alias,
+)
 from litellm.proxy.pricing_currency import (
     PRICING_CURRENCY_FIELD,
     PricingCurrencyRejected,
@@ -658,6 +679,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "pillar_response_headers",
     "_guardrail_pipelines",
     "_pipeline_managed_guardrails",
+    FALLBACK_ENTRY_CREDENTIALS_KWARG,
     # Callback-registration fields. ``callbacks``, ``service_callback``,
     # and ``logger_fn`` are read by ``litellm.utils.function_setup`` and
     # appended to process-wide ``litellm.{input,success,failure,_async_*,
@@ -1096,6 +1118,14 @@ def client_pricing_metadata_fields_stripped_for(user_api_key_dict: UserAPIKeyAut
     )
 
 
+def without_client_callback_credentials(body: Mapping[str, object]) -> Mapping[str, object]:
+    cleaned: Final[dict[str, object]] = copy.deepcopy(  # mutable-ok: _strip_client_callback_credentials strips in place
+        dict(body)
+    )
+    _strip_client_callback_credentials(cleaned)
+    return MappingProxyType(cleaned)
+
+
 def _opts_out_of_message_redaction(fields: Mapping[str, object]) -> bool:
     return "turn_off_message_logging" in fields and _is_false_like(fields["turn_off_message_logging"])
 
@@ -1149,6 +1179,12 @@ def _strip_client_callback_credentials(
             "Configure these on the team or key callback settings instead.",
             ", ".join(sorted(stripped)),
         )
+
+
+def strip_queued_request_callback_credentials(
+    data: dict[str, object],  # mutable-ok: strips in place on the queued request body before it is scheduled
+) -> None:
+    _strip_client_callback_credentials(data)
 
 
 async def _usd_request_prices(
@@ -1268,6 +1304,130 @@ def _strip_router_reserved_metadata(
             verbose_proxy_logger.debug(
                 "Stripped router-reserved metadata field from request body: %s.%s", metadata_key, field
             )
+
+
+_METADATA_SLOTS: Final = ("metadata", "litellm_metadata")
+_FALLBACK_LIST_KEYS: Final = ("fallbacks", "default_fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
+_CALLER_UNSETTABLE_METADATA_FIELDS: Final = ROUTER_RESERVED_METADATA_FIELDS | frozenset(
+    {"standard_logging_guardrail_information", "user_api_end_user_max_budget", "headers", "requester_metadata"}
+)
+
+
+def _is_proxy_or_router_owned_metadata_key(key: str) -> bool:
+    return _is_proxy_owned_metadata_key(key) or key in _CALLER_UNSETTABLE_METADATA_FIELDS
+
+
+def _without_system_tags(tags: object) -> object:
+    entries: Final = as_object_list(tags)
+    if entries is None:
+        return tags
+    return [tag for tag in entries if not is_system_tag(tag)]
+
+
+def _caller_settable_metadata(metadata: object) -> object:
+    fields: Final = as_str_mapping(metadata)
+    if fields is None:
+        return metadata
+    return {
+        key: _without_system_tags(value) if key == "tags" else value
+        for key, value in fields.items()
+        if not _is_proxy_or_router_owned_metadata_key(key)
+    }
+
+
+def _fallbacks_without_target_metadata(fallbacks: object, depth: int = 0) -> object:
+    entries: Final = as_object_list(fallbacks)
+    if entries is None:
+        return fallbacks
+    if depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
+        return []
+    return [_fallback_entry_without_target_metadata(entry, depth) for entry in entries]
+
+
+def _fallback_entry_without_target_metadata(entry: object, depth: int) -> object:
+    fields: Final = as_str_mapping(entry)
+    if fields is None:
+        return entry
+    if isinstance(fields.get("model"), str):
+        return {
+            key: _fallbacks_without_target_metadata(value, depth + 1) if key in _FALLBACK_LIST_KEYS else value
+            for key, value in fields.items()
+            if key not in _METADATA_SLOTS
+        }
+    return {
+        key: value if as_object_list(value) is None else _fallbacks_without_target_metadata(value, depth + 1)
+        for key, value in fields.items()
+        if key not in _METADATA_SLOTS or as_object_list(value) is not None
+    }
+
+
+def _caller_settable_param(key: str, value: object) -> object:
+    if key in _METADATA_SLOTS:
+        return _caller_settable_metadata(value)
+    if key == "tags":
+        return _without_system_tags(value)
+    if key in _FALLBACK_LIST_KEYS:
+        return _fallbacks_without_target_metadata(value)
+    return value
+
+
+def _with_litellm_metadata_under_metadata(params: Mapping[str, object]) -> Mapping[str, object]:
+    litellm_metadata: Final = as_str_mapping(params.get("litellm_metadata"))
+    if litellm_metadata is None:
+        return params
+    metadata: Final = as_str_mapping(params.get("metadata")) or {}
+    merged: Final = {
+        **metadata,
+        **metadata_defaults_under_request(defaults=litellm_metadata, request_metadata=metadata),
+    }
+    return {**{key: value for key, value in params.items() if key != "litellm_metadata"}, "metadata": merged}
+
+
+def _default_params_without_proxy_owned_metadata(default_params: object) -> object:
+    params: Final = as_str_mapping(default_params)
+    if params is None:
+        return default_params
+    return {
+        key: _caller_settable_param(key, value) for key, value in _with_litellm_metadata_under_metadata(params).items()
+    }
+
+
+def _deployment_without_proxy_owned_metadata(deployment: object) -> object:
+    fields: Final = as_str_mapping(deployment)
+    params: Final = as_str_mapping(fields.get("litellm_params")) if fields is not None else None
+    if fields is None or params is None:
+        return deployment
+    return {
+        **fields,
+        "litellm_params": {
+            key: _caller_settable_param(key, value) for key, value in params.items() if key != "litellm_metadata"
+        },
+    }
+
+
+def _user_config_entry_without_proxy_owned_metadata(key: str, value: object) -> object:
+    if key == "default_litellm_params":
+        return _default_params_without_proxy_owned_metadata(value)
+    if key in _FALLBACK_LIST_KEYS:
+        return _fallbacks_without_target_metadata(value)
+    deployments: Final = as_object_list(value) if key == "model_list" else None
+    if deployments is None:
+        return value
+    return [_deployment_without_proxy_owned_metadata(deployment) for deployment in deployments]
+
+
+def _user_config_without_proxy_owned_metadata(user_config: object) -> Mapping[str, object] | None:
+    """The router fills request metadata from a client ``user_config``'s defaults, deployments and fallback targets
+    after the request's own metadata strip, so the names, guardrail results and system tags that strip drops are
+    dropped from those slots too. A default ``litellm_metadata`` folds under the default ``metadata`` as the request's
+    own does. A deployment's ``litellm_metadata`` is dropped and its ``metadata`` filtered, since the former reaches
+    nothing but a second logging bucket. A fallback target's metadata is dropped, since it replaces the request's own.
+    Like the auth check's walk, an entry with a string ``model`` is a target and any other entry also maps groups to
+    nested target lists through its list values."""
+    fields: Final = as_str_mapping(user_config)
+    if fields is None:
+        return None
+    return {key: _user_config_entry_without_proxy_owned_metadata(key, value) for key, value in fields.items()}
 
 
 def get_metadata_variable_name(request: Request, data: Mapping[str, object] | None = None) -> str:
@@ -3850,6 +4010,107 @@ class LiteLLMProxyRequestSetup:
         )
 
 
+_USER_CONFIG_LOG_MASKER: Final = SensitiveDataMasker(
+    non_sensitive_overrides=frozenset(
+        {"cost", "url", "endpoint", "type", "name", "limit", "cache", "groups", "params", "mode", "bos", "eos"}
+    ),
+    extra_sensitive_patterns=frozenset({"apikey"}),
+    split_camel_case=True,
+)
+_URL_QUERY_CREDENTIAL_NAMES: Final = frozenset({"sig", "signature", "code"})
+_URL_PARAM_SEPARATORS: Final = re.compile(r"([&;])")
+
+
+def with_masked_user_config(body: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: _logged_body_value(key, value) for key, value in body.items()}
+
+
+def _logged_body_value(key: str, value: object) -> object:
+    if key == "user_config":
+        return _logged_user_config(value)
+    if key.startswith("user_config["):
+        return _logged_user_config_form_field(key, value)
+    return value
+
+
+def _logged_user_config_form_field(key: str, value: object) -> object:
+    field_name: Final = next(
+        (name for name in reversed(key.replace("]", "").split("[")[1:]) if name and not name.isdigit()), ""
+    )
+    masked: Final = as_str_mapping(_masked_user_config_value({field_name: value}))
+    return value if masked is None else masked.get(field_name, value)
+
+
+def _logged_user_config(user_config: object) -> object:
+    if isinstance(user_config, str):
+        return _logged_user_config_text(user_config)
+    return _masked_user_config_value(user_config)
+
+
+def _logged_user_config_text(text: str) -> str:
+    parsed: Final = safe_json_loads_value(text)
+    if as_str_mapping(parsed) is None and as_object_list(parsed) is None:
+        return _USER_CONFIG_LOG_MASKER.mask_value(text)
+    return json.dumps(_masked_user_config_value(parsed), default=str)
+
+
+def _masked_user_config_value(user_config: object) -> object:
+    return _with_masked_url_credentials(
+        mask_credentials_in_payload(user_config, _USER_CONFIG_LOG_MASKER, max_depth=DEFAULT_MAX_RECURSE_DEPTH)
+    )
+
+
+def _with_masked_url_credentials(node: object) -> object:
+    if isinstance(node, str):
+        return _masked_url_credentials(node) if "://" in node else node
+    mapping: Final = as_str_mapping(node)
+    if mapping is not None:
+        return {key: _with_masked_url_credentials(value) for key, value in mapping.items()}
+    items: Final = as_object_list(node)
+    return node if items is None else [_with_masked_url_credentials(item) for item in items]
+
+
+def _masked_url_credentials(url: str) -> str:
+    try:
+        parts: Final = urlsplit(url)
+    except ValueError:
+        return _USER_CONFIG_LOG_MASKER.mask_value(url)
+    query: Final = _masked_url_params(parts.query)
+    fragment: Final = _masked_url_params(parts.fragment)
+    netloc: Final = _masked_userinfo(parts.netloc)
+    if (query, fragment, netloc) == (parts.query, parts.fragment, parts.netloc):
+        return url
+    return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
+
+
+def _masked_url_params(params: str) -> str:
+    return "".join(_masked_url_param(piece) for piece in _URL_PARAM_SEPARATORS.split(params))
+
+
+def _masked_url_param(param: str) -> str:
+    name, separator, value = param.partition("=")
+    if not separator:
+        return param
+    decoded_name: Final = unquote_plus(name)
+    name_segments: Final = frozenset(decoded_name.lower().replace("-", "_").split("_"))
+    if name_segments & _URL_QUERY_CREDENTIAL_NAMES or _USER_CONFIG_LOG_MASKER.is_sensitive_key(decoded_name):
+        return f"{name}={_USER_CONFIG_LOG_MASKER.mask_value(value)}"
+    return param
+
+
+def _masked_userinfo(netloc: str) -> str:
+    userinfo, at, host = netloc.rpartition("@")
+    if not at:
+        return netloc
+    user, colon, password = userinfo.partition(":")
+    masked_userinfo: Final = (
+        f"{user}:{_USER_CONFIG_LOG_MASKER.mask_value(password)}"
+        if colon
+        else _USER_CONFIG_LOG_MASKER.mask_value(userinfo)
+    )
+    return f"{masked_userinfo}@{host}"
+
+
 def refresh_proxy_server_request_body_snapshot(
     data: MutableMapping[str, object],
     *,
@@ -3890,13 +4151,16 @@ def refresh_proxy_server_request_body_snapshot(
                 "_litellm_strip_stream_usage",
                 "_headroom_request_context",
                 SENT_SESSION_ID_PARAM_KEY,
+                FALLBACK_ENTRY_CREDENTIALS_KWARG,
             }
         )
         | _TRANSPORT_ONLY_CREDENTIAL_KEYS
         | _CALLBACK_CREDENTIAL_KEYS
     )
     body: Final = {
-        **{k: v for k, v in without_server_streaming_classification(data).items() if k not in _body_snapshot_exclude},
+        **with_masked_user_config(
+            {k: v for k, v in without_server_streaming_classification(data).items() if k not in _body_snapshot_exclude}
+        ),
         **({"no-log": True} if is_redacted_no_log_call(data) else {}),
     }
     proxy_server_request["body"] = body
@@ -4012,6 +4276,25 @@ def guardrail_request_context(
         "method": request.method if isinstance(request, Request) else "GET",
         "headers": _logging_safe_headers_from(headers),
     }
+
+
+async def _validated_header_end_user_id(header_user: str, user_api_key_dict: UserAPIKeyAuth) -> str | None:
+    from litellm.proxy.auth.auth_checks import get_key_end_user_budget_id, resolve_and_validate_end_user_id
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    end_user_id: Final = coerce_user_id_to_str(header_user) if litellm.validate_end_user_id_in_db else header_user
+    if end_user_id is None:
+        return None
+    return await resolve_and_validate_end_user_id(
+        raw_end_user_id=end_user_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        parent_otel_span=user_api_key_dict.parent_otel_span,
+        proxy_logging_obj=proxy_logging_obj,
+        key_end_user_budget_id=get_key_end_user_budget_id(
+            user_api_key_dict.metadata  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # untyped base field
+        ),
+    )
 
 
 async def add_litellm_data_to_request(
@@ -4209,7 +4492,7 @@ async def add_litellm_data_to_request(
     user: Final = LiteLLMProxyRequestSetup.get_user_from_headers(_headers, general_settings)
     if user is not None:
         if user_api_key_dict.end_user_id is None:
-            user_api_key_dict.end_user_id = user
+            user_api_key_dict.end_user_id = await _validated_header_end_user_id(user, user_api_key_dict)
         if "user" not in data:
             data["user"] = user
 
@@ -4304,6 +4587,11 @@ async def add_litellm_data_to_request(
             data[field] = price  # rebind-ok: data is an out-param
     strip_client_guardrail_information(data)
     _strip_router_reserved_metadata(data)
+    sanitized_user_config: Final = _user_config_without_proxy_owned_metadata(
+        _DECODED_JSON.validate_python(data["user_config"]) if "user_config" in data else None
+    )
+    if sanitized_user_config is not None:
+        data["user_config"] = sanitized_user_config  # rebind-ok: data is an out-param
 
     # Same reason as the strips above: runs after the metadata string-to-dict parse
     # so JSON-string metadata cannot smuggle callback credentials past the dict guard.
