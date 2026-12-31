@@ -15,6 +15,7 @@ import time_machine
 # Adds the grandparent directory to sys.path to allow importing project modules
 
 from litellm.integrations.SlackAlerting.hanging_request_check import (
+    MISSING_CALL_ID,
     AlertingHangingRequestCheck,
 )
 from litellm.proxy._types import ProxyException
@@ -598,7 +599,9 @@ async def test_a_failed_request_registered_without_a_call_id_never_alerts_as_han
     registered_at: Final = START
     alerting_proxy.clock.now = registered_at
     request_data: Final[dict[str, object]] = {"model": "realtime-badkey"}
-    await alerting_proxy.checker.add_request_to_hanging_request_check(request_data=request_data)
+    with time_machine.travel(registered_at, tick=False):
+        await alerting_proxy.checker.add_request_to_hanging_request_check(request_data=request_data)
+    assert await alerting_proxy.checker.hanging_request_cache.async_get_cache(key=MISSING_CALL_ID) is not None
 
     await alerting_proxy.logger.post_call_failure_hook(
         request_data=request_data,
@@ -626,6 +629,7 @@ async def test_a_pass_through_call_refused_for_an_unknown_guardrail_never_alerts
     request.query_params = QueryParams({})
 
     with (
+        time_machine.travel(registered_at, tick=False),
         patch.dict("litellm.proxy.proxy_server.general_settings", {"reject_unregistered_guardrails": True}),
         pytest.raises(ProxyException),
     ):
