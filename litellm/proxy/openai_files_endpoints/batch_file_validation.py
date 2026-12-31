@@ -3,6 +3,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from itertools import chain
 from typing import BinaryIO, Final, NoReturn
+from urllib.parse import urlsplit
 
 from pydantic import TypeAdapter
 from typing_extensions import TypeAliasType, assert_never
@@ -115,23 +116,31 @@ def _response_ids_in(fields: Mapping[str, object]) -> tuple[object, ...]:
     return (fields.get("previous_response_id"), _comparison_response_id(fields))
 
 
-def _addressed_response_ids(body: Mapping[str, object]) -> tuple[str, ...]:
-    """A provider-run batch row sends the top-level ids, a LiteLLM-run one the ``extra_body`` ids merged over them."""
-    extra_body: Final = as_str_mapping(body.get("extra_body"))
+def _targets_responses(url: object) -> bool:
+    return isinstance(url, str) and urlsplit(url).path.rstrip("/").endswith("/responses")
+
+
+def _addressed_response_ids(body: Mapping[str, object], merges_extra_body: bool) -> tuple[str, ...]:
+    """A provider runs a row's top-level ids, while LiteLLM also merges the ``extra_body`` ids over them."""
+    extra_body: Final = as_str_mapping(body.get("extra_body")) if merges_extra_body else None
     candidates: Final = (*_response_ids_in(body), *(() if extra_body is None else _response_ids_in(extra_body)))
     return tuple(candidate for candidate in candidates if isinstance(candidate, str) and candidate)
 
 
-def _response_id_refusal_in(body: Mapping[str, object], refuse_response_id: ResponseIdRefuser) -> str | None:
-    refusals: Final = (refuse_response_id(response_id) for response_id in _addressed_response_ids(body))
+def _response_id_refusal_in(
+    body: Mapping[str, object], refuse_response_id: ResponseIdRefuser, merges_extra_body: bool
+) -> str | None:
+    refusals: Final = (
+        refuse_response_id(response_id) for response_id in _addressed_response_ids(body, merges_extra_body)
+    )
     return next((refusal for refusal in refusals if refusal is not None), None)
 
 
 def _refused_response_id(
-    line_number: int, parsed: Mapping[str, object], refuse_response_id: ResponseIdRefuser
+    line_number: int, parsed: Mapping[str, object], refuse_response_id: ResponseIdRefuser, merges_extra_body: bool
 ) -> BatchFileResponseIdRefused | None:
-    body: Final = as_str_mapping(parsed.get("body"))
-    detail: Final = None if body is None else _response_id_refusal_in(body, refuse_response_id)
+    body: Final = as_str_mapping(parsed.get("body")) if _targets_responses(parsed.get("url")) else None
+    detail: Final = None if body is None else _response_id_refusal_in(body, refuse_response_id, merges_extra_body)
     return None if detail is None else BatchFileResponseIdRefused(line_number=line_number, detail=detail)
 
 
@@ -155,7 +164,7 @@ def first_line_naming_a_refused_response_id(
     file_source: bytes | BinaryIO, refuse_response_id: ResponseIdRefuser
 ) -> BatchFileResponseIdRefused | None:
     refusals: Final = (
-        _refused_response_id(line_number, parsed, refuse_response_id)
+        _refused_response_id(line_number, parsed, refuse_response_id, merges_extra_body=True)
         for line_number, parsed in _numbered_objects(file_source)
     )
     return next((refusal for refusal in refusals if refusal is not None), None)
@@ -178,7 +187,7 @@ def _check_line(
         return BatchFileMissingLineKey(line_number=line_number, key=missing, line_shape=line_shape)
     if refuse_response_id is None:
         return None
-    return _refused_response_id(line_number, parsed, refuse_response_id)
+    return _refused_response_id(line_number, parsed, refuse_response_id, merges_extra_body=False)
 
 
 def _check_record(

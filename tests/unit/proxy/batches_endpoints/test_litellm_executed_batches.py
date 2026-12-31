@@ -1889,15 +1889,22 @@ def _proxy_logging_with_response_id_security() -> tuple[ProxyLogging, ResponsesI
     return proxy_logging_obj, hook
 
 
+@pytest.mark.parametrize(
+    "named",
+    (
+        pytest.param({"previous_response_id": "resp_issued_elsewhere"}, id="top-level"),
+        pytest.param({"extra_body": {"previous_response_id": "resp_issued_elsewhere"}}, id="extra_body"),
+    ),
+)
 async def test_create_rejects_a_responses_row_naming_a_response_id_the_key_may_not_use(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, named: Mapping[str, object]
 ) -> None:
     monkeypatch.setenv("LITELLM_SALT_KEY", _RESPONSE_ID_SALT_KEY)
     proxy_logging_obj, _ = _proxy_logging_with_response_id_security()
     harness: Final = make_runner(
         content=jsonl(
             responses_row("hi"),
-            {**responses_row("go on", previous_response_id="resp_issued_elsewhere"), "custom_id": "row-2"},
+            {**responses_row("go on", **named), "custom_id": "row-2"},
         ),
         proxy_logging_obj=proxy_logging_obj,
     )

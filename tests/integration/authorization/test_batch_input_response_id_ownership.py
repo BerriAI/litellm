@@ -33,7 +33,6 @@ _ID_LOCATIONS: Final = (
         lambda response_id: {"prompt_cache_options": {"comparison_response_id": response_id}},
         id="comparison_response_id",
     ),
-    pytest.param(lambda response_id: {"extra_body": {"previous_response_id": response_id}}, id="extra_body"),
 )
 
 
@@ -90,13 +89,13 @@ def _uploads(wire: Wire) -> tuple[Request, ...]:
     )
 
 
-def _batch_file(model: str, located: Mapping[str, JsonValue]) -> bytes:
+def _batch_file(model: str, located: Mapping[str, JsonValue], url: str = "/v1/responses") -> bytes:
     lines: Final = (
-        {"custom_id": "plain", "method": "POST", "url": "/v1/responses", "body": {"model": model, "input": "hi"}},
+        {"custom_id": "plain", "method": "POST", "url": url, "body": {"model": model, "input": "hi"}},
         {
             "custom_id": "follow-up",
             "method": "POST",
-            "url": "/v1/responses",
+            "url": url,
             "body": {"model": model, "input": "What did I tell you earlier?", **located},
         },
     )
@@ -181,3 +180,23 @@ def test_batch_line_naming_the_callers_own_response_id_is_uploaded_unchanged(gat
         forwarded: Final = _uploads(wire)
         assert len(forwarded) == 1, forwarded
         assert own_id.encode() in forwarded[0].body
+
+
+@pytest.mark.parametrize(
+    ("url", "located"),
+    (
+        pytest.param("/v1/chat/completions", {"previous_response_id": "resp_unissued_chat"}, id="chat-line"),
+        pytest.param("/v1/responses", {"extra_body": {"previous_response_id": "resp_unissued_x"}}, id="extra_body"),
+    ),
+)
+def test_batch_line_naming_an_id_its_provider_never_reads_is_uploaded(
+    gateway: Gateway, url: str, located: Mapping[str, JsonValue]
+) -> None:
+    with wire_server(_provider("resp_unused")) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(api_base=f"{wire.url}/v1")
+        key: Final = _member_key(scenario, scenario.team(models=[model]), model)
+
+        uploaded: Final = _upload(gateway, "/v1/files", key, model, _batch_file(model, located, url))
+
+        assert uploaded.status_code == 200, uploaded.text
+        assert len(_uploads(wire)) == 1

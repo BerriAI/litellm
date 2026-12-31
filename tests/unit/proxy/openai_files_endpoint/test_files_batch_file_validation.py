@@ -265,17 +265,19 @@ def _refuse_foreign(response_id: str) -> str | None:
 
 
 def _responses_line(body: Mapping[str, object]) -> bytes:
-    return json.dumps(
-        {"custom_id": "req-responses", "method": "POST", "url": "/v1/responses", "body": {"model": "gpt-6.3-astra", **body}}
-    ).encode()
+    request = {"model": "gpt-6.3-astra", **body}
+    line = {"custom_id": "req-responses", "method": "POST", "url": "/v1/responses", "body": request}
+    return json.dumps(line).encode()
 
 
-_RESPONSE_ID_LOCATIONS: Final = (
+_TOP_LEVEL_RESPONSE_ID_LOCATIONS: Final = (
     pytest.param(lambda response_id: {"previous_response_id": response_id}, id="previous_response_id"),
     pytest.param(
         lambda response_id: {"prompt_cache_options": {"comparison_response_id": response_id}},
         id="comparison_response_id",
     ),
+)
+_EXTRA_BODY_RESPONSE_ID_LOCATIONS: Final = (
     pytest.param(lambda response_id: {"extra_body": {"previous_response_id": response_id}}, id="extra_body-previous"),
     pytest.param(
         lambda response_id: {"extra_body": {"prompt_cache_options": {"comparison_response_id": response_id}}},
@@ -284,7 +286,7 @@ _RESPONSE_ID_LOCATIONS: Final = (
 )
 
 
-@pytest.mark.parametrize("located", _RESPONSE_ID_LOCATIONS)
+@pytest.mark.parametrize("located", _TOP_LEVEL_RESPONSE_ID_LOCATIONS)
 @pytest.mark.parametrize("as_handle", (False, True), ids=("bytes", "handle"))
 def test_line_naming_a_refused_response_id_is_rejected_with_its_line_number(located, as_handle):
     content = VALID_LINE + b"\n\n" + _responses_line(located(_OWN_RESPONSE_ID)) + b"\n" + _responses_line(
@@ -371,5 +373,47 @@ def test_first_refused_line_keeps_file_line_numbers_past_blank_and_unparseable_l
 
 def test_first_refused_line_is_none_when_every_id_is_allowed():
     content = _responses_line({"previous_response_id": _OWN_RESPONSE_ID}) + b"\n" + VALID_LINE
+
+    assert first_line_naming_a_refused_response_id(content, _refuse_foreign) is None
+
+
+
+def _line(url: str, body: Mapping[str, object]) -> bytes:
+    return json.dumps({"custom_id": "req", "method": "POST", "url": url, "body": body}).encode()
+
+
+@pytest.mark.parametrize(
+    "line",
+    (
+        pytest.param(
+            _line("/v1/chat/completions", {"model": "m", "messages": [], "previous_response_id": _FOREIGN_RESPONSE_ID}),
+            id="chat-line",
+        ),
+        pytest.param(
+            _line("/v1/embeddings", {"model": "m", "input": "hi", "previous_response_id": _FOREIGN_RESPONSE_ID}),
+            id="embeddings-line",
+        ),
+        pytest.param(
+            _responses_line({"extra_body": {"previous_response_id": _FOREIGN_RESPONSE_ID}}), id="extra-body-at-upload"
+        ),
+    ),
+)
+def test_upload_ignores_ids_the_provider_never_reads(line):
+    assert check_batch_file_upload("batch.jsonl", line, None, refuse_response_id=_refuse_foreign) is None
+
+
+@pytest.mark.parametrize("located", (*_TOP_LEVEL_RESPONSE_ID_LOCATIONS, *_EXTRA_BODY_RESPONSE_ID_LOCATIONS))
+@pytest.mark.parametrize("url", ("/v1/responses", "/v1/responses/"))
+def test_first_refused_line_reads_the_ids_litellm_merges_from_extra_body(located, url):
+    content = VALID_LINE + b"\n" + _line(url, {"model": "m", "input": "hi", **located(_FOREIGN_RESPONSE_ID)})
+
+    assert first_line_naming_a_refused_response_id(content, _refuse_foreign) == BatchFileResponseIdRefused(
+        line_number=2, detail=_REFUSAL_DETAIL
+    )
+
+
+def test_first_refused_line_skips_lines_that_do_not_target_responses():
+    chat_body = {"model": "m", "messages": [], "previous_response_id": _FOREIGN_RESPONSE_ID}
+    content = _line("/v1/chat/completions", chat_body)
 
     assert first_line_naming_a_refused_response_id(content, _refuse_foreign) is None
