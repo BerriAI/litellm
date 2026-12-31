@@ -81,6 +81,7 @@ class SemanticMCPToolFilter:
         self.tool_router: SemanticRouter | None = None
         self.context_window_error: str | None = None
         self._tool_map: dict[str, object] = {}  # MCPTool objects or OpenAI function dicts
+        self._indexed_names: frozenset[str] = frozenset()
         self._index_sync_lock = asyncio.Lock()
 
     @catalog_operation(global_manager)
@@ -148,24 +149,32 @@ class SemanticMCPToolFilter:
             LiteLLMRouterEncoder,
         )
 
+        self._indexed_names = frozenset()
         if not tools:
             self.tool_router = None
             return
 
         try:
             self.context_window_error = None
+            # Convert tools to routes
+            routes: Final = []
             self._tool_map = {}
-            named_tools: Final = tuple((self.extract_tool_info(tool), tool) for tool in tools)
-            self.tool_router = SemanticRouter(
-                routes=[
+
+            for tool in tools:
+                name, description = self.extract_tool_info(tool)
+                self._tool_map[name] = tool
+
+                routes.append(
                     Route(
                         name=name,
                         description=description,
                         utterances=[description],
                         score_threshold=self.similarity_threshold,
                     )
-                    for (name, description), _ in named_tools
-                ],
+                )
+
+            self.tool_router = SemanticRouter(
+                routes=routes,
                 encoder=LiteLLMRouterEncoder(
                     ctx=RoutingContext(self.router_instance),
                     model_name=self.embedding_model,
@@ -173,9 +182,9 @@ class SemanticMCPToolFilter:
                 ),
                 auto_sync="local",
             )
-            self._tool_map = {name: tool for (name, _), tool in named_tools}
+            self._indexed_names = frozenset(self._tool_map)
 
-            verbose_logger.info("Built semantic router with %s tools", len(named_tools))
+            verbose_logger.info("Built semantic router with %s tools", len(routes))
 
         except Exception as e:
             verbose_logger.error("Failed to build semantic router: %s", e)
@@ -187,15 +196,16 @@ class SemanticMCPToolFilter:
 
     def _has_tools_missing_from_index(self, tools: Sequence[object]) -> bool:
         """Allocation-free check for any named tool not yet in the semantic index."""
-        return any(name and name not in self._tool_map for name in (self.extract_tool_info(t)[0] for t in tools))
+        return any(self._unindexed(name) for name in (self.extract_tool_info(t)[0] for t in tools))
 
     def _tools_missing_from_index(self, tools: Sequence[object]) -> Mapping[str, object]:
         """Map name -> tool for every named tool not yet in the semantic index."""
         return {
-            name: tool
-            for name, tool in ((self.extract_tool_info(t)[0], t) for t in tools)
-            if name and name not in self._tool_map
+            name: tool for name, tool in ((self.extract_tool_info(t)[0], t) for t in tools) if self._unindexed(name)
         }
+
+    def _unindexed(self, name: str) -> bool:
+        return bool(name) and name not in self._indexed_names
 
     async def _ensure_tools_indexed(self, available_tools: Sequence[object]) -> None:
         """
@@ -256,6 +266,7 @@ class SemanticMCPToolFilter:
                 await self.tool_router.aadd(routes)
 
             self._tool_map.update(missing)
+            self._indexed_names = self._indexed_names.union(missing)
             verbose_logger.info(
                 "Semantic tool filter indexed %s request-time tools missing from the startup index", len(routes)
             )

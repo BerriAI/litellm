@@ -6,12 +6,14 @@ an ordered set of top K tools based on semantic similarity.
 """
 
 import asyncio
+import json
 import sys
-import threading
 from typing import Final
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
+import respx
 
 if sys.version_info < (3, 11):  # BaseExceptionGroup is a builtin only from 3.11
     from exceptiongroup import BaseExceptionGroup
@@ -1965,6 +1967,15 @@ def test_is_context_window_error_sees_through_trees_the_chain_walk_missed():
     assert _is_context_window_error(deep)
 
 
+def _keyword_vector(text: str) -> list[float]:
+    lowered: Final = text.lower()
+    if "kanban" in lowered:
+        return [0.6, 0.8]
+    if "linear" in lowered or "issue" in lowered or "ticket" in lowered:
+        return [1.0, 0.0]
+    return [0.0, 1.0]
+
+
 def _make_keyword_embedding_router(recorded_inputs):
     """
     Mock litellm Router whose embeddings are deterministic keyword one-hots:
@@ -1975,19 +1986,11 @@ def _make_keyword_embedding_router(recorded_inputs):
     """
     from litellm.types.utils import Embedding, EmbeddingResponse
 
-    def _vector(text):
-        lowered = text.lower()
-        if "kanban" in lowered:
-            return [0.6, 0.8]
-        if "linear" in lowered or "issue" in lowered or "ticket" in lowered:
-            return [1.0, 0.0]
-        return [0.0, 1.0]
-
     def mock_embedding_sync(*args, **kwargs):
         texts = kwargs["input"]
         recorded_inputs.append(list(texts))
         return EmbeddingResponse(
-            data=[Embedding(embedding=_vector(t), index=i, object="embedding") for i, t in enumerate(texts)],
+            data=[Embedding(embedding=_keyword_vector(t), index=i, object="embedding") for i, t in enumerate(texts)],
             model="text-embedding-3-small",
             object="list",
             usage={"prompt_tokens": 10, "total_tokens": 10},
@@ -2065,29 +2068,48 @@ async def test_filter_indexes_request_tools_when_startup_index_is_empty():
     print("✅ Empty startup index is built from authed request-time tools")
 
 
+def _keyword_embeddings(request: httpx.Request) -> httpx.Response:
+    texts: Final = json.loads(request.content)["input"]
+    return httpx.Response(
+        200,
+        json={
+            "object": "list",
+            "model": "text-embedding-3-small",
+            "data": [
+                {"object": "embedding", "index": i, "embedding": _keyword_vector(text)} for i, text in enumerate(texts)
+            ],
+            "usage": {"prompt_tokens": 1, "total_tokens": 1},
+        },
+    )
+
+
 @requires_semantic_router
 @pytest.mark.asyncio
-async def test_filter_indexes_request_tools_once_the_credential_its_startup_build_lacked_loads() -> None:
+@pytest.mark.respx(assert_all_called=False)
+async def test_filter_indexes_request_tools_once_the_credential_its_startup_build_lacked_loads(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import litellm
+    from litellm import Router
     from litellm.exceptions import unloaded_credential_cause
+    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
     from litellm.proxy.mcp_server.semantic_tool_filter import SemanticMCPToolFilter
-    from litellm.utils import unloaded_credential_error
+    from litellm.types.utils import CredentialItem
 
-    keyword_router: Final = _make_keyword_embedding_router([])
-    credential_loaded: Final = threading.Event()
-
-    def embedding(*args: object, **kwargs: object) -> object:
-        if not credential_loaded.is_set():
-            raise unloaded_credential_error(
-                {"litellm_credential_name": "emb-cred", "model": "openai/text-embedding-3-small"}
-            )
-        return keyword_router.embedding(*args, **kwargs)
-
-    async def aembedding(*args: object, **kwargs: object) -> object:
-        return embedding(*args, **kwargs)
-
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    embeddings: Final = respx_mock.post("https://embeddings.test/v1/embeddings").mock(side_effect=_keyword_embeddings)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "text-embedding-3-small",
+                "litellm_params": {"model": "openai/text-embedding-3-small", "litellm_credential_name": "emb-cred"},
+            }
+        ]
+    )
     filter_instance: Final = SemanticMCPToolFilter(
         embedding_model="text-embedding-3-small",
-        litellm_router_instance=Mock(embedding=embedding, aembedding=aembedding),
+        litellm_router_instance=router,
         top_k=3,
         similarity_threshold=0.3,
         enabled=True,
@@ -2097,13 +2119,90 @@ async def test_filter_indexes_request_tools_once_the_credential_its_startup_buil
     with pytest.raises(Exception, match="No credential named 'emb-cred' is loaded") as startup_failure:
         filter_instance._build_router(tools)
     assert unloaded_credential_cause(startup_failure.value) is not None
+    assert embeddings.call_count == 0
 
-    credential_loaded.set()
+    CredentialAccessor.upsert_credentials(
+        [
+            CredentialItem(
+                credential_name="emb-cred",
+                credential_values={"api_key": "emb-key", "api_base": "https://embeddings.test/v1"},
+                credential_info={},
+            )
+        ]
+    )
     filtered: Final = await filter_instance.filter_tools(
         query="what is Linear ticket LIT-3794 about", available_tools=tools
     )
 
     assert [t.name for t in filtered] == ["linear_stub-get_issue"]
+    assert embeddings.call_count > 0
+
+
+@requires_semantic_router
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=False)
+async def test_hook_still_refuses_registered_tools_after_a_startup_build_overflowed_the_context_window(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import litellm
+    from fastapi import HTTPException
+
+    from litellm import Router
+    from litellm.caching.caching import DualCache
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.hooks.mcp_semantic_filter import SemanticToolFilterHook
+    from litellm.proxy.mcp_server.semantic_tool_filter import SemanticMCPToolFilter
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://embeddings.test/v1/embeddings").respond(
+        400,
+        json={
+            "error": {
+                "message": "This model's maximum context length is 8192 tokens, however you requested 9000 tokens",
+                "type": "invalid_request_error",
+                "param": None,
+                "code": "context_length_exceeded",
+            }
+        },
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "text-embedding-3-small",
+                "litellm_params": {
+                    "model": "openai/text-embedding-3-small",
+                    "api_key": "emb-key",
+                    "api_base": "https://embeddings.test/v1",
+                },
+            }
+        ]
+    )
+    filter_instance: Final = SemanticMCPToolFilter(
+        embedding_model="text-embedding-3-small",
+        litellm_router_instance=router,
+        top_k=3,
+        similarity_threshold=0.3,
+        enabled=True,
+    )
+    tools: Final = [_linear_issue_tool(), _weather_tool()]
+    filter_instance._build_router(tools)
+    hook: Final = SemanticToolFilterHook(filter_instance)
+
+    with pytest.raises(HTTPException) as refusal:
+        await hook.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            cache=DualCache(),
+            data={
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "what is Linear ticket LIT-3794 about"}],
+                "tools": tools,
+                "metadata": {},
+            },
+            call_type="completion",
+        )
+
+    assert refusal.value.status_code == 400
+    assert "context window" in refusal.value.detail["error"]
 
 
 @requires_semantic_router
