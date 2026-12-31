@@ -28,6 +28,7 @@ pub struct StandardLoggingPayload {
     pub litellm_call_id: Option<String>,
     pub trace_id: String,
     pub session_id: String,
+    pub litellm_version: String,
     pub call_type: Option<CallType>,
     pub cache_hit: Option<bool>,
     pub cache_key: Option<String>,

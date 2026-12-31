@@ -22,6 +22,7 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 chrono.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 tokio.workspace = true
 url.workspace = true
 veil.workspace = true

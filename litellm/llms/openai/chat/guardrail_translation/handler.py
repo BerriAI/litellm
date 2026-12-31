@@ -32,7 +32,8 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
 )
 from litellm.constants import JSON_MODE_PREAMBLE_TEXT_KEY
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
-from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chunk_builder
+from litellm.litellm_core_utils.guardrail_token_map import loggable_reply
+from litellm.litellm_core_utils.streaming_chunk_builder_utils import ChunkProcessor, stream_chunk_builder
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
     changed_server_tool_call_arguments,
@@ -613,7 +614,9 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 if attribute_or_none(choice, "logprobs") is not None:
                     choice.logprobs = _without_alternative_tokens(choice.logprobs)
 
-        verbose_proxy_logger.debug("OpenAI Chat Completions: Processed output response: %s", response)
+        verbose_proxy_logger.debug(
+            "OpenAI Chat Completions: Processed output response: %s", loggable_reply(litellm_logging_obj, response)
+        )
 
         return response
 
@@ -758,7 +761,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
         verbose_proxy_logger.debug(
             "OpenAI Chat Completions: Processed output streaming responses: %s",
-            responses_so_far,
+            loggable_reply(litellm_logging_obj, responses_so_far),
         )
 
         return responses_so_far
@@ -1294,7 +1297,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
     def _function_tool_call_fragments(
         responses_so_far: Sequence["ModelResponseStream"],
     ) -> tuple[tuple[ChatCompletionDeltaToolCall, ...], ...]:
-        """Group the stream's function tool-call fragments by (choice index, tool-call index), in
+        """Group the stream's function tool-call fragments by the call ``stream_chunk_builder`` rebuilds them into, in
         the order the per-choice rebuild lists the tool calls, keeping only the calls
         ``stream_chunk_builder`` keeps (an id and a name somewhere in the stream)."""
         fragments: Final = tuple(_keyed_function_tool_call_fragments(responses_so_far))
@@ -1703,12 +1706,20 @@ def _streamed_server_tool_calls(
 
 def _keyed_function_tool_call_fragments(
     responses: Sequence["ModelResponseStream"],
-) -> Iterator[tuple[tuple[int, int], ChatCompletionDeltaToolCall]]:
-    for response in responses:
-        for choice in response.choices:
-            for tool_call in choice.delta.tool_calls or ():
-                if isinstance(tool_call, ChatCompletionDeltaToolCall):
-                    yield (choice.index, tool_call.index), tool_call
+) -> Iterator[tuple[tuple[int, int, int], ChatCompletionDeltaToolCall]]:
+    for key, tool_call in ChunkProcessor.iter_keyed_tool_calls(
+        [
+            {
+                "choices": [
+                    {"index": choice.index, "delta": {"tool_calls": choice.delta.tool_calls or ()}}
+                    for choice in response.choices
+                ]
+            }
+            for response in responses
+        ]
+    ):
+        if isinstance(tool_call, ChatCompletionDeltaToolCall):
+            yield key, tool_call
 
 
 def _choice_server_tool_calls(
