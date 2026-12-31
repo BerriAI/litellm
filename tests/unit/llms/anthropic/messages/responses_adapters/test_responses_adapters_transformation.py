@@ -367,6 +367,18 @@ class TestOutputConfigStructuredOutput:
             "additionalProperties": False,
         }
 
+    def test_chat_strict_schema_keeps_a_root_ref_with_a_sibling_keyword_at_the_root(self):
+        """zod-to-json-schema writes the root as ``$ref`` plus ``$schema``, and providers refuse a root ``anyOf``."""
+        schema: Final = {"$ref": "#/definitions/Answer", "definitions": {"Answer": self._ANSWER}, "title": "Root"}
+        request: Final = _make_request(output_format={"type": "json_schema", "schema": schema})
+        chat, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
+
+        assert chat["response_format"]["json_schema"]["schema"] == {
+            "$ref": "#/definitions/Answer",
+            "definitions": {"Answer": self._CLOSED_ANSWER},
+            "title": "Root",
+        }
+
     def test_chat_strict_schema_moves_a_ref_with_a_description_under_any_of(self):
         """The Anthropic SDK sends a nested pydantic model with a field description as ``$ref`` plus ``description``,
         and OpenAI strict mode returns a 400 for any keyword next to ``$ref``."""

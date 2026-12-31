@@ -154,13 +154,13 @@ def openai_strict_json_schema(schema: object) -> object:
     """New copy of a JSON schema where every object with properties forbids extra keys and requires all of them.
 
     OpenAI strict structured outputs rejects any schema that leaves an object open or a property optional, and any
-    keyword next to a ``$ref``, such as the description the Anthropic SDK writes for a nested model. That ``$ref``
-    moves into an ``anyOf`` of one, which accepts the same values.
+    keyword next to a ``$ref`` below the root, such as the description the Anthropic SDK writes for a nested model.
+    That ``$ref`` moves into an ``anyOf`` of one, which accepts the same values. The root stays as it is, because
+    providers refuse a root ``anyOf``.
     """
-    original: Final = object_mapping(schema)
-    if original is None:
+    source: Final = object_mapping(schema)
+    if source is None:
         return copy.deepcopy(schema)
-    source: Final = _ref_under_any_of(original)
     properties: Final = object_mapping(source.get("properties"))
     closing: Final[Mapping[str, object]] = (
         {"required": list(properties), "additionalProperties": False}
@@ -168,6 +168,11 @@ def openai_strict_json_schema(schema: object) -> object:
         else {}
     )
     return {**{key: _strict_subschema(key, value) for key, value in source.items()}, **closing}
+
+
+def _strict_nested_schema(schema: object) -> object:
+    source: Final = object_mapping(schema)
+    return openai_strict_json_schema(schema if source is None else _ref_under_any_of(source))
 
 
 def _ref_under_any_of(source: Mapping[str, object]) -> Mapping[str, object]:
@@ -276,19 +281,17 @@ def _includes_type(schema_type: object, name: str) -> bool:
 
 def _strict_subschema(key: str, value: object) -> object:
     if key == "items":
-        return openai_strict_json_schema(value)
+        return _strict_nested_schema(value)
     if key == "properties" or key in _SUBSCHEMA_MAP_KEYWORDS:
         named: Final = object_mapping(value)
         return (
             copy.deepcopy(value)
             if named is None
-            else {name: openai_strict_json_schema(subschema) for name, subschema in named.items()}
+            else {name: _strict_nested_schema(subschema) for name, subschema in named.items()}
         )
     if key in _SUBSCHEMA_LIST_KEYWORDS:
         variants: Final = _json_array(value)
-        return (
-            copy.deepcopy(value) if variants is None else [openai_strict_json_schema(variant) for variant in variants]
-        )
+        return copy.deepcopy(value) if variants is None else [_strict_nested_schema(variant) for variant in variants]
     return copy.deepcopy(value)
 
 
