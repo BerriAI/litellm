@@ -5264,6 +5264,8 @@ def check_model_access_helper(
     team_model_aliases: dict[str, str] | None = None,
     team_id: str | None = None,
     teamless_caller: UserAPIKeyAuth | None = None,
+    *,
+    expand_all_team_models: bool = True,
 ) -> bool:
     access_groups: Final[Mapping[str, Sequence[str]]] = (
         _model_access_groups(model, llm_router, models, team_id, teamless_caller)
@@ -5274,7 +5276,7 @@ def check_model_access_helper(
     models = _resolve_all_team_model_sentinel_for_auth_check(
         models=models,
         llm_router=llm_router,
-        team_id=team_id,
+        team_id=team_id if expand_all_team_models else None,
     )
 
     if len(access_groups) > 0 and llm_router is not None:  # check if token contains any model access groups
@@ -5438,6 +5440,8 @@ def _can_object_call_model(
         )
     )
 
+    models_scoped_under_team: Final = object_type not in ("customer", "org", "user")
+
     ## check model access for alias + underlying model - allow if either is in allowed models
     for m in potential_models:
         if check_model_access_helper(
@@ -5447,10 +5451,17 @@ def _can_object_call_model(
             team_model_aliases=team_aliases_in_scope if team_aliases_grant_access else None,
             team_id=team_id,
             teamless_caller=teamless_caller,
+            expand_all_team_models=models_scoped_under_team,
         ):
             return True
     if any(
-        check_model_access_helper(model=name, llm_router=llm_router, models=models, team_id=team_id)
+        check_model_access_helper(
+            model=name,
+            llm_router=llm_router,
+            models=models,
+            team_id=team_id,
+            expand_all_team_models=models_scoped_under_team,
+        )
         for name in owning_team_names
     ):
         return True
@@ -6024,7 +6035,9 @@ async def can_key_call_resolved_model(
     valid_token: UserAPIKeyAuth,
     llm_router: RegistryReader | None,
 ) -> None:
-    await _can_key_call_resolved_model(model, llm_model_list, valid_token.dashboard_model_access_auth(), llm_router)
+    await _can_key_call_resolved_model(
+        model, llm_model_list, valid_token.dashboard_model_access_auth(), llm_router, customer_auth=valid_token
+    )
 
 
 async def _can_key_call_resolved_model(
@@ -6032,6 +6045,8 @@ async def _can_key_call_resolved_model(
     llm_model_list: Sequence[object] | None,
     valid_token: UserAPIKeyAuth,
     llm_router: RegistryReader | None,
+    *,
+    customer_auth: UserAPIKeyAuth,
 ) -> None:
     from litellm.proxy.auth.customer_hierarchy_auth import check_customer_hierarchy_model_access
     from litellm.proxy.proxy_server import (
@@ -6040,10 +6055,14 @@ async def _can_key_call_resolved_model(
         user_api_key_cache,
     )
 
-    check_customer_model_access(model=model, valid_token=valid_token, llm_router=llm_router)
-    if valid_token.customer_hierarchy is not None:
+    check_customer_model_access(model=model, valid_token=customer_auth, llm_router=llm_router)
+    if customer_auth.customer_hierarchy is not None:
         check_customer_hierarchy_model_access(
-            valid_token.customer_hierarchy, model, llm_router, teamless_caller=teamless_caller_auth(valid_token)
+            customer_auth.customer_hierarchy,
+            model,
+            llm_router,
+            customer_auth.team_id,
+            teamless_caller=teamless_caller_auth(customer_auth),
         )
     if not _key_inherits_team_models(valid_token):
         await can_key_call_model(
@@ -6156,7 +6175,7 @@ async def _can_key_call_resolved_model(
                 model=model,
                 end_user_object=end_user_object,
                 llm_router=llm_router,
-                valid_token=valid_token,
+                valid_token=customer_auth,
             )
 
 
@@ -6165,16 +6184,15 @@ def can_org_access_model(
     org_object: LiteLLM_OrganizationTable | None,
     llm_router: Router | None,
     team_model_aliases: dict[str, str] | None = None,
+    team_id: str | None = None,
 ) -> Literal[True]:
-    """
-    Returns True if the team can access a specific model.
-
-    """
+    """Returns True if the org allows the model as served by `team_id`, the team acting under the org."""
     return can_object_call_model(
         model=model,
         llm_router=llm_router,
         models=org_object.models if org_object else [],
         team_model_aliases=team_model_aliases,
+        team_id=team_id,
         object_type="org",
     )
 
@@ -6366,6 +6384,7 @@ def _can_customer_scope_call_model(
             model=team_target,
             llm_router=llm_router,
             models=list(models),
+            team_id=team_id,
             key_model_aliases=key_model_aliases,
             object_type="customer",
             teamless_caller=teamless_caller_auth(valid_token),
@@ -6398,6 +6417,7 @@ def user_grant_allows_model(
     grant: "UserModelGrant",
     llm_router: RegistryReader | None,
     key_model_aliases: Mapping[str, str] | None = None,
+    team_id: str | None = None,
 ) -> bool:
     from litellm.proxy.auth.resolvers.grants import (
         RestrictedModelGrant,
@@ -6418,6 +6438,7 @@ def user_grant_allows_model(
                     model=model,
                     llm_router=llm_router,
                     models=list(models),
+                    team_id=team_id,
                     key_model_aliases=key_model_aliases,
                     object_type="user",
                 )
@@ -6590,6 +6611,7 @@ def _dashboard_user_grants_model(
         grant=read_user_model_grant(user_object),
         llm_router=llm_router,
         key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+        team_id=valid_token.team_id,
     )
 
 

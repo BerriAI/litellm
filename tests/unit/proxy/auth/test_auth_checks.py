@@ -3676,3 +3676,261 @@ async def test_common_checks_enforces_key_max_budget_for_custom_auth_keys(
         assert (exc_info.value.current_cost, exc_info.value.max_budget) == (spend, max_budget)
     else:
         assert await run() is True
+
+
+def _two_teams_sharing_a_model_name() -> "litellm.Router":
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "dup-name",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"},
+                "model_info": {"id": f"dup-name-{team_id}", "team_id": team_id, "access_groups": [group]},
+            }
+            for team_id, group in (("team-x", "other-tag"), ("team-y", "my-tag"))
+        ],
+        model_group_alias={"dup-alias": "dup-name"},
+    )
+
+
+@pytest.mark.parametrize("model", ["dup-name", "dup-alias"])
+@pytest.mark.parametrize(("team_id", "allowed"), [("team-x", False), ("team-y", True), (None, False)])
+def test_end_user_model_limit_reads_only_the_calling_teams_deployments(
+    model: str, team_id: str | None, allowed: bool
+) -> None:
+    from litellm.proxy.auth.auth_checks import can_customer_access_model
+
+    def check() -> Literal[True]:
+        return can_customer_access_model(
+            model=model,
+            end_user_object=LiteLLM_EndUserTable(user_id="end-user", blocked=False, models=["my-tag"]),
+            llm_router=_two_teams_sharing_a_model_name(),
+            valid_token=UserAPIKeyAuth(api_key="sk-caller", team_id=team_id),
+        )
+
+    if allowed:
+        assert check() is True
+        return
+    with pytest.raises(ProxyException) as denied:
+        check()
+    assert denied.value.code == "403"
+
+
+@pytest.mark.asyncio
+async def test_resolved_model_customer_limit_reads_only_the_calling_teams_deployments() -> None:
+    from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
+    from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerScopeAuth
+
+    with pytest.raises(ProxyException) as denied:
+        await can_key_call_resolved_model(
+            model="dup-name",
+            llm_model_list=None,
+            valid_token=UserAPIKeyAuth(
+                api_key="sk-caller",
+                team_id="team-x",
+                customer_hierarchy=CustomerHierarchyAuth(
+                    customer_member_id="customer-member",
+                    scopes=(CustomerScopeAuth(key="customer_member", entity_id="customer-member", allowed_models=("my-tag",)),),
+                ),
+            ),
+            llm_router=_two_teams_sharing_a_model_name(),
+        )
+    assert denied.value.type == "customer_model_access_denied"
+
+
+@pytest.mark.parametrize("team_id", ["team-y", None])
+def test_all_team_models_on_an_end_user_list_still_admits_no_model(team_id: str | None) -> None:
+    from litellm.proxy.auth.auth_checks import can_customer_access_model
+
+    with pytest.raises(ProxyException) as denied:
+        can_customer_access_model(
+            model="shared-global",
+            end_user_object=LiteLLM_EndUserTable(user_id="end-user", blocked=False, models=["all-team-models"]),
+            llm_router=litellm.Router(
+                model_list=[
+                    {"model_name": "shared-global", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"}}
+                ]
+            ),
+            valid_token=UserAPIKeyAuth(api_key="sk-caller", team_id=team_id),
+        )
+    assert denied.value.code == "403"
+
+
+def _api_created_team_models() -> "litellm.Router":
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "model_name_team-y_byok",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"},
+                "model_info": {
+                    "id": "byok-team-y",
+                    "team_id": "team-y",
+                    "team_public_model_name": "byok-name",
+                    "access_groups": ["my-tag"],
+                },
+            },
+            {
+                "model_name": "shared-global",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"},
+                "model_info": {"id": "shared-global-1", "access_groups": ["my-tag"]},
+            },
+            {
+                "model_name": "model_name_team-y_shadow",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"},
+                "model_info": {"id": "shadow-team-y", "team_id": "team-y", "team_public_model_name": "shared-global"},
+            },
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "team_id", "allowed"),
+    [
+        ("byok-name", "team-y", True),
+        ("byok-name", "team-x", False),
+        ("shared-global", "team-x", True),
+        ("shared-global", "team-y", False),
+    ],
+)
+def test_end_user_model_limit_judges_the_team_model_the_call_reaches(model: str, team_id: str, allowed: bool) -> None:
+    from litellm.proxy.auth.auth_checks import can_customer_access_model
+
+    def check() -> Literal[True]:
+        return can_customer_access_model(
+            model=model,
+            end_user_object=LiteLLM_EndUserTable(user_id="end-user", blocked=False, models=["my-tag"]),
+            llm_router=_api_created_team_models(),
+            valid_token=UserAPIKeyAuth(api_key="sk-caller", team_id=team_id),
+        )
+
+    if allowed:
+        assert check() is True
+        return
+    with pytest.raises(ProxyException) as denied:
+        check()
+    assert denied.value.code == "403"
+
+
+@pytest.mark.parametrize(("team_id", "allowed"), [("team-x", False), ("team-y", True)])
+def test_end_user_model_limit_reads_only_the_calling_teams_wildcard(team_id: str, allowed: bool) -> None:
+    from litellm.proxy.auth.auth_checks import can_customer_access_model
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "fake"},
+                "model_info": {"id": f"wildcard-{owner}", "team_id": owner, "access_groups": [group]},
+            }
+            for owner, group in (("team-x", "other-tag"), ("team-y", "my-tag"))
+        ]
+    )
+
+    def check() -> Literal[True]:
+        return can_customer_access_model(
+            model="openai/gpt-4o-mini",
+            end_user_object=LiteLLM_EndUserTable(user_id="end-user", blocked=False, models=["my-tag"]),
+            llm_router=router,
+            valid_token=UserAPIKeyAuth(api_key="sk-caller", team_id=team_id),
+        )
+
+    if allowed:
+        assert check() is True
+        return
+    with pytest.raises(ProxyException) as denied:
+        check()
+    assert denied.value.code == "403"
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", ["customer_hierarchy", "customer_scope", "end_user"])
+@pytest.mark.parametrize(("billed_team_id", "allowed"), [("team-y", True), ("team-x", False)])
+async def test_dashboard_session_customer_limit_reads_the_billed_teams_deployments(
+    monkeypatch: pytest.MonkeyPatch, limit: str, billed_team_id: str, allowed: bool
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UI_TEAM_ID
+    from litellm.proxy.auth import auth_checks
+    from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerScopeAuth
+
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(auth_checks, "can_personal_key_call_model_via_teams", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        auth_checks,
+        "get_end_user_object",
+        AsyncMock(return_value=LiteLLM_EndUserTable(user_id="end-user", blocked=False, models=["my-tag"])),
+    )
+    origin_auth: Final = UserAPIKeyAuth(
+        user_id="member",
+        team_id=UI_TEAM_ID,
+        api_key="dashboard",
+        end_user_id="end-user" if limit == "end_user" else None,
+        customer_hierarchy=CustomerHierarchyAuth(
+            customer_member_id="customer-member",
+            scopes=(CustomerScopeAuth(key="customer_member", entity_id="customer-member", allowed_models=("my-tag",)),),
+        )
+        if limit == "customer_hierarchy"
+        else None,
+    )
+    origin: Final = (
+        origin_auth.with_customer_model_scopes((("my-tag",),)) if limit == "customer_scope" else origin_auth
+    )
+    billed: Final = origin.model_copy(update={"team_id": billed_team_id})
+    billed.bind_dashboard_session(origin, model="dup-name")
+
+    def check() -> "asyncio.Future[None]":
+        return auth_checks.can_key_call_resolved_model(
+            model="dup-name", llm_model_list=None, valid_token=billed, llm_router=_two_teams_sharing_a_model_name()
+        )
+
+    if allowed:
+        await check()
+        return
+    with pytest.raises(ProxyException) as denied:
+        await check()
+    assert denied.value.type == "customer_model_access_denied"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("teamless_copy_groups", "allowed"), [([], False), (["my-tag"], True)])
+async def test_dashboard_user_grant_reads_only_the_copies_the_dashboard_reaches(
+    teamless_copy_groups: list[str], allowed: bool
+) -> None:
+    from litellm.proxy._types import UI_TEAM_ID
+    from litellm.proxy.auth.auth_checks import can_personal_key_call_model_via_teams
+
+    router: Final = litellm.Router(
+        model_list=[
+            *(
+                {
+                    "model_name": "dup-name",
+                    "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"},
+                    "model_info": {"id": f"dup-name-{owner}", "team_id": owner, "access_groups": [group]},
+                }
+                for owner, group in (("team-x", "other-tag"), ("team-y", "my-tag"))
+            ),
+            {
+                "model_name": "dup-name",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"},
+                "model_info": {"id": "dup-name-teamless", "access_groups": teamless_copy_groups},
+            },
+        ]
+    )
+
+    def check() -> "asyncio.Future[Literal[True]]":
+        return can_personal_key_call_model_via_teams(
+            model="dup-name",
+            user_object=LiteLLM_UserTable(user_id="member", models=["my-tag"], teams=[]),
+            valid_token=UserAPIKeyAuth(user_id="member", team_id=UI_TEAM_ID, api_key="dashboard"),
+            llm_router=router,
+            prisma_client=None,
+            user_api_key_cache=UserApiKeyCache(),
+            proxy_logging_obj=MagicMock(),
+        )
+
+    if allowed:
+        assert await check() is True
+        return
+    with pytest.raises(ProxyException) as denied:
+        await check()
+    assert denied.value.code == "403"

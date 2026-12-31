@@ -222,6 +222,7 @@ async def resolve_app_hierarchy(
             request_model,
             route,
             metadata,
+            team_id=authenticated.team_id,
             teamless_caller=teamless_caller_auth(authenticated),
         )
     except CustomerBudgetExceededError as error:

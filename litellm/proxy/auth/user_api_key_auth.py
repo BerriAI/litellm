@@ -3981,6 +3981,7 @@ async def _authorize_authenticated_request_checks(
                                 register=register,
                                 register_organization=register_organization,
                                 header_names=customer_header_names,
+                                team_id=user_api_key_auth_obj.team_id,
                                 teamless_caller=teamless_caller_auth(user_api_key_auth_obj),
                             ),
                             header_names=customer_header_names,

@@ -457,3 +457,42 @@ async def test_deployed_decision_classifier_requires_key_and_team_access(catalog
             await operation
         return
     await operation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("team_id", "allowed"), [("team-x", False), ("team-y", True)])
+async def test_org_dependency_check_reads_only_the_routers_team_deployments(team_id: str, allowed: bool) -> None:
+    catalog: Final = Router(
+        model_list=[
+            {
+                "model_name": "dup-name",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"},
+                "model_info": {"id": f"dup-name-{owner}", "team_id": owner, "access_groups": [group]},
+            }
+            for owner, group in (("team-x", "other-tag"), ("team-y", "my-tag"))
+        ]
+    )
+    organization: Final = LiteLLM_OrganizationTable.model_validate(
+        {
+            "organization_id": "org-a",
+            "models": ["my-tag"],
+            "budget_id": "org-budget",
+            "created_by": "admin",
+            "updated_by": "admin",
+        }
+    )
+    operation: Final = authorize_member_auto_router_dependencies(
+        config=validate_member_auto_router_config({"tiers": {"SIMPLE": "dup-name"}}),
+        default_model=None,
+        user_api_key_dict=_actor(models=["dup-name"], team_id=team_id),
+        team=_team(team_id=team_id, models=["dup-name"], organization_id="org-a"),
+        prisma_client=_Client(),
+        llm_router=catalog,
+        dependency_objects=MemberAutoRouterDependencyObjects(None, organization, None),
+    )
+    if allowed:
+        await operation
+        return
+    with pytest.raises(ProxyException, match="dup-name") as denied:
+        await operation
+    assert denied.value.code == "403"

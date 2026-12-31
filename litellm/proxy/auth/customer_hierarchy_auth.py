@@ -610,6 +610,7 @@ def check_customer_hierarchy_model_access(
     hierarchy: CustomerHierarchyAuth,
     model: str,
     llm_router: "RegistryReader | None",
+    team_id: str | None = None,
     *,
     teamless_caller: UserAPIKeyAuth | None = None,
 ) -> None:
@@ -620,6 +621,7 @@ def check_customer_hierarchy_model_access(
                 model=model,
                 llm_router=llm_router,
                 models=list(scope.allowed_models),
+                team_id=team_id,
                 object_type="customer",
                 teamless_caller=teamless_caller,
             )
@@ -851,6 +853,7 @@ async def resolve_customer_hierarchy(
     register_organization: OrganizationRegistrar = ensure_customer_organization,
     *,
     header_names: CustomerIdentityHeaderNames = DEFAULT_CUSTOMER_HEADER_NAMES,
+    team_id: str | None = None,
     teamless_caller: UserAPIKeyAuth | None = None,
 ) -> CustomerHierarchyAuth | None:
     """Load the hierarchy the headers name and admit the request against it, or None when no id is known.
@@ -877,6 +880,7 @@ async def resolve_customer_hierarchy(
         route,
         key_metadata,
         member_header=header_names.member_id,
+        team_id=team_id,
         teamless_caller=teamless_caller,
     )
 
@@ -890,6 +894,7 @@ async def check_customer_hierarchy_access(
     *,
     member_header: str = CUSTOMER_MEMBER_ID_HEADER,
     now: datetime | None = None,
+    team_id: str | None = None,
     teamless_caller: UserAPIKeyAuth | None = None,
 ) -> CustomerHierarchyAuth:
     """The admitted hierarchy with its budget windows read. A level over budget raises
@@ -898,7 +903,9 @@ async def check_customer_hierarchy_access(
     requested: Final = (request_model,) if isinstance(request_model, str) else tuple(request_model or ())
     for model in requested:
         if model:
-            check_customer_hierarchy_model_access(hierarchy, model, llm_router, teamless_caller=teamless_caller)
+            check_customer_hierarchy_model_access(
+                hierarchy, model, llm_router, team_id, teamless_caller=teamless_caller
+            )
     if RouteChecks.is_info_route(route):
         return hierarchy
     measured, unavailable = (
