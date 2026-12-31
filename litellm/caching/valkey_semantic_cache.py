@@ -31,6 +31,7 @@ from redis.commands.search.query import Query
 from litellm._logging import print_verbose
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import float_of, set_item
+from litellm.litellm_core_utils.prompt_templates.common_utils import get_semantic_cache_prompt
 from litellm.llms.valkey.common_utils import build_valkey_url, pack_vector
 from litellm.types.semantic_cache import semantic_similarity_override
 
@@ -265,7 +266,7 @@ class ValkeySemanticCache(RedisSemanticCache):
     def set_cache(self, key: str, value: object, **kwargs: object) -> None:
         print_verbose(f"Valkey semantic-cache set_cache, kwargs: {kwargs}")
         try:
-            prompt: Final = self._get_prompt_from_kwargs(**kwargs)
+            prompt: Final = get_semantic_cache_prompt(kwargs)
             if prompt is None:
                 print_verbose("No prompt provided for semantic caching")
                 return
@@ -286,7 +287,7 @@ class ValkeySemanticCache(RedisSemanticCache):
     def get_cache(self, key: str, **kwargs: object) -> object:
         print_verbose(f"Valkey semantic-cache get_cache, kwargs: {kwargs}")
         try:
-            prompt: Final = self._get_prompt_from_kwargs(**kwargs)
+            prompt: Final = get_semantic_cache_prompt(kwargs)
             if prompt is None:
                 self._record_similarity(kwargs, 0.0)
                 return None
@@ -306,7 +307,7 @@ class ValkeySemanticCache(RedisSemanticCache):
     async def async_set_cache(self, key: str, value: object, **kwargs: object) -> None:
         print_verbose(f"Async Valkey semantic-cache set_cache, kwargs: {kwargs}")
         try:
-            prompt: Final = self._get_prompt_from_kwargs(**kwargs)
+            prompt: Final = get_semantic_cache_prompt(kwargs)
             if prompt is None:
                 print_verbose("No prompt provided for semantic caching")
                 return
@@ -327,7 +328,7 @@ class ValkeySemanticCache(RedisSemanticCache):
     async def async_get_cache(self, key: str, **kwargs: object) -> object:
         print_verbose(f"Async Valkey semantic-cache get_cache, kwargs: {kwargs}")
         try:
-            prompt: Final = self._get_prompt_from_kwargs(**kwargs)
+            prompt: Final = get_semantic_cache_prompt(kwargs)
             if prompt is None:
                 self._record_similarity(kwargs, 0.0)
                 return None

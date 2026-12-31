@@ -3617,3 +3617,18 @@ def test_responses_cache_key_differs_when_only_the_storage_routing_key_differs()
     assert key_for("tenant-a") == key_for("tenant-a")
     assert key_for("tenant-a") != key_for("tenant-b")
     assert key_for("tenant-a") != cache.get_cache_key(model="gpt-4.1-mini", input="hi", store=True)
+
+
+@pytest.mark.parametrize(
+    ("supported_call_types", "warned"),
+    ((None, False), (["acompletion", "aresponses"], False), (["acompletion", "aembedding"], True)),
+    ids=("default-call-types", "no-embedding-listed", "embedding-listed"),
+)
+def test_a_semantic_cache_warns_when_it_is_asked_to_serve_embedding_calls(
+    supported_call_types: list[str] | None, warned: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    call_types: Final = {} if supported_call_types is None else {"supported_call_types": supported_call_types}
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        Cache(type=LiteLLMCacheType.QDRANT_SEMANTIC, _backend=InMemoryCache(), **call_types)
+
+    assert any("never serves embedding calls" in record.getMessage() for record in caplog.records) is warned

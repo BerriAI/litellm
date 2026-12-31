@@ -4899,3 +4899,43 @@ async def test_response_answered_without_the_web_search_drop_params_dropped_is_n
     assert (await litellm.cache.async_get_cache(**kwargs) is not None) is stored, (
         f"requested={requested_tools} drop_params={drop_params} answered={answered_tools}"
     )
+
+
+def _embedding_of_input_length(request: httpx.Request) -> httpx.Response:
+    text: Final = json.loads(request.content)["input"]
+    return httpx.Response(
+        200,
+        json={
+            "object": "list",
+            "data": [{"object": "embedding", "index": 0, "embedding": [float(len(str(text))), 0.5]}],
+            "model": "text-embedding-3-small",
+            "usage": {"prompt_tokens": 1, "total_tokens": 1},
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cache_type", (LiteLLMCacheType.REDIS_SEMANTIC, LiteLLMCacheType.QDRANT_SEMANTIC, LiteLLMCacheType.VALKEY_SEMANTIC)
+)
+@pytest.mark.parametrize("use_async", (True, False), ids=("async", "sync"))
+async def test_a_semantic_cache_never_answers_an_embedding_call_with_another_input_s_vector(
+    cache_type: LiteLLMCacheType, use_async: bool, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=cache_type, _backend=InMemoryCache()))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    embeddings_route: Final = respx_mock.post("https://api.openai.com/v1/embeddings").mock(
+        side_effect=_embedding_of_input_length
+    )
+
+    async def embed(text: str) -> object:
+        request: Final = {"model": "openai/text-embedding-3-small", "input": text, "api_key": "test-key"}
+        reply: Final = await litellm.aembedding(**request) if use_async else litellm.embedding(**request)
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        return reply.data[0]["embedding"]
+
+    vectors: Final = [await embed(text) for text in ("cats are great", "dogs bark loudly at night", "cats are great")]
+
+    assert vectors == [[14.0, 0.5], [25.0, 0.5], [14.0, 0.5]]
+    assert embeddings_route.call_count == 3
