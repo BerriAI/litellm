@@ -16403,6 +16403,23 @@ def _user_config_with_a_failing_primary(**fields: object) -> dict[str, object]:
     }
 
 
+def _user_config_with_a_failing_deployment_and_its_own_fallback(guardrails: list[object]) -> dict[str, object]:
+    litellm_params: Final = as_str_mapping(_USER_CONFIG_DEPLOYMENT["litellm_params"]) or {}
+    return {
+        "model_list": [
+            {
+                **_USER_CONFIG_DEPLOYMENT,
+                "litellm_params": {
+                    **litellm_params,
+                    "api_base": _FAILING_USER_CONFIG_API_BASE,
+                    "fallbacks": [{**litellm_params, "guardrails": guardrails}],
+                },
+            }
+        ],
+        "num_retries": 0,
+    }
+
+
 def _fallback_target(guardrails: list[object]) -> dict[str, object]:
     return {"model": "user-config-fallback", "guardrails": guardrails}
 
@@ -16544,6 +16561,29 @@ async def _guardrail_runs_for_user_config_chat(
             },
             {"owned_guard": {_BLOCKING}, "added_guard": {_BLOCKING}},
             id="user-config-fallback-target",
+        ),
+        pytest.param(
+            {
+                "user_config": _user_config_with_a_failing_primary(
+                    default_litellm_params={
+                        "fallbacks": [
+                            {
+                                **(as_str_mapping(_USER_CONFIG_DEPLOYMENT["litellm_params"]) or {}),
+                                "guardrails": [*_LAX_OWNED_GUARD, *_STRICT_ADDED_GUARD],
+                            }
+                        ]
+                    }
+                )
+            },
+            {"owned_guard": {_BLOCKING}, "added_guard": {_BLOCKING}},
+            id="default-params-fallback-target",
+        ),
+        pytest.param(
+            {"user_config": _user_config_with_a_failing_deployment_and_its_own_fallback(
+                [*_LAX_OWNED_GUARD, *_STRICT_ADDED_GUARD]
+            )},
+            {"owned_guard": {_BLOCKING}, "added_guard": {_BLOCKING}},
+            id="deployment-params-fallback-target",
         ),
         pytest.param(
             {

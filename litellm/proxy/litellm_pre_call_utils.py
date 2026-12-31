@@ -1433,20 +1433,24 @@ def _without_listed_guardrails(
 ) -> Mapping[str, object]:
     if "guardrails" not in fields:
         return fields
-    guardrails: Final = guardrails_without(fields["guardrails"], listed)
-    others: Final = {key: value for key, value in fields.items() if key != "guardrails"}
-    return others if guardrails in ([], {}) else {**others, "guardrails": guardrails}
+    return {**fields, "guardrails": guardrails_without(fields["guardrails"], listed)}
 
 
-def _params_without_listed_guardrails(params: Mapping[str, object], listed: frozenset[str]) -> Mapping[str, object]:
+def _params_without_listed_guardrails(
+    params: Mapping[str, object], listed: frozenset[str], depth: int = 0
+) -> Mapping[str, object]:
     metadata: Final = as_str_mapping(params.get("metadata"))
-    return {
+    without_guardrails: Final = {
         **_without_listed_guardrails(params, listed, _guardrails_without),
         **(
             {"metadata": _without_listed_guardrails(metadata, listed, _metadata_guardrails_without)}
             if metadata is not None
             else {}
         ),
+    }
+    return {
+        key: _fallbacks_without_listed_guardrails(value, listed, depth + 1) if key in _FALLBACK_LIST_KEYS else value
+        for key, value in without_guardrails.items()
     }
 
 
@@ -1470,10 +1474,7 @@ def _fallback_entry_without_listed_guardrails(entry: object, listed: frozenset[s
     if fields is None:
         return entry
     if isinstance(fields.get("model"), str):
-        return {
-            key: _fallbacks_without_listed_guardrails(value, listed, depth + 1) if key in _FALLBACK_LIST_KEYS else value
-            for key, value in _params_without_listed_guardrails(fields, listed).items()
-        }
+        return _params_without_listed_guardrails(fields, listed, depth)
     return {
         key: value if as_object_list(value) is None else _fallbacks_without_listed_guardrails(value, listed, depth + 1)
         for key, value in fields.items()
