@@ -131,9 +131,7 @@ from litellm.litellm_core_utils.core_helpers import (
     without,
 )
 from litellm.litellm_core_utils.dd_tracing import NullTracer, tracer
-from litellm.litellm_core_utils.get_supported_openai_params import (
-    get_supported_openai_params,
-)
+from litellm.litellm_core_utils.get_supported_openai_params import supports_openai_param
 from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
@@ -449,7 +447,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     sanitize_for_log,
 )
 from litellm.proxy.policy_engine.response_retrieval import attach_post_call_pipelines_to_retrieval
-from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD
+from litellm.types.litellm_params import STREAM_USAGE_EXTRA_BODY_FIELD, STREAM_USAGE_INJECTED_FIELD
 from litellm.types.utils import (
     CallTypes,
     Choices,
@@ -1166,21 +1164,9 @@ def _sendable_header_value(value: str) -> str | None:
 @lru_cache(maxsize=512)
 def _litellm_model_supports_stream_options(litellm_model: str) -> bool:
     try:
-        supported_params: Final = get_supported_openai_params(model=litellm_model)
+        return supports_openai_param(litellm_model, "stream_options")
     except Exception:  # noqa: BLE001  # unmapped or malformed model strings must disable injection, not fail the request
         return False
-    return supported_params is not None and "stream_options" in supported_params
-
-
-def _candidate_litellm_models(model: str, llm_router: Router | None, team_id: str | None) -> tuple[str, ...]:
-    deployment_models: Final = (
-        llm_router.registry().names(model, kind="litellm_models", team_id=team_id) if llm_router is not None else ()
-    )
-    return tuple(deployment_models) if deployment_models else (model,)
-
-
-def _model_name(value: object) -> str | None:
-    return value if isinstance(value, str) else None
 
 
 def model_deployments_support_stream_options(
@@ -1190,22 +1176,14 @@ def model_deployments_support_stream_options(
 ) -> bool:
     if not isinstance(model, str):
         return False
-    return all(_litellm_model_supports_stream_options(m) for m in _candidate_litellm_models(model, llm_router, team_id))
-
-
-def model_deployments_lack_stream_options(
-    model: object,
-    llm_router: Router | None,
-    team_id: str | None,
-) -> bool:
-    if not isinstance(model, str):
-        return False
-    return not any(
-        _litellm_model_supports_stream_options(m) for m in _candidate_litellm_models(model, llm_router, team_id)
+    deployment_models: Final = (
+        llm_router.registry().names(model, kind="litellm_models", team_id=team_id) if llm_router is not None else ()
     )
+    candidate_models: Final = deployment_models if deployment_models else (model,)
+    return all(_litellm_model_supports_stream_options(m) for m in candidate_models)
 
 
-_STREAM_USAGE_FLAGS: Final = ("_litellm_strip_stream_usage", STREAM_USAGE_INJECTED_FIELD)
+_STREAM_USAGE_FLAGS: Final = ("_litellm_strip_stream_usage", STREAM_USAGE_INJECTED_FIELD, STREAM_USAGE_EXTRA_BODY_FIELD)
 _STREAM_USAGE_TRACKED_ROUTES: Final = frozenset({"acompletion", "atext_completion"})
 
 
@@ -1240,6 +1218,7 @@ def sent_body_stream_usage_updates(
         return scrub
     merged_stream_options: Final = {**stream_options} if isinstance(stream_options, dict) else {}
     return {
+        **scrub,
         "stream_options": {**merged_stream_options, "include_usage": True},
         "_litellm_strip_stream_usage": True,
         STREAM_USAGE_INJECTED_FIELD: True,
@@ -1251,16 +1230,15 @@ def stream_usage_tracking_updates(
     general_settings: Mapping[str, object],
     route_type: str,
     supports_stream_options: Callable[[], bool],
-    lacks_stream_options: Callable[[], bool] = lambda: False,
 ) -> Mapping[str, object]:
     for_top_level: Final = sent_body_stream_usage_updates(data, general_settings, route_type, supports_stream_options)
     extra_body: Final = as_str_mapping(data.get("extra_body"))
     if route_type not in _STREAM_USAGE_TRACKED_ROUTES or extra_body is None or "stream_options" not in extra_body:
         return for_top_level
-    if _drops_like_an_unsupported_param(data, general_settings, extra_body["stream_options"], lacks_stream_options):
-        return {**for_top_level, "extra_body": _without_stream_options(extra_body)}
     sent: Final = extra_body["stream_options"]
     asked: Final = _stream_options_the_caller_asked_for(data.get("stream_options"), sent)
+    if _leaves_usage_to_each_deployment(data, general_settings, asked, supports_stream_options):
+        return {**for_top_level, STREAM_USAGE_EXTRA_BODY_FIELD: True}
     for_extra_body: Final = sent_body_stream_usage_updates(
         {**data, "stream_options": sent}, general_settings, route_type, supports_stream_options
     )
@@ -1284,30 +1262,20 @@ def stream_usage_tracking_updates(
     }
 
 
-def _drops_like_an_unsupported_param(
+def _leaves_usage_to_each_deployment(
     data: Mapping[str, object],
     general_settings: Mapping[str, object],
-    sent_stream_options: object,
-    lacks_stream_options: Callable[[], bool],
+    asked: object,
+    supports_stream_options: Callable[[], bool],
 ) -> bool:
     always_include: Final = general_settings.get("always_include_stream_usage")
     return (
         data.get("stream") is True
         and always_include is not True
         and always_include is not False
-        and not _asks_for_usage(sent_stream_options)
-        and _sets_only_usage(sent_stream_options)
-        and lacks_stream_options()
+        and not _asks_for_usage(asked)
+        and not supports_stream_options()
     )
-
-
-def _sets_only_usage(stream_options: object) -> bool:
-    options: Final = as_str_mapping(stream_options)
-    return options is None or frozenset(options) <= frozenset({"include_usage"})
-
-
-def _without_stream_options(extra_body: Mapping[str, object]) -> Mapping[str, object]:
-    return {key: value for key, value in extra_body.items() if key != "stream_options"}
 
 
 def _stream_options_the_caller_asked_for(top_level: object, in_extra_body: object) -> object:
@@ -4257,17 +4225,15 @@ class ProxyBaseLLMRequestProcessing:
         )
 
         ### AUTO STREAM USAGE TRACKING ###
-        stream_model: Final = _model_name(self.data.get("model"))
         self.data.update(
             stream_usage_tracking_updates(
                 data=self.data,
                 general_settings=general_settings,
                 route_type=route_type,
                 supports_stream_options=lambda: model_deployments_support_stream_options(
-                    model=stream_model, llm_router=llm_router, team_id=user_api_key_dict.team_id
-                ),
-                lacks_stream_options=lambda: model_deployments_lack_stream_options(
-                    model=stream_model, llm_router=llm_router, team_id=user_api_key_dict.team_id
+                    model=self.data.get("model"),
+                    llm_router=llm_router,
+                    team_id=user_api_key_dict.team_id,
                 ),
             )
         )

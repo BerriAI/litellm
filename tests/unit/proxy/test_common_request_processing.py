@@ -134,7 +134,7 @@ from litellm.router_rust.invoke.streaming import (
     StreamAttempt,
     open_attempt_stream,
 )
-from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD
+from litellm.types.litellm_params import STREAM_USAGE_EXTRA_BODY_FIELD, STREAM_USAGE_INJECTED_FIELD
 from litellm.types.router import RouterRateLimitError, RouterRateLimitErrorBasic
 from litellm.types.utils import (
     CachingDetails,
@@ -14707,7 +14707,6 @@ def _apply_stream_usage_tracking(
     general_settings: dict,
     route_type: str,
     supports_stream_options: Callable[[], bool] = lambda: True,
-    lacks_stream_options: Callable[[], bool] = lambda: False,
 ) -> None:
     from litellm.proxy.common_request_processing import stream_usage_tracking_updates
 
@@ -14717,7 +14716,6 @@ def _apply_stream_usage_tracking(
             general_settings=general_settings,
             route_type=route_type,
             supports_stream_options=supports_stream_options,
-            lacks_stream_options=lacks_stream_options,
         )
     )
 
@@ -15196,68 +15194,43 @@ class TestApplyStreamUsageTracking:
         assert sent_in_extra_body["_litellm_strip_stream_usage"] is sent_top_level["_litellm_strip_stream_usage"] is True
 
     @pytest.mark.parametrize(
-        ("extra_body_stream_options", "general_settings", "provider_receives"),
+        ("extra_body_stream_options", "general_settings", "top_level_stream_options", "left_to_each_deployment"),
         [
+            pytest.param({"include_usage": False}, {}, None, True, id="usage-off"),
             pytest.param(
-                {"include_usage": False, "continuous_usage_stats": True},
-                {},
-                {"stream_options": {"include_usage": False, "continuous_usage_stats": True}, "top_k": 5},
-                id="usage-off-beside-other-keys-kept-as-sent",
+                {"include_usage": False, "continuous_usage_stats": True}, {}, None, True, id="usage-off-beside-other-keys"
             ),
-            pytest.param({"include_usage": 0}, {}, {"top_k": 5}, id="non-boolean-dropped"),
-            pytest.param(
-                {"include_obfuscation": False},
-                {},
-                {"stream_options": {"include_obfuscation": False}, "top_k": 5},
-                id="object-without-usage-kept",
-            ),
-            pytest.param(None, {}, {"top_k": 5}, id="null-dropped"),
-            pytest.param("off", {}, {"top_k": 5}, id="non-object-dropped"),
-            pytest.param(
-                {"include_usage": True}, {}, {"stream_options": {"include_usage": True}, "top_k": 5}, id="usage-request-kept"
-            ),
-            pytest.param(
-                {"include_usage": False},
-                {"always_include_stream_usage": False},
-                {"stream_options": {"include_usage": False}, "top_k": 5},
-                id="tracking-off-kept",
-            ),
+            pytest.param({"include_usage": 0}, {}, None, True, id="non-boolean"),
+            pytest.param(None, {}, None, True, id="null"),
+            pytest.param({}, {}, {"include_usage": True}, False, id="top-level-usage-request"),
+            pytest.param({"include_usage": True}, {}, None, False, id="usage-request"),
+            pytest.param({"include_usage": False}, {"always_include_stream_usage": False}, None, False, id="tracking-off"),
         ],
     )
-    def test_a_model_without_stream_options_support_drops_an_extra_body_usage_opt_out_like_the_top_level_field(
-        self, extra_body_stream_options: object, general_settings: dict[str, bool], provider_receives: dict[str, object]
-    ):
-        data: Final = {"stream": True, "extra_body": {"stream_options": extra_body_stream_options, "top_k": 5}}
-
-        _apply_stream_usage_tracking(
-            data=data,
-            general_settings=general_settings,
-            route_type="acompletion",
-            supports_stream_options=lambda: False,
-            lacks_stream_options=lambda: True,
-        )
-
-        assert data["extra_body"] == provider_receives
-
-    @pytest.mark.parametrize(
-        "extra_body_stream_options",
-        [{"include_usage": False}, {"include_usage": False, "include_obfuscation": False}, None],
-    )
-    def test_a_model_group_where_only_some_deployments_support_stream_options_leaves_extra_body_as_sent(
-        self, extra_body_stream_options: object
+    def test_a_group_without_full_stream_options_support_leaves_the_extra_body_opt_out_to_each_deployment(
+        self,
+        extra_body_stream_options: object,
+        general_settings: dict[str, bool],
+        top_level_stream_options: dict[str, bool] | None,
+        left_to_each_deployment: bool,
     ):
         sent: Final = {"stream_options": extra_body_stream_options, "top_k": 5}
-        data: Final = {"stream": True, "extra_body": dict(sent)}
+        top_level: Final = {"stream_options": top_level_stream_options} if top_level_stream_options else {}
+        data: Final = {"stream": True, **top_level, "extra_body": dict(sent)}
 
         _apply_stream_usage_tracking(
-            data=data,
-            general_settings={},
-            route_type="acompletion",
-            supports_stream_options=lambda: False,
-            lacks_stream_options=lambda: False,
+            data=data, general_settings=general_settings, route_type="acompletion", supports_stream_options=lambda: False
         )
 
         assert data["extra_body"] == sent
+        assert (data.get(STREAM_USAGE_EXTRA_BODY_FIELD) is True) is left_to_each_deployment
+
+    def test_a_client_sent_per_deployment_flag_is_cleared(self):
+        data: Final = {"stream": True, STREAM_USAGE_EXTRA_BODY_FIELD: True}
+
+        _apply_stream_usage_tracking(data=data, general_settings={}, route_type="acompletion")
+
+        assert data[STREAM_USAGE_EXTRA_BODY_FIELD] is False
 
     def test_a_top_level_usage_request_beside_empty_extra_body_options_is_not_marked_as_proxy_added(self):
         data: Final = {"stream": True, "stream_options": {"include_usage": True}, "extra_body": {"stream_options": {}}}
@@ -15352,20 +15325,6 @@ class TestModelDeploymentsSupportStreamOptions:
         )
 
         assert self._support("mixed", router) is False
-
-    def test_a_group_lacks_stream_options_only_when_no_deployment_supports_them(self):
-        from litellm.proxy.common_request_processing import model_deployments_lack_stream_options
-
-        router = litellm.Router(
-            model_list=[
-                {"model_name": "mixed", "litellm_params": {"model": "openai/gpt-4o", "api_key": "fake"}},
-                {"model_name": "mixed", "litellm_params": {"model": "oci/cohere.command-r-plus", "api_key": "fake"}},
-                {"model_name": "tiny", "litellm_params": {"model": "bytez/openai-community/gpt2", "api_key": "fake"}},
-            ]
-        )
-
-        assert model_deployments_lack_stream_options(model="mixed", llm_router=router, team_id=None) is False
-        assert model_deployments_lack_stream_options(model="tiny", llm_router=router, team_id=None) is True
 
     def test_wildcard_route_resolves_provider_support(self):
         router = litellm.Router(

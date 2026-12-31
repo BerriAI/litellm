@@ -412,6 +412,7 @@ async def _stream_through_the_proxy(
     general_settings: Mapping[str, object],
     stream_fields: Mapping[str, object],
     logger: _BilledTokensLogger,
+    deployment_model: str = "openai/gpt-4o",
 ) -> tuple[list[dict[str, object]], Mapping[str, object], tuple[object, object]]:
     sent: Final = SimpleQueue[Mapping[str, object]]()
     respx_mock.post(f"{_USAGE_API_BASE}/chat/completions").mock(side_effect=_provider_stream(sent))
@@ -419,7 +420,7 @@ async def _stream_through_the_proxy(
         model_list=[
             {
                 "model_name": "gpt-4",
-                "litellm_params": {"model": "openai/gpt-4o", "api_base": _USAGE_API_BASE, "api_key": "usage-key"},
+                "litellm_params": {"model": deployment_model, "api_base": _USAGE_API_BASE, "api_key": "usage-key"},
             }
         ]
     )
@@ -508,3 +509,21 @@ async def test_a_proxy_that_always_includes_stream_usage_keeps_the_usage_chunk_s
 
     assert _usage_frame_choice_counts(without_extra_body)
     assert _usage_frame_choice_counts(with_extra_body) == _usage_frame_choice_counts(without_extra_body)
+
+
+async def test_a_deployment_without_stream_options_support_gets_the_callers_other_stream_options_without_the_opt_out(
+    app, auth_as, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    frames, sent, _ = await _stream_through_the_proxy(
+        app,
+        auth_as,
+        monkeypatch,
+        respx_mock,
+        {},
+        {"extra_body": {"stream_options": {"include_usage": False, "continuous_usage_stats": True}}},
+        _BilledTokensLogger(),
+        deployment_model="deepinfra/openai/gpt-oss-120b",
+    )
+
+    assert sent["stream_options"] == {"continuous_usage_stats": True}
+    assert [frame["usage"] for frame in frames if frame.get("usage")] == []
