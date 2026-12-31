@@ -1,8 +1,8 @@
 """Fail when a read path's database work grows with the size of the tables it reads.
 
 Seeds the growing tables with 100,000 and then 1,000,000 rows of other traffic beside a fixed set of probe rows, then
-calls each path in a fresh process through the proxy app against that database and reads the work its statements did
-from pg_stat_statements and pg_stat_user_tables. Each path asks for the probe rows only, so its rows read and shared
+calls each path in a fresh process through the proxy app against that database, as the proxy admin or as a team
+member with a virtual key, and reads the work its statements did from pg_stat_statements and pg_stat_user_tables. Each path asks for the probe rows only, so its rows read and shared
 buffers must stay within the growth budget between the two sizes. A path that is over budget on main stays green only
 through its OVER_BUDGET entry naming the open ticket that fixes it, and an entry whose path fits the budget fails so
 the fix deletes it.
@@ -14,18 +14,19 @@ Usage: python sql_work_budget.py            (needs DATABASE_URL pointing at a mi
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import secrets
 import subprocess
 import sys
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Literal
 from urllib.parse import urlencode
 
 if TYPE_CHECKING:
@@ -41,15 +42,28 @@ FILLER_DAYS: Final = 30
 MARK: Final = "/* sql-work-budget */"
 REPO_ROOT: Final = Path(__file__).resolve().parents[3]
 RUST_QUERY: Final = "litellm/rust/crates/repositories/src/end_user/queries/find_restricted_end_user_ids.sql"
+MEMBER_KEY_ENV: Final = "SQL_WORK_BUDGET_MEMBER_KEY"
 
-OVER_BUDGET: Final[Mapping[str, str]] = MappingProxyType({"GET /spend/logs/ui?group_by_session=true": "LIT-11536"})
+OVER_BUDGET: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "GET /spend/logs/ui?group_by_session=true": "LIT-11536",
+        "GET /spend/logs/ui as a team member": "LIT-11536",
+        "GET /spend/logs/ui?group_by_session=true as a team member": "LIT-11536",
+    }
+)
 
 PROBE_SQL: Final = """
 CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
-INSERT INTO "LiteLLM_TeamTable" (team_id, team_alias) VALUES ('team-probe', 'probe team');
+INSERT INTO "LiteLLM_TeamTable" (team_id, team_alias, members, members_with_roles, team_member_permissions)
+VALUES ('team-probe', 'probe team', ARRAY['member-probe'], '[{"user_id": "member-probe", "role": "user"}]',
+    ARRAY['/spend/logs']);
 INSERT INTO "LiteLLM_UserTable" (user_id, user_email) VALUES ('user-probe', 'probe@example.com');
+INSERT INTO "LiteLLM_UserTable" (user_id, user_email, user_role, teams)
+VALUES ('member-probe', 'member@example.com', 'internal_user', ARRAY['team-probe']);
+INSERT INTO "LiteLLM_TeamMembership" (user_id, team_id) VALUES ('member-probe', 'team-probe');
 INSERT INTO "LiteLLM_VerificationToken" (token, key_alias, team_id, user_id)
 VALUES ('key-probe', 'probe key', 'team-probe', 'user-probe');
+INSERT INTO "LiteLLM_VerificationToken" (token, key_alias, user_id) VALUES (:'member_token', 'member key', 'member-probe');
 INSERT INTO "LiteLLM_EndUserTable" (user_id, blocked) VALUES ('end-user-probe', true);
 INSERT INTO "LiteLLM_SpendLogs" (
     request_id, litellm_call_id, call_type, api_key, spend, total_tokens, prompt_tokens, completion_tokens,
@@ -192,14 +206,25 @@ def wait_for_other_backends_to_exit() -> None:
 
 async def measured(run: Callable[[], Awaitable[None]], prisma_client: PrismaClient) -> Work:
     """A backend reports its table statistics up to ten seconds after it goes idle but always as it exits, so the
-    proxy reconnects before each path and disconnects after it, and the reads are taken once its backends are gone."""
+    proxy opens its Prisma and Rust pools before each path and closes them after it, and the reads are taken once
+    their backends are gone."""
+    from litellm.proxy.db.connection_budget import rust_connections
+    from litellm.repositories.database import Database
+
     await prisma_client.connect()
+    database: Final = await Database.open(
+        prisma_client,
+        database_url(),
+        None,
+        writer_connections=rust_connections(os.environ, rust_spend_log_writer=False).writer,
+        reader_connections=0,
+    )
     _ = psql(
         f"{MARK} SELECT pg_stat_statements_reset(0, (SELECT oid FROM pg_database WHERE datname = current_database()), 0)"
     )
     before: Final = table_reads()
     await run()
-    await prisma_client.disconnect()
+    await database.aclose()
     wait_for_other_backends_to_exit()
     after: Final = table_reads()
     statements: Final = tuple(
@@ -226,13 +251,16 @@ class Window:
         return self.anchor.date().isoformat()
 
 
+Caller = Literal["proxy admin", "team member"]
+
+
 @dataclass(frozen=True, slots=True)
 class Context:
     http: httpx.AsyncClient
     prisma_client: PrismaClient
     proxy_logging: ProxyLogging
     window: Window
-    master_key: str
+    keys: Mapping[Caller, str]
 
 
 Expectation = Callable[[object], bool]
@@ -243,18 +271,23 @@ class Route:
     path: str
     query: Callable[[Window], Mapping[str, str]]
     expect: Expectation
+    caller: Caller = "proxy admin"
 
     async def run(self, context: Context) -> None:
         params: Final = urlencode(self.query(context.window))
         response: Final = await context.http.get(
             f"{self.path}?{params}" if params else self.path,
-            headers={"Authorization": f"Bearer {context.master_key}"},
+            headers={"Authorization": f"Bearer {context.keys[self.caller]}"},
         )
         if response.status_code != 200:
-            raise SystemExit(f"GET {self.path} answered {response.status_code}: {response.text[:500]}")
+            raise SystemExit(
+                f"GET {self.path} as the {self.caller} answered {response.status_code}: {response.text[:500]}"
+            )
         body: Final[object] = response.json()
         if not self.expect(body):
-            raise SystemExit(f"GET {self.path} did not return the probe rows: {response.text[:500]}")
+            raise SystemExit(
+                f"GET {self.path} as the {self.caller} did not return the probe rows: {response.text[:500]}"
+            )
 
 
 def _spend_log_window(window: Window) -> Mapping[str, str]:
@@ -279,6 +312,19 @@ def _has_rows(key: str, count: int) -> Expectation:
 
 def _is_list_of(count: int) -> Expectation:
     return lambda body: isinstance(body, list) and len(body) == count
+
+
+def _team_probe_page(count: int, total: int) -> Expectation:
+    def check(body: object) -> bool:
+        rows: Final = _field(body, "data")
+        return (
+            isinstance(rows, list)
+            and len(rows) == count
+            and all(_field(row, "team_id") == "team-probe" for row in rows)
+            and _field(body, "total") == total
+        )
+
+    return check
 
 
 def _found_request_payload(body: object) -> bool:
@@ -308,6 +354,21 @@ ROUTES: Final[Mapping[str, Route]] = MappingProxyType(
         ),
         "GET /spend/logs/ui/{request_id} by litellm_call_id": Route(
             "/spend/logs/ui/call-probe-7", _spend_log_window, _found_request_payload
+        ),
+        "GET /spend/logs/ui as a team member": Route(
+            "/spend/logs/ui", _spend_log_window, _team_probe_page(50, 200), "team member"
+        ),
+        "GET /spend/logs/ui?group_by_session=true as a team member": Route(
+            "/spend/logs/ui",
+            lambda window: {**_spend_log_window(window), "group_by_session": "true"},
+            _team_probe_page(40, 40),
+            "team member",
+        ),
+        "GET /spend/logs/ui/{request_id} as a team member": Route(
+            "/spend/logs/ui/req-probe-7", _spend_log_window, _found_request_payload, "team member"
+        ),
+        "GET /spend/logs/ui/{request_id} by litellm_call_id as a team member": Route(
+            "/spend/logs/ui/call-probe-7", _spend_log_window, _found_request_payload, "team member"
         ),
         "GET /team/spend/by_user": Route(
             "/team/spend/by_user", lambda window: {**_day_window(window), "team_ids": "team-probe"}, _team_probe_spend
@@ -361,10 +422,13 @@ async def measure_paths(anchor: datetime) -> Mapping[str, Work]:
     proxy_server.prisma_client = prisma_client
     proxy_server.master_key = master_key
     proxy_server.proxy_logging_obj = proxy_logging
+    keys: Final[Mapping[Caller, str]] = MappingProxyType(
+        {"proxy admin": master_key, "team member": os.environ[MEMBER_KEY_ENV]}
+    )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=proxy_server.app), base_url="http://sql-work-budget", timeout=120
     ) as http:
-        context: Final = Context(http, prisma_client, proxy_logging, Window(anchor), master_key)
+        context: Final = Context(http, prisma_client, proxy_logging, Window(anchor), keys)
         return MappingProxyType(
             {name: await measured(lambda run=run: run(context), prisma_client) for name, run in PATHS.items()}
         )
@@ -390,13 +454,13 @@ def _work_from_json(raw: Mapping[str, object]) -> Work:
     )
 
 
-def measure_in_fresh_process(anchor: datetime) -> Mapping[str, Work]:
+def measure_in_fresh_process(anchor: datetime, member_key: str) -> Mapping[str, Work]:
     completed: Final = subprocess.run(
         [sys.executable, __file__, "measure", anchor.isoformat()],
         text=True,
         capture_output=True,
         check=False,
-        env={**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+        env={**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True", MEMBER_KEY_ENV: member_key},
     )
     if completed.returncode != 0:
         raise SystemExit(f"measuring the paths failed:\n{completed.stdout[-4000:]}\n{completed.stderr[-8000:]}")
@@ -427,9 +491,9 @@ def grown_statements(small: Work, large: Work) -> tuple[str, ...]:
     )
 
 
-def report(name: str, small: Work, large: Work) -> tuple[bool, str]:
+def report(name: str, small: Work, large: Work, over_budget: Mapping[str, str]) -> tuple[bool, str]:
     fits: Final = within_budget(small, large)
-    ticket: Final = OVER_BUDGET.get(name)
+    ticket: Final = over_budget.get(name)
     sizes: Final = (
         f"{name}\n  {SIZES[0]:,}: rows read {small.rows_read:,}, shared buffers {small.buffers:,}\n"
         f"  {SIZES[1]:,}: rows read {large.rows_read:,}, shared buffers {large.buffers:,}"
@@ -447,24 +511,38 @@ def report(name: str, small: Work, large: Work) -> tuple[bool, str]:
     )
 
 
+def unknown_allowlist_entries(over_budget: Mapping[str, str], measured: Iterable[str]) -> str | None:
+    unknown: Final = sorted(set(over_budget) - set(measured))
+    return f"OVER_BUDGET names paths this job does not measure: {', '.join(unknown)}" if unknown else None
+
+
+def verdict(small: Mapping[str, Work], large: Mapping[str, Work], over_budget: Mapping[str, str]) -> tuple[bool, str]:
+    results: Final = tuple(report(name, small[name], work, over_budget) for name, work in large.items())
+    return all(passed for passed, _ in results), "\n".join(text for _, text in results)
+
+
 def main(argv: list[str]) -> int:
     if argv[:1] == ["measure"]:
         work: Final = asyncio.run(measure_paths(datetime.fromisoformat(argv[1])))
         sys.stdout.write(json.dumps({name: _work_to_json(w) for name, w in work.items()}) + "\n")
         return 0
-    unknown: Final = sorted(set(OVER_BUDGET) - set(PATHS))
-    if unknown:
-        sys.stdout.write(f"OVER_BUDGET names paths this job does not measure: {', '.join(unknown)}\n")
+    unknown: Final = unknown_allowlist_entries(OVER_BUDGET, PATHS)
+    if unknown is not None:
+        sys.stdout.write(f"{unknown}\n")
         return 1
     anchor: Final = datetime.now(UTC).replace(tzinfo=None, minute=0, second=0, microsecond=0)
-    _ = psql(PROBE_SQL, {"anchor": anchor.isoformat(sep=" ")})
+    member_key: Final = f"sk-{secrets.token_hex(16)}"
+    _ = psql(
+        PROBE_SQL,
+        {"anchor": anchor.isoformat(sep=" "), "member_token": hashlib.sha256(member_key.encode()).hexdigest()},
+    )
     seed(anchor, 1, SIZES[0])
-    small: Final = measure_in_fresh_process(anchor)
+    small: Final = measure_in_fresh_process(anchor, member_key)
     seed(anchor, SIZES[0] + 1, SIZES[1])
-    large: Final = measure_in_fresh_process(anchor)
-    results: Final = tuple(report(name, small[name], large[name]) for name in PATHS)
-    sys.stdout.write("\n".join(text for _, text in results) + "\n")
-    return 0 if all(passed for passed, _ in results) else 1
+    large: Final = measure_in_fresh_process(anchor, member_key)
+    passed, text = verdict(small, large, OVER_BUDGET)
+    sys.stdout.write(f"{text}\n")
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
