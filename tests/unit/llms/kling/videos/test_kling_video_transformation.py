@@ -199,7 +199,10 @@ def test_download_requires_a_completed_video(log: Logging, state: str) -> None:
     assert raised.value.status_code == (502 if state == "succeeded" else 400)
 
 
-@pytest.mark.parametrize("field", ["input_references", "image", "characters", "parameters", "contents", "settings"])
+@pytest.mark.parametrize(
+    "field",
+    ["input_references", "image", "image_url", "reference_images", "characters", "parameters", "contents", "settings"],
+)
 def test_unsupported_inputs_do_not_turn_into_text_only_creates(field: str) -> None:
     def unexpected(_: httpx.Request) -> httpx.Response:
         pytest.fail("An unsupported input reached the provider.")
@@ -213,7 +216,7 @@ def test_unsupported_inputs_do_not_turn_into_text_only_creates(field: str) -> No
             prompt=_PROMPT,
             api_key=uuid4().hex,
             client=HTTPHandler(client=client),
-            extra_body={field: [_FIRST]},
+            extra_body={field: "https://example.org/frame.png" if field == "image_url" else [_FIRST]},
         )
 
 
@@ -239,7 +242,9 @@ def test_drop_params_keeps_the_first_supported_frame(conflict: str) -> None:
             drop_params=True,
             input_reference="https://example.org/other.png" if conflict == "input-reference" else None,
             input_references=references if conflict == "top-level" else None,
-            extra_body={"input_references": references} if conflict == "extra-body" else None,
+            extra_body={"input_references": references, "image_url": "https://example.org/unused.png"}
+            if conflict == "extra-body"
+            else None,
         )
         assert extract_original_video_id(video.id) == _TASK
 

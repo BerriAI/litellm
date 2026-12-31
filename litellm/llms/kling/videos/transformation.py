@@ -13,7 +13,6 @@ from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.url_utils import async_safe_get, encode_url_path_segment, join_api_base, safe_get
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.videos.async_task_utils import (
-    OPENROUTER_VIDEO_FIELDS,
     input_reference_url,
     polled_video_models,
     routed_video_models,
@@ -230,14 +229,7 @@ def _download_url(response: httpx.Response) -> str:
     return output.url
 
 
-_UNSUPPORTED: Final = (OPENROUTER_VIDEO_FIELDS - {"duration", "aspect_ratio", "frame_images"}) | {
-    "image",
-    "characters",
-    "parameters",
-    "content",
-    "contents",
-    "settings",
-}
+_LITELLM_CONTROLS: Final = frozenset({"drop_params", "additional_drop_params", "organization"})
 
 
 class KlingVideoConfig(BaseVideoConfig):
@@ -261,11 +253,10 @@ class KlingVideoConfig(BaseVideoConfig):
         model: str,
         drop_params: bool,
     ) -> dict[str, object]:  # mutable-ok: BaseVideoConfig contract
-        return {
-            key: value
-            for key, value in video_create_optional_params.items()
-            if not drop_params or key not in _UNSUPPORTED
-        }
+        if not drop_params:
+            return dict(video_create_optional_params)
+        supported: Final = self.get_supported_openai_params(model)
+        return {key: value for key, value in video_create_optional_params.items() if key in supported}
 
     def validate_environment(
         self,
@@ -299,11 +290,13 @@ class KlingVideoConfig(BaseVideoConfig):
         headers: dict[str, str],  # mutable-ok: BaseVideoConfig contract
     ) -> tuple[dict[str, object], RequestFiles, str]:  # mutable-ok: BaseVideoConfig contract
         merged: Final = video_create_optional_request_params
-        unsupported: Final = tuple(key for key in merged if key in _UNSUPPORTED and merged[key] is not None)
+        supported: Final = frozenset(self.get_supported_openai_params(model))
+        allowed: Final = supported | _LITELLM_CONTROLS
+        unsupported: Final = tuple(key for key, value in merged.items() if value is not None and key not in allowed)
         drop_params: Final = drops_unsupported_params(litellm_params.drop_params)
         if unsupported and not drop_params:
             raise _invalid(model, f"Kling video generation does not support {', '.join(unsupported)}.")
-        params: Final = {key: value for key, value in merged.items() if key not in _UNSUPPORTED}
+        params: Final = {key: value for key, value in merged.items() if key in supported and value is not None}
         if not prompt.strip():
             raise _invalid(model, "Kling requires a prompt.")
         frames: Final = _frames(model, params, drop_params)
