@@ -10,6 +10,7 @@ import yaml
 from integration._support.client import Gateway, eventually, gateway_from_environment
 from integration._support.otlp_sink import SpanSinks, recorded_spans
 from integration._support.process import owned_proxy
+from integration._support.renamed_reply_probe import RENAMES_REPLY
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue
 
@@ -150,7 +151,10 @@ def rig(
         config: Final = {
             **base_config,
             **({"guardrails": [POST_CALL_GUARDRAIL]} if request.param else {}),
-            "litellm_settings": {**base_config.get("litellm_settings", {}), "callbacks": ["otel"]},
+            "litellm_settings": {
+                **base_config.get("litellm_settings", {}),
+                "callbacks": ["otel", "integration._support.renamed_reply_probe.probe"],
+            },
             "router_settings": {
                 **base_config.get("router_settings", {}),
                 "num_retries": 0,
@@ -289,5 +293,35 @@ def test_a_chat_reply_served_from_the_cache_names_the_model_the_provider_returne
         )
 
     attributes: Final = eventually(cache_hit_span, lambda found: found is not None, seconds=60)
+    assert attributes is not None
+    assert attributes["gen_ai.response.model"] == SERVED, json.dumps(attributes, sort_keys=True, default=str)
+
+
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/responses"])
+def test_a_hook_that_renames_the_reply_does_not_rename_the_model_the_provider_returned(rig: Rig, route: str) -> None:
+    prompt: Final = "hi " + uuid.uuid4().hex
+    body: Final[dict[str, JsonValue]] = {
+        "model": rig.group,
+        "user": RENAMES_REPLY,
+        **({"input": prompt} if route == "/v1/responses" else {"messages": [{"role": "user", "content": prompt}]}),
+    }
+    start, _ = recorded_spans(rig.sink)
+    trace_id: Final = uuid.uuid4().hex
+    response: Final = rig.proxy.request(
+        "POST", route, body, headers={"traceparent": f"00-{trace_id}-{trace_id[:16]}-01"}
+    )
+    assert response.status_code == 200, response.text
+
+    def llm_span() -> Mapping[str, JsonValue] | None:
+        return next(
+            (
+                span["attributes"]
+                for span in recorded_spans(rig.sink, start)[1]
+                if span["trace_id"] == trace_id and "gen_ai.response.model" in span["attributes"]
+            ),
+            None,
+        )
+
+    attributes: Final = eventually(llm_span, lambda found: found is not None, seconds=60)
     assert attributes is not None
     assert attributes["gen_ai.response.model"] == SERVED, json.dumps(attributes, sort_keys=True, default=str)
