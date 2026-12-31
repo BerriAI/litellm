@@ -31,6 +31,10 @@ from litellm._logging import verbose_logger
 from litellm.caching import DualCache
 from litellm.cost.shared.guardrail_cost import proxy_recorded, proxy_recorded_entries
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.guardrail_receipt_emitter import (
+    emit_guardrail_receipts,
+    guardrail_input_for_receipts,
+)
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     attribute_or_none,
@@ -274,7 +278,10 @@ async def _await_telling_the_child_call(
     args: tuple[object, ...],
     kwargs: Mapping[str, object],
 ) -> object:
-    with _telling_the_child_call_what_was_logged(call, kwargs) as returned:
+    with (
+        guardrail_input_for_receipts(call.method_name, kwargs, _prompt_content_of(call.request_data or {})),
+        _telling_the_child_call_what_was_logged(call, kwargs) as returned,
+    ):
         result: Final = await logged_method(*args, **kwargs)
     returned(result)
     return result
@@ -286,7 +293,10 @@ def _call_telling_the_child_call(
     args: tuple[object, ...],
     kwargs: Mapping[str, object],
 ) -> object:
-    with _telling_the_child_call_what_was_logged(call, kwargs) as returned:
+    with (
+        guardrail_input_for_receipts(call.method_name, kwargs, _prompt_content_of(call.request_data or {})),
+        _telling_the_child_call_what_was_logged(call, kwargs) as returned,
+    ):
         result: Final = logged_method(*args, **kwargs)
     returned(result)
     return result
@@ -2028,6 +2038,8 @@ class CustomGuardrail(CustomLogger):
         except Exception:
             pass
 
+        emit_guardrail_receipts(slg, _request_id_of(cast("Mapping[str, object]", request_data)))  # cast-ok: JSON
+
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
@@ -2263,6 +2275,11 @@ class CustomGuardrail(CustomLogger):
         return None
 
 
+def _request_id_of(request_data: Mapping[str, object]) -> str:
+    logging_obj: Final = request_data.get("litellm_logging_obj")
+    return str(request_data.get("litellm_call_id") or attribute_or_none(logging_obj, "litellm_call_id") or "")
+
+
 def _append_slg_to_litellm_params(lp: object, entries: Sequence[object]) -> None:
     """Merge guardrail entries into a single litellm_params dict."""
     if not isinstance(lp, dict):
@@ -2423,6 +2440,10 @@ _PRE_CALL_CONTENT_KEYS: Final = frozenset(
     {"messages", "input", "prompt", "system", "instructions", "tools", "functions", "function_call", "tool_choice"}
 )
 _STREAM_CONTROL_KEYS: Final = frozenset({"stream_holdback_chars"})
+
+
+def _prompt_content_of(request_data: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in request_data.items() if key in _PRE_CALL_CONTENT_KEYS}
 
 
 def _original_inputs_for(
