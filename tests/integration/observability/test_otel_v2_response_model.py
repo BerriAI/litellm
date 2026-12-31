@@ -10,7 +10,7 @@ import yaml
 from integration._support.client import Gateway, eventually, gateway_from_environment
 from integration._support.otlp_sink import SpanSinks, recorded_spans
 from integration._support.process import owned_proxy
-from integration._support.renamed_reply_probe import RENAMES_REPLY
+from integration._support.renamed_reply_probe import BLOCKS_REPLY, RENAMES_REPLY
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue
 
@@ -298,11 +298,17 @@ def test_a_chat_reply_served_from_the_cache_names_the_model_the_provider_returne
 
 
 @pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/responses"])
-def test_a_hook_that_renames_the_reply_does_not_rename_the_model_the_provider_returned(rig: Rig, route: str) -> None:
+@pytest.mark.parametrize(
+    ("user", "status"),
+    [pytest.param(RENAMES_REPLY, 200, id="renamed"), pytest.param(BLOCKS_REPLY, 400, id="blocked")],
+)
+def test_a_hook_that_changes_the_reply_leaves_the_model_the_provider_returned_on_the_span(
+    rig: Rig, route: str, user: str, status: int
+) -> None:
     prompt: Final = "hi " + uuid.uuid4().hex
     body: Final[dict[str, JsonValue]] = {
         "model": rig.group,
-        "user": RENAMES_REPLY,
+        "user": user,
         **({"input": prompt} if route == "/v1/responses" else {"messages": [{"role": "user", "content": prompt}]}),
     }
     start, _ = recorded_spans(rig.sink)
@@ -310,7 +316,7 @@ def test_a_hook_that_renames_the_reply_does_not_rename_the_model_the_provider_re
     response: Final = rig.proxy.request(
         "POST", route, body, headers={"traceparent": f"00-{trace_id}-{trace_id[:16]}-01"}
     )
-    assert response.status_code == 200, response.text
+    assert response.status_code == status, response.text
 
     def llm_span() -> Mapping[str, JsonValue] | None:
         return next(
