@@ -1,7 +1,9 @@
 import json
+import os
 import signal
 import socket
 import stat
+import time
 from typing import Optional
 
 import pytest
@@ -124,7 +126,7 @@ class TestStartCommand:
         write_pid_record(
             PidRecord(pid=123, port=4000, config_path=str(config_path), log_path="/tmp/proxy.log"), pid_record_path
         )
-        monkeypatch.setattr(commands_module, "is_running", lambda pid, port, serving: True)
+        monkeypatch.setattr(commands_module, "is_running", lambda pid, port, starting: True)
 
         result = self.runner.invoke(start)
 
@@ -252,7 +254,7 @@ class TestStartCommand:
 
         def stop_and_start_again_on_the_same_port(self, timeout=None):
             write_pid_record(
-                PidRecord(pid=777, port=5483, config_path=str(config_path), log_path=str(log_path), serving=True),
+                PidRecord(pid=777, port=5483, config_path=str(config_path), log_path=str(log_path)),
                 pid_record_path,
             )
             return True
@@ -265,36 +267,6 @@ class TestStartCommand:
         assert "newer `lite autoroute start` now owns Claude Code settings" in result.output
         assert "now-free port" not in result.output
 
-    def test_start_marks_its_pid_record_serving_only_once_the_proxy_answers_its_health_check(
-        self, monkeypatch, tmp_path
-    ):
-        config_path, _log_path, claude_settings_path, _backup_path, pid_record_path = _patch_paths(
-            monkeypatch, tmp_path
-        )
-        config_path.write_text(yaml.safe_dump({"model_list": []}))
-        claude_settings_path.write_text(json.dumps({"theme": "dark"}))
-        _silence_signal_handling(monkeypatch)
-        seen: dict[str, bool] = {}
-
-        def _health_check(*_args, **_kwargs):
-            seen["while_starting"] = json.loads(pid_record_path.read_text())["serving"]
-
-        def _serving(self, timeout=None):
-            seen["while_serving"] = json.loads(pid_record_path.read_text())["serving"]
-            return True
-
-        monkeypatch.setattr(commands_module, "launch_proxy", lambda *a, **k: FakeProcess(pid=555))
-        monkeypatch.setattr(commands_module, "poll_liveliness", _health_check)
-        monkeypatch.setattr(commands_module, "is_port_available", lambda port: True)
-        monkeypatch.setattr(commands_module, "stop_launched_proxy", lambda proc, **k: None)
-        monkeypatch.setattr(commands_module.secrets, "token_urlsafe", lambda n: "fixed-master-key")
-        monkeypatch.setattr("threading.Event.wait", _serving)
-
-        result = self.runner.invoke(start)
-
-        assert result.exit_code == 0, result.output
-        assert seen == {"while_starting": False, "while_serving": True}
-
     def test_start_points_to_stop_when_the_pid_record_names_no_possible_proxy(self, monkeypatch, tmp_path):
         config_path, _log_path, _claude_settings_path, _backup_path, pid_record_path = _patch_paths(
             monkeypatch, tmp_path
@@ -305,7 +277,7 @@ class TestStartCommand:
         result = self.runner.invoke(start)
 
         assert result.exit_code != 0
-        assert "invalid or unexpected JSON" in result.output
+        assert "names a pid of 1 or below" in result.output
         assert "Run `lite autoroute stop` to clear it." in result.output
 
     def test_teardown_still_restores_settings_when_the_pid_record_turned_unreadable(self, monkeypatch, tmp_path):
@@ -785,7 +757,7 @@ class TestStopCommand:
         write_pid_record(PidRecord(pid=777, port=1234, config_path="c", log_path="l"), pid_record_path)
 
         terminate_calls = []
-        monkeypatch.setattr(commands_module, "is_running", lambda pid, port, serving: True)
+        monkeypatch.setattr(commands_module, "is_running", lambda pid, port, starting: True)
         monkeypatch.setattr(commands_module, "terminate", lambda pid, port, **k: terminate_calls.append(pid))
 
         result = self.runner.invoke(stop)
@@ -892,7 +864,7 @@ class TestStopCommand:
 
         assert result.exit_code == 0, result.output
         assert signalled == []
-        assert "invalid or unexpected JSON" in result.output
+        assert "names a pid of 1 or below" in result.output
         assert not pid_record_path.exists()
         assert not backup_path.exists()
         assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
@@ -907,24 +879,31 @@ class TestStopCommand:
         assert result.exit_code == 1
         assert isinstance(result.exception, SystemExit)
         assert "pid 4242: another account owns it and port 1234 is still in use" in result.output
+        assert f"If pid 4242 is no LiteLLM proxy, delete {commands_module.PID_RECORD_PATH} instead." in result.output
         assert json.loads(pid_record_path.read_text())["pid"] == 4242
         assert not backup_path.exists()
         assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
 
     @pytest.mark.parametrize(
-        ("port_is_free", "expected_signals"),
-        [(True, []), (False, [signal.SIGTERM])],
-        ids=["port_free_so_the_pid_went_to_another_process", "port_in_use_so_the_proxy_still_runs"],
+        ("record_age_seconds", "port_is_free", "expected_signals"),
+        [(120, True, []), (120, False, [signal.SIGTERM]), (0, True, [signal.SIGTERM])],
+        ids=[
+            "stale_record_with_a_free_port_so_the_pid_went_to_another_process",
+            "port_in_use_so_the_proxy_still_runs",
+            "fresh_record_so_the_proxy_may_still_be_starting",
+        ],
     )
-    def test_signals_a_recorded_pid_of_a_serving_proxy_only_while_its_port_is_in_use(
-        self, monkeypatch, tmp_path, port_is_free, expected_signals
+    def test_signals_a_recorded_pid_only_while_its_port_is_in_use_or_its_proxy_may_still_be_starting(
+        self, monkeypatch, tmp_path, record_age_seconds, port_is_free, expected_signals
     ):
         _config_path, _log_path, claude_settings_path, backup_path, pid_record_path = _patch_paths(
             monkeypatch, tmp_path
         )
         write_backup(ClaudeBackupRecord(existed=True, content={"theme": "dark"}), backup_path)
         claude_settings_path.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1234"}}))
-        write_pid_record(PidRecord(pid=4242, port=1234, config_path="c", log_path="l", serving=True), pid_record_path)
+        write_pid_record(PidRecord(pid=4242, port=1234, config_path="c", log_path="l"), pid_record_path)
+        written_at = time.time() - record_age_seconds
+        os.utime(pid_record_path, (written_at, written_at))
         signalled: list[int] = []
 
         def _record_then_exit(_pid: int, sig: int) -> None:

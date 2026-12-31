@@ -5,6 +5,7 @@ import signal
 import socket
 import sys
 import threading
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Final, Optional
@@ -18,6 +19,7 @@ from pydantic import TypeAdapter
 
 from litellm.proxy.client.cli.commands.autoroute import process as process_module
 from litellm.proxy.client.cli.commands.autoroute.process import (
+    pid_record_is_fresh,
     PidRecord,
     ProcessLaunchError,
     UpError,
@@ -688,18 +690,18 @@ def test_a_recorded_pid_this_user_may_not_signal_counts_as_running_only_while_th
 
 @pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
 @pytest.mark.parametrize(
-    ("serving", "port_is_free", "expected"),
-    [(True, False, True), (True, True, False), (False, True, True)],
-    ids=["serving_proxy_holding_its_port", "pid_reused_after_a_serving_proxy_exited", "proxy_still_starting"],
+    ("starting", "port_is_free", "expected"),
+    [(False, False, True), (False, True, False), (True, True, True)],
+    ids=["proxy_holding_its_port", "pid_reused_after_the_proxy_exited", "proxy_still_starting"],
 )
-def test_a_live_recorded_pid_this_user_may_signal_counts_as_running_by_the_records_serving_mark(
-    monkeypatch, serving, port_is_free, expected
+def test_a_live_recorded_pid_this_user_may_signal_counts_as_running_only_while_the_port_is_in_use_or_it_is_starting(
+    monkeypatch, starting, port_is_free, expected
 ):
     monkeypatch.setattr(process_module.os, "getsid", lambda pid: pid)
     monkeypatch.setattr(process_module.os, "killpg", lambda _pgid, _sig: None)
     monkeypatch.setattr(process_module, "is_port_available", lambda port: port_is_free)
 
-    assert is_running(4242, 4321, serving=serving) is expected
+    assert is_running(4242, 4321, starting=starting) is expected
 
 
 @pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
@@ -884,7 +886,7 @@ def test_stopping_the_launched_proxy_shrugs_off_the_refusal_when_it_exits_betwee
 class TestPidRecordRoundTrip:
     def test_write_then_read_round_trips(self, tmp_path):
         path = tmp_path / "pid.json"
-        record = PidRecord(pid=123, port=4000, config_path="/tmp/config.yaml", log_path="/tmp/proxy.log", serving=True)
+        record = PidRecord(pid=123, port=4000, config_path="/tmp/config.yaml", log_path="/tmp/proxy.log")
 
         write_pid_record(record, path)
 
@@ -905,14 +907,20 @@ class TestPidRecordRoundTrip:
         path = tmp_path / "pid.json"
         path.write_text(json.dumps({"pid": recorded_pid, "port": 4321, "config_path": "c", "log_path": "l"}))
 
-        with pytest.raises(UpError, match="invalid or unexpected JSON"):
+        with pytest.raises(UpError, match="names a pid of 1 or below"):
             read_pid_record(path)
 
-    def test_a_record_written_before_the_serving_mark_reads_as_not_yet_serving(self, tmp_path):
+    @pytest.mark.parametrize(("age_seconds", "expected"), [(0, True), (120, False)], ids=["just_written", "stale"])
+    def test_a_record_counts_as_fresh_only_while_its_proxy_may_still_be_starting(self, tmp_path, age_seconds, expected):
         path = tmp_path / "pid.json"
-        path.write_text(json.dumps({"pid": 123, "port": 4321, "config_path": "c", "log_path": "l"}))
+        write_pid_record(PidRecord(pid=123, port=4321, config_path="c", log_path="l"), path)
+        written_at = time.time() - age_seconds
+        os.utime(path, (written_at, written_at))
 
-        assert read_pid_record(path) == PidRecord(pid=123, port=4321, config_path="c", log_path="l", serving=False)
+        assert pid_record_is_fresh(path) is expected
+
+    def test_a_missing_record_is_not_fresh(self, tmp_path):
+        assert pid_record_is_fresh(tmp_path / "missing.json") is False
 
     def test_clear_removes_an_existing_record(self, tmp_path):
         path = tmp_path / "pid.json"
@@ -935,8 +943,12 @@ class TestPidRecordRoundTrip:
 
 
 class TestIsRunning:
-    def test_current_process_is_running(self):
-        assert is_running(os.getpid(), 4321) is True
+    def test_current_process_holding_the_port_is_running(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+
+            assert is_running(os.getpid(), listener.getsockname()[1]) is True
 
     def test_huge_unlikely_pid_is_not_running(self):
         assert is_running(2**30, 4321) is False

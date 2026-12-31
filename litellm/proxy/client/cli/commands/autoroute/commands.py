@@ -3,7 +3,6 @@ import secrets
 import signal
 import threading
 from collections.abc import Callable, Mapping
-from dataclasses import replace
 from types import FrameType
 from typing import Final
 
@@ -28,6 +27,7 @@ from .process import (
     CONFIG_PATH,
     DEFAULT_AUTOROUTE_PORT,
     LOG_PATH,
+    PID_RECORD_PATH,
     PidRecord,
     ProcessLaunchError,
     clear_pid_record,
@@ -35,6 +35,7 @@ from .process import (
     is_running,
     launch_proxy,
     missing_proxy_runtime_modules,
+    pid_record_is_fresh,
     poll_liveliness,
     read_pid_record,
     secure_create,
@@ -201,7 +202,7 @@ def start(port: int) -> None:
         existing_pid: Final = read_pid_record()
     except ClaudeSettingsError as e:
         raise click.ClickException(f"{e} Run `lite autoroute stop` to clear it.")
-    if existing_pid is not None and is_running(existing_pid.pid, existing_pid.port, serving=existing_pid.serving):
+    if existing_pid is not None and is_running(existing_pid.pid, existing_pid.port, starting=pid_record_is_fresh()):
         raise click.ClickException(
             "An ephemeral proxy is already running (lite autoroute start looks already active). "
             "Run `lite autoroute stop` first."
@@ -236,10 +237,8 @@ def start(port: int) -> None:
     process: Final = launch_proxy(CONFIG_PATH, port, LOG_PATH)
 
     try:
-        starting: Final = PidRecord(pid=process.pid, port=port, config_path=str(CONFIG_PATH), log_path=str(LOG_PATH))
-        write_pid_record(starting)
+        write_pid_record(PidRecord(pid=process.pid, port=port, config_path=str(CONFIG_PATH), log_path=str(LOG_PATH)))
         poll_liveliness(base_url, LOG_PATH, process)
-        write_pid_record(replace(starting, serving=True))
         status_line: Final = install_statusline_script()
         original_existed: Final = CLAUDE_SETTINGS_PATH.exists()
         original_settings: Final = load_json_or_empty(CLAUDE_SETTINGS_PATH)
@@ -311,7 +310,7 @@ def stop() -> None:
     left_running: Final = (
         record
         if record is not None
-        and is_running(record.pid, record.port, serving=record.serving)
+        and is_running(record.pid, record.port, starting=pid_record_is_fresh())
         and not _stop_recorded_proxy(record)
         else None
     )
@@ -331,7 +330,8 @@ def stop() -> None:
     if left_running is not None:
         raise click.ClickException(
             f"Could not stop the ephemeral proxy recorded at pid {left_running.pid}: another account owns it and port "
-            f"{left_running.port} is still in use. Stop it from that account, then run `lite autoroute stop` again."
+            f"{left_running.port} is still in use. Stop it from that account, then run `lite autoroute stop` again. If "
+            f"pid {left_running.pid} is no LiteLLM proxy, delete {PID_RECORD_PATH} instead."
         )
 
 

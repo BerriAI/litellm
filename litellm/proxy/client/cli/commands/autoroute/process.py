@@ -34,14 +34,12 @@ class ProcessLaunchError(Exception):
 @dataclass(frozen=True, slots=True)
 class PidRecord:
     """No proxy lite launched has a pid of 1 or below, and on Linux signalling the group of pid 1 signals every process
-    the user owns, since killpg(1) is kill(-1). serving turns true once the proxy answered its health check, and from
-    then on it holds its port until it exits."""
+    the user owns, since killpg(1) is kill(-1)."""
 
     pid: Annotated[int, Field(gt=1)]
     port: int
     config_path: str
     log_path: str
-    serving: bool = False
 
 
 _PID_RECORD_ADAPTER: Final = TypeAdapter(PidRecord)
@@ -307,13 +305,7 @@ def write_pid_record(record: PidRecord, path: Path | None = None) -> None:
     resolved_path.parent.mkdir(parents=True, exist_ok=True)
     with open(resolved_path, "w") as f:
         json.dump(
-            {
-                "pid": record.pid,
-                "port": record.port,
-                "config_path": record.config_path,
-                "log_path": record.log_path,
-                "serving": record.serving,
-            },
+            {"pid": record.pid, "port": record.port, "config_path": record.config_path, "log_path": record.log_path},
             f,
             indent=2,
         )
@@ -327,8 +319,27 @@ def read_pid_record(path: Path | None = None) -> PidRecord | None:
         content: Final = f.read()
     try:
         return _PID_RECORD_ADAPTER.validate_json(content)
-    except ValidationError:
-        raise UpError(f"{resolved_path} contains invalid or unexpected JSON; cannot proceed safely.")
+    except ValidationError as error:
+        raise UpError(f"{resolved_path} {_what_is_wrong_with(error)}; cannot proceed safely.")
+
+
+def _what_is_wrong_with(error: ValidationError) -> str:
+    if any(detail["loc"] == ("pid",) and detail["type"] == "greater_than" for detail in error.errors()):
+        return "names a pid of 1 or below, which no proxy lite started can have"
+    return "contains invalid or unexpected JSON"
+
+
+_STARTUP_SECONDS: Final = 60.0
+
+
+def pid_record_is_fresh(path: Path | None = None) -> bool:
+    """A record start wrote within the time its proxy gets to answer the health check, so its proxy may still be
+    starting and not hold its port yet. A crashed session's record, or one an older lite wrote, is older than that."""
+    resolved_path: Final = path if path is not None else PID_RECORD_PATH
+    try:
+        return time.time() - resolved_path.stat().st_mtime < _STARTUP_SECONDS
+    except FileNotFoundError:
+        return False
 
 
 def clear_pid_record(path: Path | None = None) -> None:
@@ -382,17 +393,17 @@ def _responds(pid: int, *, whole_group: bool, refusal_means_exited: bool = False
     return True
 
 
-def is_running(pid: int, port: int, *, serving: bool = False) -> bool:
-    """Once the record says the proxy was serving, or when this user may not signal the pid, it counts as the proxy
-    only while the proxy's port is in use, since a free port then means the proxy is gone and another process got its
-    pid. A proxy still starting has not bound its port, so before it serves, a live pid this user may signal counts."""
+def is_running(pid: int, port: int, *, starting: bool = False) -> bool:
+    """A recorded pid counts as the proxy only while the proxy's port is in use, since a free port means the proxy is
+    gone and another process got its pid. A proxy still starting has not bound its port yet, so then a live pid this
+    user may signal counts."""
     try:
         _signal_proxy(pid, 0, whole_group=_leads_proxy_session(pid, port))
     except ProcessLookupError:
         return False
     except PermissionError:
         return not is_port_available(port)
-    return not serving or not is_port_available(port)
+    return starting or not is_port_available(port)
 
 
 def _stop(running: Callable[[bool], bool], send: Callable[[int], None], grace_period: float) -> None:
@@ -480,6 +491,7 @@ __all__ = [
     "is_running",
     "launch_proxy",
     "missing_proxy_runtime_modules",
+    "pid_record_is_fresh",
     "poll_liveliness",
     "read_pid_record",
     "secure_create",
