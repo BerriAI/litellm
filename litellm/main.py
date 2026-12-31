@@ -1924,10 +1924,17 @@ def _complete_azure(ctx: CompletionDispatchContext) -> _CompletionDispatchResult
         )
 
     request_azure_ad_token: Final = str_param(extra_body, "azure_ad_token") if extra_body is not None else None
+    caller_extra_body: Final = as_str_mapping(_requested_kwarg(ctx, "extra_body"))
+    caller_extra_body_azure_ad_token: Final = (
+        str_param(caller_extra_body, "azure_ad_token") if caller_extra_body is not None else None
+    )
     azure_ad_token: Final = (
         None
         if ctx.api_key
-        else request_azure_ad_token or str_param(litellm_params, "azure_ad_token") or get_secret_str("AZURE_AD_TOKEN")
+        else request_azure_ad_token
+        or str_param(litellm_params, "azure_ad_token")
+        or caller_extra_body_azure_ad_token
+        or get_secret_str("AZURE_AD_TOKEN")
     )
 
     azure_ad_token_provider_value: Final = litellm_params.get("azure_ad_token_provider", None)
@@ -3688,8 +3695,12 @@ _CUSTOM_PRICING_KWARGS_KEYS: Final = frozenset(CustomPricingLiteLLMParams.model_
 }
 
 
+def _requested_kwarg(ctx: CompletionDispatchContext, name: str) -> object:
+    return _REQUEST_KWARGS_ADAPTER.validate_python(ctx.kwargs).get(name)
+
+
 def _requested_additional_drop_params(ctx: CompletionDispatchContext) -> object:
-    return _REQUEST_KWARGS_ADAPTER.validate_python(ctx.kwargs).get("additional_drop_params")
+    return _requested_kwarg(ctx, "additional_drop_params")
 
 
 _OPTIONAL_PARAMS_ADAPTER: Final = TypeAdapter(dict[str, object])

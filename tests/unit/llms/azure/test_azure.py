@@ -923,8 +923,13 @@ def test_azure_chat_keeps_entra_settings_in_extra_body_out_of_the_request_body(
     assert sent["user_tier"] == "gold"
 
 
-def test_azure_chat_through_a_cloudflare_gateway_signs_in_with_the_deployment_entra_token(
-    respx_mock: respx.MockRouter, no_ambient_azure_credentials: None
+@pytest.mark.parametrize(
+    "token_kwargs",
+    [{"azure_ad_token": "entra-token"}, {"extra_body": {"azure_ad_token": "entra-token"}}],
+    ids=["deployment-token", "caller-token-in-extra-body"],
+)
+def test_azure_chat_through_a_cloudflare_gateway_signs_in_with_the_entra_token_it_was_given(
+    respx_mock: respx.MockRouter, no_ambient_azure_credentials: None, token_kwargs: Mapping[str, object]
 ) -> None:
     route: Final = respx_mock.post(host="gateway.ai.cloudflare.com").mock(
         return_value=httpx.Response(200, json=_CHAT_COMPLETION)
@@ -935,8 +940,10 @@ def test_azure_chat_through_a_cloudflare_gateway_signs_in_with_the_deployment_en
         messages=[{"role": "user", "content": "hi"}],
         api_base="https://gateway.ai.cloudflare.com/v1/account-id/my-gateway/azure-openai/my-resource",
         api_version="2025-04-01-preview",
-        azure_ad_token="deployment-entra-token",
+        **token_kwargs,
     )
 
-    assert route.calls.last.request.headers["Authorization"] == "Bearer deployment-entra-token"
+    request: Final = route.calls.last.request
+    assert request.headers["Authorization"] == "Bearer entra-token"
+    assert "azure_ad_token" not in json.loads(request.content)
     assert response.choices[0].message.content == "hi"
