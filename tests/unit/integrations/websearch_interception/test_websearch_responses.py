@@ -10,6 +10,7 @@ import asyncio
 import datetime
 import importlib
 import json
+import math
 from collections.abc import AsyncIterable, Callable, Iterable
 from concurrent.futures import Future
 from types import SimpleNamespace
@@ -36,6 +37,8 @@ from litellm.types.integrations.custom_logger import (
 )
 from litellm.litellm_core_utils.allowed_tools_tool_choice import tool_calls_the_choice_excludes
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.utils import CallTypes, LlmProviders
 
 from .conftest import (
@@ -865,7 +868,10 @@ async def _async_responses_drained(stream: bool) -> object:
         api_key="test-openai-key-async-responses-billing",
         stream=stream,
     )
-    return [event async for event in response] if isinstance(response, AsyncIterable) else response
+    drained: Final = [event async for event in response] if isinstance(response, AsyncIterable) else response
+    await drain_logging_tasks(timeout=math.inf)
+    await GLOBAL_LOGGING_WORKER.flush()
+    return drained
 
 
 def _async_responses(stream: bool) -> object:
