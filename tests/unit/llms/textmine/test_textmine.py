@@ -10,11 +10,18 @@ from litellm.exceptions import BadGatewayError
 from litellm.llms.textmine.common_utils import connection
 from litellm.llms.textmine.embedding.transformation import TextMineEmbeddingConfig
 from litellm.llms.textmine.rerank.transformation import TextMineRerankConfig
+from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
 from litellm.types.rerank import RerankResponse
 from litellm.types.utils import EmbeddingResponse
 
 _EMBED: Final = "textmine/document-embed-v1"
 _RERANK: Final = "textmine/document-rerank-v1"
+
+
+def test_textmine_wildcard_lists_both_retrieval_models() -> None:
+    expected: Final = frozenset((_EMBED, _RERANK))
+    assert expected.issubset(litellm.model_list_set)
+    assert expected.issubset(get_known_models_from_wildcard("textmine/*"))
 
 
 @pytest.mark.parametrize("region", ["eu", "us"])
