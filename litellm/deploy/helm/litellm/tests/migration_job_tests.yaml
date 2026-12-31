@@ -4,6 +4,22 @@ templates:
 values:
   - ./values/required.yaml
 tests:
+  - it: keeps the migrations Job name within 63 characters on a long release name
+    release:
+      name: customer-facing-inference-east-deployment-canary
+    asserts:
+      - equal:
+          path: metadata.name
+          value: customer-facing-inference-east-deployment-c-f6b14159-migrations
+
+  - it: leaves a migrations Job name that already fits in 63 characters untouched
+    release:
+      name: production-europe-west-inference-gateway
+    asserts:
+      - equal:
+          path: metadata.name
+          value: production-europe-west-inference-gateway-litellm-migrations
+
   - it: borrows the namespace default account when no ServiceAccount is configured
     asserts:
       - equal:
