@@ -85,7 +85,7 @@ def _extract_custom_pricing(
     inherited_cache_read: Final = _configured_price("cache_read_input_token_cost", cache_sources)
     cache_read_price: Final = (
         min(inherited_cache_read, input_price)
-        if own_cache_read is None and inherited_cache_read is not None and input_price is not None
+        if own_cache_read is None and inherited_cache_read is not None and input_price is not None and input_price >= 0
         else inherited_cache_read
     )
     cache_creation_price: Final = _configured_price("cache_creation_input_token_cost", cache_sources)

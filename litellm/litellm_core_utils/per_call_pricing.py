@@ -145,8 +145,8 @@ def _capped_cache_reads(
     try:
         key: Final = json.dumps([priced, own, provider], sort_keys=True, default=repr)
         capped: Final = _STR_MAPPING.validate_json(_capped_cache_reads_for_key(key))
-    except ValueError:
-        return cache_reads_capped_at_fresh_rates(priced, own, provider)
+    except (TypeError, ValueError):
+        return cache_reads_capped_at_fresh_rates(priced, own, provider, batches=False)
     return {
         **priced,
         **{field: value for field, value in capped.items() if field in _CAPPED_STRUCTURES or is_cache_read_rate(field)},
@@ -156,7 +156,7 @@ def _capped_cache_reads(
 @functools.lru_cache(maxsize=256)
 def _capped_cache_reads_for_key(key: str) -> str:
     priced, own, provider = _CAPPING_INPUTS.validate_json(key)
-    return json.dumps(cache_reads_capped_at_fresh_rates(priced, own, provider))
+    return json.dumps(cache_reads_capped_at_fresh_rates(priced, own, provider, batches=False))
 
 
 _FLAT_TOKEN_RATE_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")

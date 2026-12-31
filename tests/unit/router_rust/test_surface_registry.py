@@ -1190,3 +1190,25 @@ def test_an_off_peak_window_keeps_the_explicit_cache_read_price_the_deployment_s
         assert cost == pytest.approx(_UNCACHED_TOKENS * window_input_rate + 2000 * explicit_cache_rate)
     finally:
         router.retire()
+
+
+@pytest.mark.usefixtures("cache_rates_backend")
+def test_a_negative_deployment_input_price_leaves_the_inherited_batch_cache_read_price_as_it_is() -> None:
+    from litellm.cost.batch.calculator import batch_cost_calculator
+
+    negative_input_rate: Final = -1e-07
+    router: Final = Router(
+        model_list=[_priced_deployment("negative-input", {"input_cost_per_token": negative_input_rate})]
+    )
+    try:
+        prompt_cost, _ = batch_cost_calculator(
+            _cached_usage(3000),
+            model=_CACHE_RATES_BACKEND,
+            custom_llm_provider="openai",
+            model_info=litellm.model_cost["negative-input"],
+        )
+        assert prompt_cost == pytest.approx(
+            _UNCACHED_TOKENS * negative_input_rate / 2 + 2000 * _CACHE_RATES_ROW["cache_read_input_token_cost_batches"]
+        )
+    finally:
+        router.retire()

@@ -54,6 +54,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+from litellm.litellm_core_utils.model_cost_table import published as published_model_cost
 from litellm.litellm_core_utils.ptu_pricing import (
     PTU_MODEL_INFO_FIELDS,
     parsed_ptu_shares,
@@ -1627,6 +1628,16 @@ def _prices_typed_on_model_info(
     )
 
 
+def _billed_derived_prices(db_model: Deployment) -> Mapping[str, object]:
+    """The prices the deployment bills now that the server derives, which ``/model/info`` shows, such as a cache read
+    price lowered to the deployment's own input price or a batch price halved from it, so a value equal to one is a
+    display value sent back, not a price anyone typed"""
+    billed: Final = as_str_mapping(published_model_cost().get(str(db_model.model_info.id)))
+    if billed is None:
+        return MappingProxyType({})
+    return MappingProxyType({field: value for field, value in billed.items() if is_server_derived_pricing_key(field)})
+
+
 def _loaded_catalog_entry(
     incoming_model_info: Mapping[str, object], loaded_catalog: LoadedCatalog
 ) -> Mapping[str, object]:
@@ -1698,6 +1709,7 @@ def update_db_model(
                 _cost_map_entry(db_model, {**stored_model_info, **incoming_model_info}, listed_row),
                 *_unlisted_wildcard_entries(db_model, listed_row, loaded_catalog),
                 _requested_model_entry(updated_patch.litellm_params),
+                _billed_derived_prices(db_model),
             ),
             updated_patch.litellm_params.model_dump(exclude_unset=True) if updated_patch.litellm_params else {},
         )

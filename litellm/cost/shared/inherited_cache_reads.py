@@ -85,7 +85,11 @@ def _marked(value: object) -> object:
 
 
 def _above(rate: float, fresh: float) -> bool:
-    return rate > fresh * (1 + _FLOAT_SLACK)
+    return fresh >= 0 and rate > fresh * (1 + _FLOAT_SLACK)
+
+
+def _capped_rate(rate: float, fresh: float) -> float:
+    return fresh if _above(rate, fresh) else rate
 
 
 def _band_floor(band: str) -> int:
@@ -167,7 +171,9 @@ def _pinned_meter(
     if not any(_above(_quoted_rate(billed[cell], cache_read), billed[cell].input) for cell in inherited):
         return {}
     return {
-        f"{cache_read}{band}{tier}": min(_quoted_rate(billed[(band, tier)], cache_read), billed[(band, tier)].input)
+        f"{cache_read}{band}{tier}": _capped_rate(
+            _quoted_rate(billed[(band, tier)], cache_read), billed[(band, tier)].input
+        )
         for band, tier in inherited
     }
 
@@ -228,7 +234,7 @@ def _capped_batch(billed: tuple[float | None, float | None], inherited: bool) ->
     fresh, cached = billed
     if cached is None or fresh is None or not inherited:
         return cached
-    return fresh if _above(cached, fresh) else cached
+    return _capped_rate(cached, fresh)
 
 
 def _pinned_batch_cache_reads(
@@ -288,7 +294,11 @@ def _window_explicit_cache_read(
     listed: Final = _rate_value(rates.get(_EXPLICIT_CACHE_READ))
     if listed is None or window.get(_EXPLICIT_CACHE_READ) is not None:
         return {}
-    return {_EXPLICIT_CACHE_READ: listed if own.get(_EXPLICIT_CACHE_READ) is not None else min(listed, window_input)}
+    return {
+        _EXPLICIT_CACHE_READ: listed
+        if own.get(_EXPLICIT_CACHE_READ) is not None
+        else _capped_rate(listed, window_input)
+    }
 
 
 def _fresh_rate_candidates(cache_read_field: str) -> tuple[tuple[str, ...], bool] | None:
@@ -369,18 +379,19 @@ def _capped_field(
 
 
 def cache_reads_capped_at_fresh_rates(
-    rates: Mapping[str, object], own: Mapping[str, object], provider: str | None
+    rates: Mapping[str, object], own: Mapping[str, object], provider: str | None, *, batches: bool = True
 ) -> Mapping[str, object]:
     """``rates``, a billing row, with each cache read rate that ``own``, the prices the deployment or call sets, leaves
     unset lowered to the rate a fresh token of the same request bills, once ``own`` sets an input token rate of any
-    prompt size, service tier, or batch. A price ``own`` sets stays as set"""
+    prompt size, service tier, or batch. A price ``own`` sets stays as set. ``batches`` False leaves batch rates to the
+    per-field cap, for a single call's entry, which never bills a batch"""
     windowed: Final = _with_capped_off_peak_window(rates, own)
     sets_an_input_rate: Final = any(field.startswith(_INPUT_RATE) and value is not None for field, value in own.items())
     flat_input: Final = _rate_value(windowed.get(_INPUT_RATE))
     if not sets_an_input_rate or flat_input is None:
         return windowed
     pinned: Final = _pinned_online_cache_reads(windowed, own, provider)
-    pinned_batch: Final = _pinned_batch_cache_reads(windowed, own, provider)
+    pinned_batch: Final = _pinned_batch_cache_reads(windowed, own, provider) if batches else None
     with_fallbacks: Final = {
         **windowed,
         **_service_tier_fallbacks(windowed, flat_input),
