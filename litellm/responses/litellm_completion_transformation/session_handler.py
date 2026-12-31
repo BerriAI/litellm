@@ -803,6 +803,32 @@ def _input_named_as_declared(stored_input: object, declared_names: frozenset[str
     return [_input_item_named_as_declared(item, declared_names) for item in items]
 
 
+def _is_reasoning_cut_for_spend_logs(item: object) -> bool:
+    fields: Final = as_str_mapping(item) or {}
+    return fields.get("type") == "reasoning" and LITELLM_TRUNCATED_PAYLOAD_FIELD in str(
+        fields.get("encrypted_content") or ""
+    )
+
+
+def _without_thinking_when_an_item_was_cut(stored_input: str | ResponseInputParam) -> str | ResponseInputParam:
+    """
+    A reasoning item cut for the spend log lost blocks, so the blocks left are not the ones the answer was
+    bound to. Claude takes the history with no thinking, and rejects it with other blocks than it saw.
+    """
+    items: Final = as_object_list(stored_input)
+    if items is None or not any(map(_is_reasoning_cut_for_spend_logs, items)):
+        return stored_input
+    return cast(  # cast-ok: the stored items with one key removed
+        ResponseInputParam,
+        [
+            {key: value for key, value in fields.items() if key != "encrypted_content"}
+            if (fields := as_str_mapping(item)) is not None and fields.get("type") == "reasoning"
+            else item
+            for item in items
+        ],
+    )
+
+
 def _stored_instructions(proxy_server_request: Mapping[str, object] | None) -> str | None:
     instructions: Final = None if proxy_server_request is None else proxy_server_request.get("instructions")
     return instructions if isinstance(instructions, str) and instructions else None
@@ -1159,7 +1185,11 @@ class ResponsesSessionHandler:
         )
         if response_input_param is not None:
             stored_input: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
-                input=bridged_client_tool_search_input(response_input_param),
+                input=bridged_client_tool_search_input(
+                    _without_thinking_when_an_item_was_cut(response_input_param)
+                    if ran_on_a_model_that_binds_thinking_blocks
+                    else response_input_param
+                ),
                 responses_api_request={},
                 replay_reasoning=True,
                 item_cache_control=item_cache_control,
