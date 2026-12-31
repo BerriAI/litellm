@@ -6,6 +6,7 @@ from types import MappingProxyType
 from typing import Final
 
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.types.integrations.custom_logger import (
@@ -121,17 +122,25 @@ def with_agentic_loop_refusal(turn: object, rail: Exception, tool_calls: object)
         refused_tools=tuple(sorted(_strings(message_field(call, "name") for call in _claimed_calls(tool_calls)))),
     )
     recorded: Final = turn.model_copy()
-    set_hidden_params(recorded, {**(get_hidden_params(turn) or {}), _REFUSAL_HIDDEN_PARAM: refusal})
+    as_logged: Final = {"rail": refusal.rail, "reason": refusal.reason, "refused_tools": refusal.refused_tools}
+    set_hidden_params(recorded, {**(get_hidden_params(turn) or {}), _REFUSAL_HIDDEN_PARAM: as_logged})
     return recorded
 
 
 def recorded_agentic_loop_refusal(response: object) -> AgenticLoopRefusal | None:
-    refusal: Final = (get_hidden_params(response) or {}).get(_REFUSAL_HIDDEN_PARAM)
-    return refusal if isinstance(refusal, AgenticLoopRefusal) else None
+    recorded: Final = as_str_mapping((get_hidden_params(response) or {}).get(_REFUSAL_HIDDEN_PARAM))
+    if recorded is None:
+        return None
+    rail: Final = recorded.get("rail")
+    reason: Final = recorded.get("reason")
+    if not isinstance(rail, str) or not isinstance(reason, str):
+        return None
+    tools: Final = parts_of(recorded.get("refused_tools"))
+    return AgenticLoopRefusal(rail=rail, reason=reason, refused_tools=tuple(t for t in tools if isinstance(t, str)))
 
 
 _ANSWERING_ITEM_TYPES: Final = frozenset(
-    {"function_call", "custom_tool_call", "tool_search_call", "tool_search_output"}
+    {"function_call", "custom_tool_call", "apply_patch_call", "tool_search_call", "tool_search_output"}
 )
 
 

@@ -17,7 +17,7 @@ from fastapi import HTTPException
 from prometheus_client import REGISTRY
 
 from litellm.constants import PROXY_REJECTED_BEFORE_ROUTING_KEY
-from litellm.exceptions import GuardrailRaisedException, MalformedRequestFieldError
+from litellm.exceptions import AgenticLoopRefusedError, GuardrailRaisedException, MalformedRequestFieldError
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.responses.litellm_completion_transformation.transformation import _redacted_history_error
 from litellm.llms.gemini.empty_image_response import ImageRefusalError, UnservedImageError
@@ -163,3 +163,21 @@ def test_image_prompt_answered_without_an_image_leaves_deployment_healthy(refusa
     assert logger.litellm_deployment_failure_responses._metrics == {}
     assert _model_id_values(logger.litellm_deployment_success_responses) == {"dep-1"}
     assert _model_id_values(logger.litellm_deployment_total_requests) == {"dep-1"}
+
+
+def test_an_agentic_loop_refusal_leaves_the_deployment_healthy() -> None:
+    logger: Final = PrometheusLogger()
+    refusal: Final = AgenticLoopRefusedError.from_refusal(
+        rail="AgenticLoopLimitError",
+        reason="the turn reached its max_agentic_loops limit",
+        refused_tools=("headroom_retrieve",),
+        llm_provider="openai",
+        model="gpt-6.3-astra",
+    )
+
+    logger.set_llm_deployment_failure_metrics(_attributed_failure_kwargs(refusal, rejected_before_routing=False))
+
+    assert {
+        sample.labels["model_id"]: sample.value for sample in logger.litellm_deployment_state.collect()[0].samples
+    } == {"dep-1": 0.0}
+    assert logger.litellm_deployment_failure_responses._metrics == {}

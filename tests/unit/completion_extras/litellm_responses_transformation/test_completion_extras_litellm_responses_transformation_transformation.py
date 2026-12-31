@@ -10194,6 +10194,124 @@ async def test_a_router_falls_back_on_a_refused_agentic_rerun(monkeypatch: pytes
     assert answered.choices[0].message.content == "rec-0317 has code VC-1"
 
 
+class _HiddenParamsRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: tuple[str, ...] = ()
+        self.seen: Final = asyncio.Event()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        hidden_params: Final = kwargs["litellm_params"]["metadata"]["hidden_params"]
+        self.logged = (*self.logged, json.dumps(hidden_params["agentic_loop_refusal"]))
+        self.seen.set()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_responses_turn_hands_success_callbacks_a_json_safe_refusal_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorder: Final = _HiddenParamsRecorder()
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_ServerSideLookupLoop(), recorder])
+    with respx.mock(assert_all_called=True) as router:
+        router.post("https://api.openai.com/v1/responses").mock(
+            side_effect=[
+                httpx.Response(200, json=_lookup_round("call_1", 100, 20)),
+                httpx.Response(200, json=_lookup_round("call_2", 150, 30, text="Let me look that up")),
+            ]
+        )
+        answer: Final = await litellm.aresponses(
+            model="openai/gpt-6.3-astra",
+            input=[{"role": "user", "content": "What is the code of rec-0317?"}],
+            tools=[{"type": "function", "name": "lookup_rows", "parameters": {"type": "object", "properties": {}}}],
+            max_agentic_loops=1,
+            api_key="<API_KEY>",
+        )
+        await asyncio.wait_for(recorder.seen.wait(), timeout=30)
+
+    assert answer.output_text == "Let me look that up"
+    assert [json.loads(logged) for logged in recorder.logged] == [
+        {
+            "rail": "AgenticLoopLimitError",
+            "reason": "the turn reached its max_agentic_loops limit",
+            "refused_tools": ["lookup_rows"],
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("left_item", "cacheable"),
+    [
+        ({"type": "reasoning", "id": "rs_1", "summary": []}, False),
+        (
+            {
+                "type": "message",
+                "id": "msg_1",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "rec-0317 has code VC-1", "annotations": []}],
+            },
+            True,
+        ),
+        (
+            {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_1",
+                "name": "client_tool",
+                "arguments": "{}",
+                "status": "completed",
+            },
+            True,
+        ),
+        (
+            {
+                "type": "apply_patch_call",
+                "id": "apc_1",
+                "call_id": "call_1",
+                "status": "completed",
+                "operation": {"type": "delete_file", "path": "a.py"},
+            },
+            True,
+        ),
+    ],
+    ids=["reasoning_only", "text", "client_tool_call", "apply_patch_call"],
+)
+def test_a_refused_turn_is_cacheable_exactly_when_it_still_answers_the_caller(
+    left_item: dict[str, object], cacheable: bool
+) -> None:
+    from litellm.caching.caching_handler import is_response_without_output
+    from litellm.litellm_core_utils.agentic_loop_refusal import with_agentic_loop_refusal
+    from litellm.types.integrations.custom_logger import AgenticLoopLimitError
+
+    turn: Final = ResponsesAPIResponse(**{**_lookup_round("call_1", 100, 20), "output": [left_item]})
+    refused: Final = with_agentic_loop_refusal(turn, AgenticLoopLimitError("limit"), {"tool_calls": []})
+
+    assert is_response_without_output(refused) is not cacheable
+
+
+@pytest.mark.asyncio
+async def test_a_refused_agentic_rerun_never_counts_against_the_deployments_health(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.router_api import RoutingContext
+    from litellm.router_utils.router_callbacks.track_deployment_metrics import (
+        get_deployment_failures_for_current_minute,
+    )
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_ServerSideLookupLoop()])
+    looping_router: Final = _looping_router(fallbacks=[])
+    with respx.mock(assert_all_called=False) as router:
+        router.post("https://looping.test/v1/responses").mock(side_effect=_looping_rounds())
+        for _ in range(3):
+            with pytest.raises(litellm.AgenticLoopRefusedError):
+                await looping_router.acompletion(model="looping", **_ROUTER_REQUEST)
+        await GLOBAL_LOGGING_WORKER.flush()
+
+    deployment_id: Final = looping_router.model_list[0]["model_info"]["id"]
+    assert get_deployment_failures_for_current_minute(RoutingContext(looping_router), deployment_id) == 0
+
+
 @pytest.mark.parametrize("served_by", ["bedrock", "openai"])
 def test_a_refused_turn_of_reasoning_alone_raises_on_every_provider_the_bridge_serves(served_by: str) -> None:
     from types import SimpleNamespace

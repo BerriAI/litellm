@@ -33,6 +33,7 @@ from litellm.constants import (
     PROXY_REJECTED_BEFORE_ROUTING_KEY,
 )
 from litellm.exceptions import (
+    AgenticLoopRefusedError,
     CallerCredentialAuthenticationError,
     DeploymentCredentialAuthenticationError,
     MalformedRequestFieldError,
@@ -4084,7 +4085,9 @@ class PrometheusLogger(CustomLogger):
                 )
                 label_model_group = _bounded_requested_model_label(model_group, router_originated=True)
 
-            refused_prompt: Final = isinstance(exception, Exception) and is_answer_without_an_image(exception)
+            refused_prompt: Final = is_answer_without_an_image(exception) or isinstance(
+                exception, AgenticLoopRefusedError
+            )
             enum_values: Final = UserAPIKeyLabelValues(
                 litellm_model_name=label_litellm_model_name,
                 model_id=label_model_id,
