@@ -65,10 +65,21 @@ def _pack(parts: Sequence[str], widths: Iterable[int], max_length: int) -> tuple
     return tuple("".join(parts[begin:stop]) for begin, stop in itertools.pairwise((*starts, len(parts))))
 
 
+def _next_token_start(start: int, _: object, token: str, max_length: int) -> int:
+    # A chunk holds at most max_length characters, so offsets over that window are enough and
+    # memory stays bounded by max_length however long the word is.
+    window_offsets: Final = tuple(itertools.accumulate(map(_utf16_width, token[start : start + max_length]), initial=0))
+    return start + max(bisect.bisect_right(window_offsets, max_length) - 1, 1)
+
+
 def _split_token(token: str, max_length: int) -> tuple[str, ...]:
     if utf16_length(token) == len(token):
         return tuple(token[offset : offset + max_length] for offset in range(0, len(token), max_length))
-    return _pack(token, (_utf16_width(char) for char in token), max_length)
+    next_start: Final = functools.partial(_next_token_start, token=token, max_length=max_length)
+    starts: Final = itertools.takewhile(
+        functools.partial(operator.gt, len(token)), itertools.accumulate(itertools.repeat(None), next_start, initial=0)
+    )
+    return tuple(token[begin:stop] for begin, stop in itertools.pairwise((*starts, len(token))))
 
 
 def _bounded_tokens(tokens: Iterable[str], max_length: int, measure: Callable[[str], int]) -> Iterator[str]:
