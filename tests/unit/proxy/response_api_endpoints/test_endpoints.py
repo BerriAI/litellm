@@ -6499,7 +6499,38 @@ class TestResponsesWSFirstFrameModelAuth:
         assert closes == [(1011, "Internal server error")]
 
     @pytest.mark.asyncio
-    async def test_endpoint_sends_an_error_frame_when_routing_rejects_the_connection(self):
+    @pytest.mark.parametrize(
+        "rejection,status,error_type,message,close",
+        [
+            (
+                litellm.RateLimitError(
+                    message="origin deployment is cooling down", model="gpt-4o-mini", llm_provider="openai"
+                ),
+                429,
+                "rate_limit_exceeded",
+                "cooling down",
+                (1011, "Internal server error"),
+            ),
+            (
+                litellm.BadRequestError(
+                    message="Invalid model name passed in model=gpt-4o-mini", model="gpt-4o-mini", llm_provider="openai"
+                ),
+                400,
+                "invalid_request_error",
+                "Invalid model name",
+                (1008, "Pre-call error"),
+            ),
+        ],
+        ids=["rate-limited-deployment", "bad-request"],
+    )
+    async def test_endpoint_sends_an_error_frame_when_routing_rejects_the_connection(
+        self,
+        rejection: Exception,
+        status: int,
+        error_type: str,
+        message: str,
+        close: tuple[int, str],
+    ):
         from litellm.proxy.response_api_endpoints.endpoints import (
             responses_websocket_endpoint,
         )
@@ -6519,9 +6550,6 @@ class TestResponsesWSFirstFrameModelAuth:
         processor = MagicMock()
         processor.common_processing_pre_call_logic = AsyncMock(
             return_value=({"model": "gpt-4o-mini", "litellm_metadata": {}}, MagicMock())
-        )
-        rejection = litellm.RateLimitError(
-            message="origin deployment is cooling down", model="gpt-4o-mini", llm_provider="openai"
         )
         proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
         proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
@@ -6555,10 +6583,10 @@ class TestResponsesWSFirstFrameModelAuth:
 
         frame = json.loads(ws.send_text.await_args.args[0])
         assert frame["type"] == "error"
-        assert frame["status"] == 429
-        assert frame["error"]["type"] == "rate_limit_exceeded"
-        assert "cooling down" in frame["error"]["message"]
-        ws.close.assert_awaited_once_with(code=1011, reason="Internal server error")
+        assert frame["status"] == status
+        assert frame["error"]["type"] == error_type
+        assert message in frame["error"]["message"]
+        ws.close.assert_awaited_once_with(code=close[0], reason=close[1])
         booked = proxy_logging_obj.post_call_failure_hook.await_args.kwargs
         assert booked["original_exception"] is rejection
         assert booked["user_api_key_dict"] is user_api_key_dict
@@ -7066,6 +7094,25 @@ class TestResponsesWSFirstFrameModelAuth:
             key_models=["k-alias", "ws-named", "ws-target"],
             key_fields={"aliases": {"k-alias": "ws-named"}},
             real_pre_call=True,
+        )
+
+        ws.close.assert_not_awaited()
+        assert routed.await_args.kwargs["data"]["model"] == "ws-target"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("opening", ["query", "first_frame"])
+    async def test_socket_whose_alias_target_a_key_alias_serves_from_a_free_group_skips_the_spent_budget_like_http(
+        self, opening: Literal["query", "first_frame"]
+    ):
+        ws, routed = await self._open_socket_on_router_settings_alias(
+            opening=opening,
+            model="ws-named",
+            key_models=["ws-target", "ws-fb"],
+            key_fields={
+                "aliases": {"ws-target": "ws-fb"},
+                "model_max_budget": {"ws-target": {"max_budget": 0.0, "budget_duration": "1d"}},
+            },
+            zero_cost_models=frozenset({"ws-fb"}),
         )
 
         ws.close.assert_not_awaited()

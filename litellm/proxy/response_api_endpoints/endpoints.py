@@ -2390,6 +2390,16 @@ def _responses_ws_failure_frame(failure: Exception) -> str:
     return responses_ws_error_frame(status, responses_ws_error_type(status), proxy_exception.message)
 
 
+def _responses_ws_failure_close(failure: Exception) -> tuple[int, str]:
+    if isinstance(failure, EndpointNotSupportedByModelError):
+        return 1008, "Pre-call error"
+    code: Final = handle_exception_on_proxy(failure).code
+    status: Final = int(code) if str(code).isdigit() else 500
+    if 400 <= status < 500 and status not in (408, 429):
+        return 1008, "Pre-call error"
+    return 1011, "Internal server error"
+
+
 def _ws_pre_call_request(
     websocket: WebSocket, model: object, turn: Mapping[str, object] = MappingProxyType({})
 ) -> Request:
@@ -2455,7 +2465,11 @@ async def _socket_alias_target(
 
 
 async def _alias_target_within_model_budget(
-    websocket: WebSocket, target: str, user_api_key_dict: UserAPIKeyAuth, llm_router: Router
+    websocket: WebSocket,
+    target: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    llm_router: Router,
+    model_group_alias: Mapping[str, object],
 ) -> str:
     from litellm.proxy.auth.auth_checks import is_model_cost_zero
     from litellm.proxy.auth.auth_exception_handler import (
@@ -2467,7 +2481,10 @@ async def _alias_target_within_model_budget(
     try:
         served: Final = (
             target
-            if is_model_cost_zero(model=target, llm_router=llm_router)
+            if is_model_cost_zero(
+                model=request_served_model(target, user_api_key_dict, model_group_alias, llm_router),
+                llm_router=llm_router,
+            )
             else await _alias_target_within_key_and_user_model_budgets(websocket, target, user_api_key_dict, llm_router)
         )
         with own_hold_excluded(user_api_key_dict.budget_reservation):
@@ -3215,7 +3232,9 @@ async def _responses_websocket_session(
             else None
         )
         routed_model: Final = (
-            await _alias_target_within_model_budget(websocket, alias_target, user_api_key_dict, llm_router)
+            await _alias_target_within_model_budget(
+                websocket, alias_target, user_api_key_dict, llm_router, caller_group_alias
+            )
             if alias_target is not None and llm_router is not None
             else resolved_model
         )
@@ -3325,13 +3344,9 @@ async def _responses_websocket_session(
             crash_row: Final = bill_socket_failure(e)
             with contextlib.suppress(Exception):
                 await websocket.send_text(_responses_ws_failure_frame(e))
+            close_code, close_reason = _responses_ws_failure_close(e)
             with contextlib.suppress(Exception):
-                await websocket.close(
-                    code=1008 if isinstance(e, EndpointNotSupportedByModelError) else 1011,
-                    reason="Pre-call error"
-                    if isinstance(e, EndpointNotSupportedByModelError)
-                    else "Internal server error",
-                )
+                await websocket.close(code=close_code, reason=close_reason)
             return crash_row
         return bill_socket_failure(outcome) if isinstance(outcome, Exception) else None
 
