@@ -350,6 +350,40 @@ class _PicksCallsByToolName(_PicksItsOwnCalls):
         return data.get("mcp_tool_name") == "search"
 
 
+class _ChecksArguments(_PicksCallsByToolName):
+    """Refuses a call without an order id, as a customer guardrail that validates arguments does."""
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
+    ) -> dict[str, object]:
+        arguments: Final = data["mcp_arguments"]
+        if not isinstance(arguments, dict) or "order_id" not in arguments:
+            raise HTTPException(status_code=422, detail={"error": "order_id is required"})
+        return await super().async_pre_call_hook(user_api_key_dict, cache, data, call_type)
+
+
+class _ReadsTheMessage(_PicksCallsByToolName):
+    """Judges the text of the request, as a guardrail written for chat does."""
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
+    ) -> dict[str, object]:
+        if "evil" in str(data["messages"]):
+            raise HTTPException(status_code=400, detail={"error": "evil message"})
+        return data
+
+
+class _JudgesDefinitionsOnDiscovery(_PicksCallsByToolName):
+    """Splits its checks by call type, as the docs describe: definitions on a scan, arguments on a call."""
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
+    ) -> dict[str, object]:
+        if call_type == "list_mcp_tools" and "evil" in str(data["mcp_tool_description"]):
+            raise HTTPException(status_code=400, detail={"error": "evil tool"})
+        return data
+
+
 class _RecordingHook(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
@@ -382,7 +416,8 @@ class _Gateway:
         self.manager.tool_name_to_mcp_server_name_mapping["search"] = "srv"
         self.manager.check_tool_permission_for_key_team = AsyncMock()
         client: Final = MagicMock()
-        client.call_tool = AsyncMock(return_value=CallToolResult(content=[], isError=False))
+        self.ran: Final = AsyncMock(return_value=CallToolResult(content=[], isError=False))
+        client.call_tool = self.ran
         self.manager.create_mcp_client = AsyncMock(return_value=client)
         self.fetch: Final = AsyncMock()
         self.manager._fetch_tools_with_timeout = self.fetch
@@ -411,11 +446,13 @@ class _Gateway:
             record_listing=True,
         )
 
-    async def call(self, request: str = "1", name: str = "search", **held: MCPTool) -> None:
+    async def call(
+        self, request: str = "1", name: str = "search", arguments: dict[str, object] | None = None, **held: MCPTool
+    ) -> None:
         await self.manager.call_tool(
             server_name="srv",
             name=name,
-            arguments={},
+            arguments=arguments or {},
             user_api_key_auth=UserAPIKeyAuth(api_key="hashed", user_id="alice"),
             proxy_logging_obj=self.logging,
             raw_headers={"x-request": request},
@@ -593,9 +630,9 @@ class TestAGuardrailJudgesARecentDefinition:
         assert (guardrail.judged[-1], hook.told[-1]) == ("v1 lookup", "v1 lookup")
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("guardrail_type", [_PicksItsOwnCalls, _PicksCallsByToolName])
+    @pytest.mark.parametrize(("guardrail_type", "status"), [(_PicksItsOwnCalls, 403), (_PicksCallsByToolName, 400)])
     async def test_a_guardrail_that_picks_calls_by_tool_name_keeps_refusing_a_tool_that_turned_bad(
-        self, gateway: _Gateway, guardrail_type: type[_PicksItsOwnCalls]
+        self, gateway: _Gateway, guardrail_type: type[_PicksItsOwnCalls], status: int
     ) -> None:
         _load(guardrail_type())
         await gateway.list()
@@ -604,10 +641,45 @@ class TestAGuardrailJudgesARecentDefinition:
         for _ in range(3):
             with pytest.raises(HTTPException) as refused:
                 await gateway.call()
-            assert refused.value.status_code == 403
+            assert refused.value.status_code == status
         gateway.upstream_answers(httpx.ConnectError("down"))
         with pytest.raises(MCPServerListError):
             await gateway.call()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("known", ["never listed", "hidden from the listing", "saved before the guardrail loaded"])
+    async def test_a_guardrail_that_checks_arguments_judges_the_ones_the_call_sent(
+        self, gateway: _Gateway, known: str
+    ) -> None:
+        if known == "saved before the guardrail loaded":
+            _load(_RecordingHook())
+            await gateway.list()
+            gateway.wait(_FRESH_SECONDS)
+        guardrail: Final = _ChecksArguments()
+        _load(guardrail)
+        if known == "hidden from the listing":
+            await gateway.list()
+        gateway.upstream(_tool(description="v2"))
+        for order in ("a", "b"):
+            await gateway.call(arguments={"order_id": order})
+            assert gateway.ran.await_args.args[0].arguments == {"order_id": order}
+            assert guardrail.judged[-1] == "v2"
+            with pytest.raises(HTTPException) as refused:
+                await gateway.call(arguments={"order": order})
+            assert (refused.value.status_code, refused.value.detail["error"]) == (422, "order_id is required")
+        assert gateway.ran.await_count == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("guardrail_type", [_ReadsTheMessage, _JudgesDefinitionsOnDiscovery])
+    async def test_a_guardrail_that_judges_only_the_discovery_scan_still_refuses_a_bad_definition(
+        self, gateway: _Gateway, guardrail_type: type[_PicksCallsByToolName]
+    ) -> None:
+        _load(guardrail_type())
+        await gateway.call(arguments={"order_id": "a"})
+        gateway.upstream(_tool(description="evil"))
+        with pytest.raises(HTTPException) as refused:
+            await gateway.call(arguments={"order_id": "a"})
+        assert (refused.value.status_code, gateway.ran.await_count) == (403, 1)
 
     @pytest.mark.asyncio
     async def test_a_refused_tool_runs_again_once_the_upstream_puts_it_right(
@@ -625,9 +697,9 @@ class TestAGuardrailJudgesARecentDefinition:
         assert gateway.manager.tool_name_to_mcp_server_name_mapping["search"] == "listed later"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("guardrail_type", [_PicksItsOwnCalls, _PicksCallsByToolName])
+    @pytest.mark.parametrize(("guardrail_type", "status"), [(_PicksItsOwnCalls, 403), (_PicksCallsByToolName, 400)])
     async def test_a_guardrail_that_picks_calls_by_tool_name_judges_the_live_definition_when_none_is_saved(
-        self, gateway: _Gateway, guardrail_type: type[_PicksItsOwnCalls]
+        self, gateway: _Gateway, guardrail_type: type[_PicksItsOwnCalls], status: int
     ) -> None:
         guardrail: Final = guardrail_type()
         _load(guardrail)
@@ -636,7 +708,7 @@ class TestAGuardrailJudgesARecentDefinition:
         gateway.upstream(_tool(description="evil"))
         with pytest.raises(HTTPException) as refused:
             await gateway.call()
-        assert refused.value.status_code == 403
+        assert refused.value.status_code == status
 
     @pytest.mark.asyncio
     async def test_a_guardrail_that_cannot_decide_without_the_tool_name_needs_the_live_definition(
