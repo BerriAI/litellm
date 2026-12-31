@@ -353,10 +353,13 @@ def test_first_interactive_launch_starts_one_check_and_the_next_waits_a_day(tmp_
     assert _launch(state_path) == (1, [])
 
 
-def test_lite_autoroute_shows_the_notice_but_leaves_the_daily_check_to_a_launch_that_boots_no_proxy(tmp_path: Path):
+@pytest.mark.parametrize("subcommand", ["autoroute", "login"])
+def test_a_command_that_keeps_loading_lite_shows_the_notice_but_leaves_the_daily_check_to_a_later_launch(
+    tmp_path: Path, subcommand: str
+):
     state_path: Final = tmp_path / "update_check.json"
     write_state(state_path, UpdateState(latest_version="1.111.0"))
-    spawned, notices = _launch(state_path, subcommand="autoroute")
+    spawned, notices = _launch(state_path, subcommand=subcommand)
     assert (spawned, len(notices)) == (0, 1)
     assert _launch(state_path)[0] == 1
 

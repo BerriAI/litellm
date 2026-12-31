@@ -150,9 +150,9 @@ def execute_command(path: ShellScope, ctx: click.Context, cli: click.Group) -> N
         click.echo(f"Error executing command: {e}")
 
 
-def _newer_lite_installed(installed: Callable[[], str | None]) -> str | None:
+def _newer_lite_installed(installed: Callable[[], str | None], loaded: str) -> str | None:
     on_disk: Final = installed()
-    return None if on_disk in (None, litellm_version) else on_disk
+    return None if on_disk in (None, loaded) else on_disk
 
 
 def _say_start_lite_again(upgraded_to: str) -> None:
@@ -162,25 +162,33 @@ def _say_start_lite_again(upgraded_to: str) -> None:
     )
 
 
+def _stopped_by_an_upgrade(user_input: str, installed: Callable[[], str | None], loaded: str) -> bool:
+    if user_input.lower() in ["exit", "quit"]:
+        return False
+    upgraded_meanwhile: Final = _newer_lite_installed(installed, loaded)
+    if upgraded_meanwhile is None:
+        return False
+    _say_start_lite_again(upgraded_meanwhile)
+    return True
+
+
 def run_shell_line(
     user_input: str,
     scope: ShellScope,
     ctx: click.Context,
     cli: click.Group,
     installed: Callable[[], str | None] = installed_version,
+    loaded: str = litellm_version,
 ) -> ShellScope:
-    """Run one line typed at the prompt and return the scope the next prompt starts in. Once an upgrade has replaced
-    the files this console loaded, a command it imports now would mix two releases, so it runs nothing and says so"""
+    """Run one line typed at the prompt and return the scope the next prompt starts in. `loaded` is the version
+    `installed` read when the console started, which an install with a stale record reports instead of the running
+    one"""
     try:
         words: Final = split_shell_line(user_input)
     except ValueError as e:
         click.echo(f"Could not read that command: {e}")
         return scope
     if not words:
-        return scope
-    upgraded_meanwhile: Final = _newer_lite_installed(installed)
-    if upgraded_meanwhile is not None:
-        _say_start_lite_again(upgraded_meanwhile)
         return scope
 
     path: Final = resolve_command_path(words, scope, cli)
@@ -193,15 +201,17 @@ def run_shell_line(
         return scope
 
     execute_command(path, ctx, cli)
-    upgraded_by_it: Final = _newer_lite_installed(installed) if path[0] == "update" else None
+    upgraded_by_it: Final = _newer_lite_installed(installed, loaded) if path[0] == "update" else None
     if upgraded_by_it is not None:
         _say_start_lite_again(upgraded_by_it)
     return scope_after(path, scope, cli)
 
 
-def interactive_shell(ctx: click.Context, cli: click.Group):
-    """Run the interactive shell."""
+def interactive_shell(ctx: click.Context, cli: click.Group, installed: Callable[[], str | None] = installed_version):
+    """Run the interactive shell. Once an upgrade has replaced the files this console loaded, a line that imports
+    any of them would mix two releases, so every line but quit runs nothing and says so"""
     setup_shell(ctx)
+    loaded: Final = installed() or litellm_version
     scope: ShellScope = ()  # rebind-ok: a group typed alone stays the scope for the prompts after it
 
     while True:
@@ -211,6 +221,9 @@ def interactive_shell(ctx: click.Context, cli: click.Group):
             if not user_input:
                 continue
 
+            if _stopped_by_an_upgrade(user_input, installed, loaded):
+                continue
+
             # Handle special commands
             if handle_special_commands(user_input):
                 if user_input.lower() in ["exit", "quit"]:
@@ -218,7 +231,7 @@ def interactive_shell(ctx: click.Context, cli: click.Group):
                 scope = ()
                 continue
 
-            scope = run_shell_line(user_input, scope, ctx, cli)
+            scope = run_shell_line(user_input, scope, ctx, cli, installed, loaded)
             click.echo()
 
         except (KeyboardInterrupt, EOFError):

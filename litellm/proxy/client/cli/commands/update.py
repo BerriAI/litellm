@@ -45,6 +45,7 @@ UV_LOCK_CONTENTION_ERRNOS: Final = frozenset((errno.EAGAIN, errno.EWOULDBLOCK))
 FILELOCK_CONTENTION_ERRNOS: Final = frozenset((errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES))
 FLOCK_UNSUPPORTED_ERRNOS: Final = frozenset((errno.ENOSYS, errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOTSUP))
 UNPINNED_REQUIREMENT_KEYS: Final = frozenset(("name", "extras"))
+KEEPS_LOADING_LITE: Final = frozenset(("autoroute", "login"))
 MANUAL_UPGRADE_HINT: Final = (
     "Upgrade it the way you installed it, for example `pip install --upgrade 'litellm[cli]'` or `pipx upgrade litellm`"
 )
@@ -530,7 +531,8 @@ def notify_and_schedule_update(
     notify: Callable[[str], None] = lambda message: click.secho(message, fg="yellow", err=True),
 ) -> None:
     """On a launch from a terminal, say when a newer `lite` exists and start at most one background check a day,
-    except from `lite autoroute`, whose proxy would boot from files the upgrade is replacing"""
+    except from `lite autoroute`, whose proxy would boot from files the upgrade is replacing, and `lite login`, which
+    loads more of lite once the user has signed in"""
     if invoked_subcommand == "update" or not interactive or _never_checks(environ, prefix, root_for_another_user):
         return
     state: Final = read_state(state_path)
@@ -542,7 +544,7 @@ def notify_and_schedule_update(
             else manual_upgrade_hint(prefix)
         )
         notify(f"lite {newer} is available (you have {installed}). {how}.")
-    if invoked_subcommand != "autoroute":
+    if invoked_subcommand not in KEEPS_LOADING_LITE:
         _start_daily_check(state, state_path, now, spawn)
 
 

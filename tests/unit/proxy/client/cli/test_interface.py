@@ -7,7 +7,7 @@ from click.testing import CliRunner, Result
 
 from litellm._version import version as litellm_version
 from litellm.proxy.client.cli import cli
-from litellm.proxy.client.cli.interface import run_shell_line
+from litellm.proxy.client.cli.interface import interactive_shell, run_shell_line
 from litellm.proxy.client.cli.presentation import _color_tool_marks, _split_menu_columns, show_next
 
 GATEWAY: Final = "https://gateway.example.com"
@@ -243,7 +243,13 @@ def test_a_line_splits_on_spaces_and_unwraps_quotes_that_open_a_word_or_follow_a
     ]
 
 
-def test_a_console_runs_no_command_once_an_upgrade_has_installed_a_newer_lite(capsys):
+RESTART_LINE: Final = f"lite 99.0.0 is installed, and this console still runs {litellm_version}"
+
+
+def _console_with(installed_at_start: str | None, *lines: str) -> tuple[list[str], str]:
+    """Type each line into a console where `land` stands for an upgrade from elsewhere finishing and `update`
+    installs 99.0.0"""
+    on_disk: Final[list[str | None]] = [installed_at_start]
     ran: Final[list[str]] = []
 
     @click.group()
@@ -254,18 +260,55 @@ def test_a_console_runs_no_command_once_an_upgrade_has_installed_a_newer_lite(ca
     def models() -> None:
         ran.append("models")
 
-    ctx: Final = click.Context(root, info_name="lite", obj={})
+    @root.command()
+    def land() -> None:
+        on_disk.append("99.0.0")
 
-    run_shell_line("models", (), ctx, root, installed=lambda: litellm_version)
+    @root.command()
+    def update() -> None:
+        ran.append("update")
+        on_disk.append("99.0.0")
+        raise SystemExit(0)
+
+    @click.command()
+    def console() -> None:
+        interactive_shell(click.Context(root, info_name="lite", obj={}), root, installed=lambda: on_disk[-1])
+
+    typed: Final = "".join(f"{line}\n" for line in (*lines, "quit"))
+    return ran, CliRunner().invoke(console, input=typed).output
+
+
+def test_a_console_runs_nothing_but_quit_once_an_upgrade_has_installed_a_newer_lite():
+    ran, output = _console_with(litellm_version, "models", "land", "models", "help", "clear")
+
     assert ran == ["models"]
-    assert "start lite again" not in capsys.readouterr().out
-
-    run_shell_line("models", (), ctx, root, installed=lambda: "99.0.0")
-    assert ran == ["models"]
-    assert f"lite 99.0.0 is installed, and this console still runs {litellm_version}" in capsys.readouterr().out
+    assert output.count(RESTART_LINE) == 3
+    assert "Show this help message" not in output
+    assert "Goodbye!" in output
 
 
-def test_update_in_the_console_says_to_start_lite_again_only_once_a_newer_lite_is_installed(capsys):
+def test_a_console_on_an_install_whose_record_names_another_version_stops_only_once_an_upgrade_lands():
+    ran, output = _console_with("0.0.1", "models", "models", "land", "models")
+
+    assert ran == ["models", "models"]
+    assert output.count(RESTART_LINE) == 1
+
+
+def test_a_console_runs_commands_where_no_install_record_is_found():
+    ran, output = _console_with(None, "models", "models")
+
+    assert ran == ["models", "models"]
+    assert "start lite again" not in output
+
+
+def test_update_in_the_console_says_to_start_lite_again_once_it_installed_a_newer_lite():
+    ran, output = _console_with(litellm_version, "update")
+
+    assert ran == ["update"]
+    assert output.count(RESTART_LINE) == 1
+
+
+def test_update_in_the_console_that_installs_nothing_newer_says_nothing_about_a_restart(capsys):
     @click.group()
     def root() -> None:
         pass
@@ -274,10 +317,6 @@ def test_update_in_the_console_says_to_start_lite_again_only_once_a_newer_lite_i
     def update() -> None:
         raise SystemExit(0)
 
-    ctx: Final = click.Context(root, info_name="lite", obj={})
+    run_shell_line("update", (), click.Context(root, info_name="lite", obj={}), root, installed=lambda: litellm_version)
 
-    run_shell_line("update", (), ctx, root, installed=lambda: litellm_version)
     assert "start lite again" not in capsys.readouterr().out
-
-    run_shell_line("update", (), ctx, root, installed=lambda: "99.0.0")
-    assert f"lite 99.0.0 is installed, and this console still runs {litellm_version}" in capsys.readouterr().out
