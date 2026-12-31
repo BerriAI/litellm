@@ -139,6 +139,9 @@ class SeltzSearchConfig(BaseSearchConfig):
     def ui_friendly_name() -> str:
         return "Seltz"
 
+    def forwarded_litellm_params(self) -> frozenset[str]:
+        return frozenset((_DROP_PARAMS,))
+
     def validate_environment(
         self,
         headers: Mapping[str, object],

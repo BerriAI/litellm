@@ -78,10 +78,25 @@ class ParallelAISearchRequest(TypedDict, total=False):
     max_chars_total: int  # Optional - upper bound on total excerpt characters
     session_id: str  # Optional - tracks calls across search/extract requests
     client_model: str  # Optional - model consuming the results
+    include_image_url: ReadOnly[bool]
+    include_favicon_url: ReadOnly[bool]
     advanced_settings: _ParallelAIAdvancedSettings
 
 
 LEGACY_PROCESSOR_TO_MODE: Final = MappingProxyType({"base": "basic", "pro": "advanced"})
+_PARAMS_MAPPED_INTO_THE_REQUEST: Final = frozenset(
+    (
+        "processor",
+        "location",
+        "max_chars_per_result",
+        "fetch_policy",
+        "include_domains",
+        "exclude_domains",
+        "after_date",
+        PARALLEL_AI_USAGE_PARAM,
+    )
+)
+_PARALLEL_AI_ACCEPTED_PARAMS: Final = ParallelAISearchRequest.__optional_keys__ | _PARAMS_MAPPED_INTO_THE_REQUEST
 
 
 class ParallelAISearchConfig(BaseSearchConfig):
@@ -93,6 +108,9 @@ class ParallelAISearchConfig(BaseSearchConfig):
 
     def domain_filter_params(self) -> frozenset[str]:
         return frozenset(("search_domain_filter", "include_domains", "exclude_domains"))
+
+    def accepted_native_params(self) -> frozenset[str]:
+        return _PARALLEL_AI_ACCEPTED_PARAMS
 
     def supports_rich_search_input(self) -> bool:
         # The v1 search API takes `objective` + multiple `search_queries`

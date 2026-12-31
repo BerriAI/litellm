@@ -17,6 +17,8 @@ from litellm.litellm_core_utils.litellm_logging import Logging
 EXA_SEARCH_URL: Final = "https://api.exa.ai/search"
 TAVILY_SEARCH_URL: Final = "https://api.tavily.com/search"
 LINKUP_SEARCH_URL: Final = "https://api.linkup.so/v1/search"
+FIRECRAWL_SEARCH_URL: Final = "https://api.firecrawl.dev/v2/search"
+PARALLEL_AI_SEARCH_URL: Final = "https://api.parallel.ai/v1/search"
 EXA_REPORTED_COST: Final = 0.123456
 EXA_REPLY_WITH_COST: Final = {
     "results": [{"title": "t", "url": "https://example.com"}],
@@ -726,9 +728,11 @@ class _PreCallRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.optional_params: list[object] = []  # mutable-ok: test recorder of hook calls
+        self.request_bodies: list[object] = []  # mutable-ok: test recorder of hook calls
 
     def log_pre_api_call(self, model, messages, kwargs) -> None:
         self.optional_params.append(kwargs.get("optional_params"))
+        self.request_bodies.append(kwargs.get("additional_args", {}).get("complete_input_dict"))
 
 
 def test_a_search_tools_aws_keys_sign_the_request_but_never_reach_logging_callbacks(
@@ -760,3 +764,70 @@ def test_a_search_tools_aws_keys_sign_the_request_but_never_reach_logging_callba
     logged: Final = json.dumps(recorder.optional_params, default=str)
     assert (logged.count("us-west-2"), recorder.optional_params[0]["max_tokens_per_page"]) == (1, 256)
     assert [secret for secret in (access_key_id, secret_access_key, *gateway_keys) if secret in logged] == []
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.asyncio
+async def test_a_secret_in_nested_provider_params_reaches_the_provider_but_never_logging_callbacks(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, use_async: bool
+) -> None:
+    secret: Final = "-".join(("Bearer", secrets.token_hex(16)))
+    route: Final = respx_mock.post(FIRECRAWL_SEARCH_URL).respond(json={"success": True, "data": {"web": []}})
+    recorder: Final = _PreCallRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    request: Final = {
+        "query": "litellm budgets",
+        "search_provider": "firecrawl",
+        "api_key": "test-key",
+        "scrapeOptions": {"formats": ["markdown"], "headers": {"Authorization": secret}},
+    }
+
+    if use_async:
+        await litellm.asearch(**request)
+    else:
+        litellm.search(**request)
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent["scrapeOptions"] == request["scrapeOptions"]
+    logged: Final = json.dumps([recorder.optional_params, recorder.request_bodies], default=str)
+    assert (secret in logged, logged.count("markdown")) == (False, 2)
+
+
+@pytest.mark.parametrize(
+    ("search_provider", "url", "reply", "accepted", "drop_params", "unknown_param_sent"),
+    [
+        ("firecrawl", FIRECRAWL_SEARCH_URL, {"data": {"web": []}}, {"includeDomains": ["litellm.ai"]}, True, False),
+        ("parallel_ai", PARALLEL_AI_SEARCH_URL, {"results": []}, {"include_image_url": True}, True, False),
+        ("firecrawl", FIRECRAWL_SEARCH_URL, {"data": {"web": []}}, {"includeDomains": ["litellm.ai"]}, False, True),
+        ("tavily", TAVILY_SEARCH_URL, {"results": []}, {"include_domains": ["litellm.ai"]}, True, True),
+    ],
+    ids=["firecrawl-drops", "parallel-drops", "firecrawl-without-drop-params", "tavily-takes-any-param"],
+)
+def test_drop_params_drops_only_params_a_strict_provider_refuses_and_is_never_sent(
+    respx_mock: respx.MockRouter,
+    search_provider: str,
+    url: str,
+    reply: dict[str, object],
+    accepted: dict[str, object],
+    drop_params: bool,
+    unknown_param_sent: bool,
+) -> None:
+    route: Final = respx_mock.post(url).respond(json=reply)
+    drop: Final = {"drop_params": True} if drop_params else {}
+
+    litellm.search(
+        query="litellm budgets",
+        search_provider=search_provider,
+        api_key="test-key",
+        not_a_provider_param="x",
+        **accepted,
+        **drop,
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert ({key: sent.get(key) for key in accepted}, "not_a_provider_param" in sent, "drop_params" in sent) == (
+        accepted,
+        unknown_param_sent,
+        False,
+    )

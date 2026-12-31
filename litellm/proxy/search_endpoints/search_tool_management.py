@@ -33,7 +33,7 @@ from litellm.types.search import (
     SearchToolInfoResponse,
     SearchToolLiteLLMParams,
 )
-from litellm.types.utils import SearchProviders
+from litellm.types.utils import SearchProviders, SearchProvidersSet
 
 #### SEARCH TOOLS ENDPOINTS ####
 
@@ -67,10 +67,10 @@ def _with_secrets_replaced(
     path: SecretPath = (),
     inside_secret: bool = False,
 ) -> Mapping[str, object]:
-    from litellm.litellm_core_utils.litellm_logging import has_sensitive_keyword
+    from litellm.litellm_core_utils.litellm_logging import holds_a_secret
 
     return {
-        key: _with_secret_replaced((*path, key), value, replace, inside_secret or has_sensitive_keyword(key))
+        key: _with_secret_replaced((*path, key), value, replace, inside_secret or holds_a_secret(key, value))
         for key, value in params.items()
     }
 
@@ -95,6 +95,21 @@ def _masked_secret(_path: SecretPath, value: object) -> object:
 
 def _shown_litellm_params(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
     return _with_secrets_replaced(litellm_params, _masked_secret)
+
+
+_SET_BY_THE_CONNECTION_TEST: Final = frozenset(("query", "search_provider", "max_results", "timeout"))
+
+
+def _refused_params_detail(litellm_params: Mapping[str, object]) -> str | None:
+    from litellm.search.main import params_the_provider_rejects
+
+    provider: Final = litellm_params.get("search_provider")
+    if not isinstance(provider, str) or provider not in SearchProvidersSet:
+        return None
+    refused: Final = sorted(params_the_provider_rejects(provider, litellm_params))
+    if not refused:
+        return None
+    return f"{provider} does not accept these params: {', '.join(refused)}. Remove them, or set drop_params to true."
 
 
 def _child(value: object, key: str | int) -> object:
@@ -396,6 +411,10 @@ async def create_search_tool(request: CreateSearchToolRequest):
     if prisma_client is None:
         raise HTTPException(status_code=500, detail="Prisma client not initialized")
 
+    refused: Final = _refused_params_detail(request.search_tool["litellm_params"])
+    if refused is not None:
+        raise HTTPException(status_code=400, detail=refused)
+
     try:
         result: Final = await SEARCH_TOOL_REGISTRY.add_search_tool_to_db(
             search_tool=request.search_tool, prisma_client=prisma_client
@@ -408,7 +427,7 @@ async def create_search_tool(request: CreateSearchToolRequest):
             result.get("search_tool_name"),
         )
 
-        return {**result, "litellm_params": dict(_shown_litellm_params(request.search_tool["litellm_params"]))}
+        return result
     except Exception as e:
         verbose_proxy_logger.exception("Error adding search tool to db: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
@@ -515,6 +534,10 @@ async def update_search_tool(search_tool_id: str, request: UpdateSearchToolReque
     if prisma_client is None:
         raise HTTPException(status_code=500, detail="Prisma client not initialized")
 
+    refused: Final = _refused_params_detail(request.search_tool["litellm_params"])
+    if refused is not None:
+        raise HTTPException(status_code=400, detail=refused)
+
     try:
         # Check if search tool exists
         existing_tool: Final = await SEARCH_TOOL_REGISTRY.get_search_tool_by_id_from_db(
@@ -544,7 +567,7 @@ async def update_search_tool(search_tool_id: str, request: UpdateSearchToolReque
             result.get("search_tool_name"),
         )
 
-        return {**result, "litellm_params": dict(_shown_litellm_params(request.search_tool["litellm_params"]))}
+        return {**result, "litellm_params": request.search_tool["litellm_params"]}
     except HTTPException as e:
         raise e
     except Exception as e:
@@ -731,8 +754,6 @@ async def test_search_tool_connection(request: TestSearchToolConnectionRequest):
         # Extract params from request
         litellm_params: Final = request.litellm_params
         search_provider: Final = litellm_params.get("search_provider")
-        api_key: Final = litellm_params.get("api_key")
-        api_base: Final = litellm_params.get("api_base")
 
         if not search_provider:
             raise HTTPException(status_code=400, detail="search_provider is required in litellm_params")
@@ -744,11 +765,9 @@ async def test_search_tool_connection(request: TestSearchToolConnectionRequest):
         response: Final = await asearch(
             query=test_query,
             search_provider=search_provider,
-            api_key=api_key,
-            api_base=api_base,
-            search_tool_name=litellm_params.get("search_tool_name"),
             max_results=1,  # Minimize results to reduce cost
             timeout=10.0,  # 10 second timeout for test
+            **{key: value for key, value in litellm_params.items() if key not in _SET_BY_THE_CONNECTION_TEST},
         )
 
         verbose_proxy_logger.debug("Successfully tested connection to %s search provider", search_provider)

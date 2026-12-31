@@ -2284,7 +2284,8 @@
         "deleted": "Deleted search tool successfully",
         "deleteFailed": "Failed to delete search tool",
         "updated": "Search tool updated successfully",
-        "updateFailed": "Failed to update search tool"
+        "updateFailed": "Failed to update search tool",
+        "updateFailedWithError": "Failed to update search tool: {{error}}"
       },
       "deleteModal": {
         "title": "Delete Search Tool",

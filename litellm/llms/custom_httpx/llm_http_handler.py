@@ -1136,6 +1136,16 @@ def _build_async_client_params(litellm_params: object) -> Mapping[str, object]:
     return _async_client_params_dict(mapping.get("ssl_verify", None), mapping.get("keepalive_timeout"))
 
 
+def _logged_search_request_body(
+    data: Mapping[str, object] | Sequence[Mapping[str, object]],
+) -> Mapping[str, object] | Sequence[Mapping[str, object]]:
+    from litellm.litellm_core_utils.litellm_logging import redact_secret_named_values
+
+    if isinstance(data, Mapping):
+        return dict(redact_secret_named_values(data))
+    return [dict(redact_secret_named_values(item)) for item in data]
+
+
 class BaseLLMHTTPHandler:
     async def _make_common_async_call(
         self,
@@ -2827,7 +2837,7 @@ class BaseLLMHTTPHandler:
             input=query if isinstance(query, str) else str(query),
             api_key=api_key,
             additional_args={
-                "complete_input_dict": data,
+                "complete_input_dict": _logged_search_request_body(data),
                 "api_base": complete_url,
                 "headers": headers,
             },
@@ -2930,7 +2940,7 @@ class BaseLLMHTTPHandler:
             input=query if isinstance(query, str) else str(query),
             api_key=api_key,
             additional_args={
-                "complete_input_dict": data,
+                "complete_input_dict": _logged_search_request_body(data),
                 "api_base": complete_url,
                 "headers": headers,
             },

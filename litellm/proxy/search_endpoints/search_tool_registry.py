@@ -96,7 +96,7 @@ def _encrypted_search_tool_value(value: object) -> object:
 
 
 def _encrypted_nested(value: object, inside_secret: bool, depth: int = 0) -> object:
-    from litellm.litellm_core_utils.litellm_logging import has_sensitive_keyword
+    from litellm.litellm_core_utils.litellm_logging import holds_a_secret
 
     nested: Final = as_str_mapping(value)
     items: Final = as_object_list(value)
@@ -104,7 +104,7 @@ def _encrypted_nested(value: object, inside_secret: bool, depth: int = 0) -> obj
         return _encrypted_search_tool_value(value) if inside_secret else value
     if nested is not None:
         return {
-            key: _encrypted_nested(inner, inside_secret or has_sensitive_keyword(key), depth + 1)
+            key: _encrypted_nested(inner, inside_secret or holds_a_secret(key, inner), depth + 1)
             for key, inner in nested.items()
         }
     return [_encrypted_nested(item, inside_secret, depth + 1) for item in items or ()]
@@ -112,10 +112,10 @@ def _encrypted_nested(value: object, inside_secret: bool, depth: int = 0) -> obj
 
 def encrypt_search_tool_litellm_params(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
     """Encrypt top-level strings, and nested ones only under a secret-named key, so older proxies read the rest."""
-    from litellm.litellm_core_utils.litellm_logging import has_sensitive_keyword
+    from litellm.litellm_core_utils.litellm_logging import holds_a_secret
 
     return {
-        key: _encrypted_nested(value, isinstance(value, str) or has_sensitive_keyword(key))
+        key: _encrypted_nested(value, isinstance(value, str) or holds_a_secret(key, value))
         for key, value in litellm_params.items()
     }
 
