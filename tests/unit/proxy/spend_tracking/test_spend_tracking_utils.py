@@ -1651,33 +1651,70 @@ def test_stored_request_body_nested_as_deep_as_the_proxy_accepts_is_what_safe_du
     assert stored == safe_dumps(request_body)
 
 
-_STORED_BODY_UNDER_A_RAISED_MAX_RECURSE_DEPTH: Final = """
+_SPEND_LOG_ROWS_UNDER_A_RAISED_MAX_RECURSE_DEPTH: Final = """
+import json
 import sys
+from datetime import datetime, timezone
 from functools import reduce
 
 from litellm.constants import MAX_SPEND_LOG_JSON_DEPTH
-from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy.common_utils.http_parsing_utils import MAX_JSON_NESTING
-from litellm.proxy.spend_tracking.legacy_spend_log_rows import _get_proxy_server_request_for_spend_logs_payload
+from litellm.proxy.spend_tracking.legacy_spend_log_rows import _get_response_for_spend_logs_payload
+from litellm.proxy.spend_tracking.rust_spend_log_rows import spendlogs_payload_rust
+from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 
-request_body = {"metadata": reduce(lambda inner, _: {"a": inner}, range(MAX_JSON_NESTING - 2), {"leaf": 1})}
-stored = _get_proxy_server_request_for_spend_logs_payload(
-    metadata={}, litellm_params={"proxy_server_request": {"body": request_body}}
-)
-sys.exit(0 if stored == safe_dumps(request_body, MAX_SPEND_LOG_JSON_DEPTH) else 1)
+
+def nested():
+    return reduce(lambda inner, _: {"a": inner}, range(MAX_JSON_NESTING - 2), {"leaf": 1})
+
+
+def container_levels(text):
+    try:
+        layer = [json.loads(text)]
+    except ValueError:
+        return 0
+    levels = 0
+    while any(isinstance(value, (dict, list)) for value in layer):
+        layer = [
+            child
+            for value in layer
+            if isinstance(value, (dict, list))
+            for child in (value.values() if isinstance(value, dict) else value)
+        ]
+        levels += 1
+    return levels
+
+
+kwargs = {
+    "model": "gpt-4",
+    "call_type": "acompletion",
+    "litellm_params": {
+        "metadata": {"spend_logs_metadata": nested(), "tags": [nested()]},
+        "proxy_server_request": {"body": {"model": "gpt-4", "metadata": nested()}},
+    },
+}
+now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+columns = [
+    *get_logging_payload(kwargs=kwargs, response_obj={"id": "r", "deep": nested()}, start_time=now, end_time=now).values(),
+    *spendlogs_payload_rust(kwargs, {"id": "r", "deep": nested()}, now, now, None).values(),
+    _get_response_for_spend_logs_payload({"response": {"id": "r", "deep": nested()}}),
+]
+deepest = max(container_levels(column) for column in columns if isinstance(column, str))
+print(f"deepest stored JSON column: {deepest} levels")
+sys.exit(0 if deepest == MAX_SPEND_LOG_JSON_DEPTH + 1 else 1)
 """
 
 
-def test_a_raised_max_recurse_depth_still_stores_the_body_cut_at_the_spend_log_depth():
+def test_spend_log_rows_stay_within_the_spend_log_depth_when_max_recurse_depth_is_raised():
     environment: Final = {
         **os.environ,
         "DEFAULT_MAX_RECURSE_DEPTH": str(10 * MAX_SPEND_LOG_JSON_DEPTH),
         "STORE_PROMPTS_IN_SPEND_LOGS": "true",
     }
 
-    finished: Final = run_child_interpreter(_STORED_BODY_UNDER_A_RAISED_MAX_RECURSE_DEPTH, env=environment, timeout=300)
+    finished: Final = run_child_interpreter(_SPEND_LOG_ROWS_UNDER_A_RAISED_MAX_RECURSE_DEPTH, env=environment, timeout=300)
 
-    assert finished.returncode == 0, finished.stderr[-3000:]
+    assert finished.returncode == 0, finished.stdout[-500:] + finished.stderr[-3000:]
 
 
 @pytest.mark.parametrize("with_lists", [False, True], ids=["dicts", "dicts_and_lists"])
