@@ -349,20 +349,6 @@ def _answers_the_caller(choice: "Choices") -> bool:
     return bool(message.content or message.tool_calls) or carries_tool_search_items(message.provider_specific_fields)
 
 
-def _leaves_the_caller_unanswered(
-    choices: Sequence["Choices"],
-    incomplete: bool,
-    status: object,
-    output_items: Sequence[object],
-    litellm_params: Mapping[str, object],
-) -> bool:
-    return (
-        not incomplete
-        and not any(map(_answers_the_caller, choices))
-        and not _is_a_bedrock_turn_of_reasoning_alone(status, output_items, litellm_params)
-    )
-
-
 def _is_a_bedrock_turn_of_reasoning_alone(
     status: object, output_items: Sequence[object], litellm_params: Mapping[str, object]
 ) -> bool:
@@ -2444,10 +2430,8 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         response_is_incomplete: Final = raw_response.status == "incomplete" or incomplete_reason is not None
 
         refusal: Final = recorded_agentic_loop_refusal(raw_response)
-        if refusal is not None and _leaves_the_caller_unanswered(
-            choices, response_is_incomplete, raw_response.status, tagged_output_items, litellm_params
-        ):
-            raise AgenticLoopRefusedError(
+        if refusal is not None and not response_is_incomplete and not any(map(_answers_the_caller, choices)):
+            raise AgenticLoopRefusedError.from_refusal(
                 rail=refusal.rail,
                 reason=refusal.reason,
                 refused_tools=refusal.refused_tools,

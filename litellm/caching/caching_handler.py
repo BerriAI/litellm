@@ -45,6 +45,7 @@ from litellm.constants import (
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     RESPONSE_CACHE_EXCLUDED_PROVIDERS,
 )
+from litellm.litellm_core_utils.agentic_loop_refusal import recorded_agentic_loop_refusal
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, recorded_model_prefix
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
     update_response_metadata,
@@ -277,7 +278,7 @@ def is_response_without_output(result: object) -> bool:
     if isinstance(result, (ModelResponse, TextCompletionResponse)):
         return not _choices_carry_output(result.choices)
     if isinstance(result, ResponsesAPIResponse):
-        return not getattr(result, "output", None)
+        return not getattr(result, "output", None) or recorded_agentic_loop_refusal(result) is not None
     cached: Final = as_str_mapping(result)
     if cached is None:
         return False

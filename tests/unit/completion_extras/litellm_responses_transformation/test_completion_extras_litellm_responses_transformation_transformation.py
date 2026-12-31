@@ -10193,12 +10193,8 @@ async def test_a_router_falls_back_on_a_refused_agentic_rerun(monkeypatch: pytes
     assert answered.choices[0].message.content == "rec-0317 has code VC-1"
 
 
-@pytest.mark.parametrize(
-    "served_by, refused", [("bedrock", False), ("openai", True)], ids=["bedrock_keeps_converse_empty_answer", "openai"]
-)
-def test_a_refused_turn_of_reasoning_alone_raises_except_where_the_bridge_answers_it_empty(
-    served_by: str, refused: bool
-) -> None:
+@pytest.mark.parametrize("served_by", ["bedrock", "openai"])
+def test_a_refused_turn_of_reasoning_alone_raises_on_every_provider_the_bridge_serves(served_by: str) -> None:
     from types import SimpleNamespace
 
     from litellm.litellm_core_utils.agentic_loop_refusal import with_agentic_loop_refusal
@@ -10225,12 +10221,8 @@ def test_a_refused_turn_of_reasoning_alone_raises_except_where_the_bridge_answer
             encoding=None,
         )
 
-    if refused:
-        with pytest.raises(litellm.AgenticLoopRefusedError):
-            transformed()
-        return
-    answered: Final = transformed()
-    assert (answered.choices[0].message.content, answered.choices[0].finish_reason) == ("", "stop")
+    with pytest.raises(litellm.AgenticLoopRefusedError):
+        transformed()
 
 
 @pytest.mark.parametrize(
@@ -10277,3 +10269,24 @@ def test_each_refusing_rail_names_its_own_reason_on_the_typed_error(rail: str, r
     assert reason in str(refused.value)
     assert refused.value.rail == type(error).__name__
     assert "gpt-6.3-astra" not in str(refused.value)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_agentic_turn_is_never_served_from_the_response_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.caching.caching import Cache
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_ServerSideLookupLoop()])
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post("https://api.openai.com/v1/responses").mock(
+            side_effect=[
+                httpx.Response(200, json=_lookup_round(f"call_{index}", 100, 20)) for index in range(1, 5)
+            ]
+        )
+        for _ in range(2):
+            with pytest.raises(litellm.AgenticLoopRefusedError):
+                await litellm.acompletion(model="openai/responses/gpt-6.3-astra", caching=True, **_LOOKUP_REQUEST)
+            await asyncio.sleep(0.2)
+
+    assert upstream.call_count == 4
