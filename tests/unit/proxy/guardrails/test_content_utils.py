@@ -1,6 +1,7 @@
 """Tests for the shared guardrail content extraction helpers."""
 
 import json
+from collections.abc import Callable
 from functools import reduce
 from typing import Final
 
@@ -287,7 +288,13 @@ def _scored_answer_part(*tokens: str) -> dict[str, object]:
         "type": "output_text",
         "text": "".join(tokens),
         "annotations": [
-            {"type": "url_citation", "url": "https://example.com/fruit", "title": "Fruit", "start_index": 0, "end_index": 3}
+            {
+                "type": "url_citation",
+                "url": "https://example.com/fruit",
+                "title": "Fruit",
+                "start_index": 0,
+                "end_index": 3,
+            }
         ],
         "logprobs": [
             {
@@ -313,12 +320,19 @@ def _bare_parts(*parts: dict[str, object]) -> list[dict[str, object]]:
     return list(parts)
 
 
+def _same_items(input_items: list[dict[str, object]]) -> list[dict[str, object]]:
+    return input_items
+
+
 @pytest.mark.parametrize(
     ("wrap", "unwrap"),
-    [(_in_assistant_message, _assistant_message_parts), (_bare_parts, lambda input_items: input_items)],
+    [(_in_assistant_message, _assistant_message_parts), (_bare_parts, _same_items)],
     ids=["assistant-message", "bare-part"],
 )
-def test_walk_user_text_drops_the_logprobs_of_a_masked_answer_part_and_keeps_those_of_a_clean_one(wrap, unwrap):
+def test_walk_user_text_drops_the_logprobs_of_a_masked_answer_part_and_keeps_those_of_a_clean_one(
+    wrap: Callable[..., list[dict[str, object]]],
+    unwrap: Callable[[list[dict[str, object]]], list[dict[str, object]]],
+) -> None:
     masked_tokens: Final = ("the fruit", " is a ", "persimmon")
     clean_tokens: Final = ("a ", "fig")
     data: Final = {"input": wrap(_scored_answer_part(*masked_tokens), _scored_answer_part(*clean_tokens))}
@@ -333,10 +347,13 @@ def test_walk_user_text_drops_the_logprobs_of_a_masked_answer_part_and_keeps_tho
 
 @pytest.mark.parametrize(
     ("wrap", "unwrap"),
-    [(_in_assistant_message, _assistant_message_parts), (_bare_parts, lambda input_items: input_items)],
+    [(_in_assistant_message, _assistant_message_parts), (_bare_parts, _same_items)],
     ids=["assistant-message", "bare-part"],
 )
-def test_walk_user_text_keeps_the_logprobs_of_an_answer_part_it_only_appends_to(wrap, unwrap):
+def test_walk_user_text_keeps_the_logprobs_of_an_answer_part_it_only_appends_to(
+    wrap: Callable[..., list[dict[str, object]]],
+    unwrap: Callable[[list[dict[str, object]]], list[dict[str, object]]],
+) -> None:
     tokens: Final = ("the fruit", " is a ", "persimmon")
     data: Final = {"input": wrap(_scored_answer_part(*tokens))}
 

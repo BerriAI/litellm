@@ -207,6 +207,7 @@ _ReasoningPosition: TypeAlias = _ReasoningSummaryPosition | _ReasoningContentPos
 _OutputItemPosition: TypeAlias = _AnswerPosition | _ReasoningPosition
 _ReasoningTextPosition: TypeAlias = _ReasoningPosition | _ProviderThinkingBlockPosition
 _OutputPosition: TypeAlias = _OutputItemPosition | _ProviderThinkingBlockPosition
+_ClearedLogprobs: TypeAlias = Literal["empty list", "null"]
 _REASONING_POSITION_TYPES: Final = (_ReasoningSummaryPosition, _ReasoningContentPosition, _ThinkingBlockPosition)
 
 
@@ -2056,7 +2057,7 @@ class OpenAIResponsesHandler(BaseTranslation):
 
             elif content_parts is not None:
                 # Replace specific text item in list content
-                self._write_content_part_text(content_parts[content_idx_optional], guardrail_response)
+                self._write_content_part_text(content_parts[content_idx_optional], guardrail_response, "empty list")
 
     async def process_output_response(
         self,
@@ -2619,22 +2620,22 @@ class OpenAIResponsesHandler(BaseTranslation):
             setattr(event, field, value)
 
     @staticmethod
-    def _drop_logprobs(holder: object) -> None:
+    def _drop_logprobs(holder: object, cleared: _ClearedLogprobs) -> None:
         if stream_item_items(holder, "logprobs"):
-            OpenAIResponsesHandler._write_event_field(holder, "logprobs", [])
+            OpenAIResponsesHandler._write_event_field(holder, "logprobs", [] if cleared == "empty list" else None)
 
     @staticmethod
-    def _write_text(holder: object, field: str, text: str) -> None:
+    def _write_text(holder: object, field: str, text: str, cleared_logprobs: _ClearedLogprobs) -> None:
         hides_original: Final = not keeps_original_output(stream_item_field(holder, field), text)
         OpenAIResponsesHandler._write_event_field(holder, field, text)
         if hides_original:
-            OpenAIResponsesHandler._drop_logprobs(holder)
+            OpenAIResponsesHandler._drop_logprobs(holder, cleared_logprobs)
 
     @staticmethod
-    def _write_content_part_text(part: object, text: str) -> None:
+    def _write_content_part_text(part: object, text: str, cleared_logprobs: _ClearedLogprobs) -> None:
         field: Final = _content_part_text_field(part)
         if _has_writable_field(part, field):
-            OpenAIResponsesHandler._write_text(part, field, text)
+            OpenAIResponsesHandler._write_text(part, field, text, cleared_logprobs)
 
     @staticmethod
     def _write_compaction_summary(item: object, summary: str) -> None:
@@ -2647,7 +2648,7 @@ class OpenAIResponsesHandler(BaseTranslation):
     @staticmethod
     def _write_part_text(parts: Sequence[object], index: int, text: str) -> None:
         if 0 <= index < len(parts):
-            OpenAIResponsesHandler._write_content_part_text(parts[index], text)
+            OpenAIResponsesHandler._write_content_part_text(parts[index], text, "null")
 
     @staticmethod
     def _write_reasoning_rewrite(item: object, position: _ReasoningPosition, text: str) -> None:
@@ -2742,13 +2743,13 @@ class OpenAIResponsesHandler(BaseTranslation):
             if event_type in _TEXT_DELTA_EVENT_TYPES and position in delta_replacements:
                 self._write_event_field(event, "delta", next(delta_replacements[position]))
                 if position in hidden_positions:
-                    self._drop_logprobs(event)
+                    self._drop_logprobs(event, "empty list")
             elif event_type == "response.output_text.done" and position in rewrites_by_position:
-                self._write_text(event, "text", rewrites_by_position[position])
+                self._write_text(event, "text", rewrites_by_position[position], "empty list")
             elif event_type == "response.refusal.done" and position in rewrites_by_position:
                 self._write_event_field(event, "refusal", rewrites_by_position[position])
             elif event_type == "response.content_part.done" and position in rewrites_by_position:
-                self._write_content_part_text(event.get("part"), rewrites_by_position[position])
+                self._write_content_part_text(event.get("part"), rewrites_by_position[position], "null")
 
     @staticmethod
     def _sync_provider_fields_to_stream_events(stream_events: Sequence[object], response: object) -> None:

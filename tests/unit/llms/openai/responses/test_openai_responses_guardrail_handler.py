@@ -8749,8 +8749,8 @@ def _scored_part(tokens: tuple[str, ...]) -> dict[str, object]:
     }
 
 
-def _masked_part() -> dict[str, object]:
-    return {**_scored_part(_MASKED_TOKENS), "text": _MASKED_ANSWER, "logprobs": []}
+def _masked_part(cleared_logprobs: list[object] | None) -> dict[str, object]:
+    return {**_scored_part(_MASKED_TOKENS), "text": _MASKED_ANSWER, "logprobs": cleared_logprobs}
 
 
 def _scored_message(output_index: int, tokens: tuple[str, ...]) -> dict[str, object]:
@@ -8777,7 +8777,11 @@ def _scored_answer_events(output_index: int, tokens: tuple[str, ...]) -> list[di
             "logprobs": [_scored_logprob(token) for token in tokens],
         },
         {"type": "response.content_part.done", **position, "part": {**_scored_part(tokens), "logprobs": []}},
-        {"type": "response.output_item.done", "output_index": output_index, "item": _scored_message(output_index, tokens)},
+        {
+            "type": "response.output_item.done",
+            "output_index": output_index,
+            "item": _scored_message(output_index, tokens),
+        },
     ]
 
 
@@ -8800,9 +8804,7 @@ def _scored_stream() -> list[dict[str, object]]:
 
 
 def _parsed_events(chunks: list[dict[str, object]]) -> list[BaseLiteLLMOpenAIResponseObject]:
-    return [
-        OpenAIResponsesAPIConfig.get_event_model_class(event_type=str(chunk["type"]))(**chunk) for chunk in chunks
-    ]
+    return [OpenAIResponsesAPIConfig.get_event_model_class(event_type=str(chunk["type"]))(**chunk) for chunk in chunks]
 
 
 def _mask_persimmon() -> ContentFilterGuardrail:
@@ -8816,7 +8818,7 @@ class FooterAppendingGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
+        request_data: dict[str, object],
         input_type: Literal["request", "response"],
         logging_obj: LiteLLMLoggingObj | None = None,
     ) -> GenericGuardrailAPIInputs:
@@ -8852,7 +8854,7 @@ class TestLogprobsOfMaskedAnswerText:
 
         result: Final = await OpenAIResponsesHandler().process_input_messages(data, _mask_persimmon())
 
-        assert result["input"][1]["content"] == [_masked_part(), _scored_part(_CLEAN_TOKENS)]
+        assert result["input"][1]["content"] == [_masked_part([]), _scored_part(_CLEAN_TOKENS)]
 
     @pytest.mark.asyncio
     async def test_a_replayed_answer_part_a_guardrail_only_appends_to_keeps_its_logprobs(self) -> None:
@@ -8874,7 +8876,7 @@ class TestLogprobsOfMaskedAnswerText:
         await OpenAIResponsesHandler().process_output_response(response, _mask_persimmon())
 
         assert [item["content"] for item in response.model_dump(mode="json")["output"]] == [
-            [_masked_part()],
+            [_masked_part(None)],
             [_scored_part(_CLEAN_TOKENS)],
         ]
 
@@ -8886,9 +8888,7 @@ class TestLogprobsOfMaskedAnswerText:
             response, FooterAppendingGuardrail(guardrail_name="footer")
         )
 
-        assert response.model_dump(mode="json")["output"][0]["content"] == [
-            _with_footer(_scored_part(_MASKED_TOKENS))
-        ]
+        assert response.model_dump(mode="json")["output"][0]["content"] == [_with_footer(_scored_part(_MASKED_TOKENS))]
 
     @pytest.mark.asyncio
     async def test_a_masked_streamed_answer_drops_logprobs_from_every_event_and_a_clean_one_keeps_them(self) -> None:
@@ -8902,18 +8902,17 @@ class TestLogprobsOfMaskedAnswerText:
 
         sent: Final = [json.loads(event.model_dump_json()) for event in events]
         expected: Final = [json.loads(event.model_dump_json()) for event in _parsed_events(_scored_stream())]
-        masked_part: Final = _masked_part()
         assert [(event.get("delta", event.get("text")), event["logprobs"]) for event in sent[:4]] == [
             (_MASKED_ANSWER, []),
             ("", []),
             ("", []),
             (_MASKED_ANSWER, []),
         ]
-        assert sent[4]["part"] == masked_part
-        assert sent[5]["item"]["content"] == [masked_part]
+        assert sent[4]["part"] == _masked_part([])
+        assert sent[5]["item"]["content"] == [_masked_part(None)]
         assert sent[6:11] == expected[6:11]
         assert [item["content"] for item in sent[11]["response"]["output"]] == [
-            [masked_part],
+            [_masked_part(None)],
             [_scored_part(_CLEAN_TOKENS)],
         ]
 
