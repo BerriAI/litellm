@@ -544,6 +544,22 @@ def test_a_control_plane_endpoint_answer_is_not_shared_with_callers_of_the_regio
     assert worker.control_plane.call_count == 2
 
 
+def test_a_control_plane_endpoint_answer_prices_only_deployments_that_set_that_endpoint() -> None:
+    worker: Final = _worker(_control_plane_with_a_gateway_naming(SONNET_4_6))
+    gateway: Final = f"https://{VPC_ENDPOINT_HOST}"
+    model: Final = f"bedrock/converse/{HAIKU_PROFILE_ARN}"
+
+    worker.resolve({**STATIC_KEYS, "aws_bedrock_control_plane_endpoint": gateway})
+    after_the_gateway: Final = tuple(
+        found_profile_pricing_models(model, endpoint, worker.found_models)
+        for endpoint in (f"{gateway}/", None, "https://another-gateway.example")
+    )
+    worker.resolve(STATIC_KEYS)
+
+    assert after_the_gateway == ((f"us.{SONNET_4_6}", SONNET_4_6), (), ())
+    assert found_profile_pricing_models(model, gateway, worker.found_models) == (f"us.{HAIKU_5_5}", HAIKU_5_5)
+
+
 def _control_plane_listing(*regions: str) -> Callable[[httpx.Request], httpx.Response]:
     def answer(request: httpx.Request) -> httpx.Response:
         listed: Final = [{"modelArn": f"arn:aws:bedrock:{region}::foundation-model/{HAIKU_5_5}"} for region in regions]
@@ -579,7 +595,7 @@ def test_found_profile_is_priced_as_the_profile_its_listed_regions_show_it_was_c
 
     worker.resolve(profile_arn=profile_arn)
 
-    assert found_profile_pricing_models(f"bedrock/converse/{profile_arn}", worker.found_models) == (
+    assert found_profile_pricing_models(f"bedrock/converse/{profile_arn}", None, worker.found_models) == (
         (HAIKU_5_5,) if copied_from is None else (f"{copied_from}.{HAIKU_5_5}", HAIKU_5_5)
     )
 

@@ -209,6 +209,7 @@ def billed_base_model(
     custom_llm_provider: str | None,
     custom_pricing: bool | None,
     invoked_model_id: str | None,
+    control_plane_endpoint: str | None,
 ) -> str | None:
     if custom_pricing is True or model is None or base_model_for_pricing(base_model) is not None:
         return base_model
@@ -224,7 +225,9 @@ def billed_base_model(
     if any(_bedrock_cost_registration(name) is not None or not unpriced_bedrock_arn(name) for name in spellings):
         return base_model
     priced: Final = (
-        candidate for candidate in found_profile_pricing_models(profile) if _resolves_to_rates(candidate, "bedrock")
+        candidate
+        for candidate in found_profile_pricing_models(profile, control_plane_endpoint)
+        if _resolves_to_rates(candidate, "bedrock")
     )
     return next(priced, base_model)
 

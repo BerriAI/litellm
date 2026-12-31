@@ -785,6 +785,31 @@ def test_profile_with_no_base_model_is_billed_as_the_model_its_lookup_found(
     assert (retried, later_without_thinking) == pytest.approx((named, named))
 
 
+@pytest.mark.parametrize(
+    "runtime",
+    [
+        pytest.param({}, id="regional_runtime"),
+        pytest.param({"aws_bedrock_runtime_endpoint": f"https://{RUNTIME_HOST}"}, id="runtime_endpoint"),
+    ],
+)
+def test_profile_looked_up_through_its_own_control_plane_endpoint_is_billed_only_where_that_endpoint_is_set(
+    router: respx.MockRouter, runtime: Mapping[str, object]
+) -> None:
+    _bedrock(router)
+    router.get(host=CONTROL_PLANE_ENDPOINT_HOST).mock(side_effect=_control_plane_at(CONTROL_PLANE_ENDPOINT_HOST))
+    deployment: Final = {"aws_bedrock_control_plane_endpoint": f"https://{CONTROL_PLANE_ENDPOINT_HOST}/", **runtime}
+    profile: Final = f"bedrock/converse/{HAIKU_PROFILE_ARN}"
+
+    retried: Final = _cost(profile, {**BUDGET_THINKING, **deployment})
+    later_without_thinking: Final = _cost(profile, deployment)
+    without_that_endpoint: Final = _cost(profile, runtime)
+    named: Final = _cost(f"bedrock/converse/{HAIKU_5_5}", BUDGET_THINKING)
+
+    assert named > 0
+    assert (retried, later_without_thinking) == pytest.approx((named, named))
+    assert not without_that_endpoint
+
+
 def _control_plane_listing(*regions: str) -> Callable[[httpx.Request], httpx.Response]:
     def answer(request: httpx.Request) -> httpx.Response:
         model_id: Final = next(

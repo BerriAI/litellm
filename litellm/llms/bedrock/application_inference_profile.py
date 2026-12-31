@@ -173,6 +173,9 @@ class ApplicationInferenceProfileLookup(BaseAWSLLM):
         self._bearer_token: Final = bearer_token
         self._base_url: Final = base_url
         self.asks_aws_control_plane: Final = base_url == bedrock_control_plane_base_url(None, aws_region_name)
+        self.found_model_key: Final = (
+            profile_arn if self.asks_aws_control_plane else _own_control_plane_found_model_key(profile_arn, base_url)
+        )
         self._client: Final = client
         self.cache_key: Final = (
             f"{profile_arn}#{_credential_fingerprint(aws_params, self._bearer_token, self._base_url)}"
@@ -304,14 +307,31 @@ def found_claude_profile_model(model: str, found_models: ProfileLookupCache = FO
 
 
 def found_profile_pricing_models(
-    model: str, found_models: ProfileLookupCache = FOUND_PROFILE_MODELS
+    model: str, control_plane_endpoint: str | None, found_models: ProfileLookupCache = FOUND_PROFILE_MODELS
 ) -> tuple[str, ...]:
     arn_match: Final = _application_profile_arn(model)
-    found: Final = None if arn_match is None else _found_model(found_models, arn_match.group(0))
+    found: Final = (
+        None if arn_match is None else _found_pricing_model(found_models, arn_match.group(0), control_plane_endpoint)
+    )
     if arn_match is None or found is None:
         return ()
     geography: Final = _copied_geography(found.regions, arn_match.group("region"))
     return (found.model_id,) if geography is None else (f"{geography}.{found.model_id}", found.model_id)
+
+
+def _found_pricing_model(
+    found_models: ProfileLookupCache, profile_arn: str, control_plane_endpoint: str | None
+) -> FoundationModelFound | None:
+    own_endpoint: Final = configured_bedrock_control_plane_endpoint(control_plane_endpoint)
+    return _found_model(found_models, profile_arn) or (
+        None
+        if own_endpoint is None
+        else _found_model(found_models, _own_control_plane_found_model_key(profile_arn, own_endpoint))
+    )
+
+
+def _own_control_plane_found_model_key(profile_arn: str, control_plane_base_url: str) -> str:
+    return f"{profile_arn}@{control_plane_base_url}"
 
 
 def _copied_geography(regions: frozenset[str], profile_region: str) -> str | None:
@@ -631,8 +651,7 @@ def _store(
 ) -> _CachedLookup:
     match looked_up:
         case FoundationModelFound():
-            if lookup.asks_aws_control_plane:
-                found_models.set_cache(lookup.profile_arn, looked_up, ttl=math.inf)
+            found_models.set_cache(lookup.found_model_key, looked_up, ttl=math.inf)
             lookups.set_cache(lookup.cache_key, looked_up, ttl=math.inf)
             return looked_up
         case ProfileLookupFailed(reason=reason):

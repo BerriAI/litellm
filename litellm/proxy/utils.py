@@ -1793,13 +1793,22 @@ def _with_deployment_model_id(details: Mapping[str, object], model_id: str | Non
 
 
 def _deployment_model_id(deployment_id: str | None) -> str | None:
+    return get_hidden_str_for_cost_calc(_deployment_litellm_params(deployment_id), "model_id")
+
+
+def _deployment_litellm_params(deployment_id: str | None) -> Mapping[str, object] | None:
     from litellm.proxy.proxy_server import llm_router
 
     deployment: Final = (
         llm_router.registry().deployment_dict(deployment_id) if llm_router is not None and deployment_id else None
     )
-    model_id: Final = _as_str_mapping(_as_str_mapping(deployment).get("litellm_params")).get("model_id")
-    return model_id if isinstance(model_id, str) and model_id else None
+    return None if deployment is None else _as_str_mapping(_as_str_mapping(deployment).get("litellm_params"))
+
+
+def _control_plane_endpoint(model_call_details: Mapping[str, object], deployment_id: str | None) -> str | None:
+    deployment_params: Final = _deployment_litellm_params(deployment_id)
+    params: Final = model_call_details.get("litellm_params") if deployment_params is None else deployment_params
+    return get_hidden_str_for_cost_calc(params, "aws_bedrock_control_plane_endpoint")
 
 
 def _with_model_id(optional_params: object, model_id: str | None) -> Mapping[str, object]:
@@ -1966,6 +1975,7 @@ def _estimated_input_cost(
             None,
             get_hidden_str_for_cost_calc(model_call_details.get("optional_params"), "model_id")
             or get_hidden_str_for_cost_calc(model_call_details, "model_id"),
+            _control_plane_endpoint(model_call_details, deployment_id),
         )
     )
     query_rate: Final = (

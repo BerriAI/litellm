@@ -5890,6 +5890,66 @@ def test_a_failed_bedrock_profile_call_that_runs_another_model_is_not_estimated_
     assert lifted["response_cost"] != pytest.approx(copied_profile_cost)
 
 
+def test_a_failed_bedrock_profile_call_looked_up_through_its_own_control_plane_endpoint_is_estimated_at_that_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.llms.bedrock.application_inference_profile import claude_model_behind_profile
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    profile: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/failure-endpoint-test"
+    endpoint: Final = "https://bedrock-fips.us-east-1.amazonaws.com"
+    listed: Final = [
+        {"modelArn": f"arn:aws:bedrock:{region}::foundation-model/anthropic.claude-haiku-5-5"}
+        for region in ("us-east-1", "us-east-2", "us-west-2")
+    ]
+    control_plane: Final = httpx.MockTransport(lambda request: httpx.Response(200, json={"models": listed}))
+    looked_up: Final = claude_model_behind_profile(
+        profile,
+        {
+            "aws_access_key_id": "TESTACCESSKEYID",
+            "aws_secret_access_key": "test-secret-access-key",
+            "aws_bedrock_control_plane_endpoint": endpoint,
+        },
+        client=HTTPHandler(client=httpx.Client(transport=control_plane)),
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "opus-profile",
+                "litellm_params": {
+                    "model": f"bedrock/converse/{profile}",
+                    "aws_region_name": "us-east-1",
+                    "aws_bedrock_control_plane_endpoint": endpoint,
+                },
+                "model_info": {"id": "dep-bedrock-profile-own-endpoint"},
+            }
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    logging_obj = _dispatched_failure_logging_obj(
+        f"converse/{profile}",
+        get_litellm_params(
+            metadata={"model_group": "opus-profile", "model_info": {"id": "dep-bedrock-profile-own-endpoint"}}
+        ),
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "bedrock"
+
+    lifted = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+
+    copied_profile_cost, _ = litellm.cost_per_token(
+        model="us.anthropic.claude-haiku-5-5",
+        custom_llm_provider="bedrock",
+        prompt_tokens=lifted["combined_usage_object"].prompt_tokens,
+    )
+    assert looked_up == "anthropic.claude-haiku-5-5"
+    assert copied_profile_cost > 0
+    assert lifted["response_cost"] == pytest.approx(copied_profile_cost)
+
+
 def test_an_unmapped_base_model_falls_back_to_the_deployment_model_like_the_success_path():
     """``completion_cost`` tries ``base_model`` first and then the deployment model, so a
     ``model_info.base_model`` the cost map does not know still prices a success row at the
