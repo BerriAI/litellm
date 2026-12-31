@@ -89,3 +89,23 @@ ElevenLabsServerMessageUnion: TypeAlias = (
     | ElevenLabsErrorMessage
 )
 ElevenLabsServerMessage: TypeAlias = Annotated[ElevenLabsServerMessageUnion, Field(discriminator="message_type")]
+
+
+class ElevenLabsDialogueOptions(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+    voice: str = Field(default="alloy", min_length=1)
+    output_format: str = Field(default="pcm_24000", min_length=1)
+    language_code: str | None = None
+    apply_text_normalization: Literal["auto", "on", "off"] | None = None
+    seed: int | None = Field(default=None, ge=1, le=4294967295)
+    enable_logging: StrictBool | None = None
+
+
+class ElevenLabsDialogueMessage(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+    voices: tuple[str, ...] | None = None
+    audio: str | None = None
+    is_final_audio_for_turn: StrictBool = False
+    is_final: StrictBool = False
+    error: str | None = None
+    code: int | None = None

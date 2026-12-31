@@ -4,12 +4,13 @@ import contextlib
 import datetime
 import hashlib
 import json
+import operator
 import re
 import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from datetime import timezone
 from functools import partial
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Final, Literal, Protocol, TypeAlias, cast
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -22,18 +23,22 @@ from pydantic import TypeAdapter
 
 import litellm
 import litellm.proxy.proxy_server as ps
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.integrations.prometheus import PrometheusLogger
 from litellm.proxy.auth.authorization import OwnedRows
 from litellm.proxy.auth.authorization_dependencies import get_log_team_lookup, load_permitted_log_team_ids
 from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.spend_tracking.spend_management_endpoints import global_spend_reset
 from litellm.proxy.utils import hash_token_if_needed
+from litellm.redis.stores.cache_invalidation import PythonCaches
 from tests.unit.proxy.db.fake_prisma_engine import (
     ReadTargetOf,
     statement_timeout_error,
     statement_timeout_reads,
 )
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
+from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
 
@@ -139,7 +144,7 @@ def _reconstruct_ui_where_from_sql(sql_query, params):
         gte = re.search(r'"startTime" >= \(\$(\d+)', cond)
         lte = re.search(r'"startTime" <= \(\$(\d+)', cond)
         alias = re.search(r"user_api_key_alias' LIKE \$(\d+)", cond)
-        code = re.search(r"error_code' = \$(\d+)", cond)
+        code = re.search(r"error_code'(?:, 128\))? = \$(\d+)", cond)
         msg = re.search(r"error_message' LIKE \$(\d+)", cond)
         credential = re.fullmatch(r"metadata->>'used_client_oauth_token' = \$(\d+)", cond)
         sess = re.fullmatch(r"session_id LIKE \$(\d+)", cond)
@@ -244,6 +249,7 @@ def make_ui_spend_logs_mock_prisma(
     query_observer=None,
     owner_api_keys_fn=None,
     organization_memberships: tuple[SimpleNamespace, ...] = (),
+    error_code_index_ready: bool = False,
 ):
     """
     Create a MockPrismaClient for /spend/logs/ui endpoint tests.
@@ -325,6 +331,8 @@ def make_ui_spend_logs_mock_prisma(
                     session_totals(session_id, api_key)
                     for session_id, api_key in {(row["session_id"], row["api_key"]) for row in scoped_rows(totals_sql)}
                 ]
+            if "FROM pg_index" in sql_query:
+                return [{"ready": error_code_index_ready}]
             if 'SELECT DISTINCT "user", team_id' in sql_query:
                 return _emulate_spend_log_owner_lookup(mock_spend_logs, sql_query, params)
             if 'FROM "LiteLLM_DailyUserSpend"' in sql_query or 'FROM "LiteLLM_DailyTeamSpend"' in sql_query:
@@ -828,6 +836,12 @@ MODEL_LIST = [
 @pytest.fixture
 def client():
     return TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def spend_reconciliation_flag_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Spend reconciliation and prompt cache alerts are behind this flag; the tests of them run with it on."""
+    monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION", "true")
 
 
 @pytest.fixture(autouse=True)
@@ -4968,7 +4982,7 @@ async def test_view_spend_logs_summarize_groups_by_day_in_sql(client, monkeypatc
         assert not hasattr(mock_prisma_client.db, "group_by")
         assert mock_prisma_client.db.captured_params == (
             "2024-01-01T00:00:00+00:00",
-            "2024-01-03T00:00:00+00:00",
+            "2024-01-03T23:59:59.999999+00:00",
             "hashed::sk-abc",
             "req-123",
             "u1",
@@ -5066,7 +5080,7 @@ async def test_view_spend_logs_summarize_unhashed_api_key_without_padding(client
         data = response.json()
         assert mock_prisma_client.db.captured_params == (
             "2024-01-01T00:00:00+00:00",
-            "2024-01-01T00:00:00+00:00",
+            "2024-01-01T23:59:59.999999+00:00",
             "plain-key",
         )
         assert data == [
@@ -5082,8 +5096,97 @@ async def test_view_spend_logs_summarize_unhashed_api_key_without_padding(client
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
 
+def _spend_log_start_is_inside(start_time: str, bounds: Mapping[str, str]) -> bool:
+    compare: Final = {"gte": operator.ge, "gt": operator.gt, "lte": operator.le, "lt": operator.lt}
+    started: Final = datetime.datetime.fromisoformat(start_time)
+    return all(compare[name](started, datetime.datetime.fromisoformat(bound)) for name, bound in bounds.items())
+
+
+def test_view_spend_logs_unsummarized_returns_rows_from_the_whole_end_date(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stored_start_times: Final = {
+        "before-start": "2024-01-01T23:59:59.999+00:00",
+        "start-of-range": "2024-01-02T00:00:00+00:00",
+        "end-date-morning": "2024-01-03T09:30:00+00:00",
+        "end-date-last-instant": "2024-01-03T23:59:59.999999+00:00",
+        "day-after-end": "2024-01-04T00:00:00+00:00",
+    }
+
+    class WindowedSpendLogs:
+        def __init__(self) -> None:
+            self.litellm_spendlogs: Final = self
+
+        async def find_many(self, *, where: Mapping[str, Mapping[str, str]], **_: object) -> list[dict[str, str]]:
+            return [
+                {"request_id": request_id}
+                for request_id, start_time in stored_start_times.items()
+                if _spend_log_start_is_inside(start_time, where["startTime"])
+            ]
+
+    class MockPrismaClient:
+        read_db = property(lambda self: ReadTargetOf(self.db))
+
+        def __init__(self) -> None:
+            self.db: Final = WindowedSpendLogs()
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MockPrismaClient())
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    try:
+        response: Final = client.get(
+            "/spend/logs",
+            params={"start_date": "2024-01-02", "end_date": "2024-01-03", "summarize": "false"},
+        )
+
+        assert response.status_code == 200, response.text
+        assert [row["request_id"] for row in response.json()] == [
+            "start-of-range",
+            "end-date-morning",
+            "end-date-last-instant",
+        ], response.text
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+
+def test_view_spend_logs_accepts_the_last_representable_end_date(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stored_start_times: Final = {"last-day-evening": "9999-12-31T18:00:00+00:00"}
+
+    class SpendLogsOnTheLastDay:
+        def __init__(self) -> None:
+            self.litellm_spendlogs: Final = self
+
+        async def find_many(self, *, where: Mapping[str, Mapping[str, str]], **_: object) -> list[dict[str, str]]:
+            return [
+                {"request_id": request_id}
+                for request_id, start_time in stored_start_times.items()
+                if _spend_log_start_is_inside(start_time, where["startTime"])
+            ]
+
+    class MockPrismaClient:
+        read_db = property(lambda self: ReadTargetOf(self.db))
+
+        def __init__(self) -> None:
+            self.db: Final = SpendLogsOnTheLastDay()
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MockPrismaClient())
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    try:
+        response: Final = client.get(
+            "/spend/logs",
+            params={"start_date": "9999-12-30", "end_date": "9999-12-31", "summarize": "false"},
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json() == [{"request_id": "last-day-evening"}], response.text
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+
 @pytest.mark.asyncio
-async def test_ui_view_spend_logs_with_error_code(client):
+@pytest.mark.parametrize("error_code_index_ready", [True, False], ids=["with_the_index", "without_the_index"])
+async def test_ui_view_spend_logs_with_error_code(client: TestClient, error_code_index_ready: bool):
     """Test filtering spend logs by error code"""
     mock_spend_logs = [
         {
@@ -5129,7 +5232,9 @@ async def test_ui_view_spend_logs_with_error_code(client):
         with patch.object(
             ps,
             "prisma_client",
-            make_ui_spend_logs_mock_prisma(mock_spend_logs, filter_by_error_code),
+            make_ui_spend_logs_mock_prisma(
+                mock_spend_logs, filter_by_error_code, error_code_index_ready=error_code_index_ready
+            ),
         ):
             start_date, end_date = _default_date_range()
 
@@ -5155,6 +5260,54 @@ async def test_ui_view_spend_logs_with_error_code(client):
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_code_index_ready", [True, False], ids=["with_the_index", "without_the_index"])
+async def test_ui_view_spend_logs_with_a_long_error_code_returns_only_that_exact_code(
+    client: TestClient, error_code_index_ready: bool
+) -> None:
+    prefix: Final = "E" * 128
+    codes: Final = MappingProxyType({f"log-{suffix}": prefix + suffix for suffix in ("first", "second")})
+    mock_spend_logs: Final = [
+        {
+            "id": log_id,
+            "request_id": f"req-{log_id}",
+            "api_key": "sk-test-key",
+            "spend": 0.05,
+            "startTime": datetime.datetime.now(timezone.utc).isoformat(),
+            "model": "gpt-4",
+            "metadata": json.dumps({"error_information": {"error_code": code}}),
+        }
+        for log_id, code in codes.items()
+    ]
+
+    def filter_by_exact_error_code(where: Mapping[str, Mapping[str, object]]) -> list[dict[str, str | float]]:
+        wanted: Final = str(where.get("metadata", {}).get("equals", "")).strip('"')
+        return [log for log in mock_spend_logs if codes[str(log["id"])] == wanted]
+
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin_user"
+    )
+    try:
+        with patch.object(
+            ps,
+            "prisma_client",
+            make_ui_spend_logs_mock_prisma(
+                mock_spend_logs, filter_by_exact_error_code, error_code_index_ready=error_code_index_ready
+            ),
+        ):
+            start_date, end_date = _default_date_range()
+            response = client.get(
+                "/spend/logs/ui",
+                params={"error_code": prefix + "first", "start_date": start_date, "end_date": end_date},
+                headers={"Authorization": "Bearer sk-test"},
+            )
+
+        assert response.status_code == 200
+        assert [row["id"] for row in response.json()["data"]] == ["log-first"]
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
 @pytest.mark.asyncio
 async def test_ui_view_spend_logs_with_error_message(client):
@@ -6211,7 +6364,7 @@ def test_view_spend_logs_deleted_key_filter_preserves_user_scope(
         assert mock_client.db.captured_where == {
             "api_key": deleted_hash,
             "user": "internal-user-1",
-            "startTime": {"gte": "2024-01-01T00:00:00+00:00", "lte": "2024-12-31T00:00:00+00:00"},
+            "startTime": {"gte": "2024-01-01T00:00:00+00:00", "lte": "2024-12-31T23:59:59.999999+00:00"},
         }
         assert rust_auth_stores.key.lookups == [(deleted_hash, False)]
     finally:
@@ -8683,6 +8836,97 @@ def test_ui_view_request_response_opens_request_id_without_call_id_index(client,
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
 
+def test_ui_view_request_response_still_opens_request_id_containing_newline(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client",
+        _SpendLogsWithoutCallIdIndex([_payload_row("a\nb", "call-1", "user_a", "newline prompt")]),
+    )
+    monkeypatch.setattr(
+        litellm.logging_callback_manager, "get_active_additional_logging_utils_from_custom_logger", lambda: []
+    )
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=LitellmUserRoles.PROXY_ADMIN, user_id="user_a"
+    )
+    try:
+        response: Final = client.get("/spend/logs/ui/a%0Ab")
+        assert response.status_code == 200, response.text
+        assert response.json()["messages"] == [{"role": "user", "content": "newline prompt"}]
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+
+@pytest.mark.parametrize("user_role", [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.INTERNAL_USER])
+@pytest.mark.parametrize("path_id", ["resp%2F3fef%2Fe14e", "resp/3fef/e14e"])
+def test_ui_view_request_response_opens_request_id_containing_slashes(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, user_role: LitellmUserRoles, path_id: str
+) -> None:
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client",
+        _SpendLogsWithoutCallIdIndex([_payload_row("resp/3fef/e14e", "call-1", "user_a", "slash prompt")]),
+    )
+    monkeypatch.setattr(
+        litellm.logging_callback_manager, "get_active_additional_logging_utils_from_custom_logger", lambda: []
+    )
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=user_role, user_id="user_a")
+    try:
+        response: Final = client.get(f"/spend/logs/ui/{path_id}")
+        assert response.status_code == 200, response.text
+        assert response.json()["messages"] == [{"role": "user", "content": "slash prompt"}]
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+
+@pytest.mark.parametrize("path_id", ["resp%2F3fef%2F", "resp/3fef/"])
+def test_ui_view_request_response_opens_slash_ending_request_id_not_its_shorter_neighbor(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, path_id: str
+) -> None:
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client",
+        _SpendLogsWithoutCallIdIndex(
+            [
+                _payload_row("resp/3fef", "call-1", "user_a", "shorter prompt"),
+                _payload_row("resp/3fef/", "call-2", "user_a", "slash-ending prompt"),
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        litellm.logging_callback_manager, "get_active_additional_logging_utils_from_custom_logger", lambda: []
+    )
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=LitellmUserRoles.PROXY_ADMIN, user_id="user_a"
+    )
+    try:
+        response: Final = client.get(f"/spend/logs/ui/{path_id}", follow_redirects=False)
+        assert response.status_code == 200, response.text
+        assert response.json()["messages"] == [{"role": "user", "content": "slash-ending prompt"}]
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+
+@pytest.mark.parametrize(
+    ("path", "redirect_target"),
+    [
+        ("/spend/logs/ui/?start_date=2026-01-01", "/spend/logs/ui?start_date=2026-01-01"),
+        ("/spend/logs/ui/call-1/", "/spend/logs/ui/call-1"),
+    ],
+)
+def test_ui_view_request_response_still_redirects_trailing_slash_before_auth(
+    client: TestClient, path: str, redirect_target: str
+) -> None:
+    def refuse() -> UserAPIKeyAuth:
+        raise HTTPException(status_code=401, detail="no key")
+
+    app.dependency_overrides[ps.user_api_key_auth] = refuse
+    try:
+        response: Final = client.get(path, follow_redirects=False)
+        assert response.status_code == 307
+        assert response.headers["location"].endswith(redirect_target)
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+
 @pytest.mark.parametrize("user_role", [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.INTERNAL_USER])
 def test_ui_view_request_response_call_id_scan_times_out_with_503(client, monkeypatch, user_role):
     """An id only a litellm_call_id carries still needs the scan, which Postgres cancels at
@@ -8932,6 +9176,28 @@ def test_capture_rate_is_admin_only(client, monkeypatch):
     assert response.status_code == 403
 
 
+def test_capture_rate_is_404_naming_the_flag_while_the_flag_is_off(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION")
+    prisma = MagicMock()
+    prisma.db.query_raw = AsyncMock(return_value=[])
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    app.dependency_overrides[ps.user_api_key_auth] = _admin_auth
+    try:
+        response = client.get("/spend/capture_rate", params={"start_date": "2026-09-17", "end_date": "2026-09-23"})
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+    assert response.status_code == 404, response.text
+    assert response.json() == {
+        "detail": (
+            "This feature is experimental and disabled. Set LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION=true to enable it."
+        )
+    }
+    prisma.db.query_raw.assert_not_awaited()
+
+
 def test_capture_rate_without_the_admin_key_is_503(client, monkeypatch):
     prisma = MagicMock()
     prisma.db.query_raw = AsyncMock(return_value=[])
@@ -9009,8 +9275,6 @@ def test_capture_rate_rejects_a_range_over_the_maximum(client, monkeypatch):
         openai_project_ids=(),
         anthropic_workspace_ids=(),
         bedrock_scope=None,
-        azure_scope=None,
-        gcp_scope=None,
         use_stored_bill=False,
     ):
         windows.append((start_date, end_date))
@@ -9373,32 +9637,45 @@ def _reset_prisma(db: _ResetDb) -> SimpleNamespace:
     return SimpleNamespace(db=db, tx=tx)
 
 
-def _committed_spend(monkeypatch: pytest.MonkeyPatch, twins: Sequence[str]) -> FakeSpendCounters:
-    spend: Final = FakeSpendCounters(redis=None, memory=dict.fromkeys(twins, 7.0))
+def _stored_spend(monkeypatch: pytest.MonkeyPatch, counters: Sequence[str]) -> FakeSpendCounters:
+    spend: Final = FakeSpendCounters(redis=None, memory=dict.fromkeys(counters, 7.0))
     monkeypatch.setattr("litellm.proxy.proxy_server.spend_counter_store", spend.store())
     return spend
 
 
+_RESET_LIVE_COUNTERS: Final = ("spend:key:hashed", "spend:team:t1")
+_RESET_FLOOR_MARKERS: Final = tuple(f"spend_db_floor:{counter}" for counter in _RESET_LIVE_COUNTERS)
+
+
+def _exhausted_floors() -> InMemoryCache:
+    floors: Final = InMemoryCache()
+    for marker in _RESET_FLOOR_MARKERS:
+        floors.set_cache(key=marker, value=7.0, ttl=60)
+    return floors
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("registered_callbacks", "twin_after"),
-    [
-        ([MagicMock(spec=PrometheusLogger)], None),
-        ([], 7.0),
-    ],
-)
-async def test_global_spend_reset_drops_the_committed_key_and_team_spend_the_gauges_read(
-    monkeypatch, registered_callbacks, twin_after
+@pytest.mark.parametrize("registered_callbacks", [[MagicMock(spec=PrometheusLogger)], []])
+async def test_global_spend_reset_zeroes_the_key_and_team_counters_and_drops_every_workers_floor(
+    monkeypatch, registered_callbacks
 ):
+    untouched: Final = ("spend:user:u1", "spend:key:hashed:window:1d")
     twins: Final = ("spend:committed:key:hashed", "spend:committed:team:t1")
-    spend: Final = _committed_spend(monkeypatch, twins)
+    spend: Final = _stored_spend(monkeypatch, (*_RESET_LIVE_COUNTERS, *twins, *untouched))
+    own_floors: Final = _exhausted_floors()
+    other_worker_floors: Final = _exhausted_floors()
+    invalidation, _ = channel(Worker(UserApiKeyCache(), PythonCaches(copies=(other_worker_floors,))))
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config.cache_invalidation", invalidation)
+    monkeypatch.setattr("litellm.proxy.proxy_server.spend_counter_cache", SimpleNamespace(in_memory_cache=own_floors))
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _reset_prisma(_ResetDb()))
     monkeypatch.setattr(litellm, "callbacks", registered_callbacks)
 
     response: Final = await global_spend_reset()
 
     assert response["status"] == "success"
-    assert [spend.memory.get(twin) for twin in twins] == [twin_after, twin_after]
+    assert spend.memory == {**dict.fromkeys(_RESET_LIVE_COUNTERS, 0.0), **dict.fromkeys(untouched, 7.0)}
+    assert [own_floors.get_cache(key=marker) for marker in _RESET_FLOOR_MARKERS] == [None, None]
+    assert [other_worker_floors.get_cache(key=marker) for marker in _RESET_FLOOR_MARKERS] == [None, None]
 
 
 class _PagedResetDb(_ResetDb):
@@ -9416,25 +9693,26 @@ class _PagedResetDb(_ResetDb):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("token_count", [999, 1000, 1001, 2500])
-async def test_global_spend_reset_drops_every_key_twin_reading_the_keys_in_bounded_pages(monkeypatch, token_count):
+async def test_global_spend_reset_zeroes_every_key_counter_reading_the_keys_in_bounded_pages(monkeypatch, token_count):
     db: Final = _PagedResetDb(token_count)
+    live: Final = tuple(f"spend:key:token-{index}" for index in range(token_count))
     twins: Final = tuple(f"spend:committed:key:token-{index}" for index in range(token_count))
-    spend: Final = _committed_spend(monkeypatch, twins)
+    spend: Final = _stored_spend(monkeypatch, (*live, *twins))
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _reset_prisma(db))
     monkeypatch.setattr(litellm, "callbacks", [MagicMock(spec=PrometheusLogger)])
 
     response: Final = await global_spend_reset()
 
     assert response["status"] == "success"
-    assert spend.memory == {}
+    assert spend.memory == dict.fromkeys(live, 0.0)
     assert db.largest_page <= 1000
 
 
 @pytest.mark.asyncio
-async def test_global_spend_reset_still_succeeds_when_listing_the_committed_counters_fails(monkeypatch):
+async def test_global_spend_reset_still_succeeds_when_listing_the_counters_fails(monkeypatch):
     db: Final = _ResetDb()
     db.query_raw = AsyncMock(side_effect=ConnectionError("db unreachable"))
-    _committed_spend(monkeypatch, ("spend:committed:team:t1",))
+    _stored_spend(monkeypatch, ("spend:committed:team:t1",))
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _reset_prisma(db))
     monkeypatch.setattr(litellm, "callbacks", [MagicMock(spec=PrometheusLogger)])
 
@@ -9558,3 +9836,24 @@ async def test_global_activity_routes_return_display_dated_daily_rows_and_totals
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _activity_prisma(rows))
 
     assert await route(start_date="2024-01-22", end_date="2024-01-23") == expected
+
+
+@pytest.mark.parametrize(("query", "expected_limit"), [("?limit=3", 3), ("", 10)], ids=["limit sent", "default"])
+def test_global_spend_keys_honors_limit_for_internal_users(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, query: str, expected_limit: int
+) -> None:
+    prisma: Final = MagicMock()
+    prisma.db.query_raw = AsyncMock(return_value=[])
+    monkeypatch.setattr(ps, "prisma_client", prisma)
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=LitellmUserRoles.INTERNAL_USER, user_id="user-1"
+    )
+    try:
+        response: Final = client.get(f"/global/spend/keys{query}")
+        invalid: Final = [client.get(f"/global/spend/keys?limit={limit}") for limit in (0, 2**63)]
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+    assert response.status_code == 200, response.text
+    assert prisma.db.query_raw.await_args.args[1:] == ("user-1", expected_limit)
+    assert [refused.status_code for refused in invalid] == [422, 422]

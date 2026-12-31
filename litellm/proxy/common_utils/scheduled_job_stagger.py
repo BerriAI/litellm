@@ -33,7 +33,7 @@ import hashlib
 import os
 import socket
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Final, Protocol
 
@@ -108,6 +108,15 @@ class JobSubmission(Protocol):
     def scheduled_run_times(self) -> Sequence[datetime]: ...
 
 
+def _elapsed(moment: datetime, delta: timedelta) -> datetime:
+    """
+    ``moment + delta`` in real elapsed time. Aware-datetime arithmetic is wall-clock and drops
+    ``fold``, so in the hour a DST fall-back repeats it lands an hour early and APScheduler
+    never catches up to ``now``.
+    """
+    return (moment.astimezone(timezone.utc) + delta).astimezone(moment.tzinfo)
+
+
 class _OffsetTrigger:
     """
     Delegates to ``base`` on a clock rolled back by ``offset``, then rolls the answer
@@ -125,9 +134,9 @@ class _OffsetTrigger:
         self.offset = offset
 
     def get_next_fire_time(self, previous_fire_time: datetime | None, now: datetime) -> datetime | None:
-        shifted_previous: Final = None if previous_fire_time is None else previous_fire_time - self.offset
-        next_fire_time: Final = self.base.get_next_fire_time(shifted_previous, now - self.offset)
-        return None if next_fire_time is None else next_fire_time + self.offset
+        shifted_previous: Final = None if previous_fire_time is None else _elapsed(previous_fire_time, -self.offset)
+        next_fire_time: Final = self.base.get_next_fire_time(shifted_previous, _elapsed(now, -self.offset))
+        return None if next_fire_time is None else _elapsed(next_fire_time, self.offset)
 
     def __str__(self) -> str:
         return f"{self.base}[+{int(self.offset.total_seconds())}s]"
@@ -241,31 +250,6 @@ def _offset_for(
         identity=identity,
         window_seconds=_window_for(job_id=job_id, period_seconds=period_seconds, settings=settings),
     )
-
-
-def stagger_trigger(
-    *,
-    job_id: str,
-    trigger: Trigger,
-    period_seconds: int | None,
-    settings: ScheduledJobStaggerSettings,
-    identity: str | None = None,
-) -> Trigger:
-    """
-    The trigger a job should carry, shifted by its own share of the window.
-
-    For a job registered against an already-running scheduler, which the startup sweep cannot
-    reach: every job carries a ``next_run_time`` by then, so re-running the sweep would treat
-    them all as self-anchored and change nothing.
-    """
-    offset: Final = _offset_for(
-        job_id=job_id,
-        period_seconds=period_seconds,
-        staggerable=True,
-        settings=settings,
-        identity=identity or resolve_stagger_identity(settings.identity),
-    )
-    return trigger if offset == 0 else _OffsetTrigger(trigger, timedelta(seconds=offset))
 
 
 def apply_scheduled_job_stagger(

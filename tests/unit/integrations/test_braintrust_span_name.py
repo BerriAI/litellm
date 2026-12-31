@@ -2,13 +2,13 @@ import json
 import os
 import unittest
 from datetime import datetime
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import litellm
 from litellm.integrations.braintrust_logging import BraintrustLogger
 
 
-class TestBraintrustSpanName(unittest.TestCase):
+class TestBraintrustSpanName(unittest.IsolatedAsyncioTestCase):
     """Test custom span_name functionality in Braintrust logging."""
 
     @patch("litellm.integrations.braintrust_logging.HTTPHandler")
@@ -180,7 +180,7 @@ class TestBraintrustSpanName(unittest.TestCase):
         """Test async logging with custom span name."""
         # Mock async HTTP response
         mock_http_handler = MagicMock()
-        mock_http_handler.post = MagicMock(return_value=Mock())
+        mock_http_handler.post = AsyncMock(return_value=Mock())
         mock_get_http_handler.return_value = mock_http_handler
 
         # Setup

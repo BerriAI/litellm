@@ -31,6 +31,8 @@ pub struct Caller<'a> {
     pub team_id: Option<&'a str>,
     /// The caller's `user_role` is `proxy_admin`.
     pub proxy_admin: bool,
+    /// The key's own `models`.
+    pub key_models: &'a [String],
     /// The caller's `models` plus `team_models`.
     pub allowed_models: &'a [String],
     /// The endpoint the pick runs under (`endpoint_selection`), which deployments may refuse.
@@ -161,7 +163,9 @@ fn across_teams(registry: &Registry, model: &str) -> Result<Vec<Arc<Deployment>>
 
 /// The access groups of the rows `_core_get_model_list(model_name, team_id)` lists: the
 /// group's deployments, an alias's target deployments, a routing group's rows (which carry no
-/// access groups), and only when there are none of those, the wildcard's deployments.
+/// access groups), and only when there are none of those, the wildcard's deployments the team
+/// may use. An alias whose target only another team's deployments serve has none, as the
+/// target does.
 pub fn model_access_groups(
     registry: &Registry,
     model: &str,
@@ -172,17 +176,25 @@ pub fn model_access_groups(
     if let Some(target) = registry.alias_of(model) {
         match registry.routing_group_named(target) {
             Some(group) => stripped_rows += routing_group_rows(registry, group, None).len(),
-            None => rows.extend(all_deployments(registry, target, None).unwrap_or_default()),
+            None => rows.extend(all_deployments(registry, target, team_id).unwrap_or_default()),
         }
     }
     if let Some(group) = registry.routing_group_named(model) {
         stripped_rows += routing_group_rows(registry, group, None).len();
     }
-    if rows.is_empty() && stripped_rows == 0 {
+    let alias_serves_another_team = || {
+        registry.alias_of(model).is_some_and(|target| {
+            all_deployments(registry, target, None).is_ok_and(|served| !served.is_empty())
+        })
+    };
+    if rows.is_empty() && stripped_rows == 0 && !alias_serves_another_team() {
         rows = registry
             .wildcard_for(model)
             .map(|(_, deployments)| deployments)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| d.listed_for_team(team_id))
+            .collect();
     }
     rows.iter()
         .flat_map(|d| d.model_info.access_groups.iter().cloned())
@@ -387,6 +399,7 @@ pub fn routable(
     let caller = Caller {
         team_id: request.team_id.as_deref(),
         proxy_admin: request.proxy_admin,
+        key_models: &request.key_models,
         allowed_models: &request.allowed_models,
         endpoint: request.endpoint.as_deref(),
         requested: &request.model,
@@ -447,9 +460,13 @@ pub fn resolve_request(
         let accessible = if caller.allowed_models.iter().any(|m| m == name) {
             vec![deployment]
         } else {
-            filter_by_access_groups(&group, vec![deployment], caller.allowed_models, || {
-                model_access_groups(registry, &group, team_id)
-            })
+            filter_by_access_groups(
+                &group,
+                vec![deployment],
+                caller.key_models,
+                caller.allowed_models,
+                || model_access_groups(registry, &group, team_id),
+            )
         };
         if accessible.is_empty() {
             return Ok(None);
@@ -463,6 +480,16 @@ pub fn resolve_request(
     let routing_group = registry
         .routing_group_named(model)
         .map(|group| routing_group_rows(registry, group, team_id));
+    let narrow = |model: &str, deployments: Vec<Arc<Deployment>>| {
+        let allowed = filter_by_access_groups(
+            model,
+            deployments,
+            caller.key_models,
+            caller.allowed_models,
+            || model_access_groups(registry, model, team_id),
+        );
+        filter_reserved_deployments(model, allowed, caller, now)
+    };
     if routing_group.is_none() && !registry.has_name(model) {
         let early = match team_id {
             Some(team) => Some(all_deployments(registry, model, Some(team))?),
@@ -471,7 +498,18 @@ pub fn resolve_request(
         }
         .filter(|deployments| !deployments.is_empty());
         if let Some(deployments) = early {
-            let kept = filter_reserved_deployments(model, deployments, caller, now)?;
+            let groups: BTreeSet<String> = deployments
+                .iter()
+                .flat_map(|d| d.model_info.access_groups.iter().cloned())
+                .collect();
+            let allowed = filter_by_access_groups(
+                model,
+                deployments,
+                caller.key_models,
+                caller.allowed_models,
+                || groups,
+            );
+            let kept = filter_reserved_deployments(model, allowed, caller, now)?;
             let served = filled_from_own_patterns(kept, name, caller.wildcard_request);
             return resolved(ResolveKind::Group, model, served);
         }
@@ -525,12 +563,6 @@ pub fn resolve_request(
             ResolveKind::Group,
             all_deployments(registry, model, team_id)?,
         ),
-    };
-    let narrow = |model: &str, deployments: Vec<Arc<Deployment>>| {
-        let allowed = filter_by_access_groups(model, deployments, caller.allowed_models, || {
-            model_access_groups(registry, model, team_id)
-        });
-        filter_reserved_deployments(model, allowed, caller, now)
     };
     let listed_any = !listed.is_empty();
     let deployments = narrow(model, listed)?;
@@ -620,6 +652,42 @@ mod tests {
             {"model_name": "shared", "litellm_params": {"model": "openai/pub"}, "model_info": {"id": "pub", "access_groups": ["public"]}},
             {"model_name": "shared", "litellm_params": {"model": "openai/priv"}, "model_info": {"id": "priv", "access_groups": ["private"]}},
         ]))
+    }
+
+    #[rstest]
+    #[case::a_key_kept_to_one_group_is_not_widened_by_its_team(&["public"], &["private", "public"], "shared", &["pub"])]
+    #[case::a_key_kept_to_one_group_cannot_pin_its_teams_other_group(&["public"], &["private", "public"], "priv", &[])]
+    #[case::a_key_kept_to_one_group_is_not_widened_by_a_team_naming_the_model(&["public"], &["public", "shared"], "shared", &["pub"])]
+    #[case::a_key_inheriting_its_team_keeps_every_team_group(&["all-team-models"], &["all-team-models", "private", "public"], "shared", &["pub", "priv"])]
+    #[case::a_key_with_no_list_keeps_every_team_group(&[], &["private", "public"], "shared", &["pub", "priv"])]
+    #[case::a_key_naming_the_model_keeps_the_whole_group(&["shared"], &["public", "shared"], "shared", &["pub", "priv"])]
+    #[case::a_key_allowing_every_model_keeps_the_whole_group(&["*"], &["*", "public"], "shared", &["pub", "priv"])]
+    #[case::a_key_pattern_matching_the_model_stays_kept_to_its_group(&["public", "sha*"], &["private", "public", "sha*"], "shared", &["pub"])]
+    #[case::a_key_that_does_not_reach_the_model_stays_kept_to_its_teams_group(&["other"], &["other", "public"], "shared", &["pub"])]
+    fn a_keys_own_access_groups_narrow_before_its_teams(
+        shared_group: Registry,
+        #[case] key: &[&str],
+        #[case] allowed: &[&str],
+        #[case] name: &str,
+        #[case] expected: &[&str],
+    ) {
+        let key_models: Vec<String> = key.iter().map(|m| (*m).to_owned()).collect();
+        let allowed_models: Vec<String> = allowed.iter().map(|m| (*m).to_owned()).collect();
+        let caller = Caller {
+            key_models: &key_models,
+            allowed_models: &allowed_models,
+            ..Caller::default()
+        };
+        let resolved = resolve_request(
+            &shared_group,
+            name,
+            false,
+            caller,
+            None,
+            None,
+            Timestamp::now(),
+        );
+        assert_eq!(ids(resolved.unwrap()), expected);
     }
 
     #[rstest]
@@ -727,6 +795,41 @@ mod tests {
         assert!(matches!(refused, Err(Error::MultipleTeams { model }) if model == "pub"));
     }
 
+    #[rstest]
+    #[case::a_team_key_kept_to_one_group(&["grpA"], Some("t"), &["x"])]
+    #[case::a_team_key_with_no_list(&[], Some("t"), &["x", "y"])]
+    #[case::an_admin_key_kept_to_one_group(&["grpA"], None, &["x"])]
+    #[case::an_admin_key_with_no_list(&[], None, &["x", "y"])]
+    fn a_teams_public_name_is_narrowed_by_the_keys_own_access_group(
+        #[case] key: &[&str],
+        #[case] team_id: Option<&str>,
+        #[case] expected: &[&str],
+    ) {
+        let registry = registry(json!([
+            {"model_name": "x", "litellm_params": {"model": "openai/x"}, "model_info": {"id": "x", "team_id": "t", "team_public_model_name": "pub", "access_groups": ["grpA"]}},
+            {"model_name": "y", "litellm_params": {"model": "openai/y"}, "model_info": {"id": "y", "team_id": "t", "team_public_model_name": "pub", "access_groups": ["grpB"]}},
+        ]));
+        let key_models: Vec<String> = key.iter().map(|m| (*m).to_owned()).collect();
+        let allowed_models: Vec<String> = ["grpA", "grpB"].map(str::to_owned).to_vec();
+        let caller = Caller {
+            key_models: &key_models,
+            allowed_models: &allowed_models,
+            team_id,
+            proxy_admin: team_id.is_none(),
+            ..Caller::default()
+        };
+        let resolved = resolve_request(
+            &registry,
+            "pub",
+            false,
+            caller,
+            None,
+            None,
+            Timestamp::now(),
+        );
+        assert_eq!(ids(resolved.unwrap()), expected);
+    }
+
     fn wildcard_group() -> Value {
         json!([{
             "model_name": "openai/*",
@@ -774,6 +877,88 @@ mod tests {
             resolved.unwrap().unwrap().deployments[0].params.model,
             "openai/gpt-4o"
         );
+    }
+
+    #[rstest]
+    #[case::a_team_whose_own_deployment_lacks_the_tag(Some("team-x"), &["other-tag"])]
+    #[case::a_team_whose_own_deployment_has_the_tag(Some("team-y"), &["my-tag"])]
+    #[case::no_team(None, &["my-tag", "other-tag"])]
+    fn an_alias_has_the_access_groups_its_target_has_for_the_same_team(
+        #[case] team_id: Option<&str>,
+        #[case] expected: &[&str],
+    ) {
+        let specs: Vec<DeploymentSpec> = serde_json::from_value(json!([
+            {"model_name": "dup-name", "litellm_params": {"model": "openai/x"}, "model_info": {"id": "x", "access_groups": ["other-tag"], "team_id": "team-x"}},
+            {"model_name": "dup-name", "litellm_params": {"model": "openai/y"}, "model_info": {"id": "y", "access_groups": ["my-tag"], "team_id": "team-y"}},
+        ]))
+        .unwrap();
+        let aliases = BTreeMap::from([("dup-alias".to_owned(), "dup-name".to_owned())]);
+        let registry = Registry::build(specs, aliases, Vec::new()).unwrap();
+
+        let by_alias = model_access_groups(&registry, "dup-alias", team_id);
+
+        assert_eq!(
+            by_alias,
+            model_access_groups(&registry, "dup-name", team_id)
+        );
+        assert_eq!(
+            by_alias.iter().map(String::as_str).collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::a_team_owning_one_of_the_wildcards(Some("team-x"), &["open-tag", "x-tag"])]
+    #[case::a_team_owning_none(Some("team-z"), &["open-tag"])]
+    #[case::no_team(None, &["open-tag", "x-tag", "y-tag"])]
+    fn a_wildcards_access_groups_count_only_the_deployments_the_team_may_use(
+        #[case] team_id: Option<&str>,
+        #[case] expected: &[&str],
+    ) {
+        let specs: Vec<DeploymentSpec> = serde_json::from_value(json!([
+            {"model_name": "vendor/*", "litellm_params": {"model": "openai/*"}, "model_info": {"id": "x", "access_groups": ["x-tag"], "team_id": "team-x"}},
+            {"model_name": "vendor/*", "litellm_params": {"model": "openai/*"}, "model_info": {"id": "y", "access_groups": ["y-tag"], "team_id": "team-y"}},
+            {"model_name": "vendor/*", "litellm_params": {"model": "openai/*"}, "model_info": {"id": "open", "access_groups": ["open-tag"]}},
+        ]))
+        .unwrap();
+        let registry = Registry::build(specs, BTreeMap::new(), Vec::new()).unwrap();
+
+        assert_eq!(
+            model_access_groups(&registry, "vendor/m", team_id)
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::a_team_the_target_does_not_serve(Some("team-t"), &[])]
+    #[case::the_team_that_owns_the_target(Some("team-u"), &["u-group"])]
+    #[case::no_team(None, &["u-group"])]
+    fn an_alias_to_another_teams_model_does_not_take_a_wildcards_access_groups(
+        #[case] team_id: Option<&str>,
+        #[case] expected: &[&str],
+    ) {
+        let specs: Vec<DeploymentSpec> = serde_json::from_value(json!([
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*"}, "model_info": {"id": "wild", "access_groups": ["wild-group"]}},
+            {"model_name": "tgt", "litellm_params": {"model": "openai/x"}, "model_info": {"id": "x", "access_groups": ["u-group"], "team_id": "team-u"}},
+        ]))
+        .unwrap();
+        let aliases = BTreeMap::from([
+            ("openai/my-alias".to_owned(), "tgt".to_owned()),
+            ("openai/dangling".to_owned(), "missing".to_owned()),
+        ]);
+        let registry = Registry::build(specs, aliases, Vec::new()).unwrap();
+
+        let groups = |model: &str| -> Vec<String> {
+            model_access_groups(&registry, model, team_id)
+                .into_iter()
+                .collect()
+        };
+
+        assert_eq!(groups("openai/my-alias"), expected);
+        assert_eq!(groups("openai/dangling"), ["wild-group"]);
     }
 
     #[test]

@@ -1,11 +1,15 @@
 import base64
 from collections.abc import Mapping, Sequence
 from typing import Final
+from urllib.parse import urlsplit
 
 from httpx import Headers, Response
 from pydantic import TypeAdapter
 
-from litellm.litellm_core_utils.audio_utils.subtitle_utils import SUBTITLE_RESPONSE_FORMATS
+from litellm.litellm_core_utils.audio_utils.subtitle_utils import (
+    SUBTITLE_RESPONSE_FORMATS,
+    synthesize_transcription_segments,
+)
 from litellm.litellm_core_utils.audio_utils.utils import (
     normalize_transcription_language_to_bcp47,
     parse_google_duration_seconds,
@@ -39,6 +43,7 @@ from litellm.types.utils import (
 )
 
 INTERACTIONS_API_REVISION: Final = "2026-05-20"
+_API_VERSION_PATH_SEGMENTS: Final = frozenset({"v1alpha", "v1beta"})
 WORD_INFO_ANNOTATION_TYPE: Final = "word_info"
 _DECODED_JSON: Final = TypeAdapter(object)
 
@@ -110,7 +115,10 @@ class GeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
-        return join_api_base(GeminiModelInfo.get_api_base(api_base), "v1beta/interactions")
+        resolved_api_base: Final = GeminiModelInfo.get_api_base(api_base)
+        last_path_segment: Final = urlsplit(resolved_api_base).path.rstrip("/").rpartition("/")[2]
+        route: Final = "interactions" if last_path_segment in _API_VERSION_PATH_SEGMENTS else "v1beta/interactions"
+        return join_api_base(resolved_api_base, route)
 
     def transform_audio_transcription_request(
         self,
@@ -186,6 +194,21 @@ class GeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
             )
         return response
 
+    def transform_audio_transcription_response_for_request(
+        self,
+        model: str,
+        raw_response: Response,
+        optional_params: Mapping[str, object],
+    ) -> TranscriptionResponse:
+        response: Final = self.transform_audio_transcription_response(raw_response=raw_response)
+        timestamp_granularities: Final = optional_params.get("timestamp_granularities")
+        if not _wants_segments(timestamp_granularities):
+            return response
+        response["segments"] = list(synthesize_transcription_segments(response.get("words")))
+        if not _wants_words(timestamp_granularities, optional_params.get("response_format")) and "words" in response:
+            delattr(response, "words")
+        return response
+
 
 _EMPTY_TRANSCRIPTION_CONFIG: Final[GeminiTranscriptionConfig] = {}
 _WORD_TIMESTAMP_CONFIG: Final[GeminiTranscriptionConfig] = {
@@ -224,29 +247,35 @@ def _language_config(language: object) -> GeminiTranscriptionConfig:
     return language_config
 
 
-def _wants_word_timestamps(optional_params: Mapping[str, object]) -> bool:
-    response_format: Final = optional_params.get("response_format")
-    return requests_word_timestamps(optional_params.get("timestamp_granularities")) or (
+def _wants_words(timestamp_granularities: object, response_format: object) -> bool:
+    return requests_word_timestamps(timestamp_granularities) or (
         isinstance(response_format, str) and response_format in SUBTITLE_RESPONSE_FORMATS
     )
 
 
-def _timestamp_config(word_timestamps: bool, diarize: bool) -> GeminiTranscriptionConfig:
-    if not word_timestamps:
-        return _EMPTY_TRANSCRIPTION_CONFIG
-    return _DIARIZED_WORD_TIMESTAMP_CONFIG if diarize else _WORD_TIMESTAMP_CONFIG
+def _wants_segments(timestamp_granularities: object) -> bool:
+    return isinstance(timestamp_granularities, (list, tuple)) and "segment" in timestamp_granularities
+
+
+def _timestamp_config(word_timestamps: bool, segment_timestamps: bool, diarize: bool) -> GeminiTranscriptionConfig:
+    if word_timestamps:
+        return _DIARIZED_WORD_TIMESTAMP_CONFIG if diarize else _WORD_TIMESTAMP_CONFIG
+    if segment_timestamps:
+        return _WORD_TIMESTAMP_CONFIG
+    return _EMPTY_TRANSCRIPTION_CONFIG
 
 
 def _build_transcription_config(
     optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
 ) -> GeminiTranscriptionConfig:
-    word_timestamps: Final = _wants_word_timestamps(optional_params)
+    timestamp_granularities: Final = optional_params.get("timestamp_granularities")
+    word_timestamps: Final = _wants_words(timestamp_granularities, optional_params.get("response_format"))
     diarize: Final = requested_transcription_diarization(
         optional_params, litellm_params, llm_provider="gemini", word_timestamps=word_timestamps
     )
     transcription_config: Final[GeminiTranscriptionConfig] = {
         **_language_config(optional_params.get("language")),
-        **_timestamp_config(word_timestamps, diarize),
+        **_timestamp_config(word_timestamps, _wants_segments(timestamp_granularities), diarize),
     }
     return transcription_config
 

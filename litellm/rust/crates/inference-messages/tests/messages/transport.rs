@@ -231,8 +231,12 @@ async fn a_recoverable_rejection_is_retried_through_the_host_transport(call: Mes
     let [first, second] = sent.as_slice() else {
         panic!("two requests");
     };
-    assert!(first.body.get("thinking").is_some());
-    assert!(second.body.get("thinking").is_none());
+    assert_eq!(first.body["thinking"], replayed_thinking()["thinking"]);
+    assert_eq!(second.body["thinking"], replayed_thinking()["thinking"]);
+    assert_eq!(
+        second.body["messages"][1],
+        json!({"role": "assistant", "content": [{"type": "text", "text": "hello"}]})
+    );
 }
 
 #[rstest]

@@ -1025,30 +1025,27 @@ def test_thinking_and_reasoning_effort_conflict_rejected():
         )
 
 
-def test_transform_messages_helper_rejects_file_blocks():
-    config = FireworksAIConfig()
-    messages = [
-        {
-            "role": "user",
-            "content": [
-                {
-                    "type": "file",
-                    "file": {
-                        "file_data": "data:application/pdf;base64,JVBERi0xLjQKJSVFT0YK",
-                        "filename": "tiny.pdf",
-                    },
-                },
-                {"type": "text", "text": "Describe this"},
-            ],
-        }
-    ]
+_TINY_PDF_FILE_BLOCK: Final = {
+    "type": "file",
+    "file": {"file_data": "data:application/pdf;base64,JVBERi0xLjQKJSVFT0YK", "filename": "tiny.pdf"},
+}
 
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"role": "user", "content": [_TINY_PDF_FILE_BLOCK, {"type": "text", "text": "Describe this"}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": [_TINY_PDF_FILE_BLOCK]},
+    ],
+    ids=["user", "tool"],
+)
+def test_transform_messages_helper_rejects_file_blocks(message):
     with pytest.raises(
         litellm.BadRequestError,
         match="Fireworks AI chat completions does not support file content blocks",
     ):
-        config._transform_messages_helper(
-            messages, model="accounts/fireworks/models/kimi-k2p6", litellm_params={}
+        FireworksAIConfig()._transform_messages_helper(
+            [message], model="accounts/fireworks/models/kimi-k2p6", litellm_params={}
         )
 
 
@@ -1905,6 +1902,19 @@ def test_custom_firerouter_id_accepts_the_same_tool_choice_and_reasoning_params_
     params: Final = FireworksAIConfig().get_supported_openai_params(router)
 
     assert {"tools", "tool_choice", "reasoning_effort"} <= set(params), params
+
+
+@pytest.mark.parametrize("model", ["ultramarine-1-flash", "ultramarine-1-flash-us"])
+def test_ultramarine_1_flash_accepts_tools_and_tool_choice(model: str) -> None:
+    params: Final = litellm.get_optional_params(
+        model=f"accounts/fireworks/models/{model}",
+        custom_llm_provider="fireworks_ai",
+        tools=[{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+        tool_choice="auto",
+    )
+
+    assert [tool["function"]["name"] for tool in params["tools"]] == ["get_weather"]
+    assert params["tool_choice"] == "auto"
 
 
 @pytest.mark.parametrize("model", ["firerouter-v2", "models/firerouter-opus", "routers/firerouter-opus"])
