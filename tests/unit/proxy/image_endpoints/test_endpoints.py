@@ -1246,7 +1246,32 @@ def test_image_edit_drop_params_drops_prompt_text_outside_prompt_and_serves_the_
     assert b"jane@example.com" not in upstream.calls.last.request.content
 
 
-def test_image_edit_answers_400_when_any_deployment_it_can_reach_keeps_the_field(monkeypatch: pytest.MonkeyPatch) -> None:
+class _EditFailureRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: list[Exception] = []  # mutable-ok: the double records each failure the proxy reports
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        self.failures.append(original_exception)
+
+
+def test_a_refused_image_edit_is_reported_as_a_failed_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorder: Final = _EditFailureRecorder()
+
+    response, _ = _edit_through_openai(monkeypatch, callbacks=(recorder,), **_form_edit(**{"prompt[]": _EMAIL_REQUEST}))
+
+    assert response.status_code == 400, response.text
+    assert "x-litellm-call-id" in response.headers
+    assert [getattr(failure, "param", None) for failure in recorder.failures] == ["prompt[]"]
+
+
+def test_image_edit_answers_400_when_any_deployment_of_the_model_keeps_the_field(monkeypatch: pytest.MonkeyPatch) -> None:
     response, upstream = _edit_through_openai(
         monkeypatch, deployments=({"drop_params": True}, {}), **_json_edit(messages=_EMAIL_REQUEST)
     )

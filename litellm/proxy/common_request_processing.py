@@ -1362,6 +1362,9 @@ def _message_beside_kind(detail: object) -> str | None:
 
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(strict=True))
 _UNSEEN_DEPLOYMENT: Final = DropPolicy(drop_params=True, additional_drop_params=frozenset())
+_PROMPT_ONLY_GUARDED_ROUTES: Final = frozenset(
+    {"aimage_edit", "avideo_generation", "avideo_edit", "avideo_extension", "avideo_remix"}
+)
 
 
 class _DashboardBillingRequest(BaseModel):
@@ -1448,6 +1451,15 @@ def resolve_counted_prompt_fields(
 ) -> Mapping[str, object] | ProxyException:
     resolved: Final = resolve_prompt_fields(data, lambda: counted_drop_policies(data, llm_router, team_id))
     return _malformed_field_error(resolved) if isinstance(resolved, MalformedField) else resolved
+
+
+def _prompt_fields_resolved(
+    route_type: str, data: Mapping[str, object], llm_router: Router | None, team_id: str | None
+) -> Mapping[str, object] | ProxyException | None:
+    if route_type not in _PROMPT_ONLY_GUARDED_ROUTES:
+        return None
+    resolved: Final = resolve_counted_prompt_fields(data, llm_router, team_id)
+    return None if resolved is data else resolved
 
 
 def proxy_exception_from_http_exception(
@@ -4192,8 +4204,18 @@ class ProxyBaseLLMRequestProcessing:
             **self.data,
         )
 
-        self.data["litellm_logging_obj"] = logging_obj
-        raise_if_body_param_mistyped(route_type, _REQUEST_FIELDS.validate_python(self.data))
+        proxy_request_body: Final = self.data
+        proxy_request_body["litellm_logging_obj"] = logging_obj
+        body_fields: Final = _REQUEST_FIELDS.validate_python(proxy_request_body)
+        raise_if_body_param_mistyped(route_type, body_fields)
+        prompt_fields: Final = _prompt_fields_resolved(route_type, body_fields, llm_router, user_api_key_dict.team_id)
+        if isinstance(prompt_fields, ProxyException):
+            raise prompt_fields
+        if prompt_fields is not None:
+            for dropped in frozenset(body_fields) - frozenset(prompt_fields):
+                del proxy_request_body[dropped]
+            if "extra_body" in prompt_fields:
+                proxy_request_body["extra_body"] = prompt_fields["extra_body"]
 
         # Merge model-level guardrails before pre_call_hook so DB/UI-configured
         # guardrails actually execute on pre_call. Without this, guardrails set

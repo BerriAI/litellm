@@ -33,7 +33,6 @@ from litellm.proxy.common_request_processing import (
     await_llm_call_cancelling_on_disconnect,
     create_response,
     hierarchical_router_settings_updates,
-    resolve_counted_prompt_fields,
     resolve_litellm_call_id,
     response_cost_with_failed_attempts,
     stream_response_cost_header_value,
@@ -454,10 +453,7 @@ async def image_edit_api(
     # Process request
     #########################################################
 
-    prompt_fields: Final = resolve_counted_prompt_fields(data, llm_router, user_api_key_dict.team_id)
-    if isinstance(prompt_fields, ProxyException):
-        raise prompt_fields
-    processor: Final = ProxyBaseLLMRequestProcessing(data=dict(prompt_fields))
+    processor: Final = ProxyBaseLLMRequestProcessing(data=data)
     try:
         return await processor.base_process_llm_request(
             request=request,

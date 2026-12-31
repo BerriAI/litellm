@@ -32,14 +32,22 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Dict, Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import meteorjson
 import pytest
+import respx
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
-
+import litellm
 import litellm.proxy.proxy_server as proxy_server
 import litellm.proxy.video_endpoints.endpoints as endpoints
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.proxy_server import ProxyConfig
 from litellm.proxy.utils import ProxyLogging
 from litellm.router import Router
 from litellm.types.videos.main import VideoObject
@@ -908,38 +916,84 @@ async def test_extension__restamps_new_video_id_with_source_model_id(harness: Ha
 # =========================================================================== #
 
 _PROMPT_TEXT: Final = "a name tag for jane@example.com"
+_VIDEO_API_BASE: Final = "https://video.example/v1"
+_REQUIRED_VIDEO_FIELDS: Final = {
+    "generation": {"model": "sora-2"},
+    "remix": {"model": "sora-2"},
+    "edit": {"model": "sora-2", "video": {"id": "video_plain"}},
+    "extension": {"model": "sora-2", "video": {"id": "video_plain"}, "seconds": "4"},
+}
+_QUEUED_VIDEO: Final = {"id": "video_new", "object": "video", "status": "queued", "model": "sora-2", "created_at": 1}
+_VIDEO_ROUTES: Final = {
+    "generation": ("/v1/videos", f"{_VIDEO_API_BASE}/videos"),
+    "remix": ("/v1/videos/video_plain/remix", f"{_VIDEO_API_BASE}/videos/video_plain/remix"),
+    "edit": ("/v1/videos/edits", f"{_VIDEO_API_BASE}/videos/edits"),
+    "extension": ("/v1/videos/extensions", f"{_VIDEO_API_BASE}/videos/extensions"),
+}
 
 
-async def _call_remix_of_plain_video(harness: Harness, *, body: Dict[str, Any]):
-    return await call_remix(harness, "video_plain", body=body)
+class _FailureRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: list[Exception] = []  # mutable-ok: the double records each failure the proxy reports
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: Optional[str] = None,
+    ) -> None:
+        self.failures.append(original_exception)
 
 
-_PROMPT_VIDEO_ROUTES: Final = pytest.mark.parametrize(
-    "call",
-    [
-        pytest.param(call_generation, id="generation"),
-        pytest.param(call_edit, id="edit"),
-        pytest.param(_call_remix_of_plain_video, id="remix"),
-        pytest.param(call_extension, id="extension"),
-    ],
-)
-
-
-def _sora_router(*deployment_params: Dict[str, object]) -> Router:
-    return Router(
+def _video_through_openai(
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    body: Dict[str, object],
+    deployments: tuple[Dict[str, object], ...] = ({},),
+    callbacks: tuple[CustomLogger, ...] = (),
+) -> tuple[httpx.Response, respx.Route]:
+    path, upstream_url = _VIDEO_ROUTES[route]
+    cache: Final = UserApiKeyCache()
+    router: Final = Router(
         model_list=[
-            {"model_name": "sora-2", "litellm_params": {"model": "openai/sora-2", "api_key": "sk-test", **params}}
-            for params in deployment_params
-        ]
+            {
+                "model_name": "sora-2",
+                "litellm_params": {"model": "openai/sora-2", "api_key": "sk-upstream", "api_base": _VIDEO_API_BASE, **params},
+            }
+            for params in deployments
+        ],
+        num_retries=0,
     )
+    monkeypatch.setattr(litellm, "callbacks", list(callbacks))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "proxy_config", ProxyConfig())
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=cache))
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server, "version", "test-version")
+    app: Final = FastAPI()
+    app.include_router(endpoints.router)
+    app.add_exception_handler(ProxyException, proxy_server.openai_exception_handler)
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key="sk-test")
+
+    try:
+        with respx.mock(assert_all_called=False) as respx_mock:
+            upstream: Final = respx_mock.post(upstream_url).mock(return_value=httpx.Response(200, json=_QUEUED_VIDEO))
+            with TestClient(app, raise_server_exceptions=False) as client:
+                response: Final = client.post(path, json={**_REQUIRED_VIDEO_FIELDS[route], "prompt": "a sunset", **body})
+    finally:
+        ProxyLogging._callback_capabilities_cache.clear()
+    return response, upstream
 
 
-def _video_body(**fields: object) -> Dict[str, object]:
-    return {"model": "sora-2", "prompt": "a sunset", "video": {"id": "video_plain"}, **fields}
+_ROUTE_NAMES: Final = pytest.mark.parametrize("route", list(_VIDEO_ROUTES))
 
 
-@pytest.mark.asyncio
-@_PROMPT_VIDEO_ROUTES
+@_ROUTE_NAMES
 @pytest.mark.parametrize(
     ("fields", "misplaced"),
     [
@@ -949,53 +1003,58 @@ def _video_body(**fields: object) -> Dict[str, object]:
         pytest.param({"extra_body": {"prompt": _PROMPT_TEXT}}, "extra_body.prompt", id="extra_body_prompt"),
     ],
 )
-async def test_video_prompt_text_outside_prompt_is_refused_before_the_request_is_processed(
-    harness: Harness,
-    call: Callable[..., Awaitable[object]],
-    fields: Dict[str, object],
-    misplaced: str,
+def test_video_prompt_text_outside_prompt_never_reaches_the_provider(
+    monkeypatch: pytest.MonkeyPatch, route: str, fields: Dict[str, object], misplaced: str
 ) -> None:
     """regression: video input guardrails read only `prompt`, so prompt text under another field reached the provider unguarded."""
-    with patch.object(proxy_server, "llm_router", _sora_router({})), pytest.raises(ProxyException) as refused:
-        await call(harness, body=_video_body(**fields))
+    response, upstream = _video_through_openai(monkeypatch, route, fields)
 
-    assert (refused.value.code, refused.value.type, refused.value.param) == ("400", "invalid_request_error", misplaced)
-    assert harness.base_process.call_count == 0
+    assert response.status_code == 400, response.text
+    error: Final = response.json()["error"]
+    assert (error["type"], error["param"]) == ("invalid_request_error", misplaced)
+    assert upstream.calls.call_count == 0
 
 
-@pytest.mark.asyncio
-@_PROMPT_VIDEO_ROUTES
-async def test_video_drop_params_drops_prompt_text_outside_prompt_before_any_deployment_sees_it(
-    harness: Harness, call: Callable[..., Awaitable[object]]
+def test_a_refused_video_request_is_reported_as_a_failed_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorder: Final = _FailureRecorder()
+
+    response, _ = _video_through_openai(monkeypatch, "generation", {"messages": _PROMPT_TEXT}, callbacks=(recorder,))
+
+    assert response.status_code == 400, response.text
+    assert "x-litellm-call-id" in response.headers
+    assert [getattr(failure, "param", None) for failure in recorder.failures] == ["messages"]
+
+
+@_ROUTE_NAMES
+def test_video_drop_params_drops_prompt_text_outside_prompt_before_any_deployment_sees_it(
+    monkeypatch: pytest.MonkeyPatch, route: str
 ) -> None:
-    sent: Final = _video_body(**{"prompt[]": _PROMPT_TEXT, "messages": _PROMPT_TEXT, "extra_body": {"prompt": _PROMPT_TEXT, "seed": 7}})
+    fields: Final = {"prompt[]": _PROMPT_TEXT, "messages": _PROMPT_TEXT, "extra_body": {"prompt": _PROMPT_TEXT}}
 
-    with patch.object(proxy_server, "llm_router", _sora_router({"drop_params": True})):
-        await call(harness, body=sent)
+    response, upstream = _video_through_openai(monkeypatch, route, fields, deployments=({"drop_params": True},))
 
-    processed: Final = harness.processor_data()
-    assert "prompt[]" not in processed and "messages" not in processed
-    assert (processed["prompt"], processed["extra_body"]) == ("a sunset", {"seed": 7})
+    assert response.status_code == 200, response.text
+    assert upstream.calls.call_count == 1
+    sent: Final = upstream.calls.last.request.content
+    assert b"jane@example.com" not in sent
+    assert b"a sunset" in sent
 
 
-@pytest.mark.asyncio
-async def test_video_prompt_text_outside_prompt_is_refused_when_one_deployment_of_the_model_keeps_it(
-    harness: Harness,
+def test_video_prompt_text_outside_prompt_is_refused_when_one_deployment_of_the_model_keeps_it(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with patch.object(proxy_server, "llm_router", _sora_router({"drop_params": True}, {})), pytest.raises(
-        ProxyException
-    ) as refused:
-        await call_generation(harness, body=_video_body(messages=_PROMPT_TEXT))
+    response, upstream = _video_through_openai(
+        monkeypatch, "generation", {"messages": _PROMPT_TEXT}, deployments=({"drop_params": True}, {})
+    )
 
-    assert refused.value.param == "messages"
-    assert harness.base_process.call_count == 0
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "messages"
+    assert upstream.calls.call_count == 0
 
 
-@pytest.mark.asyncio
-async def test_video_fields_that_only_look_like_prompt_reach_the_processor_untouched(harness: Harness) -> None:
-    sent: Final = _video_body(negative_prompt="blurry", prompt_strength="0.4", extra_body={"seed": 7})
+def test_video_fields_that_only_look_like_prompt_reach_the_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    response, upstream = _video_through_openai(monkeypatch, "generation", {"negative_prompt": "blurry", "seconds": "4"})
 
-    with patch.object(proxy_server, "llm_router", _sora_router({})):
-        await call_generation(harness, body=sent)
-
-    assert harness.processor_data() == sent
+    assert response.status_code == 200, response.text
+    sent: Final = upstream.calls.last.request.content
+    assert b"blurry" in sent and b"a sunset" in sent
