@@ -1499,15 +1499,15 @@ def _user_config_entry_without_listed_guardrails(key: str, value: object, listed
     return value if default_params is None else _params_without_listed_guardrails(default_params, listed)
 
 
-def _caller_routing_without_guardrails_the_request_lists(
+def _caller_routing_without_guardrails_the_proxy_set(
     request: Mapping[str, object], listed: frozenset[str]
 ) -> Mapping[str, object]:
     """The router runs a fallback target's or a client ``user_config`` deployment's guardrails with their own settings
     and lets a default guardrail entry replace a request entry naming the same guardrail, so a caller's own routing
-    fields (``user_config``, the request's fallbacks, and ``router_settings_override``) may only add guardrails the
-    request does not already list, never change the settings the key, team, project, or request gave one. A
-    ``user_config`` default metadata guardrails object reads as the list of its names, as the guardrail check reads it,
-    since the router lets an object default replace the request's whole list."""
+    fields (``user_config``, the request's fallbacks, and ``router_settings_override``) may only add guardrails, never
+    change the settings of one the key, team, project, or a policy put on the request. A ``user_config`` default
+    metadata guardrails object reads as the list of its names, as the guardrail check reads it, since the router lets
+    an object default replace the request's whole list."""
     user_config: Final = as_str_mapping(request.get("user_config"))
     override: Final = as_str_mapping(request.get("router_settings_override"))
     return {
@@ -4639,14 +4639,17 @@ async def add_litellm_data_to_request(
     )
 
     # Guardrails from key/team metadata and policy engine
+    caller_named_guardrails: Final = _directly_enabled_guardrail_names(_REQUEST_FIELDS.validate_python(data))
     await move_guardrails_to_metadata(
         data=data,
         _metadata_variable_name=_metadata_variable_name,
         user_api_key_dict=user_api_key_dict,
     )
     request_with_guardrails: Final = _REQUEST_FIELDS.validate_python(data)
-    for field, value in _caller_routing_without_guardrails_the_request_lists(
-        request_with_guardrails, _directly_enabled_guardrail_names(request_with_guardrails)
+    for field, value in _caller_routing_without_guardrails_the_proxy_set(
+        request_with_guardrails,
+        (_directly_enabled_guardrail_names(request_with_guardrails) - caller_named_guardrails)
+        | _configured_guardrail_names(user_api_key_dict),
     ).items():
         data[field] = value  # rebind-ok: data is an out-param
 
@@ -5825,6 +5828,23 @@ def _guardrail_names(bucket: object) -> frozenset[str]:
         return frozenset()
     entries: Final = cast("list[object]", guardrails)  # cast-ok: entries are narrowed one by one
     return frozenset(itertools.chain.from_iterable(_guardrail_entry_names(entry) for entry in entries))
+
+
+class _ConfiguredGuardrailSources(BaseModel):
+    model_config = ConfigDict(frozen=True, from_attributes=True)
+
+    metadata: object = None
+    team_metadata: object = None
+    project_metadata: object = None
+
+
+def _configured_guardrail_names(user_api_key_dict: UserAPIKeyAuth) -> frozenset[str]:
+    sources: Final = _ConfiguredGuardrailSources.model_validate(user_api_key_dict)
+    return (
+        _guardrail_names(sources.metadata)
+        | _guardrail_names(sources.team_metadata)
+        | _guardrail_names(sources.project_metadata)
+    )
 
 
 def _directly_enabled_guardrail_names(data: Mapping[str, object]) -> frozenset[str]:

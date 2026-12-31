@@ -16514,6 +16514,14 @@ async def _guardrail_runs_for_user_config_chat(
             id="default-metadata-object-with-a-new-guardrail",
         ),
         pytest.param(
+            {
+                "guardrails": ["added_guard"],
+                "user_config": _user_config({"metadata": {"guardrails": [*_LAX_OWNED_GUARD, *_STRICT_ADDED_GUARD]}}),
+            },
+            {"owned_guard": {_BLOCKING}, "added_guard": {_BLOCKING}},
+            id="default-metadata-settings-for-a-guardrail-the-body-names",
+        ),
+        pytest.param(
             {"user_config": _user_config({"guardrails": [*_LAX_OWNED_GUARD, *_STRICT_ADDED_GUARD]})},
             {"owned_guard": {_BLOCKING}, "added_guard": {_BLOCKING}},
             id="default-top-level-list",
