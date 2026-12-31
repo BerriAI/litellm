@@ -58,6 +58,15 @@ class ServerCall:
     name: str
 
 
+@dataclass(frozen=True, slots=True)
+class SafeguardVerdict:
+    """What the proxy's safeguard classifier said about the tool call with `call_id`, like `evaluated` or
+    `unavailable (error)`, or with no `call_id` the status of a review that covered no call, like `unsupported`."""
+
+    label: str
+    call_id: str | None = None
+
+
 type Block = Thinking | Text | Call | ServerCall
 
 
@@ -69,7 +78,8 @@ class Reply:
     input_tokens: int = 0
     cache_write_tokens: int = 0
     applied_guardrails: frozenset[str] = frozenset()
-    safeguard_verdicts: tuple[str, ...] = ()
+    safeguard_verdicts: tuple[SafeguardVerdict, ...] = ()
+    deployment_id: str | None = None
 
     @property
     def text(self) -> str:
@@ -86,6 +96,14 @@ class Reply:
     @property
     def thinking(self) -> tuple[Thinking, ...]:
         return tuple(block for block in self.blocks if isinstance(block, Thinking))
+
+    @property
+    def unevaluated_calls(self) -> tuple[Call, ...]:
+        """The tool calls with no `evaluated` verdict of their own from the proxy's safeguard classifier."""
+        evaluated: Final = frozenset(
+            verdict.call_id for verdict in self.safeguard_verdicts if verdict.label == "evaluated"
+        )
+        return tuple(call for call in self.calls if call.id not in evaluated)
 
     def longest_thinking_run_after_text(self) -> int:
         """The most thinking blocks written in a row after some text, 0 when no thinking follows text."""
@@ -173,7 +191,7 @@ def _response_item_blocks(item: object) -> tuple[Block, ...]:
             return ()
 
 
-def responses_reply(response: Response) -> Reply:
+def responses_reply(response: Response, *, deployment_id: str | None = None) -> Reply:
     details: Final = response.incomplete_details
     usage: Final = response.usage
     return Reply(
@@ -181,6 +199,7 @@ def responses_reply(response: Response) -> Reply:
         capped=response.status == "incomplete" and details is not None and details.reason == "max_output_tokens",
         cached_input_tokens=usage.input_tokens_details.cached_tokens if usage is not None else 0,
         input_tokens=usage.input_tokens if usage is not None else 0,
+        deployment_id=deployment_id,
     )
 
 
@@ -255,7 +274,11 @@ def _message_block(block: ContentBlock) -> tuple[Block, ...]:
 
 
 def messages_reply(
-    message: Message, *, applied_guardrails: frozenset[str] = frozenset(), safeguard_verdicts: tuple[str, ...] = ()
+    message: Message,
+    *,
+    applied_guardrails: frozenset[str] = frozenset(),
+    safeguard_verdicts: tuple[SafeguardVerdict, ...] = (),
+    deployment_id: str | None = None,
 ) -> Reply:
     return Reply(
         blocks=tuple(part for block in message.content for part in _message_block(block)),
@@ -267,4 +290,5 @@ def messages_reply(
         cache_write_tokens=message.usage.cache_creation_input_tokens or 0,
         applied_guardrails=applied_guardrails,
         safeguard_verdicts=safeguard_verdicts,
+        deployment_id=deployment_id,
     )

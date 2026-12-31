@@ -34,6 +34,22 @@ def test_a_known_bug_explains_only_a_rejection_that_carries_every_phrase_of_its_
     assert not bug.explains("Your credit balance is too low")
 
 
+def test_a_known_bug_fixed_in_a_release_reaches_only_gateways_older_than_that_release() -> None:
+    bug: Final = KnownBug(anthropic_models, "the bug", ("rewritten",), fixed_in=(1, 118, 0))
+    assert bug.reaches(lambda: "1.117.0")
+    assert bug.reaches(lambda: "1.108.12")
+    assert not bug.reaches(lambda: "1.118.0")
+    assert not bug.reaches(lambda: "1.118.0rc1")
+    assert not bug.reaches(lambda: "1.120.3")
+
+
+def test_a_known_bug_with_no_fix_reaches_every_gateway_without_asking_its_version() -> None:
+    def unread() -> str:
+        raise AssertionError("a bug with no fix must not read the gateway version")
+
+    assert KnownBug(anthropic_models, "the bug", ("rewritten",)).reaches(unread)
+
+
 def test_a_model_family_comes_from_its_first_party_route() -> None:
     launch_list: Final = LaunchModels.model_validate(
         {

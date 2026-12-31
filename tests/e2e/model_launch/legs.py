@@ -7,12 +7,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Final, Literal
 
 import anthropic
 import openai
 import pytest
 from e2e_config import unique_marker
+from e2e_http import NoBody, unwrap
 from e2e_metadata import Capability, Domain, Mode, Provider, Route, Subject, meta
 from lifecycle import ResourceManager
 from llm_translation.sdk_clients import SdkClients
@@ -29,11 +31,17 @@ from model_launch.conversations import (
     hold_responses,
 )
 from model_launch.launch_models import LAUNCH_MODELS, LaunchRoute, deployment_params, provider_for
+from models import ReadinessDetailsResponse
+from packaging.version import Version
 from proxy_client import ProxyClient
 
 # On every other route LiteLLM rebuilds the turns behind previous_response_id from spend logs, which cut each string to
 # MAX_STRING_LENGTH_PROMPT_IN_DB (2048 by default) and so break a long thinking signature on any model, new or old
 STORES_RESPONSES: Final = frozenset[LaunchRoute]({"openai"})
+
+# A `bedrock/converse/` deployment is the one way /v1/messages reaches Claude through the chat adapter, so a case for that
+# path runs each Claude launch listed on bedrock through its converse twin
+CHAT_ADAPTER_ROUTES: Final = MappingProxyType[LaunchRoute, LaunchRoute]({"bedrock": "bedrock_converse"})
 
 type Endpoint = Literal["responses", "chat", "messages"]
 
@@ -108,9 +116,14 @@ class KnownBug:
     where: Where
     reason: str
     rejection: tuple[str, ...]
+    fixed_in: tuple[int, int, int] | None = None
 
     def explains(self, rejection: str) -> bool:
         return all(phrase in rejection for phrase in self.rejection)
+
+    def reaches(self, gateway_version: Callable[[], str]) -> bool:
+        """A gateway at or past `fixed_in`, the first LiteLLM release with the fix, gets no expected failure."""
+        return self.fixed_in is None or Version(gateway_version()).release[:3] < self.fixed_in
 
 
 def launches(
@@ -216,7 +229,13 @@ class Launch:
                 )
             case "chat":
                 return hold_chat(
-                    self.sdk.openai(self.key), self.name, turns, stock, stream=leg.stream, chat_client=chat_client
+                    self.sdk.openai(self.key),
+                    self.name,
+                    turns,
+                    stock,
+                    stream=leg.stream,
+                    chat_client=chat_client,
+                    before_turn=before_turn,
                 )
             case "messages":
                 return hold_messages(
@@ -239,4 +258,18 @@ def launch(
     known_bug: KnownBug | None = None,
 ) -> Launch:
     reached: Final = known_bug if known_bug is not None and known_bug.where(model, provider_route) else None
-    return Launch(sdk, resources.key(), register(proxy, resources, model, provider_route), reached)
+    unfixed: Final = reached if reached is not None and reached.reaches(lambda: _gateway_version(proxy)) else None
+    return Launch(sdk, resources.key(), register(proxy, resources, model, provider_route), unfixed)
+
+
+def _gateway_version(proxy: ProxyClient) -> str:
+    details: Final = unwrap(
+        proxy.transport.get(
+            "/health/readiness/details",
+            headers=proxy.management_headers(),
+            params=NoBody(),
+            response_type=ReadinessDetailsResponse,
+        )
+    )
+    assert details.litellm_version is not None, "/health/readiness/details named no litellm_version"
+    return details.litellm_version

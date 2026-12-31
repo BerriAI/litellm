@@ -7,7 +7,6 @@ the whole chat message when the stream is off, so a model that writes its blocks
 
 from __future__ import annotations
 
-from types import MappingProxyType
 from typing import Final
 
 import pytest
@@ -15,12 +14,10 @@ from lifecycle import ResourceManager
 from llm_translation.sdk_clients import SdkClients
 from model_launch.conversations import SUITE_TURNS, Stock, assert_agent_finishes
 from model_launch.launch_models import LaunchRoute
-from model_launch.legs import MESSAGES, MESSAGES_STREAM, Leg, claude_on_bedrock, launch, launches
+from model_launch.legs import CHAT_ADAPTER_ROUTES, MESSAGES, MESSAGES_STREAM, Leg, claude_on_bedrock, launch, launches
 from proxy_client import ProxyClient
 
 pytestmark = pytest.mark.e2e
-
-CHAT_ADAPTER_ROUTES: Final = MappingProxyType[LaunchRoute, LaunchRoute]({"bedrock": "bedrock_converse"})
 
 
 def _holds_through_the_chat_adapter(
