@@ -459,7 +459,13 @@ async def _forwards_subscription_oauth(
         )
 
         return await anthropic_route_uses_client_oauth(request, valid_token)
-    if route not in ("/messages", "/v1/messages", "/chat/completions", "/v1/chat/completions"):
+    if route not in (
+        "/messages",
+        "/v1/messages",
+        "/chat/completions",
+        "/v1/chat/completions",
+        "/queue/chat/completions",
+    ):
         return False
     if request_body.get("user_config") is not None:
         return False

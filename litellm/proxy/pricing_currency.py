@@ -37,6 +37,7 @@ CHAT_COMPLETION_ROUTES: Final = frozenset(
     {
         "/v1/chat/completions",
         "/chat/completions",
+        "/queue/chat/completions",
         "/engines/{model:path}/chat/completions",
         "/openai/deployments/{model:path}/chat/completions",
     }

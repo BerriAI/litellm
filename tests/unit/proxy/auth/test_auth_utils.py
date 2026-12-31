@@ -6708,7 +6708,7 @@ def test_body_aws_credentials_and_region_pass_when_every_deployment_opts_in(para
 @pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
 @pytest.mark.parametrize("model", ["openai/gpt-6-luna,pinned-bedrock", "openai/gpt-6-luna, pinned-bedrock"])
 @pytest.mark.parametrize("judged_after_key_lookup", [False, True])
-@pytest.mark.parametrize("route", [None, "/v1/chat/completions"])
+@pytest.mark.parametrize("route", [None, "/v1/chat/completions", "/queue/chat/completions"])
 def test_body_aws_fields_are_judged_against_every_model_of_a_comma_separated_batch(
     param: str, model: str, judged_after_key_lookup: bool, route: str | None
 ) -> None:
@@ -6759,10 +6759,9 @@ def test_a_comma_separated_batch_counts_toward_the_opt_in_model_cap() -> None:
     "route, model, fallbacks",
     [
         ("/v1/embeddings", "haiku,us", ()),
-        ("/queue/chat/completions", "haiku,us", ()),
         ("/v1/chat/completions", "region-optin", ("haiku,us",)),
     ],
-    ids=["embeddings", "queued_chat", "chat_fallback"],
+    ids=["embeddings", "chat_fallback"],
 )
 def test_a_model_group_named_with_a_comma_keeps_its_opt_in_where_the_name_is_never_split(
     judged_after_key_lookup: bool, route: str, model: str, fallbacks: tuple[str, ...]

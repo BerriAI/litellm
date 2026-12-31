@@ -393,6 +393,7 @@ _SERVED_MODEL_BUDGET_WAIVER_ROUTES: Final = frozenset(
     {
         "/chat/completions",
         "/v1/chat/completions",
+        "/queue/chat/completions",
         "/completions",
         "/v1/completions",
         "/responses",

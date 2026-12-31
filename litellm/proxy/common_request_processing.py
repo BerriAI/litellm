@@ -4174,10 +4174,6 @@ class ProxyBaseLLMRequestProcessing:
                     model=aliased_model, kwargs=self.data, header=request.headers.get(SCHEDULER_PRIORITY_HEADER)
                 )
             )
-        if self.queued:
-            self.queued_priority = self._resolve_queued_priority(llm_router, aliased_model)
-            self.data["priority"] = self.queued_priority
-
         litellm_call_id: Final = resolve_litellm_call_id(request.headers.get("x-litellm-call-id"))
         self.data["litellm_call_id"] = litellm_call_id
         bind_telemetry_call_id(litellm_call_id)
@@ -4186,6 +4182,9 @@ class ProxyBaseLLMRequestProcessing:
             user_api_key_dict=user_api_key_dict,
             requested_model=aliased_model,
         )
+        if self.queued:
+            self.queued_priority = self._resolve_queued_priority(llm_router, aliased_model)
+            self.data["priority"] = self.queued_priority
 
         ### AUTO STREAM USAGE TRACKING ###
         self.data.update(

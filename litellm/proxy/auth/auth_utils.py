@@ -997,9 +997,7 @@ _MAX_OPT_IN_FALLBACK_MODELS: Final = 100
 
 
 def runs_as_comma_batch(route: str | None, body_skips_batch: bool) -> bool:
-    return not body_skips_batch and (
-        route is None or (route.endswith("/chat/completions") and not route.startswith("/queue/"))
-    )
+    return not body_skips_batch and (route is None or route.endswith("/chat/completions"))
 
 
 def body_skips_comma_batch(route: str | None, request_fields: Mapping[str, object]) -> bool:

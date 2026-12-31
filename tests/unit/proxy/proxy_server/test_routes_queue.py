@@ -231,11 +231,14 @@ def test_queue_chat_completions_rejects_a_request_it_cannot_queue_as_an_invalid_
     payload: Final = {"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}], **priority_fields}
     with patch.object(router.scheduler, "add_request", wraps=router.scheduler.add_request) as add_request:
         with auth_as():
-            response: Final = client.post("/queue/chat/completions", json=payload)
+            response: Final = client.post(
+                "/queue/chat/completions", json=payload, headers={"x-litellm-call-id": "callers-own-call-id"}
+            )
     assert response.status_code == 400, response.text
     error: Final = response.json()["error"]
     assert (error["type"], error["param"]) == ("invalid_request_error", "priority")
     assert message in error["message"]
+    assert response.headers.get("x-litellm-call-id") == "callers-own-call-id"
     assert add_request.await_count == 0
 
 

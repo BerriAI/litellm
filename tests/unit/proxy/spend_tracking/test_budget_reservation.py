@@ -77,7 +77,9 @@ def _budgeted_token() -> UserAPIKeyAuth:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["/v1/messages", "/v1/chat/completions", "/anthropic/v1/messages"])
+@pytest.mark.parametrize(
+    "route", ["/v1/messages", "/v1/chat/completions", "/queue/chat/completions", "/anthropic/v1/messages"]
+)
 @pytest.mark.parametrize("oauth,operator,skip", [(True, False, True), (False, False, False), (True, True, False)])
 @pytest.mark.parametrize("api_rates", [False, True])
 @pytest.mark.parametrize(

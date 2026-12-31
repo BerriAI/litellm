@@ -81,6 +81,15 @@ async def test_supplied_prices_convert_to_usd_and_omitted_directions_stay_unpric
     assert result == expected
 
 
+async def test_queued_chat_requests_convert_prices_as_chat_requests_do() -> None:
+    body: Final = {"pricing_currency": "EUR", "input_cost_per_token": 0.5}
+
+    queued: Final = await usd_request_prices(body, "/queue/chat/completions", _lookup(_Feed(_feed())))
+
+    assert queued == await usd_request_prices(body, CHAT, _lookup(_Feed(_feed())))
+    assert queued == {"input_cost_per_token": 0.625}
+
+
 async def test_cross_rate_converts_through_eur() -> None:
     result: Final = await usd_request_prices(
         {"pricing_currency": "JPY", "input_cost_per_token": 200}, CHAT, _lookup(_Feed(_feed()))

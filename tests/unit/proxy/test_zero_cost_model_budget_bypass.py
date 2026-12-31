@@ -698,6 +698,7 @@ class TestOverBudgetRequestThroughModelGroupAlias:
 
 
 _CHAT: Final = "/v1/chat/completions"
+_QUEUE: Final = "/queue/chat/completions"
 _PERSISTENT_CHAT: Final = "/v1/litellm-chat/vercel-ai/chat"
 
 
@@ -727,6 +728,10 @@ _KEY_FREE: Final = {"aliases": {"free-key": "free-model"}}
         pytest.param("free-key", _KEY_FREE, {}, {}, True, id="key-alias-to-free"),
         pytest.param("free-team", {"team_model_aliases": {"free-team": "free-model"}}, {}, {}, True, id="team-to-free"),
         pytest.param("free-model", {"aliases": {"free-model": "paid-model"}}, {}, {}, False, id="key-alias-to-paid"),
+        pytest.param("free-key", _KEY_FREE, {"template": _QUEUE}, {}, True, id="queue-key-alias-to-free"),
+        pytest.param(
+            "free-model", {"aliases": {"free-model": "paid-model"}}, {"template": _QUEUE}, {}, False, id="queue-to-paid"
+        ),
         pytest.param(
             "free-model",
             {"aliases": {"free-model": "paid-model"}},
