@@ -3563,6 +3563,7 @@ dependencies = [
  "litellm-llms-types",
  "litellm-secret-value",
  "litellm-secrets",
+ "litellm-tracing",
  "moka",
  "reqwest",
  "rstest",
