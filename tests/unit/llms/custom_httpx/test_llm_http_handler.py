@@ -6415,7 +6415,7 @@ class _FailingPostLoopHook(CustomLogger):
 @pytest.mark.parametrize(
     "callback", [CustomLogger(), _FailingPostLoopHook()], ids=["post_hook_answers", "post_hook_raises"]
 )
-async def test_responses_agentic_followup_keeps_its_own_usage_for_a_plan_that_does_not_bill_every_round(
+async def test_responses_agentic_followup_bills_every_round_for_a_plan_that_does_not_opt_in(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, callback: CustomLogger
 ):
     from datetime import timezone
@@ -6426,6 +6426,29 @@ async def test_responses_agentic_followup_keeps_its_own_usage_for_a_plan_that_do
     monkeypatch.setattr(litellm, "callbacks", [])
     provider: Final = respx_mock.post("https://fake-vllm.test/v1/responses").mock(
         return_value=httpx.Response(200, json=_responses_round("resp_follow_up", 11, 4))
+    )
+
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="served-model",
+        messages=[{"role": "user", "content": "x"}],
+        stream=False,
+        call_type="aresponses",
+        start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        litellm_call_id="call-1",
+        function_id="call-1",
+    )
+    logging_obj.update_environment_variables(
+        model="served-model", optional_params={}, litellm_params={}, custom_llm_provider="hosted_vllm"
+    )
+    litellm.register_model(
+        {
+            "hosted_vllm/served-model": {
+                "litellm_provider": "hosted_vllm",
+                "mode": "chat",
+                "input_cost_per_token": 0.001,
+                "output_cost_per_token": 0.002,
+            }
+        }
     )
 
     served: Final = await BaseLLMHTTPHandler()._execute_responses_agentic_plan(
@@ -6444,15 +6467,7 @@ async def test_responses_agentic_followup_keeps_its_own_usage_for_a_plan_that_do
         ),
         model="hosted_vllm/served-model",
         response_api_optional_request_params={},
-        logging_obj=LiteLLMLoggingObj(
-            model="served-model",
-            messages=[{"role": "user", "content": "x"}],
-            stream=False,
-            call_type="aresponses",
-            start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
-            litellm_call_id="call-1",
-            function_id="call-1",
-        ),
+        logging_obj=logging_obj,
         kwargs={},
         depth=0,
         max_loops=3,
@@ -6464,9 +6479,8 @@ async def test_responses_agentic_followup_keeps_its_own_usage_for_a_plan_that_do
 
     assert provider.call_count == 1
     assert isinstance(served, ResponsesAPIResponse)
-    assert (served.usage.input_tokens, served.usage.output_tokens) == (11, 4)
-    assert served.usage.cost == pytest.approx(11 * 0.001 + 4 * 0.002)
-    assert served._hidden_params["response_cost"] == pytest.approx(11 * 0.001 + 4 * 0.002)
+    assert (served.usage.input_tokens, served.usage.output_tokens) == (5 + 11, 3 + 4)
+    assert served._hidden_params["response_cost"] == pytest.approx((5 + 11) * 0.001 + (3 + 4) * 0.002)
 
 
 def _messages_reply(message_id: str, input_tokens: int, output_tokens: int) -> dict[str, object]:

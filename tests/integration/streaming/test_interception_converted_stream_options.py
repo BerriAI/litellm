@@ -295,11 +295,15 @@ def _assert_restreamed(stream: _Stream, text: str, *, usage: Mapping[str, int] |
     return identity
 
 
-def _assert_responses_restreamed(stream: _Stream, text: str) -> str:
+def _responses_turn_total_tokens(model_calls: int) -> int:
+    return iv.RESPONSES_FIRST_USAGE["total_tokens"] + (model_calls - 1) * iv.RESPONSES_FOLLOWUP_USAGE["total_tokens"]
+
+
+def _assert_responses_restreamed(stream: _Stream, text: str, *, model_calls: int = 2) -> str:
     assert stream.status == 200, stream.text
     assert stream.deltas == text, stream.text
     completed: Final = stream.completed
-    assert _totals(object_value(completed["usage"])) == iv.RESPONSES_FOLLOWUP_USAGE["total_tokens"], completed
+    assert _totals(object_value(completed["usage"])) == _responses_turn_total_tokens(model_calls), completed
     return string_value(completed["id"])
 
 
@@ -489,7 +493,7 @@ def test_openai_sdk_responses_stream_through_web_search_keeps_stream_options_off
     (completed,) = [event for event in events if isinstance(event, ResponseCompletedEvent)]
     assert text == iv.answer(deployment.name), events
     usage: Final = completed.response.usage
-    assert usage is not None and usage.total_tokens == iv.RESPONSES_FOLLOWUP_USAGE["total_tokens"], completed
+    assert usage is not None and usage.total_tokens == _responses_turn_total_tokens(2), completed
     _assert_upstream(_upstream(rig, deployment), model_calls=2, searches=1)
     _assert_response_landed_once(deployment.model, completed.response.id)
 
@@ -538,7 +542,7 @@ def test_multi_round_responses_stream_through_web_search_bills_each_search(
     deployment: Final = _deploy(rig, scenario, "multi-search", priced=True)
     key: Final = scenario.key(models=[deployment.model])
     stream: Final = _post(rig, "/v1/responses", _responses_body(deployment), key=key)
-    _assert_responses_restreamed(stream, iv.answer(deployment.name))
+    _assert_responses_restreamed(stream, iv.answer(deployment.name), model_calls=3)
     received: Final = _upstream(rig, deployment)
     _assert_upstream(received, model_calls=3, searches=2)
     assert [search["query"] for search in received.searches] == [

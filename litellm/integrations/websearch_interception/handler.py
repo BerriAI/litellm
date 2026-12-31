@@ -1810,7 +1810,6 @@ class WebSearchInterceptionLogger(CustomLogger):
             run_agentic_loop=True,
             request_patch=request_patch,
             metadata={"tool_type": "websearch", "response_format": "responses"},
-            bills_every_round=True,
         )
 
     async def _build_responses_request_patch(

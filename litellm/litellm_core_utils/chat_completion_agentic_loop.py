@@ -443,12 +443,9 @@ def _billed_with_every_round(round_served: _Round, follow_up: _Round, logging_ob
     return billed
 
 
-def billed_responses_follow_up(
-    first_round: object, follow_up: object, logging_obj: object, plan: AgenticLoopPlan
-) -> object:
+def billed_responses_follow_up(first_round: object, follow_up: object, logging_obj: object) -> object:
     if not (
-        plan.bills_every_round
-        and isinstance(first_round, ResponsesAPIResponse)
+        isinstance(first_round, ResponsesAPIResponse)
         and isinstance(follow_up, ResponsesAPIResponse)
         and isinstance(logging_obj, LiteLLMLoggingObject)
     ):

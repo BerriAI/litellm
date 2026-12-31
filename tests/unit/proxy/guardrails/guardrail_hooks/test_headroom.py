@@ -1331,7 +1331,8 @@ async def test_responses_retrieval_bills_the_round_that_asked_for_the_retrieve_w
             kwargs={HEADROOM_REQUEST_CONTEXT_KEY: _issued_context(retrieve_hash)},
         )
 
-    billed: Final = billed_responses_follow_up(retrieve_round, answer_round, logging_obj, plan)
+    assert plan.run_agentic_loop
+    billed: Final = billed_responses_follow_up(retrieve_round, answer_round, logging_obj)
 
     assert isinstance(billed, ResponsesAPIResponse)
     assert billed.usage is not None

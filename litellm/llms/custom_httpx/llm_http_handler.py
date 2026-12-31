@@ -6984,9 +6984,9 @@ class BaseLLMHTTPHandler:
                         str(e),
                     )
                 else:
-                    return billed_responses_follow_up(first_round, hooked, logging_obj, plan)
+                    return billed_responses_follow_up(first_round, hooked, logging_obj)
 
-            return billed_responses_follow_up(first_round, response, logging_obj, plan)
+            return billed_responses_follow_up(first_round, response, logging_obj)
         finally:
             if callback is not None:
                 await self._run_agentic_loop_cleanup(
