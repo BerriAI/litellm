@@ -5,6 +5,8 @@ from typing import Final, Literal
 
 import litellm
 from litellm import verbose_logger
+from litellm.constants import VERTEX_DEFERRED_SERVICE_TIER
+from litellm.cost.batch.calculator import batch_cost_calculator
 from litellm.cost.shared.rate_keys import is_above_128k
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.shared.uplifts import get_vertex_regional_endpoint_uplift
@@ -227,7 +229,8 @@ def cost_per_token(
         - prompt_tokens: float, the number of input tokens
         - completion_tokens: float, the number of output tokens
         - service_tier: optional tier derived from Gemini trafficType
-          ("priority" for ON_DEMAND_PRIORITY, "flex" for FLEX/batch).
+          ("priority" for ON_DEMAND_PRIORITY, "flex" for FLEX/batch), or "deferred" for an
+          Interactions API call Google ran on the Deferred tier, which bills at the batch rates
         - vertex_location: the Vertex AI location serving the request; non-global
           locations apply the model's regional-endpoint uplift multiplier
         - row: the prices to bill instead of the model's cost map row
@@ -243,6 +246,15 @@ def cost_per_token(
     model_info: Final = (
         litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider) if row is None else row
     )
+
+    if service_tier is not None and service_tier.lower() == VERTEX_DEFERRED_SERVICE_TIER:
+        return batch_cost_calculator(
+            usage=usage,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            model_info=model_info,
+            vertex_location=vertex_location,
+        )
 
     ## HANDLE 128k+ PRICING
     input_cost_per_token_above_128k_tokens: Final = model_info.get("input_cost_per_token_above_128k_tokens")

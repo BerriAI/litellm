@@ -1275,6 +1275,15 @@ _NEON_USAGE: Final = {
 }
 
 
+def _neon_standard_cost() -> float:
+    row: Final = litellm.model_cost["vertex_ai/gemini-4-neon"]
+    return (
+        (1000 - 400) * row["input_cost_per_token"]
+        + 400 * row["cache_read_input_token_cost"]
+        + (300 + 100) * row["output_cost_per_token"]
+    )
+
+
 async def _billed_neon_interaction(
     respx_mock: MockRouter, monkeypatch: pytest.MonkeyPatch, request_tier: Mapping[str, object], served_tier: str | None
 ) -> tuple[Mapping[str, object], object, _LoggedCost]:
@@ -1338,3 +1347,28 @@ async def test_a_vertex_interaction_sends_the_requested_service_tier_and_returns
         "service_tier": "deferred",
     }
     assert getattr(response, "service_tier") == "deferred"
+
+
+@pytest.mark.parametrize(
+    ("request_tier", "served_tier", "share_of_standard"),
+    [
+        pytest.param({"service_tier": "deferred"}, "deferred", 0.5, id="deferred-requested-and-served"),
+        pytest.param({"extra_body": {"service_tier": "deferred"}}, "deferred", 0.5, id="deferred-via-extra-body"),
+        pytest.param({"service_tier": "deferred"}, None, 0.5, id="deferred-requested-no-echo"),
+        pytest.param({"service_tier": "standard"}, "standard", 1.0, id="standard"),
+        pytest.param({}, None, 1.0, id="no-tier"),
+        pytest.param({"service_tier": "deferred"}, "standard", 1.0, id="google-served-standard"),
+    ],
+)
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.asyncio
+async def test_a_deferred_vertex_interaction_bills_half_the_standard_rate_cached_reads_included(
+    respx_mock: MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    request_tier: Mapping[str, object],
+    served_tier: str | None,
+    share_of_standard: float,
+) -> None:
+    _, _, cost = await _billed_neon_interaction(respx_mock, monkeypatch, request_tier, served_tier)
+
+    assert cost.response_cost == pytest.approx(_neon_standard_cost() * share_of_standard)

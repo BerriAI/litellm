@@ -311,7 +311,14 @@ pub(crate) struct RequestedPricing {
 /// that names a priced tier wins, one that names base pricing means standard, and otherwise the request decides, `auto`
 /// meaning standard
 pub fn billable_tier(requested: Option<&str>, served: Option<&str>) -> Option<String> {
-    const PRICED: [&str; 5] = ["flex", "balanced", "priority", "fast", "ultrafast"];
+    const PRICED: [&str; 6] = [
+        "flex",
+        "balanced",
+        "priority",
+        "fast",
+        "ultrafast",
+        "deferred",
+    ];
     const BASE: [&str; 2] = ["default", "standard"];
     let served = served.map(str::to_lowercase);
     match served.as_deref() {
@@ -1270,6 +1277,7 @@ mod tests {
     #[rstest]
     #[case::the_request_decides_when_the_usage_is_silent(Some("priority"), None, Some("priority"))]
     #[case::a_served_priced_tier_wins(Some("flex"), Some("Priority"), Some("priority"))]
+    #[case::a_served_deferred_tier_wins(None, Some("deferred"), Some("deferred"))]
     #[case::a_served_base_tier_means_standard(Some("priority"), Some("standard"), None)]
     #[case::auto_means_standard(Some("AUTO"), None, None)]
     #[case::an_unknown_served_tier_leaves_it_to_the_request(
