@@ -589,7 +589,9 @@ def configured_databricks_auth_a_caller_overrides(
         for key in sorted(DATABRICKS_OAUTH_KWARGS_KEYS)
         if key not in kwargs and configures_credential(key, kwargs, deployment_params, applied_defaults)
     )
-    called_provider: Final = deployment_provider({**deployment_params, **only(kwargs, "custom_llm_provider")})
+    called_provider: Final = deployment_provider(
+        {**deployment_params, **only(defaults, "custom_llm_provider"), **only(kwargs, "custom_llm_provider")}
+    )
     replaces_key: Final = (
         caller_pair
         and surely_calls_databricks(called_provider, deployment_params, kwargs)

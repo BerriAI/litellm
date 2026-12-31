@@ -33,7 +33,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     is_blank_configurable_credential,
     is_blank_credential,
 )
-from litellm.litellm_core_utils.core_helpers import prompt_management_callback_names
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, prompt_management_callback_names
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.custom_logger_registry import CustomLoggerRegistry
 from litellm.litellm_core_utils.get_litellm_params import DATABRICKS_OAUTH_KWARGS_KEYS
@@ -263,21 +263,21 @@ _DATABRICKS_CONFIGURED_AUTH_FIELDS: Final = frozenset(
 
 
 def _without_configured_databricks_auth(
-    config_base: Mapping[str, object], request_params: Mapping[str, object]
+    config_base: Mapping[str, object], request_params: Mapping[str, object], retarget: Mapping[str, object]
 ) -> dict[str, object]:  # mutable-ok: the merge base the probe params are built on
     """A probe that sends any part of its own Databricks pair is authenticated by that pair alone, as a routed request
     is, so the configured key, pair and stored credential stay out while the stored credential's other values stay.
     A probe that chose its own endpoint gets no configured pair, from the deployment or a stored credential."""
     sends_pair: Final = any(not is_blank_credential(request_params.get(key)) for key in DATABRICKS_OAUTH_KWARGS_KEYS)
     chose_endpoint: Final = any(not is_blank_credential(request_params.get(key)) for key in ("api_base", "base_url"))
-    if not _may_probe_databricks(config_base, request_params) or not (sends_pair or chose_endpoint):
+    if not _may_probe_databricks(config_base, request_params, retarget) or not (sends_pair or chose_endpoint):
         return dict(config_base)
     name: Final = config_base.get("litellm_credential_name")
     stored: Final = CredentialAccessor.get_credential_values(name) if isinstance(name, str) and name else {}
     configured: Final = {**config_base, **stored}
     if not sends_pair and not any(configured.get(key) for key in DATABRICKS_OAUTH_KWARGS_KEYS):
         return dict(config_base)
-    dropped: Final = _configured_auth_a_probe_replaces(config_base, request_params)
+    dropped: Final = _configured_auth_a_probe_replaces(config_base, request_params, retarget)
     if not sends_pair:
         return {key: value for key, value in config_base.items() if key not in dropped}
     return {key: value for key, value in configured.items() if key not in dropped}
@@ -292,7 +292,10 @@ def _configured_auth_a_probe_replaces(*params: Mapping[str, object]) -> frozense
 
 
 def _without_a_stored_databricks_pair_at_a_probe_endpoint(
-    probe_params: Mapping[str, object], request_params: Mapping[str, object], config_base: Mapping[str, object]
+    probe_params: Mapping[str, object],
+    request_params: Mapping[str, object],
+    config_base: Mapping[str, object],
+    retarget: Mapping[str, object],
 ) -> dict[str, object]:  # mutable-ok: the probe params the health check is built from
     """A probe that chose its own endpoint or sends any part of its own pair never loads a stored credential holding a
     Databricks pair, whoever named it, since the stored pair would go to that endpoint's token URL or complete the
@@ -302,15 +305,22 @@ def _without_a_stored_databricks_pair_at_a_probe_endpoint(
     name: Final = probe_params.get("litellm_credential_name")
     if not (chose_endpoint or sends_pair) or not isinstance(name, str):
         return dict(probe_params)
-    if not _may_probe_databricks(config_base, probe_params):
+    if not _may_probe_databricks(config_base, probe_params, retarget):
         return dict(probe_params)
     stored: Final = CredentialAccessor.get_credential_values(name) if name else {}
-    dropped: Final = _configured_auth_a_probe_replaces(config_base, probe_params)
+    dropped: Final = _configured_auth_a_probe_replaces(config_base, probe_params, retarget)
     held: Final = (dropped - {"litellm_credential_name"}) if sends_pair else DATABRICKS_OAUTH_KWARGS_KEYS
     if not any(stored.get(key) for key in held):
         return dict(probe_params)
     kept: Final = {} if chose_endpoint else {key: value for key, value in stored.items() if key not in dropped}
     return {**kept, **{key: value for key, value in probe_params.items() if key != "litellm_credential_name"}}
+
+
+def _health_check_retarget(model_info: Mapping[str, object]) -> Mapping[str, object]:
+    """The params ``update_litellm_params_for_health_check`` lays over the probe, which can change its provider."""
+    params: Final = as_str_mapping(model_info.get("health_check_params")) or {}
+    model: Final = model_info.get("health_check_model")
+    return {**params, **({} if model is None else {"model": model})}
 
 
 def _may_probe_databricks(*params: Mapping[str, object]) -> bool:
@@ -2853,6 +2863,8 @@ async def test_model_connection(
                 }
             )
         )
+        resolved_model_info: Final = loaded_model_info if loaded_model_info is not None else model_info
+        retarget: Final = _health_check_retarget(_OBJECT_MAPPING.validate_python(resolved_model_info or {}))
         # Merge: config params (from proxy config) as base, request params override
         config_base: Final = _without_configured_databricks_auth(
             _config_base_for_health_check(
@@ -2862,6 +2874,7 @@ async def test_model_connection(
                 selected_by_id=selected_by_id,
             ),
             _OBJECT_MAPPING.validate_python(request_litellm_params),
+            retarget,
         )
         request_params: Final = _OBJECT_MAPPING.validate_python(
             CustomPricingLiteLLMParams.strip_custom_pricing_fields(
@@ -2880,9 +2893,9 @@ async def test_model_connection(
             },
             request_params,
             config_base,
+            retarget,
         )
 
-        resolved_model_info: Final = loaded_model_info if loaded_model_info is not None else model_info
         probe_model_info: Final = _model_info_for_mode_resolution(
             _OBJECT_MAPPING.validate_python(resolved_model_info or {}),
             stored_params=_OBJECT_MAPPING.validate_python(config_litellm_params),

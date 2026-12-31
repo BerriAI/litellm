@@ -712,19 +712,39 @@ async def test_caller_pair_replaces_a_configured_api_key(respx_mock: respx.MockR
 
 
 @pytest.mark.asyncio
-async def test_caller_pair_keeps_the_configured_api_key_when_the_caller_switches_the_provider(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+@pytest.mark.parametrize(
+    ("router_defaults", "caller_provider"),
+    [({}, {"custom_llm_provider": "openai"}), ({"custom_llm_provider": "openai"}, {})],
+    ids=["caller_provider", "router_default_provider"],
+)
+async def test_caller_pair_keeps_the_configured_api_key_when_the_call_switches_the_provider(
+    router_defaults: dict[str, str],
+    caller_provider: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
 ) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "proxy-env-openai-key")
     chat: Final = respx_mock.post(_CHAT_URL_A).respond(json=_CHAT_RESPONSE_A)
-    router: Final = _oauth_router({"api_key": "deployment-pat"})
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "oauth-model",
+                "litellm_params": {
+                    "model": "databricks/dbrx-instruct",
+                    "api_base": _BASE_A,
+                    "api_key": "deployment-pat",
+                },
+            }
+        ],
+        default_litellm_params=router_defaults,
+    )
 
     _ = await router.acompletion(
         model="oauth-model",
         messages=[{"role": "user", "content": "hi"}],
-        custom_llm_provider="openai",
         databricks_client_id="caller-id",
         databricks_client_secret="caller-secret",
+        **caller_provider,
     )
 
     assert chat.calls.last.request.headers["Authorization"] == "Bearer deployment-pat"

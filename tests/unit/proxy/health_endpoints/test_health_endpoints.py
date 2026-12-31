@@ -744,8 +744,20 @@ async def test_test_model_connection_probe_pair_replaces_a_named_stored_api_key(
     ],
     ids=["full_pair", "client_id_alone"],
 )
+@pytest.mark.parametrize(
+    ("probe_model", "health_check"),
+    [
+        ("openai/gpt-4o-mini", {}),
+        ("databricks/dbrx-instruct", {"health_check_model": "openai/gpt-4o-mini"}),
+        ("databricks/dbrx-instruct", {"health_check_params": {"custom_llm_provider": "openai"}}),
+    ],
+    ids=["probe_model", "health_check_model", "health_check_params_provider"],
+)
 async def test_test_model_connection_keeps_the_configured_key_when_the_probe_switches_to_another_provider(
-    sent_pair: Mapping[str, str], monkeypatch: pytest.MonkeyPatch
+    sent_pair: Mapping[str, str],
+    probe_model: str,
+    health_check: Mapping[str, object],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setenv("OPENAI_API_KEY", "proxy-env-openai-key")
@@ -758,7 +770,7 @@ async def test_test_model_connection_keeps_the_configured_key_when_the_probe_swi
                     "api_base": _DBX_BASE,
                     "api_key": "configured-pat",
                 },
-                "model_info": {"id": "dbx-pat"},
+                "model_info": {"id": "dbx-pat", **health_check},
             }
         ]
     )
@@ -776,7 +788,7 @@ async def test_test_model_connection_keeps_the_configured_key_when_the_probe_swi
         await health_test_model_connection(
             request=MagicMock(),
             mode="chat",
-            litellm_params={"model": "openai/gpt-4o-mini", **sent_pair},
+            litellm_params={"model": probe_model, **sent_pair},
             model_info={"id": "dbx-pat"},
             user_api_key_dict=admin,
         )
