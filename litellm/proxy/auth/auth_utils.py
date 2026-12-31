@@ -46,7 +46,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     is_credential_string,
 )
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS, STORED_S3_BUCKET_PARAM
-from litellm.litellm_core_utils.core_helpers import prompt_management_callback_names
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, prompt_management_callback_names
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, reject_api_key_secret_reference
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -58,6 +58,10 @@ from litellm.litellm_core_utils.url_utils import (
 )
 from litellm.llms.azure.passthrough.transformation import AZURE_DEPLOYMENT_SEGMENT, azure_router_model_in_endpoint
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
+from litellm.llms.sap.credentials import (
+    credential_document_names_server_files,
+    reject_credential_document_naming_server_files,
+)
 from litellm.proxy._types import *
 from litellm.proxy.auth.route_checks import GEMINI_V1_ACTION_ROUTE, RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import (
@@ -138,9 +142,37 @@ def pass_through_serving_entries(
     return tuple(endpoint for endpoint in entries if pass_through_entry_serves(endpoint, route, as_get))
 
 
+def _forwarded_by_a_closed_entry(
+    endpoints: Sequence[object], route: str, request: Request, *, default_auth: bool
+) -> bool:
+    """The handler forwards with the first registered entry for the path. When that is a broader include_subpath
+    entry, its own auth setting decides, since the registry stores a missing auth and auth: false alike."""
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
+
+    method: Final[object] = request.scope.get("method")
+    forwarding: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(
+        route=route, method=method if isinstance(method, str) else None
+    )
+    if forwarding is None or forwarding.get("type") == "exact":
+        return forwarding is not None and forwarding.get("auth") is True
+    parent_path: Final = forwarding.get("path")
+    parents: Final = tuple(
+        entry
+        for entry in pass_through_serving_entries(
+            endpoints, parent_path if isinstance(parent_path, str) else "", request
+        )
+        if entry.get("include_subpath") is True
+    )
+    return not parents or any(pass_through_auth_enabled(entry, default=default_auth) for entry in parents)
+
+
 def pass_through_request_is_open(
     endpoints: Sequence[object], route: str, request: Request, *, default_auth: bool
 ) -> bool:
+    if not request_dispatched_to_pass_through_endpoint(request) or _forwarded_by_a_closed_entry(
+        endpoints, route, request, default_auth=default_auth
+    ):
+        return False
     serving: Final = pass_through_serving_entries(endpoints, route, request)
     return bool(serving) and not any(pass_through_auth_enabled(endpoint, default=default_auth) for endpoint in serving)
 
@@ -459,6 +491,14 @@ _DEPLOYMENT_LIST: Final = TypeAdapter(tuple[DeploymentTypedDict, ...], config=Co
 def _model_group_deployments(
     model: str, llm_router: Router, team_id: str | None = None
 ) -> Sequence[DeploymentTypedDict]:
+    return _routed_group_deployments(model, llm_router, team_id) or _deployments_serving_litellm_model(
+        model, llm_router, team_id
+    )
+
+
+def _routed_group_deployments(
+    model: str, llm_router: Router, team_id: str | None = None
+) -> Sequence[DeploymentTypedDict]:
     registry: Final = llm_router.registry()
     provider_group: Final = model.split("/", 1)[0]
     if team_id is not None and registry.routing_group(model) is None:
@@ -472,6 +512,21 @@ def _model_group_deployments(
         or (registry.deployments(provider_group, team_id=team_id) if provider_group in provider_list else None)
         or ()
     )
+
+
+def _deployments_serving_litellm_model(
+    model: str, llm_router: Router, team_id: str | None
+) -> Sequence[DeploymentTypedDict]:
+    """The deployments the proxy serves a provider model name with when no group or wildcard has that name."""
+    return tuple(
+        deployment
+        for deployment in llm_router.registry().deployments(team_id=team_id) or ()
+        if _configured_model(deployment["litellm_params"]) == model
+    )
+
+
+def _configured_model(litellm_params: Mapping[str, object]) -> object:
+    return litellm_params.get("model")
 
 
 _VERTEX_TARGET_READING_PROVIDERS: Final[frozenset[str]] = frozenset(
@@ -538,8 +593,16 @@ def _leaves_aws_region_to_caller(litellm_params: Mapping[str, object]) -> bool:
     )
 
 
+def _never_reads_aws_fields(litellm_params: Mapping[str, object]) -> bool:
+    provider: Final = _deployment_provider(litellm_params)
+    return provider is not None and provider not in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
+
+
 def _deployment_allows(param: str, request_body_value: object, litellm_params: LiteLLMParamsTypedDict) -> bool:
-    return (param == "aws_region_name" and _leaves_aws_region_to_caller(litellm_params)) or _is_param_allowed(
+    return (
+        param == "aws_region_name"
+        and (_leaves_aws_region_to_caller(litellm_params) or _never_reads_aws_fields(litellm_params))
+    ) or _is_param_allowed(
         param=param,
         request_body_value=request_body_value,
         configurable_clientside_auth_params=deployment_clientside_auth_params(litellm_params),
@@ -927,7 +990,9 @@ def _routed_opt_in_hop(
 ) -> tuple[frozenset[str], frozenset[str]]:
     frontier, reached = frontier_and_reached
     llm_router, team_id = router_and_team
-    deployments: Final = chain.from_iterable(_model_group_deployments(model, llm_router, team_id) for model in frontier)
+    deployments: Final = chain.from_iterable(
+        _routed_group_deployments(model, llm_router, team_id) for model in frontier
+    )
     routed_groups: Final = frozenset(deployment["model_name"] for deployment in deployments) - reached
     fallbacks: Final = frozenset[str]().union(
         *(router_fallback_model_names(name, llm_router, _EVERY_FALLBACK_TYPE) for name in routed_groups)
@@ -1165,6 +1230,22 @@ def _is_credential_document(api_key: object) -> bool:
         return True
 
 
+def reject_non_admin_server_file_key(values: Mapping[str, object] | None, user_api_key_dict: UserAPIKeyAuth) -> None:
+    if values is None or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    embedding_config: Final = as_str_mapping(values.get("litellm_embedding_config")) or {}
+    if any(credential_document_names_server_files(saved.get("api_key")) for saved in (values, embedding_config)):
+        raise ProxyException(
+            message=(
+                "Only proxy admins can save an api_key credential document that names certificate or key files on "
+                "the server. Put the PEM inline in the document's certificate and key fields instead."
+            ),
+            type=ProxyErrorTypes.auth_error.value,
+            code=status.HTTP_403_FORBIDDEN,
+            param="api_key",
+        )
+
+
 def reject_unopted_credential_document(api_key: object, general_settings: Mapping[str, object]) -> None:
     """A fallback may use a different provider, so a model group's permission cannot authorize a document."""
     if general_settings.get("allow_client_side_credentials") is not True and _is_credential_document(api_key):
@@ -1208,6 +1289,7 @@ def _check_banned_params(
             _reject_secret_references(body)
     if "api_key" in body:
         reject_unopted_credential_document(body["api_key"], general_settings)
+        reject_credential_document_naming_server_files(body["api_key"])
     for param in banned_params:
         if param not in body:
             continue
@@ -1616,6 +1698,7 @@ def is_request_body_safe(
         opt_in_groups=opt_in_groups,
         defer_model_checks=defer_model_checks,
     )
+    _reject_user_config_redis(request_body.get("user_config"))
     litellm_params: Final = _coerce_metadata_to_dict(request_body.get("litellm_params"))
     if litellm_params is not None:
         _reject_request_credential_params(litellm_params, manages_deployments=manages_deployments)
@@ -1634,6 +1717,7 @@ def is_request_body_safe(
             )
     for user_config_params in _user_config_litellm_params(request_body):
         reject_api_key_secret_reference(user_config_params)
+        reject_credential_document_naming_server_files(user_config_params.get("api_key"))
         _reject_user_config_secret_references(user_config_params)
     _reject_gigachat_auth_url_without_own_credential(request_body)
     return True
@@ -1675,6 +1759,21 @@ def _mappings_within(value: object, depth: int) -> Iterator[Mapping[str, object]
 
 def _fallbacks_only(extra_body: Mapping[str, object]) -> Mapping[str, object]:
     return MappingProxyType({key: value for key, value in extra_body.items() if key == "fallbacks"})
+
+
+_USER_CONFIG_REDIS_SETTINGS: Final = ("redis_url", "redis_host", "redis_port", "redis_password", "redis_db")
+
+
+def _reject_user_config_redis(user_config: object) -> None:
+    """The router a request's ``user_config`` builds fills any Redis setting it leaves out from the proxy's own
+    ``REDIS_*`` environment, so a Redis the request names would receive the proxy's Redis credentials."""
+    config: Final = _coerce_metadata_to_dict(user_config) or {}
+    named: Final = next((setting for setting in _USER_CONFIG_REDIS_SETTINGS if config.get(setting) is not None), None)
+    if named is not None:
+        raise ValueError(
+            f"Rejected Request: user_config.{named} is not allowed in the request body, since the proxy connects "
+            "only to a Redis its admin configures."
+        )
 
 
 def _stored_credential_name_only(params: Mapping[str, object]) -> Mapping[str, object]:
@@ -2156,6 +2255,14 @@ def route_in_additonal_public_routes(current_route: str):
         return False
 
 
+def route_without_root_path(path: str, root_path: str) -> str:
+    # Starlette's get_route_path: auth must see the route the request is dispatched to, so root_path
+    # comes off only as written and on a whole segment.
+    if root_path and (path == root_path or path.startswith(root_path + "/")):
+        return path[len(root_path) :] or "/"
+    return path
+
+
 def get_request_route(request: Request) -> str:
     """
     Resolve the request route from the ASGI scope, with ``root_path`` stripped.
@@ -2176,16 +2283,13 @@ def get_request_route(request: Request) -> str:
         if not isinstance(scope, dict):
             return str(request.url.path)
         scope_fields: Final[Mapping[str, object]] = MappingProxyType(scope)
-        raw_path: Final[str] = str(scope_fields.get("path", request.url.path))
-        root_path: Final[str] = str(scope_fields.get("app_root_path", scope_fields.get("root_path", "")))
+        raw_path: Final = scope_fields.get("path")
         if not isinstance(raw_path, str):
             return str(request.url.path)
-        # Starlette's get_route_path: auth must see the route the request is dispatched to, so root_path
-        # comes off only as written and on a whole segment.
-        if root_path and (raw_path == root_path or raw_path.startswith(root_path + "/")):
-            stripped: Final = raw_path[len(root_path) :]
-            return stripped or "/"
-        return raw_path
+        return route_without_root_path(
+            raw_path,
+            str(scope_fields.get("app_root_path", scope_fields.get("root_path", ""))),
+        )
     except Exception as e:
         verbose_proxy_logger.debug(
             "error on get_request_route: %s, defaulting to request.url.path=%s", e, request.url.path
@@ -3156,13 +3260,13 @@ def _get_customer_id_from_standard_headers(
     for standard_header in STANDARD_CUSTOMER_ID_HEADERS:
         for header_name, header_value in request_headers.items():
             if header_name.lower() == standard_header.lower():
-                user_id_str = _coerce_user_id_to_str(header_value)
+                user_id_str = coerce_user_id_to_str(header_value)
                 if user_id_str:
                     return user_id_str
     return None
 
 
-def _coerce_user_id_to_str(value: object) -> str | None:
+def coerce_user_id_to_str(value: object) -> str | None:
     """Return a usable end-user identifier string, or None if the value isn't one.
 
     Always drops non-string structured values (dict/list/tuple/set) because
@@ -3231,20 +3335,20 @@ def get_end_user_id_from_request_body(
         if isinstance(custom_header_name_to_check, list):
             headers_lower: Final = {k.lower(): v for k, v in request_headers.items()}
             for expected_header in custom_header_name_to_check:
-                user_id_str = _coerce_user_id_to_str(headers_lower.get(expected_header))
+                user_id_str = coerce_user_id_to_str(headers_lower.get(expected_header))
                 if user_id_str:
                     return user_id_str
 
         elif isinstance(custom_header_name_to_check, str):
             for header_name, header_value in request_headers.items():
                 if header_name.lower() == custom_header_name_to_check.lower():
-                    user_id_str = _coerce_user_id_to_str(header_value)
+                    user_id_str = coerce_user_id_to_str(header_value)
                     if user_id_str:
                         return user_id_str
 
     # Check 3: 'user' field in request_body (commonly OpenAI)
     if "user" in request_body:
-        user_id_str = _coerce_user_id_to_str(request_body["user"])
+        user_id_str = coerce_user_id_to_str(request_body["user"])
         if user_id_str:
             return user_id_str
 
@@ -3261,13 +3365,13 @@ def get_end_user_id_from_request_body(
 
     # Check 4: 'litellm_metadata.user' in request_body (commonly Anthropic)
     litellm_metadata: Final = _as_dict(request_body.get("litellm_metadata"))
-    user_id_str = _coerce_user_id_to_str(litellm_metadata.get("user"))
+    user_id_str = coerce_user_id_to_str(litellm_metadata.get("user"))
     if user_id_str:
         return user_id_str
 
     # Check 5: 'metadata.user_id' in request_body (another common pattern)
     metadata_dict: Final = _as_dict(request_body.get("metadata"))
-    user_id_str = _coerce_user_id_to_str(metadata_dict.get("user_id"))
+    user_id_str = coerce_user_id_to_str(metadata_dict.get("user_id"))
     if user_id_str:
         return user_id_str
 
@@ -3276,7 +3380,7 @@ def get_end_user_id_from_request_body(
     # Only use this for end-user identification in trusted environments where you control
     # the calling application. For untrusted callers, prefer using headers or server-side
     # middleware to set the end_user_id to prevent impersonation.
-    user_id_str = _coerce_user_id_to_str(request_body.get("safety_identifier"))
+    user_id_str = coerce_user_id_to_str(request_body.get("safety_identifier"))
     if user_id_str:
         return user_id_str
 
