@@ -111,6 +111,26 @@ def test_defs_unpacked_with_many_nested_defs_blocks_pointing_back_at_a_large_def
     assert defs_unpacked(schema)["properties"]["x"]["properties"]["n0"]["properties"] == {"r": {"$ref": "#/$defs/T"}}
 
 
+SCOPES_ON_ONE_CHAIN: Final = 200
+
+
+@pytest.mark.benchmark
+def test_defs_unpacked_with_many_nested_defs_blocks_pointing_at_one_long_ref_chain() -> None:
+    schema: Final = {
+        "type": "object",
+        "properties": {
+            f"p{i}": {"type": "object", "$defs": {"L": {"type": "string"}}, "properties": {"r": {"$ref": "#/$defs/T0"}}}
+            for i in range(SCOPES_ON_ONE_CHAIN)
+        },
+        "$defs": {
+            **{f"T{i}": {"$ref": f"#/$defs/T{i + 1}"} for i in range(REF_CHAIN_LINKS)},
+            f"T{REF_CHAIN_LINKS}": {"type": "string"},
+        },
+    }
+
+    assert defs_unpacked(schema)["properties"]["p0"]["properties"] == {"r": {"type": "string"}}
+
+
 CHAINED_CODE_RUNS: Final = 2_000
 
 

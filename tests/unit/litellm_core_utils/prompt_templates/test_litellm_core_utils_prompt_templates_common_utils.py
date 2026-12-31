@@ -1890,10 +1890,15 @@ def test_unpack_defs_charges_every_ref_for_each_ref_only_def_it_skips(own_defs: 
             },
             ("A0", "A1", "A2", "A1", "A2", "B0", "A1", "A2"),
         ),
-        (("C0",), {"C0": {"$ref": "#/$defs/C1"}, "C1": {"$ref": "#/$defs/C0"}}, ("C0", "C1")),
+        (("C",), {"C": {"$ref": "#/$defs/Loop"}, "Loop": {"$ref": "#/$defs/C"}}, ("C", "Loop")),
+        (
+            ("Tail",),
+            {"Tail": {"$ref": "#/$defs/C"}, "C": {"$ref": "#/$defs/Loop"}, "Loop": {"$ref": "#/$defs/C"}},
+            ("Tail", "C", "Loop"),
+        ),
         (("A",), {"A": {"$ref": "#/$defs/B"}, "B": {"$ref": "#/$defs/Missing"}}, ("A", "B")),
     ],
-    ids=["refs-into-one-chain", "cycle", "unresolved-end"],
+    ids=["refs-into-one-chain", "cycle", "tail-into-cycle", "unresolved-end"],
 )
 def test_unpack_defs_charges_each_annotated_ref_every_ref_only_def_it_passes(
     refs: tuple[str, ...], defs: dict[str, object], copied: tuple[str, ...]
@@ -1909,6 +1914,89 @@ def test_unpack_defs_charges_each_annotated_ref_every_ref_only_def_it_passes(
     assert inlined_bytes == sum(
         common_utils._estimate_json_bytes({**cast(dict, defs[name]), **annotation}) for name in copied
     )
+
+
+@pytest.mark.parametrize("shadowing_first", [False, True])
+@pytest.mark.parametrize("redefined", ["T1", "T2"])
+def test_defs_unpacked_follows_a_ref_only_chain_again_in_a_nested_defs_block_that_redefines_one_of_its_links(
+    shadowing_first: bool, redefined: str
+) -> None:
+    plain: Final = {"type": "object", "properties": {"r": {"$ref": "#/$defs/T0"}}}
+    shadowing: Final = {
+        "type": "object",
+        "$defs": {redefined: {"type": "integer"}},
+        "properties": {"r": {"$ref": "#/$defs/T0"}},
+    }
+    order: Final = ("shadowing", "plain", "other") if shadowing_first else ("plain", "shadowing", "other")
+    objects: Final = {"plain": plain, "shadowing": shadowing, "other": {**plain, "$defs": {"L": {"type": "string"}}}}
+    schema: Final = {
+        "type": "object",
+        "properties": {name: objects[name] for name in order},
+        "$defs": {"T0": {"$ref": "#/$defs/T1"}, "T1": {"$ref": "#/$defs/T2"}, "T2": {"type": "string"}},
+    }
+
+    properties: Final = defs_unpacked(schema)["properties"]
+
+    assert properties["plain"]["properties"]["r"] == {"type": "string"}
+    assert properties["shadowing"]["properties"]["r"] == {"type": "integer"}
+    assert properties["other"]["properties"]["r"] == {"type": "string"}
+
+
+def test_defs_unpacked_keeps_a_nested_defs_block_that_redefines_the_first_link_of_a_chain_to_itself() -> None:
+    schema: Final = {
+        "type": "object",
+        "properties": {
+            "own": {
+                "type": "object",
+                "$defs": {"T0": {"$ref": "#/$defs/N"}, "N": {"type": "integer"}},
+                "properties": {"r": {"$ref": "#/$defs/T0"}},
+            },
+            "outer": {
+                "type": "object",
+                "properties": {"x": {"type": "object", "properties": {"r": {"$ref": "#/$defs/T0"}}}},
+            },
+        },
+        "$defs": {"T0": {"$ref": "#/$defs/T1"}, "T1": {"type": "string"}},
+    }
+
+    properties: Final = defs_unpacked(schema)["properties"]
+
+    assert properties["own"]["properties"]["r"] == {"type": "integer"}
+    assert properties["outer"]["properties"]["x"]["properties"]["r"] == {"type": "string"}
+
+
+def test_unpack_defs_cuts_a_ref_only_cycle_where_each_ref_enters_it_in_a_nested_defs_block() -> None:
+    schema: Final = {
+        "properties": {
+            "f0": {
+                "allOf": [
+                    {
+                        "properties": {"p2": {"$ref": "#/definitions/Pong"}},
+                        "definitions": {"Second": {"$ref": "#/$defs/First"}, "First": {"$ref": "#/$defs/Ping"}},
+                    }
+                ]
+            }
+        },
+        "definitions": {"Ping": {"$ref": "#/definitions/Pong"}},
+    }
+
+    unpack_defs(schema, {"Pong": {"$ref": "#/definitions/Ping"}}, max_inlined_bytes=10_000_000)
+
+    assert schema["properties"]["f0"]["allOf"][0] == {
+        "properties": {"p2": {"$ref": "#/definitions/Pong"}},
+        "definitions": {"Second": {"$ref": "#/definitions/Ping"}, "First": {"$ref": "#/definitions/Ping"}},
+    }
+
+
+def test_unpack_defs_reports_a_ref_to_a_non_schema_that_a_ref_only_chain_would_reach_after_it() -> None:
+    schema: Final = {
+        "type": "object",
+        "properties": {"x": {"$ref": "#/$defs/A"}, "y": {"$ref": "#/$defs/Y"}, "z": {"$ref": "#/$defs/Z"}},
+    }
+    defs: Final = {"A": {"$ref": "#/$defs/B"}, "B": {"type": "string"}, "Y": {"description": "x" * 60}, "Z": ["x"]}
+
+    with pytest.raises(common_utils.DefsRefTargetNotASchemaError):
+        unpack_defs(schema, defs, max_inlined_bytes=100)
 
 
 def test_unpack_defs_reports_a_ref_to_a_non_schema_before_a_ref_only_chain_reaches_an_oversized_definition() -> None:
