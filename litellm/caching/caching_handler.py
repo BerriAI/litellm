@@ -1789,6 +1789,7 @@ class LLMCachingHandler:
         else:
             litellm_params["preset_cache_key"] = None
 
+        logging_obj.model_call_details.pop("model_id", None)
         logging_obj.update_environment_variables(
             model=model,
             user=kwargs.get("user", None),
