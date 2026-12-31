@@ -50,7 +50,9 @@ from litellm import _logging as litellm_logger_settings
 from litellm._internal_context import current_request_parent_otel_span, in_post_response_phase
 from litellm._logging import format_base64_size, session_id_var, trace_id_var, verbose_logger
 from litellm._service_logger import ServiceLogging
+from litellm._version import version as litellm_version
 from litellm.caching.caching import Cache, DualCache
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import (
     FAILED_PROMPT_TOKEN_ESTIMATE_KEY,
     KUBERNETES_POD_ROUTING_KEY,
@@ -1030,10 +1032,15 @@ async def test_a_cache_hit_logs_the_api_base_without_its_userinfo_password(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
     recorder: Final = _LoggedCallRecorder()
+    cache: Final = Cache(type="local")
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "callbacks", [recorder])
-    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    monkeypatch.setattr(litellm, "cache", cache)
     respx_mock.post(host="host.test", path="/v1/chat/completions").respond(200, json=_OPENAI_ANSWER)
+
+    async def cache_written() -> None:
+        while not cast(InMemoryCache, cache.cache).cache_dict:
+            await asyncio.sleep(0)
 
     async def logged_call() -> tuple[bool, str, str]:
         _ = await litellm.acompletion(
@@ -1049,7 +1056,7 @@ async def test_a_cache_hit_logs_the_api_base_without_its_userinfo_password(
         return payload["cache_hit"] is True, payload["api_base"], callback_params["api_base"].rstrip("/")
 
     provider_call: Final = await logged_call()
-    await asyncio.sleep(0.5)
+    await asyncio.wait_for(cache_written(), timeout=10)
     assert [provider_call, await logged_call()] == [
         (False, "https://*****@host.test/v1", "https://*****@host.test/v1"),
         (True, "https://*****@host.test/v1", "https://*****@host.test/v1"),
@@ -11079,6 +11086,26 @@ def test_get_standard_logging_object_payload_includes_litellm_call_id(logging_ob
 
     assert payload is not None
     assert payload["litellm_call_id"] == call_id
+
+
+@pytest.mark.parametrize("status", ["success", "failure"])
+def test_get_standard_logging_object_payload_names_the_running_litellm_version(
+    logging_obj: LitellmLogging, status: Literal["success", "failure"]
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+
+    now: Final = dt_object(2026, 1, 1, 12, 0, 0)
+    payload: Final = get_standard_logging_object_payload(
+        kwargs={"model": "gpt-4o", "messages": []},
+        init_response_obj={},
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status=status,
+    )
+
+    assert payload is not None
+    assert payload["litellm_version"] == litellm_version
 
 
 @pytest.mark.parametrize(

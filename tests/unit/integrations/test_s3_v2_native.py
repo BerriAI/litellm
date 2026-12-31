@@ -288,6 +288,7 @@ def _expected_puts(golden: Golden) -> list[dict[str, object]]:
 LIVE_BODY_FIELDS: Final = (
     "id",
     "litellm_call_id",
+    "litellm_version",
     "trace_id",
     "startTime",
     "endTime",

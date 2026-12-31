@@ -50,6 +50,8 @@ pub struct Context<'a> {
     pub redactor: &'a SecretRedactor,
     /// When the payload is built: the `created` of the logged response and a cache hit's id.
     pub now: SystemTime,
+    /// The version of LiteLLM this gateway ships with, as Python names it.
+    pub litellm_version: &'a str,
     /// Python's `token_counter(model=..., text=..., count_response_tokens=True)`, which the
     /// logged response's usage counts reasoning with when the answer does not report it, and a
     /// stream's output with when its usage does not count it.
@@ -395,6 +397,7 @@ pub fn standard_logging_payload(
         litellm_call_id: entries.call_id.clone(),
         trace_id: entries.trace_id.clone(),
         session_id: String::new(),
+        litellm_version: context.litellm_version.to_owned(),
         call_type: entries.call_type,
         cache_hit: Some(cache_hit),
         cache_key: None,
@@ -781,6 +784,7 @@ mod tests {
                     failed_on: failed_on.then_some(&*deployment),
                     redactor: &redactor,
                     now: SystemTime::now(),
+                    litellm_version: "<version>",
                     count_tokens: &count_tokens,
                 };
                 standard_logging_payload(entries, &context)
