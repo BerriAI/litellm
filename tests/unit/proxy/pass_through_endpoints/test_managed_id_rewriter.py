@@ -2105,6 +2105,10 @@ class TestListPassthroughIdsFromDb:
             is_passthrough_list_route("openai", "GET", f"/openai/v1/{over_encoded}")
         assert refused.value.status_code == 400
 
+    def test_is_passthrough_list_route_matches_the_deepest_encoding_it_still_decodes(self):
+        deepest = reduce(lambda segment, _: quote(segment, safe=""), range(8), "%66iles")
+        assert is_passthrough_list_route("openai", "GET", f"/openai/v1/{deepest}") is True
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("route", "raw_id", "object_kind"),

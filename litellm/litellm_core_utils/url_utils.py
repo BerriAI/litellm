@@ -25,7 +25,7 @@ import socket
 from collections.abc import Collection, Mapping, Sequence
 from functools import reduce
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
-from itertools import accumulate, repeat, takewhile
+from itertools import accumulate, pairwise, repeat, takewhile
 from types import MappingProxyType
 from typing import Final, Protocol, TypeAlias
 from urllib.parse import quote, unquote, urlparse, urlsplit, urlunparse
@@ -226,10 +226,10 @@ def _each_segment_decoded_once(path: str) -> str:
 
 
 def segment_decoded_url_path(path: str) -> str | None:
-    decoded: Final = reduce(
-        lambda current, _: _each_segment_decoded_once(current), range(_MAX_URL_PATH_DECODE_ROUNDS), path
+    rounds: Final = accumulate(
+        range(_MAX_URL_PATH_DECODE_ROUNDS + 1), lambda current, _: _each_segment_decoded_once(current), initial=path
     )
-    return decoded if _each_segment_decoded_once(decoded) == decoded else None
+    return next((current for previous, current in pairwise(rounds) if current == previous), None)
 
 
 def endpoint_url_path(endpoint: str) -> str:
