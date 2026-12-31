@@ -150,7 +150,10 @@ else:
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.get_llm_provider_logic import is_openai_compatible_endpoint
 from litellm.llms.openai.data_residency import infer_openai_data_residency
-from litellm.llms.openai.responses.guardrail_translation.token_map import rejects_responses_token_map
+from litellm.llms.openai.responses.guardrail_translation.token_map import (
+    rejects_responses_token_map,
+    requests_json_text,
+)
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.types.litellm_params import (
     PROMPT_TEMPLATE_APPLIED,
@@ -1602,6 +1605,14 @@ def _resolve_prompt_swapped_provider(
     )
 
 
+def _remember_responses_format(
+    logging_obj: LiteLLMLoggingObj, params: Mapping[str, object], extra_body: Mapping[str, object] | None
+) -> None:
+    state: Final = token_maps_of(logging_obj)
+    if litellm.cache is not None or state.restores_native_reply(CallTypes.aresponses.value):
+        state.native_json_reply = requests_json_text({**params, "extra_body": extra_body})
+
+
 def _check_token_map_delivery(
     logging_obj: object,
     request_kwargs: Mapping[str, object],
@@ -2344,6 +2355,7 @@ def responses(
             return _file_search_dispatch
 
         if _bridges_to_chat_completions(responses_api_provider_config, use_chat_completions_api):
+            _remember_responses_format(litellm_logging_obj, checked_optional_params, checked_extra_body)
             chat_kwargs: Final = _chat_completions_bridge_kwargs(
                 kwargs,
                 responses_api_provider_config,
@@ -2381,6 +2393,7 @@ def responses(
             base_model=_deployment_base_model(request_kwargs, deployment_model_info),
         )
 
+        _remember_responses_format(litellm_logging_obj, responses_api_request_params, checked_extra_body)
         litellm_logging_obj.update_from_kwargs(
             kwargs=kwargs,
             model=model,

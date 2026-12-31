@@ -8,6 +8,7 @@ from typing import Final, NamedTuple
 from pydantic import BaseModel
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_values
 from litellm.litellm_core_utils.guardrail_token_map import (
     UNRESTORABLE_TOKEN_MAP,
     RefusedTokenMap,
@@ -32,16 +33,28 @@ from litellm.llms.openai.responses.guardrail_translation.citation_offsets import
 from litellm.responses.additional_tools import with_additional_tools_hoisted
 
 
+def _request_text(request: Mapping[str, object]) -> object:
+    text: Final = request.get("text")
+    schema: Final = request.get("text_format")
+    if text is not None or schema is None:
+        return text
+    if isinstance(schema, type):
+        return {"format": {"type": "json_schema"}} if issubclass(schema, BaseModel) else None
+    return {"format": schema}
+
+
 def requests_json_text(request: Mapping[str, object], logging_obj: object = None) -> bool:
     extra: Final = as_str_mapping(request.get("extra_body"))
     if extra is not None and "text" in extra:
         return asks_for_a_json_reply({}, None, request_text=extra["text"])
-    text: Final = request.get("text")
-    schema: Final = request.get("text_format")
-    if text is None and schema is not None:
-        if isinstance(schema, type):
-            return issubclass(schema, BaseModel)
-        return asks_for_a_json_reply(request, logging_obj, request_text={"format": schema})
+    text: Final = _request_text(request)
+    dropped: Final = as_object_list(request.get("additional_drop_params"))
+    if dropped:
+        fields: Final = delete_nested_values(
+            {"text": text, "response_format": request.get("response_format")},
+            (path for path in dropped if isinstance(path, str)),
+        )
+        return asks_for_a_json_reply(fields, None, request_text=fields.get("text"))
     return asks_for_a_json_reply(request, logging_obj, request_text=text)
 
 

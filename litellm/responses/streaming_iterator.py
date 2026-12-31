@@ -1071,10 +1071,19 @@ class BaseResponsesAPIStreamingIterator:
         cached_response: Final = _dump_json_safely(self._response_for_cache(response_obj))
         if cached_response is None:
             return
+        from litellm.caching.caching import SerializedResponse
+        from litellm.litellm_core_utils.guardrail_token_map import token_maps_of
+
+        format_hint: Final = token_maps_of(self.logging_obj).native_json_reply
+        record: Final = (
+            SerializedResponse(response=cached_response, model_prefix=None, native_json_format=format_hint)
+            if format_hint is not None
+            else cached_response
+        )
         if is_async:
             cache_write_task: Final = create_cache_write_task(
                 lambda: cache.async_add_cache(
-                    cached_response,
+                    record,
                     dynamic_cache_object=getattr(caching_handler, "dual_cache", None),
                     **request_kwargs,
                 )
@@ -1087,7 +1096,7 @@ class BaseResponsesAPIStreamingIterator:
             )
         else:
             cache.add_cache(
-                cached_response,
+                record,
                 dynamic_cache_object=getattr(caching_handler, "dual_cache", None),
                 **request_kwargs,
             )

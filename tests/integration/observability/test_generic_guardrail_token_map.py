@@ -65,6 +65,8 @@ LEGACY_FUNCTIONS_MODEL: Final = "token-map-legacy-functions"
 JSON_MODEL: Final = "token-map-json"
 PERMISSIVE_POLICY_MODEL: Final = "token-map-permissive-policy"
 RESPONSES_JSON_MODEL: Final = "token-map-responses-json"
+RESPONSES_FILE_PROMPT: Final = "token-map-responses-file-prompt"
+RESPONSES_DROPPED_TEXT: Final = "token-map-responses-dropped-text"
 RESPONSES_SCHEMA_MODEL: Final = "token-map-responses-schema"
 RESPONSES_EXTRA_JSON: Final = "token-map-responses-extra-json"
 RESPONSES_EXTRA_TEXT: Final = "token-map-responses-extra-text"
@@ -298,8 +300,12 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
         sent: Final = json.dumps(body.get("messages") or body.get("input"), ensure_ascii=False)
         placeholders: Final = list(dict.fromkeys(_PLACEHOLDERS.findall(sent)))
         if request.target == "/v1/responses" and "use the selected output format" in sent:
-            selected: Final = object_value(object_value(body["text"])["format"])["type"]
-            output: Final = json.dumps({"recipients": placeholders}) if selected in ("json_object", "json_schema") else placeholders[0]
+            selected: Final = object_value(object_value(body.get("text", {})).get("format", {})).get("type")
+            output: Final = (
+                json.dumps({"recipients": placeholders})
+                if selected in ("json_object", "json_schema")
+                else placeholders[0]
+            )
             return responses_backend("formatted", stream=body.get("stream") is True, text=output)(request)
         if request.target == "/v1/responses" and "keep the declared field names" in sent:
             fields: Final[dict[str, JsonValue]] = {"42": "first", NAME: "second", "value": "42"}
@@ -490,6 +496,9 @@ class Rig:
 @pytest.fixture(scope="module")
 def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
     directory: Final = tmp_path_factory.mktemp("generic-guardrail-token-map")
+    (directory / "recipients.prompt").write_text(
+        "---\nmodel: openai/gpt-4o-mini\ntext:\n  format:\n    type: json_object\n---\nSystem: Keep each recipient."
+    )
     cert: Final = write_self_signed_cert(directory)
     fails_once: Final = threading.Event()
     with ExitStack() as stack:
@@ -514,7 +523,14 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         _model(LEGACY_FUNCTIONS_MODEL, provider.url, functions=[LEGACY_FUNCTION]),
                         _model(JSON_MODEL, provider.url, response_format={"type": "json_object"}),
                         _model(PERMISSIVE_POLICY_MODEL, provider.url),
+                        _model(RESPONSES_FILE_PROMPT, provider.url, prompt_id="recipients"),
                         _model(RESPONSES_JSON_MODEL, provider.url, text={"format": {"type": "json_object"}}),
+                        _model(
+                            RESPONSES_DROPPED_TEXT,
+                            provider.url,
+                            text={"format": {"type": "json_object"}},
+                            additional_drop_params=["text"],
+                        ),
                         _model(
                             RESPONSES_SCHEMA_MODEL,
                             provider.url,
@@ -532,6 +548,16 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                             text={"format": {"type": "json_object"}},
                             extra_body={"text": {"format": {"type": "text"}}},
                         ),
+                    ],
+                    "prompts": [
+                        {
+                            "prompt_id": "recipients",
+                            "litellm_params": {
+                                "prompt_id": "recipients",
+                                "prompt_integration": "dotprompt",
+                                "prompt_file": str(directory / "recipients.prompt"),
+                            },
+                        }
                     ],
                     "policies": {
                         "permissive": {
@@ -1372,10 +1398,20 @@ def test_numeric_aliases_in_responses_json_preserve_numeric_values(rig: Rig, str
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
-@pytest.mark.parametrize("model", [RESPONSES_JSON_MODEL, RESPONSES_EXTRA_JSON, RESPONSES_EXTRA_TEXT, RESPONSES_SCHEMA_MODEL])
+@pytest.mark.parametrize(
+    "model",
+    [
+        RESPONSES_JSON_MODEL,
+        RESPONSES_EXTRA_JSON,
+        RESPONSES_EXTRA_TEXT,
+        RESPONSES_SCHEMA_MODEL,
+        RESPONSES_DROPPED_TEXT,
+        RESPONSES_FILE_PROMPT,
+    ],
+)
 def test_cached_responses_preserve_the_deployments_json_format(rig: Rig, stream: bool, model: str) -> None:
     marker: Final = _marker()
-    request: Final = {
+    request: Final[Mapping[str, JsonValue]] = {
         "model": model,
         "input": f"For {NAME} use the selected output format ({marker})",
         "guardrails": [TOKEN_MAP_NAMES],
@@ -1383,25 +1419,89 @@ def test_cached_responses_preserve_the_deployments_json_format(rig: Rig, stream:
         **({"text": {"format": {"type": "json_object"}}} if model == RESPONSES_EXTRA_TEXT else {}),
     }
 
-    def visible_text() -> str:
-        response: Final = rig.gateway.request("POST", "/v1/responses", request)
-        assert response.status_code == 200, response.text
-        events: Final = _payloads(response.text, stream)
-        terminal: Final = object_value(events[-1]["response"]) if stream else events[0]
-        (message,) = list_value(terminal["output"])
-        (part,) = list_value(object_value(message)["content"])
-        output: Final = object_value(part)["text"]
-        if stream:
-            deltas: Final = (event["delta"] for event in events if event.get("type") == "response.output_text.delta")
-            assert "".join(str(delta) for delta in deltas) == output
-        return str(output)
+    expected: Final = (
+        NAME if model in (RESPONSES_EXTRA_TEXT, RESPONSES_DROPPED_TEXT) else json.dumps({"recipients": [NAME]})
+    )
+    _check_cached_native_text(rig, request, expected, stream=stream)
 
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_managed_responses_prompt_uses_its_resolved_wire_format(rig: Rig, stream: bool) -> None:
+    prompt: Final = _marker()
+    created: Final = rig.gateway.request(
+        "POST",
+        "/prompts",
+        {
+            "prompt_id": prompt,
+            "litellm_params": {
+                "prompt_id": prompt,
+                "prompt_integration": "dotprompt",
+                "dotprompt_content": "---\ntext:\n  format:\n    type: json_object\n---\nSystem: Keep each recipient.",
+            },
+            "prompt_info": {"prompt_type": "db", "environment": "production"},
+        },
+    )
+    assert created.status_code == 200, created.text
+    try:
+        _check_cached_native_text(
+            rig,
+            {
+                "model": MODEL,
+                "prompt_id": prompt,
+                "input": f"For {NAME} use the selected output format ({prompt})",
+                "guardrails": [TOKEN_MAP_NAMES],
+                "stream": stream,
+            },
+            json.dumps({"recipients": [NAME]}),
+            stream=stream,
+        )
+    finally:
+        deleted: Final = rig.gateway.request("DELETE", f"/prompts/{prompt}")
+        assert deleted.status_code == 200, deleted.text
+
+
+def _native_text(rig: Rig, request: Mapping[str, JsonValue], *, stream: bool) -> str:
+    response: Final = rig.gateway.request("POST", "/v1/responses", request)
+    assert response.status_code == 200, response.text
+    events: Final = _payloads(response.text, stream)
+    terminal: Final = object_value(events[-1]["response"]) if stream else events[0]
+    (message,) = list_value(terminal["output"])
+    (part,) = list_value(object_value(message)["content"])
+    output: Final = object_value(part)["text"]
+    if stream:
+        deltas: Final = (event["delta"] for event in events if event.get("type") == "response.output_text.delta")
+        assert "".join(str(delta) for delta in deltas) == output
+    return str(output)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_guarded_reader_uses_the_cached_format_of_an_unguarded_responses_call(rig: Rig, stream: bool) -> None:
+    marker: Final = _marker()
+    masked: Final[Mapping[str, JsonValue]] = {
+        "model": RESPONSES_FILE_PROMPT,
+        "input": f"For <NAME_1> use the selected output format ({marker})",
+        "stream": stream,
+    }
     _ = rig.provider.drain()
-    expected: Final = NAME if model == RESPONSES_EXTRA_TEXT else json.dumps({"recipients": [NAME]})
-    assert visible_text() == expected
+    assert _native_text(rig, masked, stream=stream) == json.dumps({"recipients": ["<NAME_1>"]})
+    assert len(_provider_bodies(rig)) == 1
+    _ = eventually(lambda: _native_text(rig, masked, stream=stream), lambda _: not _provider_bodies(rig))
+    guarded: Final[Mapping[str, JsonValue]] = {
+        **masked,
+        "input": f"For {NAME} use the selected output format ({marker})",
+        "guardrails": [TOKEN_MAP_NAMES],
+    }
+    assert _native_text(rig, guarded, stream=stream) == json.dumps({"recipients": [NAME]})
+    assert not _provider_bodies(rig)
+
+
+def _check_cached_native_text(rig: Rig, request: Mapping[str, JsonValue], expected: str, *, stream: bool) -> None:
+    _ = rig.provider.drain()
+    served: Final = _native_text(rig, request, stream=stream)
     sent: Final = _provider_bodies(rig)
+    assert served == expected, sent
     assert len(sent) == 1 and "<NAME_1>" in sent[0]
-    cached: Final = eventually(visible_text, lambda _: not _provider_bodies(rig))
+    cached: Final = eventually(lambda: _native_text(rig, request, stream=stream), lambda _: not _provider_bodies(rig))
     assert cached == expected
 
 
