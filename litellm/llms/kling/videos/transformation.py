@@ -297,10 +297,11 @@ class KlingVideoConfig(BaseVideoConfig):
         litellm_params: GenericLiteLLMParams,
         headers: dict[str, str],  # mutable-ok: BaseVideoConfig contract
     ) -> tuple[dict[str, object], RequestFiles, str]:  # mutable-ok: BaseVideoConfig contract
-        params: Final = video_create_optional_request_params
-        unsupported: Final = tuple(key for key in params if key in _UNSUPPORTED and params[key] is not None)
+        merged: Final = video_create_optional_request_params
+        unsupported: Final = tuple(key for key in merged if key in _UNSUPPORTED and merged[key] is not None)
         if unsupported and not (litellm_params.drop_params or litellm.drop_params):
             raise _invalid(model, f"Kling video generation does not support {', '.join(unsupported)}.")
+        params: Final = {key: value for key, value in merged.items() if key not in _UNSUPPORTED}
         if not prompt.strip():
             raise _invalid(model, "Kling requires a prompt.")
         frames: Final = _frames(model, params)

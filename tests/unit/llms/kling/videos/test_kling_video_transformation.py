@@ -1,4 +1,5 @@
 import base64
+import json
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from io import BytesIO
@@ -214,6 +215,31 @@ def test_unsupported_inputs_do_not_turn_into_text_only_creates(field: str) -> No
             client=HTTPHandler(client=client),
             extra_body={field: [_FIRST]},
         )
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["top-level", "extra-body"])
+def test_drop_params_keeps_the_same_supported_frame_when_ignoring_references(nested: bool) -> None:
+    def create(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/image-to-video/{_MODEL}"
+        assert json.loads(request.content)["contents"] == [
+            {"type": "prompt", "text": _PROMPT},
+            {"type": "first_frame", "url": "https://example.org/start.png"},
+        ]
+        return httpx.Response(200, json={"code": 0, "data": {"id": _TASK, "status": "submitted"}})
+
+    references: Final = [{"type": "image_url", "image_url": {"url": "https://example.org/reference.png"}}]
+    with httpx.Client(transport=httpx.MockTransport(create)) as client:
+        video: Final = litellm.video_generation(
+            model=f"kling/{_MODEL}",
+            prompt=_PROMPT,
+            api_key=uuid4().hex,
+            client=HTTPHandler(client=client),
+            frame_images=[_FIRST],
+            drop_params=True,
+            input_references=None if nested else references,
+            extra_body={"input_references": references} if nested else None,
+        )
+        assert extract_original_video_id(video.id) == _TASK
 
 
 @pytest.mark.parametrize("task", [{"status": "submitted"}, {"id": "new", "status": "unknown"}])
