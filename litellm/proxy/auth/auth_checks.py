@@ -687,10 +687,7 @@ def is_model_cost_zero(
             verbose_proxy_logger.debug("Error checking cost for model %s: %s, assuming it has cost", model_name, e)
             return False
 
-    return not any(
-        _model_bills_a_provider_stated_cost(model_name, llm_router, call_types, zero_cost_cache)
-        for model_name in model_list
-    )
+    return not any(_model_bills_a_provider_stated_cost(model_name, llm_router, call_types) for model_name in model_list)
 
 
 _is_model_cost_zero: Final = is_model_cost_zero
@@ -737,14 +734,13 @@ def _has_ptu_flat_cost(deployments: Sequence[DeploymentTypedDict]) -> bool:
     return False
 
 
-def _model_bills_a_provider_stated_cost(
-    model_name: str, llm_router: RegistryReader, call_types: Sequence[str], zero_cost_cache: dict[str, bool] | None
-) -> bool:
+def _model_bills_a_provider_stated_cost(model_name: str, llm_router: RegistryReader, call_types: Sequence[str]) -> bool:
     """Whether a call of these types to ``model_name`` bills a provider's stated cost, cached beside the zero-cost
     verdicts and cleared with them when prices change."""
     if not call_types:
         return False
     cache_key: Final = f"{model_name}\x00{'|'.join(call_types)}"
+    zero_cost_cache: Final = _get_router_zero_cost_cache(llm_router)
     cached: Final = zero_cost_cache.get(cache_key) if zero_cost_cache is not None else None
     if cached is not None:
         return cached
