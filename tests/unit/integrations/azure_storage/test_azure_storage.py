@@ -17,6 +17,7 @@ import httpx
 from azure.core import MatchConditions
 from azure.core.exceptions import ResourceExistsError, ResourceModifiedError
 from dataclasses import replace
+from itertools import chain
 
 import pytest
 
@@ -1222,6 +1223,34 @@ async def test_failed_entra_sign_in_stops_the_flush_after_a_few_uploads_and_keep
     assert [item.payload["id"] for item in _waiting(logger)] == list(payload_ids[5:])
     assert f"{len(payload_ids)} logs were not uploaded" in caplog.text
     assert "the 5 oldest are dropped" in caplog.text
+
+
+def _two_logs_of_the_file(call_id: str) -> tuple[AzureStorageLogQueueItem, ...]:
+    return tuple(
+        _queued_log(*_success_event({**_logged_request(object_key=None, payload_id=call_id), "status": status}))
+        for status in ("failure", "success")
+    )
+
+
+@pytest.mark.asyncio
+async def test_outage_flush_holds_a_log_that_fits_under_the_limit_once_older_logs_of_the_same_files_are_dropped(
+    mock_env_vars, monkeypatch
+):
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    for setting in ("AZURE_STORAGE_TENANT_ID", "AZURE_STORAGE_CLIENT_ID", "AZURE_STORAGE_CLIENT_SECRET"):
+        monkeypatch.delenv(setting)
+    sign_in: Final = MagicMock(side_effect=RuntimeError("Entra ID refused the sign-in"))
+    logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: sign_in)
+    alone: Final = tuple(_queued_log(*event) for event in _chat_events("chatcmpl-1", "chatcmpl-2", "chatcmpl-3", "x"))
+    pairs: Final = tuple(_two_logs_of_the_file(f"call-{number}") for number in range(_MAX_LOGS_HELD_FOR_RETRY // 2))
+    logger.log_queue.extend((*alone, *chain.from_iterable(pairs)))
+
+    await logger.flush_queue()
+
+    assert [(item.payload["id"], item.payload.get("status")) for item in logger._held] == [
+        *((item.payload["id"], None) for item in alone),
+        *((newer.payload["id"], "success") for _, newer in pairs),
+    ]
 
 
 class _LoggerWithItsOwnCredential(AzureBlobStorageLogger):

@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import cache
-from itertools import chain, count
+from itertools import chain, count, islice
 from types import MethodType
 from typing import Final, Protocol
 from urllib.parse import quote, unquote
@@ -559,10 +559,12 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         return next(older_tries, None)
 
     def _hold_untried(self, logs: Sequence[AzureStorageLogQueueItem]) -> None:
-        """Holds the rest of a flush once storage is failing. Only the newest logs fit under the limit, and only a
-        log that shares its file name with another one needs the search for an older log of its file, so the
-        event loop is not kept from the requests for longer the more logs are queued and held"""
-        newest: Final = logs[-_MAX_LOGS_HELD_FOR_RETRY:]
+        """Holds the rest of a flush once storage is failing. Only the logs of the newest file names fit under the
+        limit, and only a log that shares its file name with another one needs the search for an older log of its
+        file, so the event loop is not kept from the requests for longer the more logs are queued and held"""
+        names_newest_first: Final = dict.fromkeys(item.file_name for item in reversed(logs))
+        newest_names: Final = frozenset(islice(names_newest_first, _MAX_LOGS_HELD_FOR_RETRY))
+        newest: Final = tuple(item for item in logs if item.file_name in newest_names)
         self._dropped_over_the_limit += len(logs) - len(newest)
         logs_per_name: Final = Counter(item.file_name for item in chain(self._held, newest))
         now: Final = self._clock()
