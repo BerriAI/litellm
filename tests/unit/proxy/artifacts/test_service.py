@@ -634,6 +634,21 @@ async def test_publish_enforces_saved_capacity_unless_config_sets_it(
     assert f"You already have {expected} artifacts" in _refusal(refused)
 
 
+@pytest.mark.asyncio
+async def test_publish_uses_the_capacity_at_commit_time() -> None:
+    prisma: Final = fake_prisma(ui_settings={"artifact_max_per_user": 2})
+    existing: Final = await _publish(prisma)
+
+    async def save_lower_capacity() -> None:
+        prisma.db.litellm_uisettings.ui_settings = {"artifact_max_per_user": 1}
+
+    prisma.db.litellm_artifacttable.before_write = save_lower_capacity
+    refused: Final = await _try_publish(prisma)
+
+    assert "You already have 1 artifacts" in _refusal(refused)
+    assert tuple(prisma.db.litellm_artifacttable.rows) == (existing.artifact_id,)
+
+
 @pytest.mark.parametrize(
     "fields",
     [

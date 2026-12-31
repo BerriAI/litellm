@@ -39,8 +39,14 @@ from litellm.proxy.artifacts import limits
 from litellm.proxy.artifacts.domains import ArtifactDomains
 from litellm.proxy.artifacts.limits import UNLIMITED, Audience, Limit, Scope
 from litellm.proxy.list_api.common import escape_like
+from litellm.repositories.config_repository import CONFIG_PARAM_SHARED_LOCK_SQL
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.repeatable_read_transaction import RepeatableReadConnection, repeatable_read_transaction
+from litellm.repositories.repeatable_read_transaction import (
+    RepeatableReadConnection,
+    RepeatableReadTransaction,
+    repeatable_read_transaction,
+    transaction_with_isolation,
+)
 from litellm.repositories.table_repositories import ArtifactCommentRepository, ArtifactRepository
 from litellm.repositories.user_repository import UserRepository
 
@@ -361,7 +367,7 @@ async def sharing_for(prisma_client: "PrismaClient", settings: ArtifactSettings)
     return _sharing_with_defaults(settings, await _saved_artifact_settings(prisma_client))
 
 
-async def _saved_artifact_settings(prisma_client: "PrismaClient") -> Mapping[str, JsonValue]:
+async def _saved_artifact_settings(prisma_client: "PrismaClient | _OpenTransaction") -> Mapping[str, JsonValue]:
     from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import ui_settings_from_primary
 
     return await ui_settings_from_primary(prisma_client)
@@ -860,6 +866,10 @@ def _share_rows(invited: Sequence[ArtifactRecipient]) -> Sequence[Mapping[str, s
 class _OpenTransaction:
     db: object
 
+    @property
+    def writer_db(self) -> object:
+        return self.db
+
 
 @dataclass(frozen=True, slots=True)
 class _Updated:
@@ -891,19 +901,35 @@ def _at_limit(limit: int) -> Refused:
     )
 
 
+async def _locked_capacity(tx: RepeatableReadTransaction, settings: ArtifactSettings) -> int:
+    from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import UI_SETTINGS_ID
+
+    if settings.capacity_managed_by_config:
+        return settings.max_artifacts_per_user
+    await tx.query_raw(CONFIG_PARAM_SHARED_LOCK_SQL, UI_SETTINGS_ID)
+    saved: Final = await _saved_artifact_settings(_OpenTransaction(tx))
+    return _capacity_with_default(settings, saved.get(ARTIFACT_CAPACITY_SETTING))
+
+
 async def _created(
-    prisma_client: "PrismaClient", limit: int, fields: Mapping[str, object], invited: Sequence[ArtifactRecipient] | None
+    prisma_client: "PrismaClient",
+    settings: ArtifactSettings,
+    fields: Mapping[str, object],
+    invited: Sequence[ArtifactRecipient] | None,
 ) -> "prisma_models.LiteLLM_ArtifactTable | Refused":
     """One write for a new artifact, its page and its invites. The owner's row is locked first, so one user's
-    publishes land one at a time and a burst of them cannot pass the limit together. A foreign key refuses the
-    write when the owner, the team or an invited user was deleted meanwhile."""
+    publishes land one at a time. A shared settings lock orders the capacity check against admin writes."""
     from prisma.errors import ForeignKeyViolationError
 
     invites: Final = {"shares": {"create": _share_rows(invited)}} if invited else {}
+    writer: Final = require_attributes(prisma_client.writer_db, RepeatableReadConnection, "_copy")
     try:
-        async with prisma_client.tx() as tx:
+        async with transaction_with_isolation(
+            writer, max_wait=timedelta(seconds=2), timeout=timedelta(seconds=5), isolation_level="ReadCommitted"
+        ) as tx:
             table: Final = ArtifactRepository(_OpenTransaction(tx)).table
             _ = await tx.query_raw(_OWNER_LOCK_SQL, fields["user_id"])
+            limit: Final = await _locked_capacity(tx, settings)
             if await table.count(where={"user_id": fields["user_id"]}) >= limit:
                 return _at_limit(limit)
             return await table.create(data={**fields, **invites}, include=_WITH_SHARES)
@@ -1083,7 +1109,7 @@ async def prepare_publish(
             saved: Final = (
                 await _created(
                     prisma_client,
-                    limit,
+                    settings,
                     {
                         **fields,
                         "artifact_id": artifact_id,

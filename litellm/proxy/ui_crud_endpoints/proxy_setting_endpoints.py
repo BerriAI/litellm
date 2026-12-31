@@ -2016,6 +2016,7 @@ async def update_mcp_tool_search_settings(
 
 
 UI_SETTINGS_CACHE_KEY: Final = "ui_settings:settings_dict"
+UI_SETTINGS_ID: Final = "ui_settings"
 UI_SETTINGS_CACHE_TTL: Final = 600  # 10 minutes
 
 
@@ -2029,7 +2030,7 @@ async def ui_setting_from_primary(prisma_client: object, name: str) -> object:
 @with_service_target(CONFIG_PARAMS_TARGET)
 async def ui_settings_from_primary(prisma_client: object) -> Mapping[str, JsonValue]:
     record: Final = await _ui_settings_db(UISettingsRepository(prisma_client, use_writer=True)).find_unique(
-        where={"id": "ui_settings"}
+        where={"id": UI_SETTINGS_ID}
     )
     stored: Final = record.ui_settings if record else None
     return _UI_SETTINGS_OBJECT.validate_json(stored) if isinstance(stored, str) else stored or {}
@@ -2451,11 +2452,11 @@ async def update_ui_settings(
             raise HTTPException(status_code=409, detail="This artifact setting is managed by config.")
 
     async with prisma_client.tx() as transaction:
-        await transaction.query_raw(CONFIG_PARAM_LOCK_SQL, "ui_settings")
+        await transaction.query_raw(CONFIG_PARAM_LOCK_SQL, UI_SETTINGS_ID)
         settings_table: Final = cast(  # cast-ok: generated JSON columns may already be decoded by Prisma
             "TableActions[_UiSettingsRow]", transaction.litellm_uisettings
         )
-        row: Final = await settings_table.find_unique(where={"id": "ui_settings"})
+        row: Final = await settings_table.find_unique(where={"id": UI_SETTINGS_ID})
         stored: Final = row.ui_settings if row is not None else None
         existing: Final = _UI_SETTINGS_OBJECT.validate_json(stored) if isinstance(stored, str) else dict(stored or {})
         ui_settings: Final = {
@@ -2466,8 +2467,8 @@ async def update_ui_settings(
         }
         encoded: Final = json.dumps(ui_settings)
         await settings_table.upsert(
-            where={"id": "ui_settings"},
-            data={"create": {"id": "ui_settings", "ui_settings": encoded}, "update": {"ui_settings": encoded}},
+            where={"id": UI_SETTINGS_ID},
+            data={"create": {"id": UI_SETTINGS_ID, "ui_settings": encoded}, "update": {"ui_settings": encoded}},
         )
     await publish_config_change_for_object_type("litellm_uisettings")
     apply_runtime_general_settings_flags(ui_settings)

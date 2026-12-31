@@ -359,6 +359,7 @@ class FakeTransaction:
         self.litellm_artifactcommenttable = database.litellm_artifactcommenttable
         self.litellm_artifacttable = database.litellm_artifacttable
         self.litellm_config = database.litellm_config
+        self.litellm_uisettings = database.litellm_uisettings
         self.litellm_teamtable = database.litellm_teamtable
         self.litellm_organizationmembership = database.litellm_organizationmembership
         self.users = users
@@ -420,6 +421,8 @@ class FakeTransaction:
         return sorted(named, key=lambda row: row["user_id"])[:limit]
 
     async def query_raw(self, query: str, *parameters: object) -> list[dict[str, object]]:
+        if "pg_advisory_xact_lock_shared" in query:
+            return []
         if "FOR NO KEY UPDATE" in query:
             await self.litellm_artifacttable.land_the_other_request()
             return []

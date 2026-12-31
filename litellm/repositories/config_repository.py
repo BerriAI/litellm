@@ -59,6 +59,7 @@ class _ConfigWriter(_ConfigTransaction, Protocol):
 
 
 CONFIG_PARAM_LOCK_SQL: Final = "SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext($1))"
+CONFIG_PARAM_SHARED_LOCK_SQL: Final = "SELECT 1 AS locked FROM pg_advisory_xact_lock_shared(hashtext($1))"
 ROUTER_SETTINGS_PARAM: Final = "router_settings"
 _JSON_VALUE: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _JSON_RULES: Final = TypeAdapter(list[JsonValue])
