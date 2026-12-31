@@ -24,6 +24,7 @@ class _ScannedArguments(TypedDict):
 
 
 _ARGUMENTS_ADAPTER: Final = TypeAdapter(_ScannedArguments)
+_TEXTS_KEY_JSON: Final = json.dumps("texts")
 
 
 def is_sent_web_search_call(item: object) -> bool:
@@ -110,15 +111,17 @@ def _with_search_texts(value: object, texts: Iterator[str], depth: int) -> objec
     return _UNAPPLIABLE if _is_unappliable(rewritten_items) else rewritten_items
 
 
-def _decoded_answer(arguments: str) -> object:
-    try:
-        return _JSON_VALUE_ADAPTER.validate_json(arguments)
-    except ValidationError:
-        return arguments
+def _undecodable_answer_texts(arguments: str, count: int) -> tuple[str, ...] | None:
+    if _TEXTS_KEY_JSON in arguments:
+        return None
+    return (arguments,) * count
 
 
 def _answer_texts(arguments: str, count: int) -> tuple[str, ...] | None:
-    decoded: Final = _decoded_answer(arguments)
+    try:
+        decoded: Final = _JSON_VALUE_ADAPTER.validate_json(arguments)
+    except ValidationError:
+        return _undecodable_answer_texts(arguments, count)
     if isinstance(decoded, str):
         return (decoded,) * count
     try:

@@ -691,8 +691,9 @@ class SearchArgumentsAnsweringGuardrail(CustomGuardrail):
         '{"texts": ["fruit", "fruit", "fruit"]}',
         '{"texts": ["fruit", 1]}',
         "7",
+        '{"texts": ["<URL>]}',
     ],
-    ids=["item-shaped-object", "bare-list", "text-dropped", "text-added", "text-became-number", "number"],
+    ids=["item-shaped-object", "bare-list", "text-dropped", "text-added", "text-became-number", "number", "broken-json"],
 )
 async def test_a_web_search_call_answer_in_another_shape_refuses_the_request(answer: str, strict: bool) -> None:
     guardrail: Final = SearchArgumentsAnsweringGuardrail(answer, guardrail_name="reshape")
