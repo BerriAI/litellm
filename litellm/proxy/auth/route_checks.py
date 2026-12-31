@@ -1,6 +1,7 @@
 import posixpath
 import re
 from collections.abc import Collection, Iterable, Mapping
+from functools import lru_cache
 from itertools import accumulate, chain
 from typing import Final, cast
 
@@ -172,6 +173,30 @@ def is_proxy_credential_pass_through_route(route: str) -> bool:
 
 def _allowed_passthrough_routes(metadata: Mapping[str, object] | None) -> object:
     return (metadata or {}).get("allowed_passthrough_routes")
+
+
+@lru_cache(maxsize=1024)
+def _route_template_regex(pattern: str) -> re.Pattern[str]:
+    def _placeholder_to_regex(match: re.Match[str]) -> str:
+        placeholder: Final = match.group(0).strip("{}")
+        if not placeholder.endswith(":path"):
+            return r"[^/]+"
+        # A ":path" placeholder takes whatever the router's own path
+        # converter takes, slashes and colons alike, so an id spelled with
+        # either (or both) still matches the template it was mounted under.
+        #
+        # Before a ":" literal of the template's own (the Google routes end
+        # in ":generateContent" and friends) the value may also be empty,
+        # since those routes then take the model from the body. The "$"
+        # anchor below keeps that suffix from matching a different verb.
+        #
+        # "[\s\S]" rather than ".", because "." stops at a newline and the
+        # path converter does not: a %0A anywhere in the value would leave
+        # the route unmatched here while still reaching the handler, which
+        # turns this gate into a bypass for the lists built on it.
+        return r"[\s\S]*" if ":" in match.string[match.end() :] else r"[\s\S]+"
+
+    return re.compile("^" + re.sub(r"\{[^}]+\}", _placeholder_to_regex, pattern) + "$")
 
 
 class RouteChecks:
@@ -592,27 +617,47 @@ class RouteChecks:
         if RouteChecks.is_raw_provider_fine_tuning_job_route(route=route):
             return False
 
-        if route in LiteLLMRoutes.openai_routes.value:
+        if (
+            route in LiteLLMRoutes.openai_routes.value
+            or route in LiteLLMRoutes.anthropic_routes.value
+            or route in LiteLLMRoutes.google_routes.value
+        ):
+            return True
+        return RouteChecks._on_llm_api_route_lists(
+            route,
+            tuple(LiteLLMRoutes.openai_routes.value),
+            tuple(LiteLLMRoutes.anthropic_routes.value),
+            tuple(LiteLLMRoutes.google_routes.value),
+            tuple(LiteLLMRoutes.mcp_inference_routes.value),
+            tuple(LiteLLMRoutes.agent_inference_routes.value),
+            tuple(LiteLLMRoutes.litellm_native_routes.value),
+            tuple(LiteLLMRoutes.mapped_pass_through_routes.value),
+        ) or RouteChecks.is_builtin_eu_jev_decision_route(route=route)
+
+    @staticmethod
+    @lru_cache(maxsize=1024)
+    def _on_llm_api_route_lists(
+        route: str,
+        openai_routes: tuple[str, ...],
+        anthropic_routes: tuple[str, ...],
+        google_routes: tuple[str, ...],
+        mcp_inference_routes: tuple[str, ...],
+        agent_inference_routes: tuple[str, ...],
+        litellm_native_routes: tuple[str, ...],
+        mapped_pass_through_routes: tuple[str, ...],
+    ) -> bool:
+        if RouteChecks.check_route_access(route=route, allowed_routes=mcp_inference_routes):
             return True
 
-        if route in LiteLLMRoutes.anthropic_routes.value:
+        if RouteChecks.check_route_access(route=route, allowed_routes=agent_inference_routes):
             return True
 
-        if route in LiteLLMRoutes.google_routes.value:
-            return True
-
-        if RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes.mcp_inference_routes.value):
-            return True
-
-        if RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes.agent_inference_routes.value):
-            return True
-
-        if RouteChecks.check_route_access(route=route, allowed_routes=LiteLLMRoutes.litellm_native_routes.value):
+        if RouteChecks.check_route_access(route=route, allowed_routes=litellm_native_routes):
             return True
 
         # fuzzy match routes like "/v1/threads/thread_49EIN5QF32s4mH20M7GFKdlZ"
         # Check for routes with placeholders or wildcard patterns
-        for openai_route in LiteLLMRoutes.openai_routes.value:
+        for openai_route in openai_routes:
             # Replace placeholders with regex pattern
             # placeholders are written as "/threads/{thread_id}"
             if "{" in openai_route:
@@ -624,13 +669,13 @@ class RouteChecks:
                     return True
 
         # Check for Google routes with placeholders like "/v1beta/models/{model_name}:generateContent"
-        for google_route in LiteLLMRoutes.google_routes.value:
+        for google_route in google_routes:
             if "{" in google_route:
                 if RouteChecks._route_matches_pattern(route=route, pattern=google_route):
                     return True
 
         # Check for Anthropic routes with placeholders
-        for anthropic_route in LiteLLMRoutes.anthropic_routes.value:
+        for anthropic_route in anthropic_routes:
             if "{" in anthropic_route:
                 if RouteChecks._route_matches_pattern(route=route, pattern=anthropic_route):
                     return True
@@ -638,10 +683,10 @@ class RouteChecks:
         if RouteChecks._is_azure_openai_route(route=route):
             return True
 
-        for _llm_passthrough_route in LiteLLMRoutes.mapped_pass_through_routes.value:
+        for _llm_passthrough_route in mapped_pass_through_routes:
             if route == _llm_passthrough_route or route.startswith(_llm_passthrough_route + "/"):
                 return True
-        return RouteChecks.is_builtin_eu_jev_decision_route(route=route)
+        return False
 
     @staticmethod
     def _dispatched_to_configured_pass_through(request: Request | None) -> bool:
@@ -825,32 +870,7 @@ class RouteChecks:
         # Ensure route is a string before attempting regex matching
         if not isinstance(route, str):
             return False
-
-        def _placeholder_to_regex(match: re.Match[str]) -> str:
-            placeholder: Final = match.group(0).strip("{}")
-            if not placeholder.endswith(":path"):
-                return r"[^/]+"
-            # A ":path" placeholder takes whatever the router's own path
-            # converter takes, slashes and colons alike, so an id spelled with
-            # either (or both) still matches the template it was mounted under.
-            #
-            # Before a ":" literal of the template's own (the Google routes end
-            # in ":generateContent" and friends) the value may also be empty,
-            # since those routes then take the model from the body. The "$"
-            # anchor below keeps that suffix from matching a different verb.
-            #
-            # "[\s\S]" rather than ".", because "." stops at a newline and the
-            # path converter does not: a %0A anywhere in the value would leave
-            # the route unmatched here while still reaching the handler, which
-            # turns this gate into a bypass for the lists built on it.
-            return r"[\s\S]*" if ":" in match.string[match.end() :] else r"[\s\S]+"
-
-        pattern = re.sub(r"\{[^}]+\}", _placeholder_to_regex, pattern)
-        # Anchor the pattern to match the entire string
-        pattern = f"^{pattern}$"
-        if re.match(pattern, route):
-            return True
-        return False
+        return _route_template_regex(pattern).match(route) is not None
 
     @staticmethod
     def is_wildcard_pattern(pattern: str) -> bool:

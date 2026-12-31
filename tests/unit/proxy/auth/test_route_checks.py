@@ -6251,3 +6251,17 @@ async def test_the_pass_through_entry_that_forwards_decides_when_entries_overlap
 
     assert outcome == expected
 
+
+def test_llm_api_route_classification_follows_a_wildcard_added_to_and_removed_from_the_llm_route_list():
+    wildcard: Final = "/llm-route-list-check/*"
+    route: Final = "/llm-route-list-check/sessions"
+    routes: Final = LiteLLMRoutes.openai_routes.value
+    before: Final = RouteChecks.is_llm_api_route(route)
+    routes.append(wildcard)
+    try:
+        while_listed = RouteChecks.is_llm_api_route(route)
+    finally:
+        routes.remove(wildcard)
+    after: Final = RouteChecks.is_llm_api_route(route)
+
+    assert (before, while_listed, after) == (False, True, False)
