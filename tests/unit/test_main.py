@@ -780,6 +780,45 @@ async def test_a_dropping_deployment_streams_a_non_object_stream_options_text_co
     assert provider.call_count == 1
 
 
+async def _cache_written(cache: Cache) -> None:
+    async with asyncio.timeout(10):
+        while not cache.cache.cache_dict:  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # local cache store
+            await asyncio.sleep(0.05)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_options", [5, "yes", [], True])
+@pytest.mark.parametrize("route", ["acompletion", "atext_completion"])
+async def test_a_dropping_deployment_replays_a_cached_stream_for_a_non_object_stream_options(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream_options: object, route: str
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    cache: Final = Cache(type="local")
+    monkeypatch.setattr(litellm, "cache", cache)
+    router, provider = _mistral_stream_router(respx_mock, drop_params=True)
+    request: Final = (
+        {"messages": [{"role": "user", "content": "Hi"}]} if route == "acompletion" else {"prompt": "Hi"}
+    )
+
+    async def streamed_text() -> str:
+        stream: Final = await getattr(router, route)(
+            model="mistral-small", stream=True, stream_options=stream_options, caching=True, **request
+        )
+        return "".join(
+            [
+                (chunk.choices[0].delta.content if route == "acompletion" else chunk.choices[0].text) or ""
+                async for chunk in stream
+            ]
+        )
+
+    first: Final = await streamed_text()
+    await _cache_written(cache)
+    replayed: Final = await streamed_text()
+
+    assert first == replayed == "Hi"
+    assert provider.call_count == 1
+
+
 @pytest.mark.parametrize("stream_options", [5, "yes", [], True])
 def test_a_sync_text_completion_stream_drops_a_non_object_stream_options_under_drop_params(
     respx_mock: respx.MockRouter, stream_options: object

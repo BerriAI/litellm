@@ -1915,12 +1915,15 @@ def function_setup(
             if not litellm_params.get("metadata"):
                 litellm_params["metadata"] = kwargs["litellm_metadata"].copy()
 
+        recorded_stream_options: Final = resolve_stream_options(kwargs.get("stream_options"), kwargs)
         logging_obj.update_environment_variables(
             model=model,
             user="",
             optional_params={},
             litellm_params=litellm_params,
-            stream_options=kwargs.get("stream_options", None),
+            stream_options=None
+            if isinstance(recorded_stream_options, RefusedStreamOptions)
+            else recorded_stream_options,
         )
         return logging_obj, kwargs
     except Exception as e:
@@ -11450,20 +11453,34 @@ _STREAM_OPTIONS: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(
 )
 
 
-def stream_options_or_refuse(
-    stream_options: object, model: str, call_kwargs: Mapping[str, object]
-) -> Mapping[str, object] | None:
+@dataclass(frozen=True, slots=True)
+class RefusedStreamOptions:
+    message: str
+
+
+def resolve_stream_options(
+    stream_options: object, call_kwargs: Mapping[str, object]
+) -> Mapping[str, object] | RefusedStreamOptions | None:
     try:
         return _STREAM_OPTIONS.validate_python(stream_options)
     except ValidationError as e:
         if not drop_policy(call_kwargs).drops("stream_options"):
-            raise MalformedRequestFieldError(
-                message=first_validation_error(e, prefix=("stream_options",)),
-                model=model,
-                llm_provider="",
-                body={"type": "invalid_request_error", "param": "stream_options"},
-            ) from None
+            return RefusedStreamOptions(first_validation_error(e, prefix=("stream_options",)))
         return {"include_usage": True} if call_kwargs.get(STREAM_USAGE_INJECTED_FIELD) is True else None
+
+
+def stream_options_or_refuse(
+    stream_options: object, model: str, call_kwargs: Mapping[str, object]
+) -> Mapping[str, object] | None:
+    resolved: Final = resolve_stream_options(stream_options, call_kwargs)
+    if isinstance(resolved, RefusedStreamOptions):
+        raise MalformedRequestFieldError(
+            message=resolved.message,
+            model=model,
+            llm_provider="",
+            body={"type": "invalid_request_error", "param": "stream_options"},
+        )
+    return resolved
 
 
 @lru_cache(maxsize=1)
