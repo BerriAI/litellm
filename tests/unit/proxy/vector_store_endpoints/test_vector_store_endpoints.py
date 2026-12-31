@@ -3329,12 +3329,11 @@ def test_a_callers_query_survives_a_stores_own_extra_body(caller_param: str):
         merged_extra_body,
     )
 
-    assert searched.request["extra_body"] == {
+    assert searched["extra_body"] == {
         "retrievalConfiguration": "from the store",
         "other": "from the caller",
         caller_param: caller_value,
     }
-    assert searched.overridden == ("retrievalConfiguration",)
 
 
 _MODALITY: Final = "x-amz-bedrock-kb-source-file-modality"
@@ -3369,7 +3368,6 @@ def _search_through_the_proxy(store_params: dict[str, object], body: dict[str, o
         with (
             patch("litellm.vector_stores.main.asearch", new=fake_search),  # test-quality-ok: the search boundary under test
             patch.object(litellm, "vector_store_registry", registry),  # test-quality-ok: seeds the store under test
-            patch.object(litellm, "drop_params", None),  # test-quality-ok: the request's own drop_params decides
             patch(  # test-quality-ok: store access is not under test, so the request reaches the search boundary
                 "litellm.proxy.vector_store_endpoints.utils.can_user_access_vector_store",
                 new=AsyncMock(return_value=True),
@@ -3432,6 +3430,24 @@ def _search_through_the_proxy(store_params: dict[str, object], body: dict[str, o
             id="a caller null on a field the store sets is the same as leaving it out",
         ),
         pytest.param(
+            {"custom_llm_provider": "bedrock", "extra_body": _vector_search(numberOfResults=None)},
+            _vector_search(numberOfResults=1),
+            _vector_search(numberOfResults=1),
+            id="a store null on a bedrock field is the same as leaving it out",
+        ),
+        pytest.param(
+            {"custom_llm_provider": "bedrock", "extra_body": {"retrievalConfiguration": None}},
+            _vector_search(numberOfResults=1),
+            _vector_search(numberOfResults=1),
+            id="a store null on bedrock's whole retrievalConfiguration is the same as leaving it out",
+        ),
+        pytest.param(
+            {"custom_llm_provider": "openai", "extra_body": {"ranking_options": None}},
+            {"ranking_options": {"ranker": "auto"}},
+            {"ranking_options": {"ranker": "auto"}},
+            id="a store null on another provider's field is the same as leaving it out",
+        ),
+        pytest.param(
             {"custom_llm_provider": "bedrock", "extra_body": None},
             _vector_search(numberOfResults=1),
             _vector_search(numberOfResults=1),
@@ -3461,47 +3477,44 @@ def test_vector_store_search_merges_the_callers_extra_body_with_the_stores(
 
 
 @pytest.mark.parametrize(
-    ("store_params", "caller_extra_body", "overridden"),
+    "store_params, caller_extra_body",
     [
         pytest.param(
             {"custom_llm_provider": "bedrock", "extra_body": _vector_search(numberOfResults=3)},
             _vector_search(numberOfResults=1),
-            "retrievalConfiguration.vectorSearchConfiguration.numberOfResults",
             id="bedrock field the store sets",
         ),
         pytest.param(
             {"custom_llm_provider": "bedrock", "extra_body": _vector_search(rerankingConfiguration={"type": "A"})},
-            _vector_search(rerankingConfiguration={"type": "B"}),
-            "retrievalConfiguration.vectorSearchConfiguration.rerankingConfiguration",
+            _vector_search(
+                rerankingConfiguration={"type": "B", "bedrockRerankingConfiguration": {"numberOfRerankedResults": 2}}
+            ),
             id="bedrock object the store sets is not merged into",
         ),
         pytest.param(
             {"custom_llm_provider": "a-provider-litellm-does-not-know", "extra_body": {"top_k": 3}},
             {"top_k": 50},
-            "top_k",
             id="a provider litellm does not know still owns the fields it sets",
         ),
         pytest.param(
             {"custom_llm_provider": "openai", "extra_body": {"ranking_options": {"ranker": "auto"}}},
             {"rankingOptions": {"ranker": "default-2024-11-15"}},
-            "ranking_options",
             id="other providers compare both spellings of a field",
+        ),
+        pytest.param(
+            {"custom_llm_provider": "openai", "extra_body": {"ranking_options": {"ranker": "auto"}}},
+            {"ranking_options": {"ranker": "auto", "score_threshold": 0.9}},
+            id="other providers keep an object the store sets whole",
         ),
     ],
 )
-def test_vector_store_search_refuses_a_caller_extra_body_value_the_store_sets(
-    store_params: dict[str, object], caller_extra_body: dict[str, object], overridden: str
+def test_vector_store_search_keeps_the_stores_value_on_a_field_it_sets(
+    store_params: dict[str, object], caller_extra_body: dict[str, object]
 ):
-    refused, refused_search = _search_through_the_proxy(store_params, {"extra_body": caller_extra_body})
-    dropped, dropped_search = _search_through_the_proxy(
-        store_params, {"extra_body": caller_extra_body, "drop_params": True}
-    )
+    response, fake_search = _search_through_the_proxy(store_params, {"extra_body": caller_extra_body})
 
-    assert refused.status_code == 400, refused.json()
-    assert f"'extra_body.{overridden}'" in str(refused.json())
-    assert refused_search.await_count == 0
-    assert dropped.status_code == 200, dropped.json()
-    assert dropped_search.await_args.kwargs["extra_body"] == store_params["extra_body"]
+    assert response.status_code == 200, response.json()
+    assert fake_search.await_args.kwargs["extra_body"] == store_params["extra_body"]
 
 
 class TestConfigOwnedVectorStores:

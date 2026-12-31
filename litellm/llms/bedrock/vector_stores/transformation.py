@@ -14,12 +14,7 @@ from litellm._logging import verbose_logger
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, drops_unsupported_params, keyword_arguments
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
-from litellm.llms.base_llm.vector_store.extra_body_merge import (
-    CombinedValues,
-    ExtraBodyMerge,
-    NestedKeys,
-    merged_extra_body,
-)
+from litellm.llms.base_llm.vector_store.extra_body_merge import CombinedValues, NestedKeys, merged_extra_body
 from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.common_utils import BedrockError
@@ -395,7 +390,7 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
 
     def merge_search_extra_body(
         self, registered: Mapping[str, object], requested: Mapping[str, object]
-    ) -> ExtraBodyMerge:
+    ) -> Mapping[str, object]:
         return merged_extra_body(
             _canonical_extra_body(registered), _canonical_extra_body(requested), _SEARCH_EXTRA_BODY_RULES
         )

@@ -19,10 +19,9 @@ from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
     decoded_json_object,
-    drops_unsupported_params,
     require_attributes,
 )
-from litellm.llms.base_llm.vector_store.extra_body_merge import ExtraBodyMerge, merged_extra_body
+from litellm.llms.base_llm.vector_store.extra_body_merge import merged_extra_body
 from litellm.proxy._types import CommonProxyErrors, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
@@ -118,7 +117,7 @@ _LLM_PROVIDER_NAMES: Final = frozenset(provider.value for provider in LlmProvide
 
 def search_extra_body_merge(
     provider: object,
-) -> Callable[[Mapping[str, object], Mapping[str, object]], ExtraBodyMerge]:
+) -> Callable[[Mapping[str, object], Mapping[str, object]], Mapping[str, object]]:
     name, separator, api_type = provider.partition("/") if isinstance(provider, str) else ("", "", "")
     if name not in _LLM_PROVIDER_NAMES:
         return merged_extra_body
@@ -126,19 +125,6 @@ def search_extra_body_merge(
         provider=LlmProviders(name), api_type=api_type if separator else None
     )
     return merged_extra_body if config is None else config.merge_search_extra_body
-
-
-def reject_overridden_caller_extra_body(overridden: tuple[str, ...], drop_params: object) -> None:
-    if not overridden or drops_unsupported_params(drop_params):
-        return
-    raise HTTPException(
-        status_code=400,
-        detail={
-            "error": f"'extra_body.{overridden[0]}' is set by the vector store's registration, so a search request's "
-            "extra_body cannot change it. To drop it, set `litellm.drop_params=True` or for proxy:\n\n"
-            "`litellm_settings:\n drop_params: true`\n"
-        },
-    )
 
 
 def reject_caller_fallback_selection(payload: Mapping[str, object], *, enabled: bool) -> None:
@@ -266,13 +252,13 @@ async def vector_store_search(
         user_api_key_dict=user_api_key_dict,
         include_search_defaults=fallback_plan is None,
     )
-    searched: Final = with_caller_extra_body(
-        store_request,
-        caller_body.get("extra_body"),
-        search_extra_body_merge(store_request.get("custom_llm_provider")),
+    data = dict(  # rebind-ok: pre-existing rebinding of the request body
+        with_caller_extra_body(
+            store_request,
+            caller_body.get("extra_body"),
+            search_extra_body_merge(store_request.get("custom_llm_provider")),
+        )
     )
-    reject_overridden_caller_extra_body(searched.overridden, drop_params=store_request.get("drop_params"))
-    data = dict(searched.request)  # rebind-ok: pre-existing rebinding of the request body
     reject_caller_opensearch_store_params(
         caller_body=caller_body,
         request_fields=JSON_OBJECT_ADAPTER.validate_python(data),

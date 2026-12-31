@@ -10,7 +10,6 @@ from typing_extensions import assert_never
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
-from litellm.llms.base_llm.vector_store.extra_body_merge import ExtraBodyMerge
 from litellm.types.vector_stores import RETRIEVAL_QUERY_PARAMS, VectorStoreSearchQueryImage
 
 _QUERY_IMAGE: Final = TypeAdapter(VectorStoreSearchQueryImage)
@@ -121,29 +120,21 @@ def store_search_params(litellm_params: Mapping[str, object]) -> Mapping[str, ob
     )
 
 
-@dataclass(frozen=True, slots=True)
-class SearchRequestWithCallerExtraBody:
-    request: Mapping[str, object]
-    overridden: tuple[str, ...]
-
-
 def with_caller_extra_body(
     request: Mapping[str, object],
     caller_extra_body: object,
-    merge: Callable[[Mapping[str, object], Mapping[str, object]], ExtraBodyMerge],
-) -> SearchRequestWithCallerExtraBody:
+    merge: Callable[[Mapping[str, object], Mapping[str, object]], Mapping[str, object]],
+) -> Mapping[str, object]:
     caller: Final = as_str_mapping(caller_extra_body)
     store_extra_body: Final = request.get("extra_body")
     store: Final[Mapping[str, object] | None] = (
         MappingProxyType({}) if store_extra_body is None else as_str_mapping(store_extra_body)
     )
     if caller is None or store is None:
-        return SearchRequestWithCallerExtraBody(request=request, overridden=())
+        return request
     query_params: Final = {key: caller[key] for key in _CALLER_QUERY_PARAMS if key in caller}
     merged: Final = merge(store, {key: value for key, value in caller.items() if key not in _CALLER_QUERY_PARAMS})
-    return SearchRequestWithCallerExtraBody(
-        request={**request, "extra_body": {**merged.extra_body, **query_params}}, overridden=merged.overridden
-    )
+    return {**request, "extra_body": {**merged, **query_params}}
 
 
 def resolve_search_query(
