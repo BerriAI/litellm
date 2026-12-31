@@ -3,12 +3,13 @@ import re
 import uuid
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from itertools import product
+from itertools import chain, product
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
 import httpx
 import pytest
+from integration._support.claude_code import sse_events
 from integration._support.client import JSON_OBJECT, Gateway, eventually
 from integration._support.database import read_rows
 from integration._support.vertex import service_account_json
@@ -38,6 +39,12 @@ _ENDPOINTS: Final[tuple[Endpoint, ...]] = ("chat", "messages", "responses")
 _PATHS: Final = MappingProxyType(
     {"chat": "/v1/chat/completions", "messages": "/v1/messages", "responses": "/v1/responses"}
 )
+_STREAM_FAILURE_EVENTS: Final[Mapping[Endpoint, str]] = MappingProxyType(
+    {"messages": "error", "responses": "response.failed"}
+)
+_STREAM_COMPLETION_EVENTS: Final[Mapping[Endpoint, str]] = MappingProxyType(
+    {"messages": "message_stop", "responses": "response.completed"}
+)
 _THINKING: Final[Mapping[Endpoint, Mapping[str, JsonValue]]] = MappingProxyType(
     {
         "chat": {"reasoning_effort": "low"},
@@ -52,6 +59,7 @@ class _Upstream:
     tag: str
     candidates: tuple[Mapping[str, JsonValue], ...]
     usage: Mapping[str, int]
+    streamed_before: tuple[Mapping[str, JsonValue], ...] = ()
 
     @property
     def native_finish_reason(self) -> str:
@@ -62,6 +70,10 @@ class _Upstream:
             {"candidates": [dict(c) for c in self.candidates], "usageMetadata": dict(self.usage)}
         ).encode()
 
+    def stream(self) -> tuple[bytes, ...]:
+        before: Final = tuple(json.dumps({"candidates": [dict(c)]}).encode() for c in self.streamed_before)
+        return tuple(b"data: " + frame + b"\n\n" for frame in (*before, self.body()))
+
     def prompt(self) -> str:
         return f"<scenario {self.tag}> nonce={uuid.uuid4().hex}"
 
@@ -71,6 +83,10 @@ def _candidate(reason: str, parts: tuple[Mapping[str, JsonValue], ...] | None, i
         {"role": "model"} if parts is None else {"role": "model", "parts": [dict(part) for part in parts]}
     )
     return {"content": content, "finishReason": reason, "index": index}
+
+
+def _progress(part: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+    return {"content": {"role": "model", "parts": [dict(part)]}, "index": 0}
 
 
 def _single(
@@ -95,10 +111,14 @@ def _reason_slug(reason: str) -> str:
     return reason.lower().replace("_", "-")
 
 
+def _empty_malformed(reason: str, shape: str) -> _Upstream:
+    return _single(f"empty-{_reason_slug(reason)}-{shape}", reason, _EMPTY_SHAPES[shape], _BILLED_USAGE)
+
+
 _EMPTY_MALFORMED: Final = tuple(
-    _single(f"empty-{_reason_slug(reason)}-{shape}", reason, parts, _BILLED_USAGE)
-    for reason, (shape, parts) in product(_MALFORMED_REASONS, _EMPTY_SHAPES.items())
+    _empty_malformed(reason, shape) for reason, shape in product(_MALFORMED_REASONS, _EMPTY_SHAPES)
 )
+_NO_PARTS_MALFORMED: Final = tuple(_empty_malformed(reason, "no-parts") for reason in _MALFORMED_REASONS)
 _THOUGHT_ONLY: Final = _single(
     "thought-only-malformed-function-call",
     "MALFORMED_FUNCTION_CALL",
@@ -115,6 +135,18 @@ _MALFORMED_WITH_CALL: Final = _single(
     _BILLED_USAGE,
 )
 _STOP_EMPTY: Final = _single("stop-no-parts", "STOP", None, _BILLED_USAGE)
+_THOUGHT_THEN_MALFORMED: Final = _Upstream(
+    tag="thought-then-malformed-function-call",
+    candidates=(_candidate("MALFORMED_FUNCTION_CALL", None),),
+    usage=_THINKING_USAGE,
+    streamed_before=(_progress({"text": _THOUGHT, "thought": True}),),
+)
+_TEXT_THEN_MALFORMED: Final = _Upstream(
+    tag="text-then-malformed-function-call",
+    candidates=(_candidate("MALFORMED_FUNCTION_CALL", None),),
+    usage=_BILLED_USAGE,
+    streamed_before=(_progress({"text": _ANSWER}),),
+)
 _ONE_GOOD_OF_TWO: Final = _Upstream(
     tag="two-candidates-one-malformed-empty",
     candidates=(
@@ -133,6 +165,8 @@ _UPSTREAMS: Final = MappingProxyType(
             _MALFORMED_WITH_CALL,
             _STOP_EMPTY,
             _ONE_GOOD_OF_TWO,
+            _THOUGHT_THEN_MALFORMED,
+            _TEXT_THEN_MALFORMED,
         )
     }
 )
@@ -141,9 +175,11 @@ _UPSTREAMS: Final = MappingProxyType(
 def _respond(request: Request) -> Reply:
     found: Final = _TAG.search(request.body.decode())
     upstream: Final = _UPSTREAMS.get(found.group(1)) if found is not None else None
-    if upstream is None or ":generateContent" not in request.target:
-        return Reply(status=404, body=json.dumps({"error": f"no scenario for {request.target}"}).encode())
-    return Reply(body=upstream.body())
+    if upstream is not None and ":streamGenerateContent" in request.target:
+        return Reply(content_type="text/event-stream", chunks=upstream.stream())
+    if upstream is not None and ":generateContent" in request.target:
+        return Reply(body=upstream.body())
+    return Reply(status=404, body=json.dumps({"error": f"no scenario for {request.target}"}).encode())
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +247,31 @@ def _message(choice: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
 def _assert_server_error_naming(response: httpx.Response, native_finish_reason: str) -> None:
     assert response.status_code == 500, response.text
     assert native_finish_reason in response.text, response.text
+
+
+def _data_frames(response: httpx.Response) -> tuple[dict[str, JsonValue], ...]:
+    return tuple(
+        JSON_OBJECT.validate_json(line.removeprefix("data: "))
+        for line in response.text.splitlines()
+        if line.startswith("data: {")
+    )
+
+
+def _streamed_choices(frames: tuple[dict[str, JsonValue], ...]) -> tuple[dict[str, JsonValue], ...]:
+    return tuple(
+        JSON_OBJECT.validate_python(choice)
+        for choice in chain.from_iterable(_LIST.validate_python(frame.get("choices", ())) for frame in frames)
+    )
+
+
+def _streamed(field: str, frames: tuple[dict[str, JsonValue], ...]) -> str:
+    deltas: Final = tuple(JSON_OBJECT.validate_python(choice["delta"]) for choice in _streamed_choices(frames))
+    return "".join(str(delta.get(field) or "") for delta in deltas)
+
+
+def _finish_reasons(frames: tuple[dict[str, JsonValue], ...]) -> tuple[JsonValue, ...]:
+    choices: Final = _streamed_choices(frames)
+    return tuple(choice["finish_reason"] for choice in choices if choice.get("finish_reason") is not None)
 
 
 @pytest.mark.parametrize("provider", _PROVIDERS)
@@ -300,3 +361,66 @@ def test_guard_stop_with_no_parts_stays_a_successful_empty_answer(rig: _Rig, pro
 def test_guard_one_malformed_empty_candidate_among_two_keeps_the_good_candidate(rig: _Rig, provider: Provider) -> None:
     choices: Final = _choices(_send(rig, "chat", provider, _ONE_GOOD_OF_TWO, n=2))
     assert _ANSWER in tuple(_message(choice).get("content") for choice in choices), choices
+
+
+@pytest.mark.parametrize("provider", _PROVIDERS)
+@pytest.mark.parametrize("upstream", tuple(pytest.param(upstream, id=upstream.tag) for upstream in _NO_PARTS_MALFORMED))
+def test_regression_streamed_malformed_finish_with_no_output_is_a_server_error_naming_the_native_finish_reason(
+    rig: _Rig, upstream: _Upstream, provider: Provider
+) -> None:
+    _assert_server_error_naming(_send(rig, "chat", provider, upstream, stream=True), upstream.native_finish_reason)
+
+
+@pytest.mark.parametrize("provider", _PROVIDERS)
+@pytest.mark.parametrize("endpoint", ("messages", "responses"))
+def test_regression_streamed_malformed_finish_with_no_output_ends_the_stream_in_an_error_event_naming_the_reason(
+    rig: _Rig, endpoint: Endpoint, provider: Provider
+) -> None:
+    upstream: Final = _NO_PARTS_MALFORMED[0]
+    response: Final = _send(rig, endpoint, provider, upstream, stream=True)
+    events: Final = sse_events(response.text)
+    names: Final = tuple(name for name, _ in events)
+    assert names[-1:] == (_STREAM_FAILURE_EVENTS[endpoint],), response.text
+    assert _STREAM_COMPLETION_EVENTS[endpoint] not in names, response.text
+    assert upstream.native_finish_reason in json.dumps(events[-1][1]), response.text
+
+
+@pytest.mark.parametrize("provider", _PROVIDERS)
+def test_regression_streamed_thought_then_malformed_finish_delivers_the_reasoning_then_an_error(
+    rig: _Rig, provider: Provider
+) -> None:
+    response: Final = _send(rig, "chat", provider, _THOUGHT_THEN_MALFORMED, thinking=True, stream=True)
+    assert response.status_code == 200, response.text
+    frames: Final = _data_frames(response)
+    failed_at: Final = next((at for at, frame in enumerate(frames) if "error" in frame), None)
+    assert failed_at is not None, response.text
+    assert _streamed("reasoning_content", frames[:failed_at]) == _THOUGHT, frames
+    assert _THOUGHT_THEN_MALFORMED.native_finish_reason in json.dumps(frames[failed_at]["error"]), frames
+    assert _finish_reasons(frames) == (), frames
+
+
+@pytest.mark.parametrize("provider", _PROVIDERS)
+def test_regression_streamed_malformed_failure_is_logged_with_the_billed_completion_tokens(
+    rig: _Rig, provider: Provider
+) -> None:
+    upstream: Final = _NO_PARTS_MALFORMED[0]
+    response: Final = _send(rig, "chat", provider, upstream, stream=True)
+    _assert_server_error_naming(response, upstream.native_finish_reason)
+    call_id: Final = response.headers["x-litellm-call-id"]
+    rows: Final = eventually(
+        lambda: read_rows(_SPEND_QUERY, (call_id,)), lambda found: len(found) == 1, seconds=_SPEND_ROW_SECONDS
+    )
+    row: Final = rows[0]
+    assert row["status"] == "failure", row
+    assert row["completion_tokens"] == upstream.usage["candidatesTokenCount"], row
+    assert float(str(row["spend"])) > 0, row
+
+
+@pytest.mark.parametrize("provider", _PROVIDERS)
+def test_guard_streamed_text_then_malformed_finish_keeps_the_text_and_stops(rig: _Rig, provider: Provider) -> None:
+    response: Final = _send(rig, "chat", provider, _TEXT_THEN_MALFORMED, stream=True)
+    assert response.status_code == 200, response.text
+    frames: Final = _data_frames(response)
+    assert not any("error" in frame for frame in frames), frames
+    assert _streamed("content", frames) == _ANSWER, frames
+    assert _finish_reasons(frames) == ("stop",), frames
