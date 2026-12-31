@@ -1,3 +1,4 @@
+import { USAGE_TOP_TAGS_LIMIT } from "@/lib/usageTagLimit";
 import { zodFunction } from "openai/helpers/zod";
 import { z } from "zod";
 import { v4 as uuidv4 } from "uuid";
@@ -281,7 +282,11 @@ export function createLiteAdminOperations(context: OperationContext) {
       "get_tag_usage_data",
       "View dated usage by tag, including model and provider breakdowns with prompt, completion, cache-read and cache-creation token counts when available. Do not add cache counts to total_tokens. Omit tags for all tags",
       dated({ tags: optionalText }),
-      (a) => apiClient.get<unknown>("/tag/daily/activity/aggregated", { ...auth, query: { ...a, api_key_limit: 20 } }),
+      (a) =>
+        apiClient.get<unknown>("/tag/daily/activity/aggregated", {
+          ...auth,
+          query: { ...a, api_key_limit: 20, entity_limit: USAGE_TOP_TAGS_LIMIT },
+        }),
     ),
   ];
   if (context.access.mode === "usage") return usageOperations;

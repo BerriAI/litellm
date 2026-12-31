@@ -6,7 +6,8 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType, ModuleType
@@ -41,6 +42,7 @@ GITHUB_FILES: Final = frozenset(
 
 PEER_GROUPS: Final = frozenset({"management", "mcp", "accounting"})
 COST_MAP_GROUPS: Final = frozenset({"cost"})
+PROXYLESS_GROUPS: Final = frozenset({"sdk"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,13 +85,40 @@ def worker_settings(group: str, workers: int) -> Mapping[str, str]:
 
 
 def _budget() -> ModuleType:
+    return _load("budget")
+
+
+def _load(name: str) -> ModuleType:
     specification: Final = importlib.util.spec_from_file_location(
-        "integration_budget", Path(__file__).with_name("_support") / "budget.py"
+        f"integration_{name}", Path(__file__).with_name("_support") / f"{name}.py"
     )
     assert specification is not None and specification.loader is not None
     module: Final = importlib.util.module_from_spec(specification)
     specification.loader.exec_module(module)
     return module
+
+
+def copies_schema_template(group: str, environment: Mapping[str, str]) -> bool:
+    return (
+        group not in PROXYLESS_GROUPS
+        and bool(environment.get("DATABASE_URL"))
+        and not environment.get("INTEGRATION_PROXY_READ_REPLICA_URL")
+    )
+
+
+@contextmanager
+def _schema_template(
+    group: str, root: Path, proxy_root: Path, environment: Mapping[str, str]
+) -> Iterator[Mapping[str, str]]:
+    if proxy_root != root or not copies_schema_template(group, environment):
+        yield {}
+        return
+    database: Final = _load("database")
+    if environment.get(database.SCHEMA_TEMPLATE_VARIABLE):
+        yield {}
+        return
+    with database.schema_template(root, environment) as name:
+        yield {database.SCHEMA_TEMPLATE_VARIABLE: name}
 
 
 def main() -> int:
@@ -137,36 +166,37 @@ def main() -> int:
         os.environ.get(budget.IMPORT_SECONDS_VARIABLE) or budget.measure_import_seconds(proxy_root, environment)
     )
     (output / "boot-calibration.json").write_text(budget.calibration(imported) + "\n")
-    result: Final = subprocess.call(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            *selection.nodes,
-            "-vv",
-            "-rs",
-            "--strict-markers",
-            "-p",
-            "no:pytest-retry",
-            "-p",
-            "no:rerunfailures",
-            f"--timeout={int(budget.case_timeout_for(imported))}",
-            "--durations=15",
-            "--tb=short",
-            f"--hypothesis-seed={options.seed}",
-            f"--integration-order-seed={options.order_seed}",
-            f"--integration-shard-count={options.shards}",
-            f"--integration-shard-index={options.shard_index}",
-            *(("--integration-shard-files", str(options.shard_files)) if options.shard_files is not None else ()),
-            f"--junitxml={output / 'junit.xml'}",
-            "-o",
-            "junit_family=xunit1",
-            *(("-n", str(options.workers)) if options.workers > 1 else ()),
-            *(("--dist=loadgroup",) if options.workers > 1 else ()),
-        ],
-        cwd=root,
-        env={**environment, budget.IMPORT_SECONDS_VARIABLE: str(imported)},
-    )
+    with _schema_template(options.group, root, proxy_root, environment) as template:
+        result: Final = subprocess.call(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                *selection.nodes,
+                "-vv",
+                "-rs",
+                "--strict-markers",
+                "-p",
+                "no:pytest-retry",
+                "-p",
+                "no:rerunfailures",
+                f"--timeout={int(budget.case_timeout_for(imported))}",
+                "--durations=15",
+                "--tb=short",
+                f"--hypothesis-seed={options.seed}",
+                f"--integration-order-seed={options.order_seed}",
+                f"--integration-shard-count={options.shards}",
+                f"--integration-shard-index={options.shard_index}",
+                *(("--integration-shard-files", str(options.shard_files)) if options.shard_files is not None else ()),
+                f"--junitxml={output / 'junit.xml'}",
+                "-o",
+                "junit_family=xunit1",
+                *(("-n", str(options.workers)) if options.workers > 1 else ()),
+                *(("--dist=loadgroup",) if options.workers > 1 else ()),
+            ],
+            cwd=root,
+            env={**environment, budget.IMPORT_SECONDS_VARIABLE: str(imported), **template},
+        )
     if result != 0:
         return result
     evidence: Final = json.loads((output / "execution.json").read_text())

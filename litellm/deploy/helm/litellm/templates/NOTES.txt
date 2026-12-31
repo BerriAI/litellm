@@ -14,6 +14,7 @@ The monolith takes its configuration from the gateway.* values (config, resource
 metricsServer, collector, volumes, env, scheduling). backend.* and ui.* are ignored while monolith.enabled is true
 {{- else }}
 LiteLLM componentized: release {{ .Release.Name }} in namespace {{ .Release.Namespace }}, image {{ include "litellm.image" . }}
+{{- if or .Values.gateway.enabled .Values.backend.enabled .Values.ui.enabled }}
 
 Components:
 {{- if .Values.gateway.enabled }}
@@ -27,9 +28,16 @@ Components:
 {{- end }}
 
 Port-forward examples:
+{{- if .Values.gateway.enabled }}
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "litellm.gateway.fullname" . }} {{ .Values.gateway.service.port }}
+{{- end }}
+{{- if .Values.backend.enabled }}
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "litellm.backend.fullname" . }} {{ .Values.backend.service.port }}
+{{- end }}
+{{- if .Values.ui.enabled }}
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "litellm.ui.fullname" . }} {{ .Values.ui.service.port }}
+{{- end }}
+{{- end }}
 
 Set monolith.enabled=true to run everything as one Deployment instead
 {{- end }}

@@ -2150,6 +2150,8 @@ def test_chat_max_tokens_cannot_lower_the_hold_when_a_deployment_drops_it(backen
         (("gemini/gemini-2.5-pro",), {"max_output_tokens": 1}, True),
         (("vertex_ai/gemini-2.5-pro",), {"max_output_tokens": 1}, True),
         (("bedrock/converse/anthropic.claude-haiku-5-5",), {"maxTokens": 1}, True),
+        (("bedrock/converse/us.openai.gpt-6-luna",), {"maxTokens": 1}, True),
+        (("bedrock/converse/us.openai.gpt-daybreak-blue-6-luna",), {"maxTokens": 1}, True),
         (("openai/gpt-5.6",), {"max_output_tokens": 1}, False),
         (("anthropic/claude-haiku-5-5",), {"max_output_tokens": 1}, False),
         (("gemini/gemini-2.5-pro", "openai/gpt-5.6"), {"max_output_tokens": 1}, False),

@@ -11,6 +11,11 @@ litellm_cost_map_sync_*) always get the file checks and additionally may only to
 only add or update models, so a sync can never lower a pinned capability or edit the pins. Price sync pull requests
 (branches named litellm-providers/price-sync*) and pull requests a bot account opened (COST_MAP_GUARD_AUTHOR_TYPE is
 Bot) get the human checks and may not touch the pins file either.
+
+A pull request that adds an Anthropic, OpenAI or Gemini chat model must also list it in
+tests/e2e/model_launch/launch_models.json in that same pull request. Changing that file is what makes the e2e gate run
+the launch conversations with the pull request's cost map, and launch_tests_gate.py holds the merge until they pass, so
+a new model cannot reach users before an agent has held a conversation on it.
 """
 
 from __future__ import annotations
@@ -34,6 +39,9 @@ PINS_PATHS: Final = (
     "scripts/ci_cd/cost_map_pins.json",
     "ci_cd/cost_map_pins.json",
 )
+LAUNCH_MODELS_PATH: Final = "tests/e2e/model_launch/launch_models.json"
+LAUNCH_PROVIDERS: Final = frozenset({"anthropic", "openai", "gemini"})
+LAUNCH_MODES: Final = frozenset({"chat", "responses"})
 GUARDED_PATHS: Final = (*COST_MAP_PATHS, BACKUP_PATH)
 CHECKED_PATHS: Final = (*GUARDED_PATHS, *PINS_PATHS)
 BOT_BRANCH_PREFIX: Final = "litellm_cost_map_sync_"
@@ -54,6 +62,7 @@ class Snapshot:
     cost_map: str
     backup: str
     pins: str
+    launch_models: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +241,46 @@ def _merged_pin_failures(base: Snapshot, merged: Snapshot | None) -> tuple[str, 
     return pin_failures(merged.pins, merged_map)
 
 
+def _covered_names(base: str, head: str, merged: str) -> frozenset[str] | str:
+    parsed: Final = tuple(_parse_object(text or "{}", LAUNCH_MODELS_PATH) for text in (base, head, merged))
+    failure: Final = next((lists for lists in parsed if isinstance(lists, str)), None)
+    if failure is not None:
+        return failure
+    base_list, head_list, merged_list = (lists for lists in parsed if not isinstance(lists, str))
+    added: Final = frozenset(_filled(head_list.get("models"))) - frozenset(_filled(base_list.get("models")))
+    return added | frozenset(_filled(merged_list.get("not_launched_here")))
+
+
+def _filled(section: object) -> tuple[str, ...]:
+    return tuple(name for name, value in section.items() if value) if isinstance(section, dict) else ()
+
+
+def _needs_launch(entry: Mapping[str, object]) -> bool:
+    return entry.get("litellm_provider") in LAUNCH_PROVIDERS and entry.get("mode") in LAUNCH_MODES
+
+
+def launch_failures(base: Snapshot, head: Snapshot, head_map: CostMap, merged: Snapshot | None) -> tuple[str, ...]:
+    if merged is None or not (merged.launch_models or base.launch_models):
+        return ()
+    if not merged.launch_models:
+        return (f"{LAUNCH_MODELS_PATH} is missing; restore it, new models are launch tested from it",)
+    base_map: Final = _parse_object(base.cost_map, COST_MAP_PATH)
+    if isinstance(base_map, str):
+        return (f"merge base: {base_map}",)
+    covered: Final = _covered_names(base.launch_models, head.launch_models, merged.launch_models)
+    if isinstance(covered, str):
+        return (covered,)
+    return tuple(
+        f"{key} is a new model that this pull request does not launch test; add {name} to models in "
+        f"{LAUNCH_MODELS_PATH} with every provider route that serves it, or to not_launched_here with the reason it "
+        "cannot run there, and leave neither empty"
+        for key, entry in _entries(head_map).items()
+        if key not in base_map
+        and _needs_launch(entry)
+        and (name := key.removeprefix(f"{entry['litellm_provider']}/")) not in covered
+    )
+
+
 def guard_failures(
     base: Snapshot,
     head: Snapshot,
@@ -253,6 +302,7 @@ def guard_failures(
             decisions_output_price_sources=decisions_output_price_sources,
         ),
         *_merged_pin_failures(base, merged),
+        *launch_failures(base, head, head_map, merged),
         *(_bot_failures(base, head_map, changed_files) if bot else ()),
     )
 
@@ -267,6 +317,7 @@ def snapshot(revision: str, *, read_git: Callable[[str, str], str | None] = _git
         next((text for path in COST_MAP_PATHS if (text := read_git("show", f"{revision}:{path}")) is not None), ""),
         read_git("show", f"{revision}:{BACKUP_PATH}") or "",
         next((text for path in PINS_PATHS if (text := read_git("show", f"{revision}:{path}")) is not None), ""),
+        read_git("show", f"{revision}:{LAUNCH_MODELS_PATH}") or "",
     )
 
 
