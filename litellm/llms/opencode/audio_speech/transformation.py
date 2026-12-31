@@ -18,8 +18,8 @@ from litellm.llms.opencode.common_utils import (
     OpenCodeError,
     opencode_api_base,
     opencode_api_key,
-    opencode_model_info,
     opencode_reported_cost,
+    opencode_speech_bills_audio_tokens,
 )
 from litellm.types.utils import CompletionTokensDetailsWrapper, Usage
 
@@ -168,7 +168,7 @@ class OpenCodeTextToSpeechConfig(BaseTextToSpeechConfig):
         )
 
     def _bills_audio_tokens(self, model: str) -> bool:
-        return opencode_model_info(model, self.llm_provider).get("output_cost_per_audio_token") is not None
+        return opencode_speech_bills_audio_tokens(model, self.llm_provider)
 
     def transform_text_to_speech_request(
         self,

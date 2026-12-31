@@ -791,6 +791,15 @@ class TestUnmappedModelBudgetEnforcement:
 
         assert is_model_cost_zero(model="openrouter-priced", llm_router=router, call_types=("acompletion",)) is False
 
+    def test_stated_cost_verdicts_for_different_call_types_do_not_share_a_cache_entry(self):
+        router = Router(model_list=[_explicitly_free("proxied", model="litellm_proxy/media-real")])
+        chat = ("acompletion", "completion")
+        image = ("aimage_generation", "image_generation")
+
+        verdicts = [is_model_cost_zero(model="proxied", llm_router=router, call_types=kind) for kind in (chat, image, chat)]
+
+        assert verdicts == [False, True, False]
+
     def test_handles_router_without_zero_cost_cache_attribute(self):
         """Tolerate router-like objects (e.g. ``MagicMock`` stand-ins) that
         do not expose ``_zero_cost_cache`` — the auth check must still
