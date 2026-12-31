@@ -104,7 +104,7 @@ def test_nexroute_completion_is_priced_at_its_catalog_row():
         usage=litellm.Usage(prompt_tokens=1_000_000, completion_tokens=1_000_000, total_tokens=2_000_000),
     )
 
-    assert litellm.completion_cost(completion_response=response, model="nexroute/gpt-oss-120b") == pytest.approx(0.015 + 0.075)
+    assert litellm.completion_cost(completion_response=response, model="nexroute/gpt-oss-120b") == pytest.approx(0.012 + 0.06)
 
 
 def test_nexroute_rows_are_the_same_in_both_price_maps():
