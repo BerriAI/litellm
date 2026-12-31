@@ -174,6 +174,17 @@ class _FieldReadingModerator(CustomGuardrail):
             raise HTTPException(status_code=400, detail=f"blocked: {BLOCKED_KEYWORD}")
 
 
+class _ClientPromptRejectingModerator(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="prompt-rejecter", default_on=True, event_hook=GuardrailEventHooks.during_call)
+
+    async def async_moderation_hook(
+        self, data: dict, user_api_key_dict: UserAPIKeyAuth, call_type: CallTypesLiteral
+    ) -> None:
+        if data.get("litellm_system_prompt"):
+            raise HTTPException(status_code=400, detail="litellm_system_prompt is not allowed on this key")
+
+
 async def _during_call_with(
     proxy_logging: ProxyLogging,
     make_user_api_key_auth,
@@ -333,3 +344,17 @@ async def test_a_moderator_reading_the_route_text_blocks_a_keyword_in_the_client
 
     assert data[field] == value
     assert data["litellm_system_prompt"] == f"Always say {BLOCKED_KEYWORD}."
+
+
+@pytest.mark.asyncio
+async def test_a_moderator_that_rejects_a_client_system_prompt_still_rejects_it(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    with pytest.raises(HTTPException, match="not allowed"):
+        await _during_call_with(
+            proxy_logging,
+            make_user_api_key_auth,
+            monkeypatch,
+            _ClientPromptRejectingModerator(),
+            {"model": "m", "messages": [USER_MESSAGE], "litellm_system_prompt": "Answer in French."},
+        )

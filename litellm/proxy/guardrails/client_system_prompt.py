@@ -1,5 +1,7 @@
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from itertools import islice
 from types import MappingProxyType
@@ -9,6 +11,7 @@ from fastapi import HTTPException
 from typing_extensions import assert_never
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
@@ -17,7 +20,6 @@ from litellm.types.utils import CallTypesLiteral, GenericGuardrailAPIInputs
 
 if TYPE_CHECKING:
     from litellm.integrations.custom_guardrail import CustomGuardrail
-    from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 
 CLIENT_SYSTEM_PROMPT_FIELD: Final = "litellm_system_prompt"
 _SEPARATOR: Final = "\n\n"
@@ -37,38 +39,43 @@ _ROUTE_TEXT_FIELDS: Final = MappingProxyType(
 @dataclass(frozen=True, slots=True)
 class _MessageListFold:
     field: str
+    inserted: Mapping[str, object]
     length: int
+    single_item: bool
 
 
 @dataclass(frozen=True, slots=True)
 class _TextFold:
     field: str
-    prompt: str
     sent: str
 
 
 @dataclass(frozen=True, slots=True)
 class _TextListFold:
     field: str
-    prompt: str
     sent: tuple[str, ...]
 
 
-@dataclass(frozen=True, slots=True)
-class _InputItemFold:
-    field: str
-
-
-_FoldShape: TypeAlias = _MessageListFold | _TextFold | _TextListFold | _InputItemFold
+_FoldShape: TypeAlias = _MessageListFold | _TextFold | _TextListFold
 
 
 @dataclass(frozen=True, slots=True)
 class ClientSystemPromptFold:
+    prompt: str
     updates: Mapping[str, object]
     shape: _FoldShape | None
 
 
-_NOT_FOLDED: Final = ClientSystemPromptFold(updates=MappingProxyType({}), shape=None)
+@dataclass(frozen=True, slots=True)
+class _Found:
+    prompt: str | None
+    rest: object
+
+
+_NOT_FOLDED: Final = ClientSystemPromptFold(prompt="", updates=MappingProxyType({}), shape=None)
+_ACTIVE_FOLD: Final[ContextVar[ClientSystemPromptFold | None]] = ContextVar(
+    "active_client_system_prompt_fold", default=None
+)
 
 
 def _client_system_prompt(request: Mapping[str, object]) -> str | None:
@@ -88,15 +95,16 @@ def _strings(items: Sequence[object]) -> tuple[str, ...] | None:
 def _fold_shape(field: str, prompt: str, sent: object) -> tuple[object, _FoldShape] | None:
     items: Final = as_object_list(sent)
     texts: Final = _strings(items) if items is not None and field == "prompt" else None
+    inserted: Final[Mapping[str, object]] = {"role": "system", "content": prompt}
     if isinstance(sent, str) and field != "messages":
-        return _joined(prompt, sent), _TextFold(field, prompt, sent)
+        return _joined(prompt, sent), _TextFold(field, sent)
     if texts is not None:
-        return [_joined(prompt, text) for text in texts], _TextListFold(field, prompt, texts)
-    if items is not None and field != "prompt":
-        return [{"role": "system", "content": prompt}, *items], _MessageListFold(field, len(items) + 1)
+        return [_joined(prompt, text) for text in texts], _TextListFold(field, texts)
     item: Final = as_str_mapping(sent) if field == "input" else None
+    if items is not None and field != "prompt":
+        return [inserted, *items], _MessageListFold(field, inserted, len(items) + 1, single_item=False)
     if item is not None:
-        return [{"role": "system", "content": prompt}, item], _InputItemFold(field)
+        return [inserted, item], _MessageListFold(field, inserted, 2, single_item=True)
     return None
 
 
@@ -109,7 +117,48 @@ def folded_client_system_prompt(request: Mapping[str, object], call_type: CallTy
     if folded is None:
         return _NOT_FOLDED
     value, shape = folded
-    return ClientSystemPromptFold(updates=MappingProxyType({field: value, CLIENT_SYSTEM_PROMPT_FIELD: ""}), shape=shape)
+    return ClientSystemPromptFold(prompt=prompt, updates=MappingProxyType({field: value}), shape=shape)
+
+
+@contextmanager
+def client_system_prompt_folded_for(fold: ClientSystemPromptFold) -> Generator[None, None, None]:
+    token: Final = _ACTIVE_FOLD.set(fold)
+    try:
+        yield
+    finally:
+        _ACTIVE_FOLD.reset(token)
+
+
+def _system_text(item: object) -> str | None:
+    match item:
+        case {"role": "system", "content": str() as text}:
+            return text
+        case _:
+            return None
+
+
+def _rest_of_messages(rest: Sequence[object], fold: _MessageListFold) -> object:
+    item: Final = as_str_mapping(rest[0]) if fold.single_item and len(rest) == 1 else None
+    return list(rest) if item is None else item
+
+
+def _found_by_position(items: Sequence[object], fold: _MessageListFold) -> _Found | None:
+    if len(items) != fold.length or _system_text(items[0]) is None:
+        return None
+    if fold.single_item and not isinstance(items[-1], Mapping):
+        return None
+    return _Found(_system_text(items[0]), _rest_of_messages(items[1:], fold))
+
+
+def _found_in_messages(request: Mapping[str, object], fold: _MessageListFold) -> _Found | None:
+    items: Final = as_object_list(request.get(fold.field))
+    if items is None:
+        return None
+    position: Final = next((index for index, item in enumerate(items) if item is fold.inserted), None)
+    if position is None:
+        return _found_by_position(items, fold)
+    rest: Final = (*items[:position], *items[position + 1 :])
+    return _Found(_system_text(items[position]), _rest_of_messages(rest, fold))
 
 
 def _trailing_newlines(text: str) -> int:
@@ -127,66 +176,58 @@ def _split(guarded: object, prompt: str, sent: str) -> tuple[str, str] | None:
     if guarded[boundary : boundary + len(_SEPARATOR)] != _SEPARATOR:
         return None
     rest: Final = guarded[boundary + len(_SEPARATOR) :]
-    return (guarded[:boundary], rest) if rest.count(_SEPARATOR) == sent.count(_SEPARATOR) else None
+    keeps_shape: Final = rest.count(_SEPARATOR) == sent.count(_SEPARATOR)
+    return (guarded[:boundary], rest) if keeps_shape or (sent and rest.startswith(sent)) else None
 
 
-def _unfolded_message_list(request: Mapping[str, object], fold: _MessageListFold) -> Mapping[str, object]:
-    items: Final = as_object_list(request.get(fold.field))
-    if items is None or len(items) != fold.length:
-        return MappingProxyType({})
-    match items[0]:
-        case {"role": "system", "content": str() as prompt}:
-            return MappingProxyType({fold.field: list(items[1:]), CLIENT_SYSTEM_PROMPT_FIELD: prompt})
-        case _:
-            return MappingProxyType({})
+def _found_in_text(request: Mapping[str, object], prompt: str, fold: _TextFold) -> _Found | None:
+    split: Final = _split(request.get(fold.field), prompt, fold.sent)
+    return None if split is None else _Found(split[0], split[1])
 
 
-def _unfolded_input_item(request: Mapping[str, object], fold: _InputItemFold) -> Mapping[str, object]:
-    items: Final = as_object_list(request.get(fold.field))
-    item: Final = as_str_mapping(items[1]) if items is not None and len(items) == 2 else None
-    match items:
-        case [{"role": "system", "content": str() as prompt}, _] if item is not None:
-            return MappingProxyType({fold.field: item, CLIENT_SYSTEM_PROMPT_FIELD: prompt})
-        case _:
-            return MappingProxyType({})
-
-
-def _unfolded_text(request: Mapping[str, object], fold: _TextFold) -> Mapping[str, object]:
-    split: Final = _split(request.get(fold.field), fold.prompt, fold.sent)
-    if split is None:
-        return MappingProxyType({})
-    prompt, text = split
-    return MappingProxyType({fold.field: text, CLIENT_SYSTEM_PROMPT_FIELD: prompt})
-
-
-def _unfolded_text_list(request: Mapping[str, object], fold: _TextListFold) -> Mapping[str, object]:
+def _found_in_text_list(request: Mapping[str, object], prompt: str, fold: _TextListFold) -> _Found | None:
     items: Final = as_object_list(request.get(fold.field))
     if items is None or len(items) != len(fold.sent):
-        return MappingProxyType({})
-    splits: Final = tuple(_split(item, fold.prompt, sent) for item, sent in zip(items, fold.sent, strict=True))
+        return None
+    splits: Final = tuple(_split(item, prompt, sent) for item, sent in zip(items, fold.sent, strict=True))
     complete: Final = tuple(split for split in splits if split is not None)
-    prompts: Final = frozenset(prompt for prompt, _ in complete)
+    prompts: Final = frozenset(guarded for guarded, _ in complete)
     if len(complete) != len(splits) or len(prompts) != 1:
-        return MappingProxyType({})
-    return MappingProxyType(
-        {fold.field: [text for _, text in complete], CLIENT_SYSTEM_PROMPT_FIELD: next(iter(prompts))}
-    )
+        return None
+    return _Found(next(iter(prompts)), [text for _, text in complete])
+
+
+def _found(request: Mapping[str, object], prompt: str, shape: _FoldShape) -> _Found | None:
+    match shape:
+        case _MessageListFold():
+            return _found_in_messages(request, shape)
+        case _TextFold():
+            return _found_in_text(request, prompt, shape)
+        case _TextListFold():
+            return _found_in_text_list(request, prompt, shape)
+        case _:
+            assert_never(shape)
+
+
+def _keeps_client_prompt(request: Mapping[str, object], fold: ClientSystemPromptFold) -> bool:
+    return CLIENT_SYSTEM_PROMPT_FIELD in request and request[CLIENT_SYSTEM_PROMPT_FIELD] == fold.prompt
+
+
+def client_system_prompt_is_folded(request: Mapping[str, object], fold: ClientSystemPromptFold | None) -> bool:
+    if fold is None or fold.shape is None or not _keeps_client_prompt(request, fold):
+        return False
+    return _found(request, fold.prompt, fold.shape) is not None
 
 
 def unfolded_client_system_prompt(request: Mapping[str, object], fold: ClientSystemPromptFold) -> Mapping[str, object]:
-    match fold.shape:
-        case None:
-            return MappingProxyType({})
-        case _MessageListFold():
-            return _unfolded_message_list(request, fold.shape)
-        case _TextFold():
-            return _unfolded_text(request, fold.shape)
-        case _TextListFold():
-            return _unfolded_text_list(request, fold.shape)
-        case _InputItemFold():
-            return _unfolded_input_item(request, fold.shape)
-        case _:
-            assert_never(fold.shape)
+    if fold.shape is None:
+        return MappingProxyType({})
+    found: Final = _found(request, fold.prompt, fold.shape)
+    if not _keeps_client_prompt(request, fold):
+        return MappingProxyType({} if found is None else {fold.shape.field: found.rest})
+    if found is None or found.prompt is None:
+        return MappingProxyType({CLIENT_SYSTEM_PROMPT_FIELD: ""})
+    return MappingProxyType({fold.shape.field: found.rest, CLIENT_SYSTEM_PROMPT_FIELD: found.prompt})
 
 
 def _holds(request: Mapping[str, object], key: str, value: object) -> bool:
@@ -210,11 +251,18 @@ def changes_made_to_view(
     )
 
 
+def _logging_obj(request: Mapping[str, object]) -> LiteLLMLoggingObj | None:
+    logging_obj: Final = request.get("litellm_logging_obj")
+    return logging_obj if isinstance(logging_obj, LiteLLMLoggingObj) else None
+
+
 async def scanned_client_system_prompt(
     guardrail: "CustomGuardrail",
     request_data: dict[str, object],  # mutable-ok: guardrails annotate the hook's request dict in place
-    logging_obj: "LiteLLMLoggingObj | None",
+    call_type: CallTypesLiteral,
 ) -> Mapping[str, object]:
+    if call_type not in _ROUTE_TEXT_FIELDS:
+        return MappingProxyType({})
     sent: Final = request_data.get(CLIENT_SYSTEM_PROMPT_FIELD)
     if sent is not None and not isinstance(sent, str):
         raise HTTPException(status_code=400, detail=f"{CLIENT_SYSTEM_PROMPT_FIELD} must be a string")
@@ -225,11 +273,13 @@ async def scanned_client_system_prompt(
         or effective_scan_only_tool_results_for_guardrail(guardrail)
     ):
         return MappingProxyType({})
+    if client_system_prompt_is_folded(request_data, _ACTIVE_FOLD.get()):
+        return MappingProxyType({})
     guarded: Final = await guardrail.apply_guardrail(  # pyright: ignore[reportUnknownMemberType]  # apply_guardrail's request_data parameter is an untyped dict
         inputs=GenericGuardrailAPIInputs(texts=[prompt]),
         request_data=request_data,
         input_type="request",
-        logging_obj=logging_obj,
+        logging_obj=_logging_obj(request_data),
     )
     match guarded.get("texts"):
         case None:

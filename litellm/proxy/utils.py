@@ -357,6 +357,7 @@ from litellm.proxy.db.token_auth import (
 )
 from litellm.proxy.guardrails.client_system_prompt import (
     changes_made_to_view,
+    client_system_prompt_folded_for,
     folded_client_system_prompt,
     unfolded_client_system_prompt,
 )
@@ -4448,17 +4449,18 @@ class ProxyLogging:
             independent_snapshot(data) if needs_raw_request_snapshot else None
         )
 
-        guarded: Final = await self._dispatch_pre_call(
-            _PreCallRun(
-                user_api_key_dict=user_api_key_dict,
-                call_type=call_type,
-                guardrails_only=guardrails_only,
-                skip_guardrails=skip_guardrails,
-                endpoint_type=endpoint_type,
-                raw_request_snapshot=raw_request_snapshot,
-                latest=data,
+        with client_system_prompt_folded_for(client_system_prompt_fold):
+            guarded: Final = await self._dispatch_pre_call(
+                _PreCallRun(
+                    user_api_key_dict=user_api_key_dict,
+                    call_type=call_type,
+                    guardrails_only=guardrails_only,
+                    skip_guardrails=skip_guardrails,
+                    endpoint_type=endpoint_type,
+                    raw_request_snapshot=raw_request_snapshot,
+                    latest=data,
+                )
             )
-        )
         if guarded is not None:
             guarded.update(unfolded_client_system_prompt(guarded, client_system_prompt_fold))
         return guarded
@@ -5207,9 +5209,10 @@ class ProxyLogging:
         scanned: Final = {**data, **fold.updates} if fold.updates else data
         scanned_at_start: Final = MappingProxyType(dict(scanned))
         try:
-            _ = kwargs_after(
-                raise_v2_abort(await run_subscribers(subscribers, KwargsFields(scanned, PROXY_REQUEST_KEYS), start))
-            )
+            with client_system_prompt_folded_for(fold):
+                _ = kwargs_after(
+                    raise_v2_abort(await run_subscribers(subscribers, KwargsFields(scanned, PROXY_REQUEST_KEYS), start))
+                )
         finally:
             if scanned is not data:
                 changes: Final = changes_made_to_view(scanned, scanned_at_start, fold.updates)

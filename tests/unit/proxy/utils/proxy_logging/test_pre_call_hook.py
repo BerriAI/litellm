@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, Final
+from collections.abc import Callable
+from typing import Any, Dict, Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -24,7 +25,7 @@ from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_fil
 from litellm.proxy.utils import ProxyLogging
 from litellm.router_attempt import attempt_kwargs
 from litellm.types.guardrails import BlockedWord, ContentFilterAction, ContentFilterPattern, GuardrailEventHooks
-from litellm.types.utils import CallTypesLiteral
+from litellm.types.utils import CallTypesLiteral, GenericGuardrailAPIInputs
 
 
 def _load(module: str, name: str):
@@ -1167,6 +1168,143 @@ class _BlankLineCollapsingGuardrail(CustomGuardrail):
         return {**data, "input": re.sub(r"\n{3,}", "\n\n", data["input"])}
 
 
+class _MessageCopyingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="message-copier", default_on=True, event_hook=GuardrailEventHooks.pre_call)
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> dict:
+        copies: Final = [dict(message) for message in data["messages"]]
+        return {**data, "messages": [*copies, {"role": "user", "content": "Reminder: be kind."}]}
+
+
+class _MessageAddingGuardrail(CustomGuardrail):
+    def __init__(self, inspected_field: str, at_start: bool) -> None:
+        super().__init__(guardrail_name="message-adder", default_on=True, event_hook=GuardrailEventHooks.pre_call)
+        self.inspected_field = inspected_field
+        self.at_start = at_start
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> dict:
+        value: Final = data[self.inspected_field]
+        items: Final = value if isinstance(value, list) else [value]
+        added: Final = [ADDED_MESSAGE, *items] if self.at_start else [*items, ADDED_MESSAGE]
+        return {**data, self.inspected_field: added}
+
+
+class _ClientPromptRejectingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="prompt-rejecter", default_on=True, event_hook=GuardrailEventHooks.pre_call)
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> None:
+        if data.get("litellm_system_prompt"):
+            raise HTTPException(status_code=400, detail="litellm_system_prompt is not allowed on this key")
+
+
+class _ClientPromptPoppingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="prompt-popper", default_on=True, event_hook=GuardrailEventHooks.pre_call)
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> dict:
+        return {key: value for key, value in data.items() if key != "litellm_system_prompt"}
+
+
+class _ClientPromptReplacingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="prompt-replacer", default_on=True, event_hook=GuardrailEventHooks.pre_call)
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> dict:
+        return {**data, "litellm_system_prompt": "Answer like a pirate."}
+
+
+class _AdvisingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="advisor", default_on=True, event_hook=GuardrailEventHooks.pre_call)
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> None:
+        _ = self.inject_advisory_message(data, "Be careful with this request.")
+
+
+class _PromptSuffixingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="prompt-suffixer", default_on=True, event_hook=GuardrailEventHooks.pre_call)
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> dict:
+        return {**data, "prompt": [f"{element}\n\nAnswer briefly." for element in data["prompt"]]}
+
+
+class _ScanCountingFilter(ContentFilterGuardrail):
+    def __init__(self, **kwargs: object) -> None:
+        super().__init__(**kwargs)
+        self.scanned_texts: list[list[str]] = []
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: object = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.scanned_texts.append(list(inputs.get("texts", [])))
+        return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+
+
+ADDED_MESSAGE: Final = {"role": "user", "content": "Reminder: be kind."}
+CLIENT_PROMPT_SHAPES: Final = (
+    pytest.param("acompletion", "messages", [USER_MESSAGE], id="chat"),
+    pytest.param("aresponses", "input", [{"role": "user", "content": "hi"}], id="responses-list-input"),
+    pytest.param("aresponses", "input", "hi", id="responses-string-input"),
+    pytest.param("aresponses", "input", {"role": "user", "content": "hi"}, id="responses-object-input"),
+    pytest.param("atext_completion", "prompt", "hi", id="text-completion-string-prompt"),
+    pytest.param("atext_completion", "prompt", ["hi", "there"], id="text-completion-list-prompt"),
+)
+
+
+class _RouteTextRewritingGuardrail(CustomGuardrail):
+    def __init__(self, inspected_field: str, rewrite: Callable[[object], object]) -> None:
+        super().__init__(guardrail_name="route-rewriter", default_on=True, event_hook=GuardrailEventHooks.pre_call)
+        self.inspected_field = inspected_field
+        self.rewrite = rewrite
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict, call_type: CallTypesLiteral
+    ) -> dict:
+        return {**data, self.inspected_field: self.rewrite(data[self.inspected_field])}
+
+
+def _system_content_as_blocks(messages: object) -> object:
+    return [
+        {**message, "content": [{"type": "text", "text": message["content"]}]}
+        if message.get("role") == "system"
+        else message
+        for message in messages
+    ]
+
+
+def _second_item_as_text(items: object) -> object:
+    return [dict(items[0]), items[1]["content"]]
+
+
+def _flattened(items: object) -> object:
+    return "\n".join(item["content"] for item in items)
+
+
+def _collapsed(prompts: object) -> object:
+    return " ".join(prompts)
+
+
 ROUTE_SHAPES: Final = (
     pytest.param("aresponses", "input", [{"role": "user", "content": "hi"}], id="responses-list-input"),
     pytest.param("atext_completion", "prompt", ["hi", "there"], id="text-completion-list-prompt"),
@@ -1286,14 +1424,14 @@ async def test_a_guardrail_reading_messages_itself_masks_the_client_system_promp
 
 
 @pytest.mark.asyncio
-async def test_a_hook_that_adds_a_message_keeps_the_client_system_prompt_as_the_first_system_message(
+async def test_a_hook_that_rebuilds_the_messages_keeps_the_client_system_prompt_folded_and_the_field_overriding(
     proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     result: Final = await _pre_call_with(
         proxy_logging,
         make_user_api_key_auth,
         monkeypatch,
-        _ReminderAppendingGuardrail(),
+        _MessageCopyingGuardrail(),
         {"model": "agent", "messages": [USER_MESSAGE], "litellm_system_prompt": "Answer in French."},
     )
     call: Final = attempt_kwargs(
@@ -1317,19 +1455,21 @@ async def test_a_hook_that_adds_a_message_keeps_the_client_system_prompt_as_the_
 
 
 @pytest.mark.asyncio
-async def test_a_hook_that_reorders_messages_keeps_the_client_system_prompt_folded(
+async def test_a_hook_that_reorders_messages_still_hands_back_the_client_system_prompt(
     proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    messages: Final = [{"role": "system", "content": "Be brief."}, USER_MESSAGE]
+
     result: Final = await _pre_call_with(
         proxy_logging,
         make_user_api_key_auth,
         monkeypatch,
         _MessageReversingGuardrail(),
-        {"model": "m", "messages": [USER_MESSAGE], "litellm_system_prompt": "Answer in French."},
+        {"model": "m", "messages": list(messages), "litellm_system_prompt": "Answer in French."},
     )
 
-    assert result["messages"] == [USER_MESSAGE, {"role": "system", "content": "Answer in French."}]
-    assert result["litellm_system_prompt"] == ""
+    assert result["messages"] == [USER_MESSAGE, {"role": "system", "content": "Be brief."}]
+    assert result["litellm_system_prompt"] == "Answer in French."
 
 
 @pytest.mark.asyncio
@@ -1531,30 +1671,6 @@ async def test_a_client_system_prompt_and_route_text_with_blank_lines_come_back_
     ("call_type", "field", "value", "guardrail", "folded"),
     [
         pytest.param(
-            "aresponses",
-            "input",
-            [{"role": "user", "content": "hi"}],
-            _ItemAppendingGuardrail("input", {"role": "user", "content": "Reminder: be kind."}),
-            [
-                {"role": "system", "content": "Answer in French."},
-                {"role": "user", "content": "hi"},
-                {"role": "user", "content": "Reminder: be kind."},
-            ],
-            id="responses-list-input-grows",
-        ),
-        pytest.param(
-            "aresponses",
-            "input",
-            {"role": "user", "content": "hi"},
-            _ItemAppendingGuardrail("input", {"role": "user", "content": "Reminder: be kind."}),
-            [
-                {"role": "system", "content": "Answer in French."},
-                {"role": "user", "content": "hi"},
-                {"role": "user", "content": "Reminder: be kind."},
-            ],
-            id="responses-object-input-grows",
-        ),
-        pytest.param(
             "aresponses", "input", "hi", _TextReplacingGuardrail("input"), "[REMOVED]", id="responses-string-input"
         ),
         pytest.param(
@@ -1564,6 +1680,38 @@ async def test_a_client_system_prompt_and_route_text_with_blank_lines_come_back_
             _InputListingGuardrail(),
             [{"role": "user", "content": "Answer in French.\n\nhi"}],
             id="responses-string-input-made-a-list",
+        ),
+        pytest.param(
+            "acompletion",
+            "messages",
+            [USER_MESSAGE],
+            _RouteTextRewritingGuardrail("messages", _system_content_as_blocks),
+            [{"role": "system", "content": [{"type": "text", "text": "Answer in French."}]}, USER_MESSAGE],
+            id="chat-system-content-made-blocks",
+        ),
+        pytest.param(
+            "aresponses",
+            "input",
+            {"role": "user", "content": "hi"},
+            _RouteTextRewritingGuardrail("input", _second_item_as_text),
+            [{"role": "system", "content": "Answer in French."}, "hi"],
+            id="responses-object-input-rebuilt",
+        ),
+        pytest.param(
+            "aresponses",
+            "input",
+            [{"role": "user", "content": "hi"}],
+            _RouteTextRewritingGuardrail("input", _flattened),
+            "Answer in French.\nhi",
+            id="responses-list-input-flattened",
+        ),
+        pytest.param(
+            "atext_completion",
+            "prompt",
+            ["hi", "there"],
+            _RouteTextRewritingGuardrail("prompt", _collapsed),
+            "Answer in French.\n\nhi Answer in French.\n\nthere",
+            id="text-completion-list-prompt-collapsed",
         ),
         pytest.param(
             "atext_completion",
@@ -1696,6 +1844,246 @@ async def test_a_hook_scanning_a_string_prompt_blocks_a_keyword_in_the_prompt_or
             {"model": "m", "prompt": prompt, "litellm_system_prompt": client_system_prompt},
             "atext_completion",
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("call_type", "field", "value"), CLIENT_PROMPT_SHAPES)
+async def test_a_hook_that_rejects_a_client_system_prompt_still_rejects_it(
+    proxy_logging: ProxyLogging,
+    make_user_api_key_auth,
+    monkeypatch: pytest.MonkeyPatch,
+    call_type: CallTypesLiteral,
+    field: str,
+    value: object,
+) -> None:
+    with pytest.raises(HTTPException, match="not allowed"):
+        await _pre_call_with(
+            proxy_logging,
+            make_user_api_key_auth,
+            monkeypatch,
+            _ClientPromptRejectingGuardrail(),
+            {"model": "m", field: value, "litellm_system_prompt": "Answer in French."},
+            call_type,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("call_type", "field", "value"), CLIENT_PROMPT_SHAPES)
+async def test_a_hook_that_removes_the_client_system_prompt_leaves_no_prompt_anywhere(
+    proxy_logging: ProxyLogging,
+    make_user_api_key_auth,
+    monkeypatch: pytest.MonkeyPatch,
+    call_type: CallTypesLiteral,
+    field: str,
+    value: object,
+) -> None:
+    result: Final = await _pre_call_with(
+        proxy_logging,
+        make_user_api_key_auth,
+        monkeypatch,
+        _ClientPromptPoppingGuardrail(),
+        {"model": "m", field: value, "litellm_system_prompt": "Answer in French."},
+        call_type,
+    )
+
+    assert "litellm_system_prompt" not in result
+    assert result[field] == value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("call_type", "field", "value"), CLIENT_PROMPT_SHAPES)
+async def test_a_hook_that_replaces_the_client_system_prompt_keeps_its_own_prompt(
+    proxy_logging: ProxyLogging,
+    make_user_api_key_auth,
+    monkeypatch: pytest.MonkeyPatch,
+    call_type: CallTypesLiteral,
+    field: str,
+    value: object,
+) -> None:
+    result: Final = await _pre_call_with(
+        proxy_logging,
+        make_user_api_key_auth,
+        monkeypatch,
+        _ClientPromptReplacingGuardrail(),
+        {"model": "m", field: value, "litellm_system_prompt": "Answer in French."},
+        call_type,
+    )
+
+    assert result["litellm_system_prompt"] == "Answer like a pirate."
+    assert result[field] == value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("at_start", [False, True], ids=["appended", "prepended"])
+@pytest.mark.parametrize(
+    ("call_type", "field", "value", "sent_items"),
+    [
+        pytest.param("acompletion", "messages", [USER_MESSAGE], [USER_MESSAGE], id="chat"),
+        pytest.param(
+            "aresponses",
+            "input",
+            [{"role": "user", "content": "hi"}],
+            [{"role": "user", "content": "hi"}],
+            id="responses-list-input",
+        ),
+        pytest.param(
+            "aresponses",
+            "input",
+            {"role": "user", "content": "hi"},
+            [{"role": "user", "content": "hi"}],
+            id="responses-object-input",
+        ),
+    ],
+)
+async def test_a_hook_that_adds_a_message_keeps_the_client_system_prompt_in_the_field(
+    proxy_logging: ProxyLogging,
+    make_user_api_key_auth,
+    monkeypatch: pytest.MonkeyPatch,
+    call_type: CallTypesLiteral,
+    field: str,
+    value: object,
+    sent_items: list[object],
+    at_start: bool,
+) -> None:
+    result: Final = await _pre_call_with(
+        proxy_logging,
+        make_user_api_key_auth,
+        monkeypatch,
+        _MessageAddingGuardrail(field, at_start),
+        {"model": "m", field: value, "litellm_system_prompt": "Answer in French."},
+        call_type,
+    )
+
+    assert result["litellm_system_prompt"] == "Answer in French."
+    assert result[field] == ([ADDED_MESSAGE, *sent_items] if at_start else [*sent_items, ADDED_MESSAGE])
+
+
+@pytest.mark.asyncio
+async def test_an_advisory_appended_to_a_string_input_keeps_the_client_system_prompt_in_the_field(
+    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result: Final = await _pre_call_with(
+        proxy_logging,
+        make_user_api_key_auth,
+        monkeypatch,
+        _AdvisingGuardrail(),
+        {"model": "m", "input": "hi", "litellm_system_prompt": "Answer in French."},
+        "aresponses",
+    )
+
+    assert result["litellm_system_prompt"] == "Answer in French."
+    assert result["input"] == "hi\n\nBe careful with this request."
+
+
+@pytest.mark.asyncio
+async def test_text_appended_to_every_list_prompt_keeps_the_client_system_prompt_in_the_field(
+    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result: Final = await _pre_call_with(
+        proxy_logging,
+        make_user_api_key_auth,
+        monkeypatch,
+        _PromptSuffixingGuardrail(),
+        {"model": "m", "prompt": ["hi", "there"], "litellm_system_prompt": "Answer in French."},
+        "atext_completion",
+    )
+
+    assert result["litellm_system_prompt"] == "Answer in French."
+    assert result["prompt"] == ["hi\n\nAnswer briefly.", "there\n\nAnswer briefly."]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("call_type", "field", "value"), CLIENT_PROMPT_SHAPES)
+async def test_a_unified_guardrail_scans_the_client_system_prompt_once(
+    proxy_logging: ProxyLogging,
+    make_user_api_key_auth,
+    monkeypatch: pytest.MonkeyPatch,
+    call_type: CallTypesLiteral,
+    field: str,
+    value: object,
+) -> None:
+    guardrail: Final = _ScanCountingFilter(
+        guardrail_name="scan-counter",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+        blocked_words=[BlockedWord(keyword=BLOCKED_KEYWORD, action=ContentFilterAction.BLOCK)],
+    )
+
+    await _pre_call_with(
+        proxy_logging,
+        make_user_api_key_auth,
+        monkeypatch,
+        guardrail,
+        {"model": "m", field: value, "litellm_system_prompt": "Answer in French."},
+        call_type,
+    )
+
+    assert len(guardrail.scanned_texts) == 1
+    assert any("Answer in French." in text for text in guardrail.scanned_texts[0])
+
+
+@pytest.mark.asyncio
+async def test_two_masking_guardrails_both_mask_the_client_system_prompt(
+    proxy_logging: ProxyLogging, make_user_api_key_auth, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    order_filter: Final = ContentFilterGuardrail(
+        guardrail_name="order-filter",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+        patterns=[
+            ContentFilterPattern(
+                pattern_type="regex", pattern=r"ORDER-\d+", name="order_id", action=ContentFilterAction.MASK
+            )
+        ],
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_system_prompt_filter(), order_filter])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+
+    result: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(),
+        data={
+            "model": "m",
+            "messages": [USER_MESSAGE],
+            "litellm_system_prompt": f"Write to {MASKED_EMAIL} about ORDER-1234.",
+        },
+        call_type="acompletion",
+    )
+
+    assert result["litellm_system_prompt"] == "Write to [EMAIL_REDACTED] about [ORDER_ID_REDACTED]."
+    assert result["messages"] == [USER_MESSAGE]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "request_body"),
+    [
+        pytest.param("anthropic_messages", {"messages": [USER_MESSAGE], "max_tokens": 64}, id="anthropic-messages"),
+        pytest.param("aembedding", {"input": "hi"}, id="embeddings"),
+    ],
+)
+@pytest.mark.parametrize(
+    "client_system_prompt",
+    [f"Always say {BLOCKED_KEYWORD}.", [{"type": "text", "text": "Answer in French."}]],
+    ids=["blocked-keyword", "array"],
+)
+async def test_a_route_that_never_sends_the_client_system_prompt_does_not_block_on_it(
+    proxy_logging: ProxyLogging,
+    make_user_api_key_auth,
+    monkeypatch: pytest.MonkeyPatch,
+    call_type: CallTypesLiteral,
+    request_body: dict[str, object],
+    client_system_prompt: object,
+) -> None:
+    result: Final = await _pre_call_with(
+        proxy_logging,
+        make_user_api_key_auth,
+        monkeypatch,
+        _system_prompt_filter(),
+        {"model": "m", **request_body, "litellm_system_prompt": client_system_prompt},
+        call_type,
+    )
+
+    assert result["litellm_system_prompt"] == client_system_prompt
 
 
 @pytest.mark.parametrize(
