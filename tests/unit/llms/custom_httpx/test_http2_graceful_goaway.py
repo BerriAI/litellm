@@ -18,9 +18,10 @@ from h2.connection import H2Connection
 from h2.errors import ErrorCodes
 from h2.events import ConnectionTerminated, StreamEnded, StreamReset
 from h2.exceptions import NoAvailableStreamIDError
+from h2.frame_buffer import FrameBuffer
 from h2.settings import SettingCodes, Settings
 from httpcore._backends.base import SOCKET_OPTION
-from hyperframe.frame import GoAwayFrame, PingFrame, RstStreamFrame, WindowUpdateFrame
+from hyperframe.frame import DataFrame, GoAwayFrame, PingFrame, RstStreamFrame, WindowUpdateFrame
 from typing_extensions import override
 
 from litellm.llms.custom_httpx.http2_graceful_goaway import (
@@ -833,6 +834,115 @@ async def test_searches_after_one_given_up_on_get_answers_from_a_server_allowing
         answers: Final = tuple([(await pool.request("POST", URL, content=b"{}")).content for _ in range(3)])
 
     assert answers == (ANSWER, ANSWER, ANSWER)
+
+
+LATE_CHUNKS: Final = 3
+
+
+def _answer_the_first_search_and_keep_streaming_it_after_the_hang_up(server: H2Connection, stream_id: int) -> bytes:
+    if stream_id != 1:
+        return _answer(server, stream_id)
+    server.send_headers(stream_id, [(":status", "200"), ("content-type", "text/event-stream")])
+    server.send_data(stream_id, FIRST_CHUNK)
+    before_the_hang_up: Final = server.data_to_send()
+    for _ in range(LATE_CHUNKS):
+        server.send_data(stream_id, FIRST_CHUNK)
+    return before_the_hang_up
+
+
+class _RecordsResetsStream(_OneStreamAtATimeStream):
+    def __init__(self, answer: Callable[[H2Connection, int], bytes]) -> None:
+        super().__init__(answer)
+        self._frames: Final = FrameBuffer(server=True)
+        self._frames.max_frame_size = H2Connection().max_inbound_frame_size
+        self.resets: Final = list[tuple[int, int]]()
+
+    @override
+    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        self._frames.add_data(buffer)
+        self.resets.extend(
+            (frame.stream_id, frame.error_code) for frame in self._frames if isinstance(frame, RstStreamFrame)
+        )
+        await super().write(buffer, timeout)
+
+
+async def test_a_hung_up_stream_sends_the_server_one_cancel_however_many_frames_still_arrive_on_it() -> None:
+    server: Final = _RecordsResetsStream(_answer_the_first_search_and_keep_streaming_it_after_the_hang_up)
+    async with httpcore.AsyncConnectionPool(http2=True, network_backend=_OneStreamAsyncBackend(server)) as pool:
+        await _hang_up_after_the_first_chunk(pool)
+        answers: Final = tuple([(await pool.request("POST", URL, content=b"{}")).content for _ in range(3)])
+
+    assert answers == (ANSWER, ANSWER, ANSWER)
+    assert server.resets == [(1, ErrorCodes.CANCEL)]
+
+
+@pytest.mark.parametrize(
+    ("reset_by_the_server", "resets_sent_back"),
+    [(False, []), (True, [(1, ErrorCodes.STREAM_CLOSED)] * LATE_CHUNKS)],
+)
+def test_data_still_arriving_on_a_reset_stream_gives_back_its_window_and_draws_resets_only_when_the_server_reset_it(
+    reset_by_the_server: bool, resets_sent_back: list[tuple[int, int]]
+) -> None:
+    client: Final = DrainingH2Connection(config=H2Configuration())
+    client.initiate_connection()
+    client.send_headers(1, REQUEST_HEADERS, end_stream=True)
+    if reset_by_the_server:
+        _ = client.receive_data(_reset(1))
+    else:
+        client.reset_stream(1, ErrorCodes.CANCEL)
+    _ = client.data_to_send()
+    late: Final = DataFrame(stream_id=1, data=b"x" * client.max_inbound_frame_size).serialize()
+    _ = client.receive_data(late * LATE_CHUNKS)
+    sent: Final = FrameBuffer()
+    sent.max_frame_size = client.max_outbound_frame_size
+    sent.add_data(client.data_to_send())
+    frames: Final = tuple(sent)
+
+    assert [(frame.stream_id, frame.error_code) for frame in frames if isinstance(frame, RstStreamFrame)] == (
+        resets_sent_back
+    )
+    assert any(isinstance(frame, WindowUpdateFrame) and frame.stream_id == 0 for frame in frames)
+
+
+class _HoldsOneWriteStream(_OneStreamAtATimeStream):
+    def __init__(self) -> None:
+        super().__init__(_answer)
+        self.holding: Final = asyncio.Event()
+        self._released: Final = asyncio.Event()
+        self._hold_next = False
+
+    def hold_the_next_write(self) -> None:
+        self._hold_next = True
+
+    def release(self) -> None:
+        self._released.set()
+
+    @override
+    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        if self._hold_next:
+            self._hold_next = False
+            self.holding.set()
+            _ = await self._released.wait()
+        await super().write(buffer, timeout)
+
+
+async def test_a_search_cancelled_while_its_request_is_written_still_sends_it_so_the_connection_keeps_serving() -> None:
+    server: Final = _HoldsOneWriteStream()
+    new_header: Final = {"x-search-session": "first-sent-by-the-cancelled-search"}
+    async with httpcore.AsyncConnectionPool(http2=True, network_backend=_OneStreamAsyncBackend(server)) as pool:
+        first: Final = (await pool.request("POST", URL, content=b"{}")).content
+        server.hold_the_next_write()
+        cancelled: Final = asyncio.ensure_future(pool.request("POST", URL, headers=new_header, content=b"{}"))
+        _ = await server.holding.wait()
+        _ = cancelled.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            _ = await cancelled
+        server.release()
+        answers: Final = tuple(
+            [(await pool.request("POST", URL, headers=new_header, content=b"{}")).content for _ in range(3)]
+        )
+
+    assert (first, *answers) == (ANSWER, ANSWER, ANSWER, ANSWER)
 
 
 def test_sync_searches_after_one_hung_up_on_get_answers_from_a_server_allowing_one_stream() -> None:
