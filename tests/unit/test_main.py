@@ -757,6 +757,51 @@ async def test_a_dropping_deployment_streams_a_non_object_stream_options_request
     assert provider.call_count == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_options", [5, "yes", [], True])
+@pytest.mark.parametrize(
+    "drop_setting", [{"drop_params": True}, {"additional_drop_params": ["stream_options"]}], ids=["all", "named"]
+)
+async def test_a_dropping_deployment_streams_a_non_object_stream_options_text_completion_once(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    stream_options: object,
+    drop_setting: dict[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router, provider = _mistral_stream_router(respx_mock, **drop_setting)
+
+    stream: Final = await router.atext_completion(
+        model="mistral-small", prompt="Hi", stream=True, stream_options=stream_options
+    )
+    text: Final = "".join([chunk.choices[0].text or "" async for chunk in stream])
+
+    assert text == "Hi"
+    assert provider.call_count == 1
+
+
+@pytest.mark.parametrize("stream_options", [5, "yes", [], True])
+def test_a_sync_text_completion_stream_drops_a_non_object_stream_options_under_drop_params(
+    respx_mock: respx.MockRouter, stream_options: object
+):
+    provider: Final = respx_mock.post("https://api.mistral.ai/v1/chat/completions").mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_MISTRAL_STREAM)
+    )
+
+    stream: Final = litellm.text_completion(
+        model="mistral/mistral-small-latest",
+        prompt="Hi",
+        api_key="fake-mistral-key",
+        stream=True,
+        stream_options=stream_options,
+        drop_params=True,
+    )
+    text: Final = "".join(chunk.choices[0].text or "" for chunk in stream)
+
+    assert text == "Hi"
+    assert provider.call_count == 1
+
+
 _ALLOWED_TOOLS_TOOL_CHOICE: Final = {
     "type": "allowed_tools",
     "allowed_tools": {"mode": "required", "tools": [{"type": "function", "function": {"name": "get_time"}}]},

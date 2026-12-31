@@ -7638,6 +7638,7 @@ async def atext_completion(*args: object, **kwargs) -> TextCompletionResponse | 
     kwargs["acompletion"] = True
     custom_llm_provider = None
     try:
+        stream_options: Final = stream_options_or_refuse(kwargs.get("stream_options"), str(model), drop_policy(kwargs))
         # Use a partial function to pass your keyword arguments
         func: Final = partial(text_completion, *args, **kwargs)
 
@@ -7670,7 +7671,7 @@ async def atext_completion(*args: object, **kwargs) -> TextCompletionResponse | 
                 ),
                 model=model,
                 custom_llm_provider=custom_llm_provider,
-                stream_options=kwargs.get("stream_options"),
+                stream_options=stream_options,
                 usage_injected_by_proxy="_litellm_strip_stream_usage" in kwargs
                 and kwargs["_litellm_strip_stream_usage"] is True,
             )
@@ -7763,6 +7764,7 @@ def text_completion(
             # only use engine when model not passed
             model = _engine
         kwargs.pop("engine")
+    resolved_stream_options: Final = stream_options_or_refuse(stream_options, model or "", drop_policy(kwargs))
 
     text_completion_response = TextCompletionResponse()
 
@@ -7788,8 +7790,8 @@ def text_completion(
         optional_params["stop"] = stop
     if stream is not None:
         optional_params["stream"] = stream
-    if stream_options is not None:
-        optional_params["stream_options"] = stream_options
+    if resolved_stream_options is not None:
+        optional_params["stream_options"] = resolved_stream_options
     if suffix is not None:
         optional_params["suffix"] = suffix
     if temperature is not None:
@@ -7925,7 +7927,7 @@ def text_completion(
         response = TextCompletionStreamWrapper(
             completion_stream=response,
             model=model,
-            stream_options=stream_options,
+            stream_options=resolved_stream_options,
             custom_llm_provider=custom_llm_provider,
         )
         return response
