@@ -1,5 +1,6 @@
-"""Assistant text the caller received, per choice, so the logging payload stores the response a
-post-call guardrail rewrote rather than the provider response the proxy assembled before it ran."""
+"""Assistant text the logs keep for a reply, per choice: the text the caller received, with an
+after-delivery post-call guardrail's rewrite of it, rather than the provider response the proxy assembled
+before the guardrails ran."""
 
 from __future__ import annotations
 
@@ -219,11 +220,28 @@ def overlay_served_output_texts(
     }
 
 
+def _keeps_every_message_text(response: ModelResponse, texts: ServedTexts) -> bool:
+    return all(
+        (message := attribute_or_none(choice, "message")) is not None
+        and not _changed_message_texts(
+            {"content": attribute_or_none(message, "content"), "refusal": attribute_or_none(message, "refusal")},
+            served,
+        )
+        for choice, served in zip(response.choices, texts)
+    )
+
+
 def with_served_output_texts(response: _Response, served_texts: object) -> _Response:
     if served_texts is None or not isinstance(response, ModelResponse):
         return response
+    try:
+        texts: Final = _TEXTS.validate_python(served_texts)
+    except ValidationError:
+        return response
+    if _keeps_every_message_text(response, texts):
+        return response
     logged: Final = _as_json_object(response)
-    served: Final = overlay_served_output_texts(logged, served_texts)
+    served: Final = overlay_served_output_texts(logged, texts)
     if not isinstance(served, dict) or served == logged:
         return response
     return response.model_copy(
