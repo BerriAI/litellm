@@ -156,6 +156,7 @@ _MAX_PASS_THROUGH_PATH_DECODE_ROUNDS: Final = 16
 _PASS_THROUGH_PATH_DECODE_BUDGET_CHARS: Final = 65536
 _QUERY_OR_FRAGMENT: Final = re.compile(r"[?#]")
 _UNGRANTABLE_ROUTE: Final = "\x00"
+_PROVIDER_PASS_THROUGH_PREFIXES: Final = tuple(f"{route}/" for route in LiteLLMRoutes.mapped_pass_through_routes.value)
 
 
 def _unclamped_subpath(subpath: str) -> str | None:
@@ -307,7 +308,8 @@ class RouteChecks:
         route_grants: Final = RouteChecks.grants_reaching_route(route=route, allowed_routes=valid_token.allowed_routes)
 
         if RouteChecks._key_route_entries_cover(
-            forwarded_routes=RouteChecks._routes_a_key_grant_must_cover(route), allowed_routes=route_grants
+            forwarded_routes=RouteChecks._routes_a_key_grant_must_cover(route=route, request=request),
+            allowed_routes=route_grants,
         ):
             return True
 
@@ -414,20 +416,26 @@ class RouteChecks:
         )
 
     @staticmethod
-    def _routes_a_key_grant_must_cover(route: str) -> tuple[str, ...]:
+    def _routes_a_key_grant_must_cover(route: str, request: Request | None) -> tuple[str, ...]:
         """
         A pass-through may forward ``route`` upstream in any decoded or resolved form, so a key's own route entries
         must cover each of them. Any other route is served as it arrived, so its own form is the only one.
         """
+        if route.startswith(_PROVIDER_PASS_THROUGH_PREFIXES) or RouteChecks._served_by_configured_pass_through(
+            route=route, request=request
+        ):
+            return RouteChecks.forwarded_pass_through_routes(route)
+        return (route,)
+
+    @staticmethod
+    def _served_by_configured_pass_through(route: str, request: Request | None) -> bool:
+        if request is not None and hasattr(request, "scope") and "endpoint" in request.scope:
+            return RouteChecks._dispatched_to_configured_pass_through(request)
         from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass-through endpoints import this module
             InitPassThroughEndpointHelpers,
         )
 
-        if RouteChecks.check_route_access(
-            route=route, allowed_routes=LiteLLMRoutes.passthrough_routes_wildcard.value
-        ) or InitPassThroughEndpointHelpers.is_registered_pass_through_route(route=route):
-            return RouteChecks.forwarded_pass_through_routes(route)
-        return (route,)
+        return InitPassThroughEndpointHelpers.is_registered_pass_through_route(route=route)
 
     @staticmethod
     def _key_route_entries_cover(forwarded_routes: Iterable[str], allowed_routes: Collection[str]) -> bool:

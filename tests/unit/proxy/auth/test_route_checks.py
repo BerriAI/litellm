@@ -6402,6 +6402,23 @@ def test_a_key_own_allowed_routes_hold_on_a_provider_pass_through_behind_a_root_
     assert refused.value.status_code == 403
 
 
+def test_a_key_own_allowed_routes_match_a_builtin_route_under_a_configured_pass_through_as_it_arrived():
+    route: Final = "/v1/containers/abc%2Fdef"
+    key: Final = UserAPIKeyAuth(
+        user_id="internal_user", user_role=LitellmUserRoles.INTERNAL_USER, allowed_routes=[route]
+    )
+
+    with patch(
+        "litellm.proxy.pass_through_endpoints.pass_through_endpoints._registered_pass_through_routes",
+        _configured_pass_throughs(auth=True),
+    ):
+        allowed: Final = RouteChecks.should_call_route(
+            route=route, valid_token=key, request=_served_by_builtin_handler(route)
+        )
+
+    assert allowed is True
+
+
 def _route_check_outcome_on_the_live_registry(route: str, request: Request, valid_token: UserAPIKeyAuth) -> str:
     with patch("litellm.proxy.utils.get_server_root_path", return_value="/"):
         try:
