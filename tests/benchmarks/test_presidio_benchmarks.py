@@ -1,12 +1,13 @@
 import asyncio
+import re
 from collections.abc import AsyncIterator, Sequence
 from typing import Final
 
 import pytest
 
 from litellm.proxy.guardrails.guardrail_hooks.presidio import (
-    OPTIONAL_PresidioPIIMasking,
     _coalesce_first_sse_frame,
+    _decoded_reading_merged,
     _escape_runs_before_a_value,
     _merged_readings,
 )
@@ -26,6 +27,16 @@ PHONES_ON_THEIR_OWN_LINES: Final = "\n212-555-0147" * 20_000
 PHONES_ON_THEIR_OWN_LINES_FOUND: Final = tuple(
     PresidioAnalyzeResponseItem(entity_type="PHONE_NUMBER", start=start, end=start + 12, score=0.75)
     for start in range(1, len(PHONES_ON_THEIR_OWN_LINES), 13)
+)
+PHONE_PIECES: Final = tuple(
+    (offset, PHONES_ON_THEIR_OWN_LINES[offset : offset + 8192]) for offset in range(0, len(PHONES_ON_THEIR_OWN_LINES), 7680)
+)
+PHONE_PIECES_FOUND: Final = tuple(
+    tuple(
+        PresidioAnalyzeResponseItem(entity_type="PHONE_NUMBER", start=match.start(), end=match.end(), score=0.75)
+        for match in re.finditer(r"\d{3}-\d{3}-\d{4}", piece)
+    )
+    for _, piece in PHONE_PIECES
 )
 
 
@@ -60,5 +71,9 @@ def test_presidio_merge_of_both_readings_over_many_values_after_escapes() -> Non
 @pytest.mark.benchmark
 def test_presidio_decoded_reading_merge_over_many_values_in_one_piece() -> None:
     one_piece: Final = ((0, PHONES_ON_THEIR_OWN_LINES),)
-    merged: Final = OPTIONAL_PresidioPIIMasking._decoded_reading_merged(one_piece, (PHONES_ON_THEIR_OWN_LINES_FOUND,))
-    assert len(merged) == 20_000
+    assert len(_decoded_reading_merged(one_piece, (PHONES_ON_THEIR_OWN_LINES_FOUND,))) == 20_000
+
+
+@pytest.mark.benchmark
+def test_presidio_decoded_reading_merge_over_many_values_across_pieces() -> None:
+    assert len(_decoded_reading_merged(PHONE_PIECES, PHONE_PIECES_FOUND)) == 20_000

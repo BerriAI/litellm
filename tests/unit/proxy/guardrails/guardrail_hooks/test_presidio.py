@@ -4465,6 +4465,31 @@ async def test_a_block_names_the_higher_scored_entity_the_second_reading_finds_o
 
 
 @pytest.mark.asyncio
+async def test_a_long_escaped_text_full_of_phones_is_read_again_in_short_calls_and_every_phone_is_masked():
+    after_a_line_break: Final = re.compile(r"(?<=\n)212-555-0147")
+    async with TestServer(
+        _regex_presidio_app(
+            PiiEntityType.PHONE_NUMBER,
+            after_a_line_break,
+            fails_on=lambda text: "\n" in text and len(json.dumps(text)) - 2 > 8192,
+        )
+    ) as server:
+        guardrail: Final = OPTIONAL_PresidioPIIMasking(
+            presidio_analyzer_api_base=str(server.make_url("/")),
+            presidio_anonymizer_api_base=str(server.make_url("/")),
+            pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.MASK},
+        )
+        try:
+            masked: Final = await guardrail.check_pii(
+                text="Phone:\\n212-555-0147 " * 2000, output_parse_pii=False, presidio_config=None, request_data={}
+            )
+        finally:
+            await guardrail._close_http_session()
+
+    assert masked == "Phone:\\n<PHONE_NUMBER> " * 2000
+
+
+@pytest.mark.asyncio
 async def test_a_phone_the_second_reading_finds_as_two_overlapping_matches_is_masked_whole():
     after_a_line_break: Final = re.compile(r"(?<=\n)\d{3}-\d{3}")
     before_a_line_break: Final = re.compile(r"\d{3}-\d{4}(?=\n)")

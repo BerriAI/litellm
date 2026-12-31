@@ -364,6 +364,8 @@ _ESCAPE_RUN: Final = re.compile(f"(?:{_WHITESPACE_ESCAPE.pattern})+")
 _VALUE_START: Final = re.compile(r"[(+]|[^\W_a-z]")
 _WHITESPACE_ESCAPED_CHARS: Final = MappingProxyType({"n": "\n", "t": "\t", "r": "\r", "f": "\f", "v": "\v"})
 _DECODED_READING_REACH: Final = 512
+_DECODED_PIECE_BYTES: Final = 8192
+_DECODED_PIECE_OVERLAP: Final = 512
 _NEIGHBORHOOD_SEPARATOR: Final = "\n\n"
 _DETECTION_EDGE_TRIM: Final = "\\ \t\n\r\f\v"
 _NAMED_ENTITY_TYPES: Final = frozenset({"PERSON", "LOCATION", "NRP", "ORGANIZATION", "DATE_TIME"})
@@ -879,6 +881,32 @@ def _same_type_overlaps_joined(
     return sorted((*unplaced, *joined), key=_detection_position)
 
 
+def _owned_from(pieces: Sequence[tuple[int, str]]) -> tuple[int, ...]:
+    ends: Final = (offset + len(piece) for offset, piece in pieces)
+    return (0, *((start + end) // 2 for (start, _), end in zip(pieces[1:], ends)), sys.maxsize)
+
+
+def _owned_detections(
+    offset: int, found: Sequence[PresidioAnalyzeResponseItem], owned_from: int, owned_to: int
+) -> Iterator[PresidioAnalyzeResponseItem]:
+    placed: Final = (
+        item | {"start": _detection_start(item) + offset, "end": _detection_end_offset(item) + offset}
+        for item in filter(_has_a_span, _same_type_overlaps_joined(found))
+    )
+    return (item for item in placed if owned_from <= _detection_start(item) < owned_to)
+
+
+def _decoded_reading_merged(
+    pieces: Sequence[tuple[int, str]], found: Sequence[Sequence[PresidioAnalyzeResponseItem]]
+) -> tuple[PresidioAnalyzeResponseItem, ...]:
+    bounds: Final = _owned_from(pieces)
+    owned: Final = chain.from_iterable(
+        _owned_detections(offset, piece_found, owned_from, owned_to)
+        for (offset, _), piece_found, owned_from, owned_to in zip(pieces, found, bounds[:-1], bounds[1:], strict=True)
+    )
+    return tuple(sorted(owned, key=_detection_position_best_first))
+
+
 def _escape_runs_before_a_value(text: str) -> tuple[tuple[int, int], ...]:
     return tuple(escapes.span() for escapes in _ESCAPE_RUN.finditer(text) if _is_before_a_value(escapes))
 
@@ -1340,8 +1368,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
     ) -> tuple[PresidioAnalyzeResponseItem, ...]:
         pieces: Final = self._split_text_for_analysis(
             text=decoded.text,
-            chunk_size_bytes=self.presidio_analyze_chunk_size_bytes,
-            overlap_chars=PRESIDIO_ANALYZE_CHUNK_OVERLAP_CHARS,
+            chunk_size_bytes=min(self.presidio_analyze_chunk_size_bytes, _DECODED_PIECE_BYTES),
+            overlap_chars=_DECODED_PIECE_OVERLAP,
         )
         found: Final = tuple([result async for result in self._pieces_analyzed(pieces, presidio_config, request_data)])
         failure: Final = next((result for result in found if isinstance(result, BaseException)), None)
@@ -1351,7 +1379,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             )
             return ()
         kept: Final = tuple(self._kept_by_score(result) for result in found if not isinstance(result, BaseException))
-        merged: Final = self._decoded_reading_merged(pieces, kept)
+        merged: Final = _decoded_reading_merged(pieces, kept)
         return tuple(chain.from_iterable(map(decoded.at_original_offsets, merged)))
 
     async def _pieces_analyzed(
@@ -1626,15 +1654,6 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             effective_overlap = min(overlap_chars, len(chunk) // 2)
             start = max(start + 1, end - effective_overlap)
         return chunks
-
-    @staticmethod
-    def _decoded_reading_merged(
-        pieces: Sequence[tuple[int, str]], found: Sequence[Sequence[PresidioAnalyzeResponseItem]]
-    ) -> Sequence[PresidioAnalyzeResponseItem]:
-        joined: Final = tuple(map(_same_type_overlaps_joined, found))
-        if len(joined) == 1:
-            return sorted(joined[0], key=_detection_position_best_first)
-        return _OPTIONAL_PresidioPIIMasking._merge_chunked_analyze_results(text_chunks=pieces, chunk_results=joined)
 
     @staticmethod
     def _merge_chunked_analyze_results(
