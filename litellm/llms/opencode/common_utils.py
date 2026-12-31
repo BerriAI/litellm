@@ -126,14 +126,6 @@ def attach_opencode_reported_cost(
     set_response_cost_in_hidden_params(response, opencode_reported_cost(usage, provider))
 
 
-def go_model_info(model: str) -> Mapping[str, object]:
-    return opencode_model_info(model, OPENCODE_GO_PROVIDER)
-
-
-def go_endpoint(model: str) -> str:
-    return opencode_endpoint(model, OPENCODE_GO_PROVIDER)
-
-
 def go_api_base(api_base: str | None, model: str = "") -> str:
     return opencode_api_base(api_base, model=model, provider=OPENCODE_GO_PROVIDER)
 
@@ -149,11 +141,3 @@ def go_headers(
     model: str,
 ) -> dict[str, object]:  # mutable-ok: protocol handlers mutate the returned request and headers
     return opencode_headers(headers, params, api_key, model, OPENCODE_GO_PROVIDER)
-
-
-def go_reported_cost(usage: object) -> float | None:
-    return opencode_reported_cost(usage, OPENCODE_GO_PROVIDER)
-
-
-def attach_go_reported_cost(response: ModelResponse | ResponsesAPIResponse, usage: object) -> None:
-    attach_opencode_reported_cost(response, usage, OPENCODE_GO_PROVIDER)

@@ -50,7 +50,7 @@ import litellm.litellm_core_utils
 import litellm.types
 import litellm.types.utils
 from litellm._internal_context import internal_sub_call
-from litellm._logging import redact_string, verbose_logger
+from litellm._logging import redact_aws_sigv4_echoes, redact_string, verbose_logger
 from litellm.anthropic_beta_headers_manager import (
     aload_beta_headers_config,
     update_headers_with_filtered_beta,
@@ -433,6 +433,7 @@ if TYPE_CHECKING:
     from litellm.llms.base_llm.passthrough.transformation import BasePassthroughConfig
     from litellm.responses.streaming_iterator import (
         ResponsesWsFrameGuard,
+        ResponsesWsModelCheck,
         ResponsesWsTurnAdmission,
         ResponsesWsTurnUsageRecorder,
     )
@@ -1478,6 +1479,8 @@ class BaseLLMHTTPHandler:
             )
             if litellm_params.get("_websearch_interception_converted_stream", False):
                 logging_obj.model_call_details["websearch_interception_converted_stream"] = True
+            else:
+                logging_obj.model_call_details.pop("websearch_interception_converted_stream", None)
             return data, signed[0], signed[1]
 
         def dispatch_async(
@@ -1924,11 +1927,13 @@ class BaseLLMHTTPHandler:
             litellm_params=litellm_params,
         )
 
-        data: Final = provider_config.transform_embedding_request(
+        data: Final = provider_config.transform_embedding_request_for_call(
             model=model,
             input=input,
             optional_params=optional_params,
             headers=headers,
+            api_base=api_base,
+            extra_body=embedding_extra_body,
         )
         if embedding_extra_body:
             data.update(embedding_extra_body)
@@ -2367,7 +2372,12 @@ class BaseLLMHTTPHandler:
         async_httpx_client: Final = (
             client
             if client is not None
-            else get_async_httpx_client(llm_provider=litellm.LlmProviders(custom_llm_provider))
+            else get_async_httpx_client(
+                llm_provider=next(
+                    (member for member in litellm.LlmProviders if member.value == custom_llm_provider),
+                    custom_llm_provider,
+                )
+            )
         )
         try:
             response: Final = await async_httpx_client.post(
@@ -3308,7 +3318,8 @@ class BaseLLMHTTPHandler:
             headers = update_headers_with_filtered_beta(
                 headers=headers,
                 provider=custom_llm_provider,
-                keep=anthropic_messages_provider_config.model_specific_anthropic_betas(model, litellm_params),
+                keep=anthropic_messages_provider_config.model_specific_anthropic_betas(model, litellm_params)
+                | anthropic_messages_provider_config.request_specific_anthropic_betas(request_params),
             )
 
         from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
@@ -7221,7 +7232,7 @@ class BaseLLMHTTPHandler:
                         await callback.async_post_agentic_loop_response_hook(
                             response=self._finalize_refused_agentic_response(response=response, tool_calls=tool_calls),
                             plan=plan,
-                            kwargs=kwargs_with_provider,
+                            kwargs={**kwargs_with_provider, "stream": stream},
                         )
                     ),
                     logging_obj,
@@ -7379,7 +7390,7 @@ class BaseLLMHTTPHandler:
             return
         try:
             provider_error: Final = provider_config.get_error_class(
-                error_message=response.text,
+                error_message=redact_aws_sigv4_echoes(response.text),
                 status_code=response.status_code,
                 headers=response.headers,
             )
@@ -7434,12 +7445,13 @@ class BaseLLMHTTPHandler:
             error_headers = dict(error_headers)
         else:
             error_headers = {}
+        error_message: Final = redact_aws_sigv4_echoes(error_text)
 
         if provider_config is None:
             raise with_provider_reply(
                 BaseLLMException(
                     status_code=status_code,
-                    message=error_text,
+                    message=error_message,
                     headers=error_headers,
                     status_code_is_synthesized=not isinstance(received_status_code, int),
                 ),
@@ -7448,7 +7460,7 @@ class BaseLLMHTTPHandler:
 
         try:
             provider_error: Final = provider_config.get_error_class(
-                error_message=error_text,
+                error_message=error_message,
                 status_code=status_code,
                 headers=error_headers,
             )
@@ -7941,6 +7953,7 @@ class BaseLLMHTTPHandler:
         turn_usage_recorder: "ResponsesWsTurnUsageRecorder | None" = None,
         frame_guard: "ResponsesWsFrameGuard | None" = None,
         on_unfinished_turn: Callable[[], None] | None = None,
+        socket_model_check: "ResponsesWsModelCheck | None" = None,
         **kwargs: object,
     ) -> Exception | None:
         """
@@ -8010,6 +8023,7 @@ class BaseLLMHTTPHandler:
                 guardrail_callbacks=_ws_guardrail_callbacks,  # pyright: ignore[reportUnknownArgumentType]  # duck-typed callbacks from litellm.callbacks
                 frame_guard=frame_guard,
                 on_unfinished_turn=on_unfinished_turn,
+                socket_model_check=socket_model_check,
                 **kwargs,
             )
             return await handler.run()

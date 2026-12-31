@@ -1,10 +1,6 @@
-import { Pause, Play, RefreshCw } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { CellTooltip } from "@/components/shared/table_cells";
-import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
-import { cn } from "@/lib/cva.config";
 import { refusal, type Refusal } from "./discoveryRefusal";
 import type { Health, Source } from "./discoveryTypes";
 import { base, client } from "./useDiscovery";
@@ -69,55 +65,12 @@ export function usePauseResume(source: Source, controls: Controls) {
   return { ...state, paused, toggle: () => void write(send, explain) };
 }
 
-export function ActionButton({
-  label,
-  name,
-  disabled,
-  onClick,
-  children,
-}: {
-  label: string;
-  name: string;
-  disabled?: boolean;
-  onClick: () => void;
-  children: ReactNode;
-}) {
-  return (
-    <CellTooltip
-      content={label}
-      trigger={
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          aria-label={name}
-          className="text-muted-foreground data-disabled:cursor-not-allowed data-disabled:opacity-40"
-          disabled={disabled}
-          focusableWhenDisabled
-          onClick={(event) => {
-            if (event.detail <= 1) onClick();
-          }}
-        >
-          {children}
-        </Button>
-      }
-    />
-  );
-}
-
-export function SyncIcon({ spinning }: { spinning: boolean }) {
-  return <RefreshCw className={cn(spinning && "animate-spin motion-reduce:animate-none")} />;
-}
-
-export function PauseIcon({ paused }: { paused: boolean }) {
-  return paused ? <Play /> : <Pause />;
-}
-
 export function ScanningSwitch({ stopped, ...controls }: Controls & { stopped: boolean }) {
   const { t } = useTranslation();
   const { busy, problem, write } = useScanning(stopped, controls);
   return (
     <div className="flex flex-col gap-1">
-      <label className="flex items-center justify-between gap-3 text-sm font-medium text-foreground">
+      <label className="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2.5 font-medium">
         {t("agents.discovery.scanning")}
         <Switch checked={!stopped} disabled={busy} onCheckedChange={write} />
       </label>

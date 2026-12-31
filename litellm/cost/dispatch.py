@@ -393,7 +393,9 @@ def _override_row_cost(
             vertex_location=vertex_location,
         )
         if provider_priced is not None:
-            return provider_priced
+            return provider_priced[0], provider_priced[1] + (
+                gemini_pricing.cost_per_generated_song(response, row) if custom_llm_provider == "vertex_ai" else 0.0
+            )
     if custom_llm_provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
         return anthropic_pricing.cost_per_token(
             model=model,
@@ -412,7 +414,7 @@ def _override_row_cost(
         model_info=row,
         completion_window=completion_window,
     )
-    if custom_llm_provider == "gemini":
+    if custom_llm_provider in ("gemini", "vertex_ai"):
         return prompt_cost, completion_cost + gemini_pricing.cost_per_generated_song(response, row)
     return prompt_cost, completion_cost
 
@@ -597,7 +599,10 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
     service_tier: Final = call.service_tier
     match call.custom_llm_provider:
         case "vertex_ai":
-            return _vertex_ai_cost(call)
+            prompt_cost, completion_cost = _vertex_ai_cost(call)
+            return prompt_cost, completion_cost + gemini_pricing.cost_per_generated_song(
+                call.response, _cost_map_row(call.model)
+            )
         case provider if provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
             return anthropic_pricing.cost_per_token(
                 model=model, usage=usage, service_tier=service_tier, custom_llm_provider=provider
@@ -615,7 +620,7 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
         case "databricks":
             return databricks_pricing.cost_per_token(model=model, usage=usage, service_tier=service_tier)
         case "fireworks_ai":
-            return fireworks_ai_pricing.cost_per_token(model=model, usage=usage)
+            return fireworks_ai_pricing.cost_per_token(model=model, usage=usage, service_tier=service_tier)
         case "azure":
             return azure_pricing.cost_per_token(
                 model=model, usage=usage, response_time_ms=call.response_time_ms, service_tier=service_tier
@@ -648,6 +653,13 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
             )
         case _:
             return _cost_map_row_cost(call)
+
+
+def _cost_map_row(key: str) -> ModelInfo:
+    return cast(  # cast-ok: a cost map row carries the ModelInfo fields a song is priced from
+        ModelInfo,
+        litellm.model_cost.get(key, {}),  # pyright: ignore[reportUnknownMemberType]  # model cost map is dynamically loaded
+    )
 
 
 def _vertex_ai_cost(call: _PricedCall) -> tuple[float, float]:

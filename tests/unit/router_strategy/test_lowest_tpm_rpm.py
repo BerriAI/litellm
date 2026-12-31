@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from datetime import datetime, timedelta
 from typing import Final
 
@@ -7,6 +8,7 @@ import pytest
 import litellm
 from litellm import Router, token_counter
 from litellm.caching.caching import DualCache
+from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.redis.stores.router_usage import UsageCounter
 from litellm.router_strategy.lowest_tpm_rpm import LowestTPMLoggingHandler
 from litellm.router_strategy.lowest_tpm_rpm_v2 import LowestTPMLoggingHandler_v2, PrefetchedUsage
@@ -160,6 +162,21 @@ def _rate_limited_router(num_allowed_send: int) -> tuple[Router, tuple[list[dict
         num_retries=0,
     )
     return router, conversations
+
+
+def test_usage_based_routing_v1_ignores_a_sync_call_that_was_not_routed_to_a_deployment(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestTPMLoggingHandler(router_cache=cache)
+    unrouted_call: Final = {"litellm_params": get_litellm_params(metadata={"model_group": MODEL_GROUP})}
+    response: Final = litellm.ModelResponse(usage=litellm.Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15))
+
+    with caplog.at_level(logging.ERROR, logger="LiteLLM Router"):
+        handler.log_success_event(unrouted_call, response, datetime(2026, 1, 1, 12, 0, 0), datetime(2026, 1, 1, 12, 0, 2))
+
+    assert [record.getMessage() for record in caplog.records] == []
+    assert cache.in_memory_cache.cache_dict == {}
 
 
 def test_usage_based_routing_v1_serves_sync_calls_within_rpm_and_tpm() -> None:

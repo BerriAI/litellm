@@ -15,15 +15,17 @@ from integration._support.auth_profiles import (
     machine_profile,
     stored_profiles,
     stored_server,
-    write_additional_auth,
+    write_auth_profiles,
 )
 from pydantic import JsonValue, TypeAdapter
 
+from litellm.models.mcp_server import ProfileView
 from litellm.proxy.mcp_server.auth_profile_store import (
     MalformedProfileSet,
     MissingServer,
     ReplacedProfiles,
     UndecryptableSecrets,
+    read_auth_profiles,
     replace_auth_profiles,
     replace_refusal_error,
 )
@@ -33,6 +35,7 @@ from litellm.proxy.mcp_server.stored_auth_profiles import (
     ProfileEncryptionFailed,
     decrypt_auth_profiles,
 )
+from litellm.types.mcp import MCPAuth
 
 
 async def _replace(pod: Pod, server_id: str, submitted: JsonValue) -> object:
@@ -86,7 +89,7 @@ async def test_omitted_secret(monkeypatch: pytest.MonkeyPatch) -> None:
 
         healthy: Final = _rows(server)["other"]
         damaged_rows: Final = [healthy, *(bearer_profile(name, "not-a-ciphertext") for name in ("bad", "worse"))]
-        write_additional_auth(server, json.dumps(damaged_rows))
+        write_auth_profiles(server, json.dumps(damaged_rows))
         damaged: Final = stored_profiles(server)
         sent: Final = [other, bearer_profile("bad", None), bearer_profile("worse", None)]
         unreadable: Final = await _replace(pod, server, sent)
@@ -127,7 +130,7 @@ async def test_refused_lists(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
         for emptied in (None, []):
-            write_additional_auth(server, '{"not": "a list"}')
+            write_auth_profiles(server, '{"not": "a list"}')
             assert await _replace(pod, server, [bearer_profile("build")]) == MalformedProfileSet(server)
             assert stored_profiles(server) == {"not": "a list"}
             assert await _replace(pod, server, emptied) == ReplacedProfiles()
@@ -157,6 +160,35 @@ async def test_overlapping_lists(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_reads_show_no_secret_and_can_be_sent_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _server(monkeypatch) as (pod, server), stored_server(pod) as plain:
+        sent: Final = [bearer_profile("build", "build-token"), machine_profile("robot")]
+        assert await _replace(pod, server, sent) == ReplacedProfiles()
+        shown: Final = await read_auth_profiles(pod.client, (server, plain, "unknown-server"))
+        assert shown == {
+            server: (
+                ProfileView(id="build", auth_type=MCPAuth.bearer_token),
+                ProfileView(
+                    id="robot",
+                    auth_type=MCPAuth.oauth2,
+                    oauth2_flow="client_credentials",
+                    token_url="https://issuer.invalid/token",
+                ),
+            )
+        }
+        read_back: Final = TypeAdapter(tuple[ProfileView, ...]).dump_python(shown[server], mode="json")
+        assert await _replace(pod, server, list(read_back)) == ReplacedProfiles()
+        assert _secrets(server) == {"build": "build-token", "robot": "stub-secret"}
+        assert await _replace(pod, server, [read_back[0]]) == ReplacedProfiles()
+        assert _secrets(server) == {"build": "build-token"}
+
+        write_auth_profiles(server, '{"not": "a list"}')
+        assert await read_auth_profiles(pod.client, (server,)) == {server: "unreadable"}
+        assert await _replace(pod, server, []) == ReplacedProfiles()
+        assert await read_auth_profiles(pod.client, (server,)) == {server: ()}
+
+
+@pytest.mark.asyncio
 async def test_refusals_that_write_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     async with _server(monkeypatch) as (pod, server):
         assert await _replace(pod, "unknown-server", []) == MissingServer("unknown-server")
@@ -166,7 +198,7 @@ async def test_refusals_that_write_nothing(monkeypatch: pytest.MonkeyPatch) -> N
         assert stored_profiles(server) is None
 
         damaged: Final = json.dumps([bearer_profile("bad", "not-a-ciphertext")])
-        write_additional_auth(server, damaged)
+        write_auth_profiles(server, damaged)
         for submitted in (
             [bearer_profile("bad", None), bearer_profile("BAD", None)],
             [bearer_profile("new", None)],
@@ -177,7 +209,7 @@ async def test_refusals_that_write_nothing(monkeypatch: pytest.MonkeyPatch) -> N
         assert isinstance(both, UndecryptableSecrets) and both.account_ids == ("bad",), both
         assert stored_profiles(server) == json.loads(damaged)
 
-        write_additional_auth(server, '["not an account"]')
+        write_auth_profiles(server, '["not an account"]')
         junk: Final = await _replace(pod, server, [bearer_profile("new", None)])
         assert isinstance(junk, InvalidAuthProfiles), junk
         assert stored_profiles(server) == ["not an account"]

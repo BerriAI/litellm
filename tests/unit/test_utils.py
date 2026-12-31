@@ -7,6 +7,7 @@ import copy
 import importlib
 import io
 import itertools
+import dataclasses
 import json
 import logging
 import os
@@ -16,8 +17,9 @@ import threading
 import time
 import uuid
 import wave
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path, PurePath
@@ -31,6 +33,7 @@ import pytest
 import respx
 from jsonschema import Draft7Validator, validate
 from openai import OpenAI
+from typing_extensions import override
 
 import litellm
 from litellm._internal_context import is_internal_call
@@ -53,7 +56,7 @@ from litellm.integrations.custom_logger_v2 import Abort, CallContext, CustomLogg
 from litellm.integrations.custom_logger_v2.host import V2Outcome
 from litellm.integrations.humanloop import HumanloopLogger
 from litellm.integrations.langfuse.langfuse_prompt_management import LangfusePromptManagement
-from litellm.litellm_core_utils import litellm_logging
+from litellm.litellm_core_utils import fallback_generalizations, litellm_logging
 from litellm.litellm_core_utils.duration_parser import (
     _extract_from_regex,
     duration_in_seconds,
@@ -396,6 +399,41 @@ def test_a_served_id_named_like_another_providers_model_keeps_its_rule_based_mod
     assert served_id_info["input_cost_per_token"] != litellm.model_cost[other_providers_model]["input_cost_per_token"]
 
 
+class _CountedPattern:
+    def __init__(self, rule: int, pattern: re.Pattern[str], searched: Counter[tuple[int, str]]) -> None:
+        self.rule: Final = rule
+        self.pattern: Final = pattern
+        self.searched: Final = searched
+
+    def search(self, model: str) -> re.Match[str] | None:
+        self.searched[(self.rule, model)] += 1
+        return self.pattern.search(model)
+
+
+def test_one_model_info_lookup_of_an_unmapped_model_runs_each_capability_rule_over_each_name_once(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    searched: Final[Counter[tuple[int, str]]] = Counter()
+    registry: Final = fallback_generalizations._registry
+    monkeypatch.setattr(
+        registry,
+        "capability_rules",
+        tuple(
+            dataclasses.replace(rule, pattern=_CountedPattern(index, rule.pattern, searched))
+            for index, rule in enumerate(registry.capability_rules)
+        ),
+    )
+    monkeypatch.setattr(registry, "capability_matches", {}, raising=False)
+    unmapped: Final = f"openai.gpt-{uuid.uuid4().int}"
+
+    with pytest.raises(litellm.ModelNotMappedError):
+        litellm.get_model_info(f"bedrock/{unmapped}")
+
+    repeated: Final = {probe: count for probe, count in searched.items() if count > 1}
+    assert searched, "no capability rule was consulted, so the lookup never reached the rules"
+    assert repeated == {}, f"{len(repeated)} rule and name pairs were matched more than once: {sorted(repeated)[:3]}"
+
+
 @pytest.mark.parametrize("provider", ["azure_ai", "github"])
 def test_a_doubled_name_on_a_provider_whose_live_listing_returns_no_server_ids_stays_unmapped(
     local_model_cost_map: None, provider: str
@@ -446,6 +484,286 @@ def test_get_model_info_falls_back_from_dated_snapshot_to_undated_entry(
     assert expected_key in litellm.model_cost
     info: Final = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
     assert info["key"] == expected_key
+
+
+@pytest.mark.parametrize(
+    ("routed_model", "plain_model", "custom_llm_provider"),
+    [
+        ("openai/responses/gpt-4o", "openai/gpt-4o", None),
+        ("azure/responses/gpt-4o", "azure/gpt-4o", None),
+        ("responses/gpt-4o", "gpt-4o", "openai"),
+        ("responses/gpt-4o", "gpt-4o", "azure"),
+        ("openai/responses/gpt-4o-2024-08-06", "openai/gpt-4o-2024-08-06", None),
+    ],
+)
+def test_get_model_info_resolves_api_routing_prefixed_model_to_the_plain_model_row(
+    local_model_cost_map: None, routed_model: str, plain_model: str, custom_llm_provider: str | None
+) -> None:
+    plain_info: Final = litellm.get_model_info(model=plain_model, custom_llm_provider=custom_llm_provider)
+    routed_info: Final = litellm.get_model_info(model=routed_model, custom_llm_provider=custom_llm_provider)
+    assert plain_info["max_input_tokens"] is not None
+    assert plain_info["input_cost_per_token"] > 0
+    assert {**routed_info, "supported_openai_params": None} == {**plain_info, "supported_openai_params": None}
+
+
+def test_cost_per_token_prices_responses_routed_model_like_the_plain_model(local_model_cost_map: None) -> None:
+    plain_cost: Final = litellm.cost_per_token(model="openai/gpt-4o", prompt_tokens=1000, completion_tokens=1000)
+    routed_cost: Final = litellm.cost_per_token(
+        model="openai/responses/gpt-4o", prompt_tokens=1000, completion_tokens=1000
+    )
+    assert min(plain_cost) > 0
+    assert routed_cost == plain_cost
+
+
+@pytest.mark.parametrize(
+    ("registered_name", "model", "custom_llm_provider"),
+    [
+        ("openai/responses/my-private-model", "openai/responses/my-private-model", None),
+        ("azure/responses/gpt-4o", "azure/responses/gpt-4o", None),
+        ("azure/responses/gpt-4o", "responses/gpt-4o", "azure"),
+    ],
+)
+def test_get_model_info_prefers_a_row_registered_under_the_routed_name_over_the_plain_model_row(
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+    registered_name: str,
+    model: str,
+    custom_llm_provider: str | None,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        registered_name,
+        {
+            "litellm_provider": registered_name.split("/", 1)[0],
+            "mode": "responses",
+            "max_input_tokens": 1234,
+            "input_cost_per_token": 0.5,
+        },
+    )
+    info: Final = litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+    assert (info["key"], info["max_input_tokens"], info["input_cost_per_token"]) == (registered_name, 1234, 0.5)
+
+
+@pytest.mark.parametrize(
+    ("routed_model", "plain_model"),
+    [
+        ("openai/responses/gpt-4o", "gpt-4o"),
+        ("azure/responses/gpt-4o", "azure/gpt-4o"),
+    ],
+)
+def test_register_model_under_a_routed_name_prices_only_that_name(
+    local_model_cost_map: None, routed_model: str, plain_model: str
+) -> None:
+    plain_cost_before: Final = litellm.cost_per_token(model=plain_model, prompt_tokens=1000, completion_tokens=1000)
+
+    litellm.register_model(
+        {
+            routed_model: {
+                "litellm_provider": routed_model.split("/", 1)[0],
+                "mode": "responses",
+                "input_cost_per_token": 0.5,
+                "output_cost_per_token": 0.25,
+            }
+        }
+    )
+
+    assert litellm.cost_per_token(model=routed_model, prompt_tokens=1000, completion_tokens=1000) == (500.0, 250.0)
+    assert litellm.cost_per_token(model=plain_model, prompt_tokens=1000, completion_tokens=1000) == plain_cost_before
+
+
+@pytest.mark.parametrize(
+    ("routed_model", "plain_model"),
+    [
+        ("openai/responses/gpt-4o", "openai/gpt-4o"),
+        ("azure/responses/gpt-4o", "azure/gpt-4o"),
+    ],
+)
+def test_router_deployment_under_a_routed_name_reports_the_plain_model_context_window_and_prices(
+    local_model_cost_map: None, routed_model: str, plain_model: str
+) -> None:
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "routed",
+                "litellm_params": {
+                    "model": routed_model,
+                    "api_key": "placeholder",
+                    "api_base": "https://example.invalid",
+                    "api_version": "2024-10-21",
+                },
+            }
+        ]
+    )
+
+    routed_info: Final = litellm.get_model_info(model=routed_model)
+    plain_info: Final = litellm.get_model_info(model=plain_model)
+    assert plain_info["max_input_tokens"] is not None
+    assert (
+        routed_info["max_input_tokens"],
+        routed_info["max_output_tokens"],
+        routed_info["input_cost_per_token"],
+        routed_info["output_cost_per_token"],
+    ) == (
+        plain_info["max_input_tokens"],
+        plain_info["max_output_tokens"],
+        plain_info["input_cost_per_token"],
+        plain_info["output_cost_per_token"],
+    )
+
+
+def _routed_deployment(model_name: str, model: str) -> dict[str, object]:
+    return {
+        "model_name": model_name,
+        "litellm_params": {
+            "model": model,
+            "api_key": "placeholder",
+            "api_base": "https://example.invalid",
+            "api_version": "2024-10-21",
+        },
+    }
+
+
+@pytest.mark.parametrize("routed_model", ["openai/responses/gpt-4o", "azure/responses/gpt-4o"])
+def test_router_deployment_under_a_routed_name_is_not_reported_as_unpriced(
+    local_model_cost_map: None, routed_model: str
+) -> None:
+    litellm.Router(model_list=[_routed_deployment("routed", routed_model)])
+
+    assert not litellm.utils.cost_map_omits_token_price(litellm.get_model_info(model=routed_model)["key"])
+
+
+@pytest.mark.parametrize(
+    ("routed_model", "plain_model"),
+    [
+        ("openai/responses/gpt-4o", "openai/gpt-4o"),
+        ("azure/responses/gpt-4o", "azure/gpt-4o"),
+    ],
+)
+def test_get_max_tokens_of_a_routed_name_is_the_plain_model_output_limit(
+    local_model_cost_map: None, routed_model: str, plain_model: str
+) -> None:
+    assert litellm.get_max_tokens(plain_model) is not None
+    assert litellm.get_max_tokens(routed_model) == litellm.get_max_tokens(plain_model)
+
+
+def test_get_max_tokens_of_a_routed_name_reads_the_provider_row_its_plain_name_reads(
+    local_model_cost_map: None,
+) -> None:
+    bare_limit: Final = litellm.get_max_tokens("gpt-4o")
+    assert bare_limit is not None
+    litellm.register_model({"azure/gpt-4o": {"max_output_tokens": bare_limit + 1, "litellm_provider": "azure"}})
+
+    assert (litellm.get_max_tokens("azure/responses/gpt-4o"), litellm.get_max_tokens("azure/gpt-4o")) == (
+        bare_limit + 1,
+        bare_limit + 1,
+    )
+
+
+def test_get_max_tokens_of_a_routed_name_skips_a_registered_row_without_an_output_limit(
+    local_model_cost_map: None,
+) -> None:
+    plain_limit: Final = litellm.get_max_tokens("openai/gpt-4o")
+    assert plain_limit is not None
+    litellm.model_cost["responses/gpt-4o"] = {"litellm_provider": "openai", "mode": "responses"}
+
+    assert litellm.get_max_tokens("openai/responses/gpt-4o") == plain_limit
+
+
+def test_get_max_tokens_prefers_an_output_limit_registered_under_the_routed_name(local_model_cost_map: None) -> None:
+    plain_limit: Final = litellm.get_max_tokens("openai/gpt-4o")
+    assert plain_limit is not None
+
+    litellm.register_model({"responses/gpt-4o": {"max_output_tokens": plain_limit + 1, "litellm_provider": "openai"}})
+
+    assert (litellm.get_max_tokens("openai/responses/gpt-4o"), litellm.get_max_tokens("openai/gpt-4o")) == (
+        plain_limit + 1,
+        plain_limit,
+    )
+
+
+@pytest.mark.parametrize("model", ["openai/responses/gpt-3.5-turbo", "openai/gpt-3.5-turbo"])
+def test_router_pre_call_check_rejects_a_prompt_over_the_context_window_for_routed_and_plain_names_alike(
+    local_model_cost_map: None, model: str
+) -> None:
+    router: Final = litellm.Router(model_list=[_routed_deployment("turbo", model)], enable_pre_call_checks=True)
+    context_window: Final = litellm.get_model_info(model="openai/gpt-3.5-turbo")["max_input_tokens"]
+    assert context_window is not None
+
+    with pytest.raises(litellm.ContextWindowExceededError):
+        router.completion(
+            model="turbo",
+            messages=[{"role": "user", "content": "hello " * (context_window + 1)}],
+            mock_response="ok",
+        )
+
+
+def _priced_row_or_error(model: str) -> tuple[object, ...]:
+    try:
+        model_info: Final = litellm.get_model_info(model=model)
+    except litellm.exceptions.ModelNotMappedError as error:
+        return (type(error),)
+    return (model_info["key"], model_info["input_cost_per_token"], model_info["max_input_tokens"])
+
+
+@pytest.mark.parametrize(
+    ("routed_model", "plain_model"),
+    [
+        ("ai21/responses/jamba-1.5", "ai21/jamba-1.5"),
+        ("azure/responses/mistral-large-latest", "azure/mistral-large-latest"),
+        ("openai/responses/gpt-4o", "openai/gpt-4o"),
+    ],
+)
+def test_routed_name_never_resolves_to_a_row_its_plain_model_does_not(
+    local_model_cost_map: None, routed_model: str, plain_model: str
+) -> None:
+    assert _priced_row_or_error(routed_model) == _priced_row_or_error(plain_model)
+
+
+@pytest.mark.parametrize(
+    ("model", "plain_model"),
+    [
+        ("openai/chat_completions/gpt-4o", "openai/gpt-4o"),
+        ("azure/chat_completions/gpt-4o", "azure/gpt-4o"),
+        ("anthropic/responses/claude-sonnet-4-5", "anthropic/claude-sonnet-4-5"),
+        ("mistral/responses/mistral-large-latest", "mistral/mistral-large-latest"),
+    ],
+)
+def test_only_the_responses_prefix_of_openai_and_azure_falls_back_to_the_plain_model(
+    local_model_cost_map: None, model: str, plain_model: str
+) -> None:
+    plain_row: Final = _priced_row_or_error(plain_model)
+    assert plain_row[-1] is not None
+
+    assert _priced_row_or_error(model)[1:] != plain_row[1:]
+
+
+def test_register_model_under_a_routed_name_keeps_the_plain_model_fields_it_does_not_set(
+    local_model_cost_map: None,
+) -> None:
+    plain_info: Final = litellm.get_model_info(model="openai/gpt-4o")
+
+    litellm.register_model({"openai/responses/gpt-4o": {"litellm_provider": "openai", "input_cost_per_token": 0.5}})
+
+    routed_info: Final = litellm.get_model_info(model="openai/responses/gpt-4o")
+    assert plain_info["output_cost_per_token"] > 0
+    assert (
+        routed_info["key"],
+        routed_info["input_cost_per_token"],
+        routed_info["output_cost_per_token"],
+        routed_info["cache_read_input_token_cost"],
+        routed_info["max_input_tokens"],
+    ) == (
+        "openai/responses/gpt-4o",
+        0.5,
+        plain_info["output_cost_per_token"],
+        plain_info["cache_read_input_token_cost"],
+        plain_info["max_input_tokens"],
+    )
+
+
+def test_get_model_info_still_raises_for_an_unmapped_responses_routed_model(local_model_cost_map: None) -> None:
+    with pytest.raises(litellm.utils.ModelNotMappedError):
+        litellm.get_model_info(model="openai/responses/not-a-mapped-model")
 
 
 @pytest.mark.parametrize(
@@ -963,8 +1281,13 @@ def validate_model_cost_values(model_data, exceptions=None):
         "output_cost_per_image_1536",
         "output_cost_per_image_0.5K",
         "output_cost_per_image_1K",
+        "output_cost_per_image_1.5K",
         "output_cost_per_image_2K",
         "output_cost_per_image_4K",
+        "output_cost_per_image_1k",
+        "output_cost_per_image_1.5k",
+        "output_cost_per_image_2k",
+        "output_cost_per_image_4k",
         "output_cost_per_billable_unit",
         "cost_per_additional_result",
         "input_cost_per_pixel",
@@ -1244,6 +1567,8 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "annotation_cost_per_page_batches": {"type": "number"},
             "ocr_cost_per_page": {"type": "number"},
             "ocr_cost_per_page_batches": {"type": "number"},
+            "ocr_add_on_cost_per_page": {"type": "number"},
+            "ocr_query_fields_cost_per_page": {"type": "number"},
             "ocr_cost_per_credit": {"type": "number"},
             "code_interpreter_cost_per_session": {"type": "number"},
             "inference_geo": {"type": "string"},
@@ -1287,8 +1612,13 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "output_cost_per_image_1536": {"type": "number"},
             "output_cost_per_image_0.5K": {"type": "number"},
             "output_cost_per_image_1K": {"type": "number"},
+            "output_cost_per_image_1.5K": {"type": "number"},
             "output_cost_per_image_2K": {"type": "number"},
             "output_cost_per_image_4K": {"type": "number"},
+            "output_cost_per_image_1k": {"type": "number"},
+            "output_cost_per_image_1.5k": {"type": "number"},
+            "output_cost_per_image_2k": {"type": "number"},
+            "output_cost_per_image_4k": {"type": "number"},
             "output_cost_per_billable_unit": {"type": "number"},
             "output_cost_per_image_token": {"type": "number"},
             "output_cost_per_image_token_batches": {"type": "number"},
@@ -1352,6 +1682,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "gemini_audio_only_live": {"type": "boolean"},
             "supports_embedding_image_input": {"type": "boolean"},
             "supports_embedding_dimensions": {"type": "boolean"},
+            "supports_embedding_mixed_input": {"type": "boolean"},
             "supports_forced_tool_use": {"type": "boolean"},
             "supports_function_calling": {"type": "boolean"},
             "supports_image_input": {"type": "boolean"},
@@ -1378,6 +1709,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_prompt_cache_breakpoint": {"type": "boolean"},
             "supports_bedrock_converse_cache_point": {"type": "boolean"},
             "supports_bedrock_tool_cache_point": {"type": "boolean"},
+            "bedrock_supports_prompt_cache_ttl": {"type": "boolean"},
             "supports_openai_prompt_cache_breakpoint": {"type": "boolean"},
             "supports_thinking_cache_preservation": {"type": "boolean"},
             "supports_thinking_block_binding": {"type": "boolean"},
@@ -1396,6 +1728,9 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "token_count_tool_framing": {"type": "integer"},
             "token_count_responses_framing": {"type": "integer"},
             "token_count_responses_tool_framing": {"type": "integer"},
+            "token_count_user_turn_framing": {"type": "integer"},
+            "token_count_tool_call_framing": {"type": "integer"},
+            "token_count_host_rendered_tool_framing": {"type": "integer"},
             "token_count_thinking_framing": {"type": "integer"},
             "token_count_non_thinking_framing": {"type": "integer"},
             "token_count_thinking_on_by_default": {"type": "boolean"},
@@ -1408,12 +1743,16 @@ _COST_MAP_ROW_SCHEMA: Final = {
             },
             "token_count_tokenizer": {"type": "string", "enum": ["kimi_k3"]},
             "token_count_tool_template": {"type": "string", "enum": ["grok-4.1", "grok-4.3"]},
+            "token_count_host_tool_template": {"type": "string", "enum": ["grok-4.3-mantle"]},
             "supports_bedrock_runtime_chat_completions_tools_with_reasoning": {"type": "boolean"},
             "supports_bedrock_converse_reasoning_effort_block": {"type": "boolean"},
             "supports_bedrock_chat_completions_minimal_reasoning_effort": {"type": "boolean"},
             "supports_bedrock_runtime_chat_completions_response_format": {"type": "boolean"},
             "supports_bedrock_runtime_chat_completions_inline_reasoning": {"type": "boolean"},
             "supports_bedrock_converse_tool_result_images": {"type": "boolean"},
+            "bedrock_converse_reasoning_signer": {"type": "string", "enum": ["oai", "amazon", "xai"]},
+            "bedrock_supports_converse_cache_point_after_non_pdf_document": {"type": "boolean"},
+            "bedrock_supports_converse_tool_max_items_above_10000": {"type": "boolean"},
             "bedrock_supports_converse_ultrafast_service_tier": {"type": "boolean"},
             "bedrock_supports_converse_unsigned_reasoning_replay": {"type": "boolean"},
             "supports_bedrock_invoke_messages": {"type": "boolean"},
@@ -1431,6 +1770,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_xhigh_reasoning_effort": {"type": "boolean"},
             "supports_max_reasoning_effort": {"type": "boolean"},
             "supports_persistent_reasoning": {"type": "boolean"},
+            "opencode_supports_thinking_content_parts": {"type": "boolean"},
             "reasoning_effort_levels": {
                 "type": "array",
                 "items": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]},
@@ -1473,8 +1813,10 @@ _COST_MAP_ROW_SCHEMA: Final = {
                 "type": "string",
                 "enum": ["low", "medium", "high", "max", "xhigh"],
             },
+            "bedrock_converse_supports_sampling_params": {"type": "boolean"},
             "bedrock_converse_supports_strict_tools": {"type": "boolean"},
             "bedrock_invoke_takes_openai_chat_body": {"type": "boolean"},
+            "bedrock_converse_min_max_tokens": {"type": "integer", "minimum": 0},
             "bedrock_supports_tool_call_streaming": {"type": "boolean"},
             "supports_regex_lookaround": {"type": "boolean"},
             "supports_all_json_schema_keywords": {"type": "boolean"},
@@ -1667,6 +2009,22 @@ def test_aaamodel_prices_and_context_window_json_is_valid():
 def test_cost_map_schema_requires_boolean_between_tools_capability(value: object, valid: bool) -> None:
     row: Final = {"supports_between_tools_thinking": value}
     assert Draft7Validator(_COST_MAP_ROW_SCHEMA).is_valid({"synthetic-thinking-model": row}) is valid
+
+
+@pytest.mark.parametrize(
+    ("extra_fields", "valid"),
+    [
+        pytest.param({"bedrock_supports_prompt_cache_ttl": True}, True, id="flag-on"),
+        pytest.param({"bedrock_supports_prompt_cache_ttl": False}, True, id="flag-off"),
+        pytest.param({"bedrock_supports_prompt_cache_ttl": "true"}, False, id="flag-not-a-bool"),
+        pytest.param({"bedrock_supports_prompt_cache_ttl_typo": True}, False, id="unknown-key"),
+    ],
+)
+def test_cost_map_schema_accepts_a_boolean_bedrock_prompt_cache_ttl_flag(
+    extra_fields: Mapping[str, object], valid: bool
+) -> None:
+    row: Final = {"litellm_provider": "bedrock", "mode": "chat", **extra_fields}
+    assert Draft7Validator(_COST_MAP_ROW_SCHEMA).is_valid({"anthropic.claude-ttl-probe-9": row}) is valid
 
 
 def test_cost_map_schema_accepts_vertex_modality_and_context_tiers() -> None:
@@ -8880,6 +9238,108 @@ async def test_oidc_google_api_key_fails_closed_when_the_metadata_server_fails_a
     assert reference in caplog.text
     assert sent_while_failing == 0
     assert sent_after_recovery == [f"Bearer {recovered_token}"]
+
+
+class _FinishesBeforeItIsAwaited(Executor):
+    @override
+    def submit(self, fn: Callable[..., object], /, *args: object, **kwargs: object) -> Future[object]:
+        finished: Final[Future[object]] = Future()
+        try:
+            finished.set_result(fn(*args, **kwargs))
+        except Exception as error:
+            finished.set_exception(error)
+        return finished
+
+
+@pytest.mark.asyncio
+async def test_oidc_google_api_key_recovers_on_the_next_call_when_the_failed_metadata_fetch_finished_before_it_was_awaited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(time, "time", lambda: _CLOCK_START)
+    monkeypatch.setattr("litellm.utils._OIDC_TOKEN_FETCH_EXECUTOR", _FinishesBeforeItIsAwaited())
+    audience, reference = _google_reference()
+    monkeypatch.setattr(litellm, "credential_list", [_vllm_credential(reference)])
+    recovered_token: Final = _google_id_token(audience, _CLOCK_START)
+
+    with respx.mock(assert_all_called=True) as upstream:
+        metadata: Final = upstream.get(_GOOGLE_METADATA_IDENTITY).mock(
+            side_effect=[
+                httpx.Response(500, text="metadata server unavailable"),
+                httpx.Response(200, text=recovered_token),
+            ]
+        )
+        chat: Final = upstream.post(_VLLM_CHAT_URL).respond(200, json=_VLLM_REPLY)
+        with pytest.raises(litellm.ServiceUnavailableError):
+            await _ping_vllm_through("async", "vllm-sa")
+        await _ping_vllm_through("async", "vllm-sa")
+        sent_after_recovery: Final = [call.request.headers["Authorization"] for call in chat.calls]
+
+    assert (metadata.call_count, sent_after_recovery) == (2, [f"Bearer {recovered_token}"])
+
+
+class _FirstFetchFinishesBeforeItIsAwaited(Executor):
+    def __init__(self, later_fetches: Executor) -> None:
+        self._first: Final = _FinishesBeforeItIsAwaited()
+        self._later_fetches: Final = later_fetches
+        self._submitted: Final = itertools.count()
+
+    @override
+    def submit(self, fn: Callable[..., object], /, *args: object, **kwargs: object) -> Future[object]:
+        executor: Final = self._first if next(self._submitted) == 0 else self._later_fetches
+        return executor.submit(fn, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_call_joins_the_pending_oidc_google_metadata_fetch_that_replaced_one_finished_before_it_was_awaited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(time, "time", lambda: _CLOCK_START)
+    audience, reference = _google_reference()
+    monkeypatch.setattr(litellm, "credential_list", [_vllm_credential(reference)])
+    token: Final = _google_id_token(audience, _CLOCK_START)
+    fetch_started: Final[queue.SimpleQueue[int]] = queue.SimpleQueue()
+    release: Final = threading.Event()
+
+    def held_token(_request: httpx.Request) -> httpx.Response:
+        fetch_started.put(threading.get_ident())
+        release.wait(timeout=30)
+        return httpx.Response(200, text=token)
+
+    async def join_once_the_retry_is_fetching(observer: Executor) -> object:
+        await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(observer, fetch_started.get), timeout=30)
+        joiner: Final = asyncio.ensure_future(
+            acredential_updates({"model": _VLLM_MODEL, "litellm_credential_name": "vllm-sa"})
+        )
+        try:
+            for _ in range(100):
+                await asyncio.sleep(0)
+        finally:
+            release.set()
+        return (await joiner)["api_key"]
+
+    with (
+        ThreadPoolExecutor(max_workers=4) as workers,
+        ThreadPoolExecutor(max_workers=1) as observer,
+        respx.mock(assert_all_called=True) as upstream,
+    ):
+        monkeypatch.setattr("litellm.utils._OIDC_TOKEN_FETCH_EXECUTOR", _FirstFetchFinishesBeforeItIsAwaited(workers))
+        metadata: Final = upstream.get(_GOOGLE_METADATA_IDENTITY).mock(
+            side_effect=[httpx.Response(500, text="metadata server unavailable"), held_token, held_token]
+        )
+        chat: Final = upstream.post(_VLLM_CHAT_URL).respond(200, json=_VLLM_REPLY)
+        with pytest.raises(litellm.ServiceUnavailableError):
+            await _ping_vllm_through("async", "vllm-sa")
+        joined: Final = asyncio.ensure_future(join_once_the_retry_is_fetching(observer))
+        try:
+            await _ping_vllm_through("async", "vllm-sa")
+        finally:
+            release.set()
+        joined_with: Final = await joined
+        sent: Final = [call.request.headers["Authorization"] for call in chat.calls]
+
+    assert (metadata.call_count, joined_with, sent) == (2, token, [f"Bearer {token}"])
 
 
 @pytest.mark.asyncio

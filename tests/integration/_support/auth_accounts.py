@@ -222,6 +222,12 @@ def refused_writes(table: str, condition: sql.Composable, *, at_commit: bool = F
             admin.execute(sql.SQL("DROP FUNCTION {}()").format(name))
 
 
+def shown_grants(permission: object) -> object:
+    """The map an answer's object_permission shows."""
+    assert isinstance(permission, dict), f"the answer shows no object_permission: {permission!r}"
+    return permission.get("mcp_auth_profiles")
+
+
 def user_key(scenario: Scenario, role: str, **fields: JsonValue) -> str:
     return scenario.key(user_id=scenario.user(user_role=role), **fields)
 
