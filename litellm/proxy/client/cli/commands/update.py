@@ -34,6 +34,7 @@ from .config import auto_update_enabled
 CHECK_INTERVAL_SECONDS: Final = 24 * 60 * 60
 MIN_RELEASE_AGE: Final = timedelta(days=3)
 PYPI_INDEX_URL: Final = "https://pypi.org/simple/litellm/"
+RUNTIME_INDEX_URL: Final = "https://pypi.org/simple/litellm-runtime/"
 PYPI_INDEX_JSON: Final = "application/vnd.pypi.simple.v1+json"
 UPGRADE_TIMEOUT_SECONDS: Final = 600
 COMPILE_TIMEOUT_SECONDS: Final = 600
@@ -45,7 +46,7 @@ UV_LOCK_CONTENTION_ERRNOS: Final = frozenset((errno.EAGAIN, errno.EWOULDBLOCK))
 FILELOCK_CONTENTION_ERRNOS: Final = frozenset((errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES))
 FLOCK_UNSUPPORTED_ERRNOS: Final = frozenset((errno.ENOSYS, errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOTSUP))
 UNPINNED_REQUIREMENT_KEYS: Final = frozenset(("name", "extras"))
-KEEPS_LOADING_LITE: Final = frozenset(("autoroute", "login"))
+RELEASE_CHECK_SWITCH: Final = "LITELLM_DISABLE_LATEST_RELEASE_CHECK"
 MANUAL_UPGRADE_HINT: Final = (
     "Upgrade it the way you installed it, for example `pip install --upgrade 'litellm[cli]'` or `pipx upgrade litellm`"
 )
@@ -286,25 +287,41 @@ def _settled_before(file: _IndexFile, cutoff: datetime) -> bool:
     return not file.yanked and file.upload_time is not None and file.upload_time <= cutoff
 
 
-def newest_release_uploaded_before(index: object, cutoff: datetime) -> str | None:
-    """The newest stable release whose files were all uploaded by `cutoff` and none yanked, read from PyPI's JSON
-    index (PEP 691 with PEP 700 upload times)"""
+def _versioned_files(index: object) -> tuple[tuple[Version, _IndexFile], ...] | None:
     try:
         files: Final = _ProjectIndex.model_validate(index).files
     except ValidationError:
         return None
     named: Final = ((_release_version(file.filename), file) for file in files)
-    versioned: Final = tuple((version, file) for version, file in named if version is not None)
-    unsettled: Final = frozenset(version for version, file in versioned if not _settled_before(file, cutoff))
+    return tuple((version, file) for version, file in named if version is not None)
+
+
+def _unsettled(versioned: tuple[tuple[Version, _IndexFile], ...], cutoff: datetime) -> frozenset[Version]:
+    return frozenset(version for version, file in versioned if not _settled_before(file, cutoff))
+
+
+def newest_release_uploaded_before(index: object, runtime_index: object, cutoff: datetime) -> str | None:
+    """The newest stable release whose files, and those of the litellm-runtime release of the same version that holds
+    its compiled code, were all uploaded by `cutoff` and none yanked, read from PyPI's JSON indexes (PEP 691 with PEP
+    700 upload times)"""
+    versioned: Final = _versioned_files(index)
+    runtime: Final = _versioned_files(runtime_index)
+    if versioned is None or runtime is None:
+        return None
+    unsettled: Final = _unsettled(versioned, cutoff) | _unsettled(runtime, cutoff)
     stable: Final = frozenset(version for version, _ in versioned if not version.is_prerelease)
     candidates: Final = stable - unsettled
     return str(max(candidates)) if candidates else None
 
 
+def _index_at(url: str) -> object:
+    response: Final = requests.get(url, headers={"Accept": PYPI_INDEX_JSON}, timeout=10)
+    return _OBJECT.validate_python(response.json())
+
+
 def _fetch_newest_release_uploaded_before(cutoff: datetime) -> str | None:
     try:
-        response: Final = requests.get(PYPI_INDEX_URL, headers={"Accept": PYPI_INDEX_JSON}, timeout=10)
-        return newest_release_uploaded_before(_OBJECT.validate_python(response.json()), cutoff)
+        return newest_release_uploaded_before(_index_at(PYPI_INDEX_URL), _index_at(RUNTIME_INDEX_URL), cutoff)
     except (requests.RequestException, ValueError):
         return None
 
@@ -503,7 +520,15 @@ def no_upgrade_meanwhile(
 
 
 def _never_checks(environ: Mapping[str, str], prefix: Path, root_for_another_user: bool) -> bool:
-    return any((root_for_another_user, environ.get("CI"), is_offline_mode(), is_pinned_uv_tool(uv_receipt(prefix))))
+    return any(
+        (
+            root_for_another_user,
+            environ.get("CI"),
+            environ.get(RELEASE_CHECK_SWITCH, "").strip().lower() == "true",
+            is_offline_mode(),
+            is_pinned_uv_tool(uv_receipt(prefix)),
+        )
+    )
 
 
 def _start_daily_check(state: UpdateState, state_path: Path, now: float, spawn: Callable[[Path], object]) -> None:
@@ -527,12 +552,14 @@ def notify_and_schedule_update(
     root_for_another_user: bool,
     installed: str = litellm_version,
     which: Callable[[str], str | None] = shutil.which,
+    after_command: Callable[[Callable[[], None]], object],
     spawn: Callable[[Path], object] = spawn_background_update,
     notify: Callable[[str], None] = lambda message: click.secho(message, fg="yellow", err=True),
 ) -> None:
-    """On a launch from a terminal, say when a newer `lite` exists and start at most one background check a day,
-    except from `lite autoroute`, whose proxy would boot from files the upgrade is replacing, and `lite login`, which
-    loads more of lite once the user has signed in"""
+    """On a launch from a terminal, say when a newer `lite` exists and start at most one background check a day.
+    `lite login` loads more of lite once the user has signed in and `lite autoroute` boots a proxy from lite's files,
+    so they start the check through `after_command` once they have finished, when a proxy left running holds the
+    upgrade off"""
     if invoked_subcommand == "update" or not interactive or _never_checks(environ, prefix, root_for_another_user):
         return
     state: Final = read_state(state_path)
@@ -544,8 +571,10 @@ def notify_and_schedule_update(
             else manual_upgrade_hint(prefix)
         )
         notify(f"lite {newer} is available (you have {installed}). {how}.")
-    if invoked_subcommand not in KEEPS_LOADING_LITE:
-        _start_daily_check(state, state_path, now, spawn)
+    if invoked_subcommand in ("autoroute", "login"):
+        after_command(lambda: _start_daily_check(state, state_path, now, spawn))
+        return
+    _start_daily_check(state, state_path, now, spawn)
 
 
 def schedule_update_check(
@@ -680,10 +709,11 @@ def _is_terminal(stream: TextIO | None) -> bool:
     return stream is not None and stream.isatty()
 
 
-def launch_hook(invoked_subcommand: str | None) -> None:
+def launch_hook(invoked_subcommand: str | None, after_command: Callable[[Callable[[], None]], object]) -> None:
     prefix: Final = Path(sys.prefix)
     notify_and_schedule_update(
         invoked_subcommand,
+        after_command=after_command,
         interactive=_is_terminal(sys.stdin) and _is_terminal(sys.stderr),
         environ=os.environ,
         now=time.time(),

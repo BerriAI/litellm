@@ -225,7 +225,7 @@ def cli(ctx: click.Context, show_version: bool, base_url: str | None, api_key: s
         print_version(base_url, resolved_api_key)
         ctx.exit()
 
-    launch_hook(ctx.invoked_subcommand)
+    launch_hook(ctx.invoked_subcommand, ctx.call_on_close)
 
     # If no subcommand was invoked, start interactive mode
     if ctx.invoked_subcommand is None:

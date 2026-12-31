@@ -83,13 +83,16 @@ def _launch(
     ci: bool = False,
     receipt: str | None = UNPINNED,
     root_for_another_user: bool = False,
+    environ: Mapping[str, str] = MappingProxyType({}),
+    after_command: Callable[[Callable[[], None]], object] = lambda start: start(),
 ):
     spawned: Final[list[bool]] = []
     notices: Final[list[str]] = []
     notify_and_schedule_update(
         subcommand,
         interactive=interactive,
-        environ={"CI": "true"} if ci else {},
+        environ={"CI": "true"} if ci else environ,
+        after_command=after_command,
         now=NOW,
         state_path=state_path,
         prefix=_tool_env(state_path.parent, receipt),
@@ -354,14 +357,21 @@ def test_first_interactive_launch_starts_one_check_and_the_next_waits_a_day(tmp_
 
 
 @pytest.mark.parametrize("subcommand", ["autoroute", "login"])
-def test_a_command_that_keeps_loading_lite_shows_the_notice_but_leaves_the_daily_check_to_a_later_launch(
-    tmp_path: Path, subcommand: str
-):
+def test_lite_login_and_autoroute_start_the_daily_check_only_once_they_have_finished(tmp_path: Path, subcommand: str):
     state_path: Final = tmp_path / "update_check.json"
     write_state(state_path, UpdateState(latest_version="1.111.0"))
-    spawned, notices = _launch(state_path, subcommand=subcommand)
+    once_finished: Final[list[Callable[[], None]]] = []
+    spawned, notices = _launch(state_path, subcommand=subcommand, after_command=once_finished.append)
     assert (spawned, len(notices)) == (0, 1)
-    assert _launch(state_path)[0] == 1
+    assert _launch(state_path, subcommand=subcommand)[0] == 1
+
+
+@pytest.mark.parametrize("value", ["true", "TRUE", " true "])
+def test_the_proxys_release_check_switch_also_stops_lites_daily_check(tmp_path: Path, value: str):
+    state_path: Final = tmp_path / "update_check.json"
+    write_state(state_path, UpdateState(latest_version="1.111.0"))
+    assert _launch(state_path, environ={"LITELLM_DISABLE_LATEST_RELEASE_CHECK": value}) == (0, [])
+    assert _launch(state_path, environ={"LITELLM_DISABLE_LATEST_RELEASE_CHECK": "false"})[0] == 1
 
 
 def test_each_install_in_one_home_folder_starts_its_own_daily_check(tmp_path: Path):
@@ -383,6 +393,7 @@ def test_each_install_in_one_home_folder_starts_its_own_daily_check(tmp_path: Pa
             root_for_another_user=False,
             installed="1.110.0",
             which=_which_uv,
+            after_command=lambda start: start(),
             spawn=spawned.append,
             notify=lambda message: None,
         )
@@ -410,6 +421,7 @@ def test_launches_at_the_same_moment_start_only_one_check(tmp_path: Path):
             prefix=tmp_path,
             root_for_another_user=False,
             installed="1.110.0",
+            after_command=lambda start: start(),
             spawn=spawned.append,
             notify=lambda message: every_launch_read_the_stale_state.wait(timeout=30),
         )
@@ -561,7 +573,29 @@ def _index(*files: tuple[str, datetime, bool | str]) -> Mapping[str, object]:
 def test_lite_only_takes_a_stable_unyanked_release_once_all_its_files_are_three_days_on_pypi(
     index: Mapping[str, object], expected: str | None
 ):
-    assert newest_release_uploaded_before(index, THREE_DAYS_BEFORE_NOW) == expected
+    assert newest_release_uploaded_before(index, _index(), THREE_DAYS_BEFORE_NOW) == expected
+
+
+RUNTIME_LINUX_WHEEL: Final = "litellm_runtime-1.117.0-cp310-abi3-manylinux_2_17_x86_64.whl"
+RUNTIME_MAC_WHEEL: Final = "litellm_runtime-1.117.0-cp310-abi3-macosx_11_0_arm64.whl"
+
+
+@pytest.mark.parametrize(
+    ("runtime_index", "expected"),
+    [
+        (_index((RUNTIME_LINUX_WHEEL, FOUR_DAYS_AGO, False)), "1.117.0"),
+        (_index((RUNTIME_LINUX_WHEEL, FOUR_DAYS_AGO, False), (RUNTIME_MAC_WHEEL, TWO_DAYS_AGO, False)), "1.116.0"),
+        (_index((RUNTIME_LINUX_WHEEL, FOUR_DAYS_AGO, "bad")), "1.116.0"),
+        ({"message": "Not Found"}, None),
+    ],
+)
+def test_lite_waits_three_days_on_every_file_of_the_litellm_runtime_release_it_would_install(
+    runtime_index: Mapping[str, object], expected: str | None
+):
+    index: Final = _index(
+        ("litellm-1.116.0.tar.gz", FOUR_DAYS_AGO, False), ("litellm-1.117.0-py3-none-any.whl", FOUR_DAYS_AGO, False)
+    )
+    assert newest_release_uploaded_before(index, runtime_index, THREE_DAYS_BEFORE_NOW) == expected
 
 
 def test_the_background_upgrade_installs_exactly_the_newest_release_three_days_on_pypi(tmp_path: Path):
