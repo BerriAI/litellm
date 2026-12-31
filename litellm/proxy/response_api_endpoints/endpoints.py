@@ -2382,22 +2382,16 @@ def _routing_hints_from_first_ws_frame(first_message: str) -> Mapping[str, objec
     return MappingProxyType({key: value for key, value in hints.items() if value is not None})
 
 
-def _responses_ws_failure_frame(failure: Exception) -> str:
+def _responses_ws_failure_reply(failure: Exception) -> tuple[str, int, str]:
     if isinstance(failure, EndpointNotSupportedByModelError):
-        return responses_ws_error_frame(400, "invalid_request_error", failure.message.split("\n\n", 1)[0])
+        refusal: Final = failure.message.split("\n\n", 1)[0]
+        return responses_ws_error_frame(400, "invalid_request_error", refusal), 1008, "Pre-call error"
     proxy_exception: Final = handle_exception_on_proxy(failure)
     status: Final = int(proxy_exception.code) if str(proxy_exception.code).isdigit() else 500
-    return responses_ws_error_frame(status, responses_ws_error_type(status), proxy_exception.message)
-
-
-def _responses_ws_failure_close(failure: Exception) -> tuple[int, str]:
-    if isinstance(failure, EndpointNotSupportedByModelError):
-        return 1008, "Pre-call error"
-    code: Final = handle_exception_on_proxy(failure).code
-    status: Final = int(code) if str(code).isdigit() else 500
+    frame: Final = responses_ws_error_frame(status, responses_ws_error_type(status), proxy_exception.message)
     if 400 <= status < 500 and status not in (408, 429):
-        return 1008, "Pre-call error"
-    return 1011, "Internal server error"
+        return frame, 1008, "Pre-call error"
+    return frame, 1011, "Internal server error"
 
 
 def _ws_pre_call_request(
@@ -3342,9 +3336,9 @@ async def _responses_websocket_session(
         except Exception as e:
             relay_crashed.set()
             crash_row: Final = bill_socket_failure(e)
+            frame, close_code, close_reason = _responses_ws_failure_reply(e)
             with contextlib.suppress(Exception):
-                await websocket.send_text(_responses_ws_failure_frame(e))
-            close_code, close_reason = _responses_ws_failure_close(e)
+                await websocket.send_text(frame)
             with contextlib.suppress(Exception):
                 await websocket.close(code=close_code, reason=close_reason)
             return crash_row

@@ -2889,10 +2889,10 @@ class TestResponsesWSStreamingFirstMessage:
 def test_responses_ws_failure_frame_uses_the_http_status_for_the_same_failure(
     failure: Exception, expected_status: int, expected_type: str
 ):
-    from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_failure_frame
+    from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_failure_reply
     from litellm.proxy.utils import handle_exception_on_proxy
 
-    frame: Final = json.loads(_responses_ws_failure_frame(failure))
+    frame: Final = json.loads(_responses_ws_failure_reply(failure)[0])
 
     assert frame["status"] == expected_status
     assert frame["error"]["type"] == expected_type
@@ -2901,14 +2901,14 @@ def test_responses_ws_failure_frame_uses_the_http_status_for_the_same_failure(
 
 def test_responses_ws_failure_frame_shows_only_the_refusal_for_a_model_that_refuses_the_endpoint():
     from litellm.exceptions import EndpointNotSupportedByModelError
-    from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_failure_frame
+    from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_failure_reply
 
     refusal: Final = "/v1/responses is not supported by model=embed-only. Supported endpoints: /v1/embeddings"
     failure: Final = EndpointNotSupportedByModelError(
         message=f"{refusal}\n\nLiteLLM: model group 'embed-only' failed with the error above", model="embed-only"
     )
 
-    assert json.loads(_responses_ws_failure_frame(failure)) == {
+    assert json.loads(_responses_ws_failure_reply(failure)[0]) == {
         "type": "error",
         "status": 400,
         "error": {"type": "invalid_request_error", "message": refusal},
@@ -6531,9 +6531,18 @@ class TestResponsesWSFirstFrameModelAuth:
         message: str,
         close: tuple[int, str],
     ):
+        import logging
+
+        from litellm._logging import verbose_proxy_logger
         from litellm.proxy.response_api_endpoints.endpoints import (
             responses_websocket_endpoint,
         )
+
+        class _Recorder(logging.Handler):
+            records: tuple[logging.LogRecord, ...] = ()
+
+            def emit(self, record: logging.LogRecord) -> None:
+                self.records = (*self.records, record)
 
         ws = MagicMock()
         ws.headers = {}
@@ -6556,30 +6565,35 @@ class TestResponsesWSFirstFrameModelAuth:
         proxy_logging_obj.arelease_responses_websocket_slot = AsyncMock(return_value=None)
         user_api_key_dict = MagicMock()
 
-        with (
-            patch(  # test-quality-ok: first-frame model auth needs a live router and key table and has its own tests above
-                "litellm.proxy.response_api_endpoints.endpoints._enforce_responses_ws_first_frame_model_auth",
-                new_callable=AsyncMock,
-            ),
-            patch(  # test-quality-ok: the pre-call processor needs a live proxy; what the endpoint tells the client is under test
-                "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
-                return_value=processor,
-            ),
-            patch(  # test-quality-ok: routing is the seam that raises the affinity rejection
-                "litellm.proxy.route_llm_request.route_request",
-                new_callable=AsyncMock,
-                side_effect=rejection,
-            ),
-            patch(  # test-quality-ok: the failure hook is the proxy's only path to a failed spend log row
-                "litellm.proxy.proxy_server.proxy_logging_obj",
-                proxy_logging_obj,
-            ),
-        ):
-            await responses_websocket_endpoint(
-                websocket=ws,
-                model=None,
-                user_api_key_dict=user_api_key_dict,
-            )
+        recorder: Final = _Recorder(level=logging.ERROR)
+        verbose_proxy_logger.addHandler(recorder)
+        try:
+            with (
+                patch(  # test-quality-ok: first-frame model auth needs a live router and key table and has its own tests above
+                    "litellm.proxy.response_api_endpoints.endpoints._enforce_responses_ws_first_frame_model_auth",
+                    new_callable=AsyncMock,
+                ),
+                patch(  # test-quality-ok: the pre-call processor needs a live proxy; what the endpoint tells the client is under test
+                    "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
+                    return_value=processor,
+                ),
+                patch(  # test-quality-ok: routing is the seam that raises the affinity rejection
+                    "litellm.proxy.route_llm_request.route_request",
+                    new_callable=AsyncMock,
+                    side_effect=rejection,
+                ),
+                patch(  # test-quality-ok: the failure hook is the proxy's only path to a failed spend log row
+                    "litellm.proxy.proxy_server.proxy_logging_obj",
+                    proxy_logging_obj,
+                ),
+            ):
+                await responses_websocket_endpoint(
+                    websocket=ws,
+                    model=None,
+                    user_api_key_dict=user_api_key_dict,
+                )
+        finally:
+            verbose_proxy_logger.removeHandler(recorder)
 
         frame = json.loads(ws.send_text.await_args.args[0])
         assert frame["type"] == "error"
@@ -6591,6 +6605,7 @@ class TestResponsesWSFirstFrameModelAuth:
         assert booked["original_exception"] is rejection
         assert booked["user_api_key_dict"] is user_api_key_dict
         assert booked["request_data"]["model"] == "gpt-4o-mini"
+        assert [record.exc_info[1] for record in recorder.records if record.exc_info] == [rejection]
 
     @pytest.mark.asyncio
     async def test_reruns_model_auth_for_first_frame_model(self):
