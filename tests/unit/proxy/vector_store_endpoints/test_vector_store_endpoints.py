@@ -3941,6 +3941,60 @@ async def test_managed_vector_store_create_never_registers_a_callback_the_client
     assert [callback for callback in registered if isinstance(callback, AnthropicCacheControlHook)] == []
 
 
+@pytest.mark.asyncio
+async def test_managed_vector_store_create_answers_503_when_the_database_drops_at_the_store_write(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    from fastapi import Response
+    from litellm_enterprise.proxy.hooks.managed_vector_stores import _PROXY_LiteLLMManagedVectorStores
+    from prisma.errors import DataError
+
+    from litellm import Router
+    from litellm.proxy._types import ProxyErrorTypes, ProxyException
+    from litellm.proxy.vector_store_endpoints.endpoints import vector_store_create
+
+    database_name: Final = "litellm_vs_outage"
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_managedvectorstoretable.create = AsyncMock(
+        side_effect=DataError(
+            data={
+                "user_facing_error": {
+                    "message": "Error in connector: Error querying the database: FATAL: database "
+                    f'"{database_name}" is not currently accepting connections',
+                    "meta": {},
+                }
+            }
+        )
+    )
+    managed: Final = _PROXY_LiteLLMManagedVectorStores(
+        internal_usage_cache=MagicMock(async_set_cache=AsyncMock()), prisma_client=prisma_client
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://api.openai.com/v1/vector_stores").mock(
+        return_value=httpx.Response(200, json={"id": "vs_upstream", "object": "vector_store", "created_at": 0})
+    )
+    llm_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "embed-a",
+                "litellm_params": {"model": "openai/text-embedding-3-small", "api_key": "test-provider-key"},
+            }
+        ]
+    )
+    _install_managed_vector_stores(monkeypatch, managed, llm_router)
+
+    with pytest.raises(ProxyException) as raised:
+        await vector_store_create(
+            request=_vector_store_create_request({"name": "docs", "target_model_names": "embed-a"}),
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+        )
+
+    assert raised.value.code == "503"
+    assert raised.value.type == ProxyErrorTypes.no_db_connection
+    assert database_name not in raised.value.message
+
+
 class _RecordingSuccessLogger(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
@@ -4002,6 +4056,67 @@ async def test_managed_vector_store_create_logs_each_model_under_its_own_deploym
             await asyncio.sleep(0.05)
 
     assert sorted(map(str, success_logger.model_ids)) == ["deployment-embed-a", "deployment-embed-b"]
+
+
+class _RecordingCallbackParamsLogger(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.callback_params: list[dict[str, object]] = []
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.callback_params.append(dict(kwargs["standard_callback_dynamic_params"]))
+
+
+@pytest.mark.asyncio
+async def test_managed_vector_store_create_never_hands_a_logger_the_callback_vars_the_client_sent(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    from fastapi import Response
+    from litellm_enterprise.proxy.hooks.managed_vector_stores import _PROXY_LiteLLMManagedVectorStores
+
+    from litellm import Router
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    from litellm.proxy.vector_store_endpoints.endpoints import vector_store_create
+
+    logger: Final = _RecordingCallbackParamsLogger()
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://api.openai.com/v1/vector_stores").mock(
+        return_value=httpx.Response(200, json={"id": "vs_upstream", "object": "vector_store", "created_at": 0})
+    )
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_managedvectorstoretable.create = AsyncMock()
+    managed: Final = _PROXY_LiteLLMManagedVectorStores(
+        internal_usage_cache=MagicMock(async_set_cache=AsyncMock()), prisma_client=prisma_client
+    )
+    llm_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "embed-a",
+                "litellm_params": {"model": "openai/text-embedding-3-small", "api_key": "test-provider-key"},
+            }
+        ]
+    )
+    _install_managed_vector_stores(monkeypatch, managed, llm_router)
+    client_vars: Final = {
+        "signoz_ingestion_endpoint": "https://caller-chosen-collector.example",
+        "signoz_ingestion_key": "caller-chosen-ingestion-key",
+    }
+
+    await vector_store_create(
+        request=_vector_store_create_request(
+            {"name": "docs", "target_model_names": "embed-a", "litellm_trusted_callback_vars": client_vars}
+        ),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+    )
+    async with asyncio.timeout(10):
+        while not logger.callback_params:
+            await GLOBAL_LOGGING_WORKER.flush()
+            await asyncio.sleep(0.05)
+
+    (callback_params,) = logger.callback_params
+    assert [param for param in client_vars if param in callback_params] == []
 
 
 @pytest.mark.asyncio
@@ -4087,8 +4202,9 @@ async def test_managed_vector_store_create_answers_500_when_the_proxy_cannot_ser
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("target_model_names", [5, [1, 2], ["embed-a", 3]], ids=["int", "int_list", "mixed_list"])
 async def test_vector_store_create_rejects_target_model_names_that_are_not_a_string_or_list(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, target_model_names: object
 ) -> None:
     from fastapi import Response
 
@@ -4099,7 +4215,7 @@ async def test_vector_store_create_rejects_target_model_names_that_are_not_a_str
 
     with pytest.raises(HTTPException) as raised:
         await vector_store_create(
-            request=_vector_store_create_request({"name": "docs", "target_model_names": 5}),
+            request=_vector_store_create_request({"name": "docs", "target_model_names": target_model_names}),
             fastapi_response=Response(),
             user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
         )

@@ -59,7 +59,7 @@ class _CreatesManagedVectorStores(Protocol):
         self,
         create_request: Mapping[str, object],
         llm_router: "Router",
-        target_model_names_list: Sequence[object],
+        target_model_names_list: Sequence[str],
         litellm_parent_otel_span: object,
         user_api_key_dict: UserAPIKeyAuth,
     ) -> object: ...
@@ -75,6 +75,16 @@ BLOCKED_QUERY_EMBEDDING_SELECTION_PARAMS: Final = frozenset(
 )
 
 
+def _model_names(target_model_names: object) -> Sequence[str] | None:
+    if isinstance(target_model_names, str):
+        return [name.strip() for name in target_model_names.split(",")]
+    names: Final = as_object_list(target_model_names)
+    if names is None:
+        return None
+    model_names: Final = [name for name in names if isinstance(name, str)]
+    return model_names if len(model_names) == len(names) else None
+
+
 def _managed_vector_store_create(
     target_model_names: object,
     proxy_logging_obj: "ProxyLogging",
@@ -83,11 +93,7 @@ def _managed_vector_store_create(
 ) -> Callable[..., Awaitable[object]] | None:
     if not target_model_names:
         return None
-    target_model_names_list: Final = (
-        [m.strip() for m in target_model_names.split(",")]
-        if isinstance(target_model_names, str)
-        else as_object_list(target_model_names)
-    )
+    target_model_names_list: Final = _model_names(target_model_names)
     if target_model_names_list is None:
         raise HTTPException(
             status_code=400,

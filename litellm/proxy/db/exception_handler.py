@@ -646,12 +646,13 @@ class PrismaDBExceptionHandler:
         )
 
     @staticmethod
-    def service_unavailable_proxy_exception(e: Exception) -> ProxyException:
+    def service_unavailable_proxy_exception(e: Exception, headers: Mapping[str, str] | None = None) -> ProxyException:
         return ProxyException(
             message=PrismaDBExceptionHandler.database_unavailable_message(e),
             type=ProxyErrorTypes.no_db_connection,
             param=None,
             code=HTTPStatus.SERVICE_UNAVAILABLE.value,
+            headers=None if headers is None else dict(headers),
         )
 
     @staticmethod
