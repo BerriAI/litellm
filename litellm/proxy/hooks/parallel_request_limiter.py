@@ -20,7 +20,9 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     get_litellm_metadata_from_kwargs,
+    get_metadata_variable_name_from_kwargs,
     get_parent_otel_span_from_kwargs,
+    logged_litellm_metadata,
 )
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.proxy._types import CommonProxyErrors, CurrentItemRateLimit, UserAPIKeyAuth
@@ -88,7 +90,9 @@ def _response_total_tokens(kwargs: Mapping[str, object], response_obj: object) -
 
 
 _CONNECTION_SCOPED_CALL_TYPES: Final = frozenset({CallTypes.aresponses_websocket.value})
-_CACHED_REQUEST_COUNT: Final = TypeAdapter(object)
+_CACHED_REQUEST_COUNT: Final[TypeAdapter[int | None]] = TypeAdapter(int | None)
+_GLOBAL_PARALLEL_REQUEST_LIMIT: Final[TypeAdapter[int | None]] = TypeAdapter(int | None)
+_REQUEST_FIELDS: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 
 
 def _is_websocket_passthrough_row(kwargs: Mapping[str, object]) -> bool:
@@ -107,6 +111,17 @@ def _slots_released(kwargs: Mapping[str, object]) -> int:
     ):
         return 0
     return 1
+
+
+def _global_limit_released_from(data: Mapping[str, object], call_type: str) -> Mapping[str, object]:
+    """The metadata holding the global limit that frees this call's slot. A socket frees it at its close whatever its
+    turns log, and every other call through its log, which carries what `logged_litellm_metadata` builds."""
+    released_from: Final = (
+        data.get(get_metadata_variable_name_from_kwargs(data))
+        if call_type in _CONNECTION_SCOPED_CALL_TYPES
+        else logged_litellm_metadata(data, call_type, {})
+    )
+    return as_str_mapping(released_from) or {}
 
 
 def _released_by_its_request(kwargs: Mapping[str, object]) -> bool:
@@ -488,7 +503,11 @@ class _PROXY_MaxParallelRequestsHandler(CustomLogger):
         self.print_verbose("Inside Max Parallel Request Pre-Call Hook")
         if data is None:
             data = {}
-        global_max_parallel_requests: Final = data.get("metadata", {}).get("global_max_parallel_requests", None)
+        global_max_parallel_requests: Final = _GLOBAL_PARALLEL_REQUEST_LIMIT.validate_python(
+            _global_limit_released_from(_REQUEST_FIELDS.validate_python(data), call_type).get(
+                "global_max_parallel_requests"
+            )
+        )
 
         values_to_update_in_cache: list[
             tuple[str, object]
