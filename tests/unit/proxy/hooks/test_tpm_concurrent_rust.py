@@ -43,6 +43,7 @@ from litellm.caching.caching import DualCache
 from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_prompt_management import CustomPromptManagement
 from litellm.integrations.custom_logger_v2 import CallContext, CustomLoggerV2, Field, Hook, Patch, on
 from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
 from litellm.llms.custom_llm import CustomLLM
@@ -60,7 +61,16 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
 from litellm.proxy.utils import InternalUsageCache, hash_token
 from litellm.redis.stores.rate_limits import CounterIncrement, RateLimitScope
 from litellm.types.router import GenericLiteLLMParams, PreRoutingHookResponse, RouterGeneralSettings
-from litellm.types.utils import CredentialItem, GenericGuardrailAPIInputs, ModelResponse, Usage
+from litellm.types.integrations.custom_logger import AgenticLoopPlan, AgenticLoopRequestPatch
+from litellm.types.llms.openai import AllMessageValues
+from litellm.types.prompts.init_prompts import PromptSpec
+from litellm.types.utils import (
+    CredentialItem,
+    GenericGuardrailAPIInputs,
+    ModelResponse,
+    StandardCallbackDynamicParams,
+    Usage,
+)
 from tests._support.rust_parallel_request_limiter import (
     PROXY_MaxParallelRequestsHandler_v3 as RateLimitHandler,
 )
@@ -1991,6 +2001,39 @@ class _GuardrailModelSwap(CustomGuardrail):
         return inputs
 
 
+class _AgenticLoopModelSwap(CustomLogger):
+    async def async_build_chat_completion_agentic_loop_plan(
+        self,
+        tools: dict[str, object],
+        model: str,
+        messages: list[dict[str, object]],
+        response: object,
+        optional_params: dict[str, object],
+        logging_obj: object,
+        stream: bool,
+        kwargs: dict[str, object],
+    ) -> AgenticLoopPlan:
+        return AgenticLoopPlan(run_agentic_loop=True, request_patch=AgenticLoopRequestPatch(model="openai-group"))
+
+
+class _PromptManagerModelSwap(CustomPromptManagement):
+    def get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: dict,
+        prompt_id: str | None,
+        prompt_variables: dict[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        prompt_spec: PromptSpec | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return "openai-group", messages, non_default_params
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("make_callback", "returned_choices"),
@@ -2000,6 +2043,7 @@ class _GuardrailModelSwap(CustomGuardrail):
         pytest.param(_PreRoutingModelSwap, 3, id="pre-routing-hook"),
         pytest.param(_V2ModelSwap, 3, id="v2-pre-call"),
         pytest.param(partial(_GuardrailModelSwap, guardrail_name="model-swap"), 3, id="guardrail-apply"),
+        pytest.param(_AgenticLoopModelSwap, 3, id="agentic-loop-plan"),
         pytest.param(_V2Observer, 1, id="v2-read-only"),
         pytest.param(_SpendLogger, 1, id="logging-only"),
         pytest.param(partial(_GuardrailWithoutItsOwnHooks, guardrail_name="custom-check"), 1, id="shipped-hooks-only"),
@@ -2014,6 +2058,22 @@ async def test_chat_n_reserves_every_choice_when_a_custom_hook_can_change_the_mo
     monkeypatch.setattr(litellm, "callbacks", [make_callback()])
 
     assert await _reserved_chat_choices(router, "claude-group") == returned_choices
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "callback_list", ["success_callback", "failure_callback", "_async_success_callback", "_async_failure_callback"]
+)
+async def test_chat_n_reserves_every_choice_when_a_prompt_manager_sits_in_another_callback_list(
+    monkeypatch: pytest.MonkeyPatch, callback_list: str
+) -> None:
+    router: Final = Router(
+        model_list=[{"model_name": "claude-group", **_CLAUDE}, {"model_name": "openai-group", **_OPENAI}]
+    )
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, callback_list, [_PromptManagerModelSwap()])
+
+    assert await _reserved_chat_choices(router, "claude-group") == 3
 
 
 @pytest.mark.asyncio

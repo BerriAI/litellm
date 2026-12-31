@@ -3700,7 +3700,7 @@ def _reject_unopted_credential_document(api_key: str, general_settings: Mapping[
         )
 
 
-def _forwards_llm_provider_auth_headers(general_settings: Mapping[str, object] | None) -> bool:
+def forwards_llm_provider_auth_headers(general_settings: Mapping[str, object] | None) -> bool:
     general_settings_view: Final = as_str_mapping(general_settings)
     return bool(
         (general_settings_view.get("forward_llm_provider_auth_headers", False) if general_settings_view else False)
@@ -3719,7 +3719,7 @@ def _cleaned_request_headers(
     headers: Final = clean_headers(
         request.headers,
         litellm_key_header_name=custom_header,
-        forward_llm_provider_auth_headers=_forwards_llm_provider_auth_headers(general_settings),
+        forward_llm_provider_auth_headers=forwards_llm_provider_auth_headers(general_settings),
         authenticated_with_header=litellm_auth_header_name(
             request.headers, custom_header if iap_authenticated else None
         ),
@@ -3861,7 +3861,7 @@ async def add_litellm_data_to_request(
     if iap_authenticated:
         await _reject_iap_proxy_credentials_in_body(request, data, general_settings_view or {})
     _raw_headers: Final = RedactedDict(safe_get_request_headers(request))
-    forward_llm_auth: Final = _forwards_llm_provider_auth_headers(general_settings)
+    forward_llm_auth: Final = forwards_llm_provider_auth_headers(general_settings)
     _headers: Final = await filter_iap_provider_headers(
         request,
         _cleaned_request_headers(

@@ -1611,6 +1611,123 @@ async def test_a_budget_hold_keeps_every_choice_when_the_proxy_sets_the_endpoint
     assert (one_more_output > 0) is (returned_choices > 1)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("forwards_auth_headers", "returned_choices"),
+    [
+        pytest.param(True, 3, id="forwarded-empty-header-replaces-the-body-key"),
+        pytest.param(False, 1, id="unforwarded-header-leaves-the-body-key"),
+    ],
+)
+async def test_a_budget_hold_keeps_every_choice_when_a_forwarded_header_key_lets_a_team_credential_apply(
+    spend_counter_store: SpendCounterStore,
+    monkeypatch: pytest.MonkeyPatch,
+    forwards_auth_headers: bool,
+    returned_choices: int,
+) -> None:
+    prices: Final = {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002}
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude-group",
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "k", **prices},
+            },
+        ],
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "general_settings", {"forward_llm_provider_auth_headers": forwards_auth_headers})
+    monkeypatch.setattr(litellm, "enable_model_config_credential_overrides", True)
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="moved",
+                credential_values={"api_base": "https://api.together.xyz/v1", "api_key": "k"},
+                credential_info={},
+            )
+        ],
+    )
+    token: Final = _budgeted_token().model_copy(
+        update={"team_metadata": {"model_config": {"claude-group": {"anthropic": {"litellm_credentials": "moved"}}}}}
+    )
+    route: Final = "/v1/chat/completions"
+
+    async def reserved(count: int) -> float:
+        result: Final = await reserve_budget_for_request(
+            request_body={**_many_outputs_body("claude-group", route, count), "api_key": "caller-key"},
+            route=route,
+            llm_router=router,
+            valid_token=token,
+            team_object=None,
+            user_object=None,
+            prisma_client=None,
+            user_api_key_cache=UserApiKeyCache(),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+            request=Request({"type": "http", "path": route, "headers": [(b"x-api-key", b"")]}),
+        )
+        assert result is not None
+        await reconcile_budget_reservation(result, actual_cost=0.0)
+        return result["reserved_cost"]
+
+    one_output: Final = await reserved(1)
+    one_more_output: Final = await reserved(2) - one_output
+
+    assert await reserved(3) - one_output == pytest.approx((returned_choices - 1) * one_more_output)
+    assert (one_more_output > 0) is (returned_choices > 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key_aliases", "returned_choices"),
+    [
+        pytest.param({}, 1, id="fallback-served-under-its-own-name"),
+        pytest.param({"claude-backup": "gemini-group"}, 3, id="key-alias-serves-the-fallback-from-gemini"),
+    ],
+)
+async def test_a_budget_hold_judges_a_rate_limit_fallback_under_the_name_it_is_served_as(
+    spend_counter_store: SpendCounterStore,
+    monkeypatch: pytest.MonkeyPatch,
+    key_aliases: dict[str, str],
+    returned_choices: int,
+) -> None:
+    prices: Final = {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002}
+    claude: Final = {"model": "anthropic/claude-haiku-5-5", "api_key": "k", **prices}
+    router: Final = Router(
+        model_list=[
+            {"model_name": "claude-group", "litellm_params": claude},
+            {"model_name": "claude-backup", "litellm_params": claude},
+            {"model_name": "gemini-group", "litellm_params": {"model": "vertex_ai/gemini-3.8-flash", **prices}},
+        ],
+        fallbacks=[{"claude-group": ["claude-backup"]}],
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    token: Final = _budgeted_token().model_copy(update={"aliases": key_aliases})
+    route: Final = "/v1/chat/completions"
+
+    async def reserved(count: int) -> float:
+        result: Final = await reserve_budget_for_request(
+            request_body=_many_outputs_body("claude-group", route, count),
+            route=route,
+            llm_router=router,
+            valid_token=token,
+            team_object=None,
+            user_object=None,
+            prisma_client=None,
+            user_api_key_cache=UserApiKeyCache(),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+        )
+        assert result is not None
+        await reconcile_budget_reservation(result, actual_cost=0.0)
+        return result["reserved_cost"]
+
+    one_output: Final = await reserved(1)
+    one_more_output: Final = await reserved(2) - one_output
+
+    assert await reserved(3) - one_output == pytest.approx((returned_choices - 1) * one_more_output)
+    assert (one_more_output > 0) is (returned_choices > 1)
+
+
 @pytest.mark.parametrize(
     "cached_content",
     [

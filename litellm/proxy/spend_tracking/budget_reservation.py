@@ -407,23 +407,23 @@ async def _with_outputs_a_reachable_route_returns(
         return tuple(reachable_bodies)
     if not _router_serves(route) or _gets_a_session_id(request, request_body):
         return tuple(reachable_bodies)
-    if _proxy_sets_the_endpoint(models, request_body, valid_token, llm_router):
-        return tuple(reachable_bodies)
     from litellm.proxy.hooks.parallel_request_limiter_v3 import resolve_returned_outputs
-    from litellm.proxy.litellm_pre_call_utils import caller_alias_target
     from litellm.proxy.proxy_server import proxy_config
 
     router_settings: Final = await proxy_config.get_hierarchical_router_settings(
         user_api_key_dict=valid_token, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
     )
-    prepared_models: Final = tuple(
-        chain.from_iterable(
-            (model, caller_alias_target(model, valid_token, llm_router)) for model in models if isinstance(model, str)
-        )
+    judged_models: Final = (
+        *models,
+        *_rate_limit_fallback_names(
+            _served_models(models, valid_token, llm_router, router_settings), llm_router, router_settings
+        ),
     )
-    served_models: Final = tuple(
-        _served_model(prepared, valid_token, router_settings) for prepared in dict.fromkeys(prepared_models)
-    )
+    if _proxy_sets_the_endpoint(
+        judged_models, _bodies_the_credential_override_can_see(request_body, request), valid_token, llm_router
+    ):
+        return tuple(reachable_bodies)
+    served_models: Final = _served_models(judged_models, valid_token, llm_router, router_settings)
     key_disables_fallbacks: Final = (as_str_mapping(attribute_or_none(valid_token, "metadata")) or {}).get(
         "disable_fallbacks"
     )
@@ -447,8 +447,52 @@ async def _with_outputs_a_reachable_route_returns(
     return tuple(_with_one_output(body, outputs) for body in reachable_bodies)
 
 
+def _served_models(
+    models: Sequence[object],
+    valid_token: UserAPIKeyAuth,
+    llm_router: Router,
+    router_settings: Mapping[str, object] | None,
+) -> tuple[object, ...]:
+    from litellm.proxy.litellm_pre_call_utils import caller_alias_target
+
+    prepared_models: Final = tuple(
+        chain.from_iterable(
+            (model, caller_alias_target(model, valid_token, llm_router)) for model in models if isinstance(model, str)
+        )
+    )
+    return tuple(_served_model(prepared, valid_token, router_settings) for prepared in dict.fromkeys(prepared_models))
+
+
+def _rate_limit_fallback_names(
+    served_models: Sequence[object], llm_router: Router, router_settings: Mapping[str, object] | None
+) -> tuple[str, ...]:
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+
+    names: Final = (
+        ProxyBaseLLMRequestProcessing.rate_limit_fallback_names(llm_router, router_settings, served)
+        for served in served_models
+        if isinstance(served, str)
+    )
+    return tuple(dict.fromkeys(chain.from_iterable(names)))
+
+
+def _bodies_the_credential_override_can_see(
+    request_body: Mapping[str, object], request: Request | None
+) -> tuple[Mapping[str, object], ...]:
+    from litellm.proxy.litellm_pre_call_utils import forwards_llm_provider_auth_headers
+    from litellm.proxy.proxy_server import general_settings_view
+
+    header_api_key: Final = request.headers.get("x-api-key") if request is not None else None
+    if header_api_key is None or not forwards_llm_provider_auth_headers(general_settings_view()):
+        return (request_body,)
+    return (request_body, {**request_body, "api_key": header_api_key})
+
+
 def _proxy_sets_the_endpoint(
-    models: Sequence[object], request_body: Mapping[str, object], valid_token: UserAPIKeyAuth, llm_router: Router
+    models: Sequence[object],
+    request_bodies: Sequence[Mapping[str, object]],
+    valid_token: UserAPIKeyAuth,
+    llm_router: Router,
 ) -> bool:
     from litellm.proxy.litellm_pre_call_utils import caller_alias_target, model_config_credential_name
     from litellm.proxy.proxy_server import user_api_base
@@ -457,12 +501,12 @@ def _proxy_sets_the_endpoint(
         return True
     credential_names: Final = (
         model_config_credential_name(
-            {**request_body, "model": caller_alias_target(model, valid_token, llm_router)},
+            {**body, "model": caller_alias_target(model, valid_token, llm_router)},
             valid_token,
             model,
             llm_router,
         )
-        for model in models
+        for body, model in product(request_bodies, models)
         if isinstance(model, str)
     )
     return any(

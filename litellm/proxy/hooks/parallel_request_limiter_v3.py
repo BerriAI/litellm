@@ -590,13 +590,24 @@ _MODEL_CHANGING_HOOKS: Final = (Hook.prompt_resolve, Hook.pre_route, Hook.pre_ca
 _MODEL_CHANGING_METHODS: Final = frozenset(
     itertools.chain(
         itertools.chain.from_iterable(HOOK_SPECS[hook].legacy_methods for hook in _MODEL_CHANGING_HOOKS),
-        ("apply_guardrail",),
+        (
+            "apply_guardrail",
+            "async_should_run_agentic_loop",
+            "async_run_agentic_loop",
+            "async_build_agentic_loop_plan",
+            "async_should_run_chat_completion_agentic_loop",
+            "async_run_chat_completion_agentic_loop",
+            "async_build_chat_completion_agentic_loop_plan",
+        ),
     )
 )
 
 
 def _a_custom_hook_can_change_the_model() -> bool:
-    return any(_hook_type_can_change_the_model(type(callback)) for callback in litellm.callbacks)
+    return any(
+        _hook_type_can_change_the_model(type(callback))
+        for callback in litellm.logging_callback_manager.get_all_callbacks()
+    )
 
 
 @functools.lru_cache(maxsize=256)
