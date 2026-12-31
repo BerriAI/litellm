@@ -8,7 +8,7 @@ import sys
 import warnings
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import chain, groupby
+from itertools import accumulate, chain, groupby
 from types import MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, Final, TypeAlias, TypeVar, cast
 
@@ -1202,11 +1202,28 @@ class _AliasEnd:
     steps_through: bool
 
 
+@dataclass(frozen=True, slots=True)
+class _AliasSpan:
+    end: _AliasEnd
+    aliases: int
+    alias_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Inlined:
+    target_schema: Mapping[str, object]
+    replacement: Mapping[str, object]
+    ref_chain: "HashTrieSet[str] | None"
+    charged_bytes: int
+
+
 # A definition that is only a `$ref` is followed once per scope to the definition its chain ends at, so a chain
 # costs its length once instead of once per ref into it. The walk skips the aliases only where that cannot change
 # what it builds: the chain ends at a schema with no refs of its own, the ref is not inside an inlined definition,
 # no annotation kept beside the ref holds a ref, and the ref sits outside every definition and every object the
-# schema reaches twice, since the walk rewrites those in place while it copies them or reads them again.
+# schema reaches twice, since the walk rewrites those in place while it copies them or reads them again. A skip
+# charges the inlining limit every byte that stepping through those aliases would, and the walk steps through
+# instead when the skip would go over the limit, so the limit refuses the same schemas at the same ref.
 class _AliasEnds:
     def __init__(
         self,
@@ -1215,7 +1232,7 @@ class _AliasEnds:
         defs: Mapping[str, object],
     ) -> None:
         self._keeps_ref: Final = keeps_ref
-        self._ends: Final = dict[tuple[_DefsScope, str], _AliasEnd]()
+        self._spans: Final = dict[tuple[_DefsScope, str], _AliasSpan]()
         self._definition_ids: Final = set[int]()
         self.skips: Final = _may_hold_an_alias(schema, defs) and (
             self._hold_shared((schema, *defs.values())) or any(map(_as_alias, defs.values()))
@@ -1248,7 +1265,7 @@ class _AliasEnds:
     def holds(self, node: object) -> bool:
         return id(node) in self._definition_ids
 
-    def past_aliases(
+    def inlined_target(
         self,
         scope: _DefsScope,
         ref_key: str,
@@ -1256,48 +1273,99 @@ class _AliasEnds:
         ref_chain: "HashTrieSet[str]",
         in_definition: bool,
         ref_node: Mapping[str, object] | None,
-    ) -> tuple[object, "HashTrieSet[str] | None", int]:
-        alias: Final = _as_alias(definition) if self.skips else None
-        if alias is None:
-            return definition, ref_chain.insert(ref_key), 0
-        followed: Final = () if (scope, ref_key) in self._ends else self._follow(scope, ref_key, alias)
-        end: Final = self._ends[(scope, ref_key)]
-        steps_through: Final = in_definition or (ref_node is not None and _annotations_hold_a_ref(ref_node))
-        if steps_through or end.steps_through or ref_chain:
-            return definition, ref_chain.insert(ref_key), 0
-        if end.target is None:
-            return end.last_alias, None, _aliases_bytes(passed for passed in followed if passed is not end.last_alias)
-        return end.target[1], ref_chain.insert(end.target[0]), _aliases_bytes(followed)
+        room: int | None,
+    ) -> _Inlined:
+        skipped: Final = self._past_aliases(scope, ref_key, definition, ref_chain, in_definition, ref_node)
+        collapsed: Final = None if skipped is None else _inlined(*skipped, ref_node, room)
+        if collapsed is not None and (room is None or collapsed.charged_bytes <= room):
+            return collapsed
+        return _inlined(definition, ref_chain.insert(ref_key), 0, ref_node, room)
 
-    def _follow(self, scope: _DefsScope, ref_key: str, alias: Mapping[str, str]) -> tuple[Mapping[str, str], ...]:
+    def _past_aliases(
+        self,
+        scope: _DefsScope,
+        ref_key: str,
+        definition: object,
+        ref_chain: "HashTrieSet[str]",
+        in_definition: bool,
+        ref_node: Mapping[str, object] | None,
+    ) -> tuple[object, "HashTrieSet[str] | None", int] | None:
+        alias: Final = _as_alias(definition) if self.skips else None
+        if alias is None or _steps_through(ref_chain, in_definition, ref_node):
+            return None
+        span: Final = self._spans.get((scope, ref_key)) or self._follow(scope, ref_key, alias)
+        if span.end.steps_through:
+            return None
+        sibling_bytes: Final = (
+            0 if ref_node is None else _estimate_json_bytes(_ref_target_with_siblings({}, ref_node)) - 2
+        )
+        if span.end.target is None:
+            last_alias_bytes: Final = _estimate_json_bytes(span.end.last_alias)
+            return span.end.last_alias, None, span.alias_bytes - last_alias_bytes + (span.aliases - 1) * sibling_bytes
+        return span.end.target[1], ref_chain.insert(span.end.target[0]), span.alias_bytes + span.aliases * sibling_bytes
+
+    def _follow(self, scope: _DefsScope, ref_key: str, alias: Mapping[str, str]) -> _AliasSpan:
         path: Final = dict[str, Mapping[str, str]]()
         key, current = ref_key, alias
-        while (scope, key) not in self._ends and key not in path:
+        while (scope, key) not in self._spans and key not in path:
             path[key] = current
             ref = current["$ref"]
             target = None if self._keeps_ref(ref, scope) else _resolve_in_scope(scope, ref)
             next_alias = None if target is None else _as_alias(target[1])
             if target is None or next_alias is None:
                 end = _AliasEnd(current, target, target is not None and _is_stepped_into(target[1]))
-                self._ends.update(dict.fromkeys(((scope, seen) for seen in path), end))
-                return tuple(path.values())
+                self._spans.update(_spans_before(scope, path, _AliasSpan(end, 0, 0)))
+                return self._spans[(scope, ref_key)]
             key, current = target[0], next_alias
-        self._ends.update(
-            _cycle_ends(scope, path, key)
-            if key in path
-            else dict.fromkeys(((scope, seen) for seen in path), self._ends[(scope, key)])
+        self._spans.update(
+            _cycle_spans(scope, path, key) if key in path else _spans_before(scope, path, self._spans[(scope, key)])
         )
-        return tuple(path.values())
+        return self._spans[(scope, ref_key)]
 
 
-def _cycle_ends(
+def _steps_through(ref_chain: "HashTrieSet[str]", in_definition: bool, ref_node: Mapping[str, object] | None) -> bool:
+    return bool(ref_chain) or in_definition or (ref_node is not None and _annotations_hold_a_ref(ref_node))
+
+
+def _inlined(
+    definition: object,
+    ref_chain: "HashTrieSet[str] | None",
+    alias_bytes: int,
+    ref_node: Mapping[str, object] | None,
+    room: int | None,
+) -> _Inlined:
+    target_schema: Final = _definition_schema(definition)
+    replacement: Final = _ref_target_with_siblings(target_schema, ref_node) if ref_node is not None else target_schema
+    charged_bytes: Final = 0 if room is None else alias_bytes + _estimate_json_bytes(replacement)
+    return _Inlined(target_schema, replacement, ref_chain, charged_bytes)
+
+
+def _spans_before(
+    scope: _DefsScope, path: Mapping[str, Mapping[str, str]], after: _AliasSpan
+) -> Mapping[tuple[_DefsScope, str], _AliasSpan]:
+    keys: Final = tuple(path)
+    suffix_bytes: Final = tuple(
+        accumulate(map(_estimate_json_bytes, reversed(tuple(path.values()))), initial=after.alias_bytes)
+    )[:0:-1]
+    return {
+        (scope, key): _AliasSpan(after.end, after.aliases + len(keys) - index, alias_bytes)
+        for index, (key, alias_bytes) in enumerate(zip(keys, suffix_bytes))
+    }
+
+
+def _cycle_spans(
     scope: _DefsScope, path: Mapping[str, Mapping[str, str]], start: str
-) -> Mapping[tuple[_DefsScope, str], _AliasEnd]:
+) -> Mapping[tuple[_DefsScope, str], _AliasSpan]:
     keys: Final = tuple(path)
     cycle: Final = keys[keys.index(start) :]
+    cycle_bytes: Final = _aliases_bytes(path[key] for key in cycle)
+    tail: Final = {key: path[key] for key in keys[: keys.index(start)]}
     return {
-        **{(scope, key): _AliasEnd(path[keys[-1]], None, False) for key in keys[: keys.index(start)]},
-        **{(scope, key): _AliasEnd(path[previous], None, False) for previous, key in zip((keys[-1], *cycle), cycle)},
+        **_spans_before(scope, tail, _AliasSpan(_AliasEnd(path[keys[-1]], None, False), len(cycle), cycle_bytes)),
+        **{
+            (scope, key): _AliasSpan(_AliasEnd(path[previous], None, False), len(cycle), cycle_bytes)
+            for previous, key in zip((keys[-1], *cycle), cycle)
+        },
     }
 
 
@@ -1330,9 +1398,8 @@ def unpack_defs(
     bound is the universal measure of expansion -- it simultaneously caps
     ref-count fan-out, node-count amplification, and scalar-byte amplification
     (a target containing a large string, ``const``, or ``enum`` entry).
-    A chain of definitions that are only a ``$ref`` counts its own bytes the
-    first time a scope follows it. Defaults to ``None`` (unbounded) so
-    existing callers are unaffected; raises ``ValueError`` on overflow.
+    Defaults to ``None`` (unbounded) so existing callers are unaffected;
+    raises ``ValueError`` on overflow.
 
     ``keep_ref_siblings`` keeps the annotations next to a ``$ref`` (a field's
     ``description``, say) over the inlined target's and adds a sibling
@@ -1382,16 +1449,17 @@ def unpack_defs(
                     continue
 
                 ref_node = _SCHEMA_NODE.validate_python(node) if keep_ref_siblings else None
-                definition, target_ref_chain, followed_bytes = alias_ends.past_aliases(
-                    active_defs, *resolved_ref, ref_chain, in_definition, ref_node
-                )
-                target_schema = _definition_schema(definition)
-                replacement = (
-                    _ref_target_with_siblings(target_schema, ref_node) if ref_node is not None else target_schema
+                inlined = alias_ends.inlined_target(
+                    active_defs,
+                    *resolved_ref,
+                    ref_chain,
+                    in_definition,
+                    ref_node,
+                    None if max_inlined_bytes is None else max_inlined_bytes - inlined_bytes,
                 )
 
                 if max_inlined_bytes is not None:
-                    inlined_bytes += followed_bytes + _estimate_json_bytes(replacement)
+                    inlined_bytes += inlined.charged_bytes
                     if inlined_bytes > max_inlined_bytes:
                         raise DefsInliningBudgetExceededError(
                             f"unpack_defs: inlined schema exceeded the "
@@ -1401,10 +1469,10 @@ def unpack_defs(
                         )
 
                 # Merge defs from the target to capture nested definitions
-                child_defs = _scope_with_local_defs(active_defs, _local_defs(target_schema))
+                child_defs = _scope_with_local_defs(active_defs, _local_defs(inlined.target_schema))
 
                 # Replace the reference with resolved copy
-                resolved = copy.deepcopy(replacement)
+                resolved = copy.deepcopy(inlined.replacement)
                 if parent is not None and key is not None:
                     if (
                         isinstance(parent, dict)
@@ -1420,8 +1488,8 @@ def unpack_defs(
                     resolved = schema
 
                 # Add resolved node to queue for further processing
-                if target_ref_chain is not None:
-                    queue.append((resolved, parent, key, child_defs, target_ref_chain, in_definition))
+                if inlined.ref_chain is not None:
+                    queue.append((resolved, parent, key, child_defs, inlined.ref_chain, in_definition))
                 continue
 
             # --- Case 2: regular dict – process its values ---

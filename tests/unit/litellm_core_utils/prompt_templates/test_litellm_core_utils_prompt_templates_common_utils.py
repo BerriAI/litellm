@@ -2,6 +2,7 @@ import contextlib
 import copy
 import importlib
 import json
+import time
 import tracemalloc
 import warnings
 from collections.abc import Callable, Mapping
@@ -1529,21 +1530,19 @@ def test_defs_unpacked_drops_a_required_next_to_a_ref_when_either_side_is_not_a_
 
 
 def test_defs_unpacked_counts_the_annotations_next_to_a_ref_against_the_inlining_budget() -> None:
+    hops: Final = 120
+    chain: Final = {f"D{i}": {"$ref": f"#/$defs/D{i + 1}"} for i in range(hops)}
     schema: Final = {
         "type": "object",
-        "properties": {f"p{i}": {"$ref": "#/$defs/Described"} for i in range(60)},
-        "$defs": {
-            "Described": {"type": "object", "properties": {"a": {"$ref": "#/$defs/S", "description": "x" * 100_000}}},
-            "S": {"type": "string"},
-        },
+        "properties": {"a": {"$ref": "#/$defs/D0", "description": "x" * 100_000}},
+        "$defs": {**chain, f"D{hops}": {"type": "string"}},
     }
-    assert defs_unpacked(schema)["properties"]["p59"] == {"type": "object", "properties": {"a": {"type": "string"}}}
     with pytest.raises(ValueError, match="byte budget"):
         defs_unpacked(schema, keep_ref_siblings=True)
 
 
 def test_defs_unpacked_inlines_a_long_ref_chain_inside_a_nested_defs_block() -> None:
-    links: Final = 2_000
+    links: Final = 600
     chain: Final = {f"T{i}": {"$ref": f"#/$defs/T{i + 1}"} for i in range(links)}
     schema: Final = {
         "type": "object",
@@ -1785,6 +1784,86 @@ def test_unpack_defs_checks_the_budget_before_a_ref_only_chain_reaches_a_definit
         unpack_defs(schema, defs, max_inlined_bytes=1_000)
 
 
+def _alias_chain_schema(links: int) -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": {"x": {"$ref": "#/$defs/T0"}},
+        "$defs": {**{f"T{i}": {"$ref": f"#/$defs/T{i + 1}"} for i in range(links)}, f"T{links}": {"type": "string"}},
+    }
+
+
+def _chain_of_refs_with_own_defs_schema(links: int) -> dict[str, object]:
+    own: Final = {"Local": {"type": "string"}}
+    return {
+        "type": "object",
+        "properties": {"x": {"$ref": "#/$defs/T0"}},
+        "$defs": {
+            **{f"T{i}": {"$ref": f"#/$defs/T{i + 1}", "$defs": own} for i in range(links)},
+            f"T{links}": {"type": "string", "$defs": own},
+        },
+    }
+
+
+def _nested_alias_chain_schema(links: int) -> dict[str, object]:
+    chain: Final = {f"T{i}": {"$ref": f"#/$defs/T{i + 1}"} for i in range(links)}
+    return {
+        "type": "object",
+        "properties": {
+            "x": {
+                "type": "object",
+                "properties": {"y": {"$ref": "#/$defs/T0"}},
+                "$defs": {**chain, f"T{links}": {"type": "string"}},
+            },
+            "z": {"$ref": "#/$defs/Z"},
+        },
+        "$defs": {"Z": {"type": "integer"}},
+    }
+
+
+def _scopes_pointing_back_at_a_large_definition_schema(scopes: int) -> dict[str, object]:
+    large: Final = {
+        "type": "object",
+        "properties": {
+            f"n{i}": {"type": "object", "$defs": {"L": {"type": "string"}}, "properties": {"r": {"$ref": "#/$defs/B"}}}
+            for i in range(scopes)
+        },
+        "enum": [{"v": i} for i in range(10 * scopes)],
+    }
+    return {
+        "type": "object",
+        "properties": {"x": {"$ref": "#/$defs/A"}},
+        "$defs": {"A": {"$ref": "#/$defs/T"}, "B": {"$ref": "#/$defs/T"}, "T": large},
+    }
+
+
+def _unpack_defs_cpu_seconds(schema: dict[str, object]) -> float:
+    return min(_one_unpack_defs_cpu_seconds(copy.deepcopy(schema)) for _ in range(3))
+
+
+def _one_unpack_defs_cpu_seconds(schema: dict[str, object]) -> float:
+    defs: Final = cast(dict, schema.pop("$defs"))
+    start: Final = time.process_time()
+    unpack_defs(schema, defs)
+    return time.process_time() - start
+
+
+@pytest.mark.parametrize(
+    ("build", "size"),
+    [
+        (_alias_chain_schema, 5_000),
+        (_chain_of_refs_with_own_defs_schema, 2_000),
+        (_nested_alias_chain_schema, 400),
+        (_scopes_pointing_back_at_a_large_definition_schema, 300),
+    ],
+)
+def test_unpack_defs_cpu_time_grows_linearly_with_the_schema(
+    build: Callable[[int], dict[str, object]], size: int
+) -> None:
+    small: Final = _unpack_defs_cpu_seconds(build(size))
+    large: Final = _unpack_defs_cpu_seconds(build(4 * size))
+    assert large < 8 * small, f"4x the input took {large / small:.1f}x the CPU time ({small:.3f}s -> {large:.3f}s)"
+
+
 _FOLDER_DEFINITIONS: Final = {
     "Folder": {
         "type": "object",
@@ -1854,12 +1933,11 @@ def test_inlining_a_recursive_schema_built_through_ref_only_defs_stays_small(
     assert len(json.dumps(inline(copy.deepcopy(schema)))) < 1_000_000
 
 
-@pytest.mark.parametrize(("own_defs", "exceeds_budget"), [(None, False), ({"Own": {"type": "string"}}, True)])
-def test_unpack_defs_charges_the_budget_for_each_scope_that_follows_a_chain_of_ref_only_defs(
-    own_defs: dict[str, object] | None, exceeds_budget: bool
-) -> None:
+@pytest.mark.parametrize("own_defs", [None, {"Own": {"type": "string"}}])
+def test_unpack_defs_charges_every_ref_for_each_ref_only_def_it_skips(own_defs: dict[str, object] | None) -> None:
     hops: Final = 100
-    defs: Final = {**{f"A{i}": {"$ref": f"#/$defs/A{i + 1}"} for i in range(hops)}, f"A{hops}": {"type": "string"}}
+    refs: Final = 50
+    aliases: Final = {f"A{i}": {"$ref": f"#/$defs/A{i + 1}"} for i in range(hops)}
     schema: Final = {
         "type": "object",
         "properties": {
@@ -1868,12 +1946,58 @@ def test_unpack_defs_charges_the_budget_for_each_scope_that_follows_a_chain_of_r
                 "type": "object",
                 "properties": {"q": {"$ref": "#/$defs/A0"}},
             }
-            for i in range(50)
+            for i in range(refs)
         },
     }
-    with pytest.raises(ValueError, match="byte budget") if exceeds_budget else contextlib.nullcontext():
-        unpack_defs(schema, defs, max_inlined_bytes=50_000)
-        assert schema["properties"]["p49"]["properties"] == {"q": {"type": "string"}}
+
+    inlined_bytes: Final = unpack_defs(
+        schema, {**aliases, f"A{hops}": {"type": "string"}}, max_inlined_bytes=10_000_000
+    )
+
+    assert schema["properties"]["p49"]["properties"] == {"q": {"type": "string"}}
+    assert inlined_bytes == refs * sum(map(common_utils._estimate_json_bytes, (*aliases.values(), {"type": "string"})))
+
+
+@pytest.mark.parametrize(
+    ("refs", "defs", "copied"),
+    [
+        (
+            ("A0", "A1", "B0"),
+            {
+                "A0": {"$ref": "#/$defs/A1"},
+                "A1": {"$ref": "#/$defs/A2"},
+                "A2": {"type": "string"},
+                "B0": {"$ref": "#/$defs/A1"},
+            },
+            ("A0", "A1", "A2", "A1", "A2", "B0", "A1", "A2"),
+        ),
+        (("C0",), {"C0": {"$ref": "#/$defs/C1"}, "C1": {"$ref": "#/$defs/C0"}}, ("C0", "C1")),
+        (("A",), {"A": {"$ref": "#/$defs/B"}, "B": {"$ref": "#/$defs/Missing"}}, ("A", "B")),
+    ],
+    ids=["refs-into-one-chain", "cycle", "unresolved-end"],
+)
+def test_unpack_defs_charges_each_annotated_ref_every_ref_only_def_it_passes(
+    refs: tuple[str, ...], defs: dict[str, object], copied: tuple[str, ...]
+) -> None:
+    annotation: Final = {"description": "kept beside the ref"}
+    schema: Final = {
+        "type": "object",
+        "properties": {f"p{i}": {"$ref": f"#/$defs/{name}", **annotation} for i, name in enumerate(refs)},
+    }
+
+    inlined_bytes: Final = unpack_defs(schema, defs, max_inlined_bytes=10_000_000, keep_ref_siblings=True)
+
+    assert inlined_bytes == sum(
+        common_utils._estimate_json_bytes({**cast(dict, defs[name]), **annotation}) for name in copied
+    )
+
+
+def test_unpack_defs_reports_a_ref_to_a_non_schema_before_a_ref_only_chain_reaches_an_oversized_definition() -> None:
+    schema: Final = {"type": "object", "properties": {"big": {"$ref": "#/$defs/A"}, "x": {"$ref": "#/$defs/L"}}}
+    defs: Final = {"A": {"$ref": "#/$defs/B"}, "B": {"type": "string", "description": "x" * 2_000}, "L": ["x"]}
+
+    with pytest.raises(common_utils.DefsRefTargetNotASchemaError):
+        unpack_defs(schema, defs, max_inlined_bytes=1_000)
 
 
 def test_anthropic_pdf_check_reads_the_media_type_without_copying_the_document() -> None:

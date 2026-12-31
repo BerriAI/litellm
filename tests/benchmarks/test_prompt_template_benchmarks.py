@@ -45,6 +45,7 @@ def test_bedrock_tools_pt_claude_tool_with_a_long_chain_of_defs() -> None:
 
 
 REF_CHAIN_LINKS: Final = 2_000
+NESTED_REF_CHAIN_LINKS: Final = 600
 
 
 def _ref_chain_link(ref: str | None, own_defs: Mapping[str, object] | None) -> dict[str, object]:
@@ -71,14 +72,14 @@ def test_defs_unpacked_with_a_long_ref_chain(own_defs: Mapping[str, object] | No
 
 @pytest.mark.benchmark
 def test_defs_unpacked_with_a_long_ref_chain_inside_a_nested_defs_block() -> None:
-    chained: Final = {f"T{i}": {"$ref": f"#/$defs/T{i + 1}"} for i in range(REF_CHAIN_LINKS)}
+    chained: Final = {f"T{i}": {"$ref": f"#/$defs/T{i + 1}"} for i in range(NESTED_REF_CHAIN_LINKS)}
     schema: Final = {
         "type": "object",
         "properties": {
             "x": {
                 "type": "object",
                 "properties": {"y": {"$ref": "#/$defs/T0"}},
-                "$defs": {**chained, f"T{REF_CHAIN_LINKS}": {"type": "string"}},
+                "$defs": {**chained, f"T{NESTED_REF_CHAIN_LINKS}": {"type": "string"}},
             },
             "z": {"$ref": "#/$defs/Z"},
         },
