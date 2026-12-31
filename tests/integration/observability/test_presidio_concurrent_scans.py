@@ -100,7 +100,6 @@ def _presidio(
     mode: str = "pre_call",
     scope: str | None = None,
     drop_each_text_once: bool = False,
-    concurrent: bool = True,
 ) -> Iterator[tuple[str, Wire, Wire]]:
     name: Final = f"presidio-{uuid.uuid4().hex}"
     wrap: Final = _dropping_each_text_once if drop_each_text_once else (lambda respond: respond)
@@ -121,7 +120,6 @@ def _presidio(
                         "presidio_analyzer_api_base": analyzer.url,
                         "presidio_anonymizer_api_base": anonymizer.url,
                         "pii_entities_config": {"CREDIT_CARD": "MASK"},
-                        **({"presidio_concurrent_calls": True} if concurrent else {}),
                         **({} if scope is None else {"presidio_filter_scope": scope}),
                         **({} if chunk_size_bytes is None else {"presidio_analyze_chunk_size_bytes": chunk_size_bytes}),
                     },
@@ -174,31 +172,6 @@ def test_concurrent_requests_reach_the_analyzer_together(gateway: Gateway) -> No
             f"the analyzer held {meeting.peak} of {callers} concurrent requests at once "
             f"on a proxy with {gateway.workers} worker(s)"
         )
-
-
-def test_concurrent_requests_reach_the_analyzer_one_at_a_time_per_worker_without_presidio_concurrent_calls(
-    gateway: Gateway,
-) -> None:
-    callers: Final = 3 * gateway.workers
-    meeting: Final = _Meeting(expected=callers, hold_seconds=1.0)
-    with (
-        _presidio(gateway, analyze_meeting=meeting, concurrent=False) as (guardrail, analyzer, _),
-        gateway.scenario() as scenario,
-        ThreadPoolExecutor(max_workers=callers) as pool,
-    ):
-        model: Final = scenario.model()
-        marks: Final = tuple(uuid.uuid4().hex for _ in range(callers))
-        responses: Final = tuple(pool.map(lambda mark: _chat(gateway, model, guardrail, f"{mark} card {CARD}"), marks))
-        assert tuple(response.status_code for response in responses) == (200,) * callers, tuple(
-            response.text for response in responses
-        )
-        scanned: Final = tuple(json.loads(request.body)["text"] for request in analyzer.drain())
-        assert all(f"{mark} card {CARD}" in scanned for mark in marks), scanned
-        assert meeting.peak <= gateway.workers, (
-            f"the analyzer held {meeting.peak} of {callers} concurrent requests at once "
-            f"on a proxy with {gateway.workers} worker(s)"
-        )
-        assert sorted(_forwarded_user_texts(gateway)) == sorted([f"{mark} card <CREDIT_CARD>"] for mark in marks)
 
 
 def test_concurrent_requests_reach_the_anonymizer_together(gateway: Gateway) -> None:

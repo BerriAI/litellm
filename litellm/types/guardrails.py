@@ -523,15 +523,6 @@ class PresidioConfigModel(PresidioPresidioConfigModelUserInterface):
             "body limit, leaving headroom for the rest of the analyze payload."
         ),
     )
-    presidio_concurrent_calls: bool | None = Field(
-        default=None,
-        description=(
-            "Send this guardrail's Presidio analyzer and anonymizer calls at the same time instead of one at a "
-            "time per worker. Calls then wait at Presidio rather than in the proxy, and that wait counts toward "
-            "`timeout`. A scan that times out in logging_only mode logs the unmasked text, and one on a streamed "
-            "response lets the unmasked chunks through. Defaults to false."
-        ),
-    )
     mock_redacted_text: dict | None = Field(default=None, description="Mock redacted text for testing")
 
 

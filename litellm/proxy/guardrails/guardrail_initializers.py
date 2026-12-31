@@ -185,7 +185,6 @@ def initialize_presidio(litellm_params: LitellmParams, guardrail: Guardrail) -> 
         # its precise type.
         callback: Final = OPTIONAL_PresidioPIIMasking(
             presidio_analyze_chunk_size_bytes=litellm_params.presidio_analyze_chunk_size_bytes,
-            presidio_concurrent_calls=litellm_params.presidio_concurrent_calls is True,
             mask_tool_calls=mask_tool_calls,
             **params,
         )

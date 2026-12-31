@@ -243,44 +243,6 @@ def test_initialize_presidio_forwards_analyze_chunk_size_bytes():
     assert initialized[-1].presidio_analyze_chunk_size_bytes == 250_000
 
 
-@pytest.mark.parametrize(
-    "configured, expected",
-    [
-        ({}, False),
-        ({"presidio_concurrent_calls": True}, True),
-        ({"presidio_concurrent_calls": 7}, False),
-        ({"presidio_concurrent_calls": [1]}, False),
-    ],
-)
-def test_initialize_presidio_forwards_presidio_concurrent_calls(configured: dict[str, object], expected: bool) -> None:
-    import litellm
-    from litellm.proxy.guardrails.guardrail_hooks.presidio import (
-        OPTIONAL_PresidioPIIMasking,
-    )
-
-    guardrail_name: Final = f"test_presidio_concurrent_calls_{configured.get('presidio_concurrent_calls')}"
-    InMemoryGuardrailHandler().initialize_guardrail(
-        guardrail={
-            "guardrail_name": guardrail_name,
-            "litellm_params": {
-                "guardrail": SupportedGuardrailIntegrations.PRESIDIO.value,
-                "mode": "pre_call",
-                "presidio_analyzer_api_base": "https://fakelink.com/v1/presidio/analyze",
-                "presidio_anonymizer_api_base": "https://fakelink.com/v1/presidio/anonymize",
-                **configured,
-            },
-        }
-    )
-
-    initialized: Final = [
-        callback
-        for callback in litellm.callbacks
-        if isinstance(callback, OPTIONAL_PresidioPIIMasking) and callback.guardrail_name == guardrail_name
-    ]
-    assert initialized, "presidio guardrail was not registered as a callback"
-    assert initialized[-1].presidio_concurrent_calls is expected
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "mode, filter_scope, expect_output_scanned",
@@ -756,27 +718,6 @@ def test_init_guardrails_v2_loads_a_blank_stream_scope_with_the_default_scope_wh
     loaded: Final = tuple(IN_MEMORY_GUARDRAIL_HANDLER.guardrail_id_to_custom_guardrail.values())
     assert len(loaded) == 1, loaded
     assert (loaded[0].stream_scope_default, loaded[0].stream_scope_by_hook) == (DEFAULT_GUARDRAIL_STREAM_SCOPE, ())
-
-
-@pytest.mark.parametrize("value", (7, "maybe"))
-def test_init_guardrails_v2_loads_an_invalid_presidio_concurrent_calls_as_off_when_failing_on_invalid_guardrails(
-    value: object, caplog: pytest.LogCaptureFixture
-) -> None:
-    from litellm.proxy.guardrails.guardrail_hooks.presidio import OPTIONAL_PresidioPIIMasking
-    from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
-
-    IN_MEMORY_GUARDRAIL_HANDLER.IN_MEMORY_GUARDRAILS.clear()
-    IN_MEMORY_GUARDRAIL_HANDLER.guardrail_id_to_custom_guardrail.clear()
-
-    init_guardrails_v2(
-        all_guardrails=[_presidio_guardrail_with({"mode": "pre_call", "presidio_concurrent_calls": value})],
-        fail_on_invalid_guardrail=True,
-    )
-
-    (loaded,) = IN_MEMORY_GUARDRAIL_HANDLER.guardrail_id_to_custom_guardrail.values()
-    assert isinstance(loaded, OPTIONAL_PresidioPIIMasking)
-    assert loaded.presidio_concurrent_calls is False
-    assert "presidio_concurrent_calls" in caplog.text, caplog.text
 
 
 def test_init_guardrails_v2_names_a_guardrail_whose_setup_raises_any_error_only_when_failing_on_invalid_guardrails(

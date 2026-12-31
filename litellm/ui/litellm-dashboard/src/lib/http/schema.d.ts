@@ -43565,11 +43565,6 @@ export interface components {
              */
             presidio_anonymizer_api_base?: string | null;
             /**
-             * Presidio Concurrent Calls
-             * @description Send this guardrail's Presidio analyzer and anonymizer calls at the same time instead of one at a time per worker. Calls then wait at Presidio rather than in the proxy, and that wait counts toward `timeout`. A scan that times out in logging_only mode logs the unmasked text, and one on a streamed response lets the unmasked chunks through. Defaults to false.
-             */
-            presidio_concurrent_calls?: boolean | null;
-            /**
              * Presidio Entities Deny List
              * @description List of entity types to exclude from Presidio detection results. Detections of these types will be silently dropped. Useful for suppressing false positives (e.g., US_DRIVER_LICENSE on coding routes).
              */

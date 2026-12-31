@@ -7642,30 +7642,6 @@ async def test_apply_guardrail_records_its_verdict_on_a_request_dict_that_starts
     assert [record["guardrail_name"] for record in recorded] == ["presidio-pii"]
 
 
-@pytest.mark.parametrize("configured, expected", [("false", False), ("true", False), (True, True)])
-def test_the_presidio_callback_turns_on_concurrent_calls_only_for_a_boolean_true(
-    monkeypatch: pytest.MonkeyPatch, configured: object, expected: bool
-) -> None:
-    monkeypatch.setattr(litellm, "callbacks", [])
-    initialize_callbacks_on_proxy(
-        value=["presidio"],
-        premium_user=False,
-        config_file_path="config.yaml",
-        litellm_settings={},
-        callback_specific_params={
-            "presidio": {
-                "presidio_analyzer_api_base": "http://presidio.test/",
-                "presidio_anonymizer_api_base": "http://presidio.test/",
-                "presidio_concurrent_calls": configured,
-            }
-        },
-    )
-    (guardrail,) = litellm.callbacks
-
-    assert isinstance(guardrail, OPTIONAL_PresidioPIIMasking)
-    assert guardrail.presidio_concurrent_calls is expected
-
-
 @pytest.mark.asyncio
 async def test_the_presidio_callback_masks_reply_text_and_leaves_tool_calls_as_the_model_wrote_them(
     monkeypatch: pytest.MonkeyPatch,
@@ -7955,7 +7931,6 @@ async def _guardrail_over_gated_presidio(
     before_analyze_reply: _TextGate = _no_gate,
     before_anonymize_reply: _TextGate = _no_gate,
     output_parse_pii: bool = False,
-    concurrent: bool = True,
 ) -> AsyncIterator[OPTIONAL_PresidioPIIMasking]:
     """A guardrail over a local Presidio that finds phone numbers and cards, and awaits a gate before each reply."""
 
@@ -7978,7 +7953,6 @@ async def _guardrail_over_gated_presidio(
             presidio_analyzer_api_base=str(server.make_url("/")),
             presidio_anonymizer_api_base=str(server.make_url("/")),
             pii_entities_config={PiiEntityType.PHONE_NUMBER: action, PiiEntityType.CREDIT_CARD: action},
-            presidio_concurrent_calls=concurrent,
         )
         try:
             yield guardrail
@@ -8027,54 +8001,6 @@ async def test_the_messages_of_one_request_are_in_presidio_together(
         f"message {index}: call <PHONE_NUMBER>" for index in range(3)
     ]
     assert peak() == 3
-
-
-def _peak_inside() -> tuple[_TextGate, Callable[[], int]]:
-    """A gate that holds each call briefly, and the most calls it ever held at once."""
-    inside: Final[list[str]] = []
-    peaks: Final[list[int]] = [0]
-
-    async def gate(text: str) -> None:
-        inside.append(text)
-        peaks.append(len(inside))
-        try:
-            await asyncio.sleep(0.05)
-        finally:
-            inside.remove(text)
-
-    return gate, lambda: max(peaks)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("gated", ["analyzer", "anonymizer"])
-async def test_the_messages_of_one_request_reach_presidio_one_at_a_time_without_presidio_concurrent_calls(
-    gated: str, mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache
-) -> None:
-    gate, peak = _peak_inside()
-    gates: Final = {"before_analyze_reply": gate} if gated == "analyzer" else {"before_anonymize_reply": gate}
-    texts: Final = tuple(f"message {index}: call {_PHONE}" for index in range(3))
-    async with _guardrail_over_gated_presidio(PiiAction.MASK, concurrent=False, **gates) as guardrail:
-        result: Final = await guardrail.async_pre_call_hook(
-            user_api_key_dict=mock_user_api_key,
-            cache=mock_cache,
-            data={"messages": [{"role": "user", "content": text} for text in texts]},
-            call_type="completion",
-        )
-
-    assert [message["content"] for message in result["messages"]] == [
-        f"message {index}: call <PHONE_NUMBER>" for index in range(3)
-    ]
-    assert peak() == 1
-
-
-def test_presidio_concurrent_calls_is_off_by_default_and_follows_guardrail_updates() -> None:
-    guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True)
-    assert guardrail.presidio_concurrent_calls is False
-
-    guardrail.update_in_memory_litellm_params(
-        LitellmParams(guardrail="presidio", mode="pre_call", presidio_concurrent_calls=True)
-    )
-    assert guardrail.presidio_concurrent_calls is True
 
 
 @pytest.mark.asyncio
@@ -8381,7 +8307,6 @@ async def test_a_scan_is_sent_once_more_when_presidio_drops_its_pooled_connectio
         presidio_analyzer_api_base="http://presidio.test/",
         presidio_anonymizer_api_base="http://presidio.test/",
         pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.MASK},
-        presidio_concurrent_calls=True,
     )
     guardrail._http_session = aiohttp.ClientSession(connector=_DroppingPresidioConnector(dropped, resets))
 
@@ -8404,42 +8329,6 @@ async def test_a_scan_is_sent_once_more_when_presidio_drops_its_pooled_connectio
 
 
 @pytest.mark.asyncio
-async def test_a_dropped_scan_is_not_sent_again_without_presidio_concurrent_calls(
-    mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    dropped: Final[list[str]] = []
-    resent: Final[list[str]] = []
-    monkeypatch.setattr(
-        _NEW_CONNECTION_SESSION,
-        lambda: aiohttp.ClientSession(connector=_DroppingPresidioConnector(resent, resets=False)),
-    )
-    guardrail: Final = OPTIONAL_PresidioPIIMasking(
-        presidio_analyzer_api_base="http://presidio.test/",
-        presidio_anonymizer_api_base="http://presidio.test/",
-        pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.MASK},
-    )
-    guardrail._http_session = aiohttp.ClientSession(connector=_DroppingPresidioConnector(dropped, resets=False))
-
-    async def masked(text: str) -> str:
-        result: Final = await guardrail.async_pre_call_hook(
-            user_api_key_dict=mock_user_api_key,
-            cache=mock_cache,
-            data={"messages": [{"role": "user", "content": text}]},
-            call_type="completion",
-        )
-        return result["messages"][0]["content"]
-
-    try:
-        with pytest.raises(Exception, match="anonymization failed: ServerDisconnectedError"):
-            await masked(f"first {_PHONE}")
-    finally:
-        await guardrail._close_http_session()
-
-    assert dropped == ["/anonymize"]
-    assert resent == []
-
-
-@pytest.mark.asyncio
 async def test_a_dropped_scan_is_sent_again_on_a_new_connection_when_every_pooled_one_has_expired(
     mock_user_api_key: UserAPIKeyAuth, mock_cache: DualCache, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -8453,7 +8342,6 @@ async def test_a_dropped_scan_is_sent_again_on_a_new_connection_when_every_poole
         presidio_analyzer_api_base="http://presidio.test/",
         presidio_anonymizer_api_base="http://presidio.test/",
         pii_entities_config={PiiEntityType.PHONE_NUMBER: PiiAction.MASK},
-        presidio_concurrent_calls=True,
     )
     guardrail._http_session = aiohttp.ClientSession(connector=_IdleExpiredPresidioConnector(dropped, expired))
 

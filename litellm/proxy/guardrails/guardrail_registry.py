@@ -948,30 +948,15 @@ def _with_resolved_secret_references(params: Mapping[str, object]) -> Mapping[st
     }
 
 
-_TOLERATED_FIELD_OUTCOMES: Final = MappingProxyType(
-    {
-        "logging_only_scope": "the guardrail keeps its configured mode",
-        "logging_only_continue_on_input_failure": "the guardrail keeps its configured mode",
-        "presidio_concurrent_calls": "the guardrail sends one Presidio call at a time",
-    }
-)
-
-
 def parse_tolerant_litellm_params(
     litellm_params_data: Mapping[str, object],
     guardrail_name: str,
     params_model: type[_ParamsT] = LitellmParams,
-    *,
-    tolerated: Iterable[str] = _TOLERATED_FIELD_OUTCOMES,
 ) -> _ParamsT:
-    """
-    Validate ``litellm_params_data``, replacing an invalid value of a ``tolerated`` field with None
-    and logging an error. Any other validation error is raised.
-    """
     try:
         return params_model(**litellm_params_data)
     except ValidationError as validation_error:
-        tolerated_fields: Final = MappingProxyType({field: _TOLERATED_FIELD_OUTCOMES[field] for field in tolerated})
+        tolerated_fields: Final = ("logging_only_scope", "logging_only_continue_on_input_failure")
         error_locs: Final = {tuple(error["loc"]) for error in validation_error.errors()}
         tolerated_locs: Final = frozenset((field,) for field in tolerated_fields)
         if any(loc not in tolerated_locs for loc in error_locs):
@@ -979,15 +964,14 @@ def parse_tolerant_litellm_params(
         sanitized: Final = MappingProxyType(
             {**litellm_params_data, **{field: None for field in tolerated_fields if (field,) in error_locs}}
         )
-        for field, outcome in tolerated_fields.items():
+        for field in tolerated_fields:
             if (field,) in error_locs:
                 verbose_proxy_logger.error(
-                    "Guardrail %s: %s=%r is not a valid value. Ignoring %s; %s.",
+                    "Guardrail %s: %s=%r is not a valid value. Ignoring %s; the guardrail keeps its configured mode.",
                     guardrail_name.replace("\r", "").replace("\n", ""),
                     field,
                     str(litellm_params_data.get(field)).replace("\r", "").replace("\n", "")[:100],
                     field,
-                    outcome,
                 )
         return params_model(**sanitized)
 
@@ -1098,11 +1082,7 @@ class InMemoryGuardrailHandler:
 
         if isinstance(litellm_params_data, dict):
             if reject_invalid_logging_only_scope:
-                litellm_params = parse_tolerant_litellm_params(
-                    with_tolerated_stream_scope(litellm_params_data),
-                    guardrail["guardrail_name"],
-                    tolerated=("presidio_concurrent_calls",),
-                )
+                litellm_params = LitellmParams(**with_tolerated_stream_scope(litellm_params_data))
             else:
                 litellm_params = parse_tolerant_litellm_params(
                     with_tolerated_stream_scope(litellm_params_data), guardrail["guardrail_name"]
