@@ -15,9 +15,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 from azure.core import MatchConditions
-from azure.core.exceptions import ResourceExistsError, ResourceModifiedError
+from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
 from dataclasses import replace
-from itertools import chain
+from itertools import accumulate, chain
 
 import pytest
 
@@ -861,8 +861,9 @@ def _file_a_url_names(url: str) -> str:
 
 class _DataLakeOverRest:
     """The REST surface the Entra ID paths use: keeps what is appended and serves it back by file path. A file named
-    in `busy_once` gets one 503 when it is created, and one named in `append_fails_once` when it is appended to. A
-    create with `If-None-Match: *` or `If-Match` is refused the way the service refuses it"""
+    in `busy_once` gets one 503 when it is created or renamed onto, and one named in `append_fails_once` when it is
+    appended to. A rename with `If-None-Match: *` or `If-Match` is refused the way the service refuses it, and it needs
+    the folder of its target"""
 
     def __init__(self) -> None:
         self.files: Final[dict[str, bytes]] = {}
@@ -874,13 +875,28 @@ class _DataLakeOverRest:
         self.create_reply_lost_once: Final[list[str]] = []
         self.slow: Final[dict[str, Callable[[], Coroutine[object, object, None]]]] = {}
         self.pending: Final[dict[str, bytes]] = {}
+        self.folders: Final[set[str]] = set()
+        self.temporary_files_created: Final[list[str]] = []
         self.before_append_once: Final[list[Callable[[], Coroutine[object, object, None]]]] = []
+        self.before_flush_once: Final[list[Callable[[], Coroutine[object, object, None]]]] = []
         self.hangs: Final = asyncio.Event()
         self.answers = True
 
     async def put(self, url: str, headers: dict[str, str]) -> httpx.Response:
         file_path: Final = _file_a_url_names(url)
         request: Final = httpx.Request("PUT", url)
+        if url.endswith("?resource=directory"):
+            if file_path in self.folders:
+                return httpx.Response(409, request=request)
+            self.folders.add(file_path)
+            return httpx.Response(201, request=request)
+        source: Final = headers.get("x-ms-rename-source", "").removeprefix("/test-container/")
+        if not source and file_path.startswith("_litellm_retry/"):
+            self.temporary_files_created.append(file_path)
+            self.files[file_path] = b""
+            return httpx.Response(201, headers={"ETag": '"of-a-temporary-file"'}, request=request)
+        if source and "/" in file_path and file_path.rpartition("/")[0] not in self.folders:
+            return httpx.Response(404, request=request)
         self.created.append(file_path)
         if file_path.rsplit("/", 1)[-1] in self.slow:
             await self.slow[file_path.rsplit("/", 1)[-1]]()
@@ -891,18 +907,26 @@ class _DataLakeOverRest:
             return httpx.Response(409, request=request)
         if "If-Match" in headers and headers["If-Match"] != self.etags.get(file_path):
             return httpx.Response(412, request=request)
+        self.folders.update(accumulate(file_path.split("/")[:-1], "{}/{}".format))
         self.etags[file_path] = f'"created-{len(self.created)}"'
-        self.files[file_path] = b""
+        self.files[file_path] = self.files.pop(source) if source else b""
+        _ = self.pending.pop(file_path, None)
         if file_path.rsplit("/", 1)[-1] in self.create_reply_lost_once:
             self.create_reply_lost_once.remove(file_path.rsplit("/", 1)[-1])
             raise httpx.ReadTimeout("the reply to the create was lost", request=request)
         return httpx.Response(201, headers={"ETag": self.etags[file_path]}, request=request)
 
+    async def delete(self, url: str, headers: dict[str, str]) -> httpx.Response:
+        _ = self.files.pop(_file_a_url_names(url), None)
+        return httpx.Response(200, request=httpx.Request("DELETE", url))
+
     async def patch(self, url: str, headers: dict[str, str], data: str | None = None) -> httpx.Response:
         file_path: Final = _file_a_url_names(url)
         if data is None:
-            if "If-Match" in headers and headers["If-Match"] != self.etags.get(file_path):
-                return httpx.Response(412, request=httpx.Request("PATCH", url))
+            if self.before_flush_once:
+                await self.before_flush_once.pop()()
+            if len(self.pending.get(file_path, b"")) != int(httpx.URL(url).params["position"]):
+                return httpx.Response(400, request=httpx.Request("PATCH", url))
             self.files[file_path] = self.pending.pop(file_path)
             self.etags[file_path] = f'"flushed-{len(self.created)}-{len(self.files[file_path])}"'
             return httpx.Response(200, headers={"ETag": self.etags[file_path]}, request=httpx.Request("PATCH", url))
@@ -930,8 +954,9 @@ class _DataLakeOverRest:
 
 class _DataLakeOverSdk:
     """The SDK surface the account key paths use: one file system that keeps what is appended. A file named in
-    `busy_once` fails once when it is created, and one named in `append_fails_once` when it is appended to. A create
-    with a match condition is refused with the error the SDK raises"""
+    `busy_once` fails once when it is created or renamed onto, and one named in `append_fails_once` when it is
+    appended to. A rename with a match condition is refused with the error the SDK raises, and it needs the folder of
+    its target"""
 
     def __init__(self) -> None:
         self.files: Final[dict[str, bytes]] = {}
@@ -942,6 +967,8 @@ class _DataLakeOverSdk:
         self.create_reply_lost_once: Final[list[str]] = []
         self.slow: Final[dict[str, Callable[[], Coroutine[object, object, None]]]] = {}
         self.pending: Final[dict[str, bytes]] = {}
+        self.folders: Final[set[str]] = set()
+        self.temporary_files_created: Final[list[str]] = []
         self.before_append_once: Final[list[Callable[[], Coroutine[object, object, None]]]] = []
         self.hangs: Final = asyncio.Event()
         self.answers = True
@@ -951,6 +978,9 @@ class _DataLakeOverSdk:
 
     def get_file_client(self, file_path: str) -> "_SdkFile":
         return _SdkFile(self, file_path)
+
+    def get_directory_client(self, folder: str) -> "_SdkFile":
+        return _SdkFile(self, folder)
 
     async def close(self) -> None:
         return None
@@ -962,9 +992,34 @@ class _SdkFile:
         self.files: Final = store.files
         self.file_path: Final = file_path
 
-    async def create_file(
-        self, *, etag: str | None = None, match_condition: MatchConditions | None = None
+    async def create_directory(self, *, match_condition: MatchConditions) -> None:
+        assert match_condition is MatchConditions.IfMissing
+        if self.file_path in self.store.folders:
+            raise ResourceExistsError(self.file_path)
+        self.store.folders.add(self.file_path)
+
+    async def delete_file(self) -> None:
+        _ = self.files.pop(self.file_path, None)
+
+    async def rename_file(
+        self, new_name: str, *, etag: str | None = None, match_condition: MatchConditions
     ) -> dict[str, str]:
+        target: Final = new_name.removeprefix("test-container/")
+        if "/" in target and target.rpartition("/")[0] not in self.store.folders:
+            raise ResourceNotFoundError(target)
+        return await _SdkFile(self.store, target).create_file(etag=etag, match_condition=match_condition, source=self)
+
+    async def create_file(
+        self,
+        *,
+        etag: str | None = None,
+        match_condition: MatchConditions | None = None,
+        source: "_SdkFile | None" = None,
+    ) -> dict[str, str]:
+        if source is None and self.file_path.startswith("_litellm_retry/"):
+            self.store.temporary_files_created.append(self.file_path)
+            self.files[self.file_path] = b""
+            return {"etag": '"of-a-temporary-file"'}
         self.store.created.append(self.file_path)
         if self.file_path.rsplit("/", 1)[-1] in self.store.slow:
             await self.store.slow[self.file_path.rsplit("/", 1)[-1]]()
@@ -975,7 +1030,9 @@ class _SdkFile:
             raise ResourceExistsError(self.file_path)
         if match_condition is MatchConditions.IfNotModified and etag != self.store.etags.get(self.file_path):
             raise ResourceModifiedError(self.file_path)
-        self.files[self.file_path] = b""
+        self.store.folders.update(accumulate(self.file_path.split("/")[:-1], "{}/{}".format))
+        self.files[self.file_path] = b"" if source is None else self.files.pop(source.file_path)
+        _ = self.store.pending.pop(self.file_path, None)
         self.store.etags[self.file_path] = f'"created-{len(self.store.created)}"'
         if self.file_path.rsplit("/", 1)[-1] in self.store.create_reply_lost_once:
             self.store.create_reply_lost_once.remove(self.file_path.rsplit("/", 1)[-1])
@@ -990,11 +1047,7 @@ class _SdkFile:
             await asyncio.create_task(self.store.before_append_once.pop()())
         self.store.pending[self.file_path] = data
 
-    async def flush_data(
-        self, *, position: int, offset: int, etag: str | None = None, match_condition: MatchConditions | None = None
-    ) -> dict[str, str]:
-        if match_condition is MatchConditions.IfNotModified and etag != self.store.etags.get(self.file_path):
-            raise ResourceModifiedError(self.file_path)
+    async def flush_data(self, *, position: int, offset: int) -> dict[str, str]:
         self.files[self.file_path] = self.store.pending.pop(self.file_path)
         self.store.etags[self.file_path] = f'"flushed-{len(self.store.created)}-{len(self.files[self.file_path])}"'
         return {"etag": self.store.etags[self.file_path]}
@@ -1038,6 +1091,11 @@ async def _flush(logger: AzureBlobStorageLogger) -> None:
     """What one flush interval brings: the retries that are due, then the flush of the new logs"""
     await logger.retry_held_logs()
     await logger.flush_queue()
+
+
+def _logs_in(store: "_DataLakeOverRest | _DataLakeOverSdk") -> dict[str, bytes]:
+    """The files of the log folders, without the temporary file a retry that is still running has written"""
+    return {path: content for path, content in store.files.items() if not path.startswith("_litellm_retry/")}
 
 
 def _waiting(logger: AzureBlobStorageLogger) -> list[AzureStorageLogQueueItem]:
@@ -1647,30 +1705,6 @@ async def test_worker_goes_on_trying_only_the_newest_log_it_has_of_a_file(data_l
 
 
 @pytest.mark.asyncio
-async def test_held_log_whose_file_a_flush_is_writing_stays_held_when_the_clock_is_set_back(data_lake):
-    clock_readings: Final = iter([1_000.0])
-    logger: Final = AzureBlobStorageLogger(clock=lambda: next(clock_readings, 900.0))
-    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
-    older, newer = _two_logs_of_one_file()
-    flush_goes_on: Final = asyncio.Event()
-    logger._hold(older, tried=False)
-    data_lake.slow["call-1.json"] = flush_goes_on.wait
-    logger.log_queue.append(newer)
-    flush: Final = asyncio.create_task(logger.flush_queue())
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
-
-    await logger.retry_held_logs()
-    held_while_the_flush_was_writing: Final = [item.payload["status"] for item in logger._held]
-    flush_goes_on.set()
-    await flush
-
-    assert held_while_the_flush_was_writing == ["failure"]
-    assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
-    assert _waiting(logger) == []
-
-
-@pytest.mark.asyncio
 async def test_failed_log_stays_held_when_the_clock_is_set_back_during_its_retry(data_lake):
     now: Final = [1_000.0]
 
@@ -1698,8 +1732,8 @@ async def test_failed_log_stays_held_when_the_clock_is_set_back_during_its_retry
 async def test_new_log_is_uploaded_by_its_flush_while_a_retry_of_an_older_log_of_its_file_is_in_flight(
     data_lake, another_worker_stores_a_newer_log: bool
 ):
-    """A retry and a flush run side by side. The flush stops the retry and uploads its log at once, as it did
-    before there were retries. A log sent later instead would write over a log another worker stored in between"""
+    """A retry and a flush run side by side. The flush uploads its log at once, as it did before there were
+    retries, and storage refuses the rename the retry ends with, since the file is no longer what the first try left"""
     logger: Final = _logger_holding_a_token()
     other_worker: Final = _logger_holding_a_token()
     oldest, middle, newest = (
@@ -1722,7 +1756,7 @@ async def test_new_log_is_uploaded_by_its_flush_while_a_retry_of_an_older_log_of
     logger.log_queue.append(middle)
 
     await asyncio.wait_for(logger.flush_queue(), timeout=5)
-    stored_by_the_flush: Final = [json.loads(content)["status"] for content in data_lake.files.values()]
+    stored_by_the_flush: Final = [json.loads(content)["status"] for content in _logs_in(data_lake).values()]
     if another_worker_stores_a_newer_log:
         other_worker.log_queue.append(newest)
         await other_worker.flush_queue()
@@ -1734,6 +1768,144 @@ async def test_new_log_is_uploaded_by_its_flush_while_a_retry_of_an_older_log_of
     assert [json.loads(content)["status"] for content in data_lake.files.values()] == [
         "newest" if another_worker_stores_a_newer_log else "success"
     ]
+    assert _waiting(logger) == []
+
+
+def _log_of_the_call(call_id: str, status: str) -> AzureStorageLogQueueItem:
+    return _queued_log(*_success_event({**_logged_request(object_key=None, payload_id=call_id), "status": status}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_lake", ["entra"], indirect=True)
+@pytest.mark.parametrize("newer_status", ["success", "answered by the fallback"])
+async def test_retry_whose_append_lands_during_another_workers_upload_of_the_file_leaves_that_flush_whole(
+    data_lake, newer_status: str
+):
+    """Two workers share file names. One retries its older logs while the flush of the other uploads newer logs of
+    the same files, and the retry's append arrives between that flush's append and its flush request. No request of
+    a retry reaches a file another upload is writing, so the flush stores every one of its logs"""
+    retrying, healthy = _logger_holding_a_token(), _logger_holding_a_token()
+    data_lake.append_fails_once.append("call-1.json")
+    retrying.log_queue.extend([_log_of_the_call("call-1", "failure"), _log_of_the_call("call-2", "failure")])
+    await retrying.flush_queue()
+    healthy.log_queue.extend(
+        [
+            _log_of_the_call("call-1", newer_status),
+            _log_of_the_call("call-2", newer_status),
+            *(_queued_log(*event) for event in _chat_events("chatcmpl-1", "chatcmpl-2", "chatcmpl-3")),
+        ]
+    )
+    flush_request_reached, retry_pass_over = asyncio.Event(), asyncio.Event()
+    flushes: Final[list[asyncio.Task[None]]] = []
+
+    async def the_healthy_flush_runs_up_to_its_first_flush_request() -> None:
+        flushes.append(asyncio.create_task(healthy.flush_queue()))
+        _ = await flush_request_reached.wait()
+
+    async def the_flush_request_arrives_after_the_retry() -> None:
+        flush_request_reached.set()
+        _ = await retry_pass_over.wait()
+
+    data_lake.before_append_once.append(the_healthy_flush_runs_up_to_its_first_flush_request)
+    data_lake.before_flush_once.append(the_flush_request_arrives_after_the_retry)
+
+    await asyncio.wait_for(retrying.retry_held_logs(), timeout=5)
+    retry_pass_over.set()
+    await asyncio.wait_for(flushes[0], timeout=5)
+    await retrying.retry_held_logs()
+
+    stored: Final = {path: json.loads(content).get("status") for path, content in data_lake.files.items()}
+    assert sorted(stored) == ["call-1.json", "call-2.json", "chatcmpl-1.json", "chatcmpl-2.json", "chatcmpl-3.json"]
+    assert (stored["call-1.json"], stored["call-2.json"]) == (newer_status, newer_status)
+    assert _waiting(healthy) == _waiting(retrying) == []
+
+
+@pytest.mark.asyncio
+async def test_each_held_log_keeps_one_temporary_file_of_its_own_for_all_its_retries(data_lake):
+    """A request of an earlier retry can still arrive after the next retry has started. It only reaches the
+    temporary file of its own log, which holds the same bytes, never the one another log is renamed from"""
+    now: Final = [1_000.0]
+    logger: Final = AzureBlobStorageLogger(clock=lambda: now[0])
+    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
+    data_lake.busy_once.extend(["chatcmpl-1.json", "chatcmpl-1.json", "chatcmpl-2.json"])
+    logger.log_queue.extend(_queued_log(*event) for event in _chat_events("chatcmpl-1", "chatcmpl-2"))
+    await logger.flush_queue()
+
+    for _ in range(3):
+        now[0] += 400
+        await logger.retry_held_logs()
+
+    written: Final = data_lake.temporary_files_created
+    assert len(written) > len(set(written)) == 2
+    assert _file_names(sorted(data_lake.files)) == ["chatcmpl-1.json", "chatcmpl-2.json"]
+    assert _waiting(logger) == []
+
+
+@pytest.mark.asyncio
+async def test_retried_log_whose_rename_reply_was_lost_is_stored_whole_and_dropped_by_its_next_retry(data_lake):
+    now: Final = [1_000.0]
+    logger: Final = AzureBlobStorageLogger(clock=lambda: now[0])
+    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
+    data_lake.busy_once.append("chatcmpl-1.json")
+    logger.log_queue.extend(_queued_log(*event) for event in _chat_events("chatcmpl-1"))
+    await logger.flush_queue()
+    data_lake.create_reply_lost_once.append("chatcmpl-1.json")
+
+    await logger.retry_held_logs()
+    held_after_the_lost_reply: Final = [item.payload["id"] for item in logger._held]
+    now[0] += 400
+    await logger.retry_held_logs()
+
+    assert held_after_the_lost_reply == ["chatcmpl-1"]
+    assert [json.loads(content)["id"] for content in data_lake.files.values()] == ["chatcmpl-1"]
+    assert _file_names(data_lake.created) == ["chatcmpl-1.json"] * 3
+    assert _waiting(logger) == []
+
+
+@pytest.mark.asyncio
+async def test_worker_stopped_during_a_retry_leaves_no_file_in_the_log_folders(data_lake):
+    logger, other_worker = _logger_holding_a_token(), _logger_holding_a_token()
+    older, newer = _two_logs_of_one_file()
+    rename_reached, never_answered = asyncio.Event(), asyncio.Event()
+
+    async def the_rename_is_never_answered() -> None:
+        rename_reached.set()
+        _ = await never_answered.wait()
+
+    data_lake.busy_once.append("call-1.json")
+    logger.log_queue.append(older)
+    await logger.flush_queue()
+    data_lake.slow["call-1.json"] = the_rename_is_never_answered
+    retry: Final = asyncio.create_task(logger.retry_held_logs())
+    await asyncio.wait_for(rename_reached.wait(), timeout=5)
+    _ = retry.cancel()
+    _ = await asyncio.gather(retry, return_exceptions=True)
+    left_by_the_stopped_worker: Final = dict(data_lake.files)
+    del data_lake.slow["call-1.json"]
+    other_worker.log_queue.append(newer)
+    await other_worker.flush_queue()
+
+    assert [path.startswith("_litellm_retry/") for path in left_by_the_stopped_worker] == [True]
+    assert [json.loads(content)["status"] for content in _logs_in(data_lake).values()] == ["success"]
+
+
+@pytest.mark.asyncio
+async def test_log_that_storage_never_lets_a_retry_rename_is_given_up_on_and_leaves_no_file(data_lake):
+    """An account without hierarchical namespace, or without rights on the temporary folder, refuses every retry.
+    The log ends like a lost log did before there were retries"""
+    now: Final = [1_000.0]
+    logger: Final = AzureBlobStorageLogger(clock=lambda: now[0])
+    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
+    data_lake.busy_once.extend(["chatcmpl-1.json"] * 100)
+    logger.log_queue.extend(_queued_log(*event) for event in _chat_events("chatcmpl-1"))
+    await logger.flush_queue()
+
+    for _ in range(14):
+        now[0] += 300
+        await logger.retry_held_logs()
+
+    assert data_lake.files == {}
+    assert len(data_lake.temporary_files_created) > 1
     assert _waiting(logger) == []
 
 
@@ -1890,9 +2062,10 @@ async def test_newer_log_held_untried_replaces_an_empty_file_but_never_the_log_a
         del data_lake.slow["call-1.json"]
         _ = await retry_goes_on.wait()
 
-    data_lake.append_fails_once.extend(["call-1.json"] * (1 if retry_stores_the_older_log else 2))
+    data_lake.append_fails_once.append("call-1.json")
     logger.log_queue.append(older)
     await logger.flush_queue()
+    data_lake.busy_once.extend(["call-1.json"] * (0 if retry_stores_the_older_log else 1))
     data_lake.slow["call-1.json"] = only_the_retry_is_slow
     retry: Final = asyncio.create_task(logger.retry_held_logs())
     while "call-1.json" in data_lake.slow:
@@ -1930,17 +2103,17 @@ async def test_newer_log_held_untried_replaces_the_empty_file_the_older_log_of_i
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("data_lake", ["entra"], indirect=True)
-async def test_newer_log_held_while_the_older_logs_retry_fails_replaces_the_empty_file_that_retry_left(data_lake):
+async def test_newer_log_held_while_the_older_logs_retry_fails_replaces_the_empty_file_the_first_try_left(data_lake):
     logger: Final = AzureBlobStorageLogger(clock=lambda: 1_000.0)
     logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
     older, newer = _two_logs_of_one_file()
-    data_lake.append_fails_once.extend(["call-1.json"] * 2)
+    data_lake.append_fails_once.append("call-1.json")
     logger.log_queue.append(older)
     await logger.flush_queue()
 
     async def a_failing_flush_holds_the_newer_log_untried() -> None:
         del data_lake.slow["call-1.json"]
-        data_lake.busy_once.extend(["chatcmpl-1.json", "chatcmpl-2.json", "chatcmpl-3.json"])
+        data_lake.busy_once.extend(["call-1.json", "chatcmpl-1.json", "chatcmpl-2.json", "chatcmpl-3.json"])
         logger.log_queue.extend(
             [*(_queued_log(*event) for event in _chat_events("chatcmpl-1", "chatcmpl-2", "chatcmpl-3")), newer]
         )
@@ -2151,7 +2324,7 @@ async def test_retry_that_storage_does_not_answer_does_not_hold_back_the_flush_o
     await asyncio.wait_for(logger.flush_queue(), timeout=5)
     retry.cancel()
 
-    assert _file_names(sorted(data_lake.files)) == ["chatcmpl-1.json"]
+    assert _file_names(sorted(_logs_in(data_lake))) == ["chatcmpl-1.json"]
     assert [item.payload["id"] for item in _waiting(logger)] == ["hangs"]
 
 
@@ -2951,6 +3124,9 @@ class _AgingClient:
     def get_file_client(self, file_path: str) -> "_AgingFile":
         return _AgingFile(self, file_path)
 
+    def get_directory_client(self, folder: str) -> "_AgingFile":
+        return _AgingFile(self, folder)
+
     async def close(self) -> None:
         self.closed = True
         self.lake.close_started.set()
@@ -2969,6 +3145,14 @@ class _AgingFile:
 
     async def create_file(self, **_: object) -> None:
         self._open_transport()
+
+    async def create_directory(self, **_: object) -> None:
+        self._open_transport()
+
+    async def rename_file(self, new_name: str, **_: object) -> None:
+        self._open_transport()
+        files: Final = self.client.lake.files
+        files[new_name.removeprefix("test-container/")] = files.pop(self.file_path)
 
     async def append_data(self, *, data: bytes, offset: int, length: int) -> None:
         self._open_transport()

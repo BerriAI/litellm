@@ -4,7 +4,7 @@ import os
 import time
 from collections import Counter
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -112,7 +112,11 @@ class _DataLakeFileDownload(Protocol):
 
 
 class _DataLakeFileClient(Protocol):
-    async def create_file(self, *, etag: str | None = None, match_condition: object = None) -> object: ...
+    async def create_file(self) -> object: ...
+
+    async def rename_file(
+        self, new_name: str, /, *, etag: str | None = None, match_condition: object = None
+    ) -> object: ...
 
     async def download_file(self) -> _DataLakeFileDownload: ...
 
@@ -120,15 +124,13 @@ class _DataLakeFileClient(Protocol):
 
     async def append_data(self, *, data: bytes, offset: int, length: int) -> object: ...
 
-    async def flush_data(
-        self, *, position: int, offset: int, etag: str | None = None, match_condition: object = None
-    ) -> object: ...
+    async def flush_data(self, *, position: int, offset: int) -> object: ...
 
 
 class _DataLakeDirectoryClient(Protocol):
     async def exists(self) -> bool: ...
 
-    async def create_directory(self) -> object: ...
+    async def create_directory(self, *, match_condition: object = None) -> object: ...
 
     def get_file_client(self, file: str, /) -> _DataLakeFileClient: ...
 
@@ -178,6 +180,9 @@ _ANY_FILE: Final = "*"
 _file_a_retry_may_replace: Final[ContextVar[str | None]] = ContextVar(
     "azure_storage_file_a_retry_may_replace", default=None
 )
+_temporary_file_of_the_retry: Final[ContextVar[str | None]] = ContextVar(
+    "azure_storage_temporary_file_of_the_retry", default=None
+)
 
 
 @dataclass(slots=True)
@@ -196,21 +201,26 @@ _report_of_the_upload: Final[ContextVar[_UploadReport | None]] = ContextVar(
 
 @contextmanager
 def _writing_to(
-    date_folder: str | None, may_replace: str | None = None, report: _UploadReport | None = None
+    date_folder: str | None,
+    may_replace: str | None = None,
+    report: _UploadReport | None = None,
+    temporary_file: str | None = None,
 ) -> Generator[None, None, None]:
-    """A retried log keeps the date folder of its first try. It creates its file only if storage still holds what
-    that try left (no file, or the empty file that try created, with the ETag `may_replace`) and flushes only if the file is still
-    the one it created. None of this is an argument or a result of the upload methods, so a subclass that overrides
-    one with its earlier signature still works"""
+    """A retried log keeps the date folder of its first try. It is written to `temporary_file`, where no other
+    upload writes, and one rename stores it, only if storage still holds what the first try left (no file, or the
+    empty file that try created, with the ETag `may_replace`). None of this is an argument or a result of the upload
+    methods, so a subclass that overrides one with its earlier signature still works"""
     folder: Final = _date_folder_of_the_log_being_uploaded.set(date_folder)
     condition: Final = _file_a_retry_may_replace.set(may_replace)
     reported: Final = _report_of_the_upload.set(report)
+    temporary: Final = _temporary_file_of_the_retry.set(temporary_file)
     try:
         yield
     finally:
         _date_folder_of_the_log_being_uploaded.reset(folder)
         _file_a_retry_may_replace.reset(condition)
         _report_of_the_upload.reset(reported)
+        _temporary_file_of_the_retry.reset(temporary)
 
 
 def _report_the_file_created(etag: object) -> str | None:
@@ -318,8 +328,8 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             self._dropped_over_the_limit: int = 0
             self._retries: asyncio.Task[None] | None = None
             self._retry_lock: Final = asyncio.Lock()
-            self._files_being_written: Final[set[str]] = set()  # mutable-ok: paths with an upload in flight
-            self._retry_in_flight: tuple[str, asyncio.Future[AzureStorageLogQueueItem | None]] | None = None
+            self._uploads_in_flight: int = 0
+            self._temporary_files: Final = f"_litellm_retry/{uuid.uuid4().hex}"
             super().__init__(**kwargs, flush_lock=self.flush_lock)
         except Exception as e:
             verbose_logger.exception(
@@ -513,13 +523,6 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             verbose_logger.exception("AzureBlobStorageLogger Error sending batch API - %s", e)
 
     async def _uploaded_or_held(self, item: AzureStorageLogQueueItem) -> AzureStorageLogQueueItem | None:
-        """A retry of an older log of the file that is in flight is stopped first, so this log is sent now, as it
-        was before there were retries"""
-        in_flight: Final = self._retry_in_flight
-        older_retry: Final = in_flight if in_flight and in_flight[0] == self._file_path_of(item) else None
-        if older_retry is not None:
-            _ = older_retry[1].cancel()
-            _ = await asyncio.wait((older_retry[1],))
         kept: Final = await self._upload_or_keep(item)
         if kept is not None:
             self._hold(kept, tried=True)
@@ -597,34 +600,18 @@ class AzureBlobStorageLogger(CustomBatchLogger):
                 if _storage_is_failing(results):
                     break
                 if any(held is item for held in self._held):
-                    results.append(await self._retried(item, now))
+                    results.append(await self._retry(item, now))
             given_up: Final = sum(result is not None and result.retry_at < now for result in results)
             if given_up:
                 verbose_logger.warning(
                     "AzureBlobStorageLogger - gave up on %s logs after an hour of failed uploads", given_up
                 )
 
-    async def _retried(self, item: AzureStorageLogQueueItem, now: float) -> AzureStorageLogQueueItem | None:
-        """The retry runs as its own task so that a flush with a newer log of the file can stop it"""
-        retry: Final = asyncio.ensure_future(self._retry(item, now))
-        self._retry_in_flight = (self._file_path_of(item), retry)
-        try:
-            _ = await asyncio.wait((retry,))
-        finally:
-            _ = retry.cancel()
-            self._retry_in_flight = None
-        return None if retry.cancelled() else retry.result()
-
     async def _retry(self, item: AzureStorageLogQueueItem, now: float) -> AzureStorageLogQueueItem | None:
-        """Ends in one step with the held logs brought up to date, so a flush never sees a finished retry whose
-        log still holds what it knew before the retry"""
-        try:
-            kept: Final = await self._upload_or_keep(item, now)
-            still_held: Final = () if kept is None or kept.retry_at < now else (kept,)
-            self._held[:] = chain.from_iterable(still_held if held is item else (held,) for held in self._held)
-            return kept
-        finally:
-            self._retry_in_flight = None
+        kept: Final = await self._upload_or_keep(item, now)
+        still_held: Final = () if kept is None or kept.retry_at < now else (kept,)
+        self._held[:] = chain.from_iterable(still_held if held is item else (held,) for held in self._held)
+        return kept
 
     def _file_path_of(self, item: AzureStorageLogQueueItem) -> str:
         with _writing_to(item.date_folder):
@@ -636,17 +623,12 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         """None once the log is uploaded, or once storage refuses a retry because its file is no longer what the
         failed try left, since a file another upload wrote is never written over. A log whose upload failed
         comes back holding the date folder it was sent to, so a retry on a later day writes the same file again,
-        and the time of its next retry, which is in the past once the log has failed for an hour. A flush and a
-        retry run side by side, and a log whose file the other one is writing right now comes back untried"""
-        attempt: Final = replace(log, date_folder=log.date_folder or _date_folder())
-        file_path: Final = self._file_path_of(attempt)
-        if file_path in self._files_being_written:
-            return replace(log, retry_at=max(self._clock(), retried_at))
-        self._files_being_written.add(file_path)
+        and the time of its next retry, which is in the past once the log has failed for an hour"""
+        self._uploads_in_flight += 1
         try:
-            return await self._uploaded_or_kept(attempt, retried_at)
+            return await self._uploaded_or_kept(replace(log, date_folder=log.date_folder or _date_folder()), retried_at)
         finally:
-            self._files_being_written.discard(file_path)
+            self._uploads_in_flight -= 1
 
     def _uploads_with_the_stock_methods(self) -> bool:
         stock: Final = AzureBlobStorageLogger
@@ -679,7 +661,8 @@ class AzureBlobStorageLogger(CustomBatchLogger):
     async def _uploaded_or_kept(
         self, attempt: AzureStorageLogQueueItem, retried_at: float
     ) -> AzureStorageLogQueueItem | None:
-        may_replace: Final = None if attempt.first_failed_at is None else attempt.created_etag or _ANY_FILE
+        retry: Final = attempt.first_failed_at is not None
+        may_replace: Final = attempt.created_etag or _ANY_FILE if retry else None
         report: Final = _UploadReport()
         refusal: Final = await self._refusal_of_the_upload(attempt, may_replace, report)
         if refusal is None:
@@ -687,7 +670,8 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             return None
         if may_replace is not None and refusal:
             return None
-        self._leave_the_file_to_newer_logs(attempt, report.created_etag or attempt.created_etag)
+        created_etag: Final = attempt.created_etag if retry else report.created_etag
+        self._leave_the_file_to_newer_logs(attempt, created_etag)
         now: Final = max(self._clock(), retried_at)  # a clock set back mid-retry must not read as an hour gone
         first_failed_at: Final = now if attempt.first_failed_at is None else attempt.first_failed_at
         return replace(
@@ -697,12 +681,12 @@ class AzureBlobStorageLogger(CustomBatchLogger):
                 now + min(max(now - first_failed_at, 0.0), _MAX_RETRY_WAIT_SECONDS),
                 first_failed_at + _MAX_RETRY_AGE_SECONDS,
             ),
-            created_etag=report.created_etag or attempt.created_etag,
+            created_etag=created_etag,
         )
 
     def _leave_the_file_to_newer_logs(self, log: AzureStorageLogQueueItem, etag: str | None) -> None:
         """A flush may hold a newer log of the file untried while this upload runs. That log is sent later than
-        its flush, so it may only replace the empty file this failed upload left, never a stored log"""
+        its flush, so it may only replace the empty file a failed first try left, never a stored log"""
         file_path: Final = self._file_path_of(log)
         self._held[:] = (
             replace(held, created_etag=etag)
@@ -718,7 +702,8 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         is not kept, since its traceback holds the frames of the upload, and with them the log, until the garbage
         collector runs"""
         try:
-            with _writing_to(attempt.date_folder, may_replace, report):
+            temporary_file: Final = f"{self._temporary_files}-{attempt.queued}" if may_replace else None
+            with _writing_to(attempt.date_folder, may_replace, report, temporary_file):
                 await self.async_upload_payload_to_azure_blob_storage(
                     payload=attempt.payload, file_name=attempt.file_name, cold_storage_path=attempt.cold_storage_path
                 )
@@ -756,9 +741,23 @@ class AzureBlobStorageLogger(CustomBatchLogger):
                 )
 
                 # Execute the 3-step upload process
-                await self._create_file(async_client, base_url)
-                await self._append_data(async_client, base_url, json_payload)
-                await self._flush_data(async_client, base_url, len(payload_bytes))
+                temporary_file: Final = _temporary_file_of_the_retry.get()
+                written_url: Final = (
+                    f"{self.azure_storage_dfs_endpoint}/{self.azure_storage_file_system}/{temporary_file}"
+                    if temporary_file
+                    else base_url
+                )
+                await self._create_file(async_client, written_url)
+                try:
+                    await self._append_data(async_client, written_url, json_payload)
+                    await self._flush_data(async_client, written_url, len(payload_bytes))
+                    if temporary_file:
+                        await self._rename(async_client, temporary_file, base_url, "/" in filename)
+                except Exception:
+                    if temporary_file:
+                        with suppress(Exception):
+                            _ = await async_client.delete(written_url, headers=self._request_headers())
+                    raise
 
                 verbose_logger.debug("Successfully uploaded log to Azure Blob Storage: %s", filename)
 
@@ -770,15 +769,9 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         """Helper method to create the file resource"""
         try:
             verbose_logger.debug("Creating file resource at: %s", base_url)
-            may_replace: Final = _file_a_retry_may_replace.get()
-            headers: Final = {
-                "x-ms-version": AZURE_STORAGE_MSFT_VERSION,
-                "Content-Length": "0",
-                "Authorization": f"Bearer {self.azure_auth_token}",
-                **({"If-None-Match": "*"} if may_replace == _ANY_FILE else {}),
-                **({"If-Match": may_replace} if may_replace not in (None, _ANY_FILE) else {}),
-            }
-            response: Final[httpx.Response] = await client.put(f"{base_url}?resource=file", headers=headers)
+            response: Final[httpx.Response] = await client.put(
+                f"{base_url}?resource=file", headers=self._request_headers()
+            )
             _ = response.raise_for_status()
             _ = _report_the_file_created(dict(response.headers).get("etag"))
             verbose_logger.debug("Successfully created file resource")
@@ -810,22 +803,42 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         """Helper method to flush the data"""
         try:
             verbose_logger.debug("Flushing data at position %s", position)
-            report: Final = _report_of_the_upload.get()
-            created_etag: Final = report.created_etag if report else None
-            headers: Final = {
-                "x-ms-version": AZURE_STORAGE_MSFT_VERSION,
-                "Content-Length": "0",
-                "Authorization": f"Bearer {self.azure_auth_token}",
-                **({"If-Match": created_etag} if created_etag and _file_a_retry_may_replace.get() else {}),
-            }
             response: Final[httpx.Response] = await client.patch(
-                f"{base_url}?action=flush&position={position}", headers=headers
+                f"{base_url}?action=flush&position={position}", headers=self._request_headers()
             )
             _ = response.raise_for_status()
             verbose_logger.debug("Successfully flushed data")
         except Exception as e:
             verbose_logger.exception("Error flushing data: %s", e)
             raise
+
+    def _request_headers(self) -> Mapping[str, str]:
+        return {
+            "x-ms-version": AZURE_STORAGE_MSFT_VERSION,
+            "Content-Length": "0",
+            "Authorization": f"Bearer {self.azure_auth_token}",
+        }
+
+    async def _rename(self, client: AsyncHTTPHandler, temporary_file: str, file_url: str, in_a_folder: bool) -> None:
+        """Stores a retried log in one step. A rename does not create the folder of its target, and storage
+        refuses the rename with 409 or 412 when another upload wrote the file since the first try"""
+        may_replace: Final = _file_a_retry_may_replace.get()
+        if in_a_folder:
+            with suppress(httpx.HTTPStatusError):
+                folder: Final[httpx.Response] = await client.put(
+                    f"{file_url.rpartition('/')[0]}?resource=directory",
+                    headers={**self._request_headers(), "If-None-Match": "*"},
+                )
+                _ = folder.raise_for_status()
+        renamed: Final[httpx.Response] = await client.put(
+            file_url,
+            headers={
+                **self._request_headers(),
+                "x-ms-rename-source": f"/{self.azure_storage_file_system}/{temporary_file}",
+                **({"If-None-Match": "*"} if may_replace == _ANY_FILE else {"If-Match": may_replace or ""}),
+            },
+        )
+        _ = renamed.raise_for_status()
 
     ####### Helper methods to managing Authentication to Azure Storage #######
     ##########################################################################
@@ -966,7 +979,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         """The client uploads share, replaced once it is an hour old"""
         # expire old clients to recover from connection issues
         expired: Final = self._service_client_timeout and self._service_client_timeout <= self._clock()
-        if expired and self._service_client and len(self._files_being_written) < 2:
+        if expired and self._service_client and self._uploads_in_flight < 2:
             old_client: Final = self._service_client
             self._service_client = None
             await old_client.close()
@@ -1001,25 +1014,37 @@ class AzureBlobStorageLogger(CustomBatchLogger):
 
     async def _upload_bytes_with_account_key(self, file_path: str, content: bytes) -> None:
         service_client: Final = await self.get_service_client()
-        file_client: Final = service_client.get_file_system_client(
-            file_system=self.azure_storage_file_system
-        ).get_file_client(file_path)
+        file_system: Final = service_client.get_file_system_client(file_system=self.azure_storage_file_system)
+        temporary_file: Final = _temporary_file_of_the_retry.get()
+        file_client: Final = file_system.get_file_client(temporary_file or file_path)
+        _ = _report_the_file_created((as_str_mapping(await file_client.create_file()) or {}).get("etag"))
+        try:
+            await file_client.append_data(data=content, offset=0, length=len(content))
+            await file_client.flush_data(position=len(content), offset=0)
+            if temporary_file:
+                await self._rename_with_account_key(file_system, file_client, file_path)
+        except Exception:
+            if temporary_file:
+                with suppress(Exception):
+                    _ = await file_client.delete_file()
+            raise
+
+    async def _rename_with_account_key(
+        self, file_system: _DataLakeFileSystemClient, temporary_file: _DataLakeFileClient, file_path: str
+    ) -> None:
         from azure.core import MatchConditions
+        from azure.core.exceptions import ResourceExistsError
 
         may_replace: Final = _file_a_retry_may_replace.get()
-        created: Final = await (
-            file_client.create_file()
-            if may_replace is None
-            else file_client.create_file(match_condition=MatchConditions.IfMissing)
-            if may_replace == _ANY_FILE
-            else file_client.create_file(etag=may_replace, match_condition=MatchConditions.IfNotModified)
-        )
-        etag: Final = _report_the_file_created((as_str_mapping(created) or {}).get("etag"))
-        await file_client.append_data(data=content, offset=0, length=len(content))
+        folder: Final = file_path.rpartition("/")[0]
+        if folder:
+            with suppress(ResourceExistsError):
+                _ = await file_system.get_directory_client(folder).create_directory(
+                    match_condition=MatchConditions.IfMissing
+                )
+        target: Final = f"{self.azure_storage_file_system}/{file_path}"
         _ = await (
-            file_client.flush_data(position=len(content), offset=0)
-            if may_replace is None or etag is None
-            else file_client.flush_data(
-                position=len(content), offset=0, etag=etag, match_condition=MatchConditions.IfNotModified
-            )
+            temporary_file.rename_file(target, match_condition=MatchConditions.IfMissing)
+            if may_replace == _ANY_FILE
+            else temporary_file.rename_file(target, etag=may_replace, match_condition=MatchConditions.IfNotModified)
         )

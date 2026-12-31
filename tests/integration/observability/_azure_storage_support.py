@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from itertools import accumulate
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
@@ -17,6 +18,7 @@ from integration._support.wire import Reply, Request
 
 ACCOUNT: Final = "litellmaudit"
 FILE_SYSTEM: Final = "litellm-logs"
+RETRY_FOLDER: Final = f"/{FILE_SYSTEM}/_litellm_retry/"
 SINK_HOSTS: Final = (f"{ACCOUNT}.dfs.core.localhost", f"{ACCOUNT}.blob.core.localhost")
 ACCOUNT_KEY: Final = base64.b64encode(b"synthetic-account-key-for-integration-tests").decode()
 CONDITION_NOT_MET: Final = b'{"error":{"code":"ConditionNotMet","message":"The condition specified using HTTP conditional header(s) is not met."}}'
@@ -43,7 +45,7 @@ def shared_key_signature(request: Request) -> str:
     """The SharedKey signature the service computes for a request: canonical headers, the account plus the
     path exactly as sent on the wire, then the decoded query. The aio client signs a directory-scoped file
     path with `%3D` but sends a bare `=`, so a padded name fails here the way it fails on the service."""
-    headers: Final = {name.lower(): value for name, value in request.headers.items() if value}
+    headers: Final = {name.lower(): value for name, value in request.headers.items()}
     standard: Final = tuple(
         "" if name == "content-length" and headers.get(name) == "0" else headers.get(name, "")
         for name in _SIGNED_HEADERS
@@ -89,7 +91,8 @@ def _download_reply(request: Request, content: bytes, stamp: Mapping[str, str]) 
 @dataclass(slots=True)
 class RecordingDataLakeSink:
     """Speaks enough of the Azure Data Lake Gen2 REST surface for the SDK's account-key upload: filesystem
-    HEAD/PUT, blob HEAD for `exists`, PUT ?resource=directory|file, PATCH ?action=append|flush. Flushed
+    HEAD/PUT, blob HEAD for `exists`, PUT ?resource=directory|file, PATCH ?action=append|flush, a rename (PUT with
+    `x-ms-rename-source`, which needs the folder of its target) and DELETE. Flushed
     files are kept by path and can be failed, delayed or served slowly for the chaos cells, and an append can be
     held until `appends_released` is set. With a `bearer_token` it takes the Entra ID REST requests signed with that
     token instead of SharedKey. Each step named in `throttled` (`file`, `append` or `flush`) is answered 429 once,
@@ -176,26 +179,41 @@ class RecordingDataLakeSink:
             if path not in self.files:
                 return Reply(status=404, headers={"x-ms-error-code": "PathNotFound"}, body=b"", content_type=empty)
             return _download_reply(request, self.files[path], stamp)
+        if request.method == "DELETE":
+            removed: Final = (self.files.pop(path, None), self.pending.pop(path, None))
+            return Reply(status=404 if removed == (None, None) else 200, headers=stamp, body=b"", content_type=empty)
         if request.method == "PUT":
+            only_if: Final = {name.lower(): value for name, value in request.headers.items()}
+            already_there: Final = Reply(
+                status=409,
+                headers={"x-ms-error-code": "PathAlreadyExists"},
+                body=b'{"error":{"code":"PathAlreadyExists","message":"The specified path already exists."}}',
+            )
             if query.get("resource") == "directory":
+                if only_if.get("if-none-match") == "*" and path in self.directories:
+                    return already_there
                 self.directories.add(path)
                 return Reply(status=201, headers=stamp, body=b"", content_type=empty)
-            assert query.get("resource") == "file", request.target
-            only_if: Final = {name.lower(): value for name, value in request.headers.items()}
+            source: Final = unquote(only_if.get("x-ms-rename-source", "").partition("?")[0])
+            assert source or query.get("resource") == "file", request.target
+            folders: Final = (f"/{FILE_SYSTEM}", *self.directories)
+            if source and (source not in self.files or path.rpartition("/")[0] not in folders):
+                return Reply(status=404, headers={"x-ms-error-code": "RenameDestinationParentPathNotFound"}, body=b"")
             if only_if.get("if-none-match") == "*" and path in self.etags:
-                return Reply(
-                    status=409,
-                    headers={"x-ms-error-code": "PathAlreadyExists"},
-                    body=b'{"error":{"code":"PathAlreadyExists","message":"The specified path already exists."}}',
-                )
+                return already_there
             if "if-match" in only_if and only_if["if-match"] != self.etags.get(path):
                 return Reply(
                     status=412,
                     headers={"x-ms-error-code": "ConditionNotMet"},
                     body=CONDITION_NOT_MET,
                 )
+            self.directories.update(accumulate(path.split("/")[1:-1], "{}/{}".format, initial=""))
             self.pending[path] = bytearray()
             self.etags[path] = f'"0x{self.attempt_count:X}"'
+            if source:
+                del self.pending[path]
+                self.files[path] = self.files.pop(source)
+                self.flush_count[path] = self.flush_count.get(path, 0) + 1
             return Reply(status=201, headers={**stamp, "etag": self.etags[path]}, body=b"", content_type=empty)
         assert request.method == "PATCH", request.method
         if query.get("action") == "append":
@@ -208,6 +226,8 @@ class RecordingDataLakeSink:
             return Reply(status=412, headers={"x-ms-error-code": "ConditionNotMet"}, body=CONDITION_NOT_MET)
         assert int(query["position"]) == len(self.pending[path]), request.target
         self.files[path] = bytes(self.pending.pop(path))
+        if path.startswith(RETRY_FOLDER):
+            return Reply(status=200, headers=stamp, body=b"", content_type=empty)
         self.flush_count[path] = self.flush_count.get(path, 0) + 1
         self.etags[path] = f'"0x{self.attempt_count:X}"'
         return Reply(status=200, headers={**stamp, "etag": self.etags[path]}, body=b"", content_type=empty)
@@ -246,7 +266,9 @@ class RecordingDataLakeSink:
 
     def stored(self) -> Mapping[str, bytes]:
         with self.lock:
-            return MappingProxyType(dict(self.files))
+            return MappingProxyType(
+                {path: body for path, body in self.files.items() if not path.startswith(RETRY_FOLDER)}
+            )
 
     def payloads(self) -> Mapping[str, dict[str, JsonValue]]:
         return MappingProxyType({path: object_value(json.loads(body)) for path, body in self.stored().items()})
