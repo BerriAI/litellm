@@ -1,6 +1,7 @@
 import hashlib
 import os
 import queue
+import random
 import secrets
 import shutil
 import subprocess
@@ -1361,10 +1362,15 @@ def test_artifact_tag_upgrade_leaves_the_index_to_the_online_builder(scratch_dat
 
     assert ProxyExtrasDBManager.setup_database(use_migrate=True, use_v2_resolver=True) is True
     assert _indexed_table(scratch_database, index_name) is None
+    randomizer: Final = random.Random(4106601)
+    wide_tags: Final = [
+        "".join(chr(codepoint) for codepoint in randomizer.sample(range(0x20000, 0x2A6E0), 64)) for _ in range(20)
+    ]
     with psycopg.connect(scratch_database) as conn:
         saved: Final = conn.execute(
             'SELECT title, tags FROM "LiteLLM_ArtifactTable" WHERE user_id = %s', (owner,)
         ).fetchone()
+        conn.execute('UPDATE "LiteLLM_ArtifactTable" SET tags = %s WHERE user_id = %s', (wide_tags, owner))
     assert saved == ("Saved report", [])
 
     assert ProxyExtrasDBManager.build_request_log_indexes() is True
@@ -1375,7 +1381,11 @@ def test_artifact_tag_upgrade_leaves_the_index_to_the_online_builder(scratch_dat
             "WHERE i.indexrelid = to_regclass(%s)",
             (f'"{index_name}"',),
         ).fetchone()
+        filtered: Final = conn.execute(
+            'SELECT title FROM "LiteLLM_ArtifactTable" WHERE tags @> %s', ([wide_tags[0], wide_tags[-1]],)
+        ).fetchone()
     assert index == (True, "gin")
+    assert filtered == ("Saved report",)
 
 
 @requires_db
