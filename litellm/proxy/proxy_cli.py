@@ -1198,8 +1198,8 @@ def report_generated_client_postponement(outcome: PostponeOutcome) -> None:
             print_startup_warning(
                 f"\033[1;33mLiteLLM Proxy: could not make the generated Prisma client at {path} postpone annotation "
                 f"evaluation ({reason}). On Python 3.14 and later the client then takes minutes to import, so workers "
-                "can fail the worker health check. Make the prisma package writable for the proxy's user, or run on "
-                "Python 3.13 or lower.\033[0m"
+                "can fail the worker health check. Run `litellm --version` once as the owner of the prisma package "
+                "after `prisma generate`, or run on Python 3.13 or lower.\033[0m"
             )
         case NotNeeded() | AlreadyPostponed():
             pass
@@ -1813,7 +1813,7 @@ def run_server(
             raise SystemExit(supervised)
 
     args: Final = locals()
-    report_generated_client_postponement(dependencies.postpone_generated_client())
+    postponement: Final = dependencies.postpone_generated_client()
     try:
         from litellm.proxy.auth.auth_utils import record_forwarded_allow_ips_at_server_start
         from litellm.proxy.proxy_server import (
@@ -2018,6 +2018,7 @@ def run_server(
             if database_url is not None and isinstance(database_url, str):
                 os.environ["DATABASE_URL"] = database_url
 
+        report_generated_client_postponement(postponement)
         # Handle database URL construction when no config file is used
         if config is None and os.getenv("DATABASE_URL") is None:
             # Use helper function to construct DATABASE_URL from individual variables

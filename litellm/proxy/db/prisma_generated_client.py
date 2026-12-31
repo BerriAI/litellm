@@ -85,15 +85,22 @@ def _preamble(path: Path) -> tuple[bytes, ...]:
         return tuple(takewhile(_is_preamble, source))
 
 
+def _keep_owner(temp_name: str, original: os.stat_result) -> None:
+    written: Final = os.stat(temp_name)
+    if (written.st_uid, written.st_gid) != (original.st_uid, original.st_gid):
+        os.chown(temp_name, original.st_uid, original.st_gid)
+
+
 def _replace_atomically(path: Path, chunks: Iterable[bytes]) -> None:
-    mode: Final = stat.S_IMODE(path.stat().st_mode)
+    original: Final = path.stat()
     descriptor, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(descriptor, "wb") as temp:
             temp.writelines(chunks)
             temp.flush()
             os.fsync(temp.fileno())
-        os.chmod(temp_name, mode)
+        os.chmod(temp_name, stat.S_IMODE(original.st_mode))
+        _keep_owner(temp_name, original)
         os.replace(temp_name, path)
     finally:
         with contextlib.suppress(FileNotFoundError):

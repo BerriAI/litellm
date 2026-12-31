@@ -201,3 +201,39 @@ def test_postponing_keeps_the_types_file_permission_bits(tmp_path: Path) -> None
 
     assert outcome == Postponed(path=types_path)
     assert stat.S_IMODE(types_path.stat().st_mode) == 0o640
+
+
+ANOTHER_OWNER_ID: Final = 65534
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() != 0, reason="only root can give the file to another owner"
+)
+def test_postponing_as_root_keeps_the_types_file_owner_and_group(tmp_path: Path) -> None:
+    types_path, find_spec = _generated_client(tmp_path, GENERATED_HEADER + GENERATED_BODY)
+    os.chown(types_path, ANOTHER_OWNER_ID, ANOTHER_OWNER_ID)
+
+    outcome: Final = postpone_generated_client_annotations(PYTHON_WITH_DEFERRED_ANNOTATIONS, find_spec)
+
+    owned: Final = types_path.stat()
+    assert outcome == Postponed(path=types_path)
+    assert (owned.st_uid, owned.st_gid) == (ANOTHER_OWNER_ID, ANOTHER_OWNER_ID)
+
+
+def _supplementary_group() -> int | None:
+    if sys.platform == "win32":
+        return None
+    return next((group for group in os.getgroups() if group != os.getegid()), None)
+
+
+@pytest.mark.skipif(_supplementary_group() is None, reason="needs a second group the test user belongs to")
+def test_postponing_keeps_the_types_file_group(tmp_path: Path) -> None:
+    group: Final = _supplementary_group()
+    assert group is not None
+    types_path, find_spec = _generated_client(tmp_path, GENERATED_HEADER + GENERATED_BODY)
+    os.chown(types_path, -1, group)
+
+    outcome: Final = postpone_generated_client_annotations(PYTHON_WITH_DEFERRED_ANNOTATIONS, find_spec)
+
+    assert outcome == Postponed(path=types_path)
+    assert types_path.stat().st_gid == group

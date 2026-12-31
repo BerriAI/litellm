@@ -240,7 +240,7 @@ jobs:
             --diagnostics-dir "${RUNNER_TEMP}/smoke-diagnostics/proxy-db-py3.14" \
             --database-url postgresql://postgres@127.0.0.1:5432/smoke \
             --num-workers 2 \
-            --ready-deadline 360
+            --ready-deadline 240
 
       - name: Upload smoke diagnostics
         if: always()

@@ -340,6 +340,40 @@ def test_database_startup_fails_when_readiness_drops_during_the_settle_window(tm
     assert "readiness changed during the settle window" in proc.stderr
 
 
+def test_database_startup_fails_when_readiness_stops_answering_during_the_settle_window(tmp_path: Path) -> None:
+    fake: Final = _fake_litellm(
+        tmp_path,
+        f"""
+        import http.server, json, sys, threading, time
+        port = int(sys.argv[sys.argv.index("--port") + 1])
+        for line in {list(WORKERS_STARTED)!r}:
+            print(line, file=sys.stderr, flush=True)
+        answered = threading.Event()
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps({{"status": "healthy", "db": "connected"}}).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                answered.set()
+            def log_message(self, *a):
+                pass
+        server = http.server.HTTPServer(("127.0.0.1", port), H)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        answered.wait()
+        server.shutdown()
+        server.server_close()
+        time.sleep(60)
+        """,
+    )
+
+    proc: Final = _run_database_startup(tmp_path, fake)
+
+    assert proc.returncode != 0
+    assert "readiness stopped answering during the settle window" in proc.stderr
+
+
 def test_database_startup_fails_when_uvicorn_worker_logs_are_hidden(tmp_path: Path) -> None:
     fake: Final = _fake_database_proxy(tmp_path, [(200, "connected")], log_lines=WORKERS_STARTED[:1])
 

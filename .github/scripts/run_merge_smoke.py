@@ -259,7 +259,9 @@ def _settle(proc: subprocess.Popen[bytes], port: int, expected: object, args: _A
         if proc.poll() is not None:
             return CheckResult(ok=False, detail=f"proxy exited with code {proc.returncode} during the settle window")
         reading = _read_readiness(port)
-        if reading is not None and (reading[0] != 200 or _parse_json(reading[1]) != expected):
+        if reading is None:
+            return CheckResult(ok=False, detail="readiness stopped answering during the settle window")
+        if reading[0] != 200 or _parse_json(reading[1]) != expected:
             return CheckResult(
                 ok=False, detail=f"readiness changed during the settle window: {reading[0]} {reading[1]}"
             )
