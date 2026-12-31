@@ -28,6 +28,10 @@ Env vars:
 import os
 import sys
 
+from litellm.proxy.db.prisma_generated_client import postpone_and_report_generated_client
+
+postpone_and_report_generated_client()
+
 from litellm_proxy_extras._logging import logger
 from litellm_proxy_extras.utils import ProxyExtrasDBManager, str_to_bool
 
@@ -42,8 +46,7 @@ def main() -> int:
 
     if not os.getenv("DATABASE_URL"):
         logger.error(
-            "DATABASE_URL is not set and could not be assembled from the "
-            "DATABASE_* env vars — cannot run migrations."
+            "DATABASE_URL is not set and could not be assembled from the DATABASE_* env vars — cannot run migrations."
         )
         return 1
 

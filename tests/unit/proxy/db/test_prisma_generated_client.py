@@ -16,6 +16,7 @@ from litellm.proxy.db.prisma_generated_client import (
     CouldNotPostpone,
     NotNeeded,
     Postponed,
+    postpone_and_report_generated_client,
     postpone_generated_client_annotations,
 )
 
@@ -237,3 +238,41 @@ def test_postponing_keeps_the_types_file_group(tmp_path: Path) -> None:
 
     assert outcome == Postponed(path=types_path)
     assert types_path.stat().st_gid == group
+
+
+def test_postpone_and_report_announces_the_rewrite(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    types_path, find_spec = _generated_client(tmp_path, GENERATED_HEADER + GENERATED_BODY)
+
+    outcome: Final = postpone_and_report_generated_client(PYTHON_WITH_DEFERRED_ANNOTATIONS, find_spec)
+
+    assert outcome == Postponed(path=types_path)
+    assert f"{types_path} now postpones annotation evaluation" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="root ignores permission bits, Windows has no POSIX modes"
+)
+def test_postpone_and_report_warns_when_it_cannot_rewrite(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    types_path, find_spec = _generated_client(tmp_path, GENERATED_HEADER + GENERATED_BODY)
+    types_path.parent.chmod(0o555)
+    try:
+        outcome: Final = postpone_and_report_generated_client(PYTHON_WITH_DEFERRED_ANNOTATIONS, find_spec)
+    finally:
+        types_path.parent.chmod(0o755)
+
+    captured: Final = capsys.readouterr()
+    assert isinstance(outcome, CouldNotPostpone)
+    assert f"could not make the generated Prisma client at {types_path}" in captured.out + captured.err
+    assert "litellm --version" in captured.out + captured.err
+
+
+def test_postpone_and_report_is_silent_when_nothing_needs_rewriting(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, find_spec = _generated_client(tmp_path, GENERATED_HEADER + GENERATED_BODY)
+
+    outcome: Final = postpone_and_report_generated_client((3, 13), find_spec)
+
+    captured: Final = capsys.readouterr()
+    assert outcome == NotNeeded()
+    assert "Prisma client" not in captured.out + captured.err

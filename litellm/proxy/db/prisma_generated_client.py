@@ -20,6 +20,10 @@ from itertools import takewhile
 from pathlib import Path
 from typing import Final, TypeAlias
 
+from typing_extensions import assert_never
+
+from litellm._logging import print_startup_message, print_startup_warning
+
 GENERATED_CLIENT_PACKAGE: Final = "prisma"
 GENERATED_TYPES_FILE: Final = "types.py"
 FIRST_PYTHON_WITH_DEFERRED_ANNOTATIONS: Final = (3, 14)
@@ -130,3 +134,41 @@ def postpone_generated_client_annotations(
         return _postpone(path)
     except OSError as error:
         return CouldNotPostpone(path=path, reason=str(error))
+
+
+def warn_generated_client_not_postponed(outcome: PostponeOutcome) -> None:
+    match outcome:
+        case CouldNotPostpone(path=path, reason=reason):
+            print_startup_warning(
+                f"\033[1;33mLiteLLM Proxy: could not make the generated Prisma client at {path} postpone annotation "
+                f"evaluation ({reason}). On Python 3.14 and later the client then takes minutes to import, so workers "
+                "can fail the worker health check. Run `litellm --version` once as the owner of the prisma package "
+                "after `prisma generate`, or run on Python 3.13 or lower.\033[0m"
+            )
+        case NotNeeded() | AlreadyPostponed() | Postponed():
+            pass
+        case _:
+            assert_never(outcome)
+
+
+def report_generated_client_postponement(outcome: PostponeOutcome) -> None:
+    match outcome:
+        case Postponed(path=path):
+            print_startup_message(
+                f"LiteLLM Proxy: the generated Prisma client at {path} now postpones annotation evaluation, "
+                "so it loads quickly on this Python version."
+            )
+        case NotNeeded() | AlreadyPostponed() | CouldNotPostpone():
+            pass
+        case _:
+            assert_never(outcome)
+
+
+def postpone_and_report_generated_client(
+    python_version: tuple[int, ...] = sys.version_info[:2],
+    find_spec: SpecFinder = importlib.util.find_spec,
+) -> PostponeOutcome:
+    outcome: Final = postpone_generated_client_annotations(python_version, find_spec)
+    warn_generated_client_not_postponed(outcome)
+    report_generated_client_postponement(outcome)
+    return outcome

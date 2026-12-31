@@ -5750,7 +5750,6 @@ def _boot_output(
     return result.output
 
 
-GENERATED_PRISMA_TYPES: Final = Path("/opt/venv/lib/python3.14/site-packages/prisma/types.py")
 READ_ONLY: Final = "[Errno 30] Read-only file system"
 
 
@@ -5811,11 +5810,13 @@ def test_a_client_it_could_not_postpone_is_warned_about_before_the_config_is_rea
     assert output.index(READ_ONLY) < output.index("LiteLLM: Current Version"), output
 
 
-def test_version_prints_only_the_version_after_postponing_the_generated_prisma_client(tmp_path: Path) -> None:
+def test_version_says_it_postponed_the_generated_prisma_client_before_printing_the_version(tmp_path: Path) -> None:
     output: Final = _boot_output(tmp_path, Postponed(path=GENERATED_PRISMA_TYPES), {}, args=("--version",))
 
     printed: Final = [line for line in output.splitlines() if line.strip()]
-    assert len(printed) == 1 and printed[0].startswith("LiteLLM: Current Version"), output
+    assert len(printed) == 2, output
+    assert str(GENERATED_PRISMA_TYPES) in printed[0] and "postpones annotation evaluation" in printed[0], output
+    assert printed[1].startswith("LiteLLM: Current Version"), output
 
 
 @pytest.mark.parametrize("flag", ["--run_hypercorn", "--run_gunicorn", "--run_granian", "--reload"])
