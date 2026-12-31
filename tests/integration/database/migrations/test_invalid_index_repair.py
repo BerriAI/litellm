@@ -227,6 +227,62 @@ def test_an_index_too_long_to_rebuild_is_tried_once_and_the_rest_of_the_index_bu
     ), "the operator must be told how to let the check finish"
 
 
+def _cancel_the_in_place_rebuild_once_it_waits(
+    schema: str, table: str, pinned: threading.Event, cancelled: threading.Event
+) -> None:
+    with psycopg.connect(_base_url()) as pin, psycopg.connect(_base_url(), autocommit=True) as watcher:
+        pin.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+        pin.execute(f'SELECT count(*) FROM "{schema}"."{table}"')
+        pinned.set()
+        deadline: Final = time.monotonic() + 60
+        while not cancelled.is_set() and time.monotonic() < deadline:
+            if watcher.execute(
+                "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE query LIKE %s AND wait_event_type = 'Lock'",
+                (f'REINDEX INDEX CONCURRENTLY "{schema}".%',),
+            ).fetchone():
+                cancelled.set()
+            else:
+                time.sleep(0.05)
+
+
+@requires_db
+def test_a_cancelled_in_place_rebuild_keeps_the_invalid_index_for_the_next_build(
+    scratch_schema: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" ({SPEND_LOGS_COLUMNS})')
+        conn.execute(
+            f'INSERT INTO "{scratch_schema}"."LiteLLM_SpendLogs" (litellm_call_id) '
+            "SELECT md5(i::text) || repeat('a', 200) FROM generate_series(1, 300000) AS i"
+        )
+        for index in REQUEST_LOG_INDEXES:
+            if index.table == "LiteLLM_SpendLogs" and index != CALL_ID_INDEX:
+                conn.execute(
+                    f'CREATE INDEX "{index.name}" ON "{scratch_schema}"."LiteLLM_SpendLogs" {index.definition}'
+                )
+    _leave_invalid_index(scratch_schema, "LiteLLM_SpendLogs", CALL_ID_INDEX.name, "litellm_call_id")
+    monkeypatch.setenv(MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR, "0.01")
+    pinned: Final = threading.Event()
+    cancelled: Final = threading.Event()
+    canceller: Final = threading.Thread(
+        target=_cancel_the_in_place_rebuild_once_it_waits,
+        args=(scratch_schema, "LiteLLM_SpendLogs", pinned, cancelled),
+    )
+    canceller.start()
+    try:
+        assert pinned.wait(30)
+        assert ProxyExtrasDBManager.build_request_log_indexes() is False
+    finally:
+        canceller.join()
+    assert cancelled.is_set()
+    assert _index_validity(scratch_schema).get(CALL_ID_INDEX.name) is False, (
+        "a rebuild that failed for a reason other than the rows must keep the index for the next build"
+    )
+
+    assert ProxyExtrasDBManager.build_request_log_indexes() is True
+    assert _index_validity(scratch_schema).get(CALL_ID_INDEX.name) is True
+
+
 @requires_db
 def test_repair_leaves_a_size_capped_index_to_the_operator_on_the_legacy_spend_logs_table(
     scratch_schema: str,

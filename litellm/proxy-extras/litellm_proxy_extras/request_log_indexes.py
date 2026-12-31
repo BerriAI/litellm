@@ -215,6 +215,7 @@ class _TableBytes:
 
 
 _IndexOutcome = Literal["in_place", "left_for_operator", "not_in_place"]
+_InPlaceRebuild = Literal["rebuilt", "rows_too_long", "left_for_the_next_build"]
 
 
 def filter_request_log_index_diff(diff_sql: str, indexes: tuple[RequestLogIndex, ...] = REQUEST_LOG_INDEXES) -> str:
@@ -605,22 +606,27 @@ def _children_without_the_index(
         )
 
 
-def _reindex_in_place(connection: "psycopg.Connection[tuple[object, ...]]", schema: str, table: str, name: str) -> bool:
+def _reindex_in_place(
+    connection: "psycopg.Connection[tuple[object, ...]]", schema: str, table: str, name: str
+) -> _InPlaceRebuild:
     import psycopg
     from psycopg import sql
 
     try:
         connection.execute(sql.SQL("REINDEX INDEX CONCURRENTLY {}").format(sql.Identifier(schema, name)))
+    except psycopg.errors.ProgramLimitExceeded as exc:
+        logger.warning("The invalid index %s on %s has an entry too long to index: %s", name, table, exc)
+        return "rows_too_long"
     except psycopg.Error as exc:
         logger.warning(
-            "Could not rebuild the invalid index %s on %s in place: %s",
+            "Could not rebuild the invalid index %s on %s in place, leaving it for the next index build: %s",
             name,
             table,
             exc,
         )
-        return False
+        return "left_for_the_next_build"
     rebuilt: Final = _index_state(connection, schema, name)
-    return rebuilt is not None and rebuilt.valid
+    return "rebuilt" if rebuilt is not None and rebuilt.valid else "left_for_the_next_build"
 
 
 def _build_leaf_index(
@@ -634,9 +640,10 @@ def _build_leaf_index(
     flowing. The catalog is read under the migration lock, so a replica that saw an
     invalid index before the lock finds the valid one another replica just built and
     leaves it. An invalid index left by an interrupted build is rebuilt in place, and
-    dropped and built again only when that fails; a valid index of the same definition
-    under another name is renamed rather than duplicated; an index of that name on
-    another table is a collision this code will not touch."""
+    dropped and checked like a missing one only when an entry is too long to index; a
+    valid index of the same definition under another name is renamed rather than
+    duplicated; an index of that name on another table is a collision this code will
+    not touch."""
     from psycopg import sql
 
     def build() -> bool:
@@ -648,11 +655,15 @@ def _build_leaf_index(
             return False
         if existing is not None and existing.valid:
             return True
-        if existing is not None and _reindex_in_place(connection, schema, table, name):
-            return True
         if existing is not None:
-            logger.info("Dropping the invalid index %s left by an interrupted build on %s", name, table)
-            connection.execute(sql.SQL("DROP INDEX CONCURRENTLY {}").format(sql.Identifier(schema, name)))
+            match _reindex_in_place(connection, schema, table, name):
+                case "rebuilt":
+                    return True
+                case "left_for_the_next_build":
+                    return False
+                case "rows_too_long":
+                    logger.info("Dropping the invalid index %s left by an interrupted build on %s", name, table)
+                    connection.execute(sql.SQL("DROP INDEX CONCURRENTLY {}").format(sql.Identifier(schema, name)))
         elif _adopt_equivalent_index(connection, schema, table, name, index):
             return True
         blockers: Final = find_blockers(
