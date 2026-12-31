@@ -75,6 +75,7 @@ from litellm.responses.bridge_check import (
     chat_completion_ends_in_responses_api,
     str_keyed_mapping,
 )
+from litellm.router_api import fallback_chain, fallback_target_name
 from litellm.types.integrations.custom_logger import (
     CHAT_COMPLETION_AGENTIC_SURFACE,
     RESPONSES_AGENTIC_SURFACE,
@@ -337,6 +338,11 @@ _SEARCH_LIMIT_REACHED: Final = SearchFailed(
 _TOOL_MAPPINGS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _STR_KEYED_MAPPING: Final = TypeAdapter(Mapping[str, object])
 _THINKING: Final = TypeAdapter(AnthropicThinkingParam)
+
+
+def _names_a_search_provider(search_tool: Mapping[str, object]) -> bool:
+    params: Final = _as_str_mapping(search_tool.get("litellm_params"))
+    return params is not None and bool(params.get("search_provider"))
 
 
 def _agentic_loop_setting(kwargs: Mapping[str, object], key: str) -> object:
@@ -2244,91 +2250,23 @@ class WebSearchInterceptionLogger(CustomLogger):
                 llm_router = None
 
             search_tool: Final = self._select_search_tool_from_router(llm_router=llm_router)
-            search_provider: str | None = None
-            search_litellm_params: Mapping[str, object] = {}
-            search_tool_name: Final = self._selected_search_tool_name(search_tool=search_tool)
             if search_tool is not None:
                 await self._authorize_search_tool(search_tool=search_tool, kwargs=kwargs)
-                tool_params: Final[_SearchToolLitellmParams] = search_tool.get("litellm_params", {}) or {}
-                search_litellm_params = dict[str, object](tool_params)
-                search_provider = tool_params.get("search_provider")
-
-            if not search_provider:
-                self._authorize_unregistered_search_fallback(kwargs=kwargs)
-                search_provider = "perplexity"
-                verbose_logger.debug(
-                    "WebSearchInterception: No search tools configured in router, using default provider '%s'",
-                    search_provider,
+            try:
+                result: Final = await self._search_with_tool(search_tool, query, kwargs, rich)
+            except Exception as primary_error:
+                fallback_result: Final = await self._search_with_fallback_tools(
+                    self._fallback_search_tools(llm_router, search_tool), query, kwargs, rich
                 )
-
-            verbose_logger.debug(
-                "WebSearchInterception: Executing search for '%s' using provider '%s'", query, search_provider
-            )
-            user_api_key_auth: Final = self._get_user_api_key_auth_from_kwargs(kwargs)
-            parent_correlation: Final = self._get_parent_request_correlation(kwargs, user_api_key_auth)
-            search_metadata: Final = (
-                None
-                if user_api_key_auth is None
-                else self._build_search_request_metadata(
-                    user_api_key_auth=user_api_key_auth,
-                    search_tool_name=search_tool_name,
-                    parent_correlation=parent_correlation,
+                if fallback_result is None:
+                    raise
+                verbose_logger.warning(
+                    "WebSearchInterception: search tool '%s' failed (%s), a fallback search tool answered",
+                    self._selected_search_tool_name(search_tool=search_tool),
+                    primary_error,
                 )
-            )
-            configured_search_kwargs: Final = {
-                key: value
-                for key, value in search_litellm_params.items()
-                if key != "search_provider" and value is not None
-            }
-            # Forward the model's richer shape (objective + keyword queries)
-            # only to providers whose search API takes it natively; everyone
-            # else keeps the single query string the model also provided.
-            query_arg: str | list[str] = query  # mutable-ok: litellm.asearch declares query as str | list[str]
-            if rich and self._provider_supports_rich_search(search_provider):
-                rich_queries = rich.get("search_queries")
-                if rich_queries:
-                    query_arg = rich_queries
-                rich_objective = rich.get("objective")
-                if rich_objective and "objective" not in configured_search_kwargs:
-                    configured_search_kwargs["objective"] = rich_objective
-            search_kwargs: Final = MappingProxyType(
-                {
-                    **configured_search_kwargs,
-                    **parent_correlation.as_search_kwargs(),
-                    **sent_session_kwargs(kwargs, (kwargs or {}).get("litellm_params")),
-                }
-            )
-            requested_domains: Final = None if kwargs is None else kwargs.get(WEBSEARCH_DOMAIN_FILTER_KEY)
-            domains: Final = requested_domains if isinstance(requested_domains, WebSearchDomainFilter) else None
-            provider_domain_filter: Final = self._provider_domain_filter(
-                search_provider, configured_search_kwargs, domains
-            )
-            named_params: Final[_AsearchNamedParams] = (
-                _NO_ASEARCH_NAMED
-                if provider_domain_filter is None
-                else {"search_domain_filter": provider_domain_filter}
-            )
-            with billed_separately():
-                unfiltered_result: Final = (
-                    await litellm.asearch(
-                        query=query_arg, search_provider=search_provider, **named_params, **search_kwargs
-                    )
-                    if search_metadata is None
-                    else await litellm.asearch(
-                        query=query_arg,
-                        search_provider=search_provider,
-                        litellm_metadata=search_metadata,
-                        **named_params,
-                        **search_kwargs,
-                    )
-                )
-            result: Final = (
-                unfiltered_result
-                if domains is None
-                else WebSearchTransformation.filter_search_response(unfiltered_result, domains)
-            )
+                return WebSearchTransformation.format_search_response(fallback_result), fallback_result
 
-            # Format using transformation function
             search_result_text: Final = WebSearchTransformation.format_search_response(result)
 
             verbose_logger.debug(
@@ -2338,6 +2276,147 @@ class WebSearchInterceptionLogger(CustomLogger):
         except Exception as e:
             verbose_logger.error("WebSearchInterception: Search failed for '%s': %s", query, e)
             raise
+
+    @staticmethod
+    def _fallback_search_tools(
+        llm_router: "Router | None", search_tool: "_SearchToolConfig | None"
+    ) -> "tuple[_SearchToolConfig, ...]":
+        """The search tools ``router_settings.fallbacks`` lists for ``search_tool``, in order, as /v1/search tries them."""
+        failed_tool_name: Final = WebSearchInterceptionLogger._selected_search_tool_name(search_tool=search_tool)
+        if llm_router is None or failed_tool_name is None:
+            return ()
+        settings: Final = llm_router.settings()
+        targets: Final = fallback_chain(settings.fallbacks or [], failed_tool_name)[0] or ()  # pyright: ignore[reportUnknownMemberType, reportArgumentType]  # RouterSettings.fallbacks is annotated as a bare list
+        tools_by_name: Final = {
+            name: tool
+            for tool in reversed(tuple(settings.search_tools or ()))
+            if (name := tool.get("search_tool_name")) and name != failed_tool_name
+        }
+        listed_tools: Final = (
+            tools_by_name[name] for name in map(fallback_target_name, targets) if name in tools_by_name
+        )
+        return tuple(tool for tool in listed_tools if _names_a_search_provider(tool))
+
+    async def _search_with_fallback_tools(
+        self,
+        fallback_tools: "Sequence[_SearchToolConfig]",
+        query: str,
+        kwargs: Mapping[str, object] | None,
+        rich: RichWebSearchInput | None,
+    ) -> SearchResponse | None:
+        """The first answer from a fallback tool the caller's key and team may use, or None when none answered."""
+        user_api_key_auth: Final = self._get_user_api_key_auth_from_kwargs(kwargs)
+        for fallback_tool in fallback_tools:
+            fallback_tool_name = self._selected_search_tool_name(search_tool=fallback_tool)
+            if not await self._may_fall_back_to(fallback_tool_name, user_api_key_auth):
+                verbose_logger.debug(
+                    "WebSearchInterception: skipping fallback search tool '%s', the caller may not use it",
+                    fallback_tool_name,
+                )
+                continue
+            try:
+                return await self._search_with_tool(fallback_tool, query, kwargs, rich)
+            except Exception as fallback_error:  # noqa: BLE001  # any failure moves on to the next fallback tool
+                verbose_logger.warning(
+                    "WebSearchInterception: fallback search tool '%s' failed: %s", fallback_tool_name, fallback_error
+                )
+        return None
+
+    @staticmethod
+    async def _may_fall_back_to(search_tool_name: str | None, user_api_key_auth: "UserAPIKeyAuth | None") -> bool:
+        if search_tool_name is None:
+            return False
+        if user_api_key_auth is None:
+            return True
+
+        from litellm.proxy.auth.fallback_model_access import is_search_tool_authorized_for_token
+
+        return await is_search_tool_authorized_for_token(
+            search_tool_name=search_tool_name, valid_token=user_api_key_auth
+        )
+
+    async def _search_with_tool(
+        self,
+        search_tool: "_SearchToolConfig | None",
+        query: str,
+        kwargs: Mapping[str, object] | None,
+        rich: RichWebSearchInput | None,
+    ) -> SearchResponse:
+        """One search with ``search_tool``'s provider and params, shaped for that provider and billed to that tool."""
+        search_provider: str | None = None
+        search_litellm_params: Mapping[str, object] = {}
+        search_tool_name: Final = self._selected_search_tool_name(search_tool=search_tool)
+        if search_tool is not None:
+            tool_params: Final[_SearchToolLitellmParams] = search_tool.get("litellm_params", {}) or {}
+            search_litellm_params = dict[str, object](tool_params)
+            search_provider = tool_params.get("search_provider")
+
+        if not search_provider:
+            self._authorize_unregistered_search_fallback(kwargs=kwargs)
+            search_provider = "perplexity"
+            verbose_logger.debug(
+                "WebSearchInterception: No search tools configured in router, using default provider '%s'",
+                search_provider,
+            )
+
+        verbose_logger.debug(
+            "WebSearchInterception: Executing search for '%s' using provider '%s'", query, search_provider
+        )
+        user_api_key_auth: Final = self._get_user_api_key_auth_from_kwargs(kwargs)
+        parent_correlation: Final = self._get_parent_request_correlation(kwargs, user_api_key_auth)
+        search_metadata: Final = (
+            None
+            if user_api_key_auth is None
+            else self._build_search_request_metadata(
+                user_api_key_auth=user_api_key_auth,
+                search_tool_name=search_tool_name,
+                parent_correlation=parent_correlation,
+            )
+        )
+        configured_search_kwargs: Final = {
+            key: value for key, value in search_litellm_params.items() if key != "search_provider" and value is not None
+        }
+        # Forward the model's richer shape (objective + keyword queries)
+        # only to providers whose search API takes it natively; everyone
+        # else keeps the single query string the model also provided.
+        query_arg: str | list[str] = query  # mutable-ok: litellm.asearch declares query as str | list[str]
+        if rich and self._provider_supports_rich_search(search_provider):
+            rich_queries = rich.get("search_queries")
+            if rich_queries:
+                query_arg = rich_queries
+            rich_objective = rich.get("objective")
+            if rich_objective and "objective" not in configured_search_kwargs:
+                configured_search_kwargs["objective"] = rich_objective
+        search_kwargs: Final = MappingProxyType(
+            {
+                **configured_search_kwargs,
+                **parent_correlation.as_search_kwargs(),
+                **sent_session_kwargs(kwargs, (kwargs or {}).get("litellm_params")),
+            }
+        )
+        requested_domains: Final = None if kwargs is None else kwargs.get(WEBSEARCH_DOMAIN_FILTER_KEY)
+        domains: Final = requested_domains if isinstance(requested_domains, WebSearchDomainFilter) else None
+        provider_domain_filter: Final = self._provider_domain_filter(search_provider, configured_search_kwargs, domains)
+        named_params: Final[_AsearchNamedParams] = (
+            _NO_ASEARCH_NAMED if provider_domain_filter is None else {"search_domain_filter": provider_domain_filter}
+        )
+        with billed_separately():
+            unfiltered_result: Final = (
+                await litellm.asearch(query=query_arg, search_provider=search_provider, **named_params, **search_kwargs)
+                if search_metadata is None
+                else await litellm.asearch(
+                    query=query_arg,
+                    search_provider=search_provider,
+                    litellm_metadata=search_metadata,
+                    **named_params,
+                    **search_kwargs,
+                )
+            )
+        return (
+            unfiltered_result
+            if domains is None
+            else WebSearchTransformation.filter_search_response(unfiltered_result, domains)
+        )
 
     def _authorize_unregistered_search_fallback(self, kwargs: Mapping[str, object] | None) -> None:
         user_api_key_auth: Final = self._get_user_api_key_auth_from_kwargs(kwargs)
