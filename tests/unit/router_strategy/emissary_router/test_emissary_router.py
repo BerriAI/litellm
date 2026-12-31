@@ -1,6 +1,7 @@
 import asyncio
 import json
 from collections.abc import Mapping
+from copy import deepcopy
 from typing import Final
 
 import pytest
@@ -47,7 +48,17 @@ LOGGING_SETTINGS: Final = pytest.mark.parametrize(
         pytest.param(False, {"turn_off_message_logging": True}, False, id="request-off"),
         pytest.param(False, {"turn_off_message_logging": "True"}, False, id="key-or-team-off"),
         pytest.param(False, {"metadata": {"turn_off_message_logging": True}}, False, id="request-metadata-off"),
-        pytest.param(True, {"turn_off_message_logging": False}, True, id="request-on-over-global-off"),
+        pytest.param(True, {"turn_off_message_logging": False}, False, id="request-on-over-global-off"),
+        pytest.param(True, {"turn_off_message_logging": "False"}, False, id="key-or-team-on-over-global-off"),
+        pytest.param(
+            False,
+            {
+                "turn_off_message_logging": "False",
+                "litellm_metadata": {"headers": {"x-litellm-enable-message-redaction": True}},
+            },
+            False,
+            id="key-or-team-on-over-redaction-header",
+        ),
     ],
 )
 Result = EmissaryRouteResponse | EmissaryCallFailure
@@ -297,7 +308,7 @@ async def test_service_text_is_logged_only_with_message_logging_on(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     monkeypatch.setattr(litellm, "turn_off_message_logging", globally_off)
-    kwargs: Final = {**request(), **request_params}
+    kwargs: Final = {**request(), **deepcopy(request_params)}
 
     with caplog.at_level("DEBUG", logger=verbose_router_logger.name):
         await hook(emissary(FakeClient(result)), kwargs)
@@ -337,7 +348,7 @@ async def test_reason_is_stored_only_with_message_logging_on(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "turn_off_message_logging", globally_off)
-    kwargs: Final = {**request(), **request_params}
+    kwargs: Final = {**request(), **deepcopy(request_params)}
 
     _ = await hook(emissary(FakeClient(result)), kwargs)
     stored: Final = read_route_state(kwargs)

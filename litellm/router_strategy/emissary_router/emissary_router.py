@@ -64,11 +64,11 @@ def _outcome(state: EmissaryRouteState) -> StandardLoggingRoutingDecision:
 
 
 def _message_logging_off(request_kwargs: Mapping[str, object]) -> bool:
-    return is_redacted_no_log_call(request_kwargs) or should_redact_message_logging(
-        {
-            "litellm_params": request_kwargs,
-            "standard_callback_dynamic_params": initialize_standard_callback_dynamic_params(dict(request_kwargs)),
-        }
+    return is_redacted_no_log_call(request_kwargs) or any(
+        should_redact_message_logging(
+            {"litellm_params": request_kwargs, "standard_callback_dynamic_params": own_settings}
+        )
+        for own_settings in (None, initialize_standard_callback_dynamic_params(dict(request_kwargs)))
     )
 
 
