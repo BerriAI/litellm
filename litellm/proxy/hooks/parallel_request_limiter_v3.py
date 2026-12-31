@@ -604,7 +604,9 @@ _MODEL_CHANGING_METHODS: Final = frozenset(
 
 
 def _custom_code_can_change_the_model(router: "Router") -> bool:
-    return router.picks_through_custom_code() or any(
+    from litellm.router_api import RoutingContext
+
+    return RoutingContext(router).picks_through_custom_code() or any(
         _callback_can_change_the_model(callback) for callback in litellm.logging_callback_manager.get_all_callbacks()
     )
 

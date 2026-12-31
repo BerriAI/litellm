@@ -1876,6 +1876,9 @@ class RoutingContext:
     def settings(self) -> RouterSettings:
         return self._router.settings()
 
+    def picks_through_custom_code(self) -> bool:
+        return self._router.picks_through_custom_code()
+
     def health(self) -> RouterHealth:
         return self._router.health()
 
