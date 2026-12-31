@@ -4637,7 +4637,7 @@ async def test_queue_request_sends_openai_only_the_callers_metadata_and_logs_no_
                 "model_name": "gpt-5.4-mini",
                 "litellm_params": {
                     "model": "openai/gpt-5.4-mini",
-                    "api_key": "sk-test",
+                    "api_key": "<API_KEY>",
                     "api_base": "https://openai.example.test/v1",
                 },
             }

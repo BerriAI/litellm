@@ -2632,7 +2632,7 @@ def test_get_logging_payload_writes_a_placeholdered_failure_row_whose_error_info
     from litellm.proxy import proxy_server
 
     monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
-    metadata: Final = {"user_api_key": "sk-test", "status": "failure", "error_information": error_information}
+    metadata: Final = {"user_api_key": "<API_KEY>", "status": "failure", "error_information": error_information}
     kwargs: Final = {
         "model": _RAW_MODEL_WITH_PROMPT,
         "messages": [{"role": "user", "content": "hi"}],
