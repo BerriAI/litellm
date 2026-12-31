@@ -30,11 +30,12 @@ from litellm.llms.bedrock.common_utils import (
     strip_bedrock_routing_prefix,
     strip_bedrock_throughput_suffix,
 )
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from litellm import completion
 from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter
 from litellm.utils import bedrock_native_output_default
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
+from tests.unit.conftest import BEDROCK_TTL_PROBE, ONE_HOUR_CACHE_WRITE_PRICE
 from unittest.mock import patch
 
 # --------------------------------------------------------------------------- #
@@ -445,6 +446,140 @@ def test_bedrock_converse_resolves_tool_schema_defs_falls_back_to_the_name_for_a
     assert bedrock_converse_resolves_tool_schema_defs(model) is expected
 
 
+_CONFIGURED_TTL_MODEL: Final = "anthropic.claude-ttl-configured-9"
+
+
+@pytest.mark.parametrize(
+    ("rows", "model_info", "deployment_model", "expected"),
+    [
+        pytest.param({}, None, None, False, id="no-verdict-anywhere"),
+        pytest.param({}, {"bedrock_supports_prompt_cache_ttl": True}, None, True, id="deployment-declares-support"),
+        pytest.param({}, dict(ONE_HOUR_CACHE_WRITE_PRICE), None, False, id="deployment-hour-price-is-silent"),
+        pytest.param(
+            {BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE},
+            {"bedrock_supports_prompt_cache_ttl": False},
+            None,
+            False,
+            id="deployment-declares-none-over-the-map-price",
+        ),
+        pytest.param(
+            {BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE},
+            {"bedrock_supports_prompt_cache_ttl": "false"},
+            None,
+            True,
+            id="non-bool-deployment-flag-is-silent",
+        ),
+        pytest.param(
+            {
+                f"us.{BEDROCK_TTL_PROBE}": {"bedrock_supports_prompt_cache_ttl": False},
+                BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE,
+            },
+            None,
+            None,
+            False,
+            id="model-row-declares-none-over-the-base-price",
+        ),
+        pytest.param(
+            {BEDROCK_TTL_PROBE: {"bedrock_supports_prompt_cache_ttl": True}},
+            None,
+            None,
+            True,
+            id="base-row-flag-without-price",
+        ),
+        pytest.param(
+            {BEDROCK_TTL_PROBE: {"bedrock_supports_prompt_cache_ttl": False, **ONE_HOUR_CACHE_WRITE_PRICE}},
+            None,
+            None,
+            False,
+            id="row-flag-off-over-its-own-price",
+        ),
+        pytest.param(
+            {BEDROCK_TTL_PROBE: {"bedrock_supports_prompt_cache_ttl": False}},
+            dict(ONE_HOUR_CACHE_WRITE_PRICE),
+            None,
+            False,
+            id="deployment-hour-price-leaves-it-to-the-map",
+        ),
+        pytest.param(
+            {_CONFIGURED_TTL_MODEL: ONE_HOUR_CACHE_WRITE_PRICE},
+            None,
+            _CONFIGURED_TTL_MODEL,
+            True,
+            id="configured-model-row-decides-when-the-model-rows-are-silent",
+        ),
+        pytest.param(
+            {
+                BEDROCK_TTL_PROBE: {"bedrock_supports_prompt_cache_ttl": False},
+                _CONFIGURED_TTL_MODEL: ONE_HOUR_CACHE_WRITE_PRICE,
+            },
+            None,
+            _CONFIGURED_TTL_MODEL,
+            False,
+            id="model-rows-decide-before-the-configured-model",
+        ),
+    ],
+)
+def test_bedrock_cache_point_ttl_support_takes_the_deployment_verdict_then_the_first_map_row_with_one(
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+    rows: Mapping[str, Mapping[str, object]],
+    model_info: Mapping[str, object] | None,
+    deployment_model: str | None,
+    expected: bool,
+) -> None:
+    from litellm.llms.bedrock.common_utils import bedrock_cache_point_ttl_supported
+
+    map_bedrock_rows(rows)
+
+    assert bedrock_cache_point_ttl_supported(f"us.{BEDROCK_TTL_PROBE}", deployment_model, model_info) is expected
+
+
+def test_with_bedrock_cache_controls_rewrites_copies_and_keeps_the_callers_request_and_its_non_block_entries() -> None:
+    from litellm.llms.bedrock.common_utils import with_bedrock_cache_controls
+
+    hour: Final = {"type": "ephemeral", "ttl": "1h"}
+    request: Final = {
+        "tools": [{"name": "lookup", "cache_control": dict(hour)}, {"name": "plain"}],
+        "system": ["You are terse.", {"type": "text", "text": "Be brief.", "cache_control": dict(hour)}],
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": [{"type": "text", "text": "Sunny", "cache_control": dict(hour)}],
+                    }
+                ],
+            }
+        ],
+        "max_tokens": 8,
+    }
+    as_sent: Final = json.loads(json.dumps(request))
+
+    rewritten: Final = with_bedrock_cache_controls(
+        request, lambda cache_control: {key: value for key, value in cache_control.items() if key != "ttl"}
+    )
+
+    assert rewritten == {
+        "tools": [{"name": "lookup", "cache_control": {"type": "ephemeral"}}, {"name": "plain"}],
+        "system": ["You are terse.", {"type": "text", "text": "Be brief.", "cache_control": {"type": "ephemeral"}}],
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": [{"type": "text", "text": "Sunny", "cache_control": {"type": "ephemeral"}}],
+                    }
+                ],
+            }
+        ],
+        "max_tokens": 8,
+    }
+    assert request == as_sent
+
+
 def test_deprecated_is_claude_4_5_on_bedrock_warns_and_matches_new_name(monkeypatch):
     import litellm
     from litellm.llms.bedrock.common_utils import (
@@ -746,6 +881,26 @@ async def test_a_routed_bedrock_deployment_sends_cache_points_when_register_mode
     )
 
     assert b"cachePoint" in converse.calls.last.request.content
+
+
+def test_a_reasoning_signer_register_model_adds_after_a_request_applies_to_the_next_request(
+    local_model_cost_map: None,
+) -> None:
+    from litellm.llms.bedrock.common_utils import bedrock_converse_reasoning_target
+    from litellm.types.llms.bedrock import BedrockConverseReasoningSigner
+
+    model: Final = "us.openai.gpt-qa-registered-signer"
+    row: Final = {"litellm_provider": "bedrock_converse", "mode": "chat"}
+    before: Final = bedrock_converse_reasoning_target(model, None)
+    litellm.register_model({model: row})
+    unsigned: Final = bedrock_converse_reasoning_target(model, None)
+    litellm.register_model({model: {**row, "bedrock_converse_reasoning_signer": "oai"}})
+
+    assert (before, unsigned, bedrock_converse_reasoning_target(model, None)) == (
+        "other",
+        "other",
+        BedrockConverseReasoningSigner(name="oai"),
+    )
 
 
 class _ConverseSections(BaseModel):
@@ -1269,6 +1424,50 @@ def test_bedrock_error_keeps_duplicate_httpx_header_values():
     )
 
     assert error.response.headers.get_list("set-cookie") == ["a=1", "b=2"]
+
+
+_AWS_SESSION_TOKEN: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+_PAYLOAD_HASH: Final = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+_CANONICAL_REQUEST: Final = (
+    f"POST\n/model/m/converse\n\nhost:bedrock-runtime.us-west-2.amazonaws.com\n"
+    f"x-amz-security-token:{_AWS_SESSION_TOKEN}\n\nhost;x-amz-security-token\n{_PAYLOAD_HASH}"
+)
+_SIGNATURE_MISMATCH: Final = json.dumps(
+    {
+        "message": "The request signature we calculated does not match the signature you provided.\n\n"
+        f"The Canonical String for this request should have been\n'{_CANONICAL_REQUEST}'\n"
+    }
+)
+
+
+def test_bedrock_error_keeps_the_signing_credential_out_of_its_message_and_response() -> None:
+    import httpx
+
+    from litellm.llms.bedrock.common_utils import BedrockError
+
+    request: Final = httpx.Request("POST", "https://bedrock-runtime.us-west-2.amazonaws.com/model/m/converse")
+    error: Final = BedrockError(
+        status_code=403,
+        message=_SIGNATURE_MISMATCH,
+        response=httpx.Response(
+            403,
+            content=_SIGNATURE_MISMATCH.encode(),
+            headers=[
+                ("x-amzn-errortype", "InvalidSignatureException"),
+                ("set-cookie", "a=1"),
+                ("set-cookie", "b=2"),
+            ],
+            request=request,
+        ),
+    )
+
+    for shown in (error.message, error.response.text):
+        assert json.loads(shown)["message"].startswith("The request signature we calculated does not match")
+        assert not [detail for detail in (_AWS_SESSION_TOKEN, "/model/m/converse\n", _PAYLOAD_HASH) if detail in shown]
+    assert error.response.status_code == 403
+    assert error.response.headers["x-amzn-errortype"] == "InvalidSignatureException"
+    assert error.response.headers.get_list("set-cookie") == ["a=1", "b=2"]
+    assert error.response.headers.get_list("content-length") == [str(len(error.response.content))]
 
 
 def _bedrock_httpx_status_error_sites():

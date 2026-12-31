@@ -31,6 +31,7 @@ from litellm.constants import (
     EMPTY_MAPPING,
     LITELLM_TRUNCATED_PAYLOAD_FIELD,
     LITELLM_TRUNCATION_DB_SAFEGUARD_NOTE,
+    MAX_SPEND_LOG_JSON_DEPTH,
     MAX_SPEND_LOG_MODEL_NAME_LENGTH,
     MCP_SPEND_LOG_MODEL_PREFIX,
     SESSION_ID_OMITTED_METADATA_KEY,
@@ -284,7 +285,7 @@ def _get_messages_for_spend_logs_payload(
                 messages: Final = standard_logging_payload.get("messages")
                 if messages is not None:
                     try:
-                        return _without_tokens(safe_dumps(messages, non_finite_as_null=True))
+                        return _without_tokens(safe_dumps(messages, MAX_SPEND_LOG_JSON_DEPTH, non_finite_as_null=True))
                     except Exception:
                         return "{}"
     return "{}"
@@ -658,6 +659,7 @@ def _get_proxy_server_request_for_spend_logs_payload(
                 _stored_request_without_requester_ip_address(stored_request_body)
                 if drop_requester_ip_address
                 else stored_request_body,
+                MAX_SPEND_LOG_JSON_DEPTH,
                 non_finite_as_null=True,
             )
             if LITELLM_TRUNCATED_PAYLOAD_FIELD in _request_body_json_str:
@@ -707,7 +709,7 @@ def _get_response_for_spend_logs_payload(
                 response_obj = perform_redaction(model_call_details={}, result=response_obj)
 
         sanitized_wrapper: Final = _sanitize_request_body_for_spend_logs_payload(
-            {"response": response_obj}, keep_compaction_blocks=True
+            {"response": response_obj}, keep_compaction_blocks=True, max_depth=MAX_SPEND_LOG_JSON_DEPTH + 1
         )
 
         sanitized_response: Final = sanitized_wrapper.get("response", response_obj)
@@ -717,7 +719,7 @@ def _get_response_for_spend_logs_payload(
         if isinstance(sanitized_response, str):
             result_str = strip_null_bytes(sanitized_response)
         else:
-            result_str = safe_dumps(sanitized_response, non_finite_as_null=True)
+            result_str = safe_dumps(sanitized_response, MAX_SPEND_LOG_JSON_DEPTH, non_finite_as_null=True)
         if LITELLM_TRUNCATED_PAYLOAD_FIELD in result_str:
             spend_tracking_utils.verbose_proxy_logger.info(
                 "Spend Log: response was truncated before storing in DB. %s",
@@ -859,11 +861,15 @@ def logging_payload(
         )
         if not litellm.disable_end_user_cost_tracking:
             end_user_id = end_user_id or standard_logging_metadata.get("user_api_key_end_user_id")
-    request_tags = safe_dumps(metadata.get("tags", [])) if isinstance(metadata.get("tags", []), list) else "[]"
+    request_tags = (
+        safe_dumps(metadata.get("tags", []), MAX_SPEND_LOG_JSON_DEPTH)
+        if isinstance(metadata.get("tags", []), list)
+        else "[]"
+    )
     if (
         standard_logging_payload is not None and standard_logging_payload.get("request_tags") is not None
     ):  # use 'tags' from standard logging payload instead
-        request_tags = safe_dumps(standard_logging_payload["request_tags"])
+        request_tags = safe_dumps(standard_logging_payload["request_tags"], MAX_SPEND_LOG_JSON_DEPTH)
 
     _model_id: Final = metadata.get("model_info", {}).get("id", "") or _sl_attribution_fallback(
         standard_logging_payload, "model_id"
@@ -890,7 +896,7 @@ def logging_payload(
     upstream_provider: Final = upstream_provider_value if isinstance(upstream_provider_value, str) else None
 
     logged_provider: Final = (
-        kwargs.get("custom_llm_provider")
+        _string_or_empty(kwargs.get("custom_llm_provider"))
         or _sl_attribution_fallback(standard_logging_payload, "custom_llm_provider")
         or None
     )
@@ -1119,7 +1125,7 @@ def logging_payload(
             user=metadata.get("user_api_key_user_id", "") or "",
             team_id=metadata.get("user_api_key_team_id", "") or "",
             organization_id=metadata.get("user_api_key_org_id") or "",
-            metadata=safe_dumps(clean_metadata, non_finite_as_null=True),
+            metadata=safe_dumps(clean_metadata, MAX_SPEND_LOG_JSON_DEPTH, non_finite_as_null=True),
             cache_key=cache_key,
             spend=kwargs.get("response_cost", 0),
             total_tokens=usage.get("total_tokens", standard_logging_total_tokens),

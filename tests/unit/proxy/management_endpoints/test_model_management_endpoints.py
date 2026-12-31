@@ -4466,6 +4466,33 @@ async def test_saving_the_model_info_page_does_not_pin_the_limits_discovered_fro
     }
 
 
+@pytest.mark.asyncio
+async def test_model_info_never_shows_a_discovered_window_as_max_tokens_and_a_box_save_stores_none():
+    from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+    from litellm.proxy.proxy_server import _enrich_model_info_with_litellm_data
+
+    deployment: Final = MappingProxyType(
+        {"model_name": "local", "litellm_params": dict(_LOCAL_DEPLOYMENT_PARAMS), "model_info": {"id": "m1"}}
+    )
+    router: Final = Router(model_list=[json.loads(json.dumps(dict(deployment)))])
+    await _discover_from_upstream(router, {"id": "local-model", "max_input_tokens": 3000})
+    shown: Final = _enrich_model_info_with_litellm_data(json.loads(json.dumps(dict(deployment))), llm_router=router)[
+        "model_info"
+    ]
+    assert isinstance(shown, dict) and shown["max_input_tokens"] == 3000
+    edited_box: Final = {k: v for k, v in shown.items() if v is not None and k != "key"}
+
+    stored: Final = json.loads(
+        update_db_model(
+            db_model=Deployment.model_validate(dict(deployment)),
+            updated_patch=updateDeployment(model_info=ModelInfo.model_validate({**edited_box, "tpm": 5})),
+            llm_router=router,
+        )["model_info"]
+    )
+
+    assert (shown.get("max_tokens"), stored.get("max_tokens"), stored.get("tpm")) == (None, None, 5)
+
+
 _CONTEXT_LENGTH_BY_HOST: Final = MappingProxyType({"own.test": 32768, "default.test": 2048, "huggingface.co": 4096})
 
 
@@ -4483,6 +4510,182 @@ def provider_lookups(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[httpx.Req
     with httpx.Client(transport=httpx.MockTransport(answer)) as client:
         monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=client))
         yield received
+
+
+@pytest.mark.parametrize(
+    "catalog_row", [None, {"max_input_tokens": 128000}], ids=["unlisted", "listed-with-only-an-input-window"]
+)
+def test_saving_the_model_info_page_never_stores_the_max_tokens_it_derived_from_the_deployments_own_limits(
+    monkeypatch: pytest.MonkeyPatch, catalog_row: Mapping[str, object] | None
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    model: Final = f"hosted_vllm/unlisted-{uuid.uuid4().hex}"
+    if catalog_row is not None:
+        litellm.register_model({model: {**catalog_row, "litellm_provider": "hosted_vllm", "mode": "chat"}})
+
+    def deployment(model_info: Mapping[str, object]) -> Deployment:
+        return Deployment(
+            model_name="own-limits",
+            litellm_params=LiteLLM_Params(model=model, api_base="http://own.test/v1"),
+            model_info=ModelInfo.model_validate({**model_info, "id": "own-limits-id"}),
+        )
+
+    def shown(db_model: Deployment) -> tuple[Router, Mapping[str, object]]:
+        router: Final = Router(model_list=[db_model.to_json()])
+        monkeypatch.setattr(proxy_server, "llm_router", router)
+        return router, proxy_server._get_proxy_model_info(model=router.get_model_list()[0])["model_info"]
+
+    first: Final = deployment({"max_input_tokens": 60, "max_output_tokens": 30})
+    router, displayed = shown(first)
+    assert displayed["max_tokens"] == 30
+    echoed: Final = {name: value for name, value in displayed.items() if value is not None}
+
+    stored: Final = json.loads(
+        update_db_model(
+            db_model=first,
+            updated_patch=updateDeployment(model_info={**echoed, "max_output_tokens": 100}),
+            llm_router=router,
+        )["model_info"]
+    )
+
+    assert (stored.get("max_tokens"), stored["max_output_tokens"]) == (None, 100)
+    assert shown(deployment(stored))[1]["max_tokens"] == 100
+
+
+def test_saving_the_model_info_page_keeps_a_typed_max_tokens_equal_to_the_deployments_own_input_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    model: Final = f"hosted_vllm/output-limit-only-{uuid.uuid4().hex}"
+    litellm.register_model({model: {"litellm_provider": "hosted_vllm", "max_output_tokens": 4096, "mode": "chat"}})
+    db_model: Final = Deployment(
+        model_name="own-input-limit",
+        litellm_params=LiteLLM_Params(model=model, api_base="http://own.test/v1"),
+        model_info=ModelInfo.model_validate({"id": "own-input-limit-id", "max_input_tokens": 50}),
+    )
+    router: Final = Router(model_list=[db_model.to_json()])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    displayed: Final = proxy_server._get_proxy_model_info(model=router.get_model_list()[0])["model_info"]
+
+    stored: Final = json.loads(
+        update_db_model(
+            db_model=db_model, updated_patch=updateDeployment(model_info={"max_tokens": 50}), llm_router=router
+        )["model_info"]
+    )
+
+    assert (displayed["max_tokens"], stored.get("max_tokens")) == (4096, 50)
+
+
+@pytest.mark.parametrize(
+    "litellm_params",
+    [
+        {"custom_llm_provider": "groq", "api_key": "fake-key"},
+        {"api_base": "http://own.test/v1"},
+    ],
+    ids=["provider-set-apart", "prefixed-unlisted"],
+)
+def test_model_info_and_an_untouched_save_leave_max_tokens_unset_for_a_deployment_with_only_an_input_limit(
+    monkeypatch: pytest.MonkeyPatch, litellm_params: dict[str, str]
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    db_model: Final = Deployment(
+        model_name="provider-set-input-limit",
+        litellm_params=LiteLLM_Params(
+            model=f"acme-unlisted-{uuid.uuid4().hex}"
+            if "custom_llm_provider" in litellm_params
+            else f"hosted_vllm/acme-unlisted-{uuid.uuid4().hex}",
+            **litellm_params,
+        ),
+        model_info=ModelInfo.model_validate({"id": "provider-set-input-limit-id", "max_input_tokens": 50}),
+    )
+    router: Final = Router(model_list=[db_model.to_json()])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    displayed: Final = proxy_server._get_proxy_model_info(model=router.get_model_list()[0])["model_info"]
+    echoed: Final = {name: value for name, value in displayed.items() if value is not None and name != "key"}
+
+    stored: Final = json.loads(
+        update_db_model(db_model=db_model, updated_patch=updateDeployment(model_info=echoed), llm_router=router)[
+            "model_info"
+        ]
+    )
+
+    assert (displayed.get("max_tokens"), stored.get("max_tokens")) == (None, None)
+
+
+def test_saving_an_untouched_model_info_page_never_stores_the_max_tokens_shown_for_a_provider_set_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    db_model: Final = Deployment(
+        model_name="provider-set-own-limit",
+        litellm_params=LiteLLM_Params(
+            model=f"acme-unlisted-{uuid.uuid4().hex}", custom_llm_provider="groq", api_key="fake-key"
+        ),
+        model_info=ModelInfo.model_validate({"id": "provider-set-own-limit-id", "max_output_tokens": 30}),
+    )
+    router: Final = Router(model_list=[db_model.to_json()])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    displayed: Final = proxy_server._get_proxy_model_info(model=router.get_model_list()[0])["model_info"]
+    echoed: Final = {name: value for name, value in displayed.items() if value is not None and name != "key"}
+
+    stored: Final = json.loads(
+        update_db_model(db_model=db_model, updated_patch=updateDeployment(model_info=echoed), llm_router=router)[
+            "model_info"
+        ]
+    )
+
+    assert (displayed["max_tokens"], stored.get("max_tokens")) == (30, None)
+
+
+@pytest.mark.parametrize("sent_alone", [False, True], ids=["with-the-shown-model-info", "alone-without-key"])
+@pytest.mark.parametrize("stored_encrypted", [False, True], ids=["stored-plain", "stored-encrypted"])
+def test_saving_the_model_info_page_keeps_a_max_tokens_the_admin_typed_on_a_catalog_model(
+    monkeypatch: pytest.MonkeyPatch, stored_encrypted: bool, sent_alone: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    monkeypatch.setenv("LITELLM_SALT_KEY", "synthetic-max-tokens-salt")
+    served: Final = Deployment(
+        model_name="catalog-own-limit",
+        litellm_params=LiteLLM_Params(model="openai/gpt-4.1-mini", api_key="fake-key"),
+        model_info=ModelInfo.model_validate({"id": "catalog-own-limit-id", "max_output_tokens": 50}),
+    )
+    db_model: Final = (
+        served.model_copy(
+            update={
+                "litellm_params": LiteLLM_Params(
+                    model=encrypt_value_helper(value="openai/gpt-4.1-mini"), api_key="fake-key"
+                )
+            }
+        )
+        if stored_encrypted
+        else served
+    )
+    router: Final = Router(model_list=[served.to_json()])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    displayed: Final = proxy_server._get_proxy_model_info(model=router.get_model_list()[0])["model_info"]
+    echoed: Final = {name: value for name, value in displayed.items() if value is not None}
+
+    stored: Final = json.loads(
+        update_db_model(
+            db_model=db_model,
+            updated_patch=updateDeployment(
+                model_info={"max_tokens": 50} if sent_alone else {**echoed, "max_tokens": 50}
+            ),
+            llm_router=router,
+        )["model_info"]
+    )
+
+    assert (stored.get("max_tokens"), stored["max_output_tokens"]) == (50, 50)
 
 
 @pytest.mark.parametrize("provider", ["ollama", "ollama_chat", "lemonade", "huggingface"])
@@ -6117,6 +6320,8 @@ class TestModelInfoCostMapEchoFilter:
             ("azure_ai/grok-4-1-fast-reasoning", "token_count_tool_framing", 0),
             ("azure_ai/grok-4-1-fast-reasoning", "token_count_responses_framing", 0),
             ("azure_ai/grok-4-1-fast-reasoning", "token_count_responses_tool_framing", 0),
+            ("azure_ai/grok-4-1-fast-non-reasoning", "token_count_user_turn_framing", 0),
+            ("azure_ai/grok-4-1-fast-non-reasoning", "token_count_tool_call_framing", 0),
             ("baseten/deepseek-ai/DeepSeek-V4.1-Flash", "token_count_thinking_framing", 0),
             ("refuseless/deepseek-v4.1-flash-abliterated", "token_count_non_thinking_framing", 0),
             ("baseten/deepseek-ai/DeepSeek-V4.1-Flash", "token_count_thinking_on_by_default", False),

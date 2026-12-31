@@ -965,6 +965,73 @@ async def test_a_github_copilot_request_keeps_its_tool_result_whole_and_is_offer
     assert sent == request
 
 
+def _listing(topic: str) -> str:
+    return "\n".join(f"{topic} alpha bravo charlie delta echo foxtrot golf hotel {line}" for line in range(400))
+
+
+def _tool_exchange(tool_use_id: str, result: str) -> tuple[dict[str, object], ...]:
+    return (
+        {"role": "assistant", "content": [{"type": "tool_use", "id": tool_use_id, "name": "search", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_use_id, "content": result}]},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "request_sent_whole"),
+    [("anthropic/claude-haiku-5-5", True), ("github_copilot/claude-sonnet-4-5", False)],
+    ids=["anthropic", "github copilot compressed as before"],
+)
+async def test_the_users_request_is_kept_whole_past_tool_results_on_every_route_but_github_copilot(
+    model: str, request_sent_whole: bool
+) -> None:
+    request: Final = "Fix the billing invoice ledger. Do not touch the production database."
+    messages: Final = [
+        {"role": "user", "content": request},
+        *_tool_exchange("toolu_1", _listing("old listing")),
+        *_tool_exchange("toolu_2", _listing("new listing")),
+    ]
+    half_a_listing: Final = token_counter(model="gpt-4o", text=_listing("new listing")) // 2
+    logger: Final = CompressionInterceptionLogger(compression_trigger=half_a_listing, compression_target=half_a_listing)
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={"model": model, "messages": messages}, call_type=CallTypes.anthropic_messages
+    )
+
+    assert sent is not None
+    sent_messages: Final = TypeAdapter(list[dict[str, object]]).validate_python(sent["messages"])
+    assert sent_messages != messages
+    assert (sent_messages[0]["content"] == request) is request_sent_whole
+
+
+@pytest.mark.asyncio
+async def test_an_opencode_subagent_report_is_not_taken_for_the_users_request() -> None:
+    ask: Final = "Fix the rounding in the billing ledger. Never edit the production database."
+    report: Final = "\n".join(("<task_result>", _listing("subagent report"), "</task_result>"))
+    messages: Final = [
+        {"role": "user", "content": ask},
+        {"role": "assistant", "content": "I asked a subagent to look into it."},
+        {"role": "user", "content": report},
+        *_tool_exchange("toolu_1", "billing ledger rounding"),
+    ]
+    half_a_report: Final = token_counter(model="gpt-4o", text=report) // 2
+    logger: Final = CompressionInterceptionLogger(compression_trigger=half_a_report, compression_target=half_a_report)
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            "model": "anthropic/claude-haiku-5-5",
+            "messages": messages,
+            "litellm_metadata": {"user_agent": "opencode/1.2.0"},
+        },
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert sent is not None
+    sent_messages: Final = TypeAdapter(list[dict[str, object]]).validate_python(sent["messages"])
+    assert sent_messages[0]["content"] == ask
+    assert sent_messages[2]["content"] != report
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("thinks_by_default", [False, True])
 async def test_a_streamed_request_reads_stubs_back_unless_its_model_thinks_by_default(
