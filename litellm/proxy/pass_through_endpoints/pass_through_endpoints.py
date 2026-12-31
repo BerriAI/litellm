@@ -5244,7 +5244,7 @@ async def _register_pass_through_endpoint(
 ) -> None:
     endpoint_data: dict[str, Any]
     if isinstance(endpoint, PassThroughGenericEndpoint):
-        endpoint_data = endpoint.model_dump()
+        endpoint_data = endpoint.model_dump(exclude=None if "auth" in endpoint.model_fields_set else {"auth"})
     else:
         endpoint_data = endpoint
 

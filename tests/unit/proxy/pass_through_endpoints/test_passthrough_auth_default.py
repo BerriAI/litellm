@@ -240,15 +240,19 @@ async def test_a_keyless_request_gets_the_same_answer_for_every_spelling_of_auth
     assert upstream.called is not key_required
 
 
+def _stored_row(endpoint: dict[str, object] | PassThroughGenericEndpoint) -> dict[str, object]:
+    return endpoint.model_dump(exclude_unset=True) if isinstance(endpoint, PassThroughGenericEndpoint) else endpoint
+
+
 async def _dispatched_request(
-    monkeypatch: pytest.MonkeyPatch, *endpoints: dict[str, object], route: str = _ROUTE
+    monkeypatch: pytest.MonkeyPatch, *endpoints: dict[str, object] | PassThroughGenericEndpoint, route: str = _ROUTE
 ) -> Request:
     from litellm.proxy import proxy_server
 
     for name, value in {
         "prisma_client": None,
         "user_api_key_cache": DualCache(),
-        "general_settings": {"pass_through_endpoints": list(endpoints)},
+        "general_settings": {"pass_through_endpoints": [_stored_row(endpoint) for endpoint in endpoints]},
         "llm_router": None,
         "user_custom_auth": None,
         "litellm_proxy_admin_name": "admin",
@@ -323,6 +327,26 @@ async def test_a_key_the_proxy_refuses_elsewhere_is_refused_on_the_own_path_unle
         answered = 200
     except HTTPException as refused:
         answered = refused.status_code
+
+    assert answered == status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("stored_auth", "status"), [(_MISSING, 200), (True, 403)], ids=["auth-missing", "auth-true"])
+async def test_a_stored_entry_without_auth_admits_a_plain_key_like_a_config_entry(
+    registry_cleanup: None, monkeypatch: pytest.MonkeyPatch, stored_auth: object, status: int
+) -> None:
+    request: Final = await _dispatched_request(
+        monkeypatch, PassThroughGenericEndpoint.model_validate(_endpoint(stored_auth))
+    )
+
+    try:
+        await _run_checks_as(_internal_user_key(), request)
+        answered = 200
+    except HTTPException as refused:
+        answered = refused.status_code
+    except ProxyException as refused:
+        answered = int(refused.code)
 
     assert answered == status
 

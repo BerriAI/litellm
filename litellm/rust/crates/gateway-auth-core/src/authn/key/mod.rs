@@ -41,7 +41,7 @@ pub struct KeyRequest<'a> {
     /// [`Request::end_user_id`](crate::Request::end_user_id)
     pub end_user_id: Option<&'a str>,
     pub now: Timestamp,
-    /// `RouteChecks.runs_inference_checks(route)`, where the key's max budget applies.
+    /// [`Request::runs_inference_checks`](crate::Request::runs_inference_checks), where the key's max budget applies.
     pub runs_inference_checks: bool,
 }
 
