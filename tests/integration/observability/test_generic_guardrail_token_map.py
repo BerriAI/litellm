@@ -11,8 +11,11 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 
+import httpx
 import pytest
 import yaml
+from anthropic import Anthropic
+from anthropic.types import MessageParam, ToolParam
 from integration._support.client import Gateway, eventually, gateway_from_environment, list_value, object_value
 from integration._support.process import owned_proxy_process
 from integration._support.wire import Reply, Request, Wire, wire_server
@@ -627,6 +630,42 @@ def test_a_guardrail_balanced_over_two_services_restores_the_reply_and_keeps_the
     assert served.text == f"Writing to {EMAIL}."
     assert "response" not in _guardrail_calls(rig)
     _assert_the_logs_keep_the_placeholders(rig, marker, EMAIL)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_messages_restores_text_and_tool_inputs_and_keeps_provider_and_logs_masked(rig: Rig, stream: bool) -> None:
+    marker: Final = _marker()
+    messages: Final[tuple[MessageParam, ...]] = (
+        {"role": "user", "content": f"Look up {EMAIL} for {NAME} ({marker})"},
+    )
+    tools: Final[tuple[ToolParam, ...]] = (
+        {"name": "lookup_profile", "input_schema": {"type": "object", "properties": {"who": {"type": "array"}}}},
+    )
+    extra: Final = {"guardrails": [TOKEN_MAP, TOKEN_MAP_NAMES]}
+    _ = rig.provider.drain()
+    _ = rig.pii.drain()
+    with Anthropic(
+        api_key=rig.gateway.key,
+        base_url=str(rig.gateway.client.base_url),
+        max_retries=0,
+        http_client=httpx.Client(trust_env=False, timeout=30),
+    ) as client:
+        if stream:
+            with client.messages.stream(
+                model=MODEL, max_tokens=256, messages=messages, tools=tools, extra_body=extra
+            ) as events:
+                answer = events.get_final_message()
+        else:
+            answer = client.messages.create(model=MODEL, max_tokens=256, messages=messages, tools=tools, extra_body=extra)
+
+    assert [part.text for part in answer.content if part.type == "text"] == [f"Writing to {EMAIL} and {NAME}."]
+    assert [(part.name, part.input) for part in answer.content if part.type == "tool_use"] == [
+        ("lookup_profile", {"who": [EMAIL, NAME]})
+    ]
+    sent: Final = _provider_bodies(rig)
+    assert len(sent) == 1 and EMAIL_PLACEHOLDER in sent[0] and EMAIL not in sent[0], sent
+    assert _guardrail_calls(rig) == ["request", "request"]
+    _assert_the_logs_keep_the_placeholders(rig, marker, EMAIL, NAME_FRAGMENT)
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
