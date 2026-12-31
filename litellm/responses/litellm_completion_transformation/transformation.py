@@ -1090,6 +1090,18 @@ def _finished_search_results_by_search_id(
     )
 
 
+def _searches_with_a_late_result(
+    input_items: Sequence[Mapping[str, object]], late_hosted_tool_results: Mapping[str, Mapping[str, object]]
+) -> frozenset[str]:
+    return frozenset(
+        search_id
+        for item in input_items
+        if _is_unrun_hosted_search(item)
+        and isinstance(search_id := item.get("id"), str)
+        and search_id in late_hosted_tool_results
+    )
+
+
 def _without_encrypted_content(input_item: Mapping[str, object]) -> Mapping[str, object]:
     return {key: value for key, value in input_item.items() if key != "encrypted_content"}
 
@@ -1920,6 +1932,7 @@ def _replayed_web_search(
     search: ResponseFunctionWebSearch,
     late_hosted_tool_results: Mapping[str, Mapping[str, object]],
     finished_search_results: Mapping[str, Mapping[str, object]],
+    searches_replayed_as_claude_blocks: Container[str],
 ) -> GenericChatCompletionMessage | ChatCompletionResponseMessage:
     finished_search: Final = _finished_claude_search_with_its_result(search, finished_search_results)
     if finished_search is not None:
@@ -1930,7 +1943,7 @@ def _replayed_web_search(
     if pending_server_tool_call is None and late_result is not None:
         return ChatCompletionResponseMessage(
             role="assistant",
-            content=hosted_search_text,
+            content=None if search.id in searches_replayed_as_claude_blocks else hosted_search_text,
             provider_specific_fields={"web_search_results": [late_result]},
         )
     if pending_server_tool_call is None:
@@ -2801,6 +2814,11 @@ class LiteLLMCompletionResponsesConfig:
                 if claude_search_results_provider is None
                 else _finished_search_results_by_search_id(input, claude_search_results_provider)
             )
+            searches_replayed_as_claude_blocks: Final = (
+                frozenset[str]()
+                if claude_search_results_provider is None
+                else _searches_with_a_late_result(input_items, late_hosted_tool_results)
+            )
             turns: Final = tuple(accumulate(int(_starts_a_turn(item)) for item in input_items))
             turns_with_an_unreplayed_tool_step: Final = (
                 frozenset[int]()
@@ -2828,6 +2846,7 @@ class LiteLLMCompletionResponsesConfig:
                         input_item=_input,
                         late_hosted_tool_results=late_hosted_tool_results,
                         finished_search_results=finished_search_results,
+                        searches_replayed_as_claude_blocks=searches_replayed_as_claude_blocks,
                         replay_reasoning=replay_reasoning,
                         native_compaction=native_compaction,
                         self_named_namespace_members=self_named_namespace_members,
@@ -3646,6 +3665,7 @@ class LiteLLMCompletionResponsesConfig:
         use_tool_call_cache: bool = True,
         late_hosted_tool_results: Mapping[str, Mapping[str, object]] = MappingProxyType({}),
         finished_search_results: Mapping[str, Mapping[str, object]] = _NO_SEARCH_RESULTS,
+        searches_replayed_as_claude_blocks: Container[str] = frozenset(),
     ) -> list[AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage]:
         """
         Transform a Responses API input item into a Chat Completion message
@@ -3678,7 +3698,11 @@ class LiteLLMCompletionResponsesConfig:
                         content=_HOSTED_WEB_SEARCH_TEXT_PREFIX + replay.model_dump_json(exclude_none=True),
                     )
                 ]
-            return [_replayed_web_search(search, late_hosted_tool_results, finished_search_results)]
+            return [
+                _replayed_web_search(
+                    search, late_hosted_tool_results, finished_search_results, searches_replayed_as_claude_blocks
+                )
+            ]
         if LiteLLMCompletionResponsesConfig._is_input_item_tool_call_output(input_item):
             # handle executed tool call results
             return (
