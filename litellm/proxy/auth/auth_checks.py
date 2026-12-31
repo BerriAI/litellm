@@ -1062,16 +1062,16 @@ async def check_tools_allowlist(
 
     if valid_token is None:
         return
-    checked_route, checked_body = _tool_check_target(route, request_body)
-    call_types: Final = get_call_types_for_route(checked_route)
-    if not call_types or not any(ct.value in TOOL_CAPABLE_CALL_TYPES for ct in call_types):
-        return
     key_meta: Final = (valid_token.metadata or {}) if isinstance(valid_token.metadata, dict) else {}
     team_meta: Final = (valid_token.team_metadata or {}) if isinstance(valid_token.team_metadata, dict) else {}
     key_allowed: Final = key_meta.get("allowed_tools")
     team_allowed: Final = team_meta.get("allowed_tools")
     effective: Final = key_allowed if (isinstance(key_allowed, list) and len(key_allowed) > 0) else team_allowed
     if not isinstance(effective, list) or len(effective) == 0:
+        return
+    checked_route, checked_body = _tool_check_target(route, request_body)
+    call_types: Final = get_call_types_for_route(checked_route)
+    if not call_types or not any(ct.value in TOOL_CAPABLE_CALL_TYPES for ct in call_types):
         return
     tool_names: Final = extract_request_tool_names(checked_route, dict(checked_body))
     if not tool_names:

@@ -706,3 +706,22 @@ async def test_claude_code_gateway_messages_route_refuses_a_tool_outside_the_all
 
     assert exc_info.value.type == ProxyErrorTypes.tool_access_denied
     assert "run_sql" in str(exc_info.value.message)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata", ({}, {"allowed_tools": ["get_weather"]}))
+@pytest.mark.parametrize("malformed_type", (["function"], {"kind": "function"}))
+async def test_cursor_route_with_a_non_string_tool_type_is_left_to_the_endpoint(
+    metadata: dict[str, object], malformed_type: object
+) -> None:
+    body: Final = {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": malformed_type}]}
+
+    assert (
+        await check_tools_allowlist(
+            request_body=body,
+            valid_token=_token(metadata=metadata),
+            team_object=None,
+            route="/cursor/chat/completions",
+        )
+        is None
+    )

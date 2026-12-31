@@ -297,7 +297,7 @@ def _convert_tool_envelope(obj: object, *, to_chat: bool) -> object:
     if not isinstance(obj, dict):
         return obj
     tool_type: Final = obj.get("type")
-    payload_keys: Final = _TOOL_PAYLOAD_KEYS.get(tool_type)
+    payload_keys: Final = _TOOL_PAYLOAD_KEYS.get(tool_type) if isinstance(tool_type, str) else None
     if payload_keys is None:
         return obj
     nested: Final = obj.get(tool_type)
