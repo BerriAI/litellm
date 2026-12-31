@@ -4389,6 +4389,84 @@ async def test_apply_guardrail_text_units_per_second_throttle_retries_without_sp
     assert [output.get("text") for output in result.get("outputs") or []] == ["scanned"]
 
 
+_TEXT_UNITS_PER_SECOND_THROTTLE: Final = httpx.Response(
+    429,
+    json={
+        "message": "Too many requests sent to ApplyGuardrail: On-demand ApplyGuardrail content filter "
+        "policy (Classic tier) text units per second limit exceeded."
+    },
+)
+"""The 429 a live us-west-1 content filter guardrail returns for one 30,000
+character call, which alone is over its per-second text-unit quota."""
+
+
+def _bedrock_guardrail_answering(bedrock: Callable[[httpx.Request], httpx.Response]) -> BedrockGuardrail:
+    return BedrockGuardrail(
+        guardrail_name="test-bedrock-guard",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        aws_region_name="us-west-1",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(bedrock)),
+    )
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_text_units_per_second_throttle_splits_text_over_the_chunk_budget():
+    """One call larger than the per-second quota is throttled however long the
+    proxy waits, so text over the chunk budget is split instead of retried whole,
+    and every piece is scanned."""
+    text: Final = "word " * 6000
+    posted_texts: Final[list[str]] = []
+
+    def bedrock(request: httpx.Request) -> httpx.Response:
+        posted = json.loads(request.content)["content"][0]["text"]["text"]
+        posted_texts.append(posted)
+        if len(posted) > BEDROCK_APPLY_GUARDRAIL_CHUNK_BUDGET_CHARS:
+            return _TEXT_UNITS_PER_SECOND_THROTTLE
+        return httpx.Response(200, json={"action": "NONE", "outputs": [{"text": posted}], "assessments": []})
+
+    result: Final = await _bedrock_guardrail_answering(bedrock).make_bedrock_api_request(
+        source="INPUT",
+        messages=[{"role": "user", "content": text}],
+        request_data={"model": "bedrock-nova-micro"},
+    )
+
+    assert len(text) == 30000
+    assert posted_texts == [text, text[:15000], text[15000:]]
+    assert "".join(output.get("text") or "" for output in result.get("outputs") or []) == text
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_text_units_per_second_throttle_retries_grounding_content_over_the_chunk_budget():
+    """Contextual grounding content cannot be split, so a throttle on it is
+    retried whole even when it is longer than the chunk budget."""
+    source_text: Final = "word " * 6000
+    posted_contents: Final[list[list[dict[str, object]]]] = []
+
+    def bedrock(request: httpx.Request) -> httpx.Response:
+        posted_contents.append(json.loads(request.content)["content"])
+        if len(posted_contents) == 1:
+            return _TEXT_UNITS_PER_SECOND_THROTTLE
+        return httpx.Response(200, json={"action": "NONE", "outputs": [], "assessments": []})
+
+    result: Final = await _bedrock_guardrail_answering(bedrock).make_bedrock_api_request(
+        source="OUTPUT",
+        response=_model_response(_GROUNDING_RESPONSE_TEXT),
+        messages=[
+            {"role": "system", "content": [{"type": "grounding_source", "text": source_text}]},
+            {"role": "user", "content": [{"type": "query", "text": _GROUNDING_QUERY_TEXT}]},
+        ],
+        request_data={"model": "bedrock-nova-micro"},
+    )
+
+    assert len(posted_contents) == 2
+    assert posted_contents[0] == posted_contents[1]
+    assert posted_contents[0][0]["text"] == {"text": source_text, "qualifiers": ["grounding_source"]}
+    assert result.get("action") == "NONE"
+
+
 @pytest.mark.asyncio
 async def test_apply_guardrail_chunking_logs_exactly_once_as_success():
     """A too-large 400 that is recovered by chunking must not leave behind a
