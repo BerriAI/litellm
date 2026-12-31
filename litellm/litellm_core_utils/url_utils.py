@@ -162,15 +162,6 @@ def redact_key_query(query: str) -> str:
     return "&".join(_redacted_piece(segment) for segment in query.split("&"))
 
 
-def redact_key_query_param(url: str) -> str:
-    before_fragment, hash_mark, fragment = url.partition("#")
-    base, question_mark, query = before_fragment.partition("?")
-    masked: Final = redact_key_query(query)
-    if not question_mark or masked == query:
-        return url
-    return f"{base}?{masked}{hash_mark}{fragment}"
-
-
 def redact_key_query_suffix(url: str, query: str) -> str:
     suffix: Final = f"?{query}"
     if query and url.endswith(suffix):

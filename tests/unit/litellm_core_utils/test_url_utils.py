@@ -26,7 +26,6 @@ from litellm.litellm_core_utils.url_utils import (
     join_api_base,
     redact_key_params_anywhere,
     redact_key_query,
-    redact_key_query_param,
     redact_key_query_suffix,
     validate_url,
 )
@@ -1386,14 +1385,18 @@ _QUERY_KEY: Final = "query-key-of-the-caller"
         ),
         (
             f"http://localhost:4000/v1beta/models#key={_QUERY_KEY}",
-            f"http://localhost:4000/v1beta/models#key={_QUERY_KEY}",
+            f"http://localhost:4000/v1beta/models#key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"https://upstream.test/v1beta/models/m&key={_QUERY_KEY}:generateContent",
+            f"https://upstream.test/v1beta/models/m&key={REDACTED_HEADER_VALUE}",
         ),
     ],
 )
-def test_redact_key_query_param_masks_every_key_value_and_leaves_urls_without_one_untouched(
+def test_redact_key_params_anywhere_masks_every_key_value_and_leaves_urls_without_one_untouched(
     url: str, logged: str
 ) -> None:
-    assert redact_key_query_param(url) == logged
+    assert redact_key_params_anywhere(url) == logged
 
 
 @pytest.mark.parametrize(

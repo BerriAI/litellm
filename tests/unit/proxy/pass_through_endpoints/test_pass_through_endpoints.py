@@ -16908,6 +16908,12 @@ _UPSTREAM: Final = "https://upstream.example.test/v1beta/models"
             f"{_UPSTREAM}?key={REDACTED_HEADER_VALUE}",
             f"{_UPSTREAM}?key={REDACTED_HEADER_VALUE}",
         ),
+        (
+            f"{_UPSTREAM}/m&key=query-key-of-the-caller:generateContent",
+            "",
+            f"{_UPSTREAM}/m&key={REDACTED_HEADER_VALUE}",
+            f"{_UPSTREAM}/m&key={REDACTED_HEADER_VALUE}",
+        ),
     ],
 )
 async def test_pass_through_logs_the_upstream_url_with_its_key_query_masked(

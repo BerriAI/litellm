@@ -109,7 +109,7 @@ from litellm.litellm_core_utils.socket_logging import SocketLogging
 from litellm.litellm_core_utils.url_utils import (
     SSRFError,
     async_safe_send,
-    redact_key_query_param,
+    redact_key_params_anywhere,
     redact_key_query_suffix,
 )
 from litellm.llms.anthropic.common_utils import (
@@ -2167,7 +2167,7 @@ async def pass_through_request(
         )
         async_client: Final = async_client_obj.client
         passthrough_logging_payload: Final = PassthroughStandardLoggingPayload(
-            url=redact_key_query_param(str(url)),
+            url=redact_key_params_anywhere(str(url)),
             request_body=_parsed_body,
             request_method=getattr(request, "method", None),
             cost_per_request=cost_per_request,
@@ -3982,7 +3982,7 @@ async def websocket_passthrough_request(
 
     def new_call_payload() -> PassthroughStandardLoggingPayload:
         return PassthroughStandardLoggingPayload(
-            url=redact_key_query_param(target),
+            url=redact_key_params_anywhere(target),
             request_body={},
             request_method="WEBSOCKET",
             cost_per_request=cost_per_request,
@@ -4041,7 +4041,7 @@ async def websocket_passthrough_request(
             api_key="",
             additional_args={
                 "complete_input_dict": {},
-                "api_base": redact_key_query_param(target),
+                "api_base": redact_key_params_anywhere(target),
                 "headers": upstream_headers,
             },
         )
