@@ -132,6 +132,7 @@ DEPLOYMENT_PARAM_CLASSIFICATION: Final[Mapping[str, Classification]] = MappingPr
         "default_api_key_tpm_limit": NotSecret("rate limit number"),
         "default_api_key_rpm_limit": NotSecret("rate limit number"),
         "tpm_counts_cached_tokens": NotSecret("boolean switch for counting cache reads in a rate limit"),
+        "fit_thinking_budget_to_max_tokens": NotSecret("boolean switch for fitting a thinking budget under max_tokens"),
         "valkey_password": Unplanted(),
         "anthropic_identity_token": Unplanted(),
         "anthropic_identity_token_file": Unplanted(),
@@ -160,6 +161,7 @@ REQUEST_BODY_PARAM_CLASSIFICATION: Final[Mapping[str, Classification]] = Mapping
         "default_api_key_tpm_limit": NotSecret("rate limit number"),
         "default_api_key_rpm_limit": NotSecret("rate limit number"),
         "tpm_counts_cached_tokens": NotSecret("boolean switch for counting cache reads in a rate limit"),
+        "fit_thinking_budget_to_max_tokens": NotSecret("boolean switch for fitting a thinking budget under max_tokens"),
     }
 )
 
