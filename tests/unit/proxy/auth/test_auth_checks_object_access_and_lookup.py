@@ -13820,16 +13820,17 @@ async def test_one_rows_skipped_email_does_not_hold_back_another_rows_fill() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("agent_team_id", ["team-x", "team-y", None])
 @pytest.mark.parametrize(
-    ("agent_team_id", "user_models", "model", "allowed"),
+    ("user_models", "model", "allowed"),
     [
-        ("team-x", ["my-tag"], "dup-name", False),
-        ("team-y", ["my-tag"], "dup-name", True),
-        ("team-y", ["all-team-models"], "shared-global", False),
+        (["my-tag"], "dup-name", False),
+        (["my-tag"], "shared-name", True),
+        (["all-team-models"], "shared-name", False),
     ],
 )
-async def test_agent_key_acting_for_a_teamless_user_reads_the_agent_teams_deployments(
-    agent_team_id: str, user_models: list[str], model: str, allowed: bool
+async def test_agent_key_acting_for_a_teamless_user_reaches_only_what_the_users_own_key_reaches(
+    agent_team_id: str | None, user_models: list[str], model: str, allowed: bool
 ) -> None:
     from litellm import Router
 
@@ -13843,12 +13844,18 @@ async def test_agent_key_acting_for_a_teamless_user_reads_the_agent_teams_deploy
                 }
                 for owner, group in (("team-x", "other-tag"), ("team-y", "my-tag"))
             ),
-            {"model_name": "shared-global", "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"}},
+            {
+                "model_name": "shared-name",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"},
+                "model_info": {"id": "shared-name-global", "access_groups": ["my-tag"]},
+            },
         ]
     )
     agent_key: Final = UserAPIKeyAuth(token="agent-token", agent_id="agent-1", team_id=agent_team_id)
     agent_key.agent_caller = AgentCaller(user_id="alice", team_id=None)
-    load_team, load_user, _ = _caller_loaders(None, LiteLLM_UserTable(user_id="alice", models=user_models))
+    load_team, load_user, _ = _caller_loaders(
+        None, LiteLLM_UserTable(user_id="alice", user_role=LitellmUserRoles.INTERNAL_USER.value, models=user_models)
+    )
     check: Final = _check_agent_caller_model_access(
         model=model,
         valid_token=agent_key,
@@ -13862,32 +13869,6 @@ async def test_agent_key_acting_for_a_teamless_user_reads_the_agent_teams_deploy
     if allowed:
         await check
         return
-    with pytest.raises(ProxyException):
+    with pytest.raises(ProxyException) as refused:
         await check
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("agent_team_id", "allowed"), [("team-b", True), (None, False)])
-async def test_agent_key_acting_for_a_teamless_user_judges_the_copy_the_agents_team_reaches(
-    agent_team_id: str | None, allowed: bool
-) -> None:
-    agent_key: Final = UserAPIKeyAuth(token="agent-token", agent_id="agent-1", team_id=agent_team_id)
-    agent_key.agent_caller = AgentCaller(user_id="u-1", team_id=None)
-    load_team, load_user, _ = _caller_loaders(
-        None, LiteLLM_UserTable(user_id="u-1", user_role=LitellmUserRoles.INTERNAL_USER.value, models=["team-group"])
-    )
-    check: Final = _check_agent_caller_model_access(
-        model="model_name_team-b_1",
-        valid_token=agent_key,
-        llm_router=_router_with_only_team_bs_deployment_in("team-group"),
-        prisma_client=None,
-        user_api_key_cache=UserApiKeyCache(),
-        proxy_logging_obj=MagicMock(),
-        load_team=load_team,
-        load_user=load_user,
-    )
-    if allowed:
-        await check
-        return
-    with pytest.raises(ProxyException):
-        await check
+    assert refused.value.type == ProxyErrorTypes.user_model_access_denied

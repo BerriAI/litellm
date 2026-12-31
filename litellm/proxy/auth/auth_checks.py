@@ -5646,10 +5646,7 @@ async def _check_agent_caller_model_access(
         llm_router=llm_router,
         user_object=caller_user,
         key_model_aliases=caller_key_model_aliases,
-        team_id=valid_token.team_id,
-        teamless_caller=teamless_caller_auth(
-            caller_auth.model_copy(update={"user_role": caller_user.user_role, "team_id": valid_token.team_id})
-        ),
+        teamless_caller=teamless_caller_auth(caller_auth.model_copy(update={"user_role": caller_user.user_role})),
     )
 
 
@@ -6430,7 +6427,6 @@ async def can_user_call_model(
     llm_router: Router | None,
     user_object: LiteLLM_UserTable | None,
     key_model_aliases: Mapping[str, str] | None = None,
-    team_id: str | None = None,
     teamless_caller: UserAPIKeyAuth | None = None,
 ) -> Literal[True]:
     from litellm.proxy.auth.resolvers.grants import (
@@ -6472,7 +6468,6 @@ async def can_user_call_model(
                 model=model,
                 llm_router=llm_router,
                 models=list(models),
-                team_id=team_id,
                 key_model_aliases=key_model_aliases,
                 object_type="user",
                 teamless_caller=teamless_caller,
