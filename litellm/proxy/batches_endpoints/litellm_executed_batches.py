@@ -48,7 +48,7 @@ from litellm.proxy.litellm_pre_call_utils import (
 )
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
-from litellm.proxy.route_llm_request import route_user_config_request
+from litellm.proxy.route_llm_request import route_user_config_request, sets_own_credentials
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -763,7 +763,7 @@ class LiteLLMExecutedBatchRunner:
             }
         )
         user_config: Final = user_config_without_proxy_owned_metadata(body.get("user_config"))
-        if user_config is None:
+        if user_config is None or sets_own_credentials(body):
             return _dump(await self._router_call(run.endpoint)(**params))
         return _dump(
             await route_user_config_request(

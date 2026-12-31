@@ -1178,6 +1178,50 @@ async def test_route_request_never_forwards_router_settings_override(
     )
 
 
+@pytest.mark.parametrize(
+    "credential, upstream_base",
+    [
+        pytest.param({"api_key": "sk-from-the-request"}, _PROXY_DEPLOYMENT_BASE, id="request-api-key"),
+        pytest.param(
+            {"api_base": "https://clientside.example/v1"}, "https://clientside.example/v1", id="request-api-base"
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_request_with_its_own_credentials_never_sends_its_user_config_upstream(
+    monkeypatch: pytest.MonkeyPatch, credential: dict[str, str], upstream_base: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    user_config: Final = {
+        "model_list": [
+            {
+                "model_name": "gpt-3.5-turbo",
+                "litellm_params": {
+                    "model": "openai/gpt-3.5-turbo",
+                    "api_key": "sk-user-config",
+                    "api_base": "https://user-config.example/v1",
+                },
+            }
+        ],
+    }
+    data: Final = {
+        "model": "gpt-3.5-turbo",
+        "messages": list(_HELLO_MESSAGES),
+        "user_config": user_config,
+        **credential,
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(f"{upstream_base}/chat/completions").mock(
+            return_value=_chat_completion_response("gpt-3.5-turbo")
+        )
+        await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    sent_bodies: Final = [json.loads(call.request.content) for call in upstream.calls]
+    assert len(sent_bodies) == 1, [str(call.request.url) for call in respx_mock.calls]
+    assert "user_config" not in sent_bodies[0], sent_bodies
+
+
 @pytest.mark.parametrize("extra_body", [{}, {"api_key": "sk-from-pre-call-hook"}], ids=["router", "clientside-api-key"])
 @pytest.mark.asyncio
 async def test_route_request_treats_null_router_settings_override_as_absent(

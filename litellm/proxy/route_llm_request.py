@@ -143,14 +143,20 @@ async def _route_user_config_request(
     filtered_config: Final = _keeping_unbalanceable_deployments(
         _router_init_config(sent_config if checked_config is None else checked_config)
     )
-    logging_obj: Final = _request_logging_obj(JSON_OBJECT_ADAPTER.validate_python(data), route_type)
+    sent_request: Final = JSON_OBJECT_ADAPTER.validate_python(data)
+    logging_obj, kept_keys = _request_logging_setup(sent_request, route_type)
     cached_router: Final = user_config_routers.get(filtered_config, lambda: _request_router(filtered_config))
     cached_router.observe(logging_obj)
-    return await _named_endpoint(cached_router, route_type)(**{**data, "litellm_logging_obj": logging_obj})
+    request: Final = {key: value for key, value in sent_request.items() if key in kept_keys}
+    return await _named_endpoint(cached_router, route_type)(**{**request, "litellm_logging_obj": logging_obj})
 
 
 async def route_user_config_request(data: Mapping[str, object], route_type: str) -> object:
     return await _route_user_config_request(dict(data), route_type)
+
+
+def sets_own_credentials(request: Mapping[str, object]) -> bool:
+    return not is_blank_credential(request.get("api_key")) or not is_blank_credential(request.get("api_base"))
 
 
 def _request_router(router_config: Mapping[str, object]) -> LitellmRouter:
@@ -253,18 +259,20 @@ def _router_init_config(router_config: Mapping[str, object]) -> Mapping[str, obj
     return {k: v for k, v in router_config.items() if k in valid_args}
 
 
-def _request_logging_obj(data: Mapping[str, object], route_type: str) -> LiteLLMLoggingObj:
+def _request_logging_setup(data: Mapping[str, object], route_type: str) -> tuple[LiteLLMLoggingObj, frozenset[str]]:
+    """``function_setup`` moves the request's own ``callbacks``, ``success_callback`` and ``failure_callback`` onto
+    the logging object, so the request is routed with only the keys it kept, never sending those to the provider."""
     arrived_with: Final = data.get("litellm_logging_obj")
     if isinstance(arrived_with, LiteLLMLoggingObj):
-        return arrived_with
-    logging_obj, _ = litellm.utils.function_setup(
+        return arrived_with, frozenset(data)
+    logging_obj, setup_kwargs = litellm.utils.function_setup(
         original_function=route_type,
         rules_obj=litellm.utils.Rules(),
         start_time=datetime.now(),  # noqa: DTZ005  # Logging subtracts it from naive end times
         is_async_call=True,
         **{"litellm_call_id": str(uuid4()), **data},
     )
-    return logging_obj
+    return logging_obj, frozenset(setup_kwargs)
 
 
 def _is_a2a_agent_model(model_name: object) -> bool:
@@ -1319,13 +1327,15 @@ async def _route_request_single_attempt(
         if "generationConfig" in data and "config" not in data:
             data["config"] = data.pop("generationConfig")
     request_fields: Final = _REQUEST_FIELDS.validate_python(data)
-    if not is_blank_credential(request_fields.get("api_key")) or not is_blank_credential(
-        request_fields.get("api_base")
-    ):
+    if sets_own_credentials(request_fields):
         if llm_router is not None:
-            return _named_endpoint(llm_router, route_type)(**data)
+            return _named_endpoint(llm_router, route_type)(
+                **{key: value for key, value in request_fields.items() if key != "user_config"}
+            )
         else:
-            return direct_litellm_endpoint()(**direct_litellm_kwargs())
+            return direct_litellm_endpoint()(
+                **{key: value for key, value in direct_litellm_kwargs().items() if key != "user_config"}
+            )
 
     elif (
         route_type == "acompletion"

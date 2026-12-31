@@ -1598,6 +1598,42 @@ async def test_chat_row_with_a_null_user_config_runs_on_the_batch_deployment_wit
     assert "user_config" not in row.batch_deployment_bodies[0]
 
 
+async def test_chat_row_with_user_config_never_sends_its_callback_fields_upstream(httpx_transport: None) -> None:
+    row: Final = await run_chat_row_through_a_router(
+        {"user_config": caller_user_config(BATCH_MODEL), "callbacks": [], "success_callback": [], "failure_callback": []}
+    )
+
+    assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert [body["model"] for body in row.caller_deployment_bodies] == ["caller-model"]
+    assert {"callbacks", "success_callback", "failure_callback"}.isdisjoint(row.caller_deployment_bodies[0])
+
+
+async def test_chat_row_with_its_own_api_key_runs_on_the_batch_deployment_like_the_chat_route(
+    httpx_transport: None,
+) -> None:
+    row: Final = await run_chat_row_through_a_router(
+        {"api_key": "<LINE_KEY>", "user_config": caller_user_config(BATCH_MODEL)}
+    )
+
+    assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert row.caller_deployment_bodies == ()
+    assert [body["model"] for body in row.batch_deployment_bodies] == ["upstream-model"]
+    assert "user_config" not in row.batch_deployment_bodies[0]
+
+
+async def test_chat_row_with_its_own_api_base_sends_the_batch_model_there_like_the_chat_route(
+    httpx_transport: None,
+) -> None:
+    row: Final = await run_chat_row_through_a_router(
+        {"api_base": CALLER_BASE, "user_config": caller_user_config(BATCH_MODEL)}
+    )
+
+    assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert row.batch_deployment_bodies == ()
+    assert [body["model"] for body in row.caller_deployment_bodies] == ["upstream-model"]
+    assert "user_config" not in row.caller_deployment_bodies[0]
+
+
 async def test_cancel_unknown_batch_is_404() -> None:
     harness = make_runner()
     with pytest.raises(ProxyException) as raised:
