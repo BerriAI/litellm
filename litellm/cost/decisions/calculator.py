@@ -1,11 +1,34 @@
 from typing import Final
 
 import litellm
+from litellm.constants import NATIVE_DECISIONS_RESPONSE
 from litellm.cost.shared.decisions_pricing import decisions_pricing_fields, decisions_request_price
 from litellm.cost.shared.model_resolution import model_info_with_rates
 from litellm.cost.shared.token_cost import generic_cost_per_token
+from litellm.types.decisions import OpenAIDecisionResponse, OpenAIDecisionUsage
 from litellm.types.utils import ModelInfo, Usage
 from litellm.utils import cached_model_info_for_call
+
+
+def without_unbilled_provider_fields(completion_response: object) -> object:
+    if not isinstance(completion_response, OpenAIDecisionResponse) or (
+        completion_response.hidden_params.get(NATIVE_DECISIONS_RESPONSE) is not True
+    ):
+        return completion_response
+    usage: Final = completion_response.usage
+    billed: Final = OpenAIDecisionResponse(
+        model=completion_response.model,
+        answers=completion_response.answers,
+        usage=OpenAIDecisionUsage(
+            input_tokens=usage.input_tokens,
+            input_tokens_details=usage.input_tokens_details,
+            output_tokens=usage.output_tokens,
+            output_tokens_details=usage.output_tokens_details,
+            total_tokens=usage.total_tokens,
+        ),
+    )
+    billed.set_hidden_params(completion_response.hidden_params)
+    return billed
 
 
 def decisions_cost(

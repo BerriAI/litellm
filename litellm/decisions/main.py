@@ -13,6 +13,7 @@ from litellm.decisions.call import (
     DecisionsDocumentInputs,
     DecisionsPromptCacheOptions,
     DecisionsVideoClips,
+    NativeOpenAIDecisionsCall,
     OpenAIDecisionQuestions,
     OpenAIDecisionRequestFields,
     RequestFields,
@@ -29,9 +30,6 @@ from litellm.utils import client
 
 _STATE_ADAPTER: Final[TypeAdapter[DecisionsJSON | None]] = TypeAdapter(DecisionsJSON | None)
 _SYSTEMONE_QUESTIONS_ADAPTER: Final[TypeAdapter[SystemOneQuestions | None]] = TypeAdapter(SystemOneQuestions | None)
-_OPENAI_QUESTIONS_ADAPTER: Final[TypeAdapter[OpenAIDecisionQuestions | None]] = TypeAdapter(
-    OpenAIDecisionQuestions | None
-)
 _SYSTEMONE_FIELDS: Final = frozenset({"state", "images", "assets"})
 
 
@@ -51,12 +49,13 @@ def _request_fields(
         reject_images_next_to_input(model=model, kwargs=kwargs)
         return OpenAIDecisionRequestFields(
             input=decision_input,
-            questions=_OPENAI_QUESTIONS_ADAPTER.validate_python(questions),
+            questions=questions,
             audio=audio,
             videos=videos,
             documents=documents,
             prompt_cache_key=prompt_cache_key,
             prompt_cache_options=prompt_cache_options,
+            assets=kwargs.get("assets"),
         )
     warnings.warn(
         "litellm.decisions(state=...) is deprecated, call litellm.systemone for the System One request format",
@@ -91,7 +90,7 @@ def _prepare_decisions_call(
     extra_headers: Mapping[str, str] | None,
     kwargs: Mapping[str, object],
     documents: DecisionsDocumentInputs | None = None,
-) -> DecisionsCall:
+) -> DecisionsCall | NativeOpenAIDecisionsCall:
     log_caller_request(
         kwargs,
         {

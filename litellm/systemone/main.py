@@ -12,6 +12,7 @@ from litellm.decisions.call import (
     DecisionsDocumentInputs,
     DecisionsImages,
     DecisionsVideoClips,
+    NativeOpenAIDecisionsCall,
     SystemOneQuestions,
     SystemOneRequestFields,
     asend,
@@ -41,7 +42,7 @@ def _prepare_systemone_call(
     extra_headers: Mapping[str, str] | None,
     kwargs: Mapping[str, object],
     documents: DecisionsDocumentInputs | None = None,
-) -> DecisionsCall:
+) -> DecisionsCall | NativeOpenAIDecisionsCall:
     fields: Final = SystemOneRequestFields(
         state=state, questions=questions, images=images, assets=assets, audio=audio, videos=videos, documents=documents
     )

@@ -5271,10 +5271,16 @@ export interface paths {
          *     Question types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with
          *     `probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the
          *     `instructions` describe with its `confidence`, or null when the model finds no such object, plus a `found`
-         *     score when the provider sends one). Requests that break these rules are rejected with a 400 before
-         *     any provider is called. `model` is any decision model in the proxy
-         *     model list. System One decision models accept this format too, LiteLLM translates the request and the
-         *     answers. Streaming is not supported.
+         *     score when the provider sends one). `model` is any decision model in the proxy model list. `input` is
+         *     checked against the schema below, and an item type or item field outside it is rejected with a 400. OpenAI and
+         *     Azure decision models get the request body as sent, minus LiteLLM settings and with `model` set to the
+         *     deployment's model, and return OpenAI's answers as sent, so new top-level fields, question fields and question
+         *     types work without a LiteLLM update. With `drop_params`, chat completion settings such as `temperature` and
+         *     `max_tokens` are left out for them. Other decision models accept this format too and LiteLLM translates the
+         *     request and the answers. A question they cannot hold is rejected with a 400 before the provider is called, and
+         *     with `drop_params` the question fields and instruction parts they cannot hold are dropped instead when the
+         *     question still stands. They also reject assistant messages, tool calls and tool call outputs, or drop them with
+         *     `drop_params` when other input remains. Streaming is not supported.
          *
          *     [Docs](https://docs.litellm.ai/docs/decisions)
          */
@@ -22936,10 +22942,16 @@ export interface paths {
          *     Question types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with
          *     `probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the
          *     `instructions` describe with its `confidence`, or null when the model finds no such object, plus a `found`
-         *     score when the provider sends one). Requests that break these rules are rejected with a 400 before
-         *     any provider is called. `model` is any decision model in the proxy
-         *     model list. System One decision models accept this format too, LiteLLM translates the request and the
-         *     answers. Streaming is not supported.
+         *     score when the provider sends one). `model` is any decision model in the proxy model list. `input` is
+         *     checked against the schema below, and an item type or item field outside it is rejected with a 400. OpenAI and
+         *     Azure decision models get the request body as sent, minus LiteLLM settings and with `model` set to the
+         *     deployment's model, and return OpenAI's answers as sent, so new top-level fields, question fields and question
+         *     types work without a LiteLLM update. With `drop_params`, chat completion settings such as `temperature` and
+         *     `max_tokens` are left out for them. Other decision models accept this format too and LiteLLM translates the
+         *     request and the answers. A question they cannot hold is rejected with a 400 before the provider is called, and
+         *     with `drop_params` the question fields and instruction parts they cannot hold are dropped instead when the
+         *     question still stands. They also reject assistant messages, tool calls and tool call outputs, or drop them with
+         *     `drop_params` when other input remains. Streaming is not supported.
          *
          *     [Docs](https://docs.litellm.ai/docs/decisions)
          */
@@ -47097,10 +47109,13 @@ export interface components {
             /** Name */
             name: string | null;
             /**
-             * @description discriminator enum property added by openapi-typescript
-             * @enum {string}
+             * Type
+             * @default box
+             * @constant
              */
             type: "box";
+        } & {
+            [key: string]: unknown;
         };
         /** OpenAIChoiceAnswer */
         OpenAIChoiceAnswer: {
@@ -47113,10 +47128,13 @@ export interface components {
             /** Probabilities */
             probabilities: components["schemas"]["OpenAIChoiceProbability"][];
             /**
-             * @description discriminator enum property added by openapi-typescript
-             * @enum {string}
+             * Type
+             * @default choice
+             * @constant
              */
             type: "choice";
+        } & {
+            [key: string]: unknown;
         };
         /** OpenAIChoiceProbability */
         OpenAIChoiceProbability: {
@@ -47124,6 +47142,8 @@ export interface components {
             probability: number;
             /** Value */
             value: string | boolean;
+        } & {
+            [key: string]: unknown;
         };
         /** OpenAIDecisionCacheWriteTokensDetails */
         OpenAIDecisionCacheWriteTokensDetails: {
@@ -47153,6 +47173,8 @@ export interface components {
              * @default 0
              */
             cached_tokens: number;
+        } & {
+            [key: string]: unknown;
         };
         /** OpenAIDecisionOutputTokensDetails */
         OpenAIDecisionOutputTokensDetails: {
@@ -47161,11 +47183,13 @@ export interface components {
              * @default 0
              */
             reasoning_tokens: number;
+        } & {
+            [key: string]: unknown;
         };
         /** OpenAIDecisionResponse */
         OpenAIDecisionResponse: {
             /** Answers */
-            answers: (components["schemas"]["OpenAIPredicateAnswer"] | components["schemas"]["OpenAIChoiceAnswer"] | components["schemas"]["OpenAIScoreAnswer"] | components["schemas"]["OpenAIBoxAnswer"] | components["schemas"]["OpenAIRefusalAnswer"])[];
+            answers: (components["schemas"]["OpenAIPredicateAnswer"] | components["schemas"]["OpenAIChoiceAnswer"] | components["schemas"]["OpenAIScoreAnswer"] | components["schemas"]["OpenAIBoxAnswer"] | components["schemas"]["OpenAIRefusalAnswer"] | components["schemas"]["OpenAIUnknownAnswer"])[];
             /** Model */
             model: string;
             usage: components["schemas"]["OpenAIDecisionUsage"];
@@ -47193,6 +47217,8 @@ export interface components {
             output_tokens_details: components["schemas"]["OpenAIDecisionOutputTokensDetails"];
             /** Total Tokens */
             total_tokens: number;
+        } & {
+            [key: string]: unknown;
         };
         /** OpenAIPredicateAnswer */
         OpenAIPredicateAnswer: {
@@ -47201,20 +47227,26 @@ export interface components {
             /** Probability */
             probability: number;
             /**
-             * @description discriminator enum property added by openapi-typescript
-             * @enum {string}
+             * Type
+             * @default predicate
+             * @constant
              */
             type: "predicate";
+        } & {
+            [key: string]: unknown;
         };
         /** OpenAIRefusalAnswer */
         OpenAIRefusalAnswer: {
             /** Name */
             name: string | null;
             /**
-             * @description discriminator enum property added by openapi-typescript
-             * @enum {string}
+             * Type
+             * @default refusal
+             * @constant
              */
             type: "refusal";
+        } & {
+            [key: string]: unknown;
         };
         /** OpenAIScoreAnswer */
         OpenAIScoreAnswer: {
@@ -47227,10 +47259,13 @@ export interface components {
             /** Score */
             score: number;
             /**
-             * @description discriminator enum property added by openapi-typescript
-             * @enum {string}
+             * Type
+             * @default score
+             * @constant
              */
             type: "score";
+        } & {
+            [key: string]: unknown;
         };
         /** OpenAIScoreProbability */
         OpenAIScoreProbability: {
@@ -47240,6 +47275,8 @@ export interface components {
             probability: number;
             /** Value */
             value: number;
+        } & {
+            [key: string]: unknown;
         };
         /** OpenAIToolSearchToolParam */
         OpenAIToolSearchToolParam: {
@@ -47250,6 +47287,15 @@ export interface components {
              * @constant
              */
             type: "tool_search";
+        };
+        /** OpenAIUnknownAnswer */
+        OpenAIUnknownAnswer: {
+            /** Name */
+            name?: string | null;
+            /** Type */
+            type: string;
+        } & {
+            [key: string]: unknown;
         };
         /**
          * OpenIdConnectSecurityScheme
@@ -69289,9 +69335,9 @@ export interface operations {
                     })[];
                     /**
                      * Input
-                     * @description The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, files, and JSON.
+                     * @description The text being judged, or user, developer, system, and assistant messages, tool calls, and tool call outputs. Developer and system messages are input text. User messages can mix input text, images, files, and JSON. Assistant messages are output text or refusals. Tool call outputs are text or images. Assistant messages, tool calls, and tool call outputs are sent to OpenAI and Azure. Other providers reject them, or drop them with drop_params.
                      */
-                    input: string | {
+                    input: string | ({
                         /** Content */
                         content: string | ({
                             prompt_cache_breakpoint?: ({
@@ -69364,19 +69410,209 @@ export interface operations {
                              */
                             type: "input_json";
                         })[];
+                        /** Id */
+                        id?: string | null;
                         /**
                          * Role
                          * @default user
                          * @enum {string}
                          */
                         role?: "user" | "developer" | "system";
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
                         /**
                          * Type
                          * @default message
                          * @constant
                          */
                         type?: "message";
-                    }[];
+                    } | {
+                        /** Content */
+                        content: string | ({
+                            /** Annotations */
+                            annotations?: {
+                                [key: string]: unknown;
+                            }[] | null;
+                            /** Logprobs */
+                            logprobs?: unknown[] | null;
+                            /** Text */
+                            text: string;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "output_text";
+                        } | {
+                            /** Refusal */
+                            refusal: string;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "refusal";
+                        })[];
+                        /** Id */
+                        id?: string | null;
+                        /** Phase */
+                        phase?: ("commentary" | "final_answer") | null;
+                        /**
+                         * Role
+                         * @constant
+                         */
+                        role: "assistant";
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
+                        /**
+                         * Type
+                         * @default message
+                         * @constant
+                         */
+                        type?: "message";
+                    } | {
+                        /** Arguments */
+                        arguments: string;
+                        /** Call Id */
+                        call_id: string;
+                        /** Id */
+                        id?: string | null;
+                        /** Name */
+                        name: string;
+                        /** Namespace */
+                        namespace?: string | null;
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
+                        /**
+                         * Type
+                         * @constant
+                         */
+                        type: "function_call";
+                    } | {
+                        /** Call Id */
+                        call_id: string;
+                        /** Id */
+                        id?: string | null;
+                        /** Output */
+                        output: string | ({
+                            prompt_cache_breakpoint?: ({
+                                /**
+                                 * Mode
+                                 * @constant
+                                 */
+                                mode: "explicit";
+                                /** Ttl */
+                                ttl?: string | null;
+                            } & {
+                                [key: string]: unknown;
+                            }) | null;
+                            /** Text */
+                            text: string;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "input_text";
+                        } | {
+                            /** Detail */
+                            detail?: string | null;
+                            /** Image Url */
+                            image_url: string;
+                            prompt_cache_breakpoint?: ({
+                                /**
+                                 * Mode
+                                 * @constant
+                                 */
+                                mode: "explicit";
+                                /** Ttl */
+                                ttl?: string | null;
+                            } & {
+                                [key: string]: unknown;
+                            }) | null;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "input_image";
+                        })[];
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
+                        /**
+                         * Type
+                         * @constant
+                         */
+                        type: "function_call_output";
+                    } | {
+                        /** Call Id */
+                        call_id: string;
+                        /** Id */
+                        id?: string | null;
+                        /** Input */
+                        input: string;
+                        /** Name */
+                        name: string;
+                        /** Namespace */
+                        namespace?: string | null;
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
+                        /**
+                         * Type
+                         * @constant
+                         */
+                        type: "custom_tool_call";
+                    } | {
+                        /** Call Id */
+                        call_id: string;
+                        /** Id */
+                        id?: string | null;
+                        /** Output */
+                        output: string | ({
+                            prompt_cache_breakpoint?: ({
+                                /**
+                                 * Mode
+                                 * @constant
+                                 */
+                                mode: "explicit";
+                                /** Ttl */
+                                ttl?: string | null;
+                            } & {
+                                [key: string]: unknown;
+                            }) | null;
+                            /** Text */
+                            text: string;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "input_text";
+                        } | {
+                            /** Detail */
+                            detail?: string | null;
+                            /** Image Url */
+                            image_url: string;
+                            prompt_cache_breakpoint?: ({
+                                /**
+                                 * Mode
+                                 * @constant
+                                 */
+                                mode: "explicit";
+                                /** Ttl */
+                                ttl?: string | null;
+                            } & {
+                                [key: string]: unknown;
+                            }) | null;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "input_image";
+                        })[];
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
+                        /**
+                         * Type
+                         * @constant
+                         */
+                        type: "custom_tool_call_output";
+                    })[];
                     /**
                      * Model
                      * @description A decision model from the proxy model_list
@@ -69397,9 +69633,9 @@ export interface operations {
                     }) | null;
                     /**
                      * Questions
-                     * @description Predicate, choice and score questions. Answers come back in the same order
+                     * @description Questions, answered in the same order. OpenAI and Azure models also take question types and fields that are not listed here
                      */
-                    questions: ({
+                    questions: (({
                         /**
                          * Instructions
                          * @description The yes/no question to ask about the input
@@ -69483,6 +69719,8 @@ export interface operations {
                          * @constant
                          */
                         type: "box";
+                    }) | {
+                        [key: string]: unknown;
                     })[];
                     /**
                      * Safety Identifier
@@ -95180,9 +95418,9 @@ export interface operations {
                     })[];
                     /**
                      * Input
-                     * @description The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, files, and JSON.
+                     * @description The text being judged, or user, developer, system, and assistant messages, tool calls, and tool call outputs. Developer and system messages are input text. User messages can mix input text, images, files, and JSON. Assistant messages are output text or refusals. Tool call outputs are text or images. Assistant messages, tool calls, and tool call outputs are sent to OpenAI and Azure. Other providers reject them, or drop them with drop_params.
                      */
-                    input: string | {
+                    input: string | ({
                         /** Content */
                         content: string | ({
                             prompt_cache_breakpoint?: ({
@@ -95255,19 +95493,209 @@ export interface operations {
                              */
                             type: "input_json";
                         })[];
+                        /** Id */
+                        id?: string | null;
                         /**
                          * Role
                          * @default user
                          * @enum {string}
                          */
                         role?: "user" | "developer" | "system";
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
                         /**
                          * Type
                          * @default message
                          * @constant
                          */
                         type?: "message";
-                    }[];
+                    } | {
+                        /** Content */
+                        content: string | ({
+                            /** Annotations */
+                            annotations?: {
+                                [key: string]: unknown;
+                            }[] | null;
+                            /** Logprobs */
+                            logprobs?: unknown[] | null;
+                            /** Text */
+                            text: string;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "output_text";
+                        } | {
+                            /** Refusal */
+                            refusal: string;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "refusal";
+                        })[];
+                        /** Id */
+                        id?: string | null;
+                        /** Phase */
+                        phase?: ("commentary" | "final_answer") | null;
+                        /**
+                         * Role
+                         * @constant
+                         */
+                        role: "assistant";
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
+                        /**
+                         * Type
+                         * @default message
+                         * @constant
+                         */
+                        type?: "message";
+                    } | {
+                        /** Arguments */
+                        arguments: string;
+                        /** Call Id */
+                        call_id: string;
+                        /** Id */
+                        id?: string | null;
+                        /** Name */
+                        name: string;
+                        /** Namespace */
+                        namespace?: string | null;
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
+                        /**
+                         * Type
+                         * @constant
+                         */
+                        type: "function_call";
+                    } | {
+                        /** Call Id */
+                        call_id: string;
+                        /** Id */
+                        id?: string | null;
+                        /** Output */
+                        output: string | ({
+                            prompt_cache_breakpoint?: ({
+                                /**
+                                 * Mode
+                                 * @constant
+                                 */
+                                mode: "explicit";
+                                /** Ttl */
+                                ttl?: string | null;
+                            } & {
+                                [key: string]: unknown;
+                            }) | null;
+                            /** Text */
+                            text: string;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "input_text";
+                        } | {
+                            /** Detail */
+                            detail?: string | null;
+                            /** Image Url */
+                            image_url: string;
+                            prompt_cache_breakpoint?: ({
+                                /**
+                                 * Mode
+                                 * @constant
+                                 */
+                                mode: "explicit";
+                                /** Ttl */
+                                ttl?: string | null;
+                            } & {
+                                [key: string]: unknown;
+                            }) | null;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "input_image";
+                        })[];
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
+                        /**
+                         * Type
+                         * @constant
+                         */
+                        type: "function_call_output";
+                    } | {
+                        /** Call Id */
+                        call_id: string;
+                        /** Id */
+                        id?: string | null;
+                        /** Input */
+                        input: string;
+                        /** Name */
+                        name: string;
+                        /** Namespace */
+                        namespace?: string | null;
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
+                        /**
+                         * Type
+                         * @constant
+                         */
+                        type: "custom_tool_call";
+                    } | {
+                        /** Call Id */
+                        call_id: string;
+                        /** Id */
+                        id?: string | null;
+                        /** Output */
+                        output: string | ({
+                            prompt_cache_breakpoint?: ({
+                                /**
+                                 * Mode
+                                 * @constant
+                                 */
+                                mode: "explicit";
+                                /** Ttl */
+                                ttl?: string | null;
+                            } & {
+                                [key: string]: unknown;
+                            }) | null;
+                            /** Text */
+                            text: string;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "input_text";
+                        } | {
+                            /** Detail */
+                            detail?: string | null;
+                            /** Image Url */
+                            image_url: string;
+                            prompt_cache_breakpoint?: ({
+                                /**
+                                 * Mode
+                                 * @constant
+                                 */
+                                mode: "explicit";
+                                /** Ttl */
+                                ttl?: string | null;
+                            } & {
+                                [key: string]: unknown;
+                            }) | null;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "input_image";
+                        })[];
+                        /** Status */
+                        status?: ("in_progress" | "completed" | "incomplete") | null;
+                        /**
+                         * Type
+                         * @constant
+                         */
+                        type: "custom_tool_call_output";
+                    })[];
                     /**
                      * Model
                      * @description A decision model from the proxy model_list
@@ -95288,9 +95716,9 @@ export interface operations {
                     }) | null;
                     /**
                      * Questions
-                     * @description Predicate, choice and score questions. Answers come back in the same order
+                     * @description Questions, answered in the same order. OpenAI and Azure models also take question types and fields that are not listed here
                      */
-                    questions: ({
+                    questions: (({
                         /**
                          * Instructions
                          * @description The yes/no question to ask about the input
@@ -95374,6 +95802,8 @@ export interface operations {
                          * @constant
                          */
                         type: "box";
+                    }) | {
+                        [key: string]: unknown;
                     })[];
                     /**
                      * Safety Identifier

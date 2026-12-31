@@ -13,6 +13,7 @@ from litellm.cost.chat.providers.anthropic_refusal import (
     is_unbilled_anthropic_refusal,
 )
 from litellm.cost.chat.token_route import token_cost
+from litellm.cost.decisions.calculator import without_unbilled_provider_fields
 from litellm.cost.image.route import image_cost
 from litellm.cost.realtime.calculator import (
     responses_ws_cost_by_service_tier,
@@ -427,6 +428,9 @@ def completion_cost(
     Raises if no candidate model name resolves to pricing. Register the model via `litellm.register_model`
     or add it to model_prices_and_context_window.json.
     """
+    completion_response = without_unbilled_provider_fields(  # rebind-ok: every pricing read below shares it
+        completion_response
+    )
     if cache_hit is True:
         return 0.0
     if call_is_covered_by_ptu(litellm_logging_obj, completion_response):

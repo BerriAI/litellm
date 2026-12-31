@@ -10,11 +10,13 @@ from pydantic import (
     Field,
     PrivateAttr,
     Tag,
+    TypeAdapter,
     field_validator,
     model_serializer,
     model_validator,
     with_config,
 )
+from pydantic.json_schema import JsonDict
 from typing_extensions import ReadOnly, Required, Self, TypeAliasType, TypedDict
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
@@ -22,6 +24,7 @@ from litellm.types.llms.base import LiteLLMPydanticObjectBase, StrAsGiven
 
 DecisionsJSON: TypeAlias = str | Mapping[str, object] | Sequence[object]
 NoulCriteria: TypeAlias = Mapping[Literal["true", "false"], DecisionsJSON | None]
+QUESTION_OPTION_LIST_FIELDS: Final = ("choices", "levels")
 MAX_ASSET_REFERENCE_BYTES: Final = 1024
 
 
@@ -475,10 +478,15 @@ OpenAIDecisionContentPart: TypeAlias = Annotated[
 ]
 
 
+OpenAIDecisionItemStatus: TypeAlias = Literal["in_progress", "completed", "incomplete"]
+
+
 class OpenAIDecisionInputMessage(LiteLLMPydanticObjectBase):
     role: Literal["user", "developer", "system"] = "user"
     type: Literal["message"] = "message"
     content: str | Sequence[OpenAIDecisionContentPart]
+    id: str | None = None
+    status: OpenAIDecisionItemStatus | None = None
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -491,7 +499,122 @@ class OpenAIDecisionInputMessage(LiteLLMPydanticObjectBase):
         return self
 
 
-OpenAIDecisionInput: TypeAlias = str | Sequence[OpenAIDecisionInputMessage]
+class OpenAIDecisionOutputText(LiteLLMPydanticObjectBase):
+    type: Literal["output_text"]
+    text: str
+    annotations: Sequence[Mapping[str, object]] | None = None
+    logprobs: Sequence[object] | None = None
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class OpenAIDecisionRefusalPart(LiteLLMPydanticObjectBase):
+    type: Literal["refusal"]
+    refusal: str
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+OpenAIDecisionAssistantPart: TypeAlias = Annotated[
+    OpenAIDecisionOutputText | OpenAIDecisionRefusalPart,
+    Field(discriminator="type"),
+]
+OpenAIDecisionToolOutputPart: TypeAlias = Annotated[
+    OpenAIDecisionInputText | OpenAIDecisionInputImage,
+    Field(discriminator="type"),
+]
+
+
+class OpenAIDecisionAssistantMessage(LiteLLMPydanticObjectBase):
+    role: Literal["assistant"]
+    type: Literal["message"] = "message"
+    content: str | Sequence[OpenAIDecisionAssistantPart]
+    phase: Literal["commentary", "final_answer"] | None = None
+    id: str | None = None
+    status: OpenAIDecisionItemStatus | None = None
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class OpenAIDecisionFunctionCall(LiteLLMPydanticObjectBase):
+    type: Literal["function_call"]
+    call_id: str
+    name: str
+    arguments: str
+    id: str | None = None
+    namespace: str | None = None
+    status: OpenAIDecisionItemStatus | None = None
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class OpenAIDecisionFunctionCallOutput(LiteLLMPydanticObjectBase):
+    type: Literal["function_call_output"]
+    call_id: str
+    output: str | Sequence[OpenAIDecisionToolOutputPart]
+    id: str | None = None
+    status: OpenAIDecisionItemStatus | None = None
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class OpenAIDecisionCustomToolCall(LiteLLMPydanticObjectBase):
+    type: Literal["custom_tool_call"]
+    call_id: str
+    name: str
+    input: str
+    id: str | None = None
+    namespace: str | None = None
+    status: OpenAIDecisionItemStatus | None = None
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class OpenAIDecisionCustomToolCallOutput(LiteLLMPydanticObjectBase):
+    type: Literal["custom_tool_call_output"]
+    call_id: str
+    output: str | Sequence[OpenAIDecisionToolOutputPart]
+    id: str | None = None
+    status: OpenAIDecisionItemStatus | None = None
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+OpenAIDecisionConversationItem: TypeAlias = (
+    OpenAIDecisionAssistantMessage
+    | OpenAIDecisionFunctionCall
+    | OpenAIDecisionFunctionCallOutput
+    | OpenAIDecisionCustomToolCall
+    | OpenAIDecisionCustomToolCallOutput
+)
+
+
+def decision_input_item_kind(item: object) -> str:
+    match item:
+        case {"type": "function_call"} | OpenAIDecisionFunctionCall():
+            return "function_call"
+        case {"type": "function_call_output"} | OpenAIDecisionFunctionCallOutput():
+            return "function_call_output"
+        case {"type": "custom_tool_call"} | OpenAIDecisionCustomToolCall():
+            return "custom_tool_call"
+        case {"type": "custom_tool_call_output"} | OpenAIDecisionCustomToolCallOutput():
+            return "custom_tool_call_output"
+        case {"role": "assistant"} | OpenAIDecisionAssistantMessage():
+            return "assistant"
+        case _:
+            return "message"
+
+
+OpenAIDecisionInputItem: TypeAlias = Annotated[
+    Annotated[OpenAIDecisionInputMessage, Tag("message")]
+    | Annotated[OpenAIDecisionAssistantMessage, Tag("assistant")]
+    | Annotated[OpenAIDecisionFunctionCall, Tag("function_call")]
+    | Annotated[OpenAIDecisionFunctionCallOutput, Tag("function_call_output")]
+    | Annotated[OpenAIDecisionCustomToolCall, Tag("custom_tool_call")]
+    | Annotated[OpenAIDecisionCustomToolCallOutput, Tag("custom_tool_call_output")],
+    Discriminator(decision_input_item_kind),
+]
+OpenAIDecisionInput: TypeAlias = str | Sequence[OpenAIDecisionInputItem]
 
 
 class OpenAIPredicateQuestion(LiteLLMPydanticObjectBase):
@@ -584,8 +707,11 @@ class OpenAIDecisionRequestBody(DecisionsMediaBody):
         OpenAIDecisionInput,
         Field(
             description=(
-                "The text being judged, or user, developer, and system messages. "
-                "Developer and system messages are input text. User messages can mix input text, images, files, and JSON."
+                "The text being judged, or user, developer, system, and assistant messages, tool calls, and tool "
+                "call outputs. Developer and system messages are input text. User messages can mix input text, "
+                "images, files, and JSON. Assistant messages are output text or refusals. Tool call outputs are text "
+                "or images. Assistant messages, tool calls, and tool call outputs are sent to OpenAI and Azure. Other "
+                "providers reject them, or drop them with drop_params."
             )
         ),
     ]
@@ -611,6 +737,16 @@ class OpenAIDecisionRequestBody(DecisionsMediaBody):
 
 class OpenAIDecisionRequest(OpenAIDecisionRequestBody):
     model: Annotated[str, Field(description="A decision model from the proxy model_list")]
+    questions: Annotated[  # pyright: ignore[reportIncompatibleVariableOverride]  # docs-only, wider schema
+        Sequence[OpenAIDecisionQuestion | Mapping[str, object]],
+        Field(
+            min_length=1,
+            description=(
+                "Questions, answered in the same order. OpenAI and Azure models also take question types and fields "
+                "that are not listed here"
+            ),
+        ),
+    ]
 
 
 class OpenAIPredicateAnswer(LiteLLMPydanticObjectBase):
@@ -618,14 +754,14 @@ class OpenAIPredicateAnswer(LiteLLMPydanticObjectBase):
     name: str | None
     probability: float
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(extra="allow", frozen=True)
 
 
 class OpenAIChoiceProbability(LiteLLMPydanticObjectBase):
     value: str | bool
     probability: float
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(extra="allow", frozen=True)
 
 
 class OpenAIChoiceAnswer(LiteLLMPydanticObjectBase):
@@ -635,7 +771,7 @@ class OpenAIChoiceAnswer(LiteLLMPydanticObjectBase):
     probabilities: tuple[OpenAIChoiceProbability, ...]
     confidence: float | None = None
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(extra="allow", frozen=True)
 
 
 class OpenAIScoreProbability(LiteLLMPydanticObjectBase):
@@ -643,7 +779,7 @@ class OpenAIScoreProbability(LiteLLMPydanticObjectBase):
     label: str
     probability: float
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(extra="allow", frozen=True)
 
 
 class OpenAIScoreAnswer(LiteLLMPydanticObjectBase):
@@ -653,14 +789,14 @@ class OpenAIScoreAnswer(LiteLLMPydanticObjectBase):
     probabilities: tuple[OpenAIScoreProbability, ...]
     confidence: float | None = None
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(extra="allow", frozen=True)
 
 
 class OpenAIRefusalAnswer(LiteLLMPydanticObjectBase):
     type: Literal["refusal"] = "refusal"
     name: str | None
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(extra="allow", frozen=True)
 
 
 class OpenAIBoxAnswer(LiteLLMPydanticObjectBase):
@@ -673,12 +809,47 @@ class OpenAIBoxAnswer(LiteLLMPydanticObjectBase):
         Field(default=None, exclude_if=_is_none, description="How likely the object is in the image at all"),
     ]
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+
+_KNOWN_OPENAI_ANSWER_TYPES: Final = frozenset({"predicate", "choice", "score", "box", "refusal"})
+
+
+def _unknown_answer_type_schema() -> JsonDict:
+    return {"not": {"enum": [*sorted(_KNOWN_OPENAI_ANSWER_TYPES)]}}
+
+
+class OpenAIUnknownAnswer(LiteLLMPydanticObjectBase):
+    type: Annotated[str, Field(json_schema_extra=_unknown_answer_type_schema())]
+    name: str | None = None
+
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+
+class _TaggedAnswer(TypedDict, total=False):
+    type: ReadOnly[object]
+
+
+_TAGGED_ANSWER_ADAPTER: Final[TypeAdapter[_TaggedAnswer]] = TypeAdapter(_TaggedAnswer)
+
+
+def _openai_answer_tag(answer: object) -> str:
+    answer_type: Final = (
+        _TAGGED_ANSWER_ADAPTER.validate_python(answer).get("type")
+        if isinstance(answer, Mapping)
+        else getattr(answer, "type", None)
+    )
+    return answer_type if isinstance(answer_type, str) and answer_type in _KNOWN_OPENAI_ANSWER_TYPES else "unknown"
 
 
 OpenAIDecisionAnswer: TypeAlias = Annotated[
-    OpenAIPredicateAnswer | OpenAIChoiceAnswer | OpenAIScoreAnswer | OpenAIBoxAnswer | OpenAIRefusalAnswer,
-    Field(discriminator="type"),
+    Annotated[OpenAIPredicateAnswer, Tag("predicate")]
+    | Annotated[OpenAIChoiceAnswer, Tag("choice")]
+    | Annotated[OpenAIScoreAnswer, Tag("score")]
+    | Annotated[OpenAIBoxAnswer, Tag("box")]
+    | Annotated[OpenAIRefusalAnswer, Tag("refusal")]
+    | Annotated[OpenAIUnknownAnswer, Tag("unknown")],
+    Discriminator(_openai_answer_tag),
 ]
 
 
@@ -694,13 +865,13 @@ class OpenAIDecisionInputTokensDetails(LiteLLMPydanticObjectBase):
     cache_write_tokens: int = 0
     cache_write_tokens_details: OpenAIDecisionCacheWriteTokensDetails | None = Field(default=None, exclude_if=_is_none)
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(extra="allow", frozen=True)
 
 
 class OpenAIDecisionOutputTokensDetails(LiteLLMPydanticObjectBase):
     reasoning_tokens: int = 0
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(extra="allow", frozen=True)
 
 
 class OpenAIDecisionUsage(LiteLLMPydanticObjectBase):
@@ -710,7 +881,7 @@ class OpenAIDecisionUsage(LiteLLMPydanticObjectBase):
     output_tokens_details: OpenAIDecisionOutputTokensDetails = OpenAIDecisionOutputTokensDetails()
     total_tokens: int
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(extra="allow", frozen=True)
 
 
 class OpenAIDecisionResponse(_HiddenParamsResponse):
@@ -734,6 +905,7 @@ class DecisionsIRState:
 @dataclass(frozen=True, slots=True)
 class DecisionsIRMessages:
     messages: tuple[OpenAIDecisionInputMessage, ...]
+    untranslated: tuple[OpenAIDecisionConversationItem, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

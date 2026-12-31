@@ -55,6 +55,8 @@ from litellm.types.decisions import (
     NoulAnswer,
     NoulQuestion,
     OpenAIDecisionContentPart,
+    OpenAIDecisionCustomToolCallOutput,
+    OpenAIDecisionFunctionCallOutput,
     OpenAIDecisionInputFile,
     OpenAIDecisionInputImage,
     OpenAIDecisionInputJSON,
@@ -145,6 +147,18 @@ def input_images(decision_input: DecisionsIRState | DecisionsIRMessages) -> tupl
             assert_never(decision_input)
 
 
+def tool_output_images(decision_input: DecisionsIRState | DecisionsIRMessages) -> tuple[DecisionsImage, ...]:
+    if isinstance(decision_input, DecisionsIRState):
+        return ()
+    outputs: Final = (
+        item.output
+        for item in decision_input.untranslated
+        if isinstance(item, OpenAIDecisionFunctionCallOutput | OpenAIDecisionCustomToolCallOutput)
+    )
+    parts: Final = chain.from_iterable(output for output in outputs if not isinstance(output, str))
+    return tuple(part.image_url for part in parts if isinstance(part, OpenAIDecisionInputImage))
+
+
 def image_param(decision_input: DecisionsIRState | DecisionsIRMessages) -> str | None:
     if not input_images(decision_input):
         return None
@@ -169,12 +183,13 @@ def _message_with_parts_where(
 def _messages_with_parts_where(
     decision_input: DecisionsIRMessages, keep: Callable[[OpenAIDecisionContentPart], bool]
 ) -> DecisionsIRMessages:
-    return DecisionsIRMessages(
+    return replace(
+        decision_input,
         messages=tuple(
             kept
             for message in decision_input.messages
             if (kept := _message_with_parts_where(message, keep)) is not None
-        )
+        ),
     )
 
 
@@ -287,8 +302,9 @@ def with_inlined_images(
                 decision_input, images=tuple(_inlined_image(image, data_urls) for image in decision_input.images)
             )
         case DecisionsIRMessages():
-            return DecisionsIRMessages(
-                messages=tuple(_inlined_message(message, data_urls) for message in decision_input.messages)
+            return replace(
+                decision_input,
+                messages=tuple(_inlined_message(message, data_urls) for message in decision_input.messages),
             )
         case _:
             assert_never(decision_input)
@@ -309,8 +325,9 @@ def without_prompt_cache_breakpoints(
         case DecisionsIRState():
             return decision_input
         case DecisionsIRMessages():
-            return DecisionsIRMessages(
-                messages=tuple(_message_without_breakpoints(message) for message in decision_input.messages)
+            return replace(
+                decision_input,
+                messages=tuple(_message_without_breakpoints(message) for message in decision_input.messages),
             )
         case _:
             assert_never(decision_input)
@@ -318,6 +335,7 @@ def without_prompt_cache_breakpoints(
 
 _RAW_ENTRIES_ADAPTER: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
 _RAW_FIELDS_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_INPUT_PART_TYPES: Final = ("input_text", "input_image", "input_file", "input_json")
 
 
 def _raw_entries(value: object) -> tuple[object, ...] | None:
@@ -336,15 +354,20 @@ def _raw_fields(value: object) -> Mapping[str, object] | None:
         return None
 
 
-def _raw_part_without_breakpoint(part: object) -> object:
+def _raw_input_part_fields(part: object) -> Mapping[str, object] | None:
     fields: Final = _raw_fields(part)
+    return fields if fields is not None and fields.get("type") in _INPUT_PART_TYPES else None
+
+
+def _raw_part_without_breakpoint(part: object) -> object:
+    fields: Final = _raw_input_part_fields(part)
     if fields is None:
         return part
     return {key: value for key, value in fields.items() if key != "prompt_cache_breakpoint"}
 
 
 def _raw_part_with_readable_breakpoint(part: object) -> object:
-    fields: Final = _raw_fields(part)
+    fields: Final = _raw_input_part_fields(part)
     marker: Final = None if fields is None else fields.get("prompt_cache_breakpoint")
     if fields is None or marker is None:
         return part
@@ -360,10 +383,16 @@ def _raw_part_with_readable_breakpoint(part: object) -> object:
 
 def _raw_message_with_parts(message: object, raw_part: Callable[[object], object]) -> object:
     fields: Final = _raw_fields(message)
-    parts: Final = None if fields is None else _raw_entries(fields.get("content"))
-    if fields is None or parts is None:
+    if fields is None:
         return message
-    return {**fields, "content": tuple(map(raw_part, parts))}
+    mapped: Final = MappingProxyType(
+        {
+            name: tuple(map(raw_part, parts))
+            for name in ("content", "output")
+            if (parts := _raw_entries(fields.get(name))) is not None
+        }
+    )
+    return {**fields, **mapped} if mapped else message
 
 
 def _raw_input_with_parts(decision_input: object, raw_part: Callable[[object], object]) -> object:
@@ -379,6 +408,40 @@ def without_raw_prompt_cache_breakpoints(decision_input: object) -> object:
 
 def with_readable_raw_prompt_cache_breakpoints(decision_input: object) -> object:
     return _raw_input_with_parts(decision_input, _raw_part_with_readable_breakpoint)
+
+
+def _raw_message_with_parts_where(message: object, keep: Callable[[Mapping[str, object]], bool]) -> object | None:
+    fields: Final = _raw_fields(message) or MappingProxyType({})
+    part_list: Final = "output" if "output" in fields else "content"
+    parts: Final = _raw_entries(fields.get(part_list))
+    if parts is None:
+        return message
+    kept_parts: Final = tuple(part for part in parts if keep(_raw_fields(part) or MappingProxyType({})))
+    return {**fields, part_list: kept_parts} if kept_parts or part_list == "output" else None
+
+
+def _raw_messages_with_parts_where(
+    decision_input: object, keep: Callable[[Mapping[str, object]], bool]
+) -> tuple[object, ...]:
+    return tuple(
+        kept
+        for message in _RAW_ENTRIES_ADAPTER.validate_python(decision_input)
+        if (kept := _raw_message_with_parts_where(message, keep)) is not None
+    )
+
+
+def raw_messages_with_images_where(
+    decision_input: object, keep: Callable[[DecisionsImage], bool]
+) -> tuple[object, ...]:
+    def keeps_part(part: Mapping[str, object]) -> bool:
+        image_url: Final = part.get("image_url") if part.get("type") == "input_image" else None
+        return not isinstance(image_url, str) or keep(image_url)
+
+    return _raw_messages_with_parts_where(decision_input, keeps_part)
+
+
+def without_raw_file_input(decision_input: object) -> tuple[object, ...]:
+    return _raw_messages_with_parts_where(decision_input, lambda part: part.get("type") != "input_file")
 
 
 def _message_texts(message: OpenAIDecisionInputMessage) -> tuple[str, ...]:
@@ -610,6 +673,14 @@ def _validation_summary(error: ValidationError) -> str:
 
 class DecisionsResponseValidationError(BaseLLMException):
     pass
+
+
+def unexpected_response_error(custom_llm_provider: str, error: ValidationError) -> DecisionsResponseValidationError:
+    return DecisionsResponseValidationError(
+        status_code=500,
+        message=f"Decisions provider '{custom_llm_provider}' returned an unexpected response: "
+        f"{error.title} {_validation_summary(error)}",
+    )
 
 
 def _lacks_confidence(answer: DecisionsIRAnswer) -> bool:
@@ -933,11 +1004,7 @@ class BaseDecisionsConfig(ABC):
             payload: Final[object] = _PAYLOAD_ADAPTER.validate_json(raw_response.content)
             response: Final = self.parse_response(payload, request)
         except ValidationError as error:
-            raise DecisionsResponseValidationError(
-                status_code=500,
-                message=f"Decisions provider '{custom_llm_provider}' returned an unexpected response: "
-                f"{error.title} {_validation_summary(error)}",
-            ) from error
+            raise unexpected_response_error(custom_llm_provider, error) from error
         if not self.confidence_optional and any(_lacks_confidence(answer) for answer in response.answers):
             raise DecisionsResponseValidationError(
                 status_code=500,

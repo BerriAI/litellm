@@ -36,6 +36,7 @@ from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
     EXACT_CACHE_PARTITION_METADATA_KEY,
+    PROXY_CALLER_FIELDS_KWARG,
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
     SERVER_STREAMING_CLASSIFICATION_KEY,
     SERVER_STREAMING_CLASSIFICATION_MARKER,
@@ -1128,6 +1129,52 @@ async def test_add_litellm_data_to_request_proxy_server_request_body_is_post_str
     assert snapshot_body is not None
     snapshot_metadata = snapshot_body.get("metadata") or {}
     assert "user_api_key_user_id" not in snapshot_metadata or (snapshot_metadata["user_api_key_user_id"] != "victim")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route_type", "recorded"),
+    (
+        ("acompletion", None),
+        ("aresponses", None),
+        ("anthropic_messages", None),
+        (None, None),
+        ("asystemone", None),
+        ("adecisions", ("model", "input", "context")),
+    ),
+)
+async def test_only_a_decisions_request_records_the_callers_field_names(
+    route_type: str | None, recorded: tuple[str, ...] | None
+) -> None:
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+
+    request_mock: Final = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.__str__.return_value = "http://localhost/v1/decisions"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json"}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+
+    updated: Final = await add_litellm_data_to_request(
+        data={
+            "model": "decider",
+            "input": "review",
+            "context": "refund desk",
+            "user": None,
+            PROXY_CALLER_FIELDS_KWARG: ["deployment_only_field"],
+        },
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+        route_type=route_type,
+    )
+
+    assert updated.get(PROXY_CALLER_FIELDS_KWARG) == recorded
+    assert "caller_fields" not in json.dumps(updated["proxy_server_request"], default=str)
 
 
 @pytest.mark.asyncio

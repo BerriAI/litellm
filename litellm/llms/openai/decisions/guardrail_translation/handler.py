@@ -1,10 +1,12 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from fastapi import HTTPException
 
+from litellm.decisions.caller_request import UnmodeledFields, unmodeled_fields
 from litellm.decisions.google_format import (
     GOOGLE_REQUEST_KEY,
     GoogleDecisionsCarry,
@@ -20,6 +22,7 @@ from litellm.proxy.mcp_server.utils import (
     json_unrewritable_labels,
     with_json_string_leaves,
 )
+from litellm.types.decisions import QUESTION_OPTION_LIST_FIELDS, decision_input_item_kind
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionUserMessage
 from litellm.types.utils import GenericGuardrailAPIInputs
 
@@ -29,9 +32,16 @@ if TYPE_CHECKING:
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 _SCANNED_REQUEST_FIELDS: Final = ("state", "input", "questions")
-_FREE_FORM_QUESTION_FIELDS: Final = ("instructions", "criteria")
-_OPTION_LIST_QUESTION_FIELDS: Final = ("choices", "levels")
+_QUESTION_STRUCTURE_FIELDS: Final = frozenset(("type", "name"))
 _IMAGE_SUBTYPE_BY_ASSET_FORMAT: Final[Mapping[str, str]] = {"jpg": "jpeg"}
+_ITEM_TEXT_FIELDS: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "function_call": "arguments",
+        "function_call_output": "output",
+        "custom_tool_call": "input",
+        "custom_tool_call_output": "output",
+    }
+)
 
 
 def _blocked(reason: str) -> HTTPException:
@@ -64,21 +74,27 @@ def _free_form_scan(value: object, path: JSONLeafPath) -> _Scan:
 
 def _part_scan(part: object, path: JSONLeafPath) -> _Scan:
     entries: Final = as_str_mapping(part) or {}
-    text: Final = entries.get("text")
+    field: Final = "refusal" if entries.get("type") == "refusal" else "text"
+    text: Final = entries.get(field)
     return _merged(
         (
-            _Scan(leaves=(((*path, "text"), text),)) if isinstance(text, str) and text else _Scan(),
+            _Scan(leaves=(((*path, field), text),)) if isinstance(text, str) and text else _Scan(),
             _free_form_scan(entries.get("data"), (*path, "data")),
         )
     )
 
 
+def _item_text_field(item: object) -> str:
+    return _ITEM_TEXT_FIELDS.get(decision_input_item_kind(item), "content")
+
+
 def _message_scan(message: object, path: JSONLeafPath) -> _Scan:
-    content: Final = (as_str_mapping(message) or {}).get("content")
+    field: Final = _item_text_field(message)
+    content: Final = (as_str_mapping(message) or {}).get(field)
     if isinstance(content, str):
-        return _Scan(leaves=(((*path, "content"), content),)) if content else _Scan()
+        return _Scan(leaves=(((*path, field), content),)) if content else _Scan()
     return _merged(
-        tuple(_part_scan(part, (*path, "content", index)) for index, part in enumerate(as_object_list(content) or ()))
+        tuple(_part_scan(part, (*path, field, index)) for index, part in enumerate(as_object_list(content) or ()))
     )
 
 
@@ -96,13 +112,11 @@ def _input_scan(decision_input: object) -> _Scan:
 def _option_scan(option: object, path: JSONLeafPath) -> _Scan:
     entries: Final = as_str_mapping(option) or {}
     value: Final = entries.get("value")
-    return _Scan(
-        leaves=tuple(
-            ((*path, key), text)
-            for key in ("label", "description")
-            if isinstance(text := entries.get(key), str) and text
-        ),
-        labels=(value,) if isinstance(value, str) and value else (),
+    return _merged(
+        (
+            *(_free_form_scan(field, (*path, key)) for key, field in entries.items() if key != "value"),
+            _Scan(labels=(value,) if isinstance(value, str) and value else ()),
+        )
     )
 
 
@@ -112,14 +126,39 @@ def _options_scan(options: object, path: JSONLeafPath) -> _Scan:
     )
 
 
+def _is_image_part(part: object) -> bool:
+    entries: Final = as_str_mapping(part) or {}
+    return entries.get("type", "input_image" if "image_url" in entries else None) == "input_image"
+
+
+def _instruction_part_scan(part: object, path: JSONLeafPath) -> _Scan:
+    return _Scan() if _is_image_part(part) else _free_form_scan(part, path)
+
+
+def _instructions_scan(instructions: object, path: JSONLeafPath) -> _Scan:
+    parts: Final = as_object_list(instructions)
+    if parts is None:
+        return _free_form_scan(instructions, path)
+    return _merged(tuple(_instruction_part_scan(part, (*path, index)) for index, part in enumerate(parts)))
+
+
+def _question_field_scan(key: str, value: object, path: JSONLeafPath) -> _Scan:
+    if key in QUESTION_OPTION_LIST_FIELDS:
+        return _options_scan(value, path)
+    return _instructions_scan(value, path) if key == "instructions" else _free_form_scan(value, path)
+
+
 def _question_scan(question: object, path: JSONLeafPath) -> _Scan:
     entries: Final = as_str_mapping(question) or {}
     name: Final = entries.get("name")
     return _merged(
         (
             _Scan(labels=(name,) if isinstance(name, str) and name else ()),
-            *(_free_form_scan(entries.get(field), (*path, field)) for field in _FREE_FORM_QUESTION_FIELDS),
-            *(_options_scan(entries.get(field), (*path, field)) for field in _OPTION_LIST_QUESTION_FIELDS),
+            *(
+                _question_field_scan(key, value, (*path, key))
+                for key, value in entries.items()
+                if key not in _QUESTION_STRUCTURE_FIELDS
+            ),
         )
     )
 
@@ -138,6 +177,28 @@ def _questions_scan(questions: object) -> _Scan:
             _question_scan(question, ("questions", index))
             for index, question in enumerate(as_object_list(questions) or ())
         )
+    )
+
+
+def _unmodeled_scan(data: Mapping[str, object], unmodeled: UnmodeledFields | None) -> _Scan:
+    if unmodeled is None:
+        return _Scan()
+    extra_body: Final = as_str_mapping(data.get("extra_body")) or {}
+    return _merged(
+        (
+            *(_free_form_scan(data[name], (name,)) for name in unmodeled.top_level),
+            *(_free_form_scan(extra_body[name], ("extra_body", name)) for name in unmodeled.in_extra_body),
+        )
+    )
+
+
+def _rewritable_fields(unmodeled: UnmodeledFields | None) -> tuple[str, ...]:
+    if unmodeled is None:
+        return _SCANNED_REQUEST_FIELDS
+    return (
+        *_SCANNED_REQUEST_FIELDS,
+        *unmodeled.top_level,
+        *(("extra_body",) if unmodeled.in_extra_body else ()),
     )
 
 
@@ -204,8 +265,18 @@ def _asset_url(asset: object) -> str | None:
 
 
 def _message_image_urls(message: object) -> tuple[object, ...]:
-    parts: Final = as_object_list((as_str_mapping(message) or {}).get("content")) or ()
+    parts: Final = as_object_list((as_str_mapping(message) or {}).get(_item_text_field(message))) or ()
     return tuple((as_str_mapping(part) or {}).get("image_url") for part in parts)
+
+
+def _question_entries(questions: object) -> tuple[object, ...]:
+    named: Final = as_str_mapping(questions)
+    return tuple(named.values()) if named is not None else tuple(as_object_list(questions) or ())
+
+
+def _question_image_urls(question: object) -> tuple[object, ...]:
+    parts: Final = as_object_list((as_str_mapping(question) or {}).get("instructions")) or ()
+    return tuple((as_str_mapping(part) or {}).get("image_url") for part in parts if _is_image_part(part))
 
 
 def _image_urls(data: Mapping[str, object]) -> tuple[str, ...]:
@@ -213,6 +284,7 @@ def _image_urls(data: Mapping[str, object]) -> tuple[str, ...]:
         *map(_image_url, as_object_list(data.get("images")) or ()),
         *map(_asset_url, (as_str_mapping(data.get("assets")) or {}).values()),
         *chain.from_iterable(map(_message_image_urls, as_object_list(data.get("input")) or ())),
+        *chain.from_iterable(map(_question_image_urls, _question_entries(data.get("questions")))),
     )
     return tuple(url for url in urls if isinstance(url, str) and url)
 
@@ -240,6 +312,7 @@ class DecisionsHandler(BaseTranslation):
         litellm_logging_obj: "LiteLLMLoggingObj | None" = None,
     ) -> Mapping[str, object]:
         carried: Final = unchanged_google_carry(data)
+        unmodeled: Final = unmodeled_fields(data)
         scan: Final = (
             _google_scan(carried)
             if carried is not None
@@ -248,6 +321,7 @@ class DecisionsHandler(BaseTranslation):
                     _free_form_scan(data.get("state"), ("state",)),
                     _input_scan(data.get("input")),
                     _questions_scan(data.get("questions")),
+                    _unmodeled_scan(data, unmodeled),
                 )
             )
         )
@@ -290,7 +364,7 @@ class DecisionsHandler(BaseTranslation):
             return data
         if carried is not None:
             return _with_google_request(data, with_json_string_leaves(carried.body, replacements))
-        scanned_fields: Final = {field: data[field] for field in _SCANNED_REQUEST_FIELDS if field in data}
+        scanned_fields: Final = {field: data[field] for field in _rewritable_fields(unmodeled) if field in data}
         return {**data, **(as_str_mapping(with_json_string_leaves(scanned_fields, replacements)) or {})}
 
     async def process_output_response(

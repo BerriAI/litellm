@@ -6,6 +6,7 @@ import pytest
 from fastapi import HTTPException
 
 from litellm.caching.dual_cache import DualCache
+from litellm.constants import PROXY_CALLER_FIELDS_KWARG
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.prompt_templates.factory import resolve_structured_messages
@@ -221,6 +222,218 @@ async def test_openai_format_messages_and_questions_are_scanned_and_rewritten() 
                 "levels": [{"label": "calm"}, {"label": "angry", "description": "Mentions [MASKED] twice"}],
             },
         ],
+    }
+
+
+_CONVERSATION_INPUT: Final = (
+    {"role": "user", "content": "Where is order 4411?"},
+    {
+        "role": "assistant",
+        "content": [
+            {"type": "output_text", "text": "Checking order 4411"},
+            {"type": "refusal", "refusal": "I cannot share the address on order 4411"},
+        ],
+    },
+    {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": '{"order": "4411"}'},
+    {"type": "function_call_output", "call_id": "call_1", "output": "Order 4411 shipped"},
+    {"type": "custom_tool_call", "call_id": "call_2", "name": "track", "input": "track 4411"},
+    {
+        "type": "custom_tool_call_output",
+        "call_id": "call_2",
+        "output": [{"type": "input_text", "text": "Parcel 4411 is in transit"}],
+    },
+)
+
+
+@pytest.mark.asyncio
+async def test_assistant_and_tool_items_are_scanned_and_masked_on_a_decision_request() -> None:
+    guardrail: Final = _RecordingGuardrail(masked="4411")
+
+    result: Final = await UnifiedLLMGuardrails().async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(request_route="/v1/decisions"),
+        cache=DualCache(),
+        data={
+            "model": "decider",
+            "input": copy.deepcopy(list(_CONVERSATION_INPUT)),
+            "questions": [{"type": "predicate", "name": "shipped", "instructions": "Has it shipped?"}],
+            "guardrail_to_apply": guardrail,
+        },
+        call_type="adecisions",
+    )
+
+    assert guardrail.seen_texts == (
+        "Where is order 4411?",
+        "Checking order 4411",
+        "I cannot share the address on order 4411",
+        '{"order": "4411"}',
+        "Order 4411 shipped",
+        "track 4411",
+        "Parcel 4411 is in transit",
+        "Has it shipped?",
+        "shipped",
+    )
+    assert isinstance(result, dict)
+    assert result["input"] == [
+        {"role": "user", "content": "Where is order [MASKED]?"},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "output_text", "text": "Checking order [MASKED]"},
+                {"type": "refusal", "refusal": "I cannot share the address on order [MASKED]"},
+            ],
+        },
+        {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": '{"order": "[MASKED]"}'},
+        {"type": "function_call_output", "call_id": "call_1", "output": "Order [MASKED] shipped"},
+        {"type": "custom_tool_call", "call_id": "call_2", "name": "track", "input": "track [MASKED]"},
+        {
+            "type": "custom_tool_call_output",
+            "call_id": "call_2",
+            "output": [{"type": "input_text", "text": "Parcel [MASKED] is in transit"}],
+        },
+    ]
+
+
+_DECISION_REQUEST_WITH_FIELDS_LITELLM_DOES_NOT_MODEL: Final[dict[str, object]] = {
+    "model": "decider",
+    "input": "Where is order 4411?",
+    "questions": [
+        {
+            "type": "choice",
+            "name": "team",
+            "instructions": "Who owns order 4411?",
+            "notes": {"hint": "order 4411 was refunded once"},
+            "choices": [{"value": "billing", "description": "Billing", "examples": ["refund for 4411"]}],
+        }
+    ],
+    "context": "Customer quoted order 4411",
+    "extra_body": {"routing_hint": "order 4411"},
+    "service_tier": "flex",
+}
+
+
+@pytest.mark.asyncio
+async def test_every_field_a_decision_request_forwards_is_scanned_and_masked() -> None:
+    guardrail: Final = _RecordingGuardrail(masked="4411")
+    request_body: Final = _DECISION_REQUEST_WITH_FIELDS_LITELLM_DOES_NOT_MODEL
+
+    result: Final = await UnifiedLLMGuardrails().async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(request_route="/v1/decisions"),
+        cache=DualCache(),
+        data={
+            **copy.deepcopy(request_body),
+            "proxy_server_request": {},
+            PROXY_CALLER_FIELDS_KWARG: tuple(request_body),
+            "guardrail_to_apply": guardrail,
+        },
+        call_type="adecisions",
+    )
+
+    assert isinstance(result, dict)
+    assert {name: result[name] for name in request_body} == {
+        **request_body,
+        "input": "Where is order [MASKED]?",
+        "questions": [
+            {
+                "type": "choice",
+                "name": "team",
+                "instructions": "Who owns order [MASKED]?",
+                "notes": {"hint": "order [MASKED] was refunded once"},
+                "choices": [{"value": "billing", "description": "Billing", "examples": ["refund for [MASKED]"]}],
+            }
+        ],
+        "context": "Customer quoted order [MASKED]",
+        "extra_body": {"routing_hint": "order [MASKED]"},
+    }
+
+
+@pytest.mark.asyncio
+async def test_an_image_in_a_tool_call_output_reaches_the_guardrail() -> None:
+    guardrail: Final = _RecordingGuardrail()
+    image: Final = "https://images.example.com/parcel.png"
+
+    await DecisionsHandler().process_input_messages(
+        {
+            "model": "decider",
+            "input": [
+                {"role": "user", "content": "Is the parcel damaged?"},
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": [{"type": "input_image", "image_url": image}],
+                },
+            ],
+            "questions": [{"type": "predicate", "name": "damaged", "instructions": "Damaged?"}],
+        },
+        guardrail,
+    )
+
+    assert guardrail.seen_images == (image,)
+
+
+def _responses_output_message(text: str) -> Mapping[str, object]:
+    return {
+        "id": "msg_1",
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "content": [
+            {
+                "type": "output_text",
+                "text": text,
+                "annotations": [{"type": "url_citation", "url": "https://shop.example.com/4411", "title": "Order"}],
+                "logprobs": [{"token": "Order", "logprob": -0.5, "bytes": [79], "top_logprobs": []}],
+            }
+        ],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("masked", ("token", "0.5"), ids=("key_inside_logprobs", "number_inside_logprobs"))
+async def test_a_masking_guardrail_rewrites_only_the_text_of_a_part_with_annotations_and_logprobs(masked: str) -> None:
+    text: Final = "Order token 0.5 ships today"
+
+    result: Final = await DecisionsHandler().process_input_messages(
+        {
+            "model": "decider",
+            "input": [_responses_output_message(text)],
+            "questions": [{"type": "predicate", "name": "shipped", "instructions": "Shipped?"}],
+        },
+        _RecordingGuardrail(masked=masked),
+    )
+
+    assert _without_metadata(result)["input"] == [_responses_output_message(text.replace(masked, "[MASKED]"))]
+
+
+_QUESTION_IMAGE: Final = "data:image/png;base64,iVBORw0KGgo4411"
+
+
+def _question_with_image(text: str) -> Mapping[str, object]:
+    return {
+        "type": "predicate",
+        "name": "matches",
+        "instructions": [
+            {"type": "input_text", "text": text},
+            {"type": "input_image", "image_url": _QUESTION_IMAGE, "detail": "low"},
+            {"image_url": _QUESTION_IMAGE},
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_an_image_in_question_instructions_reaches_image_checks_and_never_text_checks() -> None:
+    guardrail: Final = _RecordingGuardrail(masked="4411")
+
+    result: Final = await DecisionsHandler().process_input_messages(
+        {"model": "decider", "input": "Order 4411", "questions": [_question_with_image("Is 4411 this item?")]},
+        guardrail,
+    )
+
+    assert guardrail.seen_images == (_QUESTION_IMAGE, _QUESTION_IMAGE)
+    assert guardrail.seen_texts == ("Order 4411", "input_text", "Is 4411 this item?", "matches", "type", "text")
+    assert _without_metadata(result) == {
+        "model": "decider",
+        "input": "Order [MASKED]",
+        "questions": [_question_with_image("Is [MASKED] this item?")],
     }
 
 

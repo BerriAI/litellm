@@ -1,15 +1,19 @@
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from typing import Final
+from http import HTTPStatus
+from typing import Final, Protocol
 
-from pydantic import TypeAdapter
+import httpx
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 import litellm
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.decisions.transformation import (
     BaseDecisionsConfig,
     DecisionsResponseValidationError,
     decisions_text,
+    unexpected_response_error,
 )
 from litellm.llms.openai.workload_identity import resolve_openai_bearer_token
 from litellm.secret_managers.main import get_secret_str
@@ -59,11 +63,75 @@ from litellm.types.decisions import (
     OpenAIScoreAnswer,
     OpenAIScoreProbability,
     OpenAIScoreQuestion,
+    OpenAIUnknownAnswer,
     UnsupportedDecisionsRequest,
     systemone_choice_key,
 )
 
 _OPENAI_RESPONSE_ADAPTER: Final[TypeAdapter[OpenAIDecisionResponse]] = TypeAdapter(OpenAIDecisionResponse)
+_UNKNOWN_PARAMETER_CODE: Final = "unknown_parameter"
+
+
+class _OpenAIErrorDetail(BaseModel):
+    message: object = None
+    code: object = None
+    param: object = None
+
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+
+class _OpenAIErrorBody(BaseModel):
+    error: _OpenAIErrorDetail
+
+    model_config = ConfigDict(extra="allow", frozen=True)
+
+
+_OPENAI_ERROR_ADAPTER: Final[TypeAdapter[_OpenAIErrorBody]] = TypeAdapter(_OpenAIErrorBody)
+
+
+def _openai_error_body(error: BaseLLMException) -> _OpenAIErrorBody | None:
+    if error.status_code != HTTPStatus.BAD_REQUEST:
+        return None
+    try:
+        return _OPENAI_ERROR_ADAPTER.validate_json(error.message)
+    except ValidationError:
+        return None
+
+
+def openai_unknown_parameter(error: BaseLLMException) -> str | None:
+    body: Final = _openai_error_body(error)
+    if body is None or body.error.code != _UNKNOWN_PARAMETER_CODE:
+        return None
+    return body.error.param if isinstance(body.error.param, str) and body.error.param else None
+
+
+class _ProviderReplyHeaders(Protocol):
+    @property
+    def headers(self) -> Mapping[str, str] | httpx.Headers | None: ...
+
+
+def _provider_reply_headers(error: _ProviderReplyHeaders) -> httpx.Headers:
+    return httpx.Headers(error.headers)
+
+
+def with_openai_error_hint(error: BaseLLMException, hint: str) -> BaseLLMException:
+    body: Final = _openai_error_body(error)
+    if body is None:
+        return error
+    message: Final = body.error.message
+    hinted: Final = body.model_copy(
+        update={"error": body.error.model_copy(update={"message": f"{message} {hint}" if message else hint})}
+    )
+    return BaseLLMException(
+        status_code=error.status_code,
+        message=hinted.model_dump_json(),
+        headers=_provider_reply_headers(error),
+        request=error.request,
+        response=error.response,
+        status_code_is_synthesized=error.status_code_is_synthesized,
+    )
+
+
 _SINGLE_OPTION: Final = UnsupportedDecisionsRequest(
     reason="OpenAI needs at least 2 choices or levels on every choice or score question"
 )
@@ -72,7 +140,10 @@ _SINGLE_OPTION: Final = UnsupportedDecisionsRequest(
 def openai_input_to_ir(decision_input: OpenAIDecisionInput) -> DecisionsIRState | DecisionsIRMessages:
     if isinstance(decision_input, str):
         return DecisionsIRState(state=decision_input)
-    return DecisionsIRMessages(messages=tuple(decision_input))
+    return DecisionsIRMessages(
+        messages=tuple(item for item in decision_input if isinstance(item, OpenAIDecisionInputMessage)),
+        untranslated=tuple(item for item in decision_input if not isinstance(item, OpenAIDecisionInputMessage)),
+    )
 
 
 def _ir_question(question: OpenAIDecisionQuestion) -> DecisionsIRQuestion:
@@ -277,6 +348,9 @@ def _unmatched_answers(reason: str) -> DecisionsResponseValidationError:
 def _answers_in_question_order(
     questions: Sequence[DecisionsIRQuestion], answers: Sequence[OpenAIDecisionAnswer]
 ) -> tuple[OpenAIDecisionAnswer | None, ...] | DecisionsResponseValidationError:
+    unknown_types: Final = tuple(answer.type for answer in answers if isinstance(answer, OpenAIUnknownAnswer))
+    if unknown_types:
+        return _unmatched_answers(f"the answer type {unknown_types[0]!r} is not one this provider route can translate")
     question_names: Final = tuple(question.name for question in questions)
     answer_names: Final = tuple(answer.name for answer in answers)
     if answer_names == question_names[: len(answer_names)]:
@@ -431,3 +505,9 @@ class OpenAIDecisionsConfig(BaseDecisionsConfig):
 
     def parse_response(self, payload: object, request: DecisionsIRRequest) -> DecisionsIRResponse:
         return openai_response_to_ir(_OPENAI_RESPONSE_ADAPTER.validate_python(payload), request)
+
+    def parse_native_response(self, custom_llm_provider: str, raw_response: httpx.Response) -> OpenAIDecisionResponse:
+        try:
+            return _OPENAI_RESPONSE_ADAPTER.validate_json(raw_response.content)
+        except ValidationError as error:
+            raise unexpected_response_error(custom_llm_provider, error) from error

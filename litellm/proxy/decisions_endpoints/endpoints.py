@@ -7,7 +7,7 @@ from types import MappingProxyType
 from typing import Annotated, Final, Literal, TypeAlias
 
 from fastapi import APIRouter, Depends, Request, Response, Security
-from pydantic import JsonValue, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 from python_multipart.multipart import parse_options_header
 from starlette.datastructures import FormData, UploadFile
 
@@ -45,8 +45,8 @@ from litellm.types.decisions import (
     DecisionsRequest,
     DecisionsRequestBody,
     DecisionsResponse,
+    OpenAIDecisionInput,
     OpenAIDecisionRequest,
-    OpenAIDecisionRequestBody,
     OpenAIDecisionResponse,
 )
 from litellm.types.extraction import ExtractionRequest, ExtractionRequestBody, ExtractionResponse
@@ -57,9 +57,16 @@ _FORM_ASSETS_ADAPTER: Final[TypeAdapter[Mapping[str, Mapping[str, JsonValue]]]] 
     Mapping[str, Mapping[str, JsonValue]]
 )
 _DECISIONS_REQUEST_BODY_ADAPTER: Final[TypeAdapter[DecisionsRequestBody]] = TypeAdapter(DecisionsRequestBody)
-_OPENAI_DECISION_REQUEST_BODY_ADAPTER: Final[TypeAdapter[OpenAIDecisionRequestBody]] = TypeAdapter(
-    OpenAIDecisionRequestBody
-)
+
+
+class _OpenAIFormatBody(BaseModel):
+    input: OpenAIDecisionInput
+    state: None = None
+
+    model_config = ConfigDict(extra="allow", frozen=True, title="OpenAI format Decisions request")
+
+
+_OPENAI_FORMAT_BODY_ADAPTER: Final[TypeAdapter[_OpenAIFormatBody]] = TypeAdapter(_OpenAIFormatBody)
 _EXTRACTION_REQUEST_BODY_ADAPTER: Final[TypeAdapter[ExtractionRequestBody]] = TypeAdapter(ExtractionRequestBody)
 _DECISIONS_RESPONSE_ADAPTER: Final[TypeAdapter[DecisionsResponse]] = TypeAdapter(DecisionsResponse)
 _GENERAL_SETTINGS_ADAPTER: Final[TypeAdapter[dict[str, object]]] = TypeAdapter(dict[str, object])
@@ -439,7 +446,7 @@ async def _process_decisions(
     fastapi_response: Response,
     user_api_key_dict: UserAPIKeyAuth,
     body_adapter: (
-        TypeAdapter[DecisionsRequestBody] | TypeAdapter[OpenAIDecisionRequestBody] | TypeAdapter[ExtractionRequestBody]
+        TypeAdapter[DecisionsRequestBody] | TypeAdapter[_OpenAIFormatBody] | TypeAdapter[ExtractionRequestBody]
     ),
     route_type: _RouteType,
     form_body: _SystemOneFormBody,
@@ -459,7 +466,7 @@ async def _process_decisions_data(
     fastapi_response: Response,
     user_api_key_dict: UserAPIKeyAuth,
     body_adapter: (
-        TypeAdapter[DecisionsRequestBody] | TypeAdapter[OpenAIDecisionRequestBody] | TypeAdapter[ExtractionRequestBody]
+        TypeAdapter[DecisionsRequestBody] | TypeAdapter[_OpenAIFormatBody] | TypeAdapter[ExtractionRequestBody]
     ),
     route_type: _RouteType,
     data: Mapping[str, JsonValue],
@@ -495,7 +502,7 @@ async def _process_decisions_data(
     user_api_base: Final = _OPTIONAL_STRING_ADAPTER.validate_python(proxy_user_api_base)
     user_model: Final = _OPTIONAL_STRING_ADAPTER.validate_python(proxy_user_model)
     user_temperature: Final = _OPTIONAL_FLOAT_ADAPTER.validate_python(proxy_user_temperature)
-    takes_generation_settings: Final = route_type != "aextraction"
+    takes_generation_settings: Final = route_type not in ("adecisions", "aextraction")
     processor: Final = ProxyBaseLLMRequestProcessing(data=dict(data))
     try:
         return await processor.base_process_llm_request(
@@ -604,10 +611,16 @@ async def decisions(
     Question types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with
     `probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the
     `instructions` describe with its `confidence`, or null when the model finds no such object, plus a `found`
-    score when the provider sends one). Requests that break these rules are rejected with a 400 before
-    any provider is called. `model` is any decision model in the proxy
-    model list. System One decision models accept this format too, LiteLLM translates the request and the
-    answers. Streaming is not supported.
+    score when the provider sends one). `model` is any decision model in the proxy model list. `input` is
+    checked against the schema below, and an item type or item field outside it is rejected with a 400. OpenAI and
+    Azure decision models get the request body as sent, minus LiteLLM settings and with `model` set to the
+    deployment's model, and return OpenAI's answers as sent, so new top-level fields, question fields and question
+    types work without a LiteLLM update. With `drop_params`, chat completion settings such as `temperature` and
+    `max_tokens` are left out for them. Other decision models accept this format too and LiteLLM translates the
+    request and the answers. A question they cannot hold is rejected with a 400 before the provider is called, and
+    with `drop_params` the question fields and instruction parts they cannot hold are dropped instead when the
+    question still stands. They also reject assistant messages, tool calls and tool call outputs, or drop them with
+    `drop_params` when other input remains. Streaming is not supported.
 
     [Docs](https://docs.litellm.ai/docs/decisions)
     """
@@ -615,7 +628,7 @@ async def decisions(
         request=request,
         fastapi_response=fastapi_response,
         user_api_key_dict=user_api_key_dict,
-        body_adapter=_OPENAI_DECISION_REQUEST_BODY_ADAPTER,
+        body_adapter=_OPENAI_FORMAT_BODY_ADAPTER,
         route_type="adecisions",
         form_body=None,
     )

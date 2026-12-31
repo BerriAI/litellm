@@ -200,9 +200,11 @@ from litellm.router_rust.steps.precall import (
     cannot_serve_route,
     declares_no_vision,
     refuses_decisions_media,
+    request_carries_conversation_items,
     request_carries_file_input,
     request_carries_image,
     request_carries_json_input,
+    request_questions_need_openai,
     serves_route_capability,
 )
 from litellm.router_rust.steps.prerouting import PreRouter, PreRoutingStrategies, picks_async
@@ -3083,6 +3085,8 @@ class RustCore(
             or request.get("documents")
             or request_carries_json_input(request.get("input"))
             or request_carries_file_input(request.get("input"))
+            or request_carries_conversation_items(request.get("input"))
+            or request_questions_need_openai(handler, request)
         )
         return {
             **_request_narrowing(request),

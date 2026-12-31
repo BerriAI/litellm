@@ -21,7 +21,8 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
 
 from litellm._logging import verbose_router_logger
-from litellm.constants import PDF_DATA_URL_PREFIX
+from litellm.constants import DECISIONS_HANDLERS, PDF_DATA_URL_PREFIX
+from litellm.decisions.caller_request import questions_translate
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping
 from litellm.litellm_core_utils.deployment_pricing import deployment_backend_models, deployment_pricing_models
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
@@ -50,6 +51,7 @@ from litellm.types.decisions import (
     OpenAIDecisionInputFile,
     OpenAIDecisionInputJSON,
     OpenAIDecisionInputMessage,
+    decision_input_item_kind,
 )
 from litellm.types.router import LiteLLM_Params
 from litellm.types.utils import SelectTokenizerResponse
@@ -1044,6 +1046,16 @@ def request_carries_file_input(request_input: object) -> bool:
     """A Decisions ``input`` holding an ``input_file`` part, as sent or as validated messages."""
     messages: Final = parts_of(request_input)
     return any(map(_is_file_input_part, chain.from_iterable(map(_content_parts, messages))))
+
+
+def request_carries_conversation_items(request_input: object) -> bool:
+    return any(decision_input_item_kind(item) != "message" for item in parts_of(request_input))
+
+
+def request_questions_need_openai(handler: str | None, request: Mapping[str, object]) -> bool:
+    if handler not in DECISIONS_HANDLERS or "state" in request or request.get("questions") is None:
+        return False
+    return not questions_translate(request["questions"], drops_params=False)
 
 
 def refuses_decisions_media(

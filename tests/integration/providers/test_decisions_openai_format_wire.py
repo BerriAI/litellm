@@ -1,6 +1,6 @@
 import math
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -235,7 +235,7 @@ _INVALID_BODIES: Final[tuple[tuple[str, dict[str, JsonValue]], ...]] = (
     ("missing questions", {"input": _INPUT}),
     ("missing input", {"questions": _QUESTIONS}),
     ("numeric input", {"input": 5, "questions": _QUESTIONS}),
-    ("assistant message input", {"input": [{"role": "assistant", "content": "hi"}], "questions": _QUESTIONS}),
+    ("assistant message with a number", {"input": [{"role": "assistant", "content": 5}], "questions": _QUESTIONS}),
     ("empty questions", {"input": _INPUT, "questions": []}),
     ("questions as a map", {"input": _INPUT, "questions": {"q": _PREDICATE}}),
     ("predicate without instructions", {"input": _INPUT, "questions": [{"type": "predicate", "name": "q"}]}),
@@ -261,16 +261,6 @@ _IMAGE_INPUT: Final[list[JsonValue]] = [
         ],
     }
 ]
-_OPENAI_IMAGE_MESSAGES: Final[list[JsonValue]] = [
-    {
-        "role": "user",
-        "type": "message",
-        "content": [
-            {"type": "input_text", "text": _INPUT},
-            {"type": "input_image", "image_url": _PNG_DATA_URL, "detail": "auto"},
-        ],
-    }
-]
 _ORDER_EVIDENCE: Final[dict[str, JsonValue]] = {
     "ticket": {"body": "Please refund the duplicate charge.", "attachment": None},
     "order": {"charges": [49, 49]},
@@ -278,13 +268,6 @@ _ORDER_EVIDENCE: Final[dict[str, JsonValue]] = {
 _JSON_INPUT: Final[list[JsonValue]] = [
     {
         "role": "user",
-        "content": [{"type": "input_text", "text": _INPUT}, {"type": "input_json", "data": _ORDER_EVIDENCE}],
-    }
-]
-_OPENAI_JSON_MESSAGES: Final[list[JsonValue]] = [
-    {
-        "role": "user",
-        "type": "message",
         "content": [{"type": "input_text", "text": _INPUT}, {"type": "input_json", "data": _ORDER_EVIDENCE}],
     }
 ]
@@ -546,7 +529,7 @@ def test_openai_forwards_image_input_in_its_own_message_shape(gateway: Gateway) 
         response: Final = _decide(gateway, model, input=_IMAGE_INPUT)
         assert response.status_code == 200, response.text
         (call,) = _upstream_calls(gateway, handle)
-        assert call["body"] == {"model": _OPENAI.body_model, "input": _OPENAI_IMAGE_MESSAGES, "questions": _QUESTIONS}
+        assert call["body"] == {"model": _OPENAI.body_model, "input": _IMAGE_INPUT, "questions": _QUESTIONS}
 
 
 def test_openai_forwards_input_json_in_its_own_message_shape(gateway: Gateway) -> None:
@@ -556,7 +539,7 @@ def test_openai_forwards_input_json_in_its_own_message_shape(gateway: Gateway) -
         response: Final = _decide(gateway, model, input=_JSON_INPUT)
         assert response.status_code == 200, response.text
         (call,) = _upstream_calls(gateway, handle)
-        assert call["body"] == {"model": _OPENAI.body_model, "input": _OPENAI_JSON_MESSAGES, "questions": _QUESTIONS}
+        assert call["body"] == {"model": _OPENAI.body_model, "input": _JSON_INPUT, "questions": _QUESTIONS}
 
 
 def test_a_system_one_provider_refuses_input_json_unless_the_deployment_drops_params(gateway: Gateway) -> None:
@@ -569,6 +552,26 @@ def test_a_system_one_provider_refuses_input_json_unless_the_deployment_drops_pa
 
         dropping: Final = _deployment(scenario, handle, _PERPLEXITY, drop_params=True)
         accepted: Final = _decide(gateway, dropping, input=_JSON_INPUT)
+        assert accepted.status_code == 200, accepted.text
+        assert [call["body"] for call in _upstream_calls(gateway, handle)] == [_PERPLEXITY.upstream_body()]
+
+
+def test_a_system_one_provider_refuses_an_assistant_message_unless_the_deployment_drops_params(
+    gateway: Gateway,
+) -> None:
+    request_input: Final[list[JsonValue]] = [
+        {"role": "user", "content": _INPUT},
+        {"role": "assistant", "content": "I will check the order."},
+    ]
+    with gateway.scenario() as scenario:
+        handle: Final = _register(scenario, _PERPLEXITY.upstream_reply())
+        refused: Final = _decide(gateway, _deployment(scenario, handle, _PERPLEXITY), input=request_input)
+        assert refused.status_code == 400, refused.text
+        assert "['assistant messages']" in refused.text and "drop_params" in refused.text, refused.text
+        assert _upstream_calls(gateway, handle) == []
+
+        dropping: Final = _deployment(scenario, handle, _PERPLEXITY, drop_params=True)
+        accepted: Final = _decide(gateway, dropping, input=request_input)
         assert accepted.status_code == 200, accepted.text
         assert [call["body"] for call in _upstream_calls(gateway, handle)] == [_PERPLEXITY.upstream_body()]
 
@@ -695,24 +698,122 @@ def test_openai_keeps_a_system_one_format_safety_identifier_on_the_wire(gateway:
         assert call["body"] == {**_OPENAI.upstream_body(), "safety_identifier": _SAFETY_IDENTIFIER}
 
 
-@pytest.mark.parametrize("decide", (_decide, _decide_in_system_one_format), ids=("openai_format", "system_one_format"))
 @pytest.mark.parametrize("value", (7, [_SAFETY_IDENTIFIER]), ids=("numeric", "list"))
-def test_a_non_string_safety_identifier_is_refused_as_invalid_unless_the_deployment_drops_params(
-    gateway: Gateway, value: JsonValue, decide: Callable[..., httpx.Response]
+def test_a_non_string_system_one_format_safety_identifier_is_refused_as_invalid_unless_the_deployment_drops_params(
+    gateway: Gateway, value: JsonValue
 ) -> None:
     with gateway.scenario() as scenario:
         handle: Final = _register(scenario, _OPENAI.upstream_reply())
         strict: Final = _deployment(scenario, handle, _OPENAI)
-        refused: Final = decide(gateway, strict, safety_identifier=value)
+        refused: Final = _decide_in_system_one_format(gateway, strict, safety_identifier=value)
         assert refused.status_code == 400, refused.text
         assert "Invalid Decisions request" in refused.text, refused.text
         assert _upstream_calls(gateway, handle) == []
 
         dropping: Final = _deployment(scenario, handle, _OPENAI, drop_params=True)
-        accepted: Final = decide(gateway, dropping, safety_identifier=value)
+        accepted: Final = _decide_in_system_one_format(gateway, dropping, safety_identifier=value)
         assert accepted.status_code == 200, accepted.text
         (call,) = _upstream_calls(gateway, handle)
         assert call["body"] == _OPENAI.upstream_body()
+
+
+@pytest.mark.parametrize("value", (7, [_SAFETY_IDENTIFIER]), ids=("numeric", "list"))
+def test_a_non_string_openai_format_safety_identifier_is_left_to_openai_unless_the_deployment_drops_params(
+    gateway: Gateway, value: JsonValue
+) -> None:
+    with gateway.scenario() as scenario:
+        handle: Final = _register(scenario, _OPENAI.upstream_reply())
+        strict: Final = _deployment(scenario, handle, _OPENAI)
+        forwarded: Final = _decide(gateway, strict, safety_identifier=value)
+        assert forwarded.status_code == 200, forwarded.text
+        (call,) = _upstream_calls(gateway, handle)
+        assert call["body"] == {**_OPENAI.upstream_body(), "safety_identifier": value}
+
+        dropping: Final = _deployment(scenario, handle, _OPENAI, drop_params=True)
+        accepted: Final = _decide(gateway, dropping, safety_identifier=value)
+        assert accepted.status_code == 200, accepted.text
+        (_, dropped_call) = _upstream_calls(gateway, handle)
+        assert dropped_call["body"] == _OPENAI.upstream_body()
+
+
+@pytest.mark.parametrize(("field", "value"), (("stream", False), ("tools", [])), ids=("stream", "tools"))
+def test_openai_refuses_stream_and_tools_even_empty_unless_the_deployment_drops_params(
+    gateway: Gateway, field: str, value: JsonValue
+) -> None:
+    with gateway.scenario() as scenario:
+        handle: Final = _register(scenario, _OPENAI.upstream_reply())
+        refused: Final = _decide(gateway, _deployment(scenario, handle, _OPENAI), **{field: value})
+        assert refused.status_code == 400, refused.text
+        assert f"['{field}']" in refused.text and "drop_params" in refused.text, refused.text
+        assert _upstream_calls(gateway, handle) == []
+
+        dropping: Final = _deployment(scenario, handle, _OPENAI, drop_params=True)
+        accepted: Final = _decide(gateway, dropping, **{field: value})
+        assert accepted.status_code == 200, accepted.text
+        assert [call["body"] for call in _upstream_calls(gateway, handle)] == [_OPENAI.upstream_body()]
+
+
+def test_openai_never_gets_extra_query_in_the_body(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        handle: Final = _register(scenario, _OPENAI.upstream_reply())
+        model: Final = _deployment(scenario, handle, _OPENAI)
+        response: Final = _decide(gateway, model, extra_query={"probe": "1"})
+        assert response.status_code == 200, response.text
+        (call,) = _upstream_calls(gateway, handle)
+        assert call["body"] == _OPENAI.upstream_body()
+
+
+def test_a_system_one_provider_refuses_an_unknown_instruction_part_unless_the_deployment_drops_params(
+    gateway: Gateway,
+) -> None:
+    instructions: Final[list[JsonValue]] = [
+        {"type": "input_text", "text": "Is this a defect?"},
+        {"type": "input_future", "value": 1},
+    ]
+    questions: Final[list[JsonValue]] = [
+        {"type": "predicate", "name": "defect", "instructions": instructions},
+        *_QUESTIONS[1:],
+    ]
+    with gateway.scenario() as scenario:
+        handle: Final = _register(scenario, _PERPLEXITY.upstream_reply())
+        refused: Final = _decide(gateway, _deployment(scenario, handle, _PERPLEXITY), questions=questions)
+        assert refused.status_code == 400, refused.text
+        assert "input_future in question instructions" in refused.text and "drop_params" in refused.text, refused.text
+        assert _upstream_calls(gateway, handle) == []
+
+        dropping: Final = _deployment(scenario, handle, _PERPLEXITY, drop_params=True)
+        accepted: Final = _decide(gateway, dropping, questions=questions)
+        assert accepted.status_code == 200, accepted.text
+        assert [call["body"] for call in _upstream_calls(gateway, handle)] == [_PERPLEXITY.upstream_body()]
+
+
+def test_openai_gets_fields_litellm_does_not_know_as_sent(gateway: Gateway) -> None:
+    question: Final[dict[str, JsonValue]] = {**_PREDICATE, "rubric": "strict"}
+    with gateway.scenario() as scenario:
+        handle: Final = _register(scenario, _OPENAI.upstream_reply())
+        model: Final = _deployment(scenario, handle, _OPENAI)
+        response: Final = _decide(gateway, model, questions=[question], future_field={"level": 3})
+        assert response.status_code == 200, response.text
+        (call,) = _upstream_calls(gateway, handle)
+        assert call["body"] == {**_OPENAI.upstream_body(), "questions": [question], "future_field": {"level": 3}}
+
+
+def test_openai_gets_assistant_and_tool_items_as_sent(gateway: Gateway) -> None:
+    request_input: Final[list[JsonValue]] = [
+        {"role": "user", "content": _INPUT},
+        {"role": "assistant", "content": [{"type": "output_text", "text": "I will check the order."}]},
+        {"type": "function_call", "call_id": "call_1", "name": "get_order", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "charged twice"},
+        {"type": "custom_tool_call", "call_id": "call_2", "name": "lookup", "input": "refund policy"},
+        {"type": "custom_tool_call_output", "call_id": "call_2", "output": "refund duplicates"},
+    ]
+    with gateway.scenario() as scenario:
+        handle: Final = _register(scenario, _OPENAI.upstream_reply())
+        model: Final = _deployment(scenario, handle, _OPENAI)
+        response: Final = _decide(gateway, model, input=request_input)
+        assert response.status_code == 200, response.text
+        (call,) = _upstream_calls(gateway, handle)
+        assert call["body"] == {**_OPENAI.upstream_body(), "input": request_input}
 
 
 def test_litellm_settings_drop_params_drops_the_safety_identifier_for_a_strict_deployment(
