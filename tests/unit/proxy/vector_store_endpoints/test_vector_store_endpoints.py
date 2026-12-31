@@ -4863,3 +4863,45 @@ async def test_a_key_list_naming_a_deployment_another_way_matches_what_chat_allo
 
     assert response.status_code == expected_status, response.text
     assert _bearer_tokens(upstream_requests) == expected_tokens
+
+
+@pytest.mark.asyncio
+async def test_a_deployment_added_after_a_refusal_serves_the_next_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.vector_store_endpoints.utils import model_less_vector_store_credentials
+
+    router: Final = litellm.Router(model_list=list(_QA_MODEL_LIST))
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    late_key: Final = UserAPIKeyAuth(api_key="hashed-late-key", models=["gpt-added-later"])
+
+    before_the_deployment: Final = await model_less_vector_store_credentials(router, late_key, "openai")
+    router.set_model_list(
+        [
+            *_QA_MODEL_LIST,
+            {"model_name": "gpt-added-later", "litellm_params": {"model": "openai/gpt-5.5", "api_key": "added-later-key"}},
+        ]
+    )
+    after_the_deployment: Final = await model_less_vector_store_credentials(router, late_key, "openai")
+    on_the_next_call: Final = await model_less_vector_store_credentials(router, late_key, "openai")
+
+    assert type(before_the_deployment).__name__ == "NoGrantedDeployment"
+    assert getattr(after_the_deployment, "credentials", {}).get("api_key") == "added-later-key"
+    assert getattr(on_the_next_call, "credentials", {}).get("api_key") == "added-later-key"
+
+
+@pytest.mark.asyncio
+async def test_a_team_key_with_no_team_access_groups_keeps_its_own_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy._types import LiteLLM_TeamTableCachedObj
+    from litellm.redis.stores.auth_cache import AuthObject
+
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="hashed-team-list-key", team_id="team-plain", models=["claude-qa"]),
+        "GET",
+        "/v1/vector_stores",
+        None,
+        cached_objects=((AuthObject.team("team-plain"), LiteLLM_TeamTableCachedObj(team_id="team-plain", models=[])),),
+    )
+
+    assert response.status_code == 403, response.text
+    assert upstream_requests == ()
