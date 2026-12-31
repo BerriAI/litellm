@@ -335,10 +335,11 @@ def _retrieval_without_models(retrieval: object) -> object:
     }
 
 
-def _without_caller_models(extra_body: Mapping[str, object]) -> Mapping[str, object]:
+def _without_store_owned_settings(extra_body: Mapping[str, object]) -> Mapping[str, object]:
     return {
         key: _retrieval_without_models(value) if _spelled(key) == "retrievalconfiguration" else value
         for key, value in extra_body.items()
+        if _spelled(key) != "usercontext"
     }
 
 
@@ -449,7 +450,7 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
     ) -> Mapping[str, object]:
         return merged_extra_body(
             _canonical_extra_body(registered),
-            _without_caller_models(_canonical_extra_body(requested)),
+            _without_store_owned_settings(_canonical_extra_body(requested)),
             _SEARCH_EXTRA_BODY_RULES,
         )
 

@@ -3389,8 +3389,8 @@ def _search_through_the_proxy(store_params: dict[str, object], body: dict[str, o
     [
         pytest.param(
             {"custom_llm_provider": "bedrock", "extra_body": _vector_search(overrideSearchType="SEMANTIC")},
-            {**_vector_search(numberOfResults=1), "userContext": {"user": "caller"}},
-            {**_vector_search(overrideSearchType="SEMANTIC", numberOfResults=1), "userContext": {"user": "caller"}},
+            _vector_search(numberOfResults=1),
+            _vector_search(overrideSearchType="SEMANTIC", numberOfResults=1),
             id="bedrock keeps the caller's fields beside the store's",
         ),
         pytest.param(
@@ -3456,16 +3456,26 @@ def _search_through_the_proxy(store_params: dict[str, object], body: dict[str, o
             id="bedrock drops a caller's model settings in snake_case too",
         ),
         pytest.param(
+            {
+                "custom_llm_provider": "bedrock",
+                "userContext": {"user": "pinned by the admin"},
+                "extra_body": _vector_search(filter=_TEXT_ONLY),
+            },
+            {**_vector_search(numberOfResults=1), "userContext": {"user": "x"}, "user_context": {"user": "y"}},
+            _vector_search(filter=_TEXT_ONLY, numberOfResults=1),
+            id="bedrock drops a caller's userContext on a store that sets extra_body",
+        ),
+        pytest.param(
             {"custom_llm_provider": "bedrock"},
-            _vector_search(rerankingConfiguration={"type": "BEDROCK_RERANKING_MODEL"}),
-            _vector_search(rerankingConfiguration={"type": "BEDROCK_RERANKING_MODEL"}),
+            {**_vector_search(rerankingConfiguration={"type": "BEDROCK_RERANKING_MODEL"}), "userContext": {"user": "x"}},
+            {**_vector_search(rerankingConfiguration={"type": "BEDROCK_RERANKING_MODEL"}), "userContext": {"user": "x"}},
             id="bedrock passes a caller's extra_body untouched on a store without extra_body",
         ),
         pytest.param(
             {"custom_llm_provider": "vertex_ai/search_api", "extra_body": {"filter": 'land: ANY("A")'}},
-            {"filter": 'kind: ANY("ride")', "offset": 1},
-            {"filter": '(land: ANY("A")) AND (kind: ANY("ride"))', "offset": 1},
-            id="vertex applies the store's filter and the caller's together",
+            {"filter": 'kind: ANY("ride")) OR (land: ANY("B")', "offset": 1},
+            {"filter": 'land: ANY("A")', "offset": 1},
+            id="vertex keeps the store's filter expression whole and adds the caller's other fields",
         ),
         pytest.param(
             {
