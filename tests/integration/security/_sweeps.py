@@ -144,7 +144,7 @@ PARAMETER_ALIASES: Final = MappingProxyType(
 NOT_FOUND_EXPECTED: Final = MappingProxyType(
     {
         "/management/v1/users/{user_id:path}/roles": "answers 404 while roles are switched off, as here",
-        "/fallback/{model}": "answers 404 when the model has no fallbacks configured",
+        "/fallback/{model:path}": "answers 404 when the model has no fallbacks configured",
         "/team/{team_id}/members/me": "answers 404 when the caller is not a member, which the admin is not",
         "/guardrails/submissions/{guardrail_id}": "answers 404 for a guardrail no team submitted for review",
         "/credentials/{credential_name:path}/jwks": "answers 404 for any credential that is not an anthropic internal_issuer credential, which the canary credential is not",
@@ -369,7 +369,7 @@ def get_routes() -> tuple[str, ...]:
         json.loads(next(line for line in lines if line.startswith("ROUTES=")).removeprefix("ROUTES="))
     )
     assert missing == [], f"Lazy features registered no route, so S2 cannot sweep them: {missing}"
-    assert "/spend/logs/ui/{request_id}" in routes, "Route enumeration missed hidden routes"
+    assert "/spend/logs/ui/{request_id:path}" in routes, "Route enumeration missed hidden routes"
     assert "/guardrails/list" in routes, "Route enumeration missed lazily registered feature routes"
     return routes
 

@@ -5,6 +5,7 @@
   - Python public API compatibility at the native boundary
   - projecting Python settings into the values Rust reads
   - the Python bindings handed to the Rust bridge
+  - which installed `litellm-runtime` the SDK loads, and the `litellm.rust_bridge._rust` name it loads it under
 - It does not own
   - provider execution, which is Rust core
   - CPython runtime mechanics, which is `litellm-host-python`
@@ -59,9 +60,19 @@
 
 # Native extension
 
-- `_rust` ships in every wheel and the sdist builds it, so it is always importable
+- The extension is built as `litellm_runtime._rust` and ships only in the `litellm-runtime` wheel. The `litellm` and `litellm-core` wheels hold no Rust, and each requires `litellm-runtime` at exactly its own version
+- `litellm.rust_bridge._rust` is still the name of the native API. The binary moved to another distribution and the API stayed where it was, on purpose
+  - `__init__.py` loads `litellm_runtime._rust` and registers that one module object as `litellm.rust_bridge._rust`, so `from litellm.rust_bridge import _rust`, `from litellm.rust_bridge._rust import X`, and `import litellm.rust_bridge._rust` work as they did before the split
+  - Keep both the `import litellm_runtime._rust` statement and the `import_module` call. PyInstaller and other bundlers collect only modules they see in an import statement, and Python 3.15 can defer that statement, so the call does the loading
+  - A `#[pyclass]` that names its module names `litellm.rust_bridge._rust`, so a native class keeps the `__module__` it had before the split. Only the module's own `__name__` reads `litellm_runtime._rust`
+  - `_rust.pyi` stays in this package and is the stub for that name
+  - Name `litellm_runtime` only in `__init__.py`, in packaging, and in the checks that load the extension file out of a wheel. Everything else imports `litellm.rust_bridge._rust`
+- `runtime_release.py` decides whether the SDK exposes the extension. `checked_runtime` returns the module or an import error
+  - Compare the SDK version with the loaded binary's `__version__`. A missing or unversioned binary always fails. An older runtime, a newer one, a prerelease, and a local build of the same version are refused with the command to reinstall the exact release
+  - A source SDK with no known version accepts a versioned runtime
+  - The extension initializes before this check. Register the SDK alias only after it passes. Never use runtime installation records to infer the binary's version
 - Import it with `from litellm.rust_bridge import _rust` and use the attributes `_rust.pyi` declares
-- Never add a `None` branch, `getattr` default or stand-in class for a missing extension
+- Never add a `None` branch, `getattr` default or stand-in class for a missing extension. A missing runtime is the import error above, never a Python fallback
 
 # Verification
 

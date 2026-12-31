@@ -1521,3 +1521,61 @@ describe("credential calls address a credential by its exact name", () => {
     expect(await requestedPath(() => Networking.credentialDeleteCall("token", "a?b#c"))).toBe("/credentials/a%3Fb%23c");
   });
 });
+
+describe("organizationMemberAddCall", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("rejects with the proxy's status and message when the add is refused", async () => {
+    const body = { error: { type: "organization_member_already_in_organization", message: "Already here" } };
+    const mockFetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(body), { status: 400 }));
+    vi.stubGlobal("fetch", mockFetch);
+    const member: Networking.Member = { user_id: "u-1", user_email: null, role: "internal_user" };
+
+    await expect(Networking.organizationMemberAddCall("sk-key", "org-1", member)).rejects.toMatchObject({
+      status: 400,
+      message: "Already here",
+      body,
+    });
+
+    expect(String(mockFetch.mock.calls[0][0])).toMatch(/\/organization\/member_add$/);
+    expect(JSON.parse(mockFetch.mock.calls[0][1].body)).toEqual({ organization_id: "org-1", member });
+  });
+});
+
+describe("userGetInfoV2 query encoding", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const requestUrl = async (userId: string): Promise<string> => {
+    const mockFetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ user_id: userId }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", mockFetch);
+    await Networking.userGetInfoV2("token", userId);
+    return String(mockFetch.mock.calls[0][0]);
+  };
+
+  it("encodes a space in user_id as %20 on /v2/user/info", async () => {
+    const url = await requestUrl("John Doe");
+    expect(url).toContain("/v2/user/info?user_id=John%20Doe");
+    expect(url).not.toContain("John+Doe");
+  });
+
+  it("leaves a user_id without special characters unchanged", async () => {
+    const url = await requestUrl("user-1");
+    expect(url).toContain("/v2/user/info?user_id=user-1");
+    expect(url).not.toContain("%");
+  });
+
+  it("keeps a literal plus in user_id distinct from a space", async () => {
+    const url = await requestUrl("alice+ops@example.com");
+    expect(url).toContain("/v2/user/info?user_id=alice%2Bops%40example.com");
+    expect(url).not.toContain("user_id=alice+");
+  });
+});

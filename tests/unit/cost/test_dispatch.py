@@ -3,6 +3,7 @@ import base64
 import datetime
 import io
 import json
+import logging
 import math
 import os
 import threading
@@ -30,6 +31,7 @@ from litellm.cost.chat.providers.together_ai import get_model_params_and_categor
 from litellm.cost.dispatch import cost_per_token
 from litellm.cost.entry import completion_cost, response_cost_calculator
 from litellm.cost.image.dispatch import CostCalculatorUtils
+from litellm.cost.ocr.calculator import OCRPricing
 from litellm.cost.realtime.calculator import (
     BaseTokenUsageProcessor,
     RealtimeAPITokenUsageProcessor,
@@ -37,6 +39,7 @@ from litellm.cost.realtime.calculator import (
     handle_realtime_stream_cost_calculation,
 )
 from litellm.cost.shared.token_details import parse_prompt_tokens_details
+from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.fallback_generalizations import (
     get_fallback_generalization_rules,
@@ -863,6 +866,26 @@ def test_completion_cost_keeps_the_served_fireworks_row_unless_a_priced_router_w
     cost: Final = _fireworks_router_cost(monkeypatch, requested, requested_row)
 
     assert cost == pytest.approx(1000 * 3e-7 + 100 * 1.2e-6)
+
+
+def test_completion_cost_bills_the_model_that_answered_a_custom_firerouter_name_not_the_last_model_in_it(
+    _local_model_cost_map: None,
+) -> None:
+    answered: Final = litellm.model_cost["fireworks_ai/accounts/fireworks/models/kimi-k3"]
+    last_in_name: Final = litellm.model_cost["fireworks_ai/accounts/fireworks/models/glm-5p3-flash"]
+    response: Final = ModelResponse(
+        model="accounts/fireworks/models/kimi-k3",
+        usage=Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100),
+    )
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model="firerouter/kimi-k3/glm-5p3-flash",
+        custom_llm_provider="fireworks_ai",
+    )
+
+    assert answered["input_cost_per_token"] != last_in_name["input_cost_per_token"]
+    assert cost == pytest.approx(1000 * answered["input_cost_per_token"] + 100 * answered["output_cost_per_token"])
 
 
 def _served_fireworks_cost(model: str) -> float:
@@ -2057,6 +2080,31 @@ def test_realtime_transcription_per_second_override_keeps_public_token_rates(
     )
 
     assert cost_for({"type": "duration", "seconds": 120.0}) == pytest.approx(120.0 * per_second_rate, rel=1e-9)
+
+
+def test_realtime_transcription_text_tokens_are_priced_on_top_of_duration(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.cost.realtime.calculator import handle_realtime_transcription_cost_calculation
+
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+
+    def cost_for(usage: dict[str, object]) -> float:
+        return handle_realtime_transcription_cost_calculation(
+            results=[
+                {"type": "session.created", "session": {"model": "stt-rt-v6"}},
+                {"type": "conversation.item.input_audio_transcription.completed", "usage": usage},
+            ],
+            custom_llm_provider="soniox",
+            litellm_model_name="stt-rt-v6",
+        )
+
+    row = litellm.model_cost["soniox/stt-rt-v6"]
+    audio_only = cost_for({"type": "duration", "seconds": 4.0})
+    with_context = cost_for({"type": "duration", "seconds": 4.0, "input_text_tokens": 2_000})
+
+    assert audio_only == pytest.approx(4.0 * row["input_cost_per_second"])
+    assert with_context - audio_only == pytest.approx(2_000 * row["input_cost_per_token"])
+    assert with_context > 10 * audio_only
 
 
 def test_realtime_transcription_no_completed_events_is_zero(monkeypatch):
@@ -9176,6 +9224,60 @@ def test_base_model_prices_an_image_on_a_deployment_whose_provider_has_no_row_fo
     assert cost == pytest.approx(base_model_cost)
 
 
+@pytest.mark.parametrize(
+    "deployment_model, deployment_provider, base_model",
+    [
+        ("gemini/image-alias-sol", "gemini", "vertex_ai/gemini-image-base-model-sol"),
+        ("openai/image-alias-sol", "openai", "gemini-image-base-model-sol"),
+    ],
+)
+@pytest.mark.parametrize("call_type", ["aimage_generation", "aimage_edit"])
+def test_base_model_on_a_vertex_ai_row_prices_an_image_like_a_vertex_ai_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+    deployment_model: str,
+    deployment_provider: str,
+    base_model: str,
+    call_type: str,
+) -> None:
+    vertex_row: Final = {
+        "input_cost_per_token": 3e-7,
+        "output_cost_per_image": 0.5,
+        "output_cost_per_image_token": 3e-5,
+        "output_cost_per_token": 2.5e-6,
+        "litellm_provider": "vertex_ai-language-models",
+        "mode": "image_generation",
+    }
+    monkeypatch.setitem(litellm.model_cost, "gemini-image-base-model-sol", vertex_row)
+    monkeypatch.setitem(litellm.model_cost, "vertex_ai/gemini-image-base-model-sol", vertex_row)
+    response: Final = ImageResponse(
+        created=1000,
+        data=[ImageObject(b64_json="aW1hZ2U=")],
+        usage=ImageUsage(
+            input_tokens=25,
+            input_tokens_details=ImageUsageInputTokensDetails(image_tokens=0, text_tokens=25),
+            output_tokens=1_000,
+            total_tokens=1_025,
+        ),
+    )
+    vertex_deployment_cost: Final = completion_cost(
+        completion_response=response,
+        model="vertex_ai/gemini-image-base-model-sol",
+        custom_llm_provider="vertex_ai",
+        call_type=call_type,
+    )
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model=deployment_model,
+        custom_llm_provider=deployment_provider,
+        call_type=call_type,
+        base_model=base_model,
+    )
+
+    assert vertex_deployment_cost > 0
+    assert cost == pytest.approx(vertex_deployment_cost)
+
+
 def test_base_model_keeps_the_deployment_providers_image_price_when_its_own_provider_prices_it_at_zero(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -9206,7 +9308,9 @@ def test_base_model_keeps_the_deployment_providers_image_price_when_its_own_prov
         size="1024-x-1024",
     )
 
-    assert cost == pytest.approx(litellm.model_cost["low/1024-x-1024/gpt-image-usage-priced-sol"]["input_cost_per_image"])
+    assert cost == pytest.approx(
+        litellm.model_cost["low/1024-x-1024/gpt-image-usage-priced-sol"]["input_cost_per_image"]
+    )
 
 
 @pytest.mark.parametrize(
@@ -9985,6 +10089,134 @@ def test_completion_cost_ocr_ignores_deployment_pricing_without_custom_pricing_f
         litellm_logging_obj=logging_obj,
     )
     assert cost == 0.0
+
+
+AZURE_DI_LAYOUT_MODEL: Final = "azure_ai/doc-intelligence/prebuilt-layout"
+
+
+def _azure_di_response(model: str, add_on_pages: int | None, query_fields_pages: int | None) -> OCRResponse:
+    return OCRResponse(
+        pages=[OCRPage(index=index, markdown=f"page {index}") for index in range(2)],
+        model=model,
+        usage_info=OCRUsageInfo(
+            pages_processed=2,
+            pages_processed_add_on=add_on_pages,
+            pages_processed_query_fields=query_fields_pages,
+        ),
+    )
+
+
+@pytest.mark.usefixtures("_local_model_cost_map")
+@pytest.mark.parametrize(
+    ("add_on_pages", "query_fields_pages"),
+    [(None, None), (6, None), (None, 2), (6, 2)],
+    ids=["no-add-ons", "add-ons", "query-fields", "both"],
+)
+def test_ocr_cost_bills_azure_document_intelligence_add_on_pages_at_their_cost_map_rates(
+    add_on_pages: int | None, query_fields_pages: int | None
+):
+    from litellm.cost.ocr.calculator import ocr_cost
+
+    rates: Final = litellm.get_model_info(AZURE_DI_LAYOUT_MODEL)
+    page_rate: Final = rates["ocr_cost_per_page"]
+    add_on_rate: Final = rates["ocr_add_on_cost_per_page"]
+    query_fields_rate: Final = rates["ocr_query_fields_cost_per_page"]
+    assert page_rate and add_on_rate and query_fields_rate
+
+    cost, _ = ocr_cost(
+        model=AZURE_DI_LAYOUT_MODEL,
+        custom_llm_provider="azure_ai",
+        response=_azure_di_response(AZURE_DI_LAYOUT_MODEL, add_on_pages, query_fields_pages),
+    )
+
+    assert cost == pytest.approx(
+        page_rate * 2 + add_on_rate * (add_on_pages or 0) + query_fields_rate * (query_fields_pages or 0)
+    )
+
+
+@pytest.mark.parametrize(
+    ("pricing", "expected"),
+    [
+        ({"ocr_add_on_cost_per_page": 0.5}, 0.5 * 6),
+        ({"ocr_query_fields_cost_per_page": 0.25}, 0.25 * 2),
+        ({"ocr_add_on_cost_per_page": 0.5, "ocr_query_fields_cost_per_page": 0.25}, 0.5 * 6 + 0.25 * 2),
+    ],
+    ids=["add-ons", "query-fields", "both"],
+)
+def test_ocr_cost_bills_add_on_pages_for_unmapped_model_priced_only_for_add_ons(
+    pricing: OCRPricing, expected: float, caplog: pytest.LogCaptureFixture
+):
+    from litellm.cost.ocr.calculator import ocr_cost
+
+    assert UNMAPPED_OCR_MODEL not in litellm.model_cost
+    caplog.set_level(logging.WARNING, logger=verbose_logger.name)
+    cost, _ = ocr_cost(
+        model=UNMAPPED_OCR_MODEL,
+        custom_llm_provider="azure_ai",
+        response=_azure_di_response(UNMAPPED_OCR_MODEL, add_on_pages=6, query_fields_pages=2),
+        model_info=pricing,
+    )
+    assert cost == pytest.approx(expected)
+    assert any(
+        "no ocr_cost_per_page is configured" in record.getMessage()
+        and "for add-on pages only" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_ocr_cost_unpriced_call_without_add_ons_warns_without_mentioning_add_on_pages(
+    caplog: pytest.LogCaptureFixture,
+):
+    from litellm.cost.ocr.calculator import ocr_cost
+
+    assert UNMAPPED_OCR_MODEL not in litellm.model_cost
+    caplog.set_level(logging.WARNING, logger=verbose_logger.name)
+    cost, _ = ocr_cost(
+        model=UNMAPPED_OCR_MODEL,
+        custom_llm_provider="azure_ai",
+        response=_azure_di_response(UNMAPPED_OCR_MODEL, add_on_pages=None, query_fields_pages=None),
+        model_info={},
+    )
+    warnings: Final = tuple(
+        record.getMessage()
+        for record in caplog.records
+        if "no ocr_cost_per_page is configured" in record.getMessage()
+    )
+    assert cost == 0.0
+    assert warnings
+    assert not any("add-on" in warning for warning in warnings)
+
+
+def test_completion_cost_ocr_bills_add_on_pages_at_request_level_pricing():
+    logging_obj = _ocr_logging_obj({"ocr_cost_per_page": 0.01, "ocr_add_on_cost_per_page": 0.5})
+
+    cost = completion_cost(
+        completion_response=_azure_di_response(UNMAPPED_OCR_MODEL, add_on_pages=6, query_fields_pages=2),
+        model=UNMAPPED_OCR_MODEL,
+        custom_llm_provider="azure_ai",
+        call_type="ocr",
+        custom_pricing=True,
+        litellm_logging_obj=logging_obj,
+    )
+    assert cost == pytest.approx(0.01 * 2 + 0.5 * 6)
+
+
+@pytest.mark.usefixtures("_local_model_cost_map")
+def test_completion_cost_ocr_deployment_add_on_override_keeps_mapped_query_fields_rate():
+    rates: Final = litellm.get_model_info(AZURE_DI_LAYOUT_MODEL)
+    logging_obj = _ocr_logging_obj({"metadata": {"model_info": {"ocr_add_on_cost_per_page": 0.5}}})
+
+    cost = completion_cost(
+        completion_response=_azure_di_response(AZURE_DI_LAYOUT_MODEL, add_on_pages=6, query_fields_pages=2),
+        model=AZURE_DI_LAYOUT_MODEL,
+        custom_llm_provider="azure_ai",
+        call_type="ocr",
+        custom_pricing=True,
+        litellm_logging_obj=logging_obj,
+    )
+    assert cost == pytest.approx(
+        rates["ocr_cost_per_page"] * 2 + 0.5 * 6 + rates["ocr_query_fields_cost_per_page"] * 2
+    )
 
 
 def test_completion_cost_prices_responses_websocket_turns_per_service_tier():
@@ -11502,6 +11734,22 @@ def test_transcription_cost_bills_the_seconds_the_provider_billed(
     )
 
     assert cost == pytest.approx(0.01 * 3)
+
+
+def test_transcription_cost_bills_the_seconds_the_provider_metered_over_the_reported_audio_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transcription: Final = _per_second_transcription(
+        monkeypatch, "openai", "whisper-fake", {"usage": {"type": "duration", "seconds": 3}, "duration": 3}
+    )
+    transcription.set_audio_transcription_billed_seconds(7.0)
+
+    cost: Final = completion_cost(
+        completion_response=transcription, model="openai/whisper-fake", call_type="atranscription"
+    )
+
+    assert transcription.usage is not None and transcription.usage.seconds == 3
+    assert cost == pytest.approx(0.01 * 7)
 
 
 @pytest.mark.parametrize(
@@ -16639,6 +16887,43 @@ def test_openai_speech_bills_whitespace_characters(call_type: str) -> None:
     assert cost == pytest.approx(len(text) * per_character)
 
 
+@pytest.mark.parametrize("call_type", ["speech", "aspeech"])
+def test_openai_speech_ignores_a_cost_header_from_its_upstream(call_type: str) -> None:
+    text: Final = "Speech sent through a gateway that states its own cost."
+    response: Final = HttpxBinaryResponseContent(
+        httpx.Response(200, content=b"ID3....", headers={"content-type": "audio/mpeg"})
+    )
+    response.hidden_params["additional_headers"] = {"llm_provider-x-litellm-response-cost": "1000"}
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model="tts-1",
+        custom_llm_provider="openai",
+        call_type=call_type,
+        prompt=text,
+    )
+
+    assert cost == pytest.approx(len(text) * litellm.model_cost["tts-1"]["input_cost_per_character"])
+
+
+@pytest.mark.parametrize("provider", ["opencode", None])
+def test_opencode_speech_bills_the_cost_opencode_stated(provider: str | None) -> None:
+    response: Final = HttpxBinaryResponseContent(
+        httpx.Response(200, content=b"ID3....", headers={"content-type": "audio/mpeg"})
+    )
+    response.hidden_params["additional_headers"] = {"llm_provider-x-litellm-response-cost": 0.125}
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model="opencode/kokoro-82m",
+        custom_llm_provider=provider,
+        call_type="speech",
+        prompt="Speech whose cost OpenCode stated.",
+    )
+
+    assert cost == 0.125
+
+
 _JAMBA_ROW: Final = "jamba-1.5-large"
 _JAMBA_MESSAGES: Final = [{"role": "user", "content": "hi"}]
 _CUSTOM_JAMBA_RATES: Final = {"input_cost_per_token": 1e-03, "output_cost_per_token": 2e-03}
@@ -17172,6 +17457,59 @@ def test_completion_cost_leaves_to_python_a_claude_call_main_prices_another_way(
     reported_cost_applies: bool,
 ) -> None:
     assert _rust_priced(response, tools_params, reported_cost_applies) is None
+
+
+_ROW_INPUT_RATE: Final = 1e-06
+_ROW_WRITE_RATE: Final = 1.25e-06
+_ROW_OUTPUT_RATE: Final = 5e-06
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["anthropic", "bedrock"])
+@pytest.mark.parametrize(
+    ("input_rate", "listed_one_hour_rate", "billed_one_hour_rate"),
+    [
+        pytest.param(_ROW_INPUT_RATE, None, 2 * _ROW_INPUT_RATE, id="unlisted-bills-twice-the-input"),
+        pytest.param(_ROW_INPUT_RATE, 3e-06, 3e-06, id="listed-keeps-its-own-price"),
+        pytest.param(0.0, None, 1.6 * _ROW_WRITE_RATE, id="free-input-bills-the-one-hour-premium-over-the-write-rate"),
+    ],
+)
+def test_completion_cost_bills_a_one_hour_write_the_row_has_no_price_for_at_the_published_premium(
+    custom_llm_provider: str, input_rate: float, listed_one_hour_rate: float | None, billed_one_hour_rate: float
+) -> None:
+    model: Final = "litellm-test-claude-one-hour-write"
+    row: Final = ModelInfo(
+        key=model,
+        litellm_provider=custom_llm_provider,
+        mode="chat",
+        input_cost_per_token=input_rate,
+        output_cost_per_token=_ROW_OUTPUT_RATE,
+        cache_creation_input_token_cost=_ROW_WRITE_RATE,
+        cache_creation_input_token_cost_above_1hr=listed_one_hour_rate,
+    )
+    usage: Final = Usage(
+        prompt_tokens=1000,
+        completion_tokens=100,
+        total_tokens=1100,
+        prompt_tokens_details=PromptTokensDetailsWrapper(
+            cached_tokens=0,
+            cache_creation_tokens=600,
+            cache_creation_token_details=CacheCreationTokenDetails(
+                ephemeral_5m_input_tokens=200, ephemeral_1h_input_tokens=400
+            ),
+        ),
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ModelResponse(model=model, usage=usage),
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        custom_pricing=True,
+        requested_model_info_override=row,
+    )
+
+    assert cost == pytest.approx(
+        400 * input_rate + 200 * _ROW_WRITE_RATE + 400 * billed_one_hour_rate + 100 * _ROW_OUTPUT_RATE
+    )
 
 
 def _anthropic_refusal_usage(output_tokens: int) -> Usage:

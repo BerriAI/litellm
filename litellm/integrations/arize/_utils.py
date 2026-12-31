@@ -326,7 +326,8 @@ def _safe_get(obj: object, key: str, default: object = None) -> object:
 
 
 def _first_reported(usage: object, *keys: str) -> object:
-    return next((value for value in (_safe_get(usage, key) for key in keys) if value is not None), None)
+    reported: Final = [value for value in (_safe_get(usage, key) for key in keys) if value is not None]
+    return next((value for value in reported if value), reported[0] if reported else None)
 
 
 def _anthropic_cache_tokens(usage: object) -> int:
@@ -634,7 +635,7 @@ def _set_request_attributes(
     safe_set_attribute(
         span,
         span_attrs.LLM_PROVIDER,
-        _getter_of(litellm_params).get("custom_llm_provider", "Unknown"),
+        _getter_of(litellm_params).get("custom_llm_provider") or "Unknown",
     )
 
     if optional_params.get("max_tokens"):

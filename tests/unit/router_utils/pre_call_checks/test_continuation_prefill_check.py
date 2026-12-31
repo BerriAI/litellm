@@ -24,6 +24,10 @@ CLAUDE_PREFILL_MODEL = "anthropic/claude-prefill-capable-test-model"
 CLAUDE_NON_PREFILL_MODEL = "anthropic/claude-prefill-rejecting-test-model"
 NON_PREFILL_MODEL = "openai/prefill-unknown-test-model"
 UNMAPPED_MODEL = "openai/unmapped-test-model"
+SERVED_PREFILL_MODEL = "served-prefill-capable-test-model"
+SERVED_NON_PREFILL_MODEL = "served-prefill-unknown-test-model"
+SERVED_MODEL_WITH_OLLAMA_OPT_OUT = "served-prefill-capable-test-model-with-ollama-opt-out"
+SERVED_MODEL_WITH_ROUTER_REGISTERED_OLLAMA_ROW = "served-prefill-capable-test-model-with-empty-ollama-row"
 
 
 @pytest.fixture(autouse=True)
@@ -32,6 +36,24 @@ def _synthetic_cost_map_entries() -> None:
         {
             PREFILL_MODEL: {"litellm_provider": "anthropic", "mode": "chat", "supports_assistant_prefill": True},
             NON_PREFILL_MODEL: {"litellm_provider": "openai", "mode": "chat"},
+            SERVED_PREFILL_MODEL: {"litellm_provider": "deepseek", "mode": "chat", "supports_assistant_prefill": True},
+            SERVED_NON_PREFILL_MODEL: {"litellm_provider": "deepseek", "mode": "chat"},
+            SERVED_MODEL_WITH_OLLAMA_OPT_OUT: {
+                "litellm_provider": "deepseek",
+                "mode": "chat",
+                "supports_assistant_prefill": True,
+            },
+            SERVED_MODEL_WITH_ROUTER_REGISTERED_OLLAMA_ROW: {
+                "litellm_provider": "deepseek",
+                "mode": "chat",
+                "supports_assistant_prefill": True,
+            },
+            f"ollama_chat/{SERVED_MODEL_WITH_ROUTER_REGISTERED_OLLAMA_ROW}": {},
+            f"ollama_chat/{SERVED_MODEL_WITH_OLLAMA_OPT_OUT}": {
+                "litellm_provider": "ollama_chat",
+                "mode": "chat",
+                "supports_assistant_prefill": False,
+            },
             CLAUDE_PREFILL_MODEL: {"litellm_provider": "anthropic", "mode": "chat", "supports_assistant_prefill": True},
             CLAUDE_NON_PREFILL_MODEL: {
                 "litellm_provider": "anthropic",
@@ -53,6 +75,23 @@ def test_deployment_supports_prefill_reads_capability():
     assert deployment_supports_prefill(_deployment(NON_PREFILL_MODEL, "b")) is False
     assert deployment_supports_prefill({"litellm_params": {"model": PREFILL_MODEL}}) is True
     assert deployment_supports_prefill({"litellm_params": {"model": PREFILL_MODEL}, "model_info": "bogus"}) is True
+
+
+@pytest.mark.parametrize(
+    "model,expected",
+    [
+        (f"ollama_chat/{SERVED_PREFILL_MODEL}", True),
+        (f"ollama/{SERVED_PREFILL_MODEL}", True),
+        (f"ollama_chat/{SERVED_NON_PREFILL_MODEL}", False),
+        (f"ollama_chat/{SERVED_MODEL_WITH_ROUTER_REGISTERED_OLLAMA_ROW}", True),
+        (f"ollama_chat/{SERVED_MODEL_WITH_OLLAMA_OPT_OUT}", False),
+        ("ollama_chat/model-with-no-row-anywhere", False),
+        ("ollama_chat/", False),
+        (f"openai/{SERVED_PREFILL_MODEL}", False),
+    ],
+)
+def test_ollama_deployment_without_its_own_row_takes_the_served_models_prefill_support(model: str, expected: bool):
+    assert deployment_supports_prefill(_deployment(model, "ollama")) is expected, model
 
 
 def test_deployment_model_info_override_wins_over_cost_map():

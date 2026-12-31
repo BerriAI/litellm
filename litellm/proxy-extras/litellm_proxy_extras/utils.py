@@ -71,7 +71,7 @@ _MIGRATION_LOCK_TIMEOUT_MARKER = "canceling statement due to lock timeout"
 INDEX_REPAIR_ADVISORY_LOCK_KEY: Final = int.from_bytes(b"litellm", "big")
 _TRANSIENT_INDEX_SUFFIX_RE: Final = re.compile(r"_cc(?:new|old)\d*$")
 _INVALID_LITELLM_INDEXES_SQL: Final = (
-    "SELECT n.nspname, c.relname, pg_size_pretty(pg_table_size(t.oid)) "
+    "SELECT n.nspname AS schema, c.relname AS name, pg_size_pretty(pg_table_size(t.oid)) AS table_size "
     "FROM pg_index i "
     "JOIN pg_class c ON c.oid = i.indexrelid "
     "JOIN pg_class t ON t.oid = i.indrelid "
@@ -869,9 +869,12 @@ class ProxyExtrasDBManager:
     def _invalid_litellm_indexes(
         conn: "psycopg.Connection[tuple[str, str, str]]", schema: str
     ) -> tuple[_InvalidIndex, ...]:
+        from psycopg.rows import class_row
+
         builder_owned: Final = request_log_index_names(conn, schema)
-        rows: Final = conn.execute(_INVALID_LITELLM_INDEXES_SQL, (schema, "LiteLLM\\_%")).fetchall()
-        return tuple(index for index in (_InvalidIndex(*row) for row in rows) if index.name not in builder_owned)
+        with conn.cursor(row_factory=class_row(_InvalidIndex)) as cursor:
+            invalid: Final = cursor.execute(_INVALID_LITELLM_INDEXES_SQL, (schema, "LiteLLM\\_%")).fetchall()
+        return tuple(index for index in invalid if index.name not in builder_owned)
 
     @staticmethod
     def _index_repair(index: _InvalidIndex) -> tuple["psycopg.sql.Composed", str]:
@@ -1466,10 +1469,43 @@ class ProxyExtrasDBManager:
         )
 
     @staticmethod
+    def _memory_owner_deletion_triggers_installed(migration_sql: str) -> bool:
+        """False when the database cannot be checked, so the caller installs the triggers."""
+        database_url: Final = os.getenv("DATABASE_URL")
+        if not database_url:
+            return False
+        try:
+            import psycopg
+        except ImportError:
+            return False
+        try:
+            with psycopg.connect(
+                ProxyExtrasDBManager._strip_prisma_query_params(database_url),
+                connect_timeout=10,
+                autocommit=True,
+                client_encoding="utf8",
+            ) as conn:
+                row: Final = conn.execute(
+                    "SELECT count(*) FROM pg_trigger t "
+                    "JOIN pg_class c ON c.oid = t.tgrelid "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "JOIN pg_proc p ON p.oid = t.tgfoid "
+                    "WHERE n.nspname = %s AND t.tgname = 'litellm_delete_owned_memory' AND t.tgenabled IN ('O', 'A') "
+                    "AND c.relname IN ('LiteLLM_UserTable', 'LiteLLM_TeamTable', 'LiteLLM_OrganizationTable') "
+                    "AND strpos(%s, p.prosrc) > 0",
+                    (ProxyExtrasDBManager._prisma_schema_param(database_url) or "public", migration_sql),
+                ).fetchone()
+        except psycopg.Error:
+            return False
+        return row is not None and row[0] == 3
+
+    @staticmethod
     def apply_memory_owner_deletion_triggers() -> bool:
         """`prisma db push` applies the schema without running migrations, so the
         owner-delete triggers that clear scoped memory notes have to be installed
-        directly after a push. Safe to re-run: the migration drops and recreates them.
+        directly after a push. Skipped when they are already in place, because
+        recreating them locks the user, team, and organization tables, which blocks
+        live traffic and fails the boot when another transaction holds a row there.
         False fails the database setup, since without the triggers a recreated
         owner with the same ID can read the deleted owner's notes."""
         migration: Final = (
@@ -1485,6 +1521,8 @@ class ProxyExtrasDBManager:
                 migration,
             )
             return False
+        if ProxyExtrasDBManager._memory_owner_deletion_triggers_installed(migration.read_text(encoding="utf-8")):
+            return True
         schema_path: Final = ProxyExtrasDBManager._get_prisma_dir() + "/schema.prisma"
         try:
             prisma_toolchain.run_prisma(

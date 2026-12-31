@@ -68,6 +68,20 @@ app.kubernetes.io/component: proxy
 {{- end -}}
 {{- end -}}
 
+{{- define "litellm.suffixedName" -}}
+{{- $full := printf "%s%s" .name .suffix -}}
+{{- if le (len $full) 63 -}}
+{{- $full -}}
+{{- else -}}
+{{- $keep := sub 54 (len .suffix) | int -}}
+{{- printf "%s-%s%s" (.name | trunc $keep | trimSuffix "-") (.name | sha256sum | trunc 8) .suffix -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "litellm.metricsServiceName" -}}
+{{- include "litellm.suffixedName" (dict "name" . "suffix" "-metrics") -}}
+{{- end -}}
+
 {{- define "litellm.workload.selectorLabels" -}}
 {{- if .Values.monolith.enabled -}}
 {{- include "litellm.proxy.selectorLabels" . -}}
@@ -629,6 +643,16 @@ harmless no-op for the Job and authoritative for the app pods.
 {{- end }}
 {{- end -}}
 
+{{- define "litellm.envValue" -}}
+{{- $rendered := toString . -}}
+{{- if kindIs "float64" . -}}
+{{- if and (eq . (floor .)) (lt . 9007199254740992.0) (gt . -9007199254740992.0) -}}
+{{- $rendered = printf "%.0f" . -}}
+{{- end -}}
+{{- end -}}
+{{- $rendered -}}
+{{- end -}}
+
 {{- define "litellm.extraEnv" -}}
 {{- $envMap := .extraEnvMap | default dict -}}
 {{- $listEntries := list -}}
@@ -645,7 +669,7 @@ harmless no-op for the Job and authoritative for the app pods.
 {{- $lines = append $lines (toYaml $listEntries) -}}
 {{- $listEntries = list -}}
 {{- end -}}
-{{- $lines = append $lines (printf "- name: %s\n  value: %s" (.name | quote) ($value | toString | quote)) -}}
+{{- $lines = append $lines (printf "- name: %s\n  value: %s" (.name | quote) (include "litellm.envValue" $value | quote)) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -654,7 +678,7 @@ harmless no-op for the Job and authoritative for the app pods.
 {{- end -}}
 {{- range $name, $value := $envMap -}}
 {{- if and (ne $value nil) (not (hasKey $replaced $name)) -}}
-{{- $lines = append $lines (printf "- name: %s\n  value: %s" ($name | quote) ($value | toString | quote)) -}}
+{{- $lines = append $lines (printf "- name: %s\n  value: %s" ($name | quote) (include "litellm.envValue" $value | quote)) -}}
 {{- end -}}
 {{- end -}}
 {{- join "\n" $lines -}}

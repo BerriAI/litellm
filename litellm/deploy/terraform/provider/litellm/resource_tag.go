@@ -116,6 +116,11 @@ func resourceLiteLLMTag() *schema.Resource {
 				DiffSuppressFunc: tagSuppressEquivalentModelMaxBudget,
 				Description:      "JSON object string with per-model budget configuration.",
 			},
+			"owns_budget": {
+				Type:        schema.TypeBool,
+				Computed:    true,
+				Description: "Whether the proxy created this tag's budget from the tag's own limits. False when the tag links an existing budget through budget_id.",
+			},
 		},
 	}
 }
@@ -136,7 +141,7 @@ func tagSuppressEquivalentModelMaxBudget(k, oldValue, newValue string, d *schema
 		return true
 	}
 	if tagEmptyModelMaxBudget(oldValue) {
-		if tagEmptyModelMaxBudget(newValue) || tagLinksConfiguredBudget(d) {
+		if tagEmptyModelMaxBudget(newValue) || tagLinksSharedBudget(d) {
 			return true
 		}
 		oldValue = "{}"
@@ -152,14 +157,32 @@ func tagSuppressEquivalentModelMaxBudget(k, oldValue, newValue string, d *schema
 // does not hold is not planned, so the tag never writes into the shared budget.
 // The SDK stores an unset number as 0, so a limit the linked budget holds as 0
 // cannot be told apart from one it lacks and is not planned either.
+// A budget the proxy created for this tag is the tag's own, so writing that
+// budget's ID into budget_id does not make it shared.
 func tagSuppressLimitAbsentFromLinkedBudget(_, oldValue, _ string, d *schema.ResourceData) bool {
-	return (oldValue == "" || oldValue == "0") && tagLinksConfiguredBudget(d)
+	return (oldValue == "" || oldValue == "0") && tagLinksSharedBudget(d)
 }
 
-func tagLinksConfiguredBudget(d *schema.ResourceData) bool {
+func tagLinksSharedBudget(d *schema.ResourceData) bool {
 	if d == nil || d.Id() == "" || d.GetRawConfig().IsNull() {
 		return false
 	}
+	budgetID, diags := d.GetRawConfigAt(cty.GetAttrPath("budget_id"))
+	if diags.HasError() || budgetID.IsNull() {
+		return false
+	}
+	if !budgetID.IsKnown() {
+		return true
+	}
+	if budgetID.AsString() == "" {
+		return false
+	}
+	ownsBudget, _ := d.GetChange("owns_budget")
+	stateBudgetID, _ := d.GetChange("budget_id")
+	return !(ownsBudget.(bool) && stateBudgetID.(string) == budgetID.AsString())
+}
+
+func tagConfiguresBudgetID(d *schema.ResourceData) bool {
 	budgetID, diags := d.GetRawConfigAt(cty.GetAttrPath("budget_id"))
 	if diags.HasError() || budgetID.IsNull() {
 		return false
@@ -314,7 +337,13 @@ func resourceLiteLLMTagCreate(d *schema.ResourceData, m interface{}) error {
 	d.SetId(name)
 	log.Printf("[INFO] Tag created with name: %s", name)
 
-	return resourceLiteLLMTagRead(d, m)
+	if err := resourceLiteLLMTagRead(d, m); err != nil {
+		return err
+	}
+	if d.Id() != "" {
+		d.Set("owns_budget", d.Get("budget_id").(string) != "" && !tagConfiguresBudgetID(d))
+	}
+	return nil
 }
 
 func resourceLiteLLMTagRead(d *schema.ResourceData, m interface{}) error {
@@ -347,6 +376,9 @@ func resourceLiteLLMTagRead(d *schema.ResourceData, m interface{}) error {
 		budgetID = GetStringValue(bt.BudgetID, d.Get("budget_id").(string))
 	}
 	modelMaxBudget, _ := budgetModelMaxBudgetString(bt.ModelMaxBudget)
+	if budgetID != d.Get("budget_id").(string) {
+		d.Set("owns_budget", false)
+	}
 	setTagBudgetAttribute(d, "budget_id", &budgetID)
 	setTagBudgetAttribute(d, "max_budget", bt.MaxBudget)
 	setTagBudgetAttribute(d, "soft_budget", bt.SoftBudget)
@@ -369,6 +401,9 @@ func resourceLiteLLMTagUpdate(d *schema.ResourceData, m interface{}) error {
 	}
 	log.Printf("[DEBUG] Update tag request payload: %+v", tagData)
 
+	priorOwnsBudget, _ := d.GetChange("owns_budget")
+	priorBudgetID, _ := d.GetChange("budget_id")
+
 	resp, err := MakeRequest(client, "POST", endpointTagUpdate, tagData)
 	if err != nil {
 		return fmt.Errorf("error updating tag: %w", err)
@@ -380,7 +415,16 @@ func resourceLiteLLMTagUpdate(d *schema.ResourceData, m interface{}) error {
 	}
 
 	log.Printf("[INFO] Successfully updated tag with name: %s", d.Id())
-	return resourceLiteLLMTagRead(d, m)
+	if err := resourceLiteLLMTagRead(d, m); err != nil {
+		return err
+	}
+	if d.Id() != "" {
+		budgetID := d.Get("budget_id").(string)
+		keptOwnBudget := priorOwnsBudget.(bool) && budgetID == priorBudgetID.(string)
+		proxyCreatedBudget := priorBudgetID.(string) == "" && !tagConfiguresBudgetID(d)
+		d.Set("owns_budget", budgetID != "" && (keptOwnBudget || proxyCreatedBudget))
+	}
+	return nil
 }
 
 func resourceLiteLLMTagDelete(d *schema.ResourceData, m interface{}) error {

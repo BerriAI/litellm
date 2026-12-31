@@ -12,12 +12,13 @@ from typing import Final, TypeVar
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
+from litellm.constants import OLLAMA_PROVIDERS
 from litellm.integrations.custom_logger import CustomLogger, Span
 from litellm.litellm_core_utils.routing_common_utils import MID_STREAM_CONTINUATION_KWARG
 from litellm.litellm_core_utils.rules import Rules
 from litellm.types.llms.openai import AllMessageValues, OutputTextDeltaEvent
 from litellm.types.utils import ModelResponse, ModelResponseStream, Usage
-from litellm.utils import supports_assistant_prefill
+from litellm.utils import model_cost_row_flag, model_cost_row_provider, supports_assistant_prefill
 
 
 class _ContinuationMarker:
@@ -49,12 +50,21 @@ def _underlying_model(deployment: object) -> str | None:
     return next((candidate for candidate in candidates if isinstance(candidate, str) and candidate), None)
 
 
+def _ollama_served_model_takes_prefill(model: str) -> bool:
+    """An Ollama deployment whose own row does not say serves the model its name gives, so that model's row decides."""
+    provider, _, served_model = model.partition("/")
+    if provider not in OLLAMA_PROVIDERS or model_cost_row_flag(model, "supports_assistant_prefill") is False:
+        return False
+    row_provider: Final = model_cost_row_provider(served_model)
+    return row_provider is not None and supports_assistant_prefill(model=served_model, custom_llm_provider=row_provider)
+
+
 def deployment_supports_prefill(deployment: object) -> bool:
     declared: Final = _str_keyed(_str_keyed(deployment).get("model_info")).get("supports_assistant_prefill")
     if isinstance(declared, bool):
         return declared
     model: Final = _underlying_model(deployment)
-    return model is not None and supports_assistant_prefill(model=model)
+    return model is not None and (supports_assistant_prefill(model=model) or _ollama_served_model_takes_prefill(model))
 
 
 def _forces_tool_call(tool_choice: object) -> bool:
