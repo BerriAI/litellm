@@ -1988,6 +1988,23 @@ def test_unpack_defs_cuts_a_ref_only_cycle_where_each_ref_enters_it_in_a_nested_
     }
 
 
+def test_unpack_defs_refuses_refs_through_a_ref_only_def_to_a_large_definition_before_copying_it_past_the_budget() -> None:
+    budget: Final = 1_000_000
+    large: Final = {
+        "type": "object",
+        "properties": {f"k{i}": {"type": "string", "description": "d" * 50} for i in range(2_000)},
+    }
+    schema: Final = {"type": "object", "properties": {f"p{i}": {"$ref": "#/$defs/A"} for i in range(1_000)}}
+
+    tracemalloc.start()
+    with pytest.raises(ValueError, match="byte budget"):
+        unpack_defs(schema, {"A": {"$ref": "#/$defs/Big"}, "Big": large}, max_inlined_bytes=budget)
+    peak: Final = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+
+    assert peak < 20 * budget
+
+
 def test_unpack_defs_reports_a_ref_to_a_non_schema_that_a_ref_only_chain_would_reach_after_it() -> None:
     schema: Final = {
         "type": "object",

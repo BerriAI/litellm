@@ -9,7 +9,7 @@ import warnings
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial, reduce
-from itertools import accumulate, chain, groupby, takewhile
+from itertools import chain, groupby, takewhile
 from types import MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, Final, TypeAlias, TypeVar, cast
 from urllib.parse import unquote
@@ -1168,6 +1168,9 @@ def _keeps_no_ref(_ref: str, _scope: _DefsScope) -> bool:
     return False
 
 
+_MAX_FOLLOWED_ALIASES: Final = 200_000
+
+
 def _as_alias(definition: object) -> Mapping[str, str] | None:
     node: Final = _mapping_or_empty(definition)
     ref: Final = node.get("$ref") if len(node) == 1 else None
@@ -1194,6 +1197,9 @@ def _holds_a_defs_block(roots: Iterable[object]) -> bool:
         seen.add(id(node))
         pending.extend(children)
     return False
+
+
+_MIN_ALIAS_BYTES: Final = _estimate_json_bytes({"$ref": ""})
 
 
 def _holds_an_alias(node: Mapping[str, object]) -> bool:
@@ -1247,12 +1253,23 @@ class _Skip:
 
 
 @dataclass(frozen=True, slots=True)
+class _Placement:
+    parent: object
+    key: str | int | None
+    replacement: Mapping[str, object]
+    child_defs: _DefsScope
+    ref_chain: "HashTrieSet[str] | None"
+    in_definition: bool
+
+
+@dataclass(frozen=True, slots=True)
 class _PendingCharges:
     scope: _DefsScope
     key: str
     aliases: int
     sibling_bytes: int
-    target_bytes: int | None
+    charges_target: bool
+    placement: _Placement
 
 
 # A definition that is only a `$ref` is followed once per scope to the definition its chain ends at, so a chain
@@ -1270,9 +1287,11 @@ class _AliasEnds:
         schema: object,
         defs: Mapping[str, object],
         no_names: "HashTrieSet[str]",
+        follow_room: int,
     ) -> None:
         self._keeps_ref: Final = keeps_ref
         self._no_names: Final = no_names
+        self._follow_room = follow_room
         self._spans: Final = dict[tuple[_DefsScope, str], _OwnedSpan]()
         self._definition_ids: Final = set[int]()
         self.skips: Final = _may_hold_an_alias(schema, defs) and (
@@ -1315,10 +1334,15 @@ class _AliasEnds:
         in_definition: bool,
         ref_node: Mapping[str, object] | None,
     ) -> _Skip | None:
-        alias: Final = _as_alias(definition) if self.skips else None
-        if alias is None or _steps_through(ref_chain, in_definition, ref_node):
+        if not self.skips or ref_chain or in_definition:
             return None
-        owner, span = self._span(scope, ref_key, alias)
+        alias: Final = _as_alias(definition)
+        if alias is None or (ref_node is not None and _annotations_hold_a_ref(ref_node)):
+            return None
+        owned: Final = self._span(scope, ref_key, alias)
+        if owned is None:
+            return None
+        owner, span = owned
         if span.end.steps_through:
             return None
         if span.end.target is None:
@@ -1328,30 +1352,39 @@ class _AliasEnds:
     def first_charge(
         self,
         skip: _Skip | None,
-        replacement: Mapping[str, object],
+        placement: _Placement,
         ref_node: Mapping[str, object] | None,
     ) -> tuple[int, _PendingCharges | None]:
         if skip is None:
-            return _estimate_json_bytes(replacement), None
+            return _estimate_json_bytes(placement.replacement), None
         sibling_bytes: Final = (
             0 if ref_node is None else _estimate_json_bytes(_ref_target_with_siblings({}, ref_node)) - 2
         )
-        target_bytes: Final = None if skip.span.end.target is None else _estimate_json_bytes(replacement)
         pending: Final = _PendingCharges(
-            skip.owner, skip.span.next_key, skip.span.aliases - 1, sibling_bytes, target_bytes
+            skip.owner,
+            skip.span.next_key,
+            skip.span.aliases - 1,
+            sibling_bytes,
+            skip.span.end.target is not None,
+            placement,
         )
         return skip.span.alias_bytes + sibling_bytes, _still_pending(pending)
 
     def next_charge(self, pending: _PendingCharges) -> tuple[int, _PendingCharges | None]:
         if not pending.aliases:
-            return pending.target_bytes or 0, None
+            return (_estimate_json_bytes(pending.placement.replacement) if pending.charges_target else 0), None
         _, span = self._spans[(pending.scope, pending.key)]
         following: Final = _PendingCharges(
-            pending.scope, span.next_key, pending.aliases - 1, pending.sibling_bytes, pending.target_bytes
+            pending.scope,
+            span.next_key,
+            pending.aliases - 1,
+            pending.sibling_bytes,
+            pending.charges_target,
+            pending.placement,
         )
         return span.alias_bytes + pending.sibling_bytes, _still_pending(following)
 
-    def _span(self, scope: _DefsScope, ref_key: str, alias: Mapping[str, str]) -> _OwnedSpan:
+    def _span(self, scope: _DefsScope, ref_key: str, alias: Mapping[str, str]) -> "_OwnedSpan | None":
         known: Final = self._spans.get((scope, ref_key))
         if known is not None:
             return known
@@ -1359,25 +1392,35 @@ class _AliasEnds:
         ancestors: Final = tuple(_ancestors(scope))
         lineage: Final = tuple(takewhile(partial(self._inherits, ref_key, key_names), ancestors[: len(ancestors) - 1]))
         top: Final = ancestors[len(lineage)]
-        found: Final = self._spans.get((top, ref_key)) or (top, self._follow(top, ref_key, alias))
+        found: Final = self._spans.get((top, ref_key)) or self._owned(top, ref_key, alias)
         return reduce(partial(self._settle, ref_key, alias), reversed(lineage), found)
+
+    def _owned(self, scope: _DefsScope, ref_key: str, alias: Mapping[str, str]) -> "_OwnedSpan | None":
+        span: Final = self._follow(scope, ref_key, alias)
+        return None if span is None else (scope, span)
 
     def _inherits(self, ref_key: str, key_names: frozenset[str], scope: _DefsScope) -> bool:
         return (scope, ref_key) not in self._spans and scope.local_names.isdisjoint(key_names)
 
-    def _settle(self, ref_key: str, alias: Mapping[str, str], found: _OwnedSpan, scope: _DefsScope) -> _OwnedSpan:
+    def _settle(
+        self, ref_key: str, alias: Mapping[str, str], found: "_OwnedSpan | None", scope: _DefsScope
+    ) -> "_OwnedSpan | None":
+        if found is None:
+            return None
         settled: Final = (
-            (scope, self._follow(scope, ref_key, alias))
-            if any(name in found[1].names for name in scope.local_names)
-            else found
+            self._owned(scope, ref_key, alias) if any(name in found[1].names for name in scope.local_names) else found
         )
-        self._spans[(scope, ref_key)] = settled
+        if settled is not None:
+            self._spans[(scope, ref_key)] = settled
         return settled
 
-    def _follow(self, scope: _DefsScope, ref_key: str, alias: Mapping[str, str]) -> _AliasSpan:
+    def _follow(self, scope: _DefsScope, ref_key: str, alias: Mapping[str, str]) -> _AliasSpan | None:
         path: Final = dict[str, Mapping[str, str]]()
         key, current = ref_key, alias
         while self._own_span(scope, key) is None and key not in path:
+            if len(path) >= self._follow_room:
+                self._follow_room = 0
+                return None
             path[key] = current
             ref = current["$ref"]
             target = None if self._keeps_ref(ref, scope) else _resolve_in_scope(scope, ref)
@@ -1385,12 +1428,13 @@ class _AliasEnds:
             if target is None or next_alias is None:
                 end = _AliasEnd(current, target, target is not None and _is_stepped_into(target[1]))
                 last_next_key = "" if target is None else target[0]
-                return self._own(scope, ref_key, _spans_before(path, end, 0, last_next_key, self._no_names))
+                names = _path_names(path, self._no_names)
+                return self._own(scope, ref_key, _spans_before(path, end, 0, last_next_key, names))
             key, current = target[0], next_alias
         joined: Final = self._own_span(scope, key)
         if joined is None:
-            return self._own(scope, ref_key, _cycle_spans(path, key, self._no_names))
-        spans: Final = _spans_before(path, joined.end, joined.aliases, key, joined.names)
+            return self._own(scope, ref_key, _cycle_spans(path, key, _path_names(path, self._no_names)))
+        spans: Final = _spans_before(path, joined.end, joined.aliases, key, _path_names(path, joined.names))
         return self._own(scope, ref_key, spans)
 
     def _own_span(self, scope: _DefsScope, key: str) -> _AliasSpan | None:
@@ -1398,16 +1442,13 @@ class _AliasEnds:
         return entry[1] if entry is not None and entry[0] is scope else None
 
     def _own(self, scope: _DefsScope, ref_key: str, spans: Mapping[str, _AliasSpan]) -> _AliasSpan:
+        self._follow_room -= len(spans)
         self._spans.update({(scope, key): (scope, span) for key, span in spans.items()})
         return spans[ref_key]
 
 
 def _still_pending(pending: _PendingCharges) -> _PendingCharges | None:
-    return pending if pending.aliases or pending.target_bytes is not None else None
-
-
-def _steps_through(ref_chain: "HashTrieSet[str]", in_definition: bool, ref_node: Mapping[str, object] | None) -> bool:
-    return bool(ref_chain) or in_definition or (ref_node is not None and _annotations_hold_a_ref(ref_node))
+    return pending if pending.aliases or pending.charges_target else None
 
 
 def _ref_names(ref: str) -> frozenset[str]:
@@ -1419,28 +1460,30 @@ def _with_alias_names(path: Mapping[str, Mapping[str, str]], after: "HashTrieSet
     return after.update(_ref_names(key) | _ref_names(path[key]["$ref"]))
 
 
+def _path_names(path: Mapping[str, Mapping[str, str]], after: "HashTrieSet[str]") -> "HashTrieSet[str]":
+    return reduce(partial(_with_alias_names, path), path, after)
+
+
 def _spans_before(
     path: Mapping[str, Mapping[str, str]],
     end: _AliasEnd,
     aliases_after: int,
     last_next_key: str,
-    names_after: "HashTrieSet[str]",
+    names: "HashTrieSet[str]",
 ) -> Mapping[str, _AliasSpan]:
     keys: Final = tuple(path)
-    names: Final = tuple(accumulate(reversed(keys), partial(_with_alias_names, path), initial=names_after))[:0:-1]
     return {
-        key: _AliasSpan(end, aliases_after + len(keys) - index, _estimate_json_bytes(path[key]), next_key, key_names)
-        for index, (key, next_key, key_names) in enumerate(zip(keys, (*keys[1:], last_next_key), names))
+        key: _AliasSpan(end, aliases_after + len(keys) - index, _estimate_json_bytes(path[key]), next_key, names)
+        for index, (key, next_key) in enumerate(zip(keys, (*keys[1:], last_next_key)))
     }
 
 
 def _cycle_spans(
-    path: Mapping[str, Mapping[str, str]], start: str, no_names: "HashTrieSet[str]"
+    path: Mapping[str, Mapping[str, str]], start: str, cycle_names: "HashTrieSet[str]"
 ) -> Mapping[str, _AliasSpan]:
     keys: Final = tuple(path)
     cycle: Final = keys[keys.index(start) :]
     tail: Final = {key: path[key] for key in keys[: keys.index(start)]}
-    cycle_names: Final = reduce(partial(_with_alias_names, path), cycle, no_names)
     return {
         **_spans_before(tail, _AliasEnd(path[keys[-1]], None, False), len(cycle), start, cycle_names),
         **{
@@ -1454,6 +1497,36 @@ def _cycle_spans(
             for previous, key, following in zip((keys[-1], *cycle), cycle, (*cycle[1:], start))
         },
     }
+
+
+_QueueItem: TypeAlias = "tuple[object, object, str | int | None, _DefsScope, HashTrieSet[str], bool]"
+
+
+def _place(placement: _Placement, push: Callable[[_QueueItem], None], root: dict[str, object]) -> None:
+    import copy
+
+    resolved: Final = copy.deepcopy(dict(placement.replacement))
+    target, slot = placement.parent, placement.key
+    at_root: Final = target is None or slot is None
+    if at_root:
+        root.clear()
+        root.update(resolved)
+    walked: Final = root if at_root else resolved
+    if isinstance(target, dict) and isinstance(slot, str):
+        target[slot] = resolved
+    if isinstance(target, list) and isinstance(slot, int):
+        target[slot] = resolved
+    if placement.ref_chain is not None:
+        push(
+            (
+                walked,
+                placement.parent,
+                slot,
+                placement.child_defs,
+                placement.ref_chain,
+                placement.in_definition,
+            )
+        )
 
 
 def _charged(
@@ -1515,7 +1588,6 @@ def unpack_defs(
     in scope, for a provider that resolves those itself.
     """
 
-    import copy
     from collections import deque
 
     from rpds import HashTrieMap, HashTrieSet
@@ -1529,23 +1601,35 @@ def unpack_defs(
 
     # Use iterative approach with queue to avoid recursion
     # Each item in queue is (node, parent_container, key/index, active_defs, ref_chain, inside_a_definition)
-    queue: Final[deque[tuple[object, dict | list | None, str | int | None, _DefsScope, HashTrieSet[str], bool]]] = (
-        deque([(schema, None, None, root_defs, no_keys, False)])
+    queue: Final[deque[_QueueItem]] = deque([(schema, None, None, root_defs, no_keys, False)])
+    follow_room: Final = (
+        _MAX_FOLLOWED_ALIASES
+        if max_inlined_bytes is None
+        else min(_MAX_FOLLOWED_ALIASES, max_inlined_bytes // _MIN_ALIAS_BYTES + 1)
     )
-    alias_ends: Final = _AliasEnds(keeps_ref, queue[0][0], root_defs.root, no_keys)
+    alias_ends: Final = _AliasEnds(keeps_ref, queue[0][0], root_defs.root, no_keys, follow_room)
     skips_aliases: Final = alias_ends.skips
     inlined_bytes = 0
 
+    root: Final[dict[str, object]] = schema
+
+    def push(item: _QueueItem) -> None:
+        queue.append(item)
+
     def push_pending(pending: _PendingCharges) -> None:
-        queue.append((pending, None, None, root_defs, no_keys, False))
+        push((pending, None, None, root_defs, no_keys, False))
 
     while queue:
         node, parent, key, active_defs, ref_chain, in_definition = queue.popleft()
         if isinstance(node, _PendingCharges):
-            inlined_bytes = _charged(alias_ends.next_charge(node), inlined_bytes, max_inlined_bytes, push_pending)
+            charged = alias_ends.next_charge(node)
+            inlined_bytes = _charged(charged, inlined_bytes, max_inlined_bytes, push_pending)
+            if charged[1] is None:
+                _place(node.placement, push, root)
             continue
         inside_node = in_definition or (skips_aliases and alias_ends.holds(node))
         ref = _mapping_or_empty(node).get("$ref")
+        items = as_object_list(node)
 
         # ----------------------------- dict -----------------------------
         if isinstance(node, dict):
@@ -1567,33 +1651,21 @@ def unpack_defs(
                     _ref_target_with_siblings(target_schema, ref_node) if ref_node is not None else target_schema
                 )
 
-                if max_inlined_bytes is not None:
-                    charged = alias_ends.first_charge(skip, replacement, ref_node)
-                    inlined_bytes = _charged(charged, inlined_bytes, max_inlined_bytes, push_pending)
-
                 # Merge defs from the target to capture nested definitions
                 child_defs = _scope_with_local_defs(active_defs, _local_defs(target_schema))
-
-                # Replace the reference with resolved copy
-                resolved = copy.deepcopy(replacement)
-                if parent is not None and key is not None:
-                    if (
-                        isinstance(parent, dict)
-                        and isinstance(key, str)
-                        or isinstance(parent, list)
-                        and isinstance(key, int)
-                    ):
-                        parent[key] = resolved
-                else:
-                    # This is the root schema itself
-                    schema.clear()
-                    schema.update(resolved)
-                    resolved = schema
-
-                # Add resolved node to queue for further processing
                 target_ref_chain = ref_chain.insert(resolved_ref[0]) if skip is None else skip.ref_chain
-                if target_ref_chain is not None:
-                    queue.append((resolved, parent, key, child_defs, target_ref_chain, in_definition))
+                placement = _Placement(parent, key, replacement, child_defs, target_ref_chain, in_definition)
+                if max_inlined_bytes is None:
+                    _place(placement, push, root)
+                    continue
+                charged = (
+                    (_estimate_json_bytes(replacement), None)
+                    if skip is None
+                    else alias_ends.first_charge(skip, placement, ref_node)
+                )
+                inlined_bytes = _charged(charged, inlined_bytes, max_inlined_bytes, push_pending)
+                if charged[1] is None:
+                    _place(placement, push, root)
                 continue
 
             # --- Case 2: regular dict – process its values ---
@@ -1601,14 +1673,15 @@ def unpack_defs(
             current_defs = _scope_with_local_defs(active_defs, alias_ends.hold(_local_defs(node)))
 
             # Add all dict values to queue
-            for k, v in node.items():
-                queue.append((v, node, k, current_defs, ref_chain, inside_node))
+            mapping = _mapping_or_empty(node)
+            for k, v in mapping.items():
+                queue.append((v, mapping, k, current_defs, ref_chain, inside_node))
 
         # ---------------------------- list ------------------------------
-        elif isinstance(node, list):
+        elif items is not None:
             # Add all list items to queue
-            for idx, item in enumerate(node):
-                queue.append((item, node, idx, active_defs, ref_chain, inside_node))
+            for idx, item in enumerate(items):
+                queue.append((item, items, idx, active_defs, ref_chain, inside_node))
 
     return inlined_bytes
 
