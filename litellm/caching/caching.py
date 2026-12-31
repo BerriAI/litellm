@@ -49,6 +49,7 @@ from litellm.litellm_core_utils.model_param_helper import (
     peek_reasoning_summary_aliases,
 )
 from litellm.litellm_core_utils.per_call_pricing import unmarked_model_info
+from litellm.litellm_core_utils.prompt_templates.common_utils import get_semantic_cache_media_scope
 from litellm.llms.base_llm.embedding.transformation import extra_body_for_inputs, has_request_items
 from litellm.types.caching import *
 from litellm.types.caching import CallerMessageCount
@@ -75,6 +76,7 @@ from .s3_cache import S3Cache
 
 RESPONSE_CACHE_TARGET: Final = "llm_response"
 _SHARED_DEFAULT_CALL_TYPES: Final = list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)
+SEMANTIC_CACHE_SKIPPED_CALL_TYPES: Final = frozenset({"embedding", "aembedding"})
 _IN_MEMORY_TIER_CACHE_TYPES: Final = (LiteLLMCacheType.LOCAL, LiteLLMCacheType.REDIS)
 _REQUEST_TTL_TYPES: Final = (int, float, str)
 _ALWAYS_KEYED_PROVIDER_PARAMS: Final = frozenset(
@@ -804,6 +806,16 @@ class Cache:
             else [call_type for call_type in own_call_types if call_type not in excluded_call_types]
         )
         self.type = type
+        if (
+            self._is_semantic_cache()
+            and supported_call_types is not _SHARED_DEFAULT_CALL_TYPES
+            and not SEMANTIC_CACHE_SKIPPED_CALL_TYPES.isdisjoint(self.supported_call_types or ())
+        ):
+            verbose_logger.warning(
+                "LiteLLM Cache: a %s cache never serves embedding calls, so 'embedding' and 'aembedding' in "
+                "supported_call_types have no effect",
+                type,
+            )
         self.namespace = namespace
         self.redis_flush_size = redis_flush_size
         self.ttl = ttl
@@ -1005,6 +1017,7 @@ class Cache:
             yield from _format_fragments(param_value)
         if is_semantic_cache:
             yield self._get_semantic_cache_tenant_scope(kwargs)
+            yield get_semantic_cache_media_scope(kwargs)
         yield _keyed_provider_params_in_extra_body(kwargs)
         reasoning_summary: Final = peek_reasoning_summary_aliases(kwargs)
         if reasoning_summary is not None:

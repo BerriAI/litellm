@@ -2,6 +2,7 @@
 Common utility functions used for translating messages across providers
 """
 
+import hashlib
 import importlib
 import json
 import sys
@@ -9,7 +10,7 @@ import warnings
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from itertools import chain, groupby, islice
+from itertools import accumulate, chain, groupby, islice
 from types import MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, Final, TypeAlias, TypeVar, cast
 
@@ -550,9 +551,56 @@ def get_semantic_cache_prompt(request_kwargs: Mapping[str, object]) -> str | Non
     """
     messages: Final = _sequence_items(request_kwargs.get("messages"))
     if messages:
-        return get_semantic_cache_prompt_from_messages(_message_mappings(messages))
+        return get_semantic_cache_prompt_from_messages(_message_mappings(messages)) or None
     prompt: Final = "\n".join(_responses_input_texts(request_kwargs.get("input"))).strip()
     return prompt or None
+
+
+_SEMANTIC_CACHE_MEDIA_BLOCK_TYPES: Final = frozenset(
+    {"image_url", "input_image", "image", "input_file", "file", "document", "input_audio", "audio"}
+)
+
+
+def get_semantic_cache_media_scope(request_kwargs: Mapping[str, object]) -> str:
+    """
+    A digest of the images, files, and audio in a request, which the text a semantic cache embeds leaves out,
+    or an empty string for a text-only request
+    """
+    blocks: Final = (*_media_blocks(request_kwargs.get("messages")), *_media_blocks(request_kwargs.get("input")))
+    if not blocks:
+        return ""
+    return f"media: {hashlib.sha256(json.dumps(blocks, sort_keys=True, default=str).encode()).hexdigest()}"
+
+
+_SEMANTIC_CACHE_MEDIA_SEARCH_DEPTH: Final = 4
+
+
+def _media_blocks(value: object) -> Iterator[Mapping[str, object]]:
+    levels: Final = accumulate(
+        range(_SEMANTIC_CACHE_MEDIA_SEARCH_DEPTH), _next_block_level, initial=_mapping_items(value)
+    )
+    return filter(_is_media_block, chain.from_iterable(levels))
+
+
+def _next_block_level(blocks: tuple[Mapping[str, object], ...], _depth: int) -> tuple[Mapping[str, object], ...]:
+    return tuple(chain.from_iterable(map(_child_blocks, blocks)))
+
+
+def _child_blocks(block: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    if _is_media_block(block):
+        return ()
+    return (*_mapping_items(block.get("content")), *_mapping_items(block.get("output")))
+
+
+def _mapping_items(value: object) -> tuple[Mapping[str, object], ...]:
+    plain: Final = _plain_value(value)
+    items: Final = _sequence_items(plain)
+    candidates: Final = (plain,) if items is None else items
+    return tuple(mapping for mapping in map(as_str_mapping, map(_plain_value, candidates)) if mapping is not None)
+
+
+def _is_media_block(block: Mapping[str, object]) -> bool:
+    return block.get("type") in _SEMANTIC_CACHE_MEDIA_BLOCK_TYPES
 
 
 def _sequence_items(value: object) -> Sequence[object] | None:

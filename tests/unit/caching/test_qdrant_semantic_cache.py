@@ -1293,3 +1293,29 @@ async def test_embedding_calls_never_read_or_write_the_qdrant_semantic_cache(
 
     assert (first, similar) == ([14.0, 0.5], [25.0, 0.5])
     assert _embedded_inputs(qdrant_semantic_cache) == ["cats are great", "cats are great and fluffy"]
+
+
+@pytest.mark.asyncio
+async def test_responses_calls_with_the_same_text_and_different_images_each_get_their_own_answer(
+    qdrant_semantic_cache: respx.Route, respx_mock: respx.MockRouter
+) -> None:
+    from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+
+    responses_route: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+        return_value=httpx.Response(200, json=_RESPONSES_REPLY)
+    )
+    prompt: Final = f"describe this image {uuid.uuid4()}"
+
+    async def describe(image_url: str) -> None:
+        part: Final = {"type": "input_image", "image_url": image_url}
+        request_input: Final = [{"role": "user", "content": [{"type": "input_text", "text": prompt}, part]}]
+        await litellm.aresponses(model="openai/gpt-4o-mini", input=request_input)
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    await describe("https://images.test/a.png")
+    await describe("https://images.test/b.png")
+    assert responses_route.call_count == 2
+
+    await describe("https://images.test/a.png")
+    assert responses_route.call_count == 2
+

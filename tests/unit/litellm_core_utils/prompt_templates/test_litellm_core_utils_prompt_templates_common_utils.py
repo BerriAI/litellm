@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     add_system_prompt_to_messages,
     defs_unpacked,
     get_content_from_model_response,
+    get_semantic_cache_media_scope,
     get_semantic_cache_prompt,
     get_semantic_cache_prompt_from_messages,
     get_str_from_messages,
@@ -1640,3 +1641,72 @@ def test_anthropic_pdf_check_reads_the_media_type_without_copying_the_document()
 
     assert found
     assert peak_bytes < len(data)
+
+
+def test_get_semantic_cache_prompt_returns_none_for_messages_without_text() -> None:
+    request: Final = {
+        "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://a.test/1.png"}}]}]
+    }
+
+    assert get_semantic_cache_prompt(request) is None
+
+
+def _chat_with_image(url: str) -> dict[str, object]:
+    return {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Describe this image"},
+                    {"type": "image_url", "image_url": {"url": url}},
+                ],
+            }
+        ]
+    }
+
+
+def _tool_result_with_image(url: str) -> dict[str, object]:
+    image: Final = {"type": "image", "source": {"type": "url", "url": url}}
+    tool_result: Final = {"type": "tool_result", "tool_use_id": "t1", "content": [image]}
+    return {"messages": [{"role": "user", "content": [{"type": "text", "text": "Describe this"}, tool_result]}]}
+
+
+def _responses_with_part(part: dict[str, object]) -> dict[str, object]:
+    return {"input": [{"role": "user", "content": [{"type": "input_text", "text": "Describe this"}, part]}]}
+
+
+@pytest.mark.parametrize(
+    "request_kwargs",
+    (
+        {"messages": [{"role": "user", "content": "Describe the weather"}]},
+        {"input": "Describe the weather"},
+        {"input": [{"role": "user", "content": [{"type": "input_text", "text": "Describe the weather"}]}]},
+    ),
+)
+def test_get_semantic_cache_media_scope_is_empty_for_a_text_only_request(request_kwargs: dict[str, object]) -> None:
+    assert get_semantic_cache_media_scope(request_kwargs) == ""
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    (
+        (_chat_with_image("https://a.test/1.png"), _chat_with_image("https://a.test/2.png")),
+        (
+            _responses_with_part({"type": "input_image", "image_url": "https://a.test/1.png"}),
+            _responses_with_part({"type": "input_image", "image_url": "https://a.test/2.png"}),
+        ),
+        (
+            _responses_with_part({"type": "input_file", "file_id": "file-one"}),
+            _responses_with_part({"type": "input_file", "file_id": "file-two"}),
+        ),
+        (_tool_result_with_image("https://a.test/1.png"), _tool_result_with_image("https://a.test/2.png")),
+    ),
+    ids=("chat-image", "responses-image", "responses-file", "messages-tool-result-image"),
+)
+def test_get_semantic_cache_media_scope_tells_requests_apart_by_their_media(
+    first: dict[str, object], second: dict[str, object]
+) -> None:
+    assert get_semantic_cache_prompt(first) == get_semantic_cache_prompt(second)
+    assert get_semantic_cache_media_scope(first) == get_semantic_cache_media_scope(copy.deepcopy(first)) != ""
+    assert get_semantic_cache_media_scope(first) != get_semantic_cache_media_scope(second)
+
