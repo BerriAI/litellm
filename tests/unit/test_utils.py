@@ -9890,6 +9890,35 @@ def test_provider_model_listing_sends_the_token_only_behind_a_deployment_oidc_ap
     assert any(model.endswith("gpt-listed") for model in listed)
 
 
+def test_cached_provider_model_listing_answers_without_resolving_the_deployment_oidc_api_key_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reset_mock_cache: None
+) -> None:
+    token: Final = _allowed_token_file(tmp_path, monkeypatch, "listing-token")
+    deployment: Final = LiteLLM_Params(
+        **litellm.Router(
+            model_list=[
+                {"model_name": "openai/*", "litellm_params": {"model": "openai/*", "api_key": f"oidc/file/{token}"}}
+            ]
+        ).get_model_list(model_name="openai/*")[0]["litellm_params"]
+    )
+
+    with respx.mock(assert_all_called=True) as upstream:
+        catalog: Final = upstream.get("https://api.openai.com/v1/models").respond(
+            200, json={"object": "list", "data": [{"id": "gpt-listed", "object": "model"}]}
+        )
+        first: Final = get_valid_models(
+            check_provider_endpoint=True, custom_llm_provider="openai", litellm_params=deployment
+        )
+        token.unlink()
+        second: Final = get_valid_models(
+            check_provider_endpoint=True, custom_llm_provider="openai", litellm_params=deployment
+        )
+
+    assert second == first
+    assert any(model.endswith("gpt-listed") for model in second)
+    assert catalog.call_count == 1
+
+
 _MOCK_STREAM_ID: Final = "chatcmpl-mock-stream"
 _ChunkSnapshot = tuple[str, tuple[str | None, ...], Usage | None]
 
@@ -11458,6 +11487,40 @@ def reset_mock_cache() -> None:
     from litellm.utils import _model_cache
 
     _model_cache.flush_cache()
+
+
+def test_a_cached_provider_listing_expires_after_the_cache_ttl() -> None:
+    from litellm.utils import AvailableModelsCache
+
+    now: list[float] = [0.0]
+    cache: Final = AvailableModelsCache(ttl_seconds=300, max_size=1000, clock=lambda: now[0])
+    deployment: Final = LiteLLM_Params(model="openrouter/*", api_key="<API_KEY>")
+    cache.set_cached_model_info("openrouter", deployment, ["openrouter/listed-model"])
+
+    now[0] = 299.0
+    before_expiry: Final = cache.get_cached_model_info("openrouter", deployment)
+    now[0] = 301.0
+    after_expiry: Final = cache.get_cached_model_info("openrouter", deployment)
+
+    assert (before_expiry, after_expiry) == (["openrouter/listed-model"], None)
+
+
+@respx.mock
+def test_listing_every_provider_keeps_the_others_when_one_cannot_build_its_cache_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reset_mock_cache: None
+) -> None:
+    not_a_directory: Final = tmp_path / "not-a-directory"
+    not_a_directory.write_text("")
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(not_a_directory / "tokens"))
+    monkeypatch.setenv("GITHUB_COPILOT_API_KEY", "<API_KEY>")
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
+    respx.get("https://api.openai.com/v1/models").respond(
+        200, json={"object": "list", "data": [{"id": "gpt-listed", "object": "model"}]}
+    )
+
+    listed: Final = get_valid_models(check_provider_endpoint=True)
+
+    assert any(model.endswith("gpt-listed") for model in listed)
 
 
 @respx.mock
