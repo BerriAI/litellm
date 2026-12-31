@@ -5516,3 +5516,81 @@ async def test_messages_passthrough_keeps_dropping_disabled_thinking_when_only_b
 
     sent: Final = _JSON_BODY.validate_json(endpoint.calls.last.request.content)
     assert "thinking" not in sent, sent
+
+
+@pytest.mark.parametrize(
+    ("model", "provider_name"), [("github_copilot/gpt-4.1", "github_copilot"), ("chatgpt/gpt-5.5", "chatgpt")]
+)
+def test_provider_after_pre_request_hooks_names_an_oauth_provider_without_starting_its_device_login(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, respx_mock: respx.MockRouter, model: str, provider_name: str
+) -> None:
+    from litellm.llms.chatgpt.common_utils import CHATGPT_DEVICE_CODE_URL
+
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path / "copilot"))
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path / "chatgpt"))
+    copilot_login: Final = respx_mock.post("https://github.com/login/device/code").respond(503)
+    chatgpt_login: Final = respx_mock.post(CHATGPT_DEVICE_CODE_URL).respond(503)
+
+    provider: Final = python_messages.provider_after_pre_request_hooks(model, None, {})
+
+    assert provider == provider_name
+    assert copilot_login.call_count == 0
+    assert chatgpt_login.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("model", "sent_to_the_proxy_by", "provider_name"),
+    [
+        ("github_copilot/gpt-4.1", "USE_LITELLM_PROXY", "litellm_proxy"),
+        ("github_copilot/gpt-4.1", "the call's own use_litellm_proxy", "litellm_proxy"),
+        ("chatgpt/gpt-5.5", "USE_LITELLM_PROXY", "litellm_proxy"),
+        ("chatgpt/gpt-5.5", "the call's own use_litellm_proxy", "litellm_proxy"),
+        ("openai/gpt-4.1", "USE_LITELLM_PROXY", "litellm_proxy"),
+        ("openai/gpt-4.1", "the call's own use_litellm_proxy", "openai"),
+        ("anthropic/claude-haiku-5-5", "the call's own use_litellm_proxy", "anthropic"),
+    ],
+)
+async def test_pre_request_hooks_name_the_proxy_only_where_get_llm_provider_would_for_a_call_sent_to_the_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    respx_mock: respx.MockRouter,
+    model: str,
+    sent_to_the_proxy_by: str,
+    provider_name: str,
+) -> None:
+    from litellm.llms.chatgpt.common_utils import CHATGPT_DEVICE_CODE_URL
+
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path / "copilot"))
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path / "chatgpt"))
+    copilot_login: Final = respx_mock.post("https://github.com/login/device/code").respond(503)
+    chatgpt_login: Final = respx_mock.post(CHATGPT_DEVICE_CODE_URL).respond(503)
+    if sent_to_the_proxy_by == "USE_LITELLM_PROXY":
+        monkeypatch.setenv("USE_LITELLM_PROXY", "True")
+    call_kwargs: Final = {} if sent_to_the_proxy_by == "USE_LITELLM_PROXY" else {"use_litellm_proxy": True}
+
+    hooked: Final = await _execute_pre_request_hooks(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        tools=None,
+        stream=False,
+        custom_llm_provider=None,
+        **call_kwargs,
+    )
+
+    assert hooked["litellm_params"] == {"custom_llm_provider": provider_name}
+    assert python_messages.provider_after_pre_request_hooks(model, None, call_kwargs) == provider_name
+    assert copilot_login.call_count == 0
+    assert chatgpt_login.call_count == 0
+
+
+def test_malformed_messages_call_sent_to_the_proxy_names_the_litellm_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("USE_LITELLM_PROXY", "True")
+
+    with pytest.raises(litellm.BadRequestError) as raised:
+        litellm.anthropic.messages.create(
+            model="github_copilot/gpt-4.1",
+            messages=[{"role": "user", "content": [{"type": "text", "text": 7}]}],
+            max_tokens=16,
+        )
+
+    assert raised.value.llm_provider == "litellm_proxy"

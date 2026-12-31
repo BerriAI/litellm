@@ -1,4 +1,4 @@
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Final
 
@@ -9,10 +9,12 @@ import pytest
 
 import litellm
 from litellm import CustomLLM
+from litellm.integrations.custom_secret_manager import CustomSecretManager
 from litellm.litellm_core_utils import get_llm_provider_logic
 from litellm.litellm_core_utils.get_llm_provider_logic import (
     get_llm_provider,
     resolve_model_and_provider_for_metadata,
+    resolve_model_and_provider_without_login,
     get_provider_affinity_header,
     inferred_provider,
     is_registered_custom_provider,
@@ -21,6 +23,7 @@ from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_aliases
 from litellm.types.router import LiteLLM_Params
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 from litellm.litellm_core_utils.model_cost_table import publish
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 from unittest.mock import patch
@@ -925,3 +928,47 @@ def test_metadata_callers_never_log_in_for_a_declared_chatgpt_deployment(
         .group("codex")
     )
     assert group is not None and group.providers == ["chatgpt"]
+
+
+class _SecretReadCounter(CustomSecretManager):
+    def __init__(self) -> None:
+        super().__init__(secret_manager_name="read-counter")
+        self.reads: int = 0
+
+    async def async_read_secret(
+        self, secret_name: str, optional_params: Mapping[str, object] | None = None, timeout: object = None
+    ) -> str | None:
+        self.reads += 1
+        return None
+
+    def sync_read_secret(
+        self, secret_name: str, optional_params: Mapping[str, object] | None = None, timeout: object = None
+    ) -> str | None:
+        self.reads += 1
+        return None
+
+
+def _secret_reads_while(monkeypatch: pytest.MonkeyPatch, resolve: Callable[[], object]) -> int:
+    counter: Final = _SecretReadCounter()
+    monkeypatch.setattr(litellm, "secret_manager_client", counter)
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+    resolve()
+    return counter.reads
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    [("openai/gpt-5.5", None), ("claude-sonnet-5-5", "anthropic"), ("gemini/gemini-3-pro", None)],
+)
+def test_resolving_a_model_with_no_provider_login_reads_no_more_secrets_than_get_llm_provider(
+    monkeypatch: pytest.MonkeyPatch, model: str, custom_llm_provider: str | None
+) -> None:
+    plain_reads: Final = _secret_reads_while(
+        monkeypatch, lambda: get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
+    )
+    without_login_reads: Final = _secret_reads_while(
+        monkeypatch, lambda: resolve_model_and_provider_without_login(model, custom_llm_provider)
+    )
+
+    assert without_login_reads == plain_reads

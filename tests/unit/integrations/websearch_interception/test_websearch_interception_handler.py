@@ -6,6 +6,7 @@ Tests the WebSearchInterceptionLogger class and helper functions.
 
 from collections.abc import Awaitable, Callable
 from itertools import chain
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Final
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -672,6 +673,39 @@ async def test_async_pre_call_deployment_hook_provider_from_top_level_kwargs():
     assert any(
         t.get("type") == "function" and t.get("function", {}).get("name") == "other_tool" for t in result["tools"]
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared_login_stored", [False, True])
+@pytest.mark.parametrize(("call_kwargs", "converts"), [({}, True), ({"use_litellm_proxy": True}, False)])
+async def test_deployment_hook_converts_a_copilot_web_search_unless_the_call_goes_to_the_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    respx_mock: respx.MockRouter,
+    shared_login_stored: bool,
+    call_kwargs: dict[str, object],
+    converts: bool,
+) -> None:
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    if shared_login_stored:
+        _ = (tmp_path / "access-token").write_text("stored-shared-login")
+    device_login: Final = respx_mock.post("https://github.com/login/device/code").respond(503)
+    shared_login_lookup: Final = respx_mock.get("https://api.github.com/copilot_internal/user").respond(503)
+    logger: Final = WebSearchInterceptionLogger(enabled_providers=["github_copilot"])
+
+    result: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            "model": "github_copilot/gpt-4.1",
+            "messages": [{"role": "user", "content": "Search the web for LiteLLM"}],
+            "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 1}],
+            **call_kwargs,
+        },
+        call_type=None,
+    )
+
+    assert (result is not None) == converts
+    assert device_login.call_count == 0
+    assert shared_login_lookup.call_count == 0
 
 
 @pytest.mark.asyncio

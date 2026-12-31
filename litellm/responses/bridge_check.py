@@ -9,8 +9,8 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.get_llm_provider_logic import (
-    get_llm_provider,
     resolve_model_and_provider_for_metadata,
+    resolve_model_and_provider_without_login,
 )
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
@@ -470,7 +470,7 @@ def backend_serves_chat_completions(shared_model_info: Mapping[str, object]) -> 
 
 def chat_target_accepts_reasoning_summary(model: str, custom_llm_provider: str | None) -> bool:
     try:
-        local_model, provider, _, _ = get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
+        local_model, provider = resolve_model_and_provider_without_login(model, custom_llm_provider)
         chat_config: Final = ProviderConfigManager.get_provider_chat_config(
             model=local_model, provider=LlmProviders(provider)
         )

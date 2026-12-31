@@ -180,6 +180,46 @@ def resolve_model_and_provider_for_metadata(
     return resolved_model, resolved_provider
 
 
+def declared_login_provider(
+    model: str | None, custom_llm_provider: str | None = None, use_litellm_proxy: bool = False
+) -> str | None:
+    """The provider whose login get_llm_provider would run to resolve this pair, or None.
+
+    A call routed to the LiteLLM proxy, by default or by its own `use_litellm_proxy`, runs no provider login,
+    so it names no provider here.
+    """
+    declared: Final = declared_authenticating_provider(model, custom_llm_provider)
+    if declared is None or use_litellm_proxy or litellm.LiteLLMProxyChatConfig.should_use_litellm_proxy_by_default():
+        return None
+    return declared
+
+
+def resolve_model_and_provider_without_login(
+    model: str,
+    custom_llm_provider: str | None = None,
+    api_base: str | None = None,
+    use_litellm_proxy: bool = False,
+) -> tuple[str, str]:
+    """Resolve the pair as get_llm_provider does, without running a provider login.
+
+    A call's own `use_litellm_proxy` changes the answer only for a provider whose lookup would run its login,
+    so every other provider resolves exactly as get_llm_provider resolves it.
+    """
+    declared: Final = declared_login_provider(model, custom_llm_provider, use_litellm_proxy)
+    if declared is not None:
+        return model.removeprefix(f"{declared}/"), declared
+    login_sent_to_the_proxy: Final = (
+        use_litellm_proxy and declared_authenticating_provider(model, custom_llm_provider) is not None
+    )
+    resolved_model, resolved_provider, _, _ = get_llm_provider(
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        api_base=api_base,
+        litellm_params=GenericLiteLLMParams(use_litellm_proxy=True) if login_sent_to_the_proxy else None,
+    )
+    return resolved_model, resolved_provider
+
+
 def inferred_provider(model: str | None) -> str | None:
     if not model:
         return None

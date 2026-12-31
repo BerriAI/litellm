@@ -57,7 +57,10 @@ from litellm.litellm_core_utils.core_helpers import (
     qualify_provider_stripped_model,
 )
 from litellm.litellm_core_utils.fallback_utils import uses_fallbacks
-from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+from litellm.litellm_core_utils.get_llm_provider_logic import (
+    resolve_model_and_provider_for_metadata,
+    resolve_model_and_provider_without_login,
+)
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
 from litellm.litellm_core_utils.reasoning_effort_capability import (
@@ -989,7 +992,9 @@ class WebSearchInterceptionLogger(CustomLogger):
         )
         if not custom_llm_provider:
             try:
-                _, custom_llm_provider, _, _ = litellm.get_llm_provider(model=call_kwargs_view["model"])
+                _, custom_llm_provider = resolve_model_and_provider_without_login(
+                    call_kwargs_view["model"], use_litellm_proxy=kwargs.get("use_litellm_proxy") is True
+                )
             except Exception:
                 custom_llm_provider = ""
         if not self._intercepts(custom_llm_provider):

@@ -11,6 +11,7 @@ from typing_extensions import assert_never
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_without_login
 from litellm.litellm_core_utils.prompt_templates.common_utils import is_unrendered_block_without_text
 from litellm.litellm_core_utils.prompt_templates.factory import sanitize_anthropic_tool_use_id
 from litellm.types.utils import TokenCountMessagesFormat
@@ -651,6 +652,6 @@ def _provider_name(model: str, provider: object) -> str:
     if isinstance(provider, str) and provider:
         return provider
     try:
-        return litellm.get_llm_provider(model=model)[1]
+        return resolve_model_and_provider_without_login(model)[1]
     except litellm.BadRequestError:
         return ""
