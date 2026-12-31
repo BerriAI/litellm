@@ -750,6 +750,24 @@ class TestBaseline:
         assert self._run(tmp_path) == 1
         assert "move its baseline line" not in capsys.readouterr().out
 
+    def test_a_new_read_beside_baselined_ones_names_every_candidate_line(self, tmp_path, capsys):
+        bounded = "        await prisma_client.db.litellm_spendlogs.find_many(take=10)\n"
+        unbounded = "        await prisma_client.db.litellm_spendlogs.find_many()\n"
+        _write(tmp_path / "src", {"module.py": "async def reads(prisma_client):\n" + bounded + unbounded})
+        assert self._run(tmp_path, "--update-baseline") == 0
+        _write(tmp_path / "src", {"module.py": "async def reads(prisma_client):\n" + unbounded + unbounded})
+        capsys.readouterr()
+        assert self._run(tmp_path) == 1
+        assert "(lines 2, 3)" in capsys.readouterr().out
+
+    def test_a_new_read_alone_in_its_scope_names_no_other_lines(self, tmp_path, capsys):
+        _write(tmp_path / "src", {"module.py": "import os\n"})
+        assert self._run(tmp_path, "--update-baseline") == 0
+        _write(tmp_path / "src", {"module.py": self._UNBOUNDED})
+        capsys.readouterr()
+        assert self._run(tmp_path) == 1
+        assert "can be any of them" not in capsys.readouterr().out
+
     def test_moving_code_down_keeps_its_key(self, tmp_path):
         _write(tmp_path / "src", {"module.py": self._UNBOUNDED})
         assert self._run(tmp_path, "--update-baseline") == 0

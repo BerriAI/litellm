@@ -1502,6 +1502,17 @@ def identify(findings: tuple[Finding, ...]) -> Mapping[str, Finding]:
     return {f"{key} {keys[:index].count(key)}": finding for index, (key, finding) in enumerate(zip(keys, ordered))}
 
 
+def sibling_note(key: str, current: Mapping[str, Finding]) -> str:
+    group: Final = key.rsplit(" ", 1)[0]
+    lines: Final = sorted(finding.line for other, finding in current.items() if other.rsplit(" ", 1)[0] == group)
+    if len(lines) < 2:
+        return ""
+    return (
+        f"  The baseline numbers this scope's {len(lines)} matching reads in order (lines "
+        f"{', '.join(str(line) for line in lines)}), so the new unbounded read can be any of them\n"
+    )
+
+
 def read_baseline(path: Path) -> frozenset[str]:
     if not path.exists():
         return frozenset()
@@ -1574,9 +1585,9 @@ def main(argv: Iterable[str]) -> int:
         options.baseline.write_text(BASELINE_HEADER + "".join(f"{entry}\n" for entry in entries), encoding="utf-8")
         sys.stdout.write(f"Wrote {len(entries)} baseline entries to {options.baseline}\n")
         return 0
-    new: Final = tuple(finding for key, finding in current.items() if key not in baseline)
+    new: Final = tuple(key for key in current if key not in baseline)
     stale: Final = sorted(entry for entry in baseline if covers(entry) and entry not in current)
-    sys.stdout.writelines(f"{finding.render()}\n" for finding in new)
+    sys.stdout.writelines(f"{current[key].render()}\n{sibling_note(key, current)}" for key in new)
     sys.stdout.writelines(
         f"{options.baseline}: stale entry `{entry}`: no finding matches it any more, delete the line\n"
         for entry in stale

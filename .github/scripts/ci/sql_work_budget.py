@@ -1,11 +1,11 @@
 """Fail when a read path's database work grows with the size of the tables it reads.
 
 Seeds the growing tables with 100,000 and then 1,000,000 rows of other traffic beside a fixed set of probe rows, then
-calls each path in a fresh process through the proxy app against that database, as the proxy admin or as a team
-member with a virtual key, and reads the work its statements did from pg_stat_statements and pg_stat_user_tables. Each path asks for the probe rows only, so its rows read and shared
-buffers must stay within the growth budget between the two sizes. A path that is over budget on main stays green only
-through its OVER_BUDGET entry naming the open ticket that fixes it, and an entry whose path fits the budget fails so
-the fix deletes it.
+calls each path in a fresh process through the proxy app against that database, as the proxy admin or as a team member
+with a virtual key, and reads the work its statements did from pg_stat_statements and pg_stat_user_tables. Each path
+asks for the probe rows only, so its rows read and shared buffers must stay within the growth budget between the two
+sizes. A path that is over budget on main stays green only through its OVER_BUDGET entry naming the open ticket that
+fixes it, and an entry whose path fits the budget fails so the fix deletes it.
 
 Usage: python sql_work_budget.py            (needs DATABASE_URL pointing at a migrated, empty database)
        python sql_work_budget.py measure <anchor>    (one size, called by the run above)
