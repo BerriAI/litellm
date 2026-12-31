@@ -10,7 +10,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import cache
 from itertools import chain, count, islice
-from types import MethodType
+from types import MappingProxyType, MethodType
 from typing import Final, Protocol
 from urllib.parse import quote, unquote
 
@@ -537,29 +537,43 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         self._held.append(replace(stamped, date_folder=stamped.date_folder or _date_folder()))
         self._hold_at_most_the_limit()
 
-    def _etag_an_older_try_left(self, item: AzureStorageLogQueueItem) -> str | None:
-        older_tries: Final = (
-            held.created_etag
-            for held in self._held
-            if held.file_name == item.file_name and self._file_path_of(held) == self._file_path_of(item)
-        )
-        return next(older_tries, None)
-
     def _hold_untried(self, logs: Sequence[AzureStorageLogQueueItem]) -> None:
-        """Holds the rest of a flush once storage is failing. Only the logs of the newest file names fit under the
-        limit, and only a log that shares its file name with another one needs the search for an older log of its
-        file, so the event loop is not kept from the requests for longer the more logs are queued and held"""
+        """Holds the rest of a flush once storage is failing, in one step, so the event loop is not kept from the
+        requests for longer the more logs are queued and held. Only the logs of the newest file names fit under
+        the limit. Of the logs of one file only the newest is kept, and it may only replace what an older try
+        of that file left. Only a log that shares its file name with another one can share its file"""
         names_newest_first: Final = dict.fromkeys(item.file_name for item in reversed(logs))
         newest_names: Final = frozenset(islice(names_newest_first, _MAX_LOGS_HELD_FOR_RETRY))
         newest: Final = tuple(item for item in logs if item.file_name in newest_names)
         self._dropped_over_the_limit += len(logs) - len(newest)
         logs_per_name: Final = Counter(item.file_name for item in chain(self._held, newest))
+        filed: Final = tuple(
+            (self._file_path_of(item) if logs_per_name[item.file_name] > 1 else None, item) for item in newest
+        )
+        newest_of_file: Final = MappingProxyType({path: item for path, item in filed if path})
+        older_tries: Final = MappingProxyType(
+            {
+                self._file_path_of(held): held.created_etag
+                for held in reversed(self._held)
+                if logs_per_name[held.file_name] > 1
+            }
+        )
+        self._held[:] = (
+            held
+            for held in self._held
+            if logs_per_name[held.file_name] < 2 or self._file_path_of(held) not in newest_of_file
+        )
         now: Final = self._clock()
-        for item in newest:
-            if logs_per_name[item.file_name] > 1:
-                self._hold(replace(item, created_etag=self._etag_an_older_try_left(item)), tried=False)
-            else:
-                self._held.append(replace(item, first_failed_at=now, date_folder=item.date_folder or _date_folder()))
+        self._held.extend(
+            replace(
+                item,
+                created_etag=older_tries.get(path or ""),
+                first_failed_at=now,
+                date_folder=item.date_folder or _date_folder(),
+            )
+            for path, item in filed
+            if path is None or newest_of_file[path] is item
+        )
         self._hold_at_most_the_limit()
 
     def _hold_at_most_the_limit(self) -> None:

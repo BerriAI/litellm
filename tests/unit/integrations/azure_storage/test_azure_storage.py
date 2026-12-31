@@ -2025,6 +2025,31 @@ async def test_upload_does_not_build_the_path_of_every_held_log_for_each_log(dat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("data_lake", ["entra"], indirect=True)
+async def test_flush_in_an_outage_holds_only_the_newest_of_many_logs_of_each_file(data_lake, monkeypatch):
+    monkeypatch.setenv("AZURE_STORAGE_USE_TEAM_PREFIX", "true")
+    logger: Final = _logger_holding_a_token()
+    data_lake.busy_once.append("chatcmpl-first.json")
+    logger.log_queue.append(_queued_log(*_success_event(_request_from_team("chatcmpl-first", "analytics"))))
+    logger.log_queue.extend(
+        _queued_log(*_success_event({**_request_from_team("chatcmpl-shared", team), "status": f"try {number}"}))
+        for number in range(50)
+        for team in ("analytics", "billing")  # comprehension-ok: fifty logs for each of two files of one name
+    )
+
+    await logger.flush_queue()
+    held: Final = [(item.payload["id"], item.payload.get("status")) for item in logger._held]
+    await logger.retry_held_logs()
+
+    assert held == [("chatcmpl-first", None), ("chatcmpl-shared", "try 49"), ("chatcmpl-shared", "try 49")]
+    assert sorted(json.loads(content).get("status", "") for content in data_lake.files.values()) == [
+        "",
+        *["try 49"] * 2,
+    ]
+    assert len(data_lake.created) == 4
+
+
+@pytest.mark.asyncio
 async def test_flush_in_an_outage_holds_the_rest_of_its_logs_without_building_a_path_for_each(
     mock_env_vars, monkeypatch
 ):
