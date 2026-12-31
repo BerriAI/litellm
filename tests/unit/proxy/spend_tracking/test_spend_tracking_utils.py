@@ -10510,3 +10510,108 @@ async def test_the_row_posted_to_spend_logs_url_has_its_agent_id_column_held_to_
 
     (posted,) = writer.posted
     assert [row["agent_id"] for row in json.loads(posted)] == [None, "agent-1"]
+
+
+def test_spend_logs_payload_extracts_supplier_response_id_from_headers() -> None:
+    input_args: Final = {
+        "response_obj": {
+            "id": "chatcmpl-test-resp-1",
+            "choices": [],
+            "created": 1717764210,
+            "model": "gpt-4.1",
+            "object": "chat.completion",
+            "system_fingerprint": None,
+            "usage": {
+                "completion_tokens": 10,
+                "prompt_tokens": 5,
+                "total_tokens": 15,
+            },
+        },
+        "kwargs": {
+            "response_headers": {"x-oneapi-request-id": "supplier-req-12345"},
+            "model": "azure/gpt-4.1",
+            "litellm_params": {
+                "metadata": {},
+            },
+        },
+        "start_time": datetime.datetime(2026, 12, 30, 8, 47, 36),
+        "end_time": datetime.datetime(2026, 12, 30, 8, 47, 38),
+    }
+
+    payload: Final[SpendLogsPayload] = get_logging_payload(**input_args)
+    metadata: Final = json.loads(payload["metadata"])
+
+    assert metadata.get("supplier_response_id") == "supplier-req-12345"
+    assert "supplier_response_id" not in (metadata.get("spend_logs_metadata") or {})
+
+
+def test_spend_logs_payload_custom_supplier_response_id_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "supplier_response_id_headers", ("x-custom-supplier-id",))
+
+    input_args: Final = {
+        "response_obj": {
+            "id": "chatcmpl-test-resp-2",
+            "choices": [],
+            "created": 1717764210,
+            "model": "gpt-4.1",
+            "object": "chat.completion",
+            "system_fingerprint": None,
+            "usage": {
+                "completion_tokens": 10,
+                "prompt_tokens": 5,
+                "total_tokens": 15,
+            },
+        },
+        "kwargs": {
+            "response_headers": {"x-custom-supplier-id": "custom-supplier-999"},
+            "model": "azure/gpt-4.1",
+            "litellm_params": {
+                "metadata": {},
+            },
+        },
+        "start_time": datetime.datetime(2026, 12, 30, 8, 47, 36),
+        "end_time": datetime.datetime(2026, 12, 30, 8, 47, 38),
+    }
+
+    payload: Final[SpendLogsPayload] = get_logging_payload(**input_args)
+    metadata: Final = json.loads(payload["metadata"])
+
+    assert metadata.get("supplier_response_id") == "custom-supplier-999"
+
+
+def test_spend_logs_payload_extracts_supplier_response_id_from_additional_headers() -> None:
+    input_args: Final = {
+        "response_obj": {
+            "id": "chatcmpl-test-resp-3",
+            "choices": [],
+            "created": 1717764210,
+            "model": "gpt-4.1",
+            "object": "chat.completion",
+            "system_fingerprint": None,
+            "usage": {
+                "completion_tokens": 10,
+                "prompt_tokens": 5,
+                "total_tokens": 15,
+            },
+        },
+        "kwargs": {
+            "model": "azure/gpt-4.1",
+            "litellm_params": {
+                "metadata": {},
+            },
+            "standard_logging_object": {
+                "hidden_params": {
+                    "additional_headers": {
+                        "llm_provider-x-oneapi-request-id": "from-additional-headers-789",
+                    }
+                }
+            },
+        },
+        "start_time": datetime.datetime(2026, 12, 30, 8, 47, 36),
+        "end_time": datetime.datetime(2026, 12, 30, 8, 47, 38),
+    }
+
+    payload: Final[SpendLogsPayload] = get_logging_payload(**input_args)
+    metadata: Final = json.loads(payload["metadata"])
+
+    assert metadata.get("supplier_response_id") == "from-additional-headers-789"

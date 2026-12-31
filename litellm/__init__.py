@@ -237,6 +237,10 @@ bedrock_request_metadata_fields: Optional[Sequence[str]] = (
 vertex_request_label_fields: Optional[Sequence[str]] = None
 bedrock_session_tag_fields: Optional[Sequence[str]] = None
 bedrock_session_name_fields: Optional[Sequence[str]] = None
+supplier_response_id_headers: Optional[Union[Sequence[str], str]] = (
+    "x-oneapi-request-id",
+    "llm_provider-x-oneapi-request-id",
+)
 store_audit_logs: bool | None = None
 skip_system_message_in_guardrail: bool = False
 skip_tool_message_in_guardrail: bool = False

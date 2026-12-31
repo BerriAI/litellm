@@ -2800,6 +2800,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     plugins: list[PluginConfig] | None = Field(
         None, description="external services registered as embeddable UI plugins"
     )
+    supplier_response_id_headers: list[str] | str | None = Field(
+        None,
+        description="upstream response header name(s) to extract as supplier_response_id for spend tracking",
+    )
     key_management_system: KeyManagementSystem | None = Field(
         None, description="key manager to load keys from / decrypt keys with"
     )
@@ -4286,6 +4290,7 @@ class SpendLogsMetadata(TypedDict):
     azure_spillover: ReadOnly[AzureSpillover | None]  # None = Azure did not report spillover
     used_client_oauth_token: ReadOnly[bool | None]  # None = row written before the flag existed
     claude_subscription_usage: NotRequired[ReadOnly[ClaudeSubscriptionUsage | None]]
+    supplier_response_id: ReadOnly[str | None]  # upstream supplier request ID (e.g. x-oneapi-request-id)
 
 
 class SpendLogsPayload(TypedDict):
