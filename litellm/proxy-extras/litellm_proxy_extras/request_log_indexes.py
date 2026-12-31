@@ -174,7 +174,8 @@ _TABLE_TREES_SQL: Final = (
     "WITH RECURSIVE tree AS ("
     "SELECT c.oid, c.relname AS root FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
     "WHERE n.nspname = %s AND c.relname = ANY(%s) "
-    "UNION ALL SELECT h.inhrelid, tree.root FROM tree JOIN pg_inherits h ON h.inhparent = tree.oid"
+    "UNION ALL SELECT h.inhrelid, tree.root FROM tree JOIN pg_inherits h ON h.inhparent = tree.oid "
+    "JOIN pg_class k ON k.oid = h.inhrelid WHERE k.relispartition"
     ") SELECT tree.root, c.relname AS name FROM tree JOIN pg_class c ON c.oid = tree.oid"
 )
 
@@ -603,6 +604,24 @@ def _children_without_the_index(
         )
 
 
+def _reindex_in_place(connection: "psycopg.Connection[tuple[object, ...]]", schema: str, table: str, name: str) -> bool:
+    import psycopg
+    from psycopg import sql
+
+    try:
+        connection.execute(sql.SQL("REINDEX INDEX CONCURRENTLY {}").format(sql.Identifier(schema, name)))
+    except psycopg.Error as exc:
+        logger.warning(
+            "Could not rebuild the invalid index %s on %s in place, leaving it for the next index build: %s",
+            name,
+            table,
+            exc,
+        )
+        return False
+    rebuilt: Final = _index_state(connection, schema, name)
+    return rebuilt is not None and rebuilt.valid
+
+
 def _build_leaf_index(
     connection: "psycopg.Connection[tuple[object, ...]]",
     schema: str,
@@ -639,9 +658,7 @@ def _build_leaf_index(
             logger.warning(
                 "Could not check the entries of the invalid index %s on %s in time, rebuilding it in place", name, table
             )
-            connection.execute(sql.SQL("REINDEX INDEX CONCURRENTLY {}").format(sql.Identifier(schema, name)))
-            rebuilt: Final = _index_state(connection, schema, name)
-            return rebuilt is not None and rebuilt.valid
+            return _reindex_in_place(connection, schema, table, name)
         if existing is not None:
             logger.info("Dropping the invalid index %s left by an interrupted build on %s", name, table)
             connection.execute(sql.SQL("DROP INDEX CONCURRENTLY {}").format(sql.Identifier(schema, name)))
