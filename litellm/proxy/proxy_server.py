@@ -896,9 +896,9 @@ from litellm.proxy.litellm_pre_call_utils import (
     add_litellm_data_to_request,
     caller_credential_fields,
     caller_request_headers,
+    client_message_redaction_opt_out_allowed,
     drop_client_set_user_api_key_fields,
     filter_iap_provider_headers,
-    key_or_team_allows_client_message_redaction_opt_out,
     logging_safe_headers_from,
     parse_litellm_settings_drop_params,
     refresh_proxy_server_request_body_snapshot,
@@ -22098,10 +22098,9 @@ async def async_queue_request(
         str_keyed_body: Final = as_str_mapping(queued_body)
         data: Final = str_keyed_body if isinstance(str_keyed_body, dict) else {**unpackable_mapping(queued_body)}
         data.pop(STREAM_USAGE_INJECTED_FIELD, None)
+        redaction_opt_out_allowed: Final = client_message_redaction_opt_out_allowed(data, user_api_key_dict)
         drop_client_set_user_api_key_fields(data)
-        strip_client_message_redaction_opt_out(
-            data, opt_out_allowed=key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
-        )
+        strip_client_message_redaction_opt_out(data, opt_out_allowed=redaction_opt_out_allowed)
         strip_queued_request_callback_credentials(data)
         await refuse_s3_media_the_key_may_not_read(
             data, user_api_key_dict, general_settings, proxy_logging_obj.get_proxy_hook("managed_files")
@@ -22111,7 +22110,10 @@ async def async_queue_request(
         caller_headers: Final = await filter_iap_provider_headers(
             request,
             caller_request_headers(
-                request, queue_settings, user_api_key_dict, iap_authenticated=is_iap_authenticated(request)
+                request,
+                queue_settings,
+                allow_client_message_redaction_opt_out=redaction_opt_out_allowed,
+                iap_authenticated=is_iap_authenticated(request),
             ),
             queue_settings,
         )

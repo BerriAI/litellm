@@ -1079,12 +1079,20 @@ def drop_client_set_user_api_key_metadata_fields(
             drop_client_set_user_api_key_fields(normalized_metadata_slot(data, slot))
 
 
-def key_or_team_allows_client_message_redaction_opt_out(
+def _key_or_team_allows_client_message_redaction_opt_out(
     user_api_key_dict: UserAPIKeyAuth,
 ) -> bool:
     return _key_or_team_metadata_flag_is_true(
         user_api_key_dict=user_api_key_dict,
         metadata_key=_ALLOW_CLIENT_MESSAGE_REDACTION_OPT_OUT_METADATA_KEY,
+    )
+
+
+def client_message_redaction_opt_out_allowed(
+    request_body: Mapping[str, object] | None, user_api_key_dict: UserAPIKeyAuth
+) -> bool:
+    return not redacts_no_log_request(request_body) and _key_or_team_allows_client_message_redaction_opt_out(
+        user_api_key_dict
     )
 
 
@@ -4025,20 +4033,28 @@ def logging_safe_request_headers(
     user_api_key_dict: UserAPIKeyAuth,
 ) -> Mapping[str, str]:
     """The caller's headers as logging callbacks may see them, with proxy and provider credentials removed or masked."""
-    return logging_safe_headers_from(caller_request_headers(request, general_settings, user_api_key_dict))
+    return logging_safe_headers_from(
+        caller_request_headers(
+            request,
+            general_settings,
+            allow_client_message_redaction_opt_out=_key_or_team_allows_client_message_redaction_opt_out(
+                user_api_key_dict
+            ),
+        )
+    )
 
 
 def caller_request_headers(
     request: Request,
     general_settings: Mapping[str, object] | None,
-    user_api_key_dict: UserAPIKeyAuth,
     *,
+    allow_client_message_redaction_opt_out: bool,
     iap_authenticated: bool = False,
 ) -> Mapping[str, str]:
     return _cleaned_request_headers(
         request,
         general_settings,
-        allow_client_message_redaction_opt_out=key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict),
+        allow_client_message_redaction_opt_out=allow_client_message_redaction_opt_out,
         iap_authenticated=iap_authenticated,
     )
 
@@ -4067,7 +4083,7 @@ def guardrail_request_context(
     headers: Final = _cleaned_request_headers(
         request,
         general_settings,
-        allow_client_message_redaction_opt_out=key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict),
+        allow_client_message_redaction_opt_out=_key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict),
         iap_authenticated=is_iap_authenticated(request),
     )
     return {
@@ -4133,9 +4149,10 @@ async def add_litellm_data_to_request(
     # These keys are injected by the proxy itself below — user-supplied values
     # must not be trusted.
     _allow_client_mock_response: Final = _key_or_team_allows_client_mock_response(user_api_key_dict)
-    _redacts_no_log: Final = redacts_no_log_request(as_str_mapping(_DECODED_JSON.validate_python(data)))
-    _allow_client_message_redaction_opt_out = (
-        not _redacts_no_log and key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
+    _request_body: Final = as_str_mapping(_DECODED_JSON.validate_python(data))
+    _redacts_no_log: Final = redacts_no_log_request(_request_body)
+    _allow_client_message_redaction_opt_out: Final = client_message_redaction_opt_out_allowed(
+        _request_body, user_api_key_dict
     )
     drop_client_set_user_api_key_fields(_body)
     for _internal_key in _UNTRUSTED_ROOT_CONTROL_FIELDS:

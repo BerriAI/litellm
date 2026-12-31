@@ -14,7 +14,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AbstractContextManager
 from datetime import datetime, timezone
 from queue import SimpleQueue
-from typing import Final
+from typing import ClassVar, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import litellm
@@ -229,6 +229,10 @@ class _QueueRequestLogger(CustomLogger):
 
     def log_pre_api_call(self, model: str, messages: object, kwargs: dict[str, object]) -> None:
         self.requests.put(kwargs)
+
+
+class _NoLogRequestLogger(_QueueRequestLogger):
+    runs_on_no_log_requests: ClassVar[bool] = True
 
 
 def test_a_queued_request_gives_loggers_none_of_the_trusted_callback_vars_the_caller_sent(
@@ -594,9 +598,10 @@ def _logged_queue_request(
     headers: dict[str, str],
     key_metadata: dict[str, object] | None = None,
     body: dict[str, object] | None = None,
+    logger_type: type[_QueueRequestLogger] = _QueueRequestLogger,
 ) -> dict[str, object]:
     _queue_router(monkeypatch, default_priority=0)
-    logger: Final = _QueueRequestLogger()
+    logger: Final = logger_type()
     monkeypatch.setattr(litellm, "callbacks", [logger])
     with auth_as(metadata=key_metadata or {}):
         response: Final = client.post(
@@ -735,6 +740,40 @@ def test_a_queued_call_honors_a_message_redaction_opt_out_only_when_its_key_allo
         headers=opt_out,
         key_metadata={"allow_client_message_redaction_opt_out": key_allows_opt_out},
         body=body,
+    )
+    assert should_redact_message_logging(logged_call) is redacted
+
+
+@pytest.mark.parametrize(
+    ("opt_out", "body"),
+    [
+        ({"litellm-disable-message-redaction": "true"}, {}),
+        ({}, {"turn_off_message_logging": False}),
+        ({}, {"metadata": {"turn_off_message_logging": False}}),
+        ({}, {"litellm_metadata": {"turn_off_message_logging": False}}),
+    ],
+    ids=["header", "body", "metadata", "litellm_metadata"],
+)
+@pytest.mark.parametrize(("no_log_mode", "redacted"), [("redact", True), ("skip", False)])
+def test_a_queued_no_log_call_refuses_an_allowed_redaction_opt_out_only_under_no_log_mode_redact(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    monkeypatch: pytest.MonkeyPatch,
+    opt_out: dict[str, str],
+    body: dict[str, object],
+    no_log_mode: str,
+    redacted: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
+    logged_call: Final = _logged_queue_request(
+        client,
+        auth_as,
+        monkeypatch,
+        headers=opt_out,
+        key_metadata={"allow_client_message_redaction_opt_out": True},
+        body={"no-log": True, **body},
+        logger_type=_NoLogRequestLogger,
     )
     assert should_redact_message_logging(logged_call) is redacted
 
