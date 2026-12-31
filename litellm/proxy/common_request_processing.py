@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache, partial, reduce
 from http import HTTPStatus
-from itertools import chain
+from itertools import accumulate, chain, takewhile
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -1509,22 +1509,25 @@ def _nested_fallbacks(fields: Mapping[str, object]) -> Iterable[object]:
     return fields.values()
 
 
-def _fallback_mappings(value: object, depth: int) -> Iterator[Mapping[str, object]]:
-    """Every dict in a fallback list, group maps included, since a target with no `model` whose values are all lists
-    (`vector_store_ids`, `tools`) looks like a group map yet is an attempt whose params the router merges in."""
-    if depth > 2 * litellm.ROUTER_MAX_FALLBACKS:
-        return
-    for fields in filter(None, map(as_str_mapping, as_object_list(value) or ())):
-        yield fields
-        yield from chain.from_iterable(_fallback_mappings(item, depth + 1) for item in _nested_fallbacks(fields))
+def _fallback_mappings_in(values: Iterable[object]) -> tuple[Mapping[str, object], ...]:
+    lists: Final = (as_object_list(value) or () for value in values)
+    return tuple(filter(None, map(as_str_mapping, chain.from_iterable(lists))))
+
+
+def _next_fallback_level(level: tuple[Mapping[str, object], ...], _depth: int) -> tuple[Mapping[str, object], ...]:
+    return _fallback_mappings_in(chain.from_iterable(map(_nested_fallbacks, level)))
 
 
 def _fallback_requests(data: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    """Every dict in a request's fallback lists, group maps included, since a target with no `model` whose values
+    are all lists (`vector_store_ids`, `tools`) looks like a group map yet is an attempt whose params the router
+    merges in. Nesting deeper than auth admits is not read."""
     override: Final = as_str_mapping(data.get("router_settings_override")) or {}
-    values: Final = chain(
-        (data.get(field) for field in _FALLBACK_FIELDS), (override.get(field) for field in _FALLBACK_FIELDS)
+    roots: Final = _fallback_mappings_in(
+        chain((data.get(field) for field in _FALLBACK_FIELDS), (override.get(field) for field in _FALLBACK_FIELDS))
     )
-    return chain.from_iterable(_fallback_mappings(value, 0) for value in values)
+    levels: Final = accumulate(range(2 * litellm.ROUTER_MAX_FALLBACKS), _next_fallback_level, initial=roots)
+    return chain.from_iterable(takewhile(bool, levels))
 
 
 def _requested_vector_store_ids(data: Mapping[str, object]) -> frozenset[str]:
