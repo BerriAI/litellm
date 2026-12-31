@@ -370,6 +370,7 @@ def test_the_key_header_is_read_from_the_entry_for_the_request_method(method: st
             "method": method,
             "path": _SPLIT_ROUTE,
             "headers": [(b"x-get-key", b"get-key-stub"), (b"x-post-key", b"post-key-stub")],
+            "endpoint": _configured_pass_through_handler,
         }
     )
 
