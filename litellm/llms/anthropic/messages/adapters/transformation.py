@@ -20,7 +20,12 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params, get_hidden_params
-from litellm.litellm_core_utils.tool_fields import claude_toolset_type, drop_policy, truncate_tool_name
+from litellm.litellm_core_utils.tool_fields import (
+    claude_toolset_type,
+    declared_tool_name,
+    drop_policy,
+    truncate_tool_name,
+)
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig, openai_service_tier
 from litellm.llms.anthropic.common_utils import (
     claude_code_billing_header_text,
@@ -528,16 +533,6 @@ def _claude_toolset_name(tool: Mapping[str, object]) -> str | None:
     return None if tool_type is None else tool_type.split("_toolset_", 1)[0]
 
 
-def _declared_tool_name(tool: Mapping[str, object]) -> str | None:
-    match tool:
-        case {"function": {"name": str() as name}}:
-            return name
-        case {"name": str() as name}:
-            return name
-        case _:
-            return None
-
-
 def single_toolset_attribution(
     completion_request: Mapping[str, object] | None, tool_name_mapping: Mapping[str, str]
 ) -> ToolsetAttribution | None:
@@ -551,7 +546,7 @@ def single_toolset_attribution(
     )
     if len(toolset_names) != 1:
         return None
-    declared_tool_names: Final = frozenset(name for name in map(_declared_tool_name, sent_tools) if name is not None)
+    declared_tool_names: Final = frozenset(name for name in map(declared_tool_name, sent_tools) if name is not None)
     return ToolsetAttribution(
         toolset_names[0],
         declared_tool_names | frozenset(tool_name_mapping.values()) | {CONVERSE_PLACEHOLDER_TOOL_NAME},

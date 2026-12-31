@@ -81,6 +81,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.tool_fields import (
     claude_toolset_type,
+    declared_tool_name,
     tool_params_without_hosted_mcp,
     tools_without_claude_toolsets,
 )
@@ -353,17 +354,9 @@ def _anthropic_tool_choice(tool_choice: object) -> Mapping[str, str] | None:
 
 
 TOOLSET_MEMBER_TOOL_CHOICE_DROP_WARNING: Final = (
-    "Dropping tool_choice naming %s for model=%s on bedrock (drop_params=True) because Bedrock cannot force a "
-    "member of a Claude toolset."
+    "Dropping tool_choice naming %s for model=%s on bedrock (drop_params=True) because the request declares no tool "
+    "by that name, and Bedrock cannot force a member of the request's Claude toolset."
 )
-
-
-def _tool_name(tool: object) -> str | None:
-    match tool:
-        case {"name": str() as name}:
-            return name
-        case _:
-            return None
 
 
 def _tool_choice_bedrock_can_address(
@@ -3239,7 +3232,7 @@ class AmazonConverseConfig(BaseConfig):
         riding_tools: Final = as_object_list(additional_request_params.get("tools")) or ()  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # additional_request_params is a bare dict
         tool_choice_values: Final = _tool_choice_bedrock_can_address(
             inference_params.pop("tool_choice", None),  # pyright: ignore[reportUnknownArgumentType]  # inference_params is a bare dict
-            tool_spec_names | frozenset(name for name in map(_tool_name, riding_tools) if name is not None),
+            tool_spec_names | frozenset(name for name in map(declared_tool_name, riding_tools) if name is not None),
             riding_tools,
             model,
             drop_params,
@@ -3263,7 +3256,7 @@ class AmazonConverseConfig(BaseConfig):
             history_has_tool_calls or not forces_a_tool
         )
         if needs_tool_config_placeholder and bedrock_deployment_may_serve_claude(
-            deployment_model or model, self._deployment_base_model(litellm_params or {})
+            model, self._deployment_base_model(litellm_params or {})
         ):
             bedrock_tools.extend(_bedrock_tools_pt([_TOOL_CONFIG_PLACEHOLDER]))
 

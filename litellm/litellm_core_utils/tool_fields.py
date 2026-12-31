@@ -509,6 +509,16 @@ CLAUDE_TOOLSETS_DROP_WARNING: Final = (
 )
 
 
+def declared_tool_name(tool: object) -> str | None:
+    match tool:
+        case {"function": {"name": str() as name}}:
+            return name
+        case {"name": str() as name}:
+            return name
+        case _:
+            return None
+
+
 def claude_toolset_type(tool: object) -> str | None:
     match tool:
         case {"type": str() as tool_type} if tool_type.startswith(ANTHROPIC_CLIENT_TOOLSET_PREFIXES):

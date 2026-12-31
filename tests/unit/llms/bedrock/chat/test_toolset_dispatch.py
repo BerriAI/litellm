@@ -139,3 +139,59 @@ def test_claude_toolset_reaches_a_profile_fronting_claude_or_one_litellm_cannot_
     _send(profile_arn, asynchronous=asynchronous, drop_params=True)
 
     assert _sent_body(runtime)["additionalModelRequestFields"]["tools"] == [COMPUTER_TOOLSET]
+
+
+SONNET_4_5: Final = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+OLDER_CLAUDE_REFUSAL: Final = {
+    "message": "The model returned the following errors: 'claude-sonnet-4-5-20250929' does not support tool types: "
+    "computer_toolset_20260801"
+}
+NOVA_REFUSAL: Final = {
+    "message": "The model returned the following errors: Malformed input request: #: extraneous key [tools] is not "
+    "permitted, please reformat your input and try again."
+}
+UNRELATED_REFUSAL: Final = {
+    "message": "The toolConfig field must be defined when using toolUse and toolResult content blocks."
+}
+
+
+def _refusing_once(router: respx.MockRouter, refusal: Mapping[str, object]) -> respx.Route:
+    return router.post(host=RUNTIME_HOST).mock(
+        side_effect=[httpx.Response(400, json=refusal), httpx.Response(200, json=CONVERSE_ANSWER)]
+    )
+
+
+@ASYNCHRONOUS
+@pytest.mark.parametrize(
+    ("model", "refusal"),
+    [(SONNET_4_5, OLDER_CLAUDE_REFUSAL), (UNREADABLE_PROFILE_ARN, NOVA_REFUSAL)],
+    ids=["older-claude", "profile-litellm-cannot-look-up"],
+)
+def test_toolset_bedrock_refuses_is_dropped_and_sent_again_under_drop_params(
+    router: respx.MockRouter, asynchronous: bool, model: str, refusal: Mapping[str, object]
+) -> None:
+    runtime: Final = _refusing_once(router, refusal)
+
+    _send(model, asynchronous=asynchronous, drop_params=True)
+
+    first, retry = (json.loads(call.request.content) for call in runtime.calls)
+    assert first["additionalModelRequestFields"]["tools"] == [COMPUTER_TOOLSET]
+    assert "tools" not in retry.get("additionalModelRequestFields", {})
+    assert [tool["toolSpec"]["name"] for tool in retry["toolConfig"]["tools"]] == ["get_weather"]
+
+
+@ASYNCHRONOUS
+@pytest.mark.parametrize(
+    ("refusal", "params"),
+    [(OLDER_CLAUDE_REFUSAL, {}), (UNRELATED_REFUSAL, {"drop_params": True})],
+    ids=["without-drop-params", "refusal-not-about-the-toolset"],
+)
+def test_bedrock_refusal_is_answered_as_is_without_drop_params_or_when_it_is_not_about_the_toolset(
+    router: respx.MockRouter, asynchronous: bool, refusal: Mapping[str, object], params: Mapping[str, object]
+) -> None:
+    runtime: Final = _refusing_once(router, refusal)
+
+    with pytest.raises(litellm.BadRequestError, match=str(refusal["message"])[:40]):
+        _send(SONNET_4_5, asynchronous=asynchronous, **params)
+
+    assert runtime.call_count == 1

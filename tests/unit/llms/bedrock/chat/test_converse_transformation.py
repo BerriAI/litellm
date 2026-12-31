@@ -5388,6 +5388,31 @@ def test_chat_completion_on_converse_drops_a_tool_choice_naming_a_toolset_member
     assert body["additionalModelRequestFields"].get("tool_choice") == sent_tool_choice
     assert body["toolConfig"].get("toolChoice") == tool_config_choice
 
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("route", ["bedrock/nova/", "bedrock/nova-2/", "bedrock/converse/"])
+def test_continued_toolset_turn_to_a_claude_profile_keeps_the_placeholder_whatever_its_route_prefix(
+    respx_mock: respx.Router, route: str
+) -> None:
+    route_mock: Final = respx_mock.post(url__regex=r"https://.*/converse$").mock(
+        return_value=httpx.Response(200, json=_SCREENSHOT_TURN)
+    )
+
+    litellm.completion(
+        model=f"{route}arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/cl4ud3pr0f11",
+        base_model="anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=list(_CHAT_CONTINUED_TURN),
+        tools=[_COMPUTER_TOOLSET],
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        client=HTTPHandler(),
+    )
+
+    body: Final = json.loads(route_mock.calls.last.request.content)
+    assert body["additionalModelRequestFields"]["tools"] == [_COMPUTER_TOOLSET]
+    assert [tool["toolSpec"]["name"] for tool in body["toolConfig"]["tools"]] == ["unused_placeholder"]
+
 def test_transform_request_with_bash_tool_only():
     """Test transformation with only bash tool."""
     config = AmazonConverseConfig()

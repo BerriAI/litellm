@@ -183,8 +183,8 @@ from litellm.llms.base_llm.base_model_iterator import (
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_attribution_headers
 from litellm.llms.bedrock.chat.profile_thinking_retry import complete_with_profile_thinking_retry
-from litellm.llms.bedrock.chat.profile_toolsets import complete_with_profile_toolsets_checked
 from litellm.llms.bedrock.chat.signed_thinking_retry import call_with_signed_thinking_retry
+from litellm.llms.bedrock.chat.toolset_dispatch import complete_with_claude_toolsets_checked
 from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import call_with_unresolved_arn_thinking_hint
 from litellm.llms.bedrock.common_utils import (
     BedrockError,
@@ -3840,7 +3840,7 @@ def _complete_bedrock_with_signed_thinking_retry(ctx: CompletionDispatchContext)
 
 
 def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    return complete_with_profile_toolsets_checked(ctx, _complete_bedrock_with_service_tier_retry)
+    return complete_with_claude_toolsets_checked(ctx, _complete_bedrock_with_service_tier_retry)
 
 
 def _complete_bedrock_with_service_tier_retry(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
