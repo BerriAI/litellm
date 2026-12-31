@@ -5160,6 +5160,58 @@ async def test_a_returned_model_that_fails_falls_back_to_the_requested_one(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("returned_model", "request_fields", "expected_attempts"),
+    [
+        pytest.param("gpt-5", {}, [("gpt-5", "minimal"), ("gpt-5", "high")], id="same_model"),
+        pytest.param("gpt-5-mini", {}, [("gpt-5-mini", "minimal"), ("gpt-5", "high")], id="moved"),
+        pytest.param("gpt-5", {"max_fallbacks": 0}, [("gpt-5", "high")], id="no_retry_allowed_keeps_the_effort"),
+    ],
+)
+async def test_an_effort_the_model_rejects_is_retried_at_the_callers_effort(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    returned_model: str,
+    request_fields: dict[str, object],
+    expected_attempts: list[tuple[str, str]],
+) -> None:
+    from litellm.proxy.route_llm_request import route_request
+
+    attempts: Final[list[tuple[str, str]]] = []
+
+    def reject_minimal(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        attempts.append((body["model"], body["reasoning_effort"]))
+        if body["reasoning_effort"] == "minimal":
+            error: Final = {"message": "Unsupported value: 'minimal'", "type": "invalid_request_error"}
+            return httpx.Response(400, json={"error": {**error, "param": "reasoning_effort"}})
+        return httpx.Response(200, json=_openai_completion_payload({"role": "assistant", "content": "pong"}, "stop"))
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(side_effect=reject_minimal)
+    data: Final = _routed_request(["all-proxy-models"], reasoning_effort="high", **request_fields)
+    router, _ = await _gateway_turn_on_proxy(
+        monkeypatch,
+        data,
+        {"model": returned_model, "reasoning_effort": "minimal"},
+        router_settings={"num_retries": 0},
+        gateway_turn_request_fields=frozenset({"model", "reasoning_effort"}),
+    )
+
+    response: Final = await (
+        await route_request(
+            data={**data, "allowed_openai_params": ["reasoning_effort"]},
+            llm_router=router,
+            user_model=None,
+            route_type="acompletion",
+        )
+    )
+
+    assert response.choices[0].message.content == "pong"
+    assert attempts == expected_attempts
+
+
+@pytest.mark.asyncio
 async def test_a_moved_request_falls_back_to_the_requested_model_when_the_returned_one_is_too_small(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

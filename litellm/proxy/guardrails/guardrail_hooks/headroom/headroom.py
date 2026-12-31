@@ -581,8 +581,9 @@ def _fallback_hops_allowed(request_data: Mapping[str, object]) -> bool:
 def _fallbacks_to_requested(
     request_data: Mapping[str, object], returned: str, rewritten: Mapping[str, object]
 ) -> Mapping[str, object]:
-    """The request's fallback settings once it moves to ``returned``: first the requested model, then the fallbacks
-    the requested model has, so a returned model that is down or too small costs the caller nothing.
+    """The request's fallback settings once it moves to ``returned``, or runs at an effort Headroom lowered: first the
+    requested model at the caller's effort, then the fallbacks the requested model has, so a returned model or effort
+    that is refused, down or too small costs the caller nothing.
 
     The requested model runs with the caller's own effort, except an effort object that also holds an output format:
     the router prints fallback targets in its errors, and a format is prompt text.
@@ -1154,10 +1155,9 @@ class HeadroomGuardrail(CustomGuardrail):
                 fields: Final = await self._request_field_rewrites(request_data, payload, body)
                 extra_headers: Final = extra_headers_with_beta(request_data.get("extra_headers"), anthropic_beta)
                 applied: Final = applied_request_fields(request_data, fields)
+                ran_on: Final = fields.get("model", request_data.get("model"))
                 fallbacks: Final[Mapping[str, object]] = (
-                    _fallbacks_to_requested(request_data, moved_to, fields)
-                    if isinstance(moved_to := fields.get("model"), str)
-                    else {}
+                    _fallbacks_to_requested(request_data, ran_on, fields) if fields and isinstance(ran_on, str) else {}
                 )
                 for key in dropped:
                     _ = request_data.pop(key, None)
@@ -1189,7 +1189,8 @@ class HeadroomGuardrail(CustomGuardrail):
         returned: Final = body.get("model")
         effort_model: Final = returned if isinstance(returned, str) else payload.get("model")
         if effort_model == request_data.get("model"):
-            return efforts
+            # A model may reject the lowered level, so it runs only with a fallback hop to the caller's own.
+            return efforts if _fallback_hops_allowed(request_data) else {}
         if not isinstance(returned, str) or "model" not in self.gateway_turn_request_fields:
             return {}  # Headroom chose that effort for another model than the one that runs
         movable: Final = (
