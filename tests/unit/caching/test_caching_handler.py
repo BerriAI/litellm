@@ -30,6 +30,7 @@ from litellm.caching.caching_handler import (
     _should_defer_streaming_cache_hit_callbacks,
 )
 from litellm.caching import DualCache, InMemoryCache
+from litellm.caching.in_memory_cache import content_size_kb
 from litellm.caching.caching import LiteLLMCacheType
 from litellm.types.caching import CACHED_STREAM_EVENTS_KEY
 from litellm.types.utils import CallTypes
@@ -4809,6 +4810,22 @@ def test_stream_rebuilt_logprobs_are_cached_outside_the_response_an_older_proxy_
     assert [token["token"] for token in hit["choices"][0]["logprobs"]["content"]] == ["Yes"]
 
 
+def test_reply_whose_logprobs_pass_the_memory_limit_is_still_cached_without_them() -> None:
+    request: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}], "stream": True}
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    cache.add_cache(_stream_rebuilt_reply(), **request)
+    whole: Final = cache.cache.get_cache(cache.get_cache_key(**request))
+    without_logprobs: Final = {name: value for name, value in whole.items() if name != "litellm_stream_logprobs"}
+
+    small_cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    small_cache.cache = InMemoryCache(max_size_per_item=content_size_kb(without_logprobs), size_kb=content_size_kb)
+    small_cache.add_cache(_stream_rebuilt_reply(), **request)
+
+    hit: Final = small_cache.get_cache(**request)
+    assert hit["choices"][0]["message"]["content"] == "Yes"
+    assert hit["choices"][0]["logprobs"] is None
+
+
 def test_cached_reply_replayed_as_a_stream_keeps_its_logprobs(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "callbacks", [])
 
@@ -4977,3 +4994,72 @@ def test_sync_cache_hit_that_fails_to_convert_keeps_the_cached_entry_in_original
         )
 
     assert logging_obj.model_call_details["original_response"] == str(entry_with_unreadable_usage)
+
+
+def _answered_response(tools: list[dict[str, object]]) -> ResponsesAPIResponse:
+    return ResponsesAPIResponse(
+        id=f"resp_{uuid.uuid4()}",
+        created_at=0,
+        status="completed",
+        model="gpt-4o",
+        object="response",
+        output=[
+            {
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+            }
+        ],
+        tools=tools,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "requested_tools, drop_params, answered_tools, stored",
+    [
+        pytest.param([{"type": "web_search"}], True, [], False, id="search dropped"),
+        pytest.param([{"type": "web_search_preview"}], True, [], False, id="preview search dropped"),
+        pytest.param(
+            [{"type": "web_search"}, {"type": "function", "name": "f"}],
+            True,
+            [{"type": "function", "name": "f"}],
+            False,
+            id="search dropped and function kept",
+        ),
+        pytest.param(({"type": "web_search"},), True, [], False, id="search dropped from a tuple of tools"),
+        pytest.param([{"type": "web_search"}], True, [{"type": "web_search"}], True, id="search kept"),
+        pytest.param([{"type": "web_search"}], False, [], True, id="drop_params off"),
+        pytest.param([{"type": "function", "name": "f"}], True, [], True, id="no search requested"),
+    ],
+)
+@pytest.mark.parametrize("is_async", [True, False])
+async def test_response_answered_without_the_web_search_drop_params_dropped_is_never_cached(
+    requested_tools: Sequence[dict[str, object]],
+    drop_params: bool,
+    answered_tools: list[dict[str, object]],
+    stored: bool,
+    is_async: bool,
+):
+    setup_cache()
+    kwargs: Final[dict[str, object]] = {
+        "model": "bedrock-group",
+        "input": f"search question {uuid.uuid4()}",
+        "tools": requested_tools,
+        "drop_params": drop_params,
+    }
+    handler = LLMCachingHandler(original_function=aresponses, request_kwargs={}, start_time=_FIXED_START)
+
+    if is_async:
+        await handler.async_set_cache(
+            result=_answered_response(answered_tools), original_function=aresponses, kwargs=kwargs
+        )
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+    else:
+        handler.sync_set_cache(result=_answered_response(answered_tools), kwargs=kwargs)
+
+    assert (await litellm.cache.async_get_cache(**kwargs) is not None) is stored, (
+        f"requested={requested_tools} drop_params={drop_params} answered={answered_tools}"
+    )
