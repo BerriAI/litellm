@@ -6971,7 +6971,7 @@ class ProxyConfig:
         removed_keys: frozenset[str],
         prisma_client: PrismaClient,
     ) -> Mapping[str, JsonValue] | None:
-        async with prisma_client.tx() as tx:
+        async with prisma_client.tx(timeout=LOCKED_EDIT_TIMEOUT) as tx:
             await tx.query_raw(CONFIG_PARAM_LOCK_SQL, section_name)
             config_table: Final = cast("TableActions[_ConfigParamRow]", tx.litellm_config)
             config_where: Final[_ConfigParamWhere] = {"param_name": section_name}
@@ -16490,7 +16490,7 @@ from litellm.llms.openai.responses.count_tokens.token_counter import OpenAIToken
 from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
 from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.repositories.chunked_in import find_many_in
-from litellm.repositories.config_repository import CONFIG_PARAM_LOCK_SQL, ConfigRepository
+from litellm.repositories.config_repository import CONFIG_PARAM_LOCK_SQL, LOCKED_EDIT_TIMEOUT, ConfigRepository
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.table_repositories import (
     ConfigOverridesRepository,
@@ -23710,7 +23710,7 @@ async def _apply_saved_general_settings(
 
 
 async def edit_general_settings_field(
-    field_name: str,
+    field_name: Literal["pass_through_endpoints"],
     edit: Callable[[JsonValue | None], tuple[JsonValue | None, _FieldEditT]],
     user_api_key_dict: UserAPIKeyAuth,
     after_commit: Callable[[], None] = lambda: None,
