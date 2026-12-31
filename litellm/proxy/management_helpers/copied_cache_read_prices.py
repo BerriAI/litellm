@@ -203,6 +203,8 @@ def _copied_cache_read_price(
     stored: Final = deployment.litellm_params.cache_read_input_token_cost
     if not deployment.model_info.db_model or stored is None:
         return None
+    if stored == deployment.litellm_params.input_cost_per_token:
+        return None
     row: Final = catalog_row(deployment)
     if row is None:
         return None

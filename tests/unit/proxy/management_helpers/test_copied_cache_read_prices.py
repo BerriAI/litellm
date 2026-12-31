@@ -314,10 +314,20 @@ def test_a_copy_on_a_row_with_tiered_cache_reads_is_named_only_while_billing_rep
 
 
 @pytest.mark.parametrize(
-    "model", ("openai/acme-tiered", "openai/acme-short-context", "openai/acme-long-context", "openai/acme-no-cache")
+    ("model", "price"),
+    (
+        pytest.param("openai/acme-tiered", INPUT_RATE, id="tiered"),
+        pytest.param("openai/acme-short-context", INPUT_RATE, id="short-context"),
+        pytest.param("openai/acme-long-context", INPUT_RATE, id="long-context"),
+        pytest.param("openai/acme-no-cache", INPUT_RATE, id="no-cache"),
+        pytest.param("openai/acme-long-context", SHORT_PROMPT_RATE, id="todays-listed-price"),
+        pytest.param("openai/acme-long-context", EARLIER_SHORT_PROMPT_RATE, id="earlier-listed-price"),
+        pytest.param("openai/acme-short-context", EARLIER_FLAT_ONLY_RATE, id="earlier-flat-only-price"),
+        pytest.param("openai/acme-latest", ALIAS_SHORT_PROMPT_RATE, id="alias-listed-price"),
+    ),
 )
-def test_a_cache_read_price_equal_to_the_own_input_price_is_not_named(model: str) -> None:
-    assert _named(_deployment(model, INPUT_RATE, input_cost_per_token=INPUT_RATE)) == ()
+def test_a_cache_read_price_equal_to_the_own_input_price_is_not_named(model: str, price: float) -> None:
+    assert _named(_deployment(model, price, input_cost_per_token=price)) == ()
 
 
 def test_a_team_model_is_reported_by_its_public_name() -> None:
