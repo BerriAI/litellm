@@ -1,5 +1,6 @@
 """Typed configuration for the OpenTelemetry instrumentation."""
 
+import os
 from collections.abc import Mapping
 from enum import Enum
 from functools import cache, lru_cache
@@ -118,6 +119,12 @@ def is_otel_v2_enabled() -> bool:
     # (auth, logging-callback setup) compounded into a measurable throughput
     # regression. Tests that toggle the env must call ``is_otel_v2_enabled.cache_clear()``.
     return _OTelV2Flag().enabled
+
+
+def ignores_context_propagation() -> bool:
+    """Whether OTel V2 is on and ``OTEL_IGNORE_CONTEXT_PROPAGATION`` is ``true``, so each request starts a new trace
+    whatever trace context its caller sends."""
+    return is_otel_v2_enabled() and (os.getenv("OTEL_IGNORE_CONTEXT_PROPAGATION") or "").strip().lower() == "true"
 
 
 class ExporterSpec(LiteLLMBaseModel):
