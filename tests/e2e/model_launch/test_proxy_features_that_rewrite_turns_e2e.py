@@ -11,6 +11,7 @@ from __future__ import annotations
 import time
 from collections.abc import Iterator
 from concurrent.futures import Future
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final
 
@@ -120,14 +121,30 @@ def _verdict_labels(reply: Reply) -> str:
     return ", ".join(verdict.label for verdict in reply.safeguard_verdicts) or "no safeguard_results"
 
 
-def _origin_replies(transcript: Transcript) -> Iterator[Reply]:
-    for replies in transcript.turns[:TURNS_ON_THE_ORIGIN]:
-        yield from replies
+@dataclass(frozen=True, slots=True)
+class _SentBack:
+    """The deployment that wrote a conversation's first encrypted reasoning, and each later reply by its turn, whose
+    request sent that reasoning back in its history."""
+
+    writer: str | None
+    replies: tuple[tuple[int, Reply], ...]
+
+    @property
+    def while_shared(self) -> tuple[tuple[int, Reply], ...]:
+        return tuple((turn, reply) for turn, reply in self.replies if TWIN_JOINS_AT <= turn < TURNS_ON_THE_ORIGIN)
 
 
-def _reasoned_on_the_origin(transcript: Transcript) -> str | None:
-    reasoned: Final = any(reply.thinking for reply in _origin_replies(transcript))
-    return None if reasoned else "the origin deployment wrote no reasoning, so there was nothing to pin or strip"
+def _sent_back(transcript: Transcript) -> _SentBack:
+    numbered: Final = tuple(_numbered_replies(transcript))
+    first: Final = next((index for index, (_, reply) in enumerate(numbered) if reply.thinking), None)
+    if first is None:
+        return _SentBack(None, ())
+    return _SentBack(numbered[first][1].deployment_id, numbered[first + 1 :])
+
+
+def _sent_reasoning_back_while_shared(transcript: Transcript) -> str | None:
+    pinned: Final = _sent_back(transcript).while_shared
+    return None if pinned else "no request sent encrypted reasoning back while two deployments shared the group"
 
 
 def _stream_guardrail(guardrails: GuardrailsClient, resources: ResourceManager) -> str:
@@ -148,9 +165,9 @@ def _after_the_origin_goes(
     proxy: ProxyClient, resources: ResourceManager, sdk: SdkClients, model: str, provider_route: LaunchRoute, leg: Leg
 ) -> Transcript:
     """Turn 1 runs on the launch deployment alone. Before turn 2 a second deployment of the same model joins the group,
-    so turns 2 and 3 stay on the first one only if the router pins them to the deployment that wrote their reasoning.
-    Before turn 4 a deployment on another provider joins and both leave, so the turns that reasoning came from can no
-    longer be served by anyone who decrypts it.
+    so a request that sends encrypted reasoning back stays on the deployment that wrote it only if the router pins it,
+    while a request with no reasoning in its history has nothing to pin and may go to either. Before turn 4 a
+    deployment on another provider joins and both leave, so no one left can decrypt the reasoning in the history.
 
     The stack turns affinity on for this one group (`router_settings.model_group_affinity_config`), so no other test's
     routing changes, and the group's tests run one after another in this file. A delete that fails before turn 4 fails
@@ -181,15 +198,22 @@ def _after_the_origin_goes(
         for deployment_id in _left_in_the_group(origin_id, twin_id, successor_id, removed):
             proxy.delete_model(deployment_id)
         settle_propagation(time.monotonic())
+    sent_back: Final = _sent_back(transcript)
+    unpinned: Final = tuple(
+        f"turn {turn + 1} on {reply.deployment_id}"
+        for turn, reply in sent_back.replies
+        if turn < TURNS_ON_THE_ORIGIN and reply.deployment_id != sent_back.writer
+    )
+    assert not unpinned, (
+        f"every request before turn {TURNS_ON_THE_ORIGIN + 1} that sent encrypted reasoning back belongs on "
+        f"{sent_back.writer}, which wrote it: {unpinned}"
+    )
     strays: Final = tuple(
         f"turn {turn + 1} on {reply.deployment_id}"
         for turn, reply in _numbered_replies(transcript)
-        if reply.deployment_id != (origin_id if turn < TURNS_ON_THE_ORIGIN else successor_id.result())
+        if turn >= TURNS_ON_THE_ORIGIN and reply.deployment_id != successor_id.result()
     )
-    assert not strays, (
-        f"turns 1 to {TURNS_ON_THE_ORIGIN} belong on {origin_id}, which wrote their reasoning, and turn 4 on "
-        f"{successor_id.result()}, the only deployment left: {strays}"
-    )
+    assert not strays, f"turn {TURNS_ON_THE_ORIGIN + 1} belongs on {successor_id.result()}, the only deployment left"
     return transcript
 
 
@@ -330,9 +354,9 @@ class TestWithSafeguardReview:
 
 
 class TestWithEncryptedContentAffinity:
-    """The router pins each turn to the deployment that wrote its encrypted reasoning while a second deployment of the
-    same model shares the group, and strips that reasoning once the deployment is gone and the rest of its group cannot
-    decrypt it.
+    """The router pins each request that sends encrypted reasoning back to the deployment that wrote it while a second
+    deployment of the same model shares the group, and strips that reasoning once the deployment is gone and the rest of
+    its group cannot decrypt it.
 
     Only turn 4 answering after the origin leaves is checked for the strip. LiteLLM also resends a turn without its
     encrypted reasoning when a provider rejects it, and a client cannot tell which of the two let turn 4 through."""
@@ -349,7 +373,7 @@ class TestWithEncryptedContentAffinity:
     ) -> None:
         assert_agent_finishes(
             lambda: _after_the_origin_goes(proxy, resources, sdk, model, provider_route, RESPONSES_STREAM),
-            _reasoned_on_the_origin,
+            _sent_reasoning_back_while_shared,
         )
 
     @launches(
@@ -364,7 +388,7 @@ class TestWithEncryptedContentAffinity:
     ) -> None:
         assert_agent_finishes(
             lambda: _after_the_origin_goes(proxy, resources, sdk, model, provider_route, RESPONSES),
-            _reasoned_on_the_origin,
+            _sent_reasoning_back_while_shared,
         )
 
     @launches(
@@ -379,5 +403,5 @@ class TestWithEncryptedContentAffinity:
     ) -> None:
         assert_agent_finishes(
             lambda: _after_the_origin_goes(proxy, resources, sdk, model, provider_route, MESSAGES_STREAM),
-            _reasoned_on_the_origin,
+            _sent_reasoning_back_while_shared,
         )
