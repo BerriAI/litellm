@@ -7,7 +7,13 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Annotated, Final, Protocol, TypeAlias, cast
+from typing import (
+    Annotated,
+    Final,
+    Protocol,
+    TypeAlias,
+    cast,  # noqa: TID251  # pins the untyped InMemoryCache of timed-out GitHub hosts to _HostCooldowns
+)
 
 import httpx
 from pydantic import BaseModel, BeforeValidator, ConfigDict, TypeAdapter, ValidationError

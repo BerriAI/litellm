@@ -10573,7 +10573,7 @@ def _get_valid_models_from_provider_api(
         cache_key_suffix: Final = provider_config.discovery_cache_key_suffix(
             litellm_params=None if litellm_params is None else litellm_params.model_dump(exclude_none=True)
         )
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001  # one provider failing its cache key must not drop the other providers' listings
         verbose_logger.warning("Error getting valid models: %s", e)
         return []
 
