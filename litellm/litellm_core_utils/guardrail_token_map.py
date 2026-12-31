@@ -344,3 +344,18 @@ def refuse_hidden_tool_calls(carrier: object, *, tools: object, functions: objec
 
 def loggable_reply(carrier: object, reply: object) -> object:
     return "<restored from a token_map, not logged>" if token_maps_of(carrier).restores_reply() else reply
+
+
+def refuse_unrestorable_native_tools(request: Mapping[str, object]) -> None:
+    carrier: Final = request.get("litellm_logging_obj")
+    if carrier is None:
+        return
+    token_maps: Final = token_maps_of(carrier)
+    route: Final = token_maps.native_route
+    if (
+        token_maps.restores_reply()
+        and route is not None
+        and route.rejects_tools is not None
+        and route.rejects_tools(request)
+    ):
+        raise RefusedTokenMap(message=UNRESTORABLE_TOKEN_MAP, should_wrap_with_default_message=False)

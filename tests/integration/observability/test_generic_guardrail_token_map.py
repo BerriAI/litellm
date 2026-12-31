@@ -55,6 +55,7 @@ BLOCKED_REPLY: Final = "the reply names a recipient"
 HIDDEN_WORD: Final = "[HIDDEN]"
 MODEL: Final = "token-map-model"
 MESSAGES_MODEL: Final = "token-map-messages"
+MESSAGES_MCP_MODEL: Final = "token-map-messages-with-mcp"
 DOWN_MODEL: Final = "token-map-down"
 CUT_MODEL: Final = "token-map-cut"
 GUARDED_MODEL: Final = "token-map-guarded"
@@ -80,6 +81,7 @@ REWRITES_STREAMS: Final[Mapping[str, JsonValue]] = MappingProxyType({"streaming_
 RESTORES_AND_REWRITES_STREAMS: Final[Mapping[str, JsonValue]] = MappingProxyType(
     {**REWRITES_STREAMS, "supports_token_map": True}
 )
+MESSAGES_MCP: Final[list[JsonValue]] = [{"type": "url", "name": "contacts", "url": "https://contacts.example.invalid"}]
 MCP_TOOL_THE_PROXY_RUNS: Final[dict[str, JsonValue]] = {
     "type": "mcp",
     "server_label": "crm",
@@ -468,6 +470,12 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                     "model_list": [
                         _model(MODEL, provider.url),
                         _model(MESSAGES_MODEL, provider.url, model="anthropic/claude-opus-5-6"),
+                        _model(
+                            MESSAGES_MCP_MODEL,
+                            provider.url,
+                            model="anthropic/claude-opus-5-6",
+                            mcp_servers=MESSAGES_MCP,
+                        ),
                         _model(DOWN_MODEL, provider.url, model=f"openai/{DOWN_MODEL}"),
                         _model(CUT_MODEL, provider.url, model=f"openai/{CUT_MODEL}"),
                         _model(GUARDED_MODEL, provider.url, guardrails=[TOKEN_MAP]),
@@ -1028,6 +1036,15 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
     ("path", "body", "guardrail"),
     [
         (
+            "/v1/messages",
+            {
+                "model": MESSAGES_MCP_MODEL,
+                "messages": [{"role": "user", "content": f"Email {EMAIL}"}],
+                "max_tokens": 64,
+            },
+            TOKEN_MAP,
+        ),
+        (
             "/claude_code_gateway/v1/messages",
             {"model": MESSAGES_MODEL, "messages": [{"role": "user", "content": f"Email {EMAIL}"}], "max_tokens": 64},
             TOKEN_MAP,
@@ -1081,9 +1098,19 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
             {"model": PERMISSIVE_POLICY_MODEL, "messages": [{"role": "user", "content": f"Email {EMAIL}"}]},
             TOKEN_MAP,
         ),
-        ("/v1/responses", {"input": f"Email {EMAIL}"}, TOKEN_MAP),
+        ("/v1/responses", {"input": f"Email {EMAIL}", "background": True}, TOKEN_MAP),
+        (
+            "/v1/messages",
+            {
+                "messages": [{"role": "user", "content": f"Email {EMAIL}"}],
+                "max_tokens": 64,
+                "mcp_servers": MESSAGES_MCP,
+            },
+            TOKEN_MAP,
+        ),
     ],
     ids=[
+        "messages_mcp_on_model",
         "claude_code_gateway",
         "legacy_functions",
         "custom_tool",
@@ -1093,7 +1120,8 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
         "legacy_functions_set_on_the_model",
         "one_reply_from_each_of_two_models",
         "policy_that_lets_a_failed_guardrail_through",
-        "responses_api",
+        "responses_background",
+        "messages_mcp",
     ],
 )
 def test_a_token_map_the_reply_cannot_use_refuses_the_request_before_the_model_is_called(

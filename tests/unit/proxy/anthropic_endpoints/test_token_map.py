@@ -96,5 +96,6 @@ async def test_schema_text_releases_settled_fields_and_restores_a_nested_json_st
         later: Final = [frame async for frame in stream]
     fields: Final = tuple(event.event.get("delta") for event in anthropic_sse_frames(later))
     pieces: Final = (piece["text"] for delta in fields if (piece := as_str_mapping(delta)) is not None)
-    restored: Final = json.loads(opening + "".join(str(piece) for piece in pieces))
-    assert json.loads(restored["body"])["contact"] == 'A "B"\\C\n'
+    strings: Final = TypeAdapter(dict[str, str])
+    restored: Final = strings.validate_json(opening + "".join(str(piece) for piece in pieces))
+    assert strings.validate_json(restored["body"])["contact"] == 'A "B"\\C\n'
