@@ -1,10 +1,13 @@
 """Unit tests for semantic guard route loading and content filtering."""
 
+import json
 import os
 from typing import Final
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
+import respx
 from fastapi import HTTPException
 
 from litellm.caching.dual_cache import DualCache
@@ -616,3 +619,69 @@ async def test_pre_call_hook_matches_chat_text_and_skips_embedding_input(
     )
 
     assert [call.kwargs["input"] for call in llm_router.embedding.call_args_list] == expected_encoded
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_whose_embedding_credential_is_deleted_refuses_naming_it(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import litellm
+    from litellm import Router
+    from litellm.caching.caching import DualCache
+    from litellm.exceptions import UnloadedCredentialError
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_hooks.semantic_guard.semantic_guard import SemanticGuardrail
+    from litellm.types.guardrails import GuardrailEventHooks
+    from litellm.types.utils import CredentialItem
+
+    def embeddings(request: httpx.Request) -> httpx.Response:
+        inputs: Final = json.loads(request.content)["input"]
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [{"object": "embedding", "index": i, "embedding": [1.0, 0.0]} for i in range(len(inputs))],
+                "model": "text-embedding-3-small",
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            },
+        )
+
+    respx_mock.post("https://embeddings.example.test/v1/embeddings").mock(side_effect=embeddings)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [CredentialItem(credential_name="embed-cred", credential_values={"api_key": "credential-key"}, credential_info={})],
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "guard-embeddings",
+                "litellm_params": {
+                    "model": "openai/text-embedding-3-small",
+                    "api_base": "https://embeddings.example.test/v1",
+                    "litellm_credential_name": "embed-cred",
+                },
+            }
+        ]
+    )
+    guardrail: Final = SemanticGuardrail(
+        guardrail_name="sg",
+        llm_router=router,
+        embedding_model="guard-embeddings",
+        similarity_threshold=0.75,
+        custom_routes=[{"route_name": "off-topic", "utterances": ["tell me a joke"]}],
+        on_flagged_action="block",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+    )
+    monkeypatch.setattr(litellm, "credential_list", [])
+
+    with pytest.raises(UnloadedCredentialError, match="No credential named 'embed-cred' is loaded"):
+        await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(),
+            cache=DualCache(),
+            data={"messages": [{"role": "user", "content": "tell me a joke"}]},
+            call_type="completion",
+        )
+    router.retire()

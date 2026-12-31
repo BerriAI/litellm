@@ -858,8 +858,6 @@ from litellm.proxy.google_endpoints.endpoints import router as google_router
 from litellm.proxy.granian_respawn import report_worker_failed, report_worker_started
 from litellm.proxy.guardrails.guardrail_helpers import listed_guardrail_names, loaded_guardrail_names
 from litellm.proxy.guardrails.init_guardrails import (
-    DeferredGuardrail,
-    init_deferred_guardrails,
     init_guardrails_v2,
     initialize_guardrails,
 )
@@ -1840,10 +1838,6 @@ async def _connect_to_count_stored_values(resources: AsyncExitStack) -> Supports
     return client.writer_db  # pyright: ignore[reportReturnType]  # PrismaWrapper forwards query_raw via __getattr__
 
 
-def _stores_models_in_db() -> bool:
-    return store_model_in_db is True or get_secret_bool("STORE_MODEL_IN_DB", False) is True
-
-
 async def _own_database(resources: AsyncExitStack, client: PrismaClient | None) -> database_runtime.Database | None:
     if client is None:
         return None
@@ -2244,10 +2238,6 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     )
 
     ProxyStartupEvent.warn_if_mock_testing_params_enabled(general_settings=general_settings)
-
-    if prisma_client is not None and _stores_models_in_db():
-        await proxy_config.get_credentials(prisma_client=prisma_client)
-        proxy_config.start_deferred_config_guardrails()
 
     ## SEMANTIC TOOL FILTER ##
     # Read litellm_settings from config for semantic filter initialization
@@ -6686,7 +6676,6 @@ class ProxyConfig:
         self._bucket_config_read: Mapping[str, object] = MappingProxyType({})
         self._bucket_config_accepted: Mapping[str, object] = MappingProxyType({})
         self._bucket_credentials_accepted: tuple[CredentialItem, ...] = ()
-        self._deferred_config_guardrails: tuple[DeferredGuardrail, ...] = ()
         self._bucket_credentials_kept_in_use: frozenset[str] = frozenset()
         self._bucket_config_unreadable_reason: str | None = None
         self._bucket_config_refusal_logged: tuple[Mapping[str, object], str] | None = None
@@ -8455,12 +8444,11 @@ class ProxyConfig:
         if config is not None:
             guardrails_v2 = config.get("guardrails", None)
         if guardrails_v2:
-            self._deferred_config_guardrails = init_guardrails_v2(
+            init_guardrails_v2(
                 all_guardrails=guardrails_v2,
                 config_file_path=config_file_path,
                 llm_router=router,
                 fail_on_invalid_guardrail=validated_general_settings.fail_startup_on_invalid_guardrail,
-                defer_unloaded_credentials=_stores_models_in_db(),
             )
 
         # Policy Engine settings
@@ -10458,7 +10446,6 @@ class ProxyConfig:
             load_models: Final = self._should_load_db_object(object_type="models")
             new_models: Final = await self.get_models_from_db(prisma_client=prisma_client) if load_models else None
             await self.get_credentials(prisma_client=prisma_client)
-            self.start_deferred_config_guardrails()
             if load_models:
                 still_desired_ids = await self._update_llm_router(
                     new_models=new_models, proxy_logging_obj=proxy_logging_obj
@@ -11504,12 +11491,6 @@ class ProxyConfig:
             for cred in litellm.credential_list
             if cred.credential_name in names_to_keep
         )
-
-    def start_deferred_config_guardrails(self) -> None:
-        deferred: Final = self._deferred_config_guardrails
-        self._deferred_config_guardrails = ()
-        if deferred:
-            init_deferred_guardrails(deferred, llm_router)
 
     async def get_credentials(self, prisma_client: PrismaClient):
         try:

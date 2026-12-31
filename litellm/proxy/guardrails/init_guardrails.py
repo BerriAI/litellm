@@ -30,31 +30,12 @@ class _GuardrailInitFailure:
     error: Exception
 
 
-@dataclass(frozen=True, slots=True)
-class DeferredGuardrail:
-    guardrail: Mapping[str, object]
-    config_file_path: str | None
-    strict: bool
-
-
-def _names_an_unloaded_credential(error: BaseException | None) -> bool:
-    from litellm.exceptions import UnloadedCredentialError
-
-    if error is None:
-        return False
-    return isinstance(error, UnloadedCredentialError) or _names_an_unloaded_credential(
-        error.__cause__ or error.__context__
-    )
-
-
 def _initialize_config_guardrail(
     guardrail: Mapping[str, object],
     config_file_path: str | None,
     llm_router: Router | None,
     fail_on_invalid_guardrail: bool,
-    defer_unloaded_credentials: bool = False,
-    capture_failures: bool = False,
-) -> Guardrail | _GuardrailInitFailure | DeferredGuardrail | None:
+) -> Guardrail | _GuardrailInitFailure | None:
     from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
 
     try:
@@ -68,12 +49,7 @@ def _initialize_config_guardrail(
             reject_invalid_logging_only_scope=fail_on_invalid_guardrail,
         )
     except Exception as init_error:
-        if defer_unloaded_credentials and _names_an_unloaded_credential(init_error):
-            verbose_proxy_logger.info(
-                "Guardrail '%s' starts once stored credentials load: %s", guardrail.get("guardrail_name"), init_error
-            )
-            return DeferredGuardrail(guardrail, config_file_path, fail_on_invalid_guardrail)
-        if fail_on_invalid_guardrail or capture_failures:
+        if fail_on_invalid_guardrail:
             return _GuardrailInitFailure(guardrail.get("guardrail_name"), init_error)
         if not isinstance(init_error, (ValueError, TypeError)):
             raise
@@ -98,12 +74,9 @@ def init_guardrails_v2(
     llm_router: Router | None = None,
     *,
     fail_on_invalid_guardrail: bool = False,
-    defer_unloaded_credentials: bool = False,
-) -> tuple[DeferredGuardrail, ...]:
+):
     outcomes: Final = tuple(
-        _initialize_config_guardrail(
-            guardrail, config_file_path, llm_router, fail_on_invalid_guardrail, defer_unloaded_credentials
-        )
+        _initialize_config_guardrail(guardrail, config_file_path, llm_router, fail_on_invalid_guardrail)
         for guardrail in all_guardrails
     )
     failures: Final = tuple(outcome for outcome in outcomes if isinstance(outcome, _GuardrailInitFailure))
@@ -121,44 +94,12 @@ def init_guardrails_v2(
 
     _populate_router_guardrail_list(
         guardrail_list=[
-            outcome
-            for outcome in outcomes
-            if outcome is not None and not isinstance(outcome, (_GuardrailInitFailure, DeferredGuardrail))
+            outcome for outcome in outcomes if outcome is not None and not isinstance(outcome, _GuardrailInitFailure)
         ]
     )
-    return tuple(outcome for outcome in outcomes if isinstance(outcome, DeferredGuardrail))
 
 
-def init_deferred_guardrails(deferred: Sequence[DeferredGuardrail], llm_router: Router | None) -> None:
-    started: Final = [
-        outcome
-        for outcome in (_start_deferred_guardrail(waiting, llm_router) for waiting in deferred)
-        if outcome is not None
-    ]
-    if started:
-        _populate_router_guardrail_list(guardrail_list=started, keep_existing=True)
-
-
-def _start_deferred_guardrail(waiting: DeferredGuardrail, llm_router: Router | None) -> Guardrail | None:
-    outcome: Final = _initialize_config_guardrail(
-        waiting.guardrail, waiting.config_file_path, llm_router, waiting.strict, capture_failures=True
-    )
-    match outcome:
-        case _GuardrailInitFailure(guardrail_name, error):
-            verbose_proxy_logger.error(
-                "Skipping guardrail '%s': it still failed after stored credentials loaded, so the proxy runs "
-                "WITHOUT it: %s",
-                guardrail_name,
-                error,
-            )
-            return None
-        case DeferredGuardrail() | None:
-            return None
-        case _:
-            return outcome
-
-
-def _populate_router_guardrail_list(guardrail_list: list[Guardrail], *, keep_existing: bool = False) -> None:
+def _populate_router_guardrail_list(guardrail_list: list[Guardrail]) -> None:
     """
     Populate the router's guardrail_list from initialized guardrails.
 
@@ -202,8 +143,7 @@ def _populate_router_guardrail_list(guardrail_list: list[Guardrail], *, keep_exi
 
         router_guardrail_list.append(router_guardrail)
 
-    existing: Final = list(llm_router.settings().guardrail_list or []) if keep_existing else []
-    llm_router.apply(ChangeSet(assign={"guardrail_list": [*existing, *router_guardrail_list]}))
+    llm_router.apply(ChangeSet(assign={"guardrail_list": router_guardrail_list}))
     verbose_proxy_logger.debug("Populated router guardrail_list with %s guardrails", len(router_guardrail_list))
 
 

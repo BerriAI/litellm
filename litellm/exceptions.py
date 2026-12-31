@@ -366,6 +366,12 @@ class UnloadedCredentialError(BadRequestError):
         )
 
 
+def unloaded_credential_cause(error: BaseException | None) -> UnloadedCredentialError | None:
+    if error is None or isinstance(error, UnloadedCredentialError):
+        return error
+    return unloaded_credential_cause(error.__cause__ or error.__context__)
+
+
 class ImageFetchError(BadRequestError):
     def __init__(
         self,

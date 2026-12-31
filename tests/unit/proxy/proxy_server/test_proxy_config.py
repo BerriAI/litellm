@@ -5869,26 +5869,7 @@ async def test_a_guardrail_that_embeds_at_startup_reads_a_credential_from_the_co
     assert upstream.calls.last.request.headers["authorization"] == "Bearer credential-key-from-config"
 
 
-@pytest.mark.asyncio
-async def test_a_guardrail_whose_embedding_credential_is_stored_in_the_db_starts_once_stored_credentials_load(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
-) -> None:
-    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
-    from litellm.proxy import proxy_server
-
-    def embeddings(request: httpx.Request) -> httpx.Response:
-        inputs: Final = json.loads(request.content)["input"]
-        return httpx.Response(
-            200,
-            json={
-                "object": "list",
-                "data": [{"object": "embedding", "index": i, "embedding": [1.0, 0.0]} for i in range(len(inputs))],
-                "model": "text-embedding-3-small",
-                "usage": {"prompt_tokens": 1, "total_tokens": 1},
-            },
-        )
-
-    upstream: Final = respx_mock.post("https://embeddings.example.test/v1/embeddings").mock(side_effect=embeddings)
+def _stored_credential_guardrail_config(tmp_path: Path) -> Path:
     config_file: Final = tmp_path / "semantic_guard_db_credential.yaml"
     config_file.write_text(
         "model_list:\n"
@@ -5910,15 +5891,41 @@ async def test_a_guardrail_whose_embedding_credential_is_stored_in_the_db_starts
         "  store_model_in_db: true\n"
         "  fail_startup_on_invalid_guardrail: true\n"
     )
+    return config_file
+
+
+def _embeddings_upstream(respx_mock: respx.MockRouter) -> respx.Route:
+    def embeddings(request: httpx.Request) -> httpx.Response:
+        inputs: Final = json.loads(request.content)["input"]
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [{"object": "embedding", "index": i, "embedding": [1.0, 0.0]} for i in range(len(inputs))],
+                "model": "text-embedding-3-small",
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            },
+        )
+
+    return respx_mock.post("https://embeddings.example.test/v1/embeddings").mock(side_effect=embeddings)
+
+
+async def _load_stored_credential_guardrail_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "credential_list", [])
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
     monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
-    proxy_config: Final = ProxyConfig()
-
-    router, _, _ = await proxy_config.load_config(router=None, config_file_path=str(config_file))
-    loaded_before_the_db_credentials: Final = "sg-db" in loaded_guardrail_names()
+    router, _, _ = await ProxyConfig().load_config(
+        router=None, config_file_path=str(_stored_credential_guardrail_config(tmp_path))
+    )
     monkeypatch.setattr(proxy_server, "llm_router", router)
+
+
+def _store_db_credential() -> None:
+    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+
     CredentialAccessor.upsert_credentials(
         [
             CredentialItem(
@@ -5926,9 +5933,40 @@ async def test_a_guardrail_whose_embedding_credential_is_stored_in_the_db_starts
             )
         ]
     )
-    proxy_config.start_deferred_config_guardrails()
 
-    assert (loaded_before_the_db_credentials, "sg-db" in loaded_guardrail_names()) == (False, True)
+
+@pytest.mark.asyncio
+async def test_a_strict_startup_keeps_a_guardrail_whose_stored_credential_is_not_loaded_yet_and_it_refuses_until_then(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.caching.caching import DualCache
+    from litellm.exceptions import UnloadedCredentialError
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
+
+    upstream: Final = _embeddings_upstream(respx_mock)
+    await _load_stored_credential_guardrail_config(tmp_path, monkeypatch)
+    guardrail: Final = next(
+        callback
+        for callback in IN_MEMORY_GUARDRAIL_HANDLER.guardrail_id_to_custom_guardrail.values()
+        if getattr(callback, "guardrail_name", None) == "sg-db"
+    )
+    request: Final = {"messages": [{"role": "user", "content": "tell me a joke"}]}
+
+    with pytest.raises(UnloadedCredentialError, match="No credential named 'db-cred' is loaded"):
+        await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=dict(request), call_type="completion"
+        )
+    _store_db_credential()
+    with pytest.raises(HTTPException) as blocked:
+        await guardrail.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=dict(request), call_type="completion"
+        )
+
+    assert "sg-db" in loaded_guardrail_names()
+    assert blocked.value.status_code == 400
     assert upstream.calls.last.request.headers["authorization"] == "Bearer credential-key-from-db"
 
 

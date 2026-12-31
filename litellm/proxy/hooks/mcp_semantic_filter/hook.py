@@ -17,6 +17,7 @@ from litellm.constants import (
     DEFAULT_MCP_SEMANTIC_FILTER_SIMILARITY_THRESHOLD,
     DEFAULT_MCP_SEMANTIC_FILTER_TOP_K,
 )
+from litellm.exceptions import unloaded_credential_cause
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes
 from litellm.proxy.mcp_server.semantic_tool_filter import (
@@ -542,7 +543,15 @@ class SemanticToolFilterHook(CustomLogger):
             )
 
             # Build router from MCP registry on startup
-            await semantic_filter.build_router_from_mcp_registry()
+            try:
+                await semantic_filter.build_router_from_mcp_registry()
+            except Exception as build_error:
+                refusal: Final = unloaded_credential_cause(build_error)
+                if refusal is None:
+                    raise
+                verbose_proxy_logger.warning(
+                    "MCP Semantic Tool Filter indexes its tools on the first request, since %s", refusal.close_reason
+                )
 
             hook: Final = SemanticToolFilterHook(semantic_filter)
 
