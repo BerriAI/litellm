@@ -114635,6 +114635,9 @@
         "litellm_provider": "fal_ai",
         "mode": "image_generation",
         "output_cost_per_image": 0.04,
+        "output_cost_per_image_1K": 0.04,
+        "output_cost_per_image_2K": 0.12,
+        "output_cost_per_image_4K": 0.12,
         "source": "https://fal.ai/models/bria/fibo-2/edit",
         "supported_endpoints": [
             "/v1/images/edits",
@@ -163562,5 +163565,59 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true
+    },
+    "fireworks_ai/accounts/fireworks/routers/kimi-k3p2-flash-us": {
+        "cache_read_input_token_cost": 7.5e-09,
+        "cache_read_input_token_cost_priority": 1.125e-08,
+        "input_cost_per_token": 3.75e-07,
+        "input_cost_per_token_priority": 5.625e-07,
+        "litellm_provider": "fireworks_ai",
+        "max_input_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 1.5e-06,
+        "output_cost_per_token_priority": 2.25e-06,
+        "source": "https://api.fireworks.ai/v1/serverless/models?format=nested",
+        "supports_function_calling": true,
+        "supports_mid_conversation_system": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "fal_ai/alibaba/qwen-image-3.5/text-to-image": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"fal reports the charge for each request in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. A 1K image is 3 units ($0.012) and a 2K image is 6 units ($0.024), where 1024x1024 (the default image_size square_hd) and 1280x1280 billed as 1K and 1536x1536 and 2048x2048 billed as 2K, measured 2026-12-30. The per-image prices are used when the header is absent"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.004,
+        "output_cost_per_image": 0.012,
+        "output_cost_per_image_1K": 0.012,
+        "output_cost_per_image_2K": 0.024,
+        "source": "https://fal.ai/models/alibaba/qwen-image-3.5/text-to-image",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "fal_ai/alibaba/qwen-image-3.5/edit": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"fal reports the charge for each request in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. Each input image is 2 units ($0.008), a 1K output is 3 units ($0.012), and a 2K output is 6 units ($0.024), measured 2026-12-30. With image_size omitted the model picks the size, and one 1024x1024 input returned a 2K output for 8 units ($0.032). The per-image prices assume one input image and one output, and are used when the header is absent"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.004,
+        "output_cost_per_image": 0.032,
+        "output_cost_per_image_1K": 0.02,
+        "output_cost_per_image_2K": 0.032,
+        "source": "https://fal.ai/models/alibaba/qwen-image-3.5/edit",
+        "supported_endpoints": [
+            "/v1/images/edits",
+            "/v1/images/generations"
+        ],
+        "supports_vision": true
+    },
+    "fal_ai/speridlabs/mundus-pro": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"text or image to 3D world, returns SOG and PLY files plus a panorama; fal bills $0.006 per unit and reports the unit count in the x-fal-billable-units header of the completed queue result; served through the /fal_ai pass-through route"},
+        "mode": "image_generation",
+        "output_cost_per_billable_unit": 0.006,
+        "source": "https://fal.ai/models/speridlabs/mundus-pro"
     }
 }
