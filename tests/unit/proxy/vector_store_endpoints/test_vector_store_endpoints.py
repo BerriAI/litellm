@@ -4499,18 +4499,33 @@ async def test_a_granted_call_does_not_keep_a_stored_credential_the_caller_named
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("deployment_name", "expected_status", "expected_tokens"),
+    ("key_pattern", "deployment_name", "deployment_model", "expected_status", "expected_tokens"),
     [
-        pytest.param("gpt-5.5", 200, ["wildcard-granted-openai-key"], id="chat_allows_the_deployment"),
-        pytest.param("house-gpt", 403, [], id="chat_refuses_the_deployment"),
+        pytest.param(
+            "openai/*", "gpt-5.5", "openai/gpt-5.5", 200, ["wildcard-granted-openai-key"], id="chat_allows_by_name"
+        ),
+        pytest.param(
+            "openai/*",
+            "house-gpt",
+            "openai/gpt-5.5",
+            200,
+            ["wildcard-granted-openai-key"],
+            id="chat_allows_by_upstream_model",
+        ),
+        pytest.param("gpt-*", "house-gpt", "openai/llama-3", 403, [], id="chat_refuses_every_name"),
     ],
 )
 async def test_a_wildcard_key_reaches_vector_stores_through_a_deployment_its_chat_check_allows(
-    monkeypatch: pytest.MonkeyPatch, deployment_name: str, expected_status: int, expected_tokens: list[str]
+    monkeypatch: pytest.MonkeyPatch,
+    key_pattern: str,
+    deployment_name: str,
+    deployment_model: str,
+    expected_status: int,
+    expected_tokens: list[str],
 ) -> None:
     response, upstream_requests = await _call_vector_store_route(
         monkeypatch,
-        UserAPIKeyAuth(api_key="hashed-wildcard-key", models=["openai/*"]),
+        UserAPIKeyAuth(api_key="hashed-wildcard-key", models=[key_pattern]),
         "GET",
         "/v1/vector_stores",
         None,
@@ -4518,7 +4533,7 @@ async def test_a_wildcard_key_reaches_vector_stores_through_a_deployment_its_cha
             *(deployment for deployment in _QA_MODEL_LIST if deployment["model_name"] != "gpt-qa"),
             {
                 "model_name": deployment_name,
-                "litellm_params": {"model": "openai/gpt-5.5", "api_key": "wildcard-granted-openai-key"},
+                "litellm_params": {"model": deployment_model, "api_key": "wildcard-granted-openai-key"},
             },
         ),
     )
