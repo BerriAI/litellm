@@ -4,6 +4,7 @@ import copy
 import inspect
 import json
 import socket
+import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from datetime import datetime, time, timezone
 from pathlib import Path
@@ -17,8 +18,9 @@ from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
 from fastapi.testclient import TestClient
 
+import litellm
 from litellm._uuid import uuid
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.models.credentials import CredentialItem
 from litellm.models.organization import LiteLLM_OrganizationTable
 from litellm.models.project import LiteLLM_ProjectTable
@@ -32,6 +34,7 @@ from litellm.proxy._types import (
     ReconcileOutcome,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.model_checks import AvailableModels
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 from litellm.proxy.management_endpoints.model_management_endpoints import (
@@ -39,8 +42,10 @@ from litellm.proxy.management_endpoints.model_management_endpoints import (
     ModelManagementAuthChecks,
     _effective_strategy_router_params,
     _get_team_deployments,
+    _ModelRowChangedBeforeLock,
     _raise_if_model_update_adds_missing_rate_limits,
     _raise_if_rate_limits_required_but_missing,
+    _update_team_model_in_db,
     clear_cache,
     compare_fleet_model,
     delete_team_models,
@@ -423,6 +428,18 @@ class MockProxyConfig:
         return ReconcileOutcome(still_desired=frozenset(), live_after=frozenset())
 
 
+def _router_with_access_groups(team_id: str | None, access_groups: list[str]) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "holder",
+                "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "<API_KEY>"},
+                "model_info": {"id": "holder", "access_groups": access_groups, **({"team_id": team_id} if team_id else {})},
+            }
+        ]
+    )
+
+
 class TestModelManagementAuthChecks:
     def setup_method(self):
         """Setup test cases"""
@@ -746,6 +763,7 @@ class TestModelManagementAuthChecks:
         mock_prisma.writer_db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
         with (
             patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.llm_router", _router_with_access_groups(None, ["my-tag"])),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
             patch("litellm.proxy.proxy_server.store_model_in_db", True),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
             patch("litellm.proxy.proxy_server.premium_user", True),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
             patch(  # test-quality-ok: prior auth check needs a live DB; only the credential check is under test
@@ -991,6 +1009,275 @@ class TestModelManagementAuthChecks:
             assert exc_info.value.code == "403"
             assert exc_info.value.param == "aws_session_tags"
             mock_prisma.db.litellm_proxymodeltable.update.assert_not_awaited()
+
+    def test_proxy_admin_can_add_a_model_to_an_access_group(self):
+        assert (
+            ModelManagementAuthChecks.can_user_add_access_groups(
+                model_info=ModelInfo(id="m", team_id="test_team", access_groups=["my-tag"]),
+                user_api_key_dict=self.admin_user,
+                existing_model_info=ModelInfo(id="m", team_id="test_team"),
+            )
+            is True
+        )
+
+    @pytest.mark.parametrize(
+        ("requested", "existing"),
+        [
+            ({}, ["a", "b"]),
+            ({"access_groups": None}, ["a", "b"]),
+            ({"access_groups": []}, ["a", "b"]),
+            ({"access_groups": ["b"]}, ["a", "b"]),
+            ({"access_groups": ["b", "a"]}, ["a", "b"]),
+            ({"access_groups": ""}, None),
+            ({"access_groups": "ab"}, "ab"),
+            ({"access_groups": [7]}, [7]),
+            ({"access_groups": 7}, 7),
+            ({"team_id": "other_team"}, ["a"]),
+            ({"access_groups": ["a"]}, ["a", 7]),
+        ],
+    )
+    def test_team_admin_may_keep_or_remove_a_models_access_groups(
+        self, requested: dict[str, object], existing: object
+    ):
+        assert (
+            ModelManagementAuthChecks.can_user_add_access_groups(
+                model_info=ModelInfo.model_validate({"id": "m", "team_id": "test_team", **requested}),
+                user_api_key_dict=self.team_admin_user,
+                existing_model_info=ModelInfo(id="m", team_id="test_team", access_groups=existing),
+            )
+            is True
+        )
+
+    @pytest.mark.parametrize(
+        ("requested", "existing"),
+        [
+            ({"access_groups": ["my-tag"]}, None),
+            ({"access_groups": ["a", "my-tag"]}, ["a"]),
+            ({"access_groups": "ab"}, ["a"]),
+            ({"access_groups": [7]}, ["7"]),
+            ({"access_groups": "ab"}, ["a", "b"]),
+            ({"access_groups": ["a"]}, "abc"),
+            ({"access_groups": [True]}, [1]),
+            ({"access_groups": {"my-tag": True}}, None),
+            ({"access_groups": 7}, None),
+            ({"access_groups": False}, ["a"]),
+            ({"access_groups": [1.0]}, [1]),
+            ({"team_id": "other_team", "access_groups": ["a", "my-tag"]}, ["a"]),
+        ],
+    )
+    def test_team_admin_cannot_add_a_model_to_an_access_group(self, requested: dict[str, object], existing: object):
+        with pytest.raises(ProxyException, match="Only a proxy admin can add a model to an access group") as exc_info:
+            ModelManagementAuthChecks.can_user_add_access_groups(
+                model_info=ModelInfo.model_validate({"id": "m", "team_id": "test_team", **requested}),
+                user_api_key_dict=self.team_admin_user,
+                existing_model_info=ModelInfo(id="m", team_id="test_team", access_groups=existing),
+                llm_router=_router_with_access_groups(None, ["my-tag", "a", "7"]),
+            )
+        assert exc_info.value.code == "403"
+        assert exc_info.value.param == "access_groups"
+
+    @pytest.mark.parametrize("holder_team", [None, "another_team"])
+    def test_team_admin_cannot_add_a_group_that_a_model_outside_the_team_is_in(self, holder_team: str | None):
+        with pytest.raises(ProxyException) as exc_info:
+            ModelManagementAuthChecks.can_user_add_access_groups(
+                model_info=ModelInfo(id="m", team_id="test_team", access_groups=["a", "shared"]),
+                user_api_key_dict=self.team_admin_user,
+                existing_model_info=ModelInfo(id="m", team_id="test_team", access_groups=["a"]),
+                llm_router=_router_with_access_groups(holder_team, ["shared"]),
+            )
+        assert exc_info.value.code == "403"
+
+    @pytest.mark.parametrize(
+        ("requested", "existing"),
+        [
+            (["team-only"], None),
+            (["a", "team-only"], ["a"]),
+            (["brand-new"], None),
+            (["team-only"], "abc"),
+        ],
+    )
+    def test_team_admin_may_add_a_group_only_their_teams_models_are_in(self, requested: list[str], existing: object):
+        assert (
+            ModelManagementAuthChecks.can_user_add_access_groups(
+                model_info=ModelInfo(id="m", team_id="test_team", access_groups=requested),
+                user_api_key_dict=self.team_admin_user,
+                existing_model_info=ModelInfo(id="m", team_id="test_team", access_groups=existing),
+                llm_router=_router_with_access_groups("test_team", ["team-only"]),
+            )
+            is True
+        )
+
+    def test_non_admin_cannot_add_a_group_to_a_model_without_a_team(self):
+        with pytest.raises(ProxyException) as exc_info:
+            ModelManagementAuthChecks.can_user_add_access_groups(
+                model_info=ModelInfo(id="m", access_groups=["brand-new"]),
+                user_api_key_dict=self.team_admin_user,
+                llm_router=_router_with_access_groups(None, []),
+            )
+        assert exc_info.value.code == "403"
+
+    def test_team_admin_may_add_a_new_group_before_the_proxy_has_a_router(self):
+        assert (
+            ModelManagementAuthChecks.can_user_add_access_groups(
+                model_info=ModelInfo(id="m", team_id="test_team", access_groups=["brand-new"]),
+                user_api_key_dict=self.team_admin_user,
+            )
+            is True
+        )
+
+    @pytest.mark.parametrize(
+        ("holder_info", "added"),
+        [
+            ({"access_groups": ["shared"]}, "shared"),
+            ('{"team_id": "another_team", "access_groups": ["shared"]}', "shared"),
+            ({"access_groups": "ab"}, "a"),
+            ({"access_groups": [7]}, "7"),
+            ({"access_groups": [True]}, "True"),
+            ({"access_groups": [False]}, "False"),
+            ({"access_groups": [None]}, "None"),
+            ({"access_groups": [{"k": True}]}, '{"k":true}'),
+            ({"access_groups": [{"k": True}]}, "{'k': True}"),
+            ({"access_groups": [{"b": 1, "a": 2}]}, '{"a":2,"b":1}'),
+        ],
+    )
+    def test_team_admin_cannot_add_a_group_a_saved_model_outside_the_team_is_in(self, holder_info: object, added: str):
+        with pytest.raises(ProxyException) as exc_info:
+            ModelManagementAuthChecks.can_user_add_access_groups(
+                model_info=ModelInfo(id="m", team_id="test_team", access_groups=[added]),
+                user_api_key_dict=self.team_admin_user,
+                stored_model_infos=(holder_info,),
+            )
+        assert exc_info.value.code == "403"
+
+    def test_team_admin_may_add_a_group_only_their_teams_saved_models_are_in(self):
+        assert (
+            ModelManagementAuthChecks.can_user_add_access_groups(
+                model_info=ModelInfo(id="m", team_id="test_team", access_groups=["team-only"]),
+                user_api_key_dict=self.team_admin_user,
+                stored_model_infos=({"team_id": "test_team", "access_groups": ["team-only"]},),
+            )
+            is True
+        )
+
+    @pytest.mark.asyncio
+    async def test_add_new_model_refuses_a_team_admins_access_groups_before_writing(self):
+        from litellm.proxy.management_endpoints.model_management_endpoints import (
+            add_new_model,
+        )
+
+        mock_prisma = MagicMock()
+        mock_prisma.writer_db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
+        mock_prisma.writer_db.litellm_proxymodeltable.find_many = AsyncMock(
+            return_value=[MagicMock(model_info={"id": "holder", "access_groups": ["my-tag"]})]
+        )
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.store_model_in_db", True),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.premium_user", True),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch(  # test-quality-ok: prior auth check needs a live DB; only the access group check is under test
+                "litellm.proxy.management_endpoints.model_management_endpoints.ModelManagementAuthChecks.can_user_make_model_call",
+                new=AsyncMock(return_value=None),
+            ),
+        ):
+            with pytest.raises(ProxyException) as exc_info:
+                await add_new_model(
+                    model_params=Deployment(
+                        model_name="team-model",
+                        litellm_params=LiteLLM_Params(model="openai/gpt-5.4-nano"),
+                        model_info={"id": "access-group-create-test", "team_id": "test_team", "access_groups": ["my-tag"]},
+                    ),
+                    user_api_key_dict=self.team_admin_user,
+                )
+            assert exc_info.value.code == "403"
+            assert exc_info.value.param == "access_groups"
+            mock_prisma.db.litellm_proxymodeltable.create.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "requested",
+        [{"access_groups": ["a", "my-tag"]}, {"access_groups": "my-tag"}],
+    )
+    async def test_patch_model_refuses_a_team_admin_adding_an_access_group_before_writing(
+        self, requested: dict[str, object]
+    ):
+        from litellm.proxy.management_endpoints.model_management_endpoints import (
+            patch_model,
+        )
+
+        model_id = "access-group-patch-test"
+        db_model = Deployment(
+            model_name="team-model",
+            litellm_params=LiteLLM_Params(model="openai/gpt-5.4-nano"),
+            model_info={"id": model_id, "team_id": "test_team", "access_groups": ["a"]},
+        )
+        mock_prisma = MagicMock()
+        mock_prisma.writer_db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.llm_router", _router_with_access_groups(None, ["my-tag"])),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.store_model_in_db", True),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.premium_user", True),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch(  # test-quality-ok: stubs the DB row fetch; only the access group check is under test
+                "litellm.proxy.management_endpoints.model_management_endpoints.get_db_model",
+                new=AsyncMock(return_value=db_model),
+            ),
+            patch(  # test-quality-ok: prior auth check needs a live DB; only the access group check is under test
+                "litellm.proxy.management_endpoints.model_management_endpoints.ModelManagementAuthChecks.can_user_make_model_call",
+                new=AsyncMock(return_value=None),
+            ),
+            patch(  # test-quality-ok: asserts the DB write is never reached on rejection
+                "litellm.proxy.management_endpoints.model_management_endpoints._update_team_model_in_db",
+                new=AsyncMock(),
+            ) as mock_update,
+        ):
+            with pytest.raises(ProxyException) as exc_info:
+                await patch_model(
+                    model_id=model_id,
+                    patch_data=updateDeployment(model_info=ModelInfo.model_validate({"id": model_id, **requested})),
+                    user_api_key_dict=self.team_admin_user,
+                )
+            assert exc_info.value.code == "403"
+            assert exc_info.value.param == "access_groups"
+            mock_update.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("requested", [["a", "b"], ["b"], []])
+    async def test_patch_model_lets_a_team_admin_keep_or_remove_access_groups(self, requested: list[str]):
+        from litellm.proxy.management_endpoints.model_management_endpoints import (
+            patch_model,
+        )
+
+        model_id = "access-group-keep-test"
+        db_model = Deployment(
+            model_name="team-model",
+            litellm_params=LiteLLM_Params(model="openai/gpt-5.4-nano"),
+            model_info={"id": model_id, "team_id": "test_team", "access_groups": ["a", "b"]},
+        )
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.llm_router", MagicMock()),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.store_model_in_db", True),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.premium_user", True),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch(  # test-quality-ok: stubs the DB row fetch; only the access group check is under test
+                "litellm.proxy.management_endpoints.model_management_endpoints.get_db_model",
+                new=AsyncMock(return_value=db_model),
+            ),
+            patch(  # test-quality-ok: prior auth check needs a live DB; only the access group check is under test
+                "litellm.proxy.management_endpoints.model_management_endpoints.ModelManagementAuthChecks.can_user_make_model_call",
+                new=AsyncMock(return_value=None),
+            ),
+            patch(  # test-quality-ok: the DB write is the boundary; reaching it means the check let the request through
+                "litellm.proxy.management_endpoints.model_management_endpoints._update_team_model_in_db",
+                new=AsyncMock(side_effect=RuntimeError("reached the model write")),
+            ) as mock_update,
+        ):
+            with pytest.raises(Exception, match="reached the model write"):
+                await patch_model(
+                    model_id=model_id,
+                    patch_data=updateDeployment(model_info=ModelInfo(id=model_id, access_groups=requested)),
+                    user_api_key_dict=self.team_admin_user,
+                )
+            mock_update.assert_awaited_once()
 
     def test_can_user_attach_credential_internal_user_fails(self):
         with pytest.raises(Exception, match="Only a proxy admin can attach a stored credential") as exc_info:
@@ -3114,8 +3401,8 @@ class TestModelInfoEndpoint:
             patch("litellm.proxy.proxy_server.llm_router") as mock_router,
             patch("litellm.proxy.proxy_server.general_settings", {}),
             patch(
-                "litellm.proxy.utils.get_available_models_for_user",
-                new=AsyncMock(return_value=["gpt-4", "claude-3", "gpt-3.5-turbo"]),
+                "litellm.proxy.utils.get_available_model_listing_for_user",
+                new=AsyncMock(return_value=AvailableModels(("gpt-4", "claude-3", "gpt-3.5-turbo"))),
             ),
             patch("litellm.get_llm_provider", return_value=(None, "openai", None, None)),
         ):
@@ -3153,8 +3440,8 @@ class TestModelInfoEndpoint:
             patch("litellm.proxy.proxy_server.llm_router") as mock_router,
             patch("litellm.proxy.proxy_server.general_settings", {}),
             patch(
-                "litellm.proxy.utils.get_available_models_for_user",
-                new=AsyncMock(return_value=["gpt-4"]),
+                "litellm.proxy.utils.get_available_model_listing_for_user",
+                new=AsyncMock(return_value=AvailableModels(("gpt-4",))),
             ),
         ):
             mock_router.get_fully_blocked_model_names.return_value = set()
@@ -3188,8 +3475,8 @@ class TestModelInfoEndpoint:
             patch("litellm.proxy.proxy_server.llm_router") as mock_router,
             patch("litellm.proxy.proxy_server.general_settings", {}),
             patch(
-                "litellm.proxy.utils.get_available_models_for_user",
-                new=AsyncMock(return_value=["team-model-1"]),
+                "litellm.proxy.utils.get_available_model_listing_for_user",
+                new=AsyncMock(return_value=AvailableModels(("team-model-1",))),
             ),
             patch("litellm.get_llm_provider", return_value=(None, "custom", None, None)),
         ):
@@ -4105,6 +4392,24 @@ class TestDeleteTeamModels:
         assert any(e[0] == "delete_many" for e in prisma.events)
 
 
+@pytest.mark.parametrize("metric", ["weight", "rpm", "tpm"])
+def test_editing_a_stored_model_to_a_negative_routing_metric_answers_400(metric: str):
+    from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+    with pytest.raises(HTTPException) as refused:
+        update_db_model(
+            db_model=Deployment(
+                model_name="weighted",
+                litellm_params=LiteLLM_Params.model_validate({"model": "openai/test-model", metric: 1}),
+                model_info=ModelInfo(id="weighted"),
+            ),
+            updated_patch=updateDeployment.model_validate({"litellm_params": {metric: -1}}),
+        )
+
+    assert refused.value.status_code == 400
+    assert f"litellm_params.{metric} is -1" in str(refused.value.detail)
+
+
 @pytest.mark.parametrize(
     ("model_info_patch", "expected_gate"),
     [
@@ -4158,6 +4463,433 @@ async def test_saving_the_model_info_page_does_not_pin_the_limits_discovered_fro
         "tpm": 5,
         "max_output_tokens": 4096,
         "max_input_tokens": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_model_info_never_shows_a_discovered_window_as_max_tokens_and_a_box_save_stores_none():
+    from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+    from litellm.proxy.proxy_server import _enrich_model_info_with_litellm_data
+
+    deployment: Final = MappingProxyType(
+        {"model_name": "local", "litellm_params": dict(_LOCAL_DEPLOYMENT_PARAMS), "model_info": {"id": "m1"}}
+    )
+    router: Final = Router(model_list=[json.loads(json.dumps(dict(deployment)))])
+    await _discover_from_upstream(router, {"id": "local-model", "max_input_tokens": 3000})
+    shown: Final = _enrich_model_info_with_litellm_data(json.loads(json.dumps(dict(deployment))), llm_router=router)[
+        "model_info"
+    ]
+    assert isinstance(shown, dict) and shown["max_input_tokens"] == 3000
+    edited_box: Final = {k: v for k, v in shown.items() if v is not None and k != "key"}
+
+    stored: Final = json.loads(
+        update_db_model(
+            db_model=Deployment.model_validate(dict(deployment)),
+            updated_patch=updateDeployment(model_info=ModelInfo.model_validate({**edited_box, "tpm": 5})),
+            llm_router=router,
+        )["model_info"]
+    )
+
+    assert (shown.get("max_tokens"), stored.get("max_tokens"), stored.get("tpm")) == (None, None, 5)
+
+
+_CONTEXT_LENGTH_BY_HOST: Final = MappingProxyType({"own.test": 32768, "default.test": 2048, "huggingface.co": 4096})
+
+
+@pytest.fixture
+def provider_lookups(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[httpx.Request]]:
+    received: Final[list[httpx.Request]] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        received.append(request)
+        limit: Final = _CONTEXT_LENGTH_BY_HOST[request.url.host]
+        return httpx.Response(200, json={"max_input_tokens": limit, "max_position_embeddings": limit, "model_info": {}})
+
+    monkeypatch.setenv("OLLAMA_API_BASE", "http://default.test")
+    monkeypatch.setenv("LEMONADE_API_BASE", "http://default.test")
+    with httpx.Client(transport=httpx.MockTransport(answer)) as client:
+        monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=client))
+        yield received
+
+
+@pytest.mark.parametrize(
+    "catalog_row", [None, {"max_input_tokens": 128000}], ids=["unlisted", "listed-with-only-an-input-window"]
+)
+def test_saving_the_model_info_page_never_stores_the_max_tokens_it_derived_from_the_deployments_own_limits(
+    monkeypatch: pytest.MonkeyPatch, catalog_row: Mapping[str, object] | None
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    model: Final = f"hosted_vllm/unlisted-{uuid.uuid4().hex}"
+    if catalog_row is not None:
+        litellm.register_model({model: {**catalog_row, "litellm_provider": "hosted_vllm", "mode": "chat"}})
+
+    def deployment(model_info: Mapping[str, object]) -> Deployment:
+        return Deployment(
+            model_name="own-limits",
+            litellm_params=LiteLLM_Params(model=model, api_base="http://own.test/v1"),
+            model_info=ModelInfo.model_validate({**model_info, "id": "own-limits-id"}),
+        )
+
+    def shown(db_model: Deployment) -> tuple[Router, Mapping[str, object]]:
+        router: Final = Router(model_list=[db_model.to_json()])
+        monkeypatch.setattr(proxy_server, "llm_router", router)
+        return router, proxy_server._get_proxy_model_info(model=router.get_model_list()[0])["model_info"]
+
+    first: Final = deployment({"max_input_tokens": 60, "max_output_tokens": 30})
+    router, displayed = shown(first)
+    assert displayed["max_tokens"] == 30
+    echoed: Final = {name: value for name, value in displayed.items() if value is not None}
+
+    stored: Final = json.loads(
+        update_db_model(
+            db_model=first,
+            updated_patch=updateDeployment(model_info={**echoed, "max_output_tokens": 100}),
+            llm_router=router,
+        )["model_info"]
+    )
+
+    assert (stored.get("max_tokens"), stored["max_output_tokens"]) == (None, 100)
+    assert shown(deployment(stored))[1]["max_tokens"] == 100
+
+
+def test_saving_the_model_info_page_keeps_a_typed_max_tokens_equal_to_the_deployments_own_input_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    model: Final = f"hosted_vllm/output-limit-only-{uuid.uuid4().hex}"
+    litellm.register_model({model: {"litellm_provider": "hosted_vllm", "max_output_tokens": 4096, "mode": "chat"}})
+    db_model: Final = Deployment(
+        model_name="own-input-limit",
+        litellm_params=LiteLLM_Params(model=model, api_base="http://own.test/v1"),
+        model_info=ModelInfo.model_validate({"id": "own-input-limit-id", "max_input_tokens": 50}),
+    )
+    router: Final = Router(model_list=[db_model.to_json()])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    displayed: Final = proxy_server._get_proxy_model_info(model=router.get_model_list()[0])["model_info"]
+
+    stored: Final = json.loads(
+        update_db_model(
+            db_model=db_model, updated_patch=updateDeployment(model_info={"max_tokens": 50}), llm_router=router
+        )["model_info"]
+    )
+
+    assert (displayed["max_tokens"], stored.get("max_tokens")) == (4096, 50)
+
+
+@pytest.mark.parametrize(
+    "litellm_params",
+    [
+        {"custom_llm_provider": "groq", "api_key": "fake-key"},
+        {"api_base": "http://own.test/v1"},
+    ],
+    ids=["provider-set-apart", "prefixed-unlisted"],
+)
+def test_model_info_and_an_untouched_save_leave_max_tokens_unset_for_a_deployment_with_only_an_input_limit(
+    monkeypatch: pytest.MonkeyPatch, litellm_params: dict[str, str]
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    db_model: Final = Deployment(
+        model_name="provider-set-input-limit",
+        litellm_params=LiteLLM_Params(
+            model=f"acme-unlisted-{uuid.uuid4().hex}"
+            if "custom_llm_provider" in litellm_params
+            else f"hosted_vllm/acme-unlisted-{uuid.uuid4().hex}",
+            **litellm_params,
+        ),
+        model_info=ModelInfo.model_validate({"id": "provider-set-input-limit-id", "max_input_tokens": 50}),
+    )
+    router: Final = Router(model_list=[db_model.to_json()])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    displayed: Final = proxy_server._get_proxy_model_info(model=router.get_model_list()[0])["model_info"]
+    echoed: Final = {name: value for name, value in displayed.items() if value is not None and name != "key"}
+
+    stored: Final = json.loads(
+        update_db_model(db_model=db_model, updated_patch=updateDeployment(model_info=echoed), llm_router=router)[
+            "model_info"
+        ]
+    )
+
+    assert (displayed.get("max_tokens"), stored.get("max_tokens")) == (None, None)
+
+
+def test_saving_an_untouched_model_info_page_never_stores_the_max_tokens_shown_for_a_provider_set_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    db_model: Final = Deployment(
+        model_name="provider-set-own-limit",
+        litellm_params=LiteLLM_Params(
+            model=f"acme-unlisted-{uuid.uuid4().hex}", custom_llm_provider="groq", api_key="fake-key"
+        ),
+        model_info=ModelInfo.model_validate({"id": "provider-set-own-limit-id", "max_output_tokens": 30}),
+    )
+    router: Final = Router(model_list=[db_model.to_json()])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    displayed: Final = proxy_server._get_proxy_model_info(model=router.get_model_list()[0])["model_info"]
+    echoed: Final = {name: value for name, value in displayed.items() if value is not None and name != "key"}
+
+    stored: Final = json.loads(
+        update_db_model(db_model=db_model, updated_patch=updateDeployment(model_info=echoed), llm_router=router)[
+            "model_info"
+        ]
+    )
+
+    assert (displayed["max_tokens"], stored.get("max_tokens")) == (30, None)
+
+
+@pytest.mark.parametrize("sent_alone", [False, True], ids=["with-the-shown-model-info", "alone-without-key"])
+@pytest.mark.parametrize("stored_encrypted", [False, True], ids=["stored-plain", "stored-encrypted"])
+def test_saving_the_model_info_page_keeps_a_max_tokens_the_admin_typed_on_a_catalog_model(
+    monkeypatch: pytest.MonkeyPatch, stored_encrypted: bool, sent_alone: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    monkeypatch.setenv("LITELLM_SALT_KEY", "synthetic-max-tokens-salt")
+    served: Final = Deployment(
+        model_name="catalog-own-limit",
+        litellm_params=LiteLLM_Params(model="openai/gpt-4.1-mini", api_key="fake-key"),
+        model_info=ModelInfo.model_validate({"id": "catalog-own-limit-id", "max_output_tokens": 50}),
+    )
+    db_model: Final = (
+        served.model_copy(
+            update={
+                "litellm_params": LiteLLM_Params(
+                    model=encrypt_value_helper(value="openai/gpt-4.1-mini"), api_key="fake-key"
+                )
+            }
+        )
+        if stored_encrypted
+        else served
+    )
+    router: Final = Router(model_list=[served.to_json()])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    displayed: Final = proxy_server._get_proxy_model_info(model=router.get_model_list()[0])["model_info"]
+    echoed: Final = {name: value for name, value in displayed.items() if value is not None}
+
+    stored: Final = json.loads(
+        update_db_model(
+            db_model=db_model,
+            updated_patch=updateDeployment(
+                model_info={"max_tokens": 50} if sent_alone else {**echoed, "max_tokens": 50}
+            ),
+            llm_router=router,
+        )["model_info"]
+    )
+
+    assert (stored.get("max_tokens"), stored["max_output_tokens"]) == (50, 50)
+
+
+@pytest.mark.parametrize("provider", ["ollama", "ollama_chat", "lemonade", "huggingface"])
+def test_storing_a_model_info_price_never_asks_a_provider_server_about_the_model(
+    provider: str, provider_lookups: list[httpx.Request]
+):
+    model: Final = f"{provider}/unlisted-{uuid.uuid4().hex}"
+    db_model: Final = Deployment(
+        model_name="mine",
+        litellm_params=LiteLLM_Params(model=model, api_base="http://own.test"),
+        model_info=ModelInfo(id="m1"),
+    )
+
+    result: Final = update_db_model(
+        db_model=db_model,
+        updated_patch=updateDeployment(
+            model_info=ModelInfo.model_validate({"id": "m1", "input_cost_per_token": 0.0, "output_cost_per_token": 0.5})
+        ),
+    )
+
+    assert [str(request.url) for request in provider_lookups] == []
+    stored: Final = json.loads(result["model_info"])
+    assert (stored.get("input_cost_per_token"), stored.get("output_cost_per_token")) == (0.0, 0.5)
+    litellm.get_model_info(model)
+    assert provider_lookups, "the recorder must see a lookup that does reach the provider"
+
+
+@pytest.mark.parametrize("routed", [True, False], ids=["live-router", "stored-row"])
+@pytest.mark.parametrize(
+    ("provider", "limit", "host", "authorization"),
+    [
+        ("lemonade", "max_input_tokens", "own.test", "Bearer own-server-key"),
+        ("huggingface", "max_tokens", "huggingface.co", None),
+    ],
+)
+def test_model_info_page_shows_and_does_not_pin_limits_read_from_the_provider(
+    provider: str,
+    limit: str,
+    host: str,
+    authorization: str | None,
+    routed: bool,
+    provider_lookups: list[httpx.Request],
+):
+    from litellm.proxy.proxy_server import _enrich_model_info_with_litellm_data
+
+    deployment: Final = MappingProxyType(
+        {
+            "model_name": "local",
+            "litellm_params": {
+                "model": f"{provider}/unlisted-{uuid.uuid4().hex}",
+                "api_base": "http://own.test",
+                "api_key": "own-server-key",
+            },
+            "model_info": {"id": "m1"},
+        }
+    )
+    router: Final = Router(model_list=[json.loads(json.dumps(dict(deployment)))])
+    shown: Final = _enrich_model_info_with_litellm_data(json.loads(json.dumps(dict(deployment))), llm_router=router)[
+        "model_info"
+    ]
+    assert isinstance(shown, dict) and shown[limit] == _CONTEXT_LENGTH_BY_HOST[host], shown
+
+    result: Final = update_db_model(
+        db_model=Deployment.model_validate(dict(deployment)),
+        updated_patch=updateDeployment(model_info=ModelInfo.model_validate({**shown, "tpm": 5})),
+        llm_router=router if routed else None,
+    )
+
+    stored: Final = json.loads(result["model_info"])
+    assert (stored.get("tpm"), stored.get(limit)) == (5, None)
+    assert {(request.url.host, request.headers.get("authorization")) for request in provider_lookups} == {
+        (host, authorization)
+    }
+
+
+@pytest.mark.parametrize("sibling_model_info", [None, {"tpm": 7}], ids=["alone", "beside-an-edited-sibling"])
+@pytest.mark.parametrize("provider", ["ollama", "ollama_chat"])
+def test_saving_the_model_info_page_does_not_pin_what_the_ollama_server_reported_for_a_dashboard_model(
+    provider: str, sibling_model_info: Mapping[str, object] | None, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy.proxy_server import _enrich_model_info_with_litellm_data
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json={"capabilities": ["completion", "tools"], "model_info": {"llama.context_length": 8192}}
+        )
+
+    deployment: Final = MappingProxyType(
+        {
+            "model_name": "local",
+            "litellm_params": {
+                "model": f"unlisted-{uuid.uuid4().hex}",
+                "custom_llm_provider": provider,
+                "api_base": "http://own.test",
+            },
+            "model_info": {"id": "m1"},
+        }
+    )
+    siblings: Final = (
+        ()
+        if sibling_model_info is None
+        else (
+            {
+                "model_name": "edited",
+                "litellm_params": dict(deployment["litellm_params"]),
+                "model_info": {"id": "m0", **sibling_model_info},
+            },
+        )
+    )
+    with httpx.Client(transport=httpx.MockTransport(answer)) as client:
+        monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=client))
+        router: Final = Router(model_list=[*siblings, json.loads(json.dumps(dict(deployment)))])
+        shown: Final = _enrich_model_info_with_litellm_data(
+            json.loads(json.dumps(dict(deployment))), llm_router=router
+        )["model_info"]
+        assert isinstance(shown, dict)
+        assert (shown["max_input_tokens"], shown["supports_function_calling"]) == (8192, True), shown
+        result: Final = update_db_model(
+            db_model=Deployment.model_validate(dict(deployment)),
+            updated_patch=updateDeployment(model_info=ModelInfo.model_validate({**shown, "tpm": 5})),
+            llm_router=router,
+        )
+
+    stored: Final = json.loads(result["model_info"])
+    assert {field: stored.get(field) for field in ("tpm", "max_input_tokens", "supports_function_calling")} == {
+        "tpm": 5,
+        "max_input_tokens": None,
+        "supports_function_calling": None,
+    }
+
+
+@pytest.mark.parametrize("team_id", [None, "team-1"])
+async def test_saving_the_model_info_page_leaves_the_event_loop_free_while_the_model_server_answers(
+    team_id: str | None, monkeypatch: pytest.MonkeyPatch
+):
+    """The server only answers once the event loop has run something else."""
+    asked_while_loop_ran: Final = threading.Barrier(2)
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        asked_while_loop_ran.wait(timeout=5)
+        return httpx.Response(200, json={"max_input_tokens": 32768})
+
+    async def write_row(row: Mapping[str, object]) -> _ModelRowChangedBeforeLock:
+        written.append(row)
+        return _ModelRowChangedBeforeLock()
+
+    written: Final[list[Mapping[str, object]]] = []
+    with httpx.Client(transport=httpx.MockTransport(answer)) as client:
+        monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=client))
+        await asyncio.gather(
+            _update_team_model_in_db(
+                db_model=Deployment(
+                    model_name="local",
+                    litellm_params=LiteLLM_Params(
+                        model=f"lemonade/unlisted-{uuid.uuid4().hex}", api_base="http://own.test"
+                    ),
+                    model_info=ModelInfo(id="m1", team_id=team_id),
+                ),
+                patch_data=updateDeployment(
+                    model_info=ModelInfo.model_validate(
+                        {"id": "m1", "team_id": team_id, "key": "shown", "max_input_tokens": 32768, "tpm": 5}
+                    )
+                ),
+                user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+                prisma_client=MagicMock(),
+                write_row=write_row,
+                authorized_destination=LiteLLM_TeamTable(team_id=team_id) if team_id is not None else None,
+            ),
+            asyncio.to_thread(asked_while_loop_ran.wait, timeout=5),
+        )
+
+    (row,) = written
+    stored: Final = json.loads(row["model_info"])
+    assert (stored.get("tpm"), stored.get("max_input_tokens")) == (5, None)
+
+
+def test_model_info_page_reads_lemonade_limits_from_the_server_a_named_credential_holds(
+    provider_lookups: list[httpx.Request], monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy.proxy_server import _enrich_model_info_with_litellm_data
+    from litellm.types.utils import CredentialItem
+
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="own-server",
+                credential_values={"api_base": "http://own.test", "api_key": "own-server-key"},
+                credential_info={},
+            )
+        ],
+    )
+    deployment: Final = {
+        "model_name": "local",
+        "litellm_params": {"model": f"lemonade/unlisted-{uuid.uuid4().hex}", "litellm_credential_name": "own-server"},
+        "model_info": {"id": "m1"},
+    }
+
+    shown: Final = _enrich_model_info_with_litellm_data(deployment)["model_info"]
+
+    assert isinstance(shown, dict) and shown["max_input_tokens"] == _CONTEXT_LENGTH_BY_HOST["own.test"], shown
+    assert {(request.url.host, request.headers.get("authorization")) for request in provider_lookups} == {
+        ("own.test", "Bearer own-server-key")
     }
 
 
@@ -5018,9 +5750,10 @@ class TestModelInfoServerDerivedPricingFilter:
         assert json.loads(result["litellm_params"])["input_cost_per_token"] == 3e-06
         assert json.loads(result["model_info"])["access_groups"] == ["prod"]
 
-    def test_tiered_above_threshold_pricing_is_dropped(self):
+    def test_typed_tiered_above_threshold_pricing_is_kept_on_model_info(self):
         """Tiered rates ride `get_model_info` on a pattern match and are declared on no
         model, so a filter built only from the declared pricing fields would miss them."""
+        typed: Final = 0.123
         from litellm.proxy.management_endpoints.model_management_endpoints import (
             update_db_model,
         )
@@ -5037,18 +5770,19 @@ class TestModelInfoServerDerivedPricingFilter:
             updated_patch=updateDeployment(
                 model_info=ModelInfo(
                     id="dep-tiered-0",
-                    input_cost_per_token_above_200k_tokens=0.000006,
-                    cache_creation_input_token_cost_above_1hr_above_200k_tokens=0.000012,
+                    input_cost_per_token_above_200k_tokens=typed,
+                    cache_creation_input_token_cost_above_1hr_above_200k_tokens=typed,
                 )
             ),
         )
 
         info = json.loads(result["model_info"])
-        assert "input_cost_per_token_above_200k_tokens" not in info
-        assert "cache_creation_input_token_cost_above_1hr_above_200k_tokens" not in info
+        assert info["input_cost_per_token_above_200k_tokens"] == typed
+        assert info["cache_creation_input_token_cost_above_1hr_above_200k_tokens"] == typed
+        assert "input_cost_per_token_above_200k_tokens" not in json.loads(result["litellm_params"])
 
     @pytest.mark.parametrize("field", ["input_cost_per_token", "input_cost_per_token_above_200k_tokens"])
-    def test_patch_stores_a_price_sent_only_in_model_info_on_litellm_params(self, field: str):
+    def test_patch_keeps_a_price_sent_in_model_info_on_model_info(self, field: str):
         from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
 
         db_model = Deployment(
@@ -5065,11 +5799,13 @@ class TestModelInfoServerDerivedPricingFilter:
         )
 
         params = json.loads(result["litellm_params"])
-        assert params[field] == 0.5
+        stored_info = json.loads(result["model_info"])
+        assert field not in params
+        assert stored_info[field] == 0.5
         assert params["output_cost_per_token"] == 2e-06
-        assert json.loads(result["model_info"])["access_groups"] == ["prod"]
+        assert stored_info["access_groups"] == ["prod"]
 
-    def test_patch_prefers_the_litellm_params_price_over_the_model_info_price(self):
+    def test_patch_stores_each_price_where_it_was_sent_and_litellm_params_wins_a_shared_field(self):
         from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
 
         db_model = Deployment(
@@ -5089,8 +5825,90 @@ class TestModelInfoServerDerivedPricingFilter:
         )
 
         params = json.loads(result["litellm_params"])
+        stored_info = json.loads(result["model_info"])
         assert params["input_cost_per_token"] == 0.25
-        assert not params.get("output_cost_per_token")
+        assert "output_cost_per_token" not in params
+        assert stored_info["output_cost_per_token"] == 0.75
+        assert stored_info.get("input_cost_per_token") != 0.5
+
+    def test_patch_edits_a_price_already_stored_on_litellm_params_when_the_new_value_is_sent_in_model_info(self):
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        db_model: Final = Deployment(
+            model_name="my-model",
+            litellm_params=LiteLLM_Params(model="test-provider/test-model", output_cost_per_token=2e-06),
+            model_info=ModelInfo(id="dep-typed-2"),
+        )
+
+        result: Final = update_db_model(
+            db_model=db_model,
+            updated_patch=updateDeployment(
+                model_info=ModelInfo.model_validate(
+                    {"id": "dep-typed-2", "input_cost_per_token": 0.5, "output_cost_per_token": 0.75}
+                )
+            ),
+        )
+
+        params: Final = json.loads(result["litellm_params"])
+        stored_info: Final = json.loads(result["model_info"])
+        assert params["output_cost_per_token"] == 0.75, "the stored litellm_params price still wins over the edit"
+        assert "input_cost_per_token" not in params
+        assert stored_info["input_cost_per_token"] == 0.5
+
+    @pytest.mark.parametrize("field", ["input_cost_per_token_above_200k_tokens", "input_cost_per_second"])
+    def test_patch_clears_a_stored_model_info_price_sent_as_null(self, field: str):
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        db_model: Final = Deployment(
+            model_name="my-model",
+            litellm_params=LiteLLM_Params(model="test-provider/test-model"),
+            model_info=ModelInfo.model_validate({"id": "dep-typed-3", "access_groups": ["prod"], field: 0.5}),
+        )
+
+        result: Final = update_db_model(
+            db_model=db_model,
+            updated_patch=updateDeployment(model_info=ModelInfo.model_validate({"id": "dep-typed-3", field: None})),
+        )
+
+        stored_info: Final = json.loads(result["model_info"])
+        assert field not in stored_info, "the price sent as null is still stored"
+        assert stored_info["access_groups"] == ["prod"]
+
+    def test_a_model_info_price_survives_a_model_info_response_sent_back_and_the_save_after_it(self):
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        def saved(stored: dict[str, object], sent: dict[str, object]) -> dict[str, object]:
+            result = update_db_model(
+                db_model=Deployment(
+                    model_name="my-model",
+                    litellm_params=LiteLLM_Params(model="test-provider/test-model"),
+                    model_info=ModelInfo.model_validate({"id": "dep-keep-0", **stored}),
+                ),
+                updated_patch=updateDeployment(model_info=ModelInfo.model_validate({"id": "dep-keep-0", **sent})),
+            )
+            return json.loads(result["model_info"])
+
+        typed: Final = saved({}, {"output_cost_per_token": 0.75})
+        echoed: Final = saved(typed, {"key": "test-provider/test-model", "output_cost_per_token": 0.75, "mode": "chat"})
+        saved_again: Final = saved(echoed, {"access_groups": ["prod"]})
+
+        assert (typed["output_cost_per_token"], echoed["output_cost_per_token"]) == (0.75, 0.75)
+        assert saved_again["output_cost_per_token"] == 0.75
+
+    @pytest.mark.parametrize("field", ["input_cost_per_token", "cache_read_input_token_cost"])
+    def test_patch_keeps_an_explicit_zero_price_sent_in_model_info(self, field: str):
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+
+        result = update_db_model(
+            db_model=Deployment(
+                model_name="my-model",
+                litellm_params=LiteLLM_Params(model="test-provider/test-model"),
+                model_info=ModelInfo(id="dep-zero-0"),
+            ),
+            updated_patch=updateDeployment(model_info=ModelInfo.model_validate({"id": "dep-zero-0", field: 0})),
+        )
+
+        assert json.loads(result["model_info"])[field] == 0
 
     @pytest.mark.parametrize("marker", [{"key": "gpt-5.6"}, {"pricing_overrides": []}])
     def test_patch_does_not_store_a_price_from_a_model_info_response_sent_back(self, marker: dict[str, object]):
@@ -5130,7 +5948,7 @@ class TestModelInfoServerDerivedPricingFilter:
                     model_info=ModelInfo.model_validate({"id": "dep-echo-price-base", "input_cost_per_token": price})
                 ),
             )
-            return json.loads(result["litellm_params"])
+            return json.loads(result["model_info"])
 
         assert "input_cost_per_token" not in patched(shown)
         assert patched(shown * 3)["input_cost_per_token"] == shown * 3
@@ -5192,9 +6010,9 @@ class TestModelInfoServerDerivedPricingFilter:
 
         patched: Final = update_db_model(db_model=db_model, updated_patch=updateDeployment(model_info=echoed))
 
-        assert "input_cost_per_token" not in json.loads(patched["litellm_params"])
+        assert "input_cost_per_token" not in json.loads(patched["model_info"])
         retyped: Final = update_db_model(db_model=db_model, updated_patch=updateDeployment(model_info=typed))
-        assert json.loads(retyped["litellm_params"])["input_cost_per_token"] == shown * 3.7
+        assert json.loads(retyped["model_info"])["input_cost_per_token"] == shown * 3.7
 
     def test_output_vector_size_and_client_owned_fields_survive(self):
         """`output_vector_size` sits on the pricing model but is an embedding dimension,
@@ -5263,8 +6081,8 @@ class TestModelInfoServerDerivedPricingFilter:
         assert params["input_cost_per_token"] == 0.00000123
 
     @pytest.mark.asyncio
-    async def test_add_new_model_stores_a_model_info_price_on_litellm_params_and_keeps_identity(self):
-        """A price typed on `model_info` is stored where the deployment bills from, and rebuilding
+    async def test_add_new_model_keeps_a_model_info_price_on_model_info_and_keeps_identity(self):
+        """A price typed on `model_info` stays there for the runtime hierarchy, and rebuilding
         the blob must not mint a fresh id or flip `db_model`, which would detach the row from its
         router deployment."""
         from litellm.proxy.management_endpoints.model_management_endpoints import (
@@ -5318,8 +6136,9 @@ class TestModelInfoServerDerivedPricingFilter:
             )
 
         created: Final = mock_prisma.db.litellm_proxymodeltable.create.call_args.kwargs["data"]
-        assert json.loads(created["litellm_params"])["input_cost_per_token"] == 0.0000008
+        assert "input_cost_per_token" not in json.loads(created["litellm_params"])
         written = json.loads(created["model_info"])
+        assert written["input_cost_per_token"] == 0.0000008
         assert written["id"] == model_id, "filtering must not mint a fresh deployment id"
         assert written["access_groups"] == ["prod"]
 
@@ -5501,6 +6320,13 @@ class TestModelInfoCostMapEchoFilter:
             ("azure_ai/grok-4-1-fast-reasoning", "token_count_tool_framing", 0),
             ("azure_ai/grok-4-1-fast-reasoning", "token_count_responses_framing", 0),
             ("azure_ai/grok-4-1-fast-reasoning", "token_count_responses_tool_framing", 0),
+            ("azure_ai/grok-4-1-fast-non-reasoning", "token_count_user_turn_framing", 0),
+            ("azure_ai/grok-4-1-fast-non-reasoning", "token_count_tool_call_framing", 0),
+            ("baseten/deepseek-ai/DeepSeek-V4.1-Flash", "token_count_thinking_framing", 0),
+            ("refuseless/deepseek-v4.1-flash-abliterated", "token_count_non_thinking_framing", 0),
+            ("baseten/deepseek-ai/DeepSeek-V4.1-Flash", "token_count_thinking_on_by_default", False),
+            ("deepinfra/deepseek-ai/DeepSeek-V4.1-Flash", "token_count_thinking_switches", ["reasoning_effort"]),
+            ("empiriolabs/deepseek-v4-1-flash-1017", "token_count_responses_thinking_switches", ["reasoning.effort"]),
         ],
     )
     def test_token_count_setting_is_stored_only_when_the_operator_changed_it(
@@ -5719,6 +6545,39 @@ class TestModelInfoCostMapEchoFilter:
         info = json.loads(result["model_info"])
         assert not frozenset(info).intersection(frozenset(entry) - frozenset(("mode",)))
         assert info["base_model"] == "azure/gpt-5.6"
+
+    @pytest.mark.parametrize(
+        "litellm_params",
+        [
+            pytest.param({"model": "github_copilot/claude-opus-5"}, id="provider in the model prefix"),
+            pytest.param(
+                {"model": "claude-opus-5", "custom_llm_provider": "github_copilot"},
+                id="provider in custom_llm_provider",
+            ),
+        ],
+    )
+    def test_patch_does_not_store_the_provider_row_model_info_shows_for_an_unprefixed_base_model(
+        self, litellm_params: dict[str, str]
+    ):
+        from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
+        from litellm.proxy.proxy_server import get_litellm_model_info
+        from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
+
+        db_model: Final = Deployment(
+            model_name="copilot-opus",
+            litellm_params=LiteLLM_Params(**litellm_params),
+            model_info=ModelInfo(id="dep-echo-copilot", base_model="claude-opus-5"),
+        )
+        shown: Final = get_litellm_model_info(
+            {"litellm_params": litellm_params, "model_info": {"id": "dep-echo-copilot", "base_model": "claude-opus-5"}}
+        )
+        assert shown["key"] == "github_copilot/claude-opus-5"
+        echo: Final = {**shown, "id": "dep-echo-copilot", "base_model": "claude-opus-5", "db_model": True}
+
+        result: Final = update_db_model(db_model=db_model, updated_patch=updateDeployment(model_info=ModelInfo(**echo)))
+
+        info: Final = json.loads(result["model_info"])
+        assert not frozenset(info).intersection(frozenset(shown) - frozenset(("mode",))), info
 
     def test_encrypted_stored_model_is_decrypted_for_the_lookup(self, monkeypatch):
         import litellm
@@ -10175,6 +11034,72 @@ class TestTeamMemberAutoRouterWrites:
         database.db.litellm_proxymodeltable.create.assert_not_awaited()
         database.db.litellm_proxymodeltable.update.assert_not_awaited()
 
+    @staticmethod
+    def _sap_key_naming_server_files() -> str:
+        return json.dumps(
+            {
+                "clientid": "team-client",
+                "url": "https://team.example/auth",
+                "serviceurls": {"AI_API_URL": "https://team.example/api"},
+                "cert_file_path": "/etc/litellm/cert.pem",
+                "key_file_path": "/etc/litellm/key.pem",
+            }
+        )
+
+    def _model_write(
+        self, endpoint: str, written: Mapping[str, object], row: LiteLLM_ProxyModelTable, actor: UserAPIKeyAuth
+    ) -> Awaitable[object]:
+        from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+
+        if endpoint == "create":
+            return add_new_model(
+                Deployment(
+                    model_name="team-model",
+                    litellm_params=LiteLLM_Params(**written),
+                    model_info=ModelInfo(id=row.model_id, team_id="member-team"),
+                ),
+                actor,
+            )
+        request: Final = updateDeployment(
+            litellm_params=updateLiteLLMParams.model_validate(written),
+            model_info=ModelInfo(id=row.model_id, team_id="member-team"),
+        )
+        return patch_model(row.model_id, request, actor) if endpoint == "patch" else update_model(request, actor)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("endpoint", ["create", "patch", "legacy"])
+    async def test_team_admin_model_writes_reject_a_service_key_naming_server_files(self, endpoint: str) -> None:
+        row: Final = self._plain_row({"api_key": "stored-key"})
+        database, actor = self._team_admin_setup(row)
+        written: Final = {"model": "sap/gpt-5", "api_key": self._sap_key_naming_server_files()}
+
+        with self._environment(database, row), pytest.raises(ProxyException) as denied:
+            await self._model_write(endpoint, written, row, actor)
+
+        assert (denied.value.code, denied.value.param) == ("403", "api_key")
+        database.db.litellm_proxymodeltable.create.assert_not_awaited()
+        database.db.litellm_proxymodeltable.update.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_proxy_admin_model_writes_keep_a_service_key_naming_server_files(self) -> None:
+        from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
+
+        row: Final = self._plain_row({"api_key": "stored-key"})
+        database: Final = self._database(self._team(), row)
+        actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        service_key: Final = self._sap_key_naming_server_files()
+        with (
+            self._environment(database, row),
+            patch("litellm.proxy.proxy_server.proxy_config.add_deployment", new=AsyncMock(return_value=ReconcileOutcome(  # test-quality-ok: [TQ008] model reload I/O boundary
+                still_desired=frozenset((row.model_id,)), live_after=frozenset((row.model_id,))
+            ))),
+            patch("litellm.proxy.management_endpoints.model_management_endpoints.append_team_models", new=AsyncMock()),  # test-quality-ok: [TQ008] team allowlist persistence boundary
+        ):
+            await self._model_write("create", {"model": "sap/gpt-5", "api_key": service_key}, row, actor)
+
+        saved: Final = json.loads(database.db.litellm_proxymodeltable.create.await_args.kwargs["data"]["litellm_params"])
+        assert decrypt_value_helper(value=saved["api_key"], key="api_key") == service_key
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("endpoint", ["patch", "legacy"])
     async def test_team_admin_edits_resend_a_stored_environment_reference(self, endpoint: str) -> None:
@@ -11380,6 +12305,31 @@ class TestModelManagementActorEdges:
         assert response.status_code == 403
         assert "permission" in response.text.lower()
         prisma.db.litellm_proxymodeltable.create.assert_not_called()
+
+    @pytest.mark.parametrize("metric", ["weight", "rpm", "tpm"])
+    def test_post_model_new_answers_400_for_a_negative_routing_metric_and_stores_nothing(self, metric: str):
+        actor: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        prisma: Final = MagicMock()
+        prisma.db.litellm_proxymodeltable.create = AsyncMock()
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", prisma),  # test-quality-ok: [TQ008] route reads proxy-server state through its only test seam
+            patch("litellm.proxy.proxy_server.store_model_in_db", True),  # test-quality-ok: [TQ008] route reads proxy-server state through its only test seam
+            patch("litellm.proxy.proxy_server.premium_user", True),  # test-quality-ok: [TQ008] route reads proxy-server state through its only test seam
+            patch("litellm.proxy.proxy_server.general_settings", {}),  # test-quality-ok: [TQ008] route reads proxy-server state through its only test seam
+            self._client_for(actor) as client,
+        ):
+            response: Final = client.post(
+                "/model/new",
+                json={
+                    "model_name": "negative-metric-model",
+                    "litellm_params": {"model": "openai/test-model", metric: -1},
+                    "model_info": {"id": "negative-metric-model-id"},
+                },
+            )
+
+        assert response.status_code == 400, response.text
+        assert f"litellm_params.{metric} is -1" in response.text
+        prisma.db.litellm_proxymodeltable.create.assert_not_awaited()
 
     def test_post_legacy_model_update_binds_to_persistence(self):
         model_id: Final = "legacy-route-model-id"

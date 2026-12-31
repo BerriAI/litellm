@@ -1,3 +1,5 @@
+import { shellSingleQuote } from "@/utils/curlUtils";
+
 export interface CurlCommandInput {
   baseUrl: string;
   endpoint: "/v1/decisions" | "/v1/systemone";
@@ -6,8 +8,6 @@ export interface CurlCommandInput {
 }
 
 export const CURL_KEY_PLACEHOLDER = "$LITELLM_API_KEY";
-
-const shellSingleQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 
 const shellDoubleQuoteLiteral = (value: string): string => value.replace(/["\\$`]/g, (char) => `\\${char}`);
 

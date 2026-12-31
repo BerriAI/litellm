@@ -9,6 +9,8 @@ import { TRANSPORT, TRANSPORT_ITEMS } from "@/components/mcp_tools/types";
 import { $api } from "@/lib/http/api";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import en from "@/i18n/locales/en.json";
+import { useCanEdit } from "./LockableSection";
+import { PROXY_ADMIN_TRANSPORTS } from "./mcpAccess";
 
 export const STDIO_DISABLED_MESSAGE_KEY: ParseKeys = "mcpServers.stdioAvailability.disabledMessage";
 
@@ -22,14 +24,16 @@ export const useMcpStdioEnabled = (): boolean => {
 
 export const TransportSelectItems: FC<{ stdioEnabled: boolean }> = ({ stdioEnabled }) => {
   const { t } = useTranslation();
+  const managesGateway = useCanEdit("proxy_admin");
   return (
     <>
       {TRANSPORT_ITEMS.map((item) => {
-        const disabled = item.value === TRANSPORT.STDIO && !stdioEnabled;
+        const stdioOff = item.value === TRANSPORT.STDIO && !stdioEnabled;
+        const disabled = stdioOff || (!managesGateway && PROXY_ADMIN_TRANSPORTS.has(item.value));
         return (
           <SelectItem key={item.value} value={item.value} disabled={disabled}>
             {t(item.label)}
-            {disabled && <SimpleTooltip content={t(STDIO_DISABLED_MESSAGE_KEY)} className="pointer-events-auto" />}
+            {stdioOff && <SimpleTooltip content={t(STDIO_DISABLED_MESSAGE_KEY)} className="pointer-events-auto" />}
           </SelectItem>
         );
       })}

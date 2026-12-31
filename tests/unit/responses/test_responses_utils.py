@@ -169,6 +169,27 @@ class TestResponsesAPIRequestUtils:
             "background_options": {"completion_window": "2h", "continuation_id": "cont_123"},
         }
 
+    def test_storage_routing_reaches_the_openai_responses_request(self):
+        """`storage_routing.routing_key` routes a response to customer-hosted storage
+        (https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_create_params.py,
+        fetched 2026-12-19)."""
+        sent: Final[dict[str, object]] = {
+            "prompt_cache_retention": "24h",
+            "storage_routing": {"routing_key": "tenant-a"},
+            "invalid_param": "value",
+        }
+
+        result: Final[dict[str, object]] = ResponsesAPIRequestUtils.get_optional_params_responses_api(
+            model="gpt-5",
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            response_api_optional_params=ResponsesAPIRequestUtils.get_requested_response_api_optional_param(dict(sent)),
+        )
+
+        assert result == {
+            "prompt_cache_retention": "24h",
+            "storage_routing": {"routing_key": "tenant-a"},
+        }
+
     def test_get_requested_response_api_optional_param_drops_nested_path(self):
         """Nested additional_drop_params paths like reasoning.summary must be honored"""
         params = {

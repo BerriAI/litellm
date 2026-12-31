@@ -1,9 +1,12 @@
 import asyncio
+import contextlib
 import queue
+import socket
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
 from typing import Final
 
 import httpcore
@@ -26,11 +29,14 @@ from litellm.llms.custom_httpx.http2_graceful_goaway import (
 )
 
 URL: Final = "https://search.example/v1/search"
+PLAINTEXT_URL: Final = "http://search.example/v1/search"
 ANSWER: Final = b'{"results": [{"id": "answered"}]}'
 LAST_POSSIBLE_STREAM_ID: Final = 2**31 - 1
 TIME_FOR_THE_OTHER_SEARCH_TO_WAIT_ON_THE_READ: Final = 0.1
 TIME_FOR_THE_OTHER_SEARCHES_TO_WAIT_FOR_A_STREAM: Final = 0.1
 SEARCHES_FINISH_WITHIN: Final = 2.0
+SEARCHES_AT_ONCE: Final = 16
+LARGE_ANSWER_SIZE: Final = 256 * 1024
 UPLOAD_WINDOW: Final = H2Connection().remote_settings.initial_window_size
 REQUEST_HEADERS: Final = (
     (":method", "POST"),
@@ -461,12 +467,35 @@ class _DrainsItsFirstConnectionSyncBackend(httpcore.MockBackend):
         return _OneStreamAtATimeSyncStream(answer)
 
 
-def _search_on_a_daemon_thread(pool: httpcore.ConnectionPool) -> Future[bytes]:
+class _AnswersEverySearchSyncStream(httpcore.MockStream):
+    def __init__(self) -> None:
+        super().__init__([], http2=True)
+        self._server: Final = H2Connection(config=H2Configuration(client_side=False))
+        self._server.initiate_connection()
+        self._arrived: Final = queue.Queue[int]()
+
+    @override
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        for event in self._server.receive_data(buffer):
+            if isinstance(event, StreamEnded):
+                self._arrived.put_nowait(event.stream_id)
+
+    @override
+    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        pending: Final = self._server.data_to_send()
+        if pending:
+            return pending
+        return _answer(self._server, self._arrived.get())
+
+
+def _search_on_a_daemon_thread(
+    pool: httpcore.ConnectionPool, trace: Callable[[str, Mapping[str, object]], None] | None = None
+) -> Future[bytes]:
     content: Final[Future[bytes]] = Future()
 
     def search() -> None:
         try:
-            content.set_result(pool.request("POST", URL, content=b"{}").content)
+            content.set_result(pool.request("POST", URL, content=b"{}", extensions={"trace": trace}).content)
         except httpcore.HTTPCoreException as error:
             content.set_exception(error)
 
@@ -631,3 +660,93 @@ async def test_a_graceful_goaway_that_accepted_no_stream_fails_the_search_instea
         0,
         b"max_age",
     )
+
+
+def test_a_search_opening_its_stream_while_another_opens_one_and_an_earlier_one_closes_gets_its_own_stream() -> None:
+    first_took_its_stream_id: Final = threading.Event()
+    second_took_its_stream_id: Final = threading.Event()
+
+    def first_pauses_before_sending_its_headers(event: str, info: Mapping[str, object]) -> None:
+        if event == "http2.send_request_headers.started":
+            first_took_its_stream_id.set()
+            _ = second_took_its_stream_id.wait(TIME_FOR_THE_OTHER_SEARCHES_TO_WAIT_FOR_A_STREAM)
+
+    def second_reports_its_stream_id(event: str, info: Mapping[str, object]) -> None:
+        if event == "http2.send_request_headers.started":
+            second_took_its_stream_id.set()
+
+    with httpcore.ConnectionPool(
+        http2=True, network_backend=_OneStreamSyncBackend(_AnswersEverySearchSyncStream())
+    ) as pool:
+        with pool.stream("POST", URL, content=b"{}") as earlier:
+            assert earlier.read() == ANSWER
+            first: Final = _search_on_a_daemon_thread(pool, first_pauses_before_sending_its_headers)
+            assert first_took_its_stream_id.wait(SEARCHES_FINISH_WITHIN)
+        second: Final = _search_on_a_daemon_thread(pool, second_reports_its_stream_id)
+
+        assert [search.result(timeout=SEARCHES_FINISH_WITHIN) for search in (first, second)] == [ANSWER, ANSWER]
+
+
+def _large_answer(stream_id: int) -> bytes:
+    return f"{stream_id:08d}".encode() * (LARGE_ANSWER_SIZE // 8)
+
+
+class _AnswersInManyFramesPeer:
+    def __init__(self, listener: socket.socket) -> None:
+        self._server: Final = H2Connection(config=H2Configuration(client_side=False))
+        self._unsent: Final = dict[int, bytes]()
+        threading.Thread(target=self._serve, args=(listener,), daemon=True).start()
+
+    def _serve(self, listener: socket.socket) -> None:
+        connection: Final = listener.accept()[0]
+        self._server.initiate_connection()
+        with connection, contextlib.suppress(OSError):
+            connection.sendall(self._server.data_to_send())
+            while data := connection.recv(65536):
+                for event in self._server.receive_data(data):
+                    if isinstance(event, StreamEnded):
+                        self._server.send_headers(event.stream_id, ((":status", "200"),))
+                        self._unsent[event.stream_id] = _large_answer(event.stream_id)
+                for stream_id, unsent in tuple(self._unsent.items()):
+                    self._send_what_the_window_allows(stream_id, unsent)
+                connection.sendall(self._server.data_to_send())
+
+    def _send_what_the_window_allows(self, stream_id: int, unsent: bytes) -> None:
+        if not unsent:
+            return
+        allowed: Final = min(len(unsent), self._server.local_flow_control_window(stream_id))
+        frame_size: Final = self._server.max_outbound_frame_size
+        for start in range(0, allowed, frame_size):
+            frame: Final = unsent[start : min(start + frame_size, allowed)]
+            self._server.send_data(stream_id, frame, end_stream=start + len(frame) == len(unsent))
+        self._unsent[stream_id] = unsent[allowed:]
+
+
+def test_searches_reading_large_answers_at_once_on_one_connection_each_get_their_own_whole_answer(
+    socket_dir: Path,
+) -> None:
+    path: Final = socket_dir / "provider.sock"
+    listener: Final = socket.socket(socket.AF_UNIX)
+    listener.bind(str(path))
+    listener.listen()
+    all_asking: Final = threading.Barrier(SEARCHES_AT_ONCE)
+    timeouts: Final = {"timeout": {"read": SEARCHES_FINISH_WITHIN, "write": SEARCHES_FINISH_WITHIN}}
+
+    with listener, httpcore.ConnectionPool(http1=False, http2=True, uds=str(path)) as pool:
+        _AnswersInManyFramesPeer(listener)
+        earlier: Final = pool.request("GET", PLAINTEXT_URL, extensions=timeouts)
+
+        def search() -> tuple[int, bytes]:
+            _ = all_asking.wait(SEARCHES_FINISH_WITHIN)
+            response: Final = pool.request("GET", PLAINTEXT_URL, extensions=timeouts)
+            stream_id: Final = response.extensions["stream_id"]
+            assert isinstance(stream_id, int)
+            return stream_id, response.content
+
+        with ThreadPoolExecutor(max_workers=SEARCHES_AT_ONCE) as searches:
+            answers: Final = tuple(searches.submit(search) for _ in range(SEARCHES_AT_ONCE))
+            read: Final = tuple(answer.result(timeout=SEARCHES_FINISH_WITHIN * 2) for answer in answers)
+
+    assert earlier.content == _large_answer(1)
+    assert len({stream_id for stream_id, _ in read}) == SEARCHES_AT_ONCE
+    assert all(content == _large_answer(stream_id) for stream_id, content in read)

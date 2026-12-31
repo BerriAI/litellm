@@ -16,6 +16,7 @@ import {
   entitySelectionPatch,
   selectedEntitiesFromParams,
   usageHrefForUser,
+  userRecordHref,
   usageTabFromParams,
   usageTabPatch,
   usageUrlParsers,
@@ -88,6 +89,16 @@ describe("usage view and tab", () => {
     expect(query).toBe(`?tab=${tab}`);
     expect(usageTabFromParams(load(query))).toBe(tab);
   });
+
+  it.each(["prompt-caching", "reconciliation"] as const)(
+    "falls back from the %s tab only while that tab is disabled",
+    (tab) => {
+      const other = tab === "reconciliation" ? "prompt-caching" : "reconciliation";
+      expect(usageTabFromParams(load(`?tab=${tab}`), true, true, [tab])).toBe("cost");
+      expect(usageTabFromParams(load(`?tab=${tab}`), true, true, [other])).toBe(tab);
+      expect(usageTabFromParams(load(`?tab=${tab}`), true, true, [])).toBe(tab);
+    },
+  );
 
   it.each(["errors", "reconciliation"] as const)(
     "falls back from the admin-only %s tab for an internal user",
@@ -266,6 +277,16 @@ describe("cleanUsageUrl", () => {
 });
 
 describe("cross-page links", () => {
+  it("encodes a space in the user detail URL as %20", () => {
+    const href = userRecordHref("John Doe");
+    expect(href).toMatch(/\/users\?user=John%20Doe$/);
+    expect(href).not.toContain("+");
+  });
+
+  it("leaves a user id without special characters unchanged in the user detail URL", () => {
+    expect(userRecordHref("user-1")).toMatch(/\/users\?user=user-1$/);
+  });
+
   it("encodes the user id so it survives the round trip into the usage URL", () => {
     const href = usageHrefForUser("alice+ops@example.com");
     const params: UsageUrlParams = load(href.slice(href.indexOf("?")));
