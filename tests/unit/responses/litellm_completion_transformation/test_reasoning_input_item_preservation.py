@@ -654,15 +654,77 @@ class TestEncryptedReasoningRoundTrip:
                 if message["role"] == "assistant"
             )
         )
-        if reads_the_whole_turn:
+        if not ends_in_a_client_tool_call:
+            assert sent_blocks == first[-1:], "a turn that ends in text keeps what every route sent before"
+        elif reads_the_whole_turn:
             assert sent_blocks == [*first[-1:], *second[-1:]], (
-                "a remote MCP step may sit between an older model's blocks in a turn with a tool step, "
+                "a remote MCP step may sit between an older model's blocks in a turn with a client tool call, "
                 "so each reasoning item resends only its newest block"
             )
         else:
-            assert sent_blocks == (
-                [*first, *second[-1:]] if ends_in_a_client_tool_call else first[-1:]
-            ), "Bedrock was not run live with a model that binds thinking blocks, so it keeps what it sent before"
+            assert sent_blocks == [
+                *first,
+                *second[-1:],
+            ], "Bedrock was not run live with a model that binds thinking blocks, so it keeps what it sent before"
+
+    @pytest.mark.parametrize("custom_llm_provider", ["anthropic", "vertex_ai"])
+    @pytest.mark.parametrize(
+        "tool_step",
+        [
+            {
+                "type": "web_search_call",
+                "id": "ws_1",
+                "status": "completed",
+                "action": {"type": "search", "query": "latest release"},
+            },
+            {"type": "compaction", "id": "cmp_1", "encrypted_content": "sealed"},
+        ],
+        ids=["web_search", "compaction"],
+    )
+    def test_an_older_models_text_ending_turn_with_a_tool_step_is_resent_the_same_with_or_without_a_remote_mcp_tool(
+        self, custom_llm_provider: str, tool_step: dict[str, object]
+    ) -> None:
+        older_turn: Final = [
+            {"type": "thinking", "thinking": text, "signature": _signature_naming("claude-opus-4-6")}
+            for text in ("Ask the wiki.", "Read its answer.")
+        ]
+        own_turn: Final = [
+            {"type": "thinking", "thinking": "", "signature": base64.b64encode(b"\x08\x04sealed").decode()}
+        ]
+        with_and_without_remote_mcp: Final = [
+            LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+                model="claude-opus-5-6",
+                input=[
+                    {"role": "user", "content": "Search the web, then ask the wiki."},
+                    tool_step,
+                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Found."}]},
+                    {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(older_turn)},
+                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Here."}]},
+                    {"role": "user", "content": "How many sessions does a request open?"},
+                    {"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": json.dumps(own_turn)},
+                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "One."}]},
+                    {"role": "user", "content": "And without the cache?"},
+                ],
+                responses_api_request={"tools": tools},
+                custom_llm_provider=custom_llm_provider,
+            )["messages"]
+            for tools in (
+                [{"type": "web_search"}],
+                [
+                    {"type": "mcp", "server_label": "deepwiki", "server_url": "https://mcp.deepwiki.com/mcp"},
+                    {"type": "web_search"},
+                ],
+            )
+        ]
+        assert [
+            [message.get("thinking_blocks") for message in messages if message["role"] == "assistant"]
+            for messages in with_and_without_remote_mcp
+        ][1:] == [
+            [message.get("thinking_blocks") for message in with_and_without_remote_mcp[0] if message["role"] == "assistant"]
+        ], (
+            "Claude 5.6 wrote rs_2 over the history sent with one tool list, so adding or removing the remote MCP "
+            "tool must not change which older thinking block is resent"
+        )
 
     def test_an_older_models_text_between_thinking_ahead_of_a_client_tool_call_keeps_one_block_per_reasoning_item(
         self,
