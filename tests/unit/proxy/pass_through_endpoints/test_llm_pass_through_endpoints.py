@@ -54,7 +54,6 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import OPENAI_LATE_SSE_FRAMING, ProxyBaseLLMRequestProcessing
-from litellm.proxy.common_utils.token_count_log import deployment_model_id
 from litellm.proxy.proxy_server import UserApiKeyCache
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     BaseOpenAIPassThroughHandler,
@@ -85,6 +84,7 @@ from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     vertex_proxy_route,
     vllm_proxy_route,
 )
+from litellm.proxy.common_utils.token_count_log import deployment_model_id
 from litellm.proxy.pass_through_endpoints.background_response_creator import (
     BackgroundResponseCreateContext,
     PrismaBackgroundResponseCreatorStore,
@@ -10055,7 +10055,12 @@ async def test_bedrock_native_count_tokens_answers_an_aws_sdk_request_with_bedro
         json.loads(result.body),
         result.headers["x-amzn-errortype"],
         result.headers["x-litellm-call-id"],
-    ) == (400, {"message": "The provided model doesn't support counting tokens."}, aws_error_type, "bedrock-native-count")
+    ) == (
+        400,
+        {"message": "The provided model doesn't support counting tokens."},
+        aws_error_type,
+        "bedrock-native-count",
+    )
     assert [line["status_code"] for line in token_count_log_lines()] == [400]
 
 
