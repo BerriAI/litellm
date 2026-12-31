@@ -70,6 +70,13 @@ describe("provider_info_helpers", () => {
     expect(getProviderModels("WANDB", BUNDLED_MODEL_MAP)).not.toContain(placeholder);
   });
 
+  it("offers the Kling placeholder as a selectable video model", () => {
+    const metadata = PROVIDER_CREATE_FIELDS.find((provider) => provider.provider === "KLING");
+    expect(resolveLitellmProviderSlug("KLING")).toBe(metadata?.litellm_provider);
+    expect(Providers.KLING).toBe(metadata?.provider_display_name);
+    expect(getProviderModels("KLING", BUNDLED_MODEL_MAP)).toContain(getPlaceholder("KLING"));
+  });
+
   it("resolves BigModel metadata, name, logo and model placeholder", () => {
     const metadata = PROVIDER_CREATE_FIELDS.find((provider) => provider.provider === "BIGMODEL");
     expect(provider_map.BIGMODEL).toBe(metadata?.litellm_provider);
@@ -311,6 +318,7 @@ describe("provider_info_helpers", () => {
         Providers.GALADRIEL,
         Providers.GradientAI,
         Providers.HEROKU,
+        Providers.KLING,
         Providers.Laya,
         Providers.LEMONADE,
         Providers.LLAMAFILE,
