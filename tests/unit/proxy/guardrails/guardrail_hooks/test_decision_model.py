@@ -406,14 +406,15 @@ def _request_data() -> dict[str, object]:
     return {"messages": [{"role": "user", "content": "hi"}], "metadata": {}}
 
 
-def _router_whose_decision_model_names_an_unloaded_credential() -> MagicMock:
-    from litellm.utils import unloaded_credential_error
-
-    router: Final = _decision_router()
-    router.adecisions = AsyncMock(
-        side_effect=unloaded_credential_error({"litellm_credential_name": "gone-cred", "model": "typesafe/jev-latest"})
+def _router_whose_decision_model_names_an_unloaded_credential() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "jev-latest",
+                "litellm_params": {"model": "typesafe/jev-latest", "litellm_credential_name": "gone-cred"},
+            }
+        ]
     )
-    return router
 
 
 @pytest.mark.asyncio

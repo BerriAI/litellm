@@ -3011,11 +3011,6 @@ async def test_handle_stream_message_frames_a_refusal_on_an_unloaded_credential_
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.agent_endpoints.a2a_endpoints import _handle_stream_message
     from litellm.proxy.utils import ProxyLogging
-    from litellm.utils import unloaded_credential_error
-
-    async def fake_stream(**kwargs):
-        yield {"jsonrpc": "2.0", "id": "req-1", "result": {"kind": "task", "id": "t-1"}}
-        raise unloaded_credential_error({"litellm_credential_name": "gone-cred", "model": "openai/gpt-4o-mini"})
 
     hooks: Final = (
         {
@@ -3026,21 +3021,17 @@ async def test_handle_stream_message_frames_a_refusal_on_an_unloaded_credential_
         if proxy_hooks
         else {}
     )
-    with ExitStack() as stack:
-        stack.enter_context(patch("litellm.a2a_protocol.main.A2A_SDK_AVAILABLE", True))
-        stack.enter_context(patch("litellm.a2a_protocol.asend_message_streaming", new=fake_stream))
+    response: Final = await _handle_stream_message(
+        api_base=None,
+        request_id="req-1",
+        params={"message": {"role": "user", "parts": [{"kind": "text", "text": "hi"}], "messageId": "msg-1"}},
+        litellm_params={"custom_llm_provider": "openai", "model": "gpt-4o-mini", "litellm_credential_name": "gone-cred"},
+        **hooks,
+    )
 
-        response: Final = await _handle_stream_message(
-            api_base="http://upstream.local",
-            request_id="req-1",
-            params={"message": {"role": "user", "parts": [{"kind": "text", "text": "hi"}], "messageId": "msg-1"}},
-            **hooks,
-        )
+    chunks: Final = [chunk.decode() if isinstance(chunk, bytes) else chunk async for chunk in response.body_iterator]
 
-        chunks: Final = [
-            chunk.decode() if isinstance(chunk, bytes) else chunk async for chunk in response.body_iterator
-        ]
-
+    assert json.loads(chunks[0].removeprefix("data: ").strip())["result"]["kind"] == "task"
     error_payload: Final = json.loads(chunks[-1].removeprefix("data: ").strip())
     assert error_payload["error"]["code"] == -32602
     assert "No credential named 'gone-cred' is loaded" in error_payload["error"]["message"]

@@ -12,6 +12,7 @@
 import datetime
 import enum
 from collections.abc import Mapping, Sequence
+from itertools import accumulate
 from typing import Any, Final, Protocol, SupportsIndex, SupportsInt, runtime_checkable
 
 import httpx
@@ -390,10 +391,13 @@ class UnloadedCredentialError(BadRequestError):
         )
 
 
+def _raised_from(error: BaseException | None, _: int) -> BaseException | None:
+    return None if error is None else error.__cause__ or error.__context__
+
+
 def unloaded_credential_cause(error: BaseException | None) -> UnloadedCredentialError | None:
-    if error is None or isinstance(error, UnloadedCredentialError):
-        return error
-    return unloaded_credential_cause(error.__cause__ or error.__context__)
+    chain: Final = accumulate(range(15), _raised_from, initial=error)
+    return next((link for link in chain if isinstance(link, UnloadedCredentialError)), None)
 
 
 class ImageFetchError(BadRequestError):

@@ -154,25 +154,18 @@ class SemanticMCPToolFilter:
 
         try:
             self.context_window_error = None
-            # Convert tools to routes
-            routes: Final = []
             self._tool_map = {}
-
-            for tool in tools:
-                name, description = self.extract_tool_info(tool)
-                self._tool_map[name] = tool
-
-                routes.append(
+            named_tools: Final = tuple((self.extract_tool_info(tool), tool) for tool in tools)
+            self.tool_router = SemanticRouter(
+                routes=[
                     Route(
                         name=name,
                         description=description,
                         utterances=[description],
                         score_threshold=self.similarity_threshold,
                     )
-                )
-
-            self.tool_router = SemanticRouter(
-                routes=routes,
+                    for (name, description), _ in named_tools
+                ],
                 encoder=LiteLLMRouterEncoder(
                     ctx=RoutingContext(self.router_instance),
                     model_name=self.embedding_model,
@@ -180,8 +173,9 @@ class SemanticMCPToolFilter:
                 ),
                 auto_sync="local",
             )
+            self._tool_map = {name: tool for (name, _), tool in named_tools}
 
-            verbose_logger.info("Built semantic router with %s tools", len(routes))
+            verbose_logger.info("Built semantic router with %s tools", len(named_tools))
 
         except Exception as e:
             verbose_logger.error("Failed to build semantic router: %s", e)

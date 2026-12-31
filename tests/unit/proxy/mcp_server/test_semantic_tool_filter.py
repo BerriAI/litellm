@@ -7,6 +7,8 @@ an ordered set of top K tools based on semantic similarity.
 
 import asyncio
 import sys
+import threading
+from typing import Final
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -2061,6 +2063,47 @@ async def test_filter_indexes_request_tools_when_startup_index_is_empty():
 
     assert [t.name for t in filtered] == ["linear_stub-get_issue"]
     print("✅ Empty startup index is built from authed request-time tools")
+
+
+@requires_semantic_router
+@pytest.mark.asyncio
+async def test_filter_indexes_request_tools_once_the_credential_its_startup_build_lacked_loads() -> None:
+    from litellm.exceptions import unloaded_credential_cause
+    from litellm.proxy.mcp_server.semantic_tool_filter import SemanticMCPToolFilter
+    from litellm.utils import unloaded_credential_error
+
+    keyword_router: Final = _make_keyword_embedding_router([])
+    credential_loaded: Final = threading.Event()
+
+    def embedding(*args: object, **kwargs: object) -> object:
+        if not credential_loaded.is_set():
+            raise unloaded_credential_error(
+                {"litellm_credential_name": "emb-cred", "model": "openai/text-embedding-3-small"}
+            )
+        return keyword_router.embedding(*args, **kwargs)
+
+    async def aembedding(*args: object, **kwargs: object) -> object:
+        return embedding(*args, **kwargs)
+
+    filter_instance: Final = SemanticMCPToolFilter(
+        embedding_model="text-embedding-3-small",
+        litellm_router_instance=Mock(embedding=embedding, aembedding=aembedding),
+        top_k=3,
+        similarity_threshold=0.3,
+        enabled=True,
+    )
+    tools: Final = [_linear_issue_tool(), _weather_tool()]
+
+    with pytest.raises(Exception, match="No credential named 'emb-cred' is loaded") as startup_failure:
+        filter_instance._build_router(tools)
+    assert unloaded_credential_cause(startup_failure.value) is not None
+
+    credential_loaded.set()
+    filtered: Final = await filter_instance.filter_tools(
+        query="what is Linear ticket LIT-3794 about", available_tools=tools
+    )
+
+    assert [t.name for t in filtered] == ["linear_stub-get_issue"]
 
 
 @requires_semantic_router
