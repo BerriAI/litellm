@@ -10,7 +10,11 @@ import pytest
 
 import litellm
 from litellm.caching.caching import Cache, LiteLLMCacheType, cached_entry_timestamp
-from litellm.caching.caching_handler import _PENDING_CACHE_WRITES, in_memory_cache_obj
+from litellm.caching.caching_handler import (
+    _PENDING_CACHE_WRITES,
+    _current_format_embedding_entry,
+    in_memory_cache_obj,
+)
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache
@@ -53,6 +57,16 @@ def isolated_local_cache(monkeypatch: pytest.MonkeyPatch) -> Cache:
 async def _drain_pending_cache_writes() -> None:
     if _PENDING_CACHE_WRITES:
         await asyncio.gather(*list(_PENDING_CACHE_WRITES))
+
+
+async def _wait_for_cached_key(cache: Cache, cache_key: str, *, timeout: float = 2.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        await _drain_pending_cache_writes()
+        if cache.cache.get_cache(cache_key) is not None:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"Cache key {cache_key!r} was not written within {timeout}s")
 
 
 def test_get_cache_logic_preserves_dict_equality_and_json_serialization(
@@ -393,3 +407,273 @@ def test_dual_cache_sync_backfill_preserves_original_timestamp(
     second_hit: Final = cache.get_cache(cache_key="k-dual")
     assert second_hit == {"answer": "cached"}
     assert cached_entry_timestamp(second_hit) == pytest.approx(controlled_clock.now - 52.0)
+
+
+class _StubLoggingWithoutCachingDetails:
+    def __init__(self) -> None:
+        self.litellm_params: dict[str, Any] = {"metadata": {"deployment": "openai/gpt-4o-mini"}}
+        self.litellm_call_id: str = "stub-call-id"
+
+
+class _StubLoggingWithNonMappingCachingDetails:
+    def __init__(self) -> None:
+        self.litellm_params: dict[str, Any] = {"metadata": {"deployment": "openai/gpt-4o-mini"}}
+        self.litellm_call_id: str = "stub-call-id"
+        self.caching_details: object = "not-a-mapping"
+
+
+def test_get_custom_headers_tolerates_stub_without_or_non_mapping_caching_details() -> None:
+    user_auth: Final = UserAPIKeyAuth(api_key="sk-test")
+
+    for stub in (_StubLoggingWithoutCachingDetails(), _StubLoggingWithNonMappingCachingDetails()):
+        headers = ProxyBaseLLMRequestProcessing.get_custom_headers(
+            user_api_key_dict=user_auth,
+            model_id="deployment-uuid",
+            hidden_params={},
+            litellm_logging_obj=stub,  # type: ignore[arg-type]
+        )
+        assert "x-litellm-cache-age" not in headers
+        assert headers["x-litellm-model-id"] == "deployment-uuid"
+        assert headers["x-litellm-model-name"] == "openai/gpt-4o-mini"
+
+
+def test_get_custom_headers_error_path_does_not_leak_cache_age_from_logging_obj() -> None:
+    user_auth: Final = UserAPIKeyAuth(api_key="sk-test")
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-4o-mini",
+        messages=[],
+        stream=False,
+        call_type="acompletion",
+        start_time=None,
+        litellm_call_id="call-err",
+        function_id="fn-err",
+    )
+    logging_obj.caching_details = CachingDetails(cache_hit=True, cache_duration_ms=1.0, cache_age=15.0)
+
+    error_headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
+        user_api_key_dict=user_auth,
+        hidden_params={},
+        litellm_logging_obj=logging_obj,
+        read_timing_from_logging_obj=False,
+    )
+    assert "x-litellm-cache-age" not in error_headers
+
+    success_headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
+        user_api_key_dict=user_auth,
+        hidden_params={},
+        litellm_logging_obj=logging_obj,
+        read_timing_from_logging_obj=True,
+    )
+    assert success_headers["x-litellm-cache-age"] == "15.0"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+async def test_non_finite_timestamps_and_cache_age_leave_cache_age_unset(
+    bad_value: float,
+    controlled_clock: _ControlledClock,
+    isolated_local_cache: Cache,
+) -> None:
+    # 1. Completion entry with non-finite outer timestamp
+    chat_kwargs: Final[dict[str, Any]] = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": f"non-finite-{bad_value}"}],
+    }
+    chat_key: Final = isolated_local_cache.get_cache_key(**chat_kwargs)
+    chat_payload: Final = {
+        "id": "chatcmpl-nonfinite",
+        "object": "chat.completion",
+        "created": 1_700_000_000,
+        "model": "gpt-4o-mini",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "cached"},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 2, "completion_tokens": 2, "total_tokens": 4},
+    }
+    isolated_local_cache.cache.set_cache(chat_key, {"response": chat_payload, "timestamp": bad_value})
+
+    raw_entry: Final = isolated_local_cache.get_cache(cache_key=chat_key)
+    assert cached_entry_timestamp(raw_entry) is None
+
+    chat_hit: Final = await litellm.acompletion(**chat_kwargs, mock_response="fresh")
+    assert chat_hit._hidden_params.get("cache_hit") is True
+    assert "cache_age" not in chat_hit._hidden_params
+
+    # 2. Embedding entry with non-finite outer timestamp or inner timestamp
+    emb_kwargs: Final[dict[str, Any]] = {
+        "model": "text-embedding-3-small",
+        "input": f"non-finite-emb-{bad_value}",
+    }
+    emb_key: Final = isolated_local_cache.get_cache_key(**emb_kwargs)
+    emb_payload: Final = {
+        "embedding": [0.1, 0.2, 0.3],
+        "index": 0,
+        "object": "embedding",
+        "model": "text-embedding-3-small",
+        "prompt_tokens": 2,
+        "prompt_tokens_details": None,
+        "format_version": EMBEDDING_CACHE_FORMAT_VERSION,
+        "litellm_model_prefix": None,
+    }
+    isolated_local_cache.cache.set_cache(emb_key, {"response": emb_payload, "timestamp": bad_value})
+
+    emb_hit: Final = await litellm.aembedding(**emb_kwargs, mock_response=[0.9, 0.9, 0.9])
+    assert emb_hit._hidden_params.get("cache_hit") is True
+    assert "cache_age" not in emb_hit._hidden_params
+
+    normalized_emb: Final = _current_format_embedding_entry({**emb_payload, "timestamp": bad_value})
+    assert normalized_emb is not None
+    assert "timestamp" not in normalized_emb
+
+    # 3. Proxy header helper rejects non-finite cache_age from hidden_params or logging_obj
+    user_auth: Final = UserAPIKeyAuth(api_key="sk-test")
+    headers_from_hidden: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
+        user_api_key_dict=user_auth,
+        hidden_params={"cache_hit": True, "cache_age": bad_value},
+    )
+    assert "x-litellm-cache-age" not in headers_from_hidden
+
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-4o-mini",
+        messages=[],
+        stream=False,
+        call_type="acompletion",
+        start_time=None,
+        litellm_call_id="call-nonfinite",
+        function_id="fn-nonfinite",
+    )
+    logging_obj.caching_details = CachingDetails(cache_hit=True, cache_duration_ms=1.0, cache_age=bad_value)
+    headers_from_logging: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
+        user_api_key_dict=user_auth,
+        hidden_params={},
+        litellm_logging_obj=logging_obj,
+    )
+    assert "x-litellm-cache-age" not in headers_from_logging
+
+
+@pytest.mark.asyncio
+async def test_async_embedding_partial_hit_and_mixed_legacy_timestamp_cache_age(
+    controlled_clock: _ControlledClock,
+    isolated_local_cache: Cache,
+) -> None:
+    await litellm.aembedding(
+        model="text-embedding-3-small",
+        input="cached-old",
+        mock_response=[0.1, 0.2, 0.3],
+    )
+    await _drain_pending_cache_writes()
+
+    controlled_clock.advance(30.0)
+
+    await litellm.aembedding(
+        model="text-embedding-3-small",
+        input="cached-new",
+        mock_response=[0.4, 0.5, 0.6],
+    )
+    await _drain_pending_cache_writes()
+
+    controlled_clock.advance(15.0)
+
+    # Partial hit: 2 cached (ages 45s and 15s) + 1 uncached -> oldest cached input age (45s)
+    partial_hit: Final = await litellm.aembedding(
+        model="text-embedding-3-small",
+        input=["cached-old", "cached-new", "uncached-fresh"],
+        mock_response=[0.7, 0.8, 0.9],
+    )
+    await _drain_pending_cache_writes()
+    assert partial_hit._hidden_params.get("cache_hit") is True
+    assert partial_hit._hidden_params["cache_age"] == pytest.approx(45.0)
+
+    user_auth: Final = UserAPIKeyAuth(api_key="sk-test")
+    partial_headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
+        user_api_key_dict=user_auth,
+        hidden_params=partial_hit._hidden_params,
+    )
+    assert partial_headers["x-litellm-cache-age"] == "45.0"
+
+    # Seed a legacy per-input embedding entry without a timestamp
+    legacy_key: Final = isolated_local_cache.get_cache_key(
+        model="text-embedding-3-small",
+        input="legacy-no-ts",
+    )
+    isolated_local_cache.cache.set_cache(
+        legacy_key,
+        {
+            "embedding": [0.2, 0.2, 0.2],
+            "index": 0,
+            "object": "embedding",
+            "model": "text-embedding-3-small",
+            "prompt_tokens": 2,
+            "prompt_tokens_details": None,
+            "format_version": EMBEDDING_CACHE_FORMAT_VERSION,
+            "litellm_model_prefix": None,
+        },
+    )
+
+    # Mixed timestamped + legacy full hit -> cache_age must remain unset
+    mixed_full: Final = await litellm.aembedding(
+        model="text-embedding-3-small",
+        input=["cached-old", "legacy-no-ts"],
+        mock_response=[0.9, 0.9, 0.9],
+    )
+    assert mixed_full._hidden_params.get("cache_hit") is True
+    assert "cache_age" not in mixed_full._hidden_params
+
+    # Mixed timestamped + legacy partial hit -> cache_age must remain unset
+    mixed_partial: Final = await litellm.aembedding(
+        model="text-embedding-3-small",
+        input=["cached-old", "legacy-no-ts", "brand-new-uncached"],
+        mock_response=[0.9, 0.9, 0.9],
+    )
+    assert mixed_partial._hidden_params.get("cache_hit") is True
+    assert "cache_age" not in mixed_partial._hidden_params
+
+
+@pytest.mark.asyncio
+async def test_streaming_completion_cache_hits_set_cache_age(
+    controlled_clock: _ControlledClock,
+    isolated_local_cache: Cache,
+) -> None:
+    sync_kwargs: Final[dict[str, Any]] = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "sync stream cache age"}],
+        "stream": True,
+        "mock_response": "hello sync stream",
+    }
+    sync_miss: Final = litellm.completion(**sync_kwargs)
+    _ = list(sync_miss)
+    assert "cache_age" not in sync_miss._hidden_params
+
+    controlled_clock.advance(18.5)
+
+    sync_hit: Final = litellm.completion(**sync_kwargs)
+    _ = list(sync_hit)
+    assert sync_hit._hidden_params.get("cache_hit") is True
+    assert sync_hit._hidden_params["cache_age"] == pytest.approx(18.5)
+
+    async_kwargs: Final[dict[str, Any]] = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "async stream cache age"}],
+        "stream": True,
+        "mock_response": "hello async stream",
+    }
+    async_cache_key: Final = isolated_local_cache.get_cache_key(
+        model=async_kwargs["model"],
+        messages=async_kwargs["messages"],
+        stream=True,
+    )
+    async_miss: Final = await litellm.acompletion(**async_kwargs)
+    _ = [chunk async for chunk in async_miss]
+    await _wait_for_cached_key(isolated_local_cache, async_cache_key)
+    assert "cache_age" not in async_miss._hidden_params
+
+    controlled_clock.advance(27.25)
+
+    async_hit: Final = await litellm.acompletion(**async_kwargs)
+    _ = [chunk async for chunk in async_hit]
+    assert async_hit._hidden_params.get("cache_hit") is True
+    assert async_hit._hidden_params["cache_age"] == pytest.approx(27.25)

@@ -475,7 +475,7 @@ async def test_legacy_cache_keeps_public_messages_responses_compatible(
 
 
 _PER_CALL_HIDDEN_PARAMS: Final = frozenset(
-    {"_response_ms", "litellm_overhead_time_ms", "callback_duration_ms", "litellm_call_id"}
+    {"_response_ms", "litellm_overhead_time_ms", "callback_duration_ms", "litellm_call_id", "cache_age"}
 )
 
 

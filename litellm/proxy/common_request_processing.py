@@ -3030,14 +3030,20 @@ _ANTHROPIC_MESSAGES_CALL_TYPES: Final = frozenset({CallTypes.anthropic_messages,
 
 
 def _cache_age_header_value(
+    *,
     hidden_params: Mapping[str, object],
-    litellm_logging_obj: LiteLLMLoggingObj | None,
+    logging_obj: LiteLLMLoggingObj | None,
+    use_logging_obj: bool = True,
 ) -> str | None:
     raw_age: object = hidden_params.get("cache_age")
-    if raw_age is None and litellm_logging_obj is not None and litellm_logging_obj.caching_details is not None:
-        raw_age = litellm_logging_obj.caching_details.get("cache_age")
+    if raw_age is None and use_logging_obj and logging_obj is not None:
+        caching_details: Final = attribute_or_none(logging_obj, "caching_details")
+        if isinstance(caching_details, Mapping):
+            raw_age = caching_details.get("cache_age")
     if isinstance(raw_age, (int, float)) and not isinstance(raw_age, bool):
-        return str(float(raw_age))
+        age: Final = float(raw_age)
+        if math.isfinite(age):
+            return str(age)
     return None
 
 
@@ -3866,7 +3872,11 @@ class ProxyBaseLLMRequestProcessing:
             "x-litellm-model-id": model_id,
             "x-litellm-model-name": model_name,
             "x-litellm-cache-key": cache_key,
-            "x-litellm-cache-age": _cache_age_header_value(hidden_params, litellm_logging_obj),
+            "x-litellm-cache-age": _cache_age_header_value(
+                hidden_params=hidden_params,
+                logging_obj=litellm_logging_obj,
+                use_logging_obj=read_timing_from_logging_obj,
+            ),
             "x-litellm-model-api-base": (
                 api_base.split("?")[0] if api_base else None
             ),  # don't include query params, risk of leaking sensitive info

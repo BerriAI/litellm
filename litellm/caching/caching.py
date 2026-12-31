@@ -488,18 +488,26 @@ class _TimestampedCacheValue(dict[str, object]):
         self.cache_entry_timestamp: Final[float] = cache_entry_timestamp
 
 
+def _finite_float(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        numeric: Final = float(value)
+        if math.isfinite(numeric):
+            return numeric
+    return None
+
+
 def cached_entry_timestamp(value: object) -> float | None:
-    if isinstance(value, _TimestampedCacheValue):
+    if isinstance(value, _TimestampedCacheValue) and math.isfinite(value.cache_entry_timestamp):
         return value.cache_entry_timestamp
     return None
 
 
 def _wrap_cached_response_with_timestamp(response: object, entry: Mapping[str, object]) -> object:
     unwrapped: Final[object] = _with_stored_entry_fields(response, entry)
-    timestamp: Final[object] = entry.get("timestamp")
+    timestamp: Final = _finite_float(entry.get("timestamp"))
     unwrapped_mapping: Final = as_str_mapping(unwrapped)
-    if unwrapped_mapping is not None and isinstance(timestamp, (int, float)) and not isinstance(timestamp, bool):
-        return _TimestampedCacheValue(unwrapped_mapping, cache_entry_timestamp=float(timestamp))
+    if unwrapped_mapping is not None and timestamp is not None:
+        return _TimestampedCacheValue(unwrapped_mapping, cache_entry_timestamp=timestamp)
     return unwrapped
 
 
