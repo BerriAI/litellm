@@ -583,6 +583,8 @@ def _is_bedrock_invoke_claude(model: str, custom_llm_provider: str) -> bool:
 
 
 def _accepts_tool_choice_none(model: str, custom_llm_provider: object) -> bool:
+    if custom_llm_provider == LlmProviders.BEDROCK_MANTLE.value:
+        return False
     if custom_llm_provider != LlmProviders.BEDROCK.value:
         return True
     resolved_model, _ = resolve_model_and_provider_for_metadata(model, LlmProviders.BEDROCK.value)

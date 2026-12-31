@@ -3004,6 +3004,7 @@ async def test_azure_and_chatgpt_responses_api_web_search_makes_no_unbilled_last
 BEDROCK_MANTLE_RESPONSES_URL: Final = "https://bedrock-mantle.us-east-1.api.aws/openai/v1/responses"
 BEDROCK_MANTLE_CHAT_URL: Final = "https://bedrock-mantle.us-east-1.api.aws/v1/chat/completions"
 BEDROCK_MANTLE_OPENAI_CHAT_URL: Final = "https://bedrock-mantle.us-east-1.api.aws/openai/v1/chat/completions"
+BEDROCK_MANTLE_NATIVE_RESPONSES_URL: Final = "https://bedrock-mantle.us-east-1.api.aws/v1/responses"
 
 
 @pytest.mark.asyncio
@@ -3081,6 +3082,63 @@ async def test_bedrock_mantle_chat_model_search_turn_answers_after_the_agentic_l
 
     assert perplexity_search.call_count == 1
     assert chat_route.call_count == _model_calls_in_a_turn_that_reaches_the_cap(1)
+    assert answer == WORLD_CUP_ANSWER
+
+
+def _mantle_responses_reply_refusing_tool_choice_none(request: httpx.Request) -> httpx.Response:
+    # Bedrock Mantle's /v1/responses answered this for openai.gpt-oss-120b on 2026-12-31 (us-east-1)
+    if json.loads(request.content).get("tool_choice") == "none":
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "code": "validation_error",
+                    "message": "The model 'openai.gpt-oss-120b' does not support tool_choice '\"none\"' for "
+                    '/v1/responses API. Supported options: ["auto"]',
+                    "param": None,
+                    "type": "invalid_request_error",
+                }
+            },
+        )
+    return _responses_reply_asking_for_another_search_until_enough_results(request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streamed", "streamed"])
+@pytest.mark.parametrize(
+    "search_request",
+    [{"web_search_options": {}}, {"tools": [{"type": "web_search"}]}],
+    ids=["web_search_options", "web_search tool"],
+)
+async def test_bedrock_mantle_chat_model_pinned_to_responses_answers_after_the_agentic_loop_cap(
+    search_request: dict[str, object],
+    stream: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    perplexity_search: respx.Route,
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["bedrock_mantle"])])
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    responses_route: Final = respx_mock.post(BEDROCK_MANTLE_NATIVE_RESPONSES_URL).mock(
+        side_effect=_mantle_responses_reply_refusing_tool_choice_none
+    )
+
+    answer: Final = await _answer_text(
+        await litellm.acompletion(
+            model="bedrock_mantle/openai.gpt-oss-120b",
+            messages=[{"role": "user", "content": "Who won the last World Cup?"}],
+            max_agentic_loops=1,
+            api_key="mantle-test-key",
+            aws_region_name="us-east-1",
+            stream=stream,
+            model_info={"mode": "responses"},
+            num_retries=0,
+            **search_request,
+        )
+    )
+
+    assert perplexity_search.call_count == 1
+    assert responses_route.call_count == _model_calls_in_a_turn_that_reaches_the_cap(1)
     assert answer == WORLD_CUP_ANSWER
 
 
