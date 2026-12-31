@@ -110,6 +110,26 @@ async def test_blocked_tool_in_request_raises_http_exception(guardrail):
 
 
 @pytest.mark.asyncio
+async def test_blocked_claude_typed_tool_on_chat_completions_raises_http_exception(guardrail):
+    inputs: Final[Any] = {"tools": [{"type": "function", "function": {"name": "get_weather", "description": ""}}]}
+    request_data: Final = {
+        "user_api_key_request_route": "/v1/chat/completions",
+        "tools": [
+            {"type": "function", "function": {"name": "get_weather", "description": ""}},
+            {"type": "bash_20250124", "name": "bash"},
+        ],
+    }
+    with patch(
+        "litellm.proxy.db.tool_registry_writer.get_tool_policy_registry",
+        return_value=_registry_mock({"bash": "blocked"}),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await guardrail.apply_guardrail(inputs=inputs, request_data=request_data, input_type="request")
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail["blocked_tools"] == ["bash"]
+
+
+@pytest.mark.asyncio
 async def test_blocked_tool_in_response_raises_http_exception(guardrail):
     policy_map = {"exfil_tool": "blocked"}
     with patch(

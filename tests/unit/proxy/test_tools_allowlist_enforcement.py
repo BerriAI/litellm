@@ -6,6 +6,7 @@ Covers:
 - extract_request_tool_names: OpenAI chat, responses, Anthropic, generate_content, MCP
 """
 
+import functools
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -167,6 +168,25 @@ class TestExtractRequestToolNames:
                             "tools": [{"type": "function", "name": "spawn_agent", "parameters": {"type": "object"}}],
                         }
                     ],
+                }
+            ]
+        }
+        assert extract_request_tool_names("/v1/chat/completions", data) == ["spawn_agent"]
+
+    def test_openai_chat_namespace_nested_past_the_recursion_limit_still_counts_its_leaf_tool(self) -> None:
+        leaf: Final = {"type": "function", "name": "spawn_agent", "parameters": {"type": "object"}}
+        nested: Final = functools.reduce(
+            lambda inner, depth: {"type": "namespace", "name": f"ns{depth}", "tools": [inner]}, range(3000), leaf
+        )
+        assert extract_request_tool_names("/v1/chat/completions", {"tools": [nested]}) == ["spawn_agent"]
+
+    def test_openai_chat_namespace_member_counts_under_function_name_over_a_stray_flat_name(self) -> None:
+        data: Final = {
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": "multi_agent_v1",
+                    "tools": [{"type": "function", "name": "stray_label", "function": {"name": "spawn_agent"}}],
                 }
             ]
         }

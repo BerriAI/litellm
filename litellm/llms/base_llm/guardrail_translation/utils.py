@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from itertools import chain
+from itertools import accumulate, chain, repeat, takewhile
 from types import MappingProxyType
 from typing import (
     Final,
@@ -480,11 +480,20 @@ def _unnamed_tool_name(tool_type: str) -> str | None:
     return web_search if tool_type.startswith(web_search) else bedrock_unnamed_claude_tool_name(tool_type)
 
 
-def _namespace_member_names(member: object) -> tuple[str, ...]:
-    fields: Final = _dict_or_none(member)
-    if fields is not None and fields.get("type") == "namespace":
-        return chat_typed_tool_names(member)
-    return tuple(dict.fromkeys((*anthropic_tool_names(member), *chat_typed_tool_names(member))))
+def _is_namespace(tool: object) -> bool:
+    fields: Final = _dict_or_none(tool)
+    return fields is not None and fields.get("type") == "namespace"
+
+
+def _next_namespace_level(level: tuple[object, ...], _: None) -> tuple[object, ...]:
+    return tuple(chain.from_iterable(list_field(tool, "tools") for tool in level if _is_namespace(tool)))
+
+
+def _namespace_leaf_tools(namespace: Mapping[object, object]) -> Iterator[object]:
+    levels: Final = takewhile(
+        bool, accumulate(repeat(None), _next_namespace_level, initial=tuple(list_field(namespace, "tools")))
+    )
+    return chain.from_iterable((tool for tool in level if not _is_namespace(tool)) for level in levels)
 
 
 def chat_typed_tool_names(tool: object) -> tuple[str, ...]:
@@ -498,7 +507,7 @@ def chat_typed_tool_names(tool: object) -> tuple[str, ...]:
     if fields is None or raw_type == "function":
         return ()
     if raw_type == "namespace":
-        return tuple(dict.fromkeys(chain.from_iterable(map(_namespace_member_names, list_field(fields, "tools")))))
+        return tuple(dict.fromkeys(chain.from_iterable(map(chat_tool_names, _namespace_leaf_tools(fields)))))
     tool_type: Final = raw_type if isinstance(raw_type, str) else ""
     function: Final = _dict_or_none(fields.get("function"))
     unnamed_function_name: Final = (
