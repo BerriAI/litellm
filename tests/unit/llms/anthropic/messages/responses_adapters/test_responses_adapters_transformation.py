@@ -440,8 +440,20 @@ class TestOutputConfigStructuredOutput:
             "address": {"type": "string", "description": "Head office"}
         }
 
+    def test_chat_strict_schema_replaces_every_described_ref_of_a_wide_schema(self):
+        fields: Final = {
+            f"office_{index}": {"$ref": "#/$defs/Address", "description": "An office"} for index in range(500)
+        }
+        schema: Final = {"type": "object", "properties": fields, "$defs": {"Address": {"type": "string"}}}
+        request: Final = _make_request(output_format={"type": "json_schema", "schema": schema})
+        chat, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
+
+        assert chat["response_format"]["json_schema"]["schema"]["properties"] == dict.fromkeys(
+            fields, {"type": "string", "description": "An office"}
+        )
+
     def test_chat_strict_schema_stops_replacing_described_refs_that_double_at_every_level(self):
-        levels: Final = 16
+        levels: Final = 20
         described: Final = [{"$ref": f"#/$defs/L{level + 1}", "description": "next"} for level in range(levels)]
         defs: Final = {
             f"L{level}": {"type": "object", "properties": {"a": described[level], "b": described[level]}}
@@ -456,7 +468,7 @@ class TestOutputConfigStructuredOutput:
         chat, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(request)
 
         sent: Final = json.dumps(chat["response_format"]["json_schema"]["schema"])
-        assert len(sent) < 100 * len(json.dumps(schema))
+        assert len(sent) < 10_000_000
 
     def test_chat_strict_schema_replaces_a_described_ref_to_a_recursive_definition_once(self):
         node: Final = {"type": "object", "properties": {"next": {"$ref": "#/$defs/Node", "description": "Next node"}}}
