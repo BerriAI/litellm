@@ -1515,7 +1515,7 @@ async def test_a_stream_refused_after_output_reaches_the_client_as_a_403_instead
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("code", ("authentication_error", "not_found_error", "request_timeout"))
+@pytest.mark.parametrize("code", ("authentication_error", "not_found_error"))
 async def test_a_stream_failing_after_output_with_a_status_the_fallback_continues_is_finished_by_the_fallback(
     code: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1540,9 +1540,10 @@ async def test_a_stream_failing_after_output_with_a_status_the_fallback_continue
         ("401", litellm.AuthenticationError),
         ("404", litellm.NotFoundError),
         ("408", litellm.Timeout),
+        ("request_timeout", litellm.Timeout),
     ),
 )
-async def test_a_stream_failing_after_output_with_a_code_that_already_had_its_status_ends_without_the_fallback(
+async def test_a_stream_failing_after_output_with_a_timeout_or_an_older_status_code_ends_without_the_fallback(
     code: str, expected: type[Exception], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -1651,14 +1652,13 @@ _REQUEST_TIMEOUT_ERROR: Final = {"code": "request_timeout", "message": "The upst
     ),
     ids=("error", "response.failed"),
 )
-async def test_mid_stream_request_timeout_after_output_is_left_to_a_fallback_with_its_408(
+async def test_mid_stream_request_timeout_after_output_ends_the_stream_with_its_408(
     timeout_event: Mapping[str, object],
 ) -> None:
     iterator: Final = _real_config_iterator("bedrock_mantle", "openai.gpt-6.2-sol", (_MANTLE_TEXT_DELTA, timeout_event))
     stream: Final = aiter(iterator)
     assert (await anext(stream)).type == ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA
 
-    with pytest.raises(MidStreamFallbackError) as exc_info:
+    with pytest.raises(litellm.Timeout) as exc_info:
         await anext(stream)
     assert exc_info.value.status_code == 408
-    assert type(exc_info.value.original_exception) is litellm.Timeout

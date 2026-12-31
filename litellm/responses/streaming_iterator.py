@@ -464,9 +464,7 @@ def _error_event_error_object(event: object) -> object:
     }
 
 
-_CODES_CONTINUED_BY_A_FALLBACK_AFTER_OUTPUT: Final = frozenset(
-    {"authentication_error", "not_found_error", "request_timeout"}
-)
+_CODES_CONTINUED_BY_A_FALLBACK_AFTER_OUTPUT: Final = frozenset({"authentication_error", "not_found_error"})
 
 
 def _continued_by_a_fallback_after_output(error_obj: object) -> bool:
