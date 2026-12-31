@@ -249,18 +249,22 @@ def _stored_row(data: Mapping[str, object]) -> _CreatorRow:
     )
 
 
+def _duplicate_row() -> Exception:
+    from prisma.errors import UniqueViolationError  # noqa: PLC0415  # prisma loads with the database client
+
+    return UniqueViolationError({})
+
+
 class _CreatorTable:
     def __init__(self) -> None:
         self.rows: Final[dict[str, _CreatorRow]] = {}
 
-    async def create_many(self, data: Sequence[Mapping[str, object]], *, skip_duplicates: bool) -> int:
-        new_rows: Final = {
-            created.automation_id: created
-            for created in map(_stored_row, data)
-            if created.automation_id not in self.rows
-        }
-        self.rows.update(new_rows)
-        return len(new_rows)
+    async def create(self, *, data: Mapping[str, object]) -> _CreatorRow:
+        created: Final = _stored_row(data)
+        if created.automation_id in self.rows:
+            raise _duplicate_row()
+        self.rows[created.automation_id] = created
+        return created
 
     async def find_unique(self, *, where: Mapping[str, str]) -> _CreatorRow | None:
         await asyncio.sleep(0)
@@ -314,12 +318,12 @@ class _RunTable:
     def __init__(self) -> None:
         self.rows: Final[dict[str, _RunRow]] = {}
 
-    async def create_many(self, data: Sequence[Mapping[str, object]], *, skip_duplicates: bool) -> int:
-        new_rows: Final = {
-            created.invocation_id: created for created in map(_run_row, data) if created.invocation_id not in self.rows
-        }
-        self.rows.update(new_rows)
-        return len(new_rows)
+    async def create(self, *, data: Mapping[str, object]) -> _RunRow:
+        created: Final = _run_row(data)
+        if created.invocation_id in self.rows:
+            raise _duplicate_row()
+        self.rows[created.invocation_id] = created
+        return created
 
     async def update_many(self, *, data: Mapping[str, datetime | None], where: Mapping[str, object]) -> int:
         row: Final = self.rows.get(str(where["invocation_id"]))
@@ -373,14 +377,12 @@ class _WatchTable:
     def __init__(self) -> None:
         self.rows: Final[dict[str, _WatchRow]] = {}
 
-    async def create_many(self, data: Sequence[Mapping[str, object]], *, skip_duplicates: bool) -> int:
-        new_rows: Final = {
-            str(row["watch_id"]): _WatchRow(**{**row, "create_context": getattr(row["create_context"], "data")})
-            for row in data
-            if row["watch_id"] not in self.rows
-        }
-        self.rows.update(new_rows)
-        return len(new_rows)
+    async def create(self, *, data: Mapping[str, object]) -> _WatchRow:
+        if data["watch_id"] in self.rows:
+            raise _duplicate_row()
+        created: Final = _WatchRow(**{**data, "create_context": getattr(data["create_context"], "data")})
+        self.rows[str(data["watch_id"])] = created
+        return created
 
     async def find_many(
         self, *, where: Mapping[str, object], take: int, order: Mapping[str, str]
@@ -1821,11 +1823,11 @@ class _FailingFirstCreatorTable(_CreatorTable):
         super().__init__()
         self.failures_left = 1
 
-    async def create_many(self, data: Sequence[Mapping[str, object]], *, skip_duplicates: bool) -> int:
+    async def create(self, *, data: Mapping[str, object]) -> _CreatorRow:
         if self.failures_left > 0:
             self.failures_left -= 1
             raise ConnectionError("database unavailable")
-        return await super().create_many(data, skip_duplicates=skip_duplicates)
+        return await super().create(data=data)
 
 
 class _HeldSleeps:
@@ -2025,9 +2027,9 @@ class _HangingCreatorTable(_CreatorTable):
         super().__init__()
         self.answer: Final = asyncio.Event()
 
-    async def create_many(self, data: Sequence[Mapping[str, object]], *, skip_duplicates: bool) -> int:
+    async def create(self, *, data: Mapping[str, object]) -> _CreatorRow:
         await self.answer.wait()
-        return await super().create_many(data, skip_duplicates=skip_duplicates)
+        return await super().create(data=data)
 
 
 @pytest.mark.asyncio
@@ -2050,10 +2052,10 @@ class _SlowRunTable(_RunTable):
         self.slow_field: Final = slow_field
         self.answer: Final = asyncio.Event()
 
-    async def create_many(self, data: Sequence[Mapping[str, object]], *, skip_duplicates: bool) -> int:
-        if not self.answer.is_set() and any(row.get(self.slow_field) is not None for row in data):
+    async def create(self, *, data: Mapping[str, object]) -> _RunRow:
+        if not self.answer.is_set() and data.get(self.slow_field) is not None:
             await self.answer.wait()
-        return await super().create_many(data, skip_duplicates=skip_duplicates)
+        return await super().create(data=data)
 
 
 @pytest.mark.asyncio
@@ -2130,6 +2132,41 @@ async def test_a_delete_answers_without_waiting_for_its_creator_record_to_be_for
     await _until(lambda: AUTOMATION_ID not in creators.rows)
 
     assert answered_after < 1, "the delete waited on removing the creator row"
+
+
+class _FailingFirstRunRecordTable(_RunTable):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures_left = 1
+
+    async def create(self, *, data: Mapping[str, object]) -> _RunRow:
+        if self.failures_left > 0 and data.get("invoked_by") is not None:
+            self.failures_left -= 1
+            raise ConnectionError("database unavailable")
+        return await super().create(data=data)
+
+
+@pytest.mark.asyncio
+async def test_a_run_now_whose_record_fails_once_is_retried_and_bills_the_key_that_sent_it(
+    local_model_cost_map: None,
+):
+    runs: Final = _FailingFirstRunRecordTable()
+    proxy: Final = _proxy(_AgentsApi(_manual_run_replies("ainv_manual_1")), runs=runs)
+    await _create_automation(proxy)
+    await _relay(
+        proxy,
+        f"{AUTOMATIONS_URL}/{AUTOMATION_ID}/invocations",
+        {},
+        _invocation("ainv_manual_1", None, status="queued", manual=True),
+        key_hash=OTHER_KEY_HASH,
+        team_id=OTHER_TEAM_ID,
+    )
+    await _until(lambda: "ainv_manual_1" in runs.rows)
+
+    await proxy.sweep().sweep()
+    billed: Final = await proxy.billed()
+
+    assert billed["ainv_manual_1"]["api_key"] == OTHER_KEY_HASH
 
 
 class _FailingFirstUpdateCreatorTable(_CreatorTable):

@@ -563,7 +563,7 @@ class PassThroughEndpointLogging:
             )
         if invoked is not None:
             _ = await asyncio.gather(
-                self.agents_automation_runs.track(invoked.automation_id, invoked.invocation_id, calling_key),
+                self._track_or_retry(invoked.automation_id, invoked.invocation_id, calling_key),
                 self.agents_automation_creators.next_sweep_at(invoked.automation_id, _SWEEP_NOW),
             )
 
@@ -574,6 +574,19 @@ class PassThroughEndpointLogging:
             lambda: self._register_late(creator, first_due),
             logging.ERROR,
             f"gave up recording the creator of automation {creator.automation_id}, so its runs stay unbilled",
+        )
+
+    async def _track_or_retry(self, automation_id: str, invocation_id: str, invoker: AgentsAutomationPayer) -> None:
+        def track() -> Awaitable[bool]:
+            return self.agents_automation_runs.track(automation_id, invocation_id, invoker)
+
+        if await track():
+            return
+        self._retry_in_background(
+            track,
+            logging.WARNING,
+            f"gave up recording who started run {invocation_id}, so it bills the key that held automation "
+            f"{automation_id} then",
         )
 
     async def _register_late(self, creator: AgentsAutomationCreator, first_due: int | None) -> bool:

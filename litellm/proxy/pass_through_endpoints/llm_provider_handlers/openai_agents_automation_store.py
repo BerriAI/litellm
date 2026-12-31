@@ -210,9 +210,7 @@ class _Reassigned(TypedDict):
 
 
 class AgentsAutomationCreatorTable(Protocol):
-    def create_many(
-        self, data: Sequence[_NewCreatorRow | _ChangedBeforeCreatorRow], *, skip_duplicates: bool
-    ) -> Awaitable[int]: ...
+    def create(self, *, data: _NewCreatorRow | _ChangedBeforeCreatorRow) -> Awaitable[object]: ...
 
     def find_unique(self, *, where: _CreatorKey) -> Awaitable[_CreatorRow | None]: ...
 
@@ -339,6 +337,16 @@ def _running(query: Awaitable[_Result]) -> "asyncio.Future[_Result]":
     return running
 
 
+async def _insert_once(insert: Awaitable[object]) -> int:
+    from prisma.errors import UniqueViolationError  # noqa: PLC0415  # prisma loads with the database client
+
+    try:
+        _ = await insert
+    except UniqueViolationError:
+        return 0
+    return 1
+
+
 async def _bounded(query: Awaitable[_Result], timeout_seconds: float) -> _Result:
     running: Final = _running(query)
     finished, _ = await asyncio.wait((running,), timeout=timeout_seconds)
@@ -363,7 +371,7 @@ class PrismaAgentsAutomationCreatorStore:
             poll_lease_expires_at=datetime.fromtimestamp(first_due or 0, tz=timezone.utc),
         )
         inserted: Final = await self._query(
-            lambda table: table.create_many([new_row], skip_duplicates=True),
+            lambda table: _insert_once(table.create(data=new_row)),
             None,
             f"record the creator of automation {creator.automation_id}, so its runs stay unbilled until a retry",
         )
@@ -545,9 +553,9 @@ class PrismaAgentsAutomationCreatorStore:
         attempts_left: int,
     ) -> bool:
         inserted: Final = await self._query(
-            lambda table: table.create_many(
-                [
-                    _ChangedBeforeCreatorRow(
+            lambda table: _insert_once(
+                table.create(
+                    data=_ChangedBeforeCreatorRow(
                         automation_id=automation_id,
                         upstream_url=upstream_url,
                         upstream_origin=upstream_origin(upstream_url),
@@ -555,8 +563,7 @@ class PrismaAgentsAutomationCreatorStore:
                         creator_unknown_before=changed_at,
                         poll_lease_expires_at=_waiting_for_creator_until(changed_at),
                     )
-                ],
-                skip_duplicates=True,
+                )
             ),
             None,
             f"record the key that changed automation {automation_id} before its creator was recorded",
@@ -636,7 +643,7 @@ class _ClaimedAt(TypedDict):
 
 
 class AgentsAutomationRunTable(Protocol):
-    def create_many(self, data: Sequence[_NewRunRow | _ClaimedRunRow], *, skip_duplicates: bool) -> Awaitable[int]: ...
+    def create(self, *, data: _NewRunRow | _ClaimedRunRow) -> Awaitable[object]: ...
 
     def update_many(self, *, data: _ClaimedAt, where: _UnclaimedRun | _RunKey) -> Awaitable[int]: ...
 
@@ -662,7 +669,7 @@ INVOKER_UNREAD: Final = InvokerUnread()
 
 
 class AgentsAutomationRunStore(Protocol):
-    async def track(self, automation_id: str, invocation_id: str, invoker: AgentsAutomationPayer) -> None: ...
+    async def track(self, automation_id: str, invocation_id: str, invoker: AgentsAutomationPayer) -> bool: ...
 
     async def invoker(self, invocation_id: str) -> AgentsAutomationPayer | None | InvokerUnread: ...
 
@@ -693,19 +700,21 @@ class PrismaAgentsAutomationRunStore:
     timeout_seconds: float = BACKGROUND_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS
     now: Callable[[], datetime] = _now
 
-    async def track(self, automation_id: str, invocation_id: str, invoker: AgentsAutomationPayer) -> None:
-        _ = await self._query(
-            lambda table: table.create_many(
-                [
-                    _NewRunRow(
+    async def track(self, automation_id: str, invocation_id: str, invoker: AgentsAutomationPayer) -> bool:
+        if self.table() is None:
+            return True
+        recorded: Final = await self._query(
+            lambda table: _insert_once(
+                table.create(
+                    data=_NewRunRow(
                         invocation_id=invocation_id, automation_id=automation_id, invoked_by=_stored_payer(invoker)
                     )
-                ],
-                skip_duplicates=True,
+                )
             ),
-            f"record run {invocation_id} of automation {automation_id}, so it bills the automation's creator and a "
-            "delete right after it may miss it",
+            f"record run {invocation_id} of automation {automation_id}, so it bills the automation's creator unless "
+            "a retry records it first",
         )
+        return not isinstance(recorded, _RunTableUnavailable)
 
     async def invoker(self, invocation_id: str) -> AgentsAutomationPayer | None | InvokerUnread:
         row: Final = await self._query(
@@ -729,9 +738,10 @@ class PrismaAgentsAutomationRunStore:
     async def claim(self, automation_id: str, invocation_id: str) -> ClaimOutcome:
         claimed_at: Final = self.now()
         inserted: Final = await self._claiming(
-            lambda table: table.create_many(
-                [_ClaimedRunRow(invocation_id=invocation_id, automation_id=automation_id, claimed_at=claimed_at)],
-                skip_duplicates=True,
+            lambda table: _insert_once(
+                table.create(
+                    data=_ClaimedRunRow(invocation_id=invocation_id, automation_id=automation_id, claimed_at=claimed_at)
+                )
             ),
             invocation_id,
             f"claim run {invocation_id} of automation {automation_id}",
@@ -887,7 +897,7 @@ class _WatchRecheck(TypedDict):
 
 
 class AgentsAutomationWatchTable(Protocol):
-    def create_many(self, data: Sequence[_NewWatchRow], *, skip_duplicates: bool) -> Awaitable[int]: ...
+    def create(self, *, data: _NewWatchRow) -> Awaitable[object]: ...
 
     def find_many(
         self, *, where: _DueWatches, take: int, order: _WatchLeaseOrder
@@ -957,7 +967,7 @@ class PrismaAgentsAutomationWatchStore:
             sweep_lease_expires_at=sweep_after,
         )
         await self._query(
-            lambda table: table.create_many([new_row], skip_duplicates=True),
+            lambda table: _insert_once(table.create(data=new_row)),
             0,
             f"record the turn on session {watch.session_id} that can create automations, so a restart during it "
             "leaves them unbilled",
