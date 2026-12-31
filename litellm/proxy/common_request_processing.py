@@ -6099,7 +6099,8 @@ class ProxyBaseLLMRequestProcessing:
         that override async_post_call_success_hook directly run here, including those
         that implement apply_guardrail but keep their native lifecycle hooks.
 
-        This is audit-only — content has already been delivered to the client.
+        The client already has the reply, so a guardrail here sees the text the client
+        was served and a rewrite it makes reaches only the logs.
 
         Extracted as a static method so tests can call the production
         implementation directly rather than reimplementing the closure.
