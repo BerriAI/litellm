@@ -36,6 +36,7 @@ UNRESTORABLE_TOKEN_MAP: Final = (
 _HTML_SAFE: Final = str.maketrans({"<": "\\u003c", ">": "\\u003e", "&": "\\u0026"})
 _VALUES: Final = TypeAdapter(dict[Annotated[str, Field(min_length=1)], str], config=ConfigDict(strict=True))
 _JSON_STRINGS: Final = re.compile(r'("(?:[^"\\]+|\\.)*(?:"|\\?\Z))', re.DOTALL)
+_MEMBER_SEPARATOR: Final = re.compile(r"\s*:")
 _JSON_STRING: Final = TypeAdapter(str)
 _JSON_DOCUMENT: Final[TypeAdapter[Mapping[str, object] | tuple[object, ...]]] = TypeAdapter(
     Mapping[str, object] | tuple[object, ...]
@@ -264,7 +265,12 @@ def restored_json(document: str, token_map: TokenMap) -> str:
 
 
 def restored_json_fields(document: str, token_map: TokenMap) -> str:
-    return _JSON_STRINGS.sub(lambda field: _restored_part(field.group(), token_map, strings_only=True), document)
+    def restore(field: re.Match[str]) -> str:
+        if _MEMBER_SEPARATOR.match(document, field.end()):
+            return field.group()
+        return _restored_part(field.group(), token_map, strings_only=True)
+
+    return _JSON_STRINGS.sub(restore, document)
 
 
 def restored_json_reply(text: str, token_map: TokenMap, *, strings_only: bool = False) -> str:
@@ -286,6 +292,7 @@ class StreamingJsonReply:
         self._document: bool | None = None
         self._quoted = False
         self._start_of_string = False
+        self._possible_key = False
         self._nested: StringIO | None = None
         self._wait = False
 
@@ -294,7 +301,10 @@ class StreamingJsonReply:
         return self._wait or self._nested is not None or self._value.has_pending
 
     def _piece(self, piece: str, *, boundary: bool) -> str:
-        if self._quoted and self._start_of_string and piece:
+        if not self._quoted and (syntax := piece.rstrip()):
+            self._possible_key = syntax.endswith(("{", ","))
+        string_value: Final = self._quoted and not self._possible_key
+        if string_value and self._start_of_string and piece:
             self._start_of_string = False
             if piece[0].isspace():
                 self._wait = True
@@ -312,7 +322,7 @@ class StreamingJsonReply:
             self._wait = candidate != prose
             return "" if self._wait else candidate
         settled: Final = self._value.append(piece) + (self._value.finish() if boundary else "")
-        if self._quoted:
+        if string_value:
             return settled
         raw: Final = self._outside + piece
         if not raw.startswith(settled) or (not self._value.has_pending and raw != settled):

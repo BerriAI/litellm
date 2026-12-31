@@ -294,6 +294,17 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
             return Reply(content_type="text/event-stream", chunks=(opening, b""), abort_after=1)
         sent: Final = json.dumps(body.get("messages") or body.get("input"), ensure_ascii=False)
         placeholders: Final = list(dict.fromkeys(_PLACEHOLDERS.findall(sent)))
+        if request.target == "/v1/responses" and "keep the declared field names" in sent:
+            fields: Final[dict[str, JsonValue]] = {"42": "first", NAME: "second", "value": "42"}
+            document: Final[dict[str, JsonValue]] = {"fields": fields, "body": json.dumps(fields)}
+            return responses_backend(
+                "fields",
+                stream=body.get("stream") is True,
+                name="lookup_profile",
+                arguments=document,
+                text=json.dumps(document) if body.get("text") else None,
+                argument_chunk_size=3,
+            )(request)
         if request.target == "/v1/responses" and "return prose despite the format" in sent:
             return responses_backend("prose", stream=body.get("stream") is True, text="[DOMAIN_1] is missing")(request)
         if request.target == "/v1/responses" and NUMERIC_ALIAS in sent:
@@ -1210,6 +1221,50 @@ def test_concurrent_responses_with_the_same_call_id_restore_each_requests_value(
     with ThreadPoolExecutor(max_workers=2) as pool:
         results: Final = tuple(pool.map(lookup, (EMAIL, OTHER_EMAIL)))
     assert results == ({"who": [EMAIL]}, {"who": [OTHER_EMAIL]})
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+@pytest.mark.parametrize("tool", [False, True], ids=["structured-text", "function-arguments"])
+def test_responses_preserve_declared_field_names_including_embedded_json(rig: Rig, stream: bool, tool: bool) -> None:
+    format_fields: Final[dict[str, JsonValue]] = (
+        {"tools": [{"type": "function", "name": "lookup_profile", "parameters": {"type": "object"}}]}
+        if tool
+        else {"text": {"format": {"type": "json_object"}}}
+    )
+    response: Final = rig.gateway.request(
+        "POST",
+        "/v1/responses",
+        {
+            "model": MODEL,
+            "input": f"{NAME}, keep the declared field names",
+            "stream": stream,
+            "guardrails": [TOKEN_MAP_NUMBER],
+            **format_fields,
+        },
+    )
+    assert response.status_code == 200, response.text
+    events: Final = _payloads(response.text, stream)
+    terminal: Final = object_value(events[-1]["response"]) if stream else events[0]
+    (item,) = list_value(terminal["output"])
+
+    def reply_text() -> str:
+        if tool:
+            return ResponseFunctionToolCall.model_validate(item).arguments
+        (part,) = list_value(object_value(item)["content"])
+        return ResponseOutputText.model_validate(part).text
+
+    text: Final = reply_text()
+    decoded: Final = json.loads(text)
+    expected: Final = {"42": "first", NAME: "second", "value": NAME}
+    assert decoded["fields"] == expected
+    assert json.loads(decoded["body"]) == expected
+    if stream:
+        event_type: Final = "response.function_call_arguments" if tool else "response.output_text"
+        pieces: Final = (str(e["delta"]) for e in events if e["type"] == f"{event_type}.delta")
+        assert "".join(pieces) == text
+        if tool:
+            (done,) = (e["arguments"] for e in events if e["type"] == f"{event_type}.done")
+            assert done == text
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
