@@ -10290,3 +10290,33 @@ async def test_a_refused_agentic_turn_is_never_served_from_the_response_cache(mo
             await asyncio.sleep(0.2)
 
     assert upstream.call_count == 4
+
+
+@pytest.mark.asyncio
+async def test_a_refused_responses_turn_that_still_holds_text_is_served_from_the_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.caching.caching import Cache
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_ServerSideLookupLoop()])
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    request: Final = {
+        "input": [{"role": "user", "content": "What is the code of rec-0317?"}],
+        "tools": [{"type": "function", "name": "lookup_rows", "parameters": {"type": "object", "properties": {}}}],
+        "max_agentic_loops": 1,
+        "api_key": "sk-test",
+    }
+    with respx.mock(assert_all_called=True) as router:
+        upstream: Final = router.post("https://api.openai.com/v1/responses").mock(
+            side_effect=[
+                httpx.Response(200, json=_lookup_round("call_1", 100, 20)),
+                httpx.Response(200, json=_lookup_round("call_2", 150, 30, text="Let me look that up")),
+            ]
+        )
+        first: Final = await litellm.aresponses(model="openai/gpt-6.3-astra", caching=True, **request)
+        await asyncio.sleep(0.2)
+        repeat: Final = await litellm.aresponses(model="openai/gpt-6.3-astra", caching=True, **request)
+
+    assert upstream.call_count == 2
+    assert (first.output_text, repeat.output_text) == ("Let me look that up", "Let me look that up")

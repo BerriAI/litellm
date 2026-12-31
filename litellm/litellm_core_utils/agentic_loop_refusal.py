@@ -130,6 +130,26 @@ def recorded_agentic_loop_refusal(response: object) -> AgenticLoopRefusal | None
     return refusal if isinstance(refusal, AgenticLoopRefusal) else None
 
 
+_ANSWERING_ITEM_TYPES: Final = frozenset(
+    {"function_call", "custom_tool_call", "tool_search_call", "tool_search_output"}
+)
+
+
+def _holds_an_answer(item: object) -> bool:
+    item_type: Final = message_field(item, "type")
+    if item_type in _ANSWERING_ITEM_TYPES:
+        return True
+    return item_type == "message" and any(
+        message_field(part, "text") for part in parts_of(message_field(item, "content"))
+    )
+
+
+def refused_without_an_answer(response: ResponsesAPIResponse) -> bool:
+    return recorded_agentic_loop_refusal(response) is not None and not any(
+        map(_holds_an_answer, parts_of(message_field(response, "output")))
+    )
+
+
 def _is_refused_chat_tool_call(call: object, refused_ids: frozenset[str], refused_names: frozenset[str]) -> bool:
     name: Final = message_field(message_field(call, "function"), "name")
     return is_refused_call(message_field(call, "id"), name, refused_ids, refused_names)
