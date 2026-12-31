@@ -1092,6 +1092,22 @@ def _shared_provider_keys(deployment: Deployment) -> tuple[str, ...]:
     model: Final = deployment.litellm_params.model
     provider: Final = deployment.litellm_params.custom_llm_provider or inferred_provider(model)
     if provider is None:
+        return _local_shared_provider_keys(deployment)
+    return _non_blank_keys(
+        (
+            *_local_shared_provider_keys(deployment),
+            *(_resolved_key(lookup, model, provider) for lookup in (_routing_key, _model_info_key)),
+        )
+    )
+
+
+def _local_shared_provider_keys(deployment: Deployment) -> tuple[str, ...]:
+    """The shared keys read without a provider lookup, which can reach a secret manager over the network: the global
+    litellm key, the provider's own key setting, and its key variables in the environment."""
+    provider: Final = deployment.litellm_params.custom_llm_provider or inferred_provider(
+        deployment.litellm_params.model
+    )
+    if provider is None:
         return _non_blank_keys((litellm.api_key,))
     from litellm.utils import (
         _ALTERNATE_KEY_ENV_VARS,  # pyright: ignore[reportPrivateUsage]  # the names validate_environment accepts
@@ -1103,7 +1119,6 @@ def _shared_provider_keys(deployment: Deployment) -> tuple[str, ...]:
             litellm.api_key,
             getattr(litellm, f"{provider}_key", None),
             *(os.environ.get(name) for name in (variable, *_ALTERNATE_KEY_ENV_VARS.get(variable, ()))),
-            *(_resolved_key(lookup, model, provider) for lookup in (_routing_key, _model_info_key)),
         )
     )
 
@@ -1184,21 +1199,35 @@ def is_caller_credential_failure(
     return any(
         call_params.get(field.name) != _configured_value(configured_by_precedence, field) for field in sent
     ) or not _configured_credential_headers(
-        _with_shared_provider_keys(configured_by_precedence, deployment),
+        _with_process_credentials(configured_by_precedence, deployment, provider or ""),
         provider or "",
         deployment.litellm_params.model,
         call_type,
     ).issuperset(sent_headers)
 
 
-def _with_shared_provider_keys(
-    sources: tuple[Mapping[str, object], ...], deployment: Deployment
+def _with_process_credentials(
+    sources: tuple[Mapping[str, object], ...], deployment: Deployment, provider: str
 ) -> tuple[Mapping[str, object], ...]:
-    """The configured sources, plus the process's shared provider keys a call authenticates with when none of them sets
-    an ``api_key``, so a caller header holding the deployment's own process key counts as the deployment's."""
-    if _first_configured(sources, "api_key") is not None:
-        return sources
-    return (*sources, *(MappingProxyType({"api_key": key}) for key in _shared_provider_keys(deployment)))
+    """The configured sources, plus what the process holds for every call when none of them sets it: its shared
+    provider keys for a keyless deployment, and for OpenAI its global organization. A caller header holding the same
+    value as the deployment's own then counts as the deployment's."""
+    keys: Final = () if _first_configured(sources, "api_key") is not None else _local_shared_provider_keys(deployment)
+    orgs: Final = (
+        _local_process_organizations()
+        if provider in _OPENAI_PROVIDERS and _first_configured(sources, "organization") is None
+        else ()
+    )
+    return (
+        *sources,
+        *(MappingProxyType({"api_key": key}) for key in keys),
+        *(MappingProxyType({"organization": org}) for org in orgs),
+    )
+
+
+def _local_process_organizations() -> tuple[str, ...]:
+    """The organization an OpenAI call sends when nothing configures one, read without a secret manager lookup."""
+    return _non_blank_keys((litellm.organization, os.environ.get("OPENAI_ORGANIZATION")))
 
 
 def _caller_credential_headers(
@@ -1490,9 +1519,11 @@ def _merges_headers_in_any_case(
     call_type: object, provider: str, deployment: Deployment, call_params: Mapping[str, object]
 ) -> bool:
     """Whether the call replaces a caller's ``headers`` entry with an ``extra_headers`` one in any letter case, as the
-    Responses API does, a Messages call the dispatcher sends there included. Elsewhere both spellings go out."""
+    Responses API does, a chat or Messages call litellm sends there included. Elsewhere both spellings go out."""
     if call_type in _RESPONSES_CALL_TYPES:
         return True
+    if call_type in _CHAT_CALL_TYPES or call_type in _TEXT_COMPLETION_CALL_TYPES:
+        return _chat_runs_on_responses(call_type, provider, deployment, call_params)
     if call_type not in _NATIVE_MESSAGES_CALL_TYPES:
         return False
     from litellm.messages.dispatch import (
@@ -1517,6 +1548,36 @@ def _merges_headers_in_any_case(
         stop_sequences or None,
     )
     return target is Target.RESPONSES
+
+
+def _chat_runs_on_responses(
+    call_type: object, provider: str, deployment: Deployment, call_params: Mapping[str, object]
+) -> bool:
+    """Whether completion sends this chat or text completion to the Responses API, read with the same bridge check from
+    the deployment and the request's own tools and reasoning effort."""
+    from litellm.responses.bridge_check import responses_api_bridge_check
+
+    model: Final = deployment.litellm_params.model.removeprefix(f"{provider}/")
+    runs_under: Final = (
+        text_completion_provider(model, provider) if call_type in _TEXT_COMPLETION_CALL_TYPES else provider
+    )
+    sent_tools: Final = call_params.get("tools")
+    tools: Final = (
+        tuple(tool for tool in map(as_str_mapping, _OBJECTS_ADAPTER.validate_python(sent_tools)) if tool is not None)
+        if isinstance(sent_tools, (list, tuple))
+        else ()
+    )
+    effort: Final = call_params.get("reasoning_effort")
+    model_info, _ = responses_api_bridge_check(
+        model=model,
+        custom_llm_provider=runs_under,
+        tools=tools or None,
+        reasoning_effort=effort if isinstance(effort, str) else None,
+        api_base=deployment.litellm_params.api_base,
+        deployment_model_info=deployment.model_info.model_dump(exclude_none=True),
+        model_is_provider_local=True,
+    )
+    return model_info.get("mode") == "responses"
 
 
 def _header_key(name: str, any_case: bool) -> str:

@@ -5346,6 +5346,61 @@ def test_a_caller_header_the_deployment_extra_headers_set_is_judged_by_how_the_r
 
 
 @pytest.mark.parametrize(
+    ("model", "route_all_chat_to_responses", "caller_failure"),
+    [
+        pytest.param("openai/responses/gpt-6.2-sol", False, False, id="responses_prefix_model"),
+        pytest.param("openai/gpt-6.2-sol", True, False, id="all_openai_chat_routed_to_responses"),
+        pytest.param("openai/gpt-6.2-sol", False, True, id="chat_completions"),
+    ],
+)
+def test_a_chat_call_litellm_runs_on_responses_replaces_a_caller_header_in_any_letter_case(
+    model: str, route_all_chat_to_responses: bool, caller_failure: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "route_all_chat_openai_to_responses", route_all_chat_to_responses)
+    deployment: Final = Deployment(
+        model_name="shared-model",
+        litellm_params={
+            "model": model,
+            "api_key": "configured-key",
+            "extra_headers": {"OpenAI-Organization": "org-configured"},
+        },
+    )
+    details: Final = {
+        "litellm_params": {"headers": {"openai-organization": "org-caller"}},
+        "call_type": "acompletion",
+    }
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _ORGANIZATION_REJECTED) is caller_failure
+
+
+@pytest.mark.parametrize(
+    ("caller_org", "caller_failure"),
+    [
+        pytest.param("org-process", False, id="caller_sends_the_process_org"),
+        pytest.param("org-caller", True, id="caller_sends_its_own_org"),
+    ],
+)
+@pytest.mark.parametrize("source", ["litellm.organization", "OPENAI_ORGANIZATION"])
+def test_a_caller_org_header_equal_to_the_process_org_an_unconfigured_deployment_sends_is_the_deployment_own(
+    caller_org: str, caller_failure: bool, source: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "organization", "org-process" if source == "litellm.organization" else None)
+    if source == "OPENAI_ORGANIZATION":
+        monkeypatch.setenv("OPENAI_ORGANIZATION", "org-process")
+    else:
+        monkeypatch.delenv("OPENAI_ORGANIZATION", raising=False)
+    deployment: Final = Deployment(
+        model_name="shared-model", litellm_params={"model": "openai/gpt-6.2-sol", "api_key": "configured-key"}
+    )
+    details: Final = {
+        "litellm_params": {"extra_headers": {"OpenAI-Organization": caller_org}},
+        "call_type": "acompletion",
+    }
+
+    assert is_caller_credential_failure(deployment, {}, details, 401, _ORGANIZATION_REJECTED) is caller_failure
+
+
+@pytest.mark.parametrize(
     ("caller_key", "caller_failure"),
     [
         pytest.param("process-revoked-key", False, id="caller_sends_the_process_key"),
