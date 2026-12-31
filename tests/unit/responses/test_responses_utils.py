@@ -1,6 +1,7 @@
 import base64
 import json
 from importlib import import_module
+from types import SimpleNamespace
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -1351,3 +1352,43 @@ def test_held_by_a_provider_is_true_only_for_a_turn_a_responses_api_provider_sto
     response_id: str, held: bool
 ) -> None:
     assert held_by_a_provider(response_id) is held
+
+
+def _shell_call(environment: object) -> dict[str, object]:
+    return {
+        "type": "shell_call",
+        "id": "sh_1",
+        "call_id": "call_1",
+        "action": {"commands": ["ls"]},
+        "environment": environment,
+        "status": "completed",
+    }
+
+
+@pytest.mark.parametrize(
+    ("item", "collected"),
+    [
+        (_shell_call({"type": "container_reference", "container_id": "cntr_shell"}), ["cntr_shell"]),
+        (_shell_call({"type": "local"}), []),
+        (_shell_call(None), []),
+        ({"type": "function_call", "environment": {"type": "container_reference", "container_id": "cntr_x"}}, []),
+        ({"type": "code_interpreter_call", "id": "ci_1", "container_id": "cntr_code"}, ["cntr_code"]),
+    ],
+    ids=["shell-container", "shell-local", "shell-no-environment", "not-a-shell-call", "code-interpreter"],
+)
+def test_collect_container_ids_reads_the_container_a_shell_call_ran_in(
+    item: dict[str, object], collected: list[str]
+) -> None:
+    assert ResponsesAPIRequestUtils.collect_container_ids_from_responses_response({"output": [item]}) == collected
+
+
+def test_collect_container_ids_reads_a_typed_shell_call_from_the_sdk() -> None:
+    from openai.types.responses.response_function_shell_tool_call import ResponseFunctionShellToolCall
+
+    typed: Final = ResponseFunctionShellToolCall.model_validate(
+        _shell_call({"type": "container_reference", "container_id": "cntr_typed"})
+    )
+
+    assert ResponsesAPIRequestUtils.collect_container_ids_from_responses_response(SimpleNamespace(output=[typed])) == [
+        "cntr_typed"
+    ]

@@ -3301,47 +3301,86 @@ _REPLAYED_CONTAINER_CALL: Final = MappingProxyType(
 )
 
 
-def _code_interpreter_turn(_request: httpx.Request) -> httpx.Response:
-    completed: Final = {
-        "type": "response.completed",
-        "sequence_number": 1,
-        "response": {
-            "id": "resp_made_a_container",
-            "object": "response",
-            "created_at": 1,
-            "status": "completed",
-            "model": "grok-4",
-            "output": [
-                {
-                    "type": "code_interpreter_call",
-                    "id": "ci_1",
-                    "status": "completed",
-                    "code": "print(1)",
-                    "container_id": "cntr_made_on_the_socket",
-                    "outputs": [],
-                }
-            ],
-            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
-        },
+_MADE_CONTAINER: Final = "cntr_made_on_the_socket"
+_AUTO_CONTAINER_TOOLS: Final = MappingProxyType(
+    {
+        "code_interpreter": {"type": "code_interpreter", "container": {"type": "auto"}},
+        "shell": {"type": "shell", "environment": {"type": "container_auto"}},
     }
-    return httpx.Response(
-        200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps(completed)}\n\n"
-    )
+)
 
 
-def _socket_turn(websocket: WebSocketTestSession, tools: list[dict[str, object]]) -> Mapping[str, object]:
-    websocket.send_json({"type": "response.create", "model": "sandbox-model", "input": "run it", "tools": tools})
+def _container_made_by(kind: str) -> dict[str, object]:
+    if kind == "shell":
+        return {
+            "type": "shell_call",
+            "id": "sh_1",
+            "call_id": "call_1",
+            "action": {"commands": ["ls /mnt/data"]},
+            "environment": {"type": "container_reference", "container_id": _MADE_CONTAINER},
+            "status": "completed",
+        }
+    return {
+        "type": "code_interpreter_call",
+        "id": "ci_1",
+        "status": "completed",
+        "code": "print(1)",
+        "container_id": _MADE_CONTAINER,
+        "outputs": [],
+    }
+
+
+def _provider_turn(kind: str) -> Callable[[httpx.Request], httpx.Response]:
+    def turn(_request: httpx.Request) -> httpx.Response:
+        completed: Final = {
+            "type": "response.completed",
+            "sequence_number": 1,
+            "response": {
+                "id": "resp_made_a_container",
+                "object": "response",
+                "created_at": 1,
+                "status": "completed",
+                "model": "grok-4",
+                "output": [_container_made_by(kind)],
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+            },
+        }
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps(completed)}\n\n"
+        )
+
+    return turn
+
+
+def _socket_turn(
+    websocket: WebSocketTestSession, tools: list[dict[str, object]], input_items: object = "run it"
+) -> Mapping[str, object]:
+    websocket.send_json({"type": "response.create", "model": "sandbox-model", "input": input_items, "tools": tools})
     return next(event for event in iter(websocket.receive_json, None) if event["type"] in _TURN_ENDINGS)
 
 
 def _made_container_id(ending: Mapping[str, object]) -> str:
     response: Final = ending["response"]
     assert isinstance(response, dict)
-    return next(item["container_id"] for item in response["output"] if item["type"] == "code_interpreter_call")
+    item: Final = response["output"][0]
+    return item["environment"]["container_id"] if item["type"] == "shell_call" else item["container_id"]
 
 
+def _tool_naming(kind: str, container_id: str) -> dict[str, object]:
+    if kind == "shell":
+        return {"type": "shell", "environment": {"type": "container_reference", "container_id": container_id}}
+    return {"type": "code_interpreter", "container": container_id}
+
+
+def _replaying(made: Mapping[str, object]) -> list[object]:
+    response: Final = made["response"]
+    assert isinstance(response, dict)
+    return [*response["output"], {"role": "user", "content": "write a file"}]
+
+
+@pytest.mark.parametrize("kind", ["code_interpreter", "shell"])
 def test_a_container_a_websocket_turn_made_stays_usable_by_its_key_and_no_one_else(
-    monkeypatch: pytest.MonkeyPatch, container_owners: ContainerOwners
+    monkeypatch: pytest.MonkeyPatch, container_owners: ContainerOwners, kind: str
 ) -> None:
     import litellm.proxy.proxy_server as ps
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth, user_api_key_auth_websocket
@@ -3372,20 +3411,20 @@ def test_a_container_a_websocket_turn_made_stays_usable_by_its_key_and_no_one_el
         return TestClient(app).websocket_connect("/v1/responses")
 
     with respx.mock(assert_all_called=False) as transport:
-        transport.post(url__startswith=_SANDBOX_PROVIDER_BASE).mock(side_effect=_code_interpreter_turn)
+        transport.post(url__startswith=_SANDBOX_PROVIDER_BASE).mock(side_effect=_provider_turn(kind))
         with socket_as(owner) as websocket:
-            made: Final = _socket_turn(websocket, [{"type": "code_interpreter", "container": {"type": "auto"}}])
+            made: Final = _socket_turn(websocket, [dict(_AUTO_CONTAINER_TOOLS[kind])])
             container_id: Final = _made_container_id(made)
-            reused: Final = _socket_turn(websocket, [{"type": "code_interpreter", "container": container_id}])
+            reused: Final = _socket_turn(websocket, [_tool_naming(kind, container_id)])
+            replayed: Final = _socket_turn(websocket, [dict(_AUTO_CONTAINER_TOOLS[kind])], _replaying(made))
         with socket_as(stranger) as websocket:
-            refused: Final = _socket_turn(websocket, [{"type": "code_interpreter", "container": container_id}])
+            refused: Final = _socket_turn(websocket, [_tool_naming(kind, container_id)])
+            refused_replay: Final = _socket_turn(websocket, [dict(_AUTO_CONTAINER_TOOLS[kind])], _replaying(made))
 
     async def http_refusal(caller: UserAPIKeyAuth) -> int | None:
         try:
             await refuse_code_interpreter_containers_the_key_may_not_use(
-                {"model": "sandbox-model", "tools": [{"type": "code_interpreter", "container": container_id}]},
-                caller,
-                router,
+                {"model": "sandbox-model", "tools": [_tool_naming(kind, container_id)]}, caller, router
             )
         except HTTPException as refusal:
             return refusal.status_code
@@ -3398,7 +3437,8 @@ def test_a_container_a_websocket_turn_made_stays_usable_by_its_key_and_no_one_el
             return refusal.status_code
         return None
 
-    assert (made["type"], reused["type"], refused["type"]) == ("response.completed", "response.completed", "error")
+    assert (made["type"], reused["type"], replayed["type"]) == ("response.completed",) * 3
+    assert (refused["type"], refused_replay["type"]) == ("error", "error")
     assert asyncio.run(http_refusal(owner)) is None
     assert asyncio.run(http_refusal(stranger)) == 403
     assert asyncio.run(route_refusal(owner)) is None

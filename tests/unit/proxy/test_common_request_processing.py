@@ -21313,6 +21313,100 @@ async def test_pre_call_skips_top_level_containers_only_when_the_sandbox_replace
     assert await outcome(_container_turn(path, carrier="shell")) == 403
 
 
+_SHELL_TURN_OUTPUT: Final = MappingProxyType(
+    {
+        "type": "shell_call",
+        "id": "sh_1",
+        "call_id": "call_1",
+        "action": {"commands": ["ls /mnt/data"]},
+        "environment": {"type": "container_reference", "container_id": "cntr_made_by_shell"},
+        "status": "completed",
+    }
+)
+
+
+def _shell_turn_response(request: httpx.Request) -> httpx.Response:
+    response: Final = {
+        "id": "resp_shell",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": "gpt-5",
+        "output": [dict(_SHELL_TURN_OUTPUT)],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    }
+    if json.loads(request.content).get("stream") is not True:
+        return httpx.Response(200, json=response)
+    completed: Final = {"type": "response.completed", "sequence_number": 1, "response": response}
+    return httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps(completed)}\n\n"
+    )
+
+
+def _made_shell_container(response: httpx.Response, stream: bool) -> str:
+    body: Final = (
+        next(
+            json.loads(line[6:])["response"]
+            for line in response.text.splitlines()
+            if line.startswith("data: {") and '"response.completed"' in line
+        )
+        if stream
+        else response.json()
+    )
+    return next(item["environment"]["container_id"] for item in body["output"] if item["type"] == "shell_call")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+async def test_a_container_a_shell_turn_made_stays_usable_by_its_owner_and_no_one_else(
+    monkeypatch: pytest.MonkeyPatch, container_owners: ContainerOwners, stream: bool
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "container-model",
+                "litellm_params": {"model": "openai/gpt-5", "api_base": _CONTAINER_PROVIDER_BASE, "api_key": "k"},
+            }
+        ],
+        num_retries=0,
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    async def post_as(caller: ProxyUserAPIKeyAuth, body: Mapping[str, object]) -> httpx.Response:
+        monkeypatch.setitem(proxy_server.app.dependency_overrides, user_api_key_auth, lambda: caller)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(proxy_server.app), base_url="http://testserver"
+        ) as client:
+            return await client.post("/v1/responses", json={"model": "container-model", "stream": stream, **body})
+
+    auto_shell: Final = {"type": "shell", "environment": {"type": "container_auto"}}
+    with respx.mock(assert_all_called=False) as transport:
+        transport.post(url__startswith=_CONTAINER_PROVIDER_BASE).mock(side_effect=_shell_turn_response)
+        made: Final = await post_as(_CONTAINER_OWNER, {"input": "list /mnt/data", "tools": [auto_shell]})
+        container_id: Final = _made_shell_container(made, stream)
+        named: Final = {
+            "input": "write a file",
+            "tools": [{"type": "shell", "environment": {"type": "container_reference", "container_id": container_id}}],
+        }
+        replayed: Final = {
+            "input": [dict(_SHELL_TURN_OUTPUT), {"role": "user", "content": "write a file"}],
+            "tools": [auto_shell],
+        }
+        statuses: Final = (
+            (await post_as(_CONTAINER_OWNER, named)).status_code,
+            (await post_as(_CONTAINER_OWNER, replayed)).status_code,
+            (await post_as(_CONTAINER_STRANGER, named)).status_code,
+            (await post_as(_CONTAINER_STRANGER, replayed)).status_code,
+        )
+
+    assert made.status_code == 200, made.text
+    assert statuses == (200, 200, 403, 403)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("has_database", [False, True], ids=["no-database", "database"])
 async def test_pre_call_checks_named_containers_only_when_the_proxy_can_record_owners(
