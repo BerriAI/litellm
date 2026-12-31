@@ -1187,13 +1187,8 @@ class CliDependencies:
     postpone_generated_client: Callable[[], PostponeOutcome] = postpone_generated_client_annotations
 
 
-def report_generated_client_postponement(outcome: PostponeOutcome) -> None:
+def warn_generated_client_not_postponed(outcome: PostponeOutcome) -> None:
     match outcome:
-        case Postponed(path=path):
-            print_startup_message(
-                f"LiteLLM Proxy: the generated Prisma client at {path} now postpones annotation evaluation, "
-                "so it loads quickly on this Python version."
-            )
         case CouldNotPostpone(path=path, reason=reason):
             print_startup_warning(
                 f"\033[1;33mLiteLLM Proxy: could not make the generated Prisma client at {path} postpone annotation "
@@ -1201,7 +1196,20 @@ def report_generated_client_postponement(outcome: PostponeOutcome) -> None:
                 "can fail the worker health check. Run `litellm --version` once as the owner of the prisma package "
                 "after `prisma generate`, or run on Python 3.13 or lower.\033[0m"
             )
-        case NotNeeded() | AlreadyPostponed():
+        case NotNeeded() | AlreadyPostponed() | Postponed():
+            pass
+        case _:
+            assert_never(outcome)
+
+
+def report_generated_client_postponement(outcome: PostponeOutcome) -> None:
+    match outcome:
+        case Postponed(path=path):
+            print_startup_message(
+                f"LiteLLM Proxy: the generated Prisma client at {path} now postpones annotation evaluation, "
+                "so it loads quickly on this Python version."
+            )
+        case NotNeeded() | AlreadyPostponed() | CouldNotPostpone():
             pass
         case _:
             assert_never(outcome)
@@ -1814,6 +1822,7 @@ def run_server(
 
     args: Final = locals()
     postponement: Final = dependencies.postpone_generated_client()
+    warn_generated_client_not_postponed(postponement)
     try:
         from litellm.proxy.auth.auth_utils import record_forwarded_allow_ips_at_server_start
         from litellm.proxy.proxy_server import (

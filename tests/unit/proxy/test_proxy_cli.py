@@ -5802,6 +5802,15 @@ def test_proxy_startup_says_nothing_about_a_generated_prisma_client_that_needs_n
     assert str(GENERATED_PRISMA_TYPES) not in output and "Prisma client" not in output, output
 
 
+def test_a_client_it_could_not_postpone_is_warned_about_before_the_config_is_read(tmp_path: Path) -> None:
+    output: Final = _boot_output(
+        tmp_path, CouldNotPostpone(path=GENERATED_PRISMA_TYPES, reason=READ_ONLY), {}, args=("--version",)
+    )
+
+    assert str(GENERATED_PRISMA_TYPES) in output and READ_ONLY in output, output
+    assert output.index(READ_ONLY) < output.index("LiteLLM: Current Version"), output
+
+
 def test_version_prints_only_the_version_after_postponing_the_generated_prisma_client(tmp_path: Path) -> None:
     output: Final = _boot_output(tmp_path, Postponed(path=GENERATED_PRISMA_TYPES), {}, args=("--version",))
 
