@@ -24573,10 +24573,45 @@
         ],
         "provider_specific_entry": {
             "dashscope_video_reference_input": "first_frame",
-            "dashscope_video_default_duration": -1
+            "dashscope_video_default_duration": -1,
+            "dashscope_video_min_duration": 2,
+            "dashscope_video_max_duration": 45,
+            "dashscope_video_media_limits": {
+                "first_frame": 1,
+                "last_frame": 1,
+                "reference_image": 50,
+                "reference_video": 10,
+                "reference_audio": 10
+            },
+            "dashscope_video_frames": {
+                "480p": {
+                    "16:9": "854x480",
+                    "4:3": "752x560",
+                    "1:1": "640x640",
+                    "3:4": "560x752",
+                    "9:16": "480x854",
+                    "21:9": "992x432"
+                },
+                "720p": {
+                    "16:9": "1280x720",
+                    "4:3": "1112x834",
+                    "1:1": "960x960",
+                    "3:4": "834x1112",
+                    "9:16": "720x1280",
+                    "21:9": "1470x630"
+                },
+                "1080p": {
+                    "16:9": "1920x1080",
+                    "4:3": "1664x1248",
+                    "1:1": "1440x1440",
+                    "3:4": "1248x1664",
+                    "9:16": "1080x1920",
+                    "21:9": "2206x946"
+                }
+            }
         },
         "metadata": {
-            "comment": "HappyWan all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain."
+            "comment": "HappyWan all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. The reference_video media type is rejected since input video seconds cannot be billed at create time."
         }
     },
     "dashscope/happywan-prime": {
@@ -24603,10 +24638,55 @@
         ],
         "provider_specific_entry": {
             "dashscope_video_reference_input": "first_frame",
-            "dashscope_video_default_duration": -1
+            "dashscope_video_default_duration": -1,
+            "dashscope_video_min_duration": 2,
+            "dashscope_video_max_duration": 45,
+            "dashscope_video_media_limits": {
+                "first_frame": 1,
+                "last_frame": 1,
+                "reference_image": 50,
+                "reference_video": 10,
+                "reference_audio": 10
+            },
+            "dashscope_video_frames": {
+                "480p": {
+                    "16:9": "854x480",
+                    "4:3": "752x560",
+                    "1:1": "640x640",
+                    "3:4": "560x752",
+                    "9:16": "480x854",
+                    "21:9": "992x432"
+                },
+                "720p": {
+                    "16:9": "1280x720",
+                    "4:3": "1112x834",
+                    "1:1": "960x960",
+                    "3:4": "834x1112",
+                    "9:16": "720x1280",
+                    "21:9": "1470x630"
+                },
+                "1080p": {
+                    "16:9": "1920x1080",
+                    "4:3": "1664x1248",
+                    "1:1": "1440x1440",
+                    "3:4": "1248x1664",
+                    "9:16": "1080x1920",
+                    "21:9": "2206x946"
+                },
+                "4k": {
+                    "16:9": "3840x2160",
+                    "4:3": "3336x2502",
+                    "1:1": "2880x2880",
+                    "3:4": "2502x3336",
+                    "9:16": "2160x3840",
+                    "21:9": "4410x1890",
+                    "UHD": "3840x2160",
+                    "DCI": "4096x2160"
+                }
+            }
         },
         "metadata": {
-            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is billed at 0.6x the output rate and is not modeled."
+            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is billed at 0.6x the output rate and is not modeled. The reference_video media type is rejected since input video seconds cannot be billed at create time."
         }
     },
     "dashscope/happywan-prime-us": {
@@ -24633,10 +24713,55 @@
         ],
         "provider_specific_entry": {
             "dashscope_video_reference_input": "first_frame",
-            "dashscope_video_default_duration": -1
+            "dashscope_video_default_duration": -1,
+            "dashscope_video_min_duration": 2,
+            "dashscope_video_max_duration": 45,
+            "dashscope_video_media_limits": {
+                "first_frame": 1,
+                "last_frame": 1,
+                "reference_image": 50,
+                "reference_video": 10,
+                "reference_audio": 10
+            },
+            "dashscope_video_frames": {
+                "480p": {
+                    "16:9": "854x480",
+                    "4:3": "752x560",
+                    "1:1": "640x640",
+                    "3:4": "560x752",
+                    "9:16": "480x854",
+                    "21:9": "992x432"
+                },
+                "720p": {
+                    "16:9": "1280x720",
+                    "4:3": "1112x834",
+                    "1:1": "960x960",
+                    "3:4": "834x1112",
+                    "9:16": "720x1280",
+                    "21:9": "1470x630"
+                },
+                "1080p": {
+                    "16:9": "1920x1080",
+                    "4:3": "1664x1248",
+                    "1:1": "1440x1440",
+                    "3:4": "1248x1664",
+                    "9:16": "1080x1920",
+                    "21:9": "2206x946"
+                },
+                "4k": {
+                    "16:9": "3840x2160",
+                    "4:3": "3336x2502",
+                    "1:1": "2880x2880",
+                    "3:4": "2502x3336",
+                    "9:16": "2160x3840",
+                    "21:9": "4410x1890",
+                    "UHD": "3840x2160",
+                    "DCI": "4096x2160"
+                }
+            }
         },
         "metadata": {
-            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. United States (Virginia) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is billed at 0.6x the output rate and is not modeled."
+            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. United States (Virginia) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is billed at 0.6x the output rate and is not modeled. The reference_video media type is rejected since input video seconds cannot be billed at create time."
         }
     },
     "dashscope/wan2.7-t2v": {
@@ -26477,10 +26602,45 @@
         ],
         "provider_specific_entry": {
             "dashscope_video_reference_input": "first_frame",
-            "dashscope_video_default_duration": -1
+            "dashscope_video_default_duration": -1,
+            "dashscope_video_min_duration": 2,
+            "dashscope_video_max_duration": 45,
+            "dashscope_video_media_limits": {
+                "first_frame": 1,
+                "last_frame": 1,
+                "reference_image": 50,
+                "reference_video": 10,
+                "reference_audio": 10
+            },
+            "dashscope_video_frames": {
+                "480p": {
+                    "16:9": "854x480",
+                    "4:3": "752x560",
+                    "1:1": "640x640",
+                    "3:4": "560x752",
+                    "9:16": "480x854",
+                    "21:9": "992x432"
+                },
+                "720p": {
+                    "16:9": "1280x720",
+                    "4:3": "1112x834",
+                    "1:1": "960x960",
+                    "3:4": "834x1112",
+                    "9:16": "720x1280",
+                    "21:9": "1470x630"
+                },
+                "1080p": {
+                    "16:9": "1920x1080",
+                    "4:3": "1664x1248",
+                    "1:1": "1440x1440",
+                    "3:4": "1248x1664",
+                    "9:16": "1080x1920",
+                    "21:9": "2206x946"
+                }
+            }
         },
         "metadata": {
-            "comment": "HappyWan all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. Singapore list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain."
+            "comment": "HappyWan all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. Singapore list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. The reference_video media type is rejected since input video seconds cannot be billed at create time."
         }
     },
     "qwencloud/happywan-prime": {
@@ -26507,10 +26667,55 @@
         ],
         "provider_specific_entry": {
             "dashscope_video_reference_input": "first_frame",
-            "dashscope_video_default_duration": -1
+            "dashscope_video_default_duration": -1,
+            "dashscope_video_min_duration": 2,
+            "dashscope_video_max_duration": 45,
+            "dashscope_video_media_limits": {
+                "first_frame": 1,
+                "last_frame": 1,
+                "reference_image": 50,
+                "reference_video": 10,
+                "reference_audio": 10
+            },
+            "dashscope_video_frames": {
+                "480p": {
+                    "16:9": "854x480",
+                    "4:3": "752x560",
+                    "1:1": "640x640",
+                    "3:4": "560x752",
+                    "9:16": "480x854",
+                    "21:9": "992x432"
+                },
+                "720p": {
+                    "16:9": "1280x720",
+                    "4:3": "1112x834",
+                    "1:1": "960x960",
+                    "3:4": "834x1112",
+                    "9:16": "720x1280",
+                    "21:9": "1470x630"
+                },
+                "1080p": {
+                    "16:9": "1920x1080",
+                    "4:3": "1664x1248",
+                    "1:1": "1440x1440",
+                    "3:4": "1248x1664",
+                    "9:16": "1080x1920",
+                    "21:9": "2206x946"
+                },
+                "4k": {
+                    "16:9": "3840x2160",
+                    "4:3": "3336x2502",
+                    "1:1": "2880x2880",
+                    "3:4": "2502x3336",
+                    "9:16": "2160x3840",
+                    "21:9": "4410x1890",
+                    "UHD": "3840x2160",
+                    "DCI": "4096x2160"
+                }
+            }
         },
         "metadata": {
-            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. Singapore list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is billed at 0.6x the output rate and is not modeled."
+            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. Singapore list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is billed at 0.6x the output rate and is not modeled. The reference_video media type is rejected since input video seconds cannot be billed at create time."
         }
     },
     "qwencloud/happywan-prime-us": {
@@ -26537,10 +26742,55 @@
         ],
         "provider_specific_entry": {
             "dashscope_video_reference_input": "first_frame",
-            "dashscope_video_default_duration": -1
+            "dashscope_video_default_duration": -1,
+            "dashscope_video_min_duration": 2,
+            "dashscope_video_max_duration": 45,
+            "dashscope_video_media_limits": {
+                "first_frame": 1,
+                "last_frame": 1,
+                "reference_image": 50,
+                "reference_video": 10,
+                "reference_audio": 10
+            },
+            "dashscope_video_frames": {
+                "480p": {
+                    "16:9": "854x480",
+                    "4:3": "752x560",
+                    "1:1": "640x640",
+                    "3:4": "560x752",
+                    "9:16": "480x854",
+                    "21:9": "992x432"
+                },
+                "720p": {
+                    "16:9": "1280x720",
+                    "4:3": "1112x834",
+                    "1:1": "960x960",
+                    "3:4": "834x1112",
+                    "9:16": "720x1280",
+                    "21:9": "1470x630"
+                },
+                "1080p": {
+                    "16:9": "1920x1080",
+                    "4:3": "1664x1248",
+                    "1:1": "1440x1440",
+                    "3:4": "1248x1664",
+                    "9:16": "1080x1920",
+                    "21:9": "2206x946"
+                },
+                "4k": {
+                    "16:9": "3840x2160",
+                    "4:3": "3336x2502",
+                    "1:1": "2880x2880",
+                    "3:4": "2502x3336",
+                    "9:16": "2160x3840",
+                    "21:9": "4410x1890",
+                    "UHD": "3840x2160",
+                    "DCI": "4096x2160"
+                }
+            }
         },
         "metadata": {
-            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. United States (Virginia) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is billed at 0.6x the output rate and is not modeled."
+            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. United States (Virginia) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is billed at 0.6x the output rate and is not modeled. The reference_video media type is rejected since input video seconds cannot be billed at create time."
         }
     },
     "qwencloud/wan2.7-t2v": {
@@ -28603,10 +28853,45 @@
         ],
         "provider_specific_entry": {
             "dashscope_video_reference_input": "first_frame",
-            "dashscope_video_default_duration": -1
+            "dashscope_video_default_duration": -1,
+            "dashscope_video_min_duration": 2,
+            "dashscope_video_max_duration": 45,
+            "dashscope_video_media_limits": {
+                "first_frame": 1,
+                "last_frame": 1,
+                "reference_image": 50,
+                "reference_video": 10,
+                "reference_audio": 10
+            },
+            "dashscope_video_frames": {
+                "480p": {
+                    "16:9": "854x480",
+                    "4:3": "752x560",
+                    "1:1": "640x640",
+                    "3:4": "560x752",
+                    "9:16": "480x854",
+                    "21:9": "992x432"
+                },
+                "720p": {
+                    "16:9": "1280x720",
+                    "4:3": "1112x834",
+                    "1:1": "960x960",
+                    "3:4": "834x1112",
+                    "9:16": "720x1280",
+                    "21:9": "1470x630"
+                },
+                "1080p": {
+                    "16:9": "1920x1080",
+                    "4:3": "1664x1248",
+                    "1:1": "1440x1440",
+                    "3:4": "1248x1664",
+                    "9:16": "1080x1920",
+                    "21:9": "2206x946"
+                }
+            }
         },
         "metadata": {
-            "comment": "HappyWan all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain."
+            "comment": "HappyWan all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. The reference_video media type is rejected since input video seconds cannot be billed at create time."
         }
     },
     "qwen_ai_platform/happywan-prime": {
@@ -28633,10 +28918,55 @@
         ],
         "provider_specific_entry": {
             "dashscope_video_reference_input": "first_frame",
-            "dashscope_video_default_duration": -1
+            "dashscope_video_default_duration": -1,
+            "dashscope_video_min_duration": 2,
+            "dashscope_video_max_duration": 45,
+            "dashscope_video_media_limits": {
+                "first_frame": 1,
+                "last_frame": 1,
+                "reference_image": 50,
+                "reference_video": 10,
+                "reference_audio": 10
+            },
+            "dashscope_video_frames": {
+                "480p": {
+                    "16:9": "854x480",
+                    "4:3": "752x560",
+                    "1:1": "640x640",
+                    "3:4": "560x752",
+                    "9:16": "480x854",
+                    "21:9": "992x432"
+                },
+                "720p": {
+                    "16:9": "1280x720",
+                    "4:3": "1112x834",
+                    "1:1": "960x960",
+                    "3:4": "834x1112",
+                    "9:16": "720x1280",
+                    "21:9": "1470x630"
+                },
+                "1080p": {
+                    "16:9": "1920x1080",
+                    "4:3": "1664x1248",
+                    "1:1": "1440x1440",
+                    "3:4": "1248x1664",
+                    "9:16": "1080x1920",
+                    "21:9": "2206x946"
+                },
+                "4k": {
+                    "16:9": "3840x2160",
+                    "4:3": "3336x2502",
+                    "1:1": "2880x2880",
+                    "3:4": "2502x3336",
+                    "9:16": "2160x3840",
+                    "21:9": "4410x1890",
+                    "UHD": "3840x2160",
+                    "DCI": "4096x2160"
+                }
+            }
         },
         "metadata": {
-            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is billed at 0.6x the output rate and is not modeled."
+            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. China (Beijing) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is billed at 0.6x the output rate and is not modeled. The reference_video media type is rejected since input video seconds cannot be billed at create time."
         }
     },
     "qwen_ai_platform/happywan-prime-us": {
@@ -28663,10 +28993,55 @@
         ],
         "provider_specific_entry": {
             "dashscope_video_reference_input": "first_frame",
-            "dashscope_video_default_duration": -1
+            "dashscope_video_default_duration": -1,
+            "dashscope_video_min_duration": 2,
+            "dashscope_video_max_duration": 45,
+            "dashscope_video_media_limits": {
+                "first_frame": 1,
+                "last_frame": 1,
+                "reference_image": 50,
+                "reference_video": 10,
+                "reference_audio": 10
+            },
+            "dashscope_video_frames": {
+                "480p": {
+                    "16:9": "854x480",
+                    "4:3": "752x560",
+                    "1:1": "640x640",
+                    "3:4": "560x752",
+                    "9:16": "480x854",
+                    "21:9": "992x432"
+                },
+                "720p": {
+                    "16:9": "1280x720",
+                    "4:3": "1112x834",
+                    "1:1": "960x960",
+                    "3:4": "834x1112",
+                    "9:16": "720x1280",
+                    "21:9": "1470x630"
+                },
+                "1080p": {
+                    "16:9": "1920x1080",
+                    "4:3": "1664x1248",
+                    "1:1": "1440x1440",
+                    "3:4": "1248x1664",
+                    "9:16": "1080x1920",
+                    "21:9": "2206x946"
+                },
+                "4k": {
+                    "16:9": "3840x2160",
+                    "4:3": "3336x2502",
+                    "1:1": "2880x2880",
+                    "3:4": "2502x3336",
+                    "9:16": "2160x3840",
+                    "21:9": "4410x1890",
+                    "UHD": "3840x2160",
+                    "DCI": "4096x2160"
+                }
+            }
         },
         "metadata": {
-            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. United States (Virginia) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is billed at 0.6x the output rate and is not modeled."
+            "comment": "HappyWan Prime fast all-in-one video generation (text, first/last frame, multimodal reference, edit, extend). Billed duration is usage.duration, which adds input video seconds for the edit and extend modes. United States (Virginia) list price per output second, USD, matching this prefix's default host. The base rate is the 1080P default tier. The default duration is smart (-1), so litellm requires an explicit duration. Served only on workspace-specific {WorkspaceId}.{region}.maas.aliyuncs.com hosts, not the public DashScope domain. Input video is billed at 0.6x the output rate and is not modeled. The reference_video media type is rejected since input video seconds cannot be billed at create time."
         }
     },
     "qwen_ai_platform/wan2.7-t2v": {

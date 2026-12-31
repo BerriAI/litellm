@@ -40,6 +40,12 @@ _PNG: Final = base64.b64decode(
 _HUGE: Final = "9" * 5120
 _720P: Final = "output_cost_per_second_720p"
 _1080P: Final = "output_cost_per_second"
+_4K: Final = "output_cost_per_second_4k"
+_4K_HDR: Final = "output_cost_per_second_4k_hdr"
+_HAPPYWAN_MEDIA: Final = [
+    {"type": "reference_image", "url": "https://example.com/subject.png"},
+    {"type": "reference_audio", "url": "https://example.com/voice.mp3"},
+]
 
 
 def _assert_task_wire(requests: tuple[Request, ...], task_id: str, parameters: Mapping[str, JsonValue]) -> None:
@@ -497,7 +503,9 @@ def test_drop_params_drops_malformed_fields_and_unpriced_tiers_instead_of_answer
     gateway: Gateway, level: str
 ) -> None:
     with wire_server(task_api()) as wire, gateway.scenario() as scenario:
-        model: Final = deployed(gateway, scenario, 
+        model: Final = deployed(
+            gateway,
+            scenario,
             model="dashscope/wan2.7-t2v",
             api_base=wire.url,
             api_key=API_KEY,
@@ -527,9 +535,7 @@ def test_drop_params_drops_malformed_fields_and_unpriced_tiers_instead_of_answer
         settled_spend(key, expected)
 
 
-@pytest.mark.parametrize(
-    "parameters", [{}, None, "missing"], ids=["empty-object", "null", "missing"]
-)
+@pytest.mark.parametrize("parameters", [{}, None, "missing"], ids=["empty-object", "null", "missing"])
 def test_empty_null_and_missing_parameters_send_the_same_task_body(gateway: Gateway, parameters: JsonValue) -> None:
     with wire_server(task_api()) as wire, gateway.scenario() as scenario:
         model: Final = deployed(gateway, scenario, model=f"dashscope/{MODEL}", api_base=wire.url, api_key=API_KEY)
@@ -555,6 +561,127 @@ def test_two_identical_creates_are_two_tasks_each_billed_once(gateway: Gateway) 
         assert len(bodies) == 2 and bodies[0] == bodies[1]
         expected: Final = 2 * 5 * rate("dashscope", "output_cost_per_second_480p")
         settled_spend(key, expected)
+
+
+def test_happywan_reference_request_bills_its_4k_tier_and_sends_media_and_options(gateway: Gateway) -> None:
+    with wire_server(task_api()) as wire, gateway.scenario() as scenario:
+        model: Final = deployed(gateway, scenario, model="dashscope/happywan-prime", api_base=wire.url, api_key=API_KEY)
+        key: Final = scenario.key(models=[model])
+        created_id(
+            create(
+                gateway,
+                {
+                    "model": model,
+                    "seconds": "6",
+                    "size": "4096x2160",
+                    "media": _HAPPYWAN_MEDIA,
+                    "reference_task_type": "reference",
+                    "output_format": "mov",
+                    "return_last_frame": True,
+                },
+                key,
+            )
+        )
+        (body,) = create_bodies(wire.drain())
+        assert body == {
+            "model": "happywan-prime",
+            "input": {"prompt": PROMPT, "media": _HAPPYWAN_MEDIA},
+            "parameters": {
+                "ratio": "DCI",
+                "resolution": "4K",
+                "duration": 6,
+                "reference_task_type": "reference",
+                "output_format": "mov",
+                "return_last_frame": True,
+            },
+        }
+        settled_spend(key, 6 * rate("dashscope", _4K, "happywan-prime"))
+
+
+def test_happywan_4k_hdr_request_bills_the_hdr_tier_rate(gateway: Gateway) -> None:
+    with wire_server(task_api()) as wire, gateway.scenario() as scenario:
+        model: Final = deployed(
+            gateway, scenario, model="dashscope/happywan-prime-us", api_base=wire.url, api_key=API_KEY
+        )
+        key: Final = scenario.key(models=[model])
+        created_id(
+            create(
+                gateway,
+                {"model": model, "seconds": "5", "parameters": {"resolution": "4K", "dynamic_range": "hdr"}},
+                key,
+            )
+        )
+        (body,) = create_bodies(wire.drain())
+        assert body == {
+            "model": "happywan-prime-us",
+            "input": {"prompt": PROMPT},
+            "parameters": {"resolution": "4K", "dynamic_range": "hdr", "duration": 5},
+        }
+        settled_spend(key, 5 * rate("dashscope", _4K_HDR, "happywan-prime-us"))
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ({}, "explicit duration"),
+        ({"seconds": "46"}, "duration must be between 2 and 45 seconds"),
+        ({"seconds": "1"}, "duration must be between 2 and 45 seconds"),
+        (
+            {"seconds": "5", "media": [{"type": "reference_video", "url": "https://example.com/in.mp4"}]},
+            "Video input (a reference_video media entry) is not supported",
+        ),
+        (
+            {
+                "seconds": "5",
+                "media": [{"type": "reference_video", "url": "https://example.com/in.mp4"}],
+                "drop_params": True,
+            },
+            "Video input (a reference_video media entry) is not supported",
+        ),
+        (
+            {
+                "seconds": "5",
+                "media": [{"type": "reference_image", "url": "https://example.com/subject.png"}] * 51,
+            },
+            "media array accepts at most 50 entries of type reference_image",
+        ),
+        (
+            {
+                "seconds": "5",
+                "media": [
+                    {"type": "first_frame", "url": "https://example.com/a.png"},
+                    {"type": "reference_image", "url": "https://example.com/b.png"},
+                ],
+            },
+            "first_frame and last_frame cannot be combined with reference_image",
+        ),
+        (
+            {"seconds": "5", "ratio": "DCI", "resolution": "1080P"},
+            "ratio 'DCI' is not accepted at resolution 1080P",
+        ),
+        ({"seconds": "5", "reference_task_type": "edit"}, "reference_task_type 'edit'"),
+    ],
+    ids=[
+        "omitted-duration",
+        "duration-above-range",
+        "duration-below-range",
+        "reference-video",
+        "reference-video-drop-params",
+        "too-many-reference-images",
+        "frames-mixed-with-references",
+        "ratio-not-offered-at-tier",
+        "edit-task-type",
+    ],
+)
+def test_happywan_invalid_requests_answer_400_without_creating_a_task(
+    gateway: Gateway, body: Mapping[str, JsonValue], message: str
+) -> None:
+    with wire_server(task_api()) as wire, gateway.scenario() as scenario:
+        model: Final = deployed(gateway, scenario, model="dashscope/happywan-prime", api_base=wire.url, api_key=API_KEY)
+        rejected: Final = create(gateway, {"model": model, **body})
+        assert rejected.status_code == 400, rejected.text
+        assert message in error_message(rejected), rejected.text
+        assert wire.drain() == ()
 
 
 async def test_litellm_sdk_sync_and_async_create_poll_and_download_through_dashscope() -> None:
