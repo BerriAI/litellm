@@ -72,6 +72,7 @@ from litellm.llms.base_llm.search.transformation import BaseSearchConfig, Search
 from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation import AmazonAnthropicClaudeConfig
 from litellm.llms.bedrock.common_utils import get_bedrock_chat_config
 from litellm.responses.bridge_check import (
+    RESPONSES_WEB_SEARCH_PROVIDERS,
     bridge_reasoning_effort,
     chat_completion_ends_in_responses_api,
     str_keyed_mapping,
@@ -529,7 +530,9 @@ def _model_accepts_param(param: str, kwargs: Mapping[str, object], model: str, c
 def _web_search_options_pass_the_param_check(
     kwargs: Mapping[str, object], model: str, custom_llm_provider: str
 ) -> bool:
-    return not _deployment_drops_web_search_options(kwargs) and _model_accepts_param(
+    if _deployment_drops_web_search_options(kwargs):
+        return False
+    return custom_llm_provider in RESPONSES_WEB_SEARCH_PROVIDERS or _model_accepts_param(
         "web_search_options", kwargs, model, custom_llm_provider
     )
 

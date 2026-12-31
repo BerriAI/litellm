@@ -41,7 +41,8 @@ _IMAGE_MODELS: Final = (
     ("studio-flash-image", _STUDIO_FLASH_IMAGE),
 )
 # Google refused logprobs on these and accepted them on _LOGPROB_ACCEPTING_MODELS in live calls on 2026-11-18. The proof
-# is in the PR that added these lists.
+# is in the PR that added these lists (#52700). AI Studio's gemini-4-argon accepted them then and answered 400 "Logprobs
+# is not enabled for this model" in a live call on 2026-12-05.
 _LOGPROB_REFUSING_MODELS: Final = (
     *_IMAGE_MODELS,
     ("vertex-flash", _VERTEX_FLASH),
@@ -49,11 +50,9 @@ _LOGPROB_REFUSING_MODELS: Final = (
     ("vertex-pro", _VERTEX_PRO),
     ("studio-pro", _STUDIO_PRO),
     ("vertex-argon", _VERTEX_ARGON),
-)
-_LOGPROB_ACCEPTING_MODELS: Final = (
-    ("vertex-flash-2-5", _VERTEX_FLASH_2_5),
     ("studio-argon", _STUDIO_ARGON),
 )
+_LOGPROB_ACCEPTING_MODELS: Final = (("vertex-flash-2-5", _VERTEX_FLASH_2_5),)
 _LOGPROB_ASKS: Final[tuple[tuple[str, Mapping[str, JsonValue]], ...]] = (
     ("logprobs", {"logprobs": True}),
     ("logprobs-and-top-logprobs", {"logprobs": True, "top_logprobs": 3}),

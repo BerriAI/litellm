@@ -7599,6 +7599,11 @@
         "mode": "chat",
         "output_cost_per_token": 1.1e-05,
         "output_cost_per_token_batches": 5.5e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -7621,6 +7626,11 @@
         "mode": "chat",
         "output_cost_per_token": 1.1e-05,
         "output_cost_per_token_batches": 5.5e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -7642,6 +7652,11 @@
         "mode": "chat",
         "output_cost_per_token": 1.1e-05,
         "output_cost_per_token_batches": 5.5e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -7909,6 +7924,11 @@
         "max_output_tokens": 128000,
         "mode": "responses",
         "output_cost_per_token": 1.1e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 5.5e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
@@ -7945,6 +7965,11 @@
         "max_output_tokens": 128000,
         "mode": "responses",
         "output_cost_per_token": 2.2e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 1.1e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
@@ -8118,6 +8143,11 @@
         "mode": "chat",
         "output_cost_per_token": 1e-05,
         "output_cost_per_token_batches": 5e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -8139,6 +8169,11 @@
         "mode": "chat",
         "output_cost_per_token": 1e-05,
         "output_cost_per_token_batches": 5e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -8183,6 +8218,11 @@
         "mode": "chat",
         "output_cost_per_token": 1e-05,
         "output_cost_per_token_batches": 5e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -8204,6 +8244,11 @@
         "mode": "chat",
         "output_cost_per_token": 1e-05,
         "output_cost_per_token_batches": 5e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -8274,6 +8319,11 @@
         "max_output_tokens": 128000,
         "mode": "responses",
         "output_cost_per_token": 1e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 5e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
@@ -8310,6 +8360,11 @@
         "max_output_tokens": 128000,
         "mode": "responses",
         "output_cost_per_token": 2e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 1e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
@@ -8731,6 +8786,11 @@
         "mode": "chat",
         "output_cost_per_token": 1e-05,
         "output_cost_per_token_batches": 5e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "source": "https://azure.microsoft.com/en-us/pricing/details/cognitive-services/openai-service/",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -8752,6 +8812,11 @@
         "mode": "chat",
         "output_cost_per_token": 1.5e-05,
         "output_cost_per_token_batches": 7.5e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -8772,6 +8837,11 @@
         "mode": "chat",
         "output_cost_per_token": 1e-05,
         "output_cost_per_token_batches": 5e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -8793,6 +8863,11 @@
         "mode": "chat",
         "output_cost_per_token": 1e-05,
         "output_cost_per_token_batches": 5e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -9752,6 +9827,11 @@
         "output_cost_per_token": 1e-05,
         "output_cost_per_token_batches": 5e-06,
         "output_cost_per_token_priority": 2e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
             "/v1/responses"
@@ -9791,6 +9871,11 @@
         "output_cost_per_token": 2e-06,
         "output_cost_per_token_batches": 1e-06,
         "output_cost_per_token_priority": 3.6e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
             "/v1/responses"
@@ -9918,6 +10003,11 @@
         "max_output_tokens": 128000,
         "mode": "responses",
         "output_cost_per_token": 1e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 5e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
@@ -10224,6 +10314,11 @@
         "max_output_tokens": 16384,
         "mode": "chat",
         "output_cost_per_token": 1e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 5e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
@@ -10253,6 +10348,11 @@
         "max_output_tokens": 16384,
         "mode": "chat",
         "output_cost_per_token": 1e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 5e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
@@ -10279,6 +10379,11 @@
         "max_output_tokens": 16384,
         "mode": "chat",
         "output_cost_per_token": 1.4e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 7e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
@@ -10304,6 +10409,11 @@
         "max_output_tokens": 16384,
         "mode": "chat",
         "output_cost_per_token": 1.4e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 7e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
@@ -10329,6 +10439,11 @@
         "max_output_tokens": 16384,
         "mode": "chat",
         "output_cost_per_token": 1.1e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 5.5e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
@@ -10355,6 +10470,11 @@
         "max_output_tokens": 16384,
         "mode": "chat",
         "output_cost_per_token": 1.54e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 7.7e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
@@ -10380,6 +10500,11 @@
         "max_output_tokens": 16384,
         "mode": "chat",
         "output_cost_per_token": 1.54e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 7.7e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
@@ -10405,6 +10530,11 @@
         "max_output_tokens": 16384,
         "mode": "chat",
         "output_cost_per_token": 1.1e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 5.5e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
@@ -10431,6 +10561,11 @@
         "max_output_tokens": 16384,
         "mode": "chat",
         "output_cost_per_token": 1.54e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 7.7e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
@@ -10456,6 +10591,11 @@
         "max_output_tokens": 16384,
         "mode": "chat",
         "output_cost_per_token": 1.54e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 7.7e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
@@ -10481,6 +10621,11 @@
         "max_output_tokens": 128000,
         "mode": "responses",
         "output_cost_per_token": 1e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 5e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
@@ -10517,6 +10662,11 @@
         "max_output_tokens": 128000,
         "mode": "responses",
         "output_cost_per_token": 1e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 5e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
@@ -10553,6 +10703,11 @@
         "max_output_tokens": 128000,
         "mode": "responses",
         "output_cost_per_token": 2e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 1e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
@@ -10683,6 +10838,11 @@
         "max_output_tokens": 128000,
         "mode": "responses",
         "output_cost_per_token": 1.4e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 7e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
@@ -10853,6 +11013,11 @@
         "output_cost_per_token_above_272k_tokens": 2.25e-05,
         "output_cost_per_token_priority": 3e-05,
         "output_cost_per_token_above_272k_tokens_priority": 4.5e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/batch",
@@ -10906,6 +11071,11 @@
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
         "mode": "chat",
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/batch",
@@ -10957,6 +11127,11 @@
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
         "mode": "chat",
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/batch",
@@ -11012,6 +11187,11 @@
         "output_cost_per_token_above_272k_tokens": 2.25e-05,
         "output_cost_per_token_priority": 3e-05,
         "output_cost_per_token_above_272k_tokens_priority": 4.5e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/batch",
@@ -11065,6 +11245,11 @@
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
         "mode": "chat",
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/batch",
@@ -11116,6 +11301,11 @@
         "max_input_tokens": 922000,
         "max_output_tokens": 128000,
         "mode": "chat",
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/batch",
@@ -12592,6 +12782,11 @@
         "reasoning_effort_levels": [
             "medium"
         ],
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "source": "https://azure.microsoft.com/en-us/pricing/details/cognitive-services/openai-service/",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -12633,6 +12828,11 @@
         "reasoning_effort_levels": [
             "medium"
         ],
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -13049,6 +13249,11 @@
         "reasoning_effort_levels": [
             "medium"
         ],
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "source": "https://azure.microsoft.com/en-us/pricing/details/cognitive-services/openai-service/",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -15211,6 +15416,11 @@
         "mode": "chat",
         "output_cost_per_token": 1.1e-05,
         "output_cost_per_token_batches": 5.5e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -15233,6 +15443,11 @@
         "mode": "chat",
         "output_cost_per_token": 1.1e-05,
         "output_cost_per_token_batches": 5.5e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -15254,6 +15469,11 @@
         "mode": "chat",
         "output_cost_per_token": 1.1e-05,
         "output_cost_per_token_batches": 5.5e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -15564,6 +15784,11 @@
         "max_output_tokens": 128000,
         "mode": "responses",
         "output_cost_per_token": 1.1e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 5.5e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
@@ -15600,6 +15825,11 @@
         "max_output_tokens": 128000,
         "mode": "responses",
         "output_cost_per_token": 2.2e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 1.1e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'",
         "supported_endpoints": [
@@ -37431,6 +37661,11 @@
         "output_cost_per_token": 1.5e-05,
         "fedramp_uplift_multiplier": 1.1,
         "output_cost_per_token_batches": 1.25e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.025,
+            "search_context_size_low": 0.025,
+            "search_context_size_medium": 0.025
+        },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -37440,6 +37675,11 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -37460,6 +37700,11 @@
         "output_cost_per_token": 1.5e-05,
         "output_cost_per_token_batches": 7.5e-06,
         "fedramp_uplift_multiplier": 1.1,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.025,
+            "search_context_size_low": 0.025,
+            "search_context_size_medium": 0.025
+        },
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
         "supports_pdf_input": true,
@@ -37467,6 +37712,11 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -37486,6 +37736,11 @@
         "output_cost_per_token": 1.2e-06,
         "fedramp_uplift_multiplier": 1.1,
         "output_cost_per_token_batches": 6e-07,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.025,
+            "search_context_size_low": 0.025,
+            "search_context_size_medium": 0.025
+        },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -37494,6 +37749,11 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -37513,6 +37773,11 @@
         "output_cost_per_token": 1.2e-05,
         "fedramp_uplift_multiplier": 1.1,
         "output_cost_per_token_batches": 6e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.025,
+            "search_context_size_low": 0.025,
+            "search_context_size_medium": 0.025
+        },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -37520,6 +37785,11 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -37539,6 +37809,11 @@
         "output_cost_per_token": 3.2e-06,
         "fedramp_uplift_multiplier": 1.1,
         "output_cost_per_token_batches": 1.6e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.025,
+            "search_context_size_low": 0.025,
+            "search_context_size_medium": 0.025
+        },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -37546,6 +37821,11 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -37591,6 +37871,11 @@
         "output_cost_per_token": 1.6e-05,
         "fedramp_uplift_multiplier": 1.1,
         "output_cost_per_token_batches": 8e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_function_calling": true,
         "supports_parallel_function_calling": false,
@@ -37736,6 +38021,7 @@
         ],
         "supports_audio_output": false,
         "supports_function_calling": true,
+        "supports_logprobs": false,
         "supports_parallel_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -37796,6 +38082,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "supports_logprobs": false,
         "gemini_supports_media_resolution": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
@@ -37908,6 +38195,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "supports_logprobs": false,
         "gemini_supports_media_resolution": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
@@ -38016,6 +38304,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "supports_logprobs": false,
         "gemini_supports_media_resolution": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -38160,6 +38449,7 @@
         "supports_audio_input": true,
         "supports_audio_output": false,
         "supports_function_calling": true,
+        "supports_logprobs": false,
         "supports_native_streaming": true,
         "supports_parallel_function_calling": true,
         "supports_pdf_input": true,
@@ -38246,6 +38536,7 @@
         "supports_audio_output": false,
         "supports_computer_use": true,
         "supports_function_calling": true,
+        "supports_logprobs": false,
         "supports_native_streaming": true,
         "supports_parallel_function_calling": true,
         "supports_pdf_input": true,
@@ -38846,6 +39137,7 @@
         ],
         "supports_audio_input": true,
         "supports_function_calling": true,
+        "supports_logprobs": false,
         "supports_native_streaming": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -38920,6 +39212,7 @@
         ],
         "supports_audio_input": true,
         "supports_function_calling": true,
+        "supports_logprobs": false,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
@@ -39810,6 +40103,7 @@
         ],
         "supports_audio_output": false,
         "supports_function_calling": true,
+        "supports_logprobs": false,
         "supports_parallel_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
@@ -40426,6 +40720,7 @@
             "text"
         ],
         "supports_function_calling": false,
+        "supports_logprobs": false,
         "supports_prompt_caching": false,
         "supports_response_schema": false,
         "supports_system_messages": true,
@@ -40463,6 +40758,7 @@
             "text"
         ],
         "supports_function_calling": false,
+        "supports_logprobs": false,
         "supports_prompt_caching": false,
         "supports_response_schema": false,
         "supports_system_messages": true,
@@ -41304,6 +41600,7 @@
         ],
         "supports_computer_use": true,
         "supports_function_calling": true,
+        "supports_logprobs": false,
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
@@ -42294,6 +42591,7 @@
         "supports_audio_output": false,
         "supports_computer_use": true,
         "supports_function_calling": true,
+        "supports_logprobs": false,
         "supports_native_streaming": true,
         "supports_parallel_function_calling": true,
         "supports_pdf_input": true,
@@ -42439,6 +42737,7 @@
         "supports_audio_output": false,
         "supports_computer_use": true,
         "supports_function_calling": true,
+        "supports_logprobs": false,
         "supports_native_streaming": true,
         "supports_parallel_function_calling": true,
         "supports_pdf_input": true,
@@ -42513,6 +42812,7 @@
         "supports_audio_input": true,
         "supports_computer_use": true,
         "supports_function_calling": true,
+        "supports_logprobs": false,
         "supports_parallel_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -42603,6 +42903,7 @@
         "supports_audio_input": true,
         "supports_computer_use": true,
         "supports_function_calling": true,
+        "supports_logprobs": false,
         "supports_parallel_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -42699,6 +43000,7 @@
         "supports_audio_output": false,
         "supports_computer_use": true,
         "supports_function_calling": true,
+        "supports_logprobs": false,
         "supports_minimal_reasoning_effort": false,
         "supports_native_streaming": true,
         "supports_parallel_function_calling": true,
@@ -42842,6 +43144,7 @@
         ],
         "supports_audio_output": false,
         "supports_function_calling": false,
+        "supports_logprobs": false,
         "supports_prompt_caching": true,
         "supports_response_schema": false,
         "supports_speech_metadata": false,
@@ -43078,6 +43381,7 @@
         "max_output_tokens": 32768,
         "mode": "chat",
         "supports_function_calling": true,
+        "supports_logprobs": false,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_system_messages": true,
@@ -43093,6 +43397,7 @@
         "max_output_tokens": 32768,
         "mode": "chat",
         "supports_function_calling": true,
+        "supports_logprobs": false,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_system_messages": true,
@@ -43153,6 +43458,7 @@
         "supports_audio_input": false,
         "supports_audio_output": true,
         "supports_function_calling": false,
+        "supports_logprobs": false,
         "supports_prompt_caching": false,
         "supports_response_schema": false,
         "supports_system_messages": false,
@@ -43177,6 +43483,7 @@
         "supports_audio_input": false,
         "supports_audio_output": true,
         "supports_function_calling": false,
+        "supports_logprobs": false,
         "supports_prompt_caching": false,
         "supports_response_schema": false,
         "supports_system_messages": false,
@@ -45204,6 +45511,11 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -45253,6 +45565,11 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -45302,6 +45619,11 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -45351,6 +45673,11 @@
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -45458,6 +45785,11 @@
         "fedramp_uplift_multiplier": 1.1,
         "output_cost_per_token_batches": 5e-06,
         "output_cost_per_token_priority": 1.7e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.025,
+            "search_context_size_low": 0.025,
+            "search_context_size_medium": 0.025
+        },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -45467,6 +45799,11 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -45486,6 +45823,11 @@
         "fedramp_uplift_multiplier": 1.1,
         "output_cost_per_token_batches": 7.5e-06,
         "output_cost_per_token_priority": 2.625e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.025,
+            "search_context_size_low": 0.025,
+            "search_context_size_medium": 0.025
+        },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -45494,6 +45836,11 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -45515,6 +45862,11 @@
         "fedramp_uplift_multiplier": 1.1,
         "output_cost_per_token_priority": 1.7e-05,
         "output_cost_per_token_batches": 5e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.025,
+            "search_context_size_low": 0.025,
+            "search_context_size_medium": 0.025
+        },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -45524,6 +45876,11 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -45545,6 +45902,11 @@
         "fedramp_uplift_multiplier": 1.1,
         "output_cost_per_token_priority": 1.7e-05,
         "output_cost_per_token_batches": 5e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.025,
+            "search_context_size_low": 0.025,
+            "search_context_size_medium": 0.025
+        },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
@@ -45554,6 +45916,11 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -45883,6 +46250,11 @@
             "search_context_size_medium": 0.025
         },
         "source": "https://developers.openai.com/api/docs/pricing",
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -45918,6 +46290,11 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_vision": true,
+        "web_search_tool_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "openai_provider_config": {
             "fedramp_uplift_multiplier": 1.1
         }
@@ -46894,6 +47271,11 @@
         "output_cost_per_token": 1e-05,
         "output_cost_per_token_batches": 5e-06,
         "fedramp_uplift_multiplier": 1.1,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "source": "https://developers.openai.com/api/docs/models/gpt-5-codex",
         "supported_endpoints": [
             "/v1/responses"
@@ -47008,6 +47390,11 @@
         "output_cost_per_token": 2e-06,
         "output_cost_per_token_batches": 1e-06,
         "fedramp_uplift_multiplier": 1.1,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "source": "https://developers.openai.com/api/docs/models/gpt-5.1-codex-mini",
         "supported_endpoints": [
             "/v1/responses"
@@ -47047,6 +47434,11 @@
         "output_cost_per_token": 1e-05,
         "output_cost_per_token_batches": 5e-06,
         "fedramp_uplift_multiplier": 1.1,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "source": "https://developers.openai.com/api/docs/models/gpt-5.1-codex-max",
         "supported_endpoints": [
             "/v1/responses"
@@ -47087,6 +47479,11 @@
         "output_cost_per_token": 1e-05,
         "output_cost_per_token_batches": 5e-06,
         "fedramp_uplift_multiplier": 1.1,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "source": "https://developers.openai.com/api/docs/models/gpt-5.1-codex",
         "supported_endpoints": [
             "/v1/responses"
@@ -47127,6 +47524,11 @@
         "output_cost_per_token": 1e-05,
         "output_cost_per_token_batches": 5e-06,
         "fedramp_uplift_multiplier": 1.1,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "source": "https://developers.openai.com/api/docs/models/gpt-5.1-chat-latest",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -47314,6 +47716,11 @@
         "output_cost_per_token": 1.4e-05,
         "output_cost_per_token_batches": 7e-06,
         "fedramp_uplift_multiplier": 1.1,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "source": "https://developers.openai.com/api/docs/models/gpt-5.2-codex",
         "supported_endpoints": [
             "/v1/responses"
@@ -47354,6 +47761,11 @@
         "output_cost_per_token": 1.4e-05,
         "output_cost_per_token_batches": 7e-06,
         "fedramp_uplift_multiplier": 1.1,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "source": "https://developers.openai.com/api/docs/models/gpt-5.2-chat-latest",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -48552,6 +48964,11 @@
         "output_cost_per_token": 7.5e-05,
         "fedramp_uplift_multiplier": 1.1,
         "output_cost_per_token_above_272k_tokens": 0.0001125,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
@@ -48601,6 +49018,11 @@
         "output_cost_per_token": 7.5e-05,
         "fedramp_uplift_multiplier": 1.1,
         "output_cost_per_token_above_272k_tokens": 0.0001125,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
@@ -48649,6 +49071,11 @@
         "output_cost_per_token": 7.5e-05,
         "fedramp_uplift_multiplier": 1.1,
         "output_cost_per_token_above_272k_tokens": 0.0001125,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "supported_endpoints": [
             "/v1/responses"
         ],
@@ -48696,6 +49123,11 @@
         "output_cost_per_token": 3e-05,
         "fedramp_uplift_multiplier": 1.1,
         "output_cost_per_token_above_272k_tokens": 4.5e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/responses"
@@ -48744,6 +49176,11 @@
         "output_cost_per_token": 3e-05,
         "fedramp_uplift_multiplier": 1.1,
         "output_cost_per_token_above_272k_tokens": 4.5e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "supported_endpoints": [
             "/v1/responses"
         ],
@@ -48800,6 +49237,11 @@
         "reasoning_modes": [
             "standard"
         ],
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -49207,6 +49649,11 @@
         "regional_processing_uplift_multiplier_eu": 1.1,
         "regional_processing_uplift_multiplier_us": 1.1,
         "fedramp_uplift_multiplier": 1.1,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/batch",
@@ -49294,6 +49741,11 @@
         "regional_processing_uplift_multiplier_eu": 1.1,
         "regional_processing_uplift_multiplier_us": 1.1,
         "fedramp_uplift_multiplier": 1.1,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "supported_endpoints": [
             "/v1/chat/completions",
             "/v1/batch",
@@ -50046,6 +50498,11 @@
         "output_cost_per_token": 1e-05,
         "output_cost_per_token_batches": 5e-06,
         "fedramp_uplift_multiplier": 1.1,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "source": "https://developers.openai.com/api/docs/deprecations",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -50091,6 +50548,11 @@
         "output_cost_per_token": 1e-05,
         "output_cost_per_token_batches": 5e-06,
         "fedramp_uplift_multiplier": 1.1,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "source": "https://developers.openai.com/api/docs/models/gpt-5-chat-latest",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -50200,6 +50662,11 @@
         "output_cost_per_token": 1.4e-05,
         "output_cost_per_token_batches": 7e-06,
         "fedramp_uplift_multiplier": 1.1,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "source": "https://developers.openai.com/api/docs/models/gpt-5.3-chat-latest",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -58356,6 +58823,11 @@
         "output_cost_per_token": 4e-05,
         "output_cost_per_token_batches": 2e-05,
         "fedramp_uplift_multiplier": 1.1,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "source": "https://developers.openai.com/api/docs/models/o3-deep-research",
         "supported_endpoints": [
             "/v1/batch",
@@ -58399,6 +58871,11 @@
         "output_cost_per_token": 4e-05,
         "output_cost_per_token_batches": 2e-05,
         "fedramp_uplift_multiplier": 1.1,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "source": "https://developers.openai.com/api/docs/models/o3-deep-research",
         "supported_endpoints": [
             "/v1/batch",
@@ -58715,6 +59192,11 @@
         "output_cost_per_token": 8e-06,
         "output_cost_per_token_batches": 4e-06,
         "fedramp_uplift_multiplier": 1.1,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "source": "https://developers.openai.com/api/docs/models/o4-mini-deep-research",
         "supported_endpoints": [
             "/v1/batch",
@@ -58758,6 +59240,11 @@
         "output_cost_per_token": 8e-06,
         "output_cost_per_token_batches": 4e-06,
         "fedramp_uplift_multiplier": 1.1,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "source": "https://developers.openai.com/api/docs/models/o4-mini-deep-research",
         "supported_endpoints": [
             "/v1/batch",
@@ -77146,6 +77633,7 @@
         "output_cost_per_token_priority": 6.75e-06,
         "prompt_cache_min_tokens": 4096,
         "supports_audio_input": true,
+        "supports_logprobs": false,
         "supports_native_streaming": true,
         "supports_video_input": true,
         "web_search_billing_unit": "per_query",
@@ -77201,6 +77689,7 @@
         ],
         "supports_audio_output": false,
         "supports_function_calling": true,
+        "supports_logprobs": false,
         "supports_parallel_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -77323,6 +77812,7 @@
         "output_cost_per_token_above_200k_tokens_batches": 9e-06,
         "output_cost_per_token_above_200k_tokens_flex": 9e-06,
         "output_cost_per_token_flex": 6e-06,
+        "supports_logprobs": false,
         "gemini_supports_function_call_id": true,
         "gemini_supports_penalty_parameters": false,
         "gemini_uses_thinking_level": true,
@@ -91881,6 +92371,7 @@
         "supports_audio_input": false,
         "supports_audio_output": true,
         "supports_function_calling": false,
+        "supports_logprobs": false,
         "supports_prompt_caching": false,
         "supports_response_schema": false,
         "supports_system_messages": false,
@@ -92568,6 +93059,11 @@
         "output_cost_per_token": 7.5e-05,
         "output_cost_per_token_batches": 3.75e-05,
         "fedramp_uplift_multiplier": 1.1,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_reasoning": true,
         "openai_provider_config": {
@@ -92587,6 +93083,11 @@
         "output_cost_per_token": 7.5e-05,
         "output_cost_per_token_batches": 3.75e-05,
         "fedramp_uplift_multiplier": 1.1,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_reasoning": true,
         "openai_provider_config": {
@@ -93099,6 +93600,11 @@
         "mode": "chat",
         "output_cost_per_token": 1.65e-05,
         "output_cost_per_token_batches": 8.25e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
     },
     "azure/eu/gpt-5": {
@@ -93134,6 +93640,11 @@
         "litellm_provider": "azure",
         "mode": "responses",
         "output_cost_per_token": 1.1e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 5.5e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
     },
@@ -93211,6 +93722,11 @@
         "litellm_provider": "azure",
         "mode": "responses",
         "output_cost_per_token": 1.1e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 5.5e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
     },
@@ -93247,6 +93763,11 @@
         "litellm_provider": "azure",
         "mode": "responses",
         "output_cost_per_token": 1.54e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 7.7e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
     },
@@ -93564,6 +94085,11 @@
         "litellm_provider": "azure",
         "mode": "chat",
         "output_cost_per_token": 4.4e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 2.2e-05,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
     },
@@ -93791,6 +94317,11 @@
         "mode": "chat",
         "output_cost_per_token": 1.65e-05,
         "output_cost_per_token_batches": 8.25e-06,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
     },
     "azure/us/gpt-5": {
@@ -93826,6 +94357,11 @@
         "litellm_provider": "azure",
         "mode": "responses",
         "output_cost_per_token": 1.1e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 5.5e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
     },
@@ -93903,6 +94439,11 @@
         "litellm_provider": "azure",
         "mode": "responses",
         "output_cost_per_token": 1.1e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 5.5e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
     },
@@ -93939,6 +94480,11 @@
         "litellm_provider": "azure",
         "mode": "responses",
         "output_cost_per_token": 1.54e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 7.7e-06,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
     },
@@ -94069,6 +94615,11 @@
         "litellm_provider": "azure",
         "mode": "chat",
         "output_cost_per_token": 4.4e-05,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 2.2e-05,
         "source": "https://prices.azure.com/api/retail/prices?$filter=serviceName%20eq%20'Foundry%20Models'%20and%20armRegionName%20eq%20'eastus'%20and%20priceType%20eq%20'Consumption'"
     },
@@ -101474,6 +102025,11 @@
         "max_output_tokens": 32768,
         "mode": "chat",
         "output_cost_per_token": 0.0,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.014,
+            "search_context_size_low": 0.014,
+            "search_context_size_medium": 0.014
+        },
         "output_cost_per_token_batches": 0.0,
         "source": "https://azure.microsoft.com/en-us/pricing/details/ai-foundry-models/model-router/",
         "supports_vision": true
@@ -101584,6 +102140,7 @@
             "image"
         ],
         "supports_function_calling": false,
+        "supports_logprobs": false,
         "gemini_supports_media_resolution": true,
         "supports_minimal_reasoning_effort": true,
         "supports_pdf_input": true,
@@ -103076,6 +103633,7 @@
         "supports_audio_output": false,
         "supports_computer_use": true,
         "supports_function_calling": true,
+        "supports_logprobs": false,
         "supports_parallel_function_calling": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
@@ -103163,6 +103721,7 @@
         "supports_computer_use": true,
         "supports_continuation": true,
         "supports_function_calling": true,
+        "supports_logprobs": false,
         "supports_minimal_reasoning_effort": false,
         "supports_native_streaming": true,
         "supports_parallel_function_calling": true,
@@ -108249,6 +108808,11 @@
         "output_cost_per_token_above_272k_tokens": 7.5e-05,
         "regional_processing_uplift_multiplier_eu": 1.1,
         "regional_processing_uplift_multiplier_us": 1.1,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supports_computer_use": true,
         "supports_function_calling": true,
@@ -108311,6 +108875,11 @@
         },
         "output_cost_per_token": 0.0001,
         "output_cost_per_token_above_272k_tokens": 0.00015,
+        "search_context_cost_per_query": {
+            "search_context_size_high": 0.01,
+            "search_context_size_low": 0.01,
+            "search_context_size_medium": 0.01
+        },
         "source": "https://developers.openai.com/api/docs/pricing",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -114027,6 +114596,7 @@
         "supports_computer_use": true,
         "supports_continuation": true,
         "supports_function_calling": true,
+        "supports_logprobs": false,
         "supports_minimal_reasoning_effort": false,
         "supports_native_streaming": true,
         "supports_parallel_function_calling": true,
@@ -127297,6 +127867,7 @@
         "supports_computer_use": true,
         "supports_continuation": true,
         "supports_function_calling": true,
+        "supports_logprobs": false,
         "supports_minimal_reasoning_effort": false,
         "supports_native_streaming": true,
         "supports_parallel_function_calling": true,
@@ -150346,6 +150917,7 @@
         "supports_computer_use": true,
         "supports_continuation": true,
         "supports_function_calling": true,
+        "supports_logprobs": false,
         "supports_minimal_reasoning_effort": false,
         "supports_native_streaming": true,
         "supports_parallel_function_calling": true,

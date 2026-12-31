@@ -36,6 +36,8 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.responses.main import build_web_search_call
 from litellm.types.utils import (
+    ChatCompletionTokenLogprob,
+    ChoiceLogprobs,
     Delta,
     ModelResponse,
     ModelResponseStream,
@@ -2758,6 +2760,27 @@ async def test_streamed_refusal_deltas_become_one_refusal_part_of_the_message(sy
     assert [item.model_dump()["content"] for item in finished.response.output] == [expected_content]
 
 
+def _logprobs_chunk(
+    content: str, logprob: float, finish_reason: str | None = None, token: str | None = None
+) -> ModelResponseStream:
+    return ModelResponseStream(
+        id=CHAT_COMPLETION_ID,
+        created=1748575031,
+        model="gemini-3.5-flash",
+        object="chat.completion.chunk",
+        choices=[
+            StreamingChoices(
+                index=0,
+                delta=Delta(role="assistant", content=content),
+                finish_reason=finish_reason,
+                logprobs=ChoiceLogprobs(
+                    content=[ChatCompletionTokenLogprob(token=content if token is None else token, logprob=logprob)]
+                ),
+            )
+        ],
+    )
+
+
 def _thinking_text_chunk(thinking: str) -> ModelResponseStream:
     chunk: Final = _reasoning_chunk(thinking)
     delta: Final = Delta(
@@ -2821,6 +2844,130 @@ def _thinking_chunk(thinking: str, signature: str | None, text_offset: int | Non
             )
         ],
     )
+
+
+def test_streamed_chat_logprobs_reach_the_text_delta_and_done_events() -> None:
+    events: Final = [
+        event.model_dump(mode="json")
+        for event in _build_iterator(
+            [_logprobs_chunk("Hello", -0.25), _logprobs_chunk(".", -0.5, finish_reason="stop")]
+        )
+    ]
+    hello: Final = {"token": "Hello", "logprob": -0.25, "bytes": None, "top_logprobs": []}
+    period: Final = {"token": ".", "logprob": -0.5, "bytes": None, "top_logprobs": []}
+
+    deltas: Final = [event for event in events if event["type"] == "response.output_text.delta"]
+    done: Final = next(event for event in events if event["type"] == "response.output_text.done")
+    part_done: Final = next(event for event in events if event["type"] == "response.content_part.done")
+    item_done: Final = next(
+        event for event in events if event["type"] == "response.output_item.done" and event["item"]["type"] == "message"
+    )
+
+    assert [event["logprobs"] for event in deltas] == [[hello], [period]]
+    assert done["logprobs"] == [hello, period]
+    assert part_done["part"]["logprobs"] == [hello, period]
+    assert item_done["item"]["content"][0]["logprobs"] == [hello, period]
+    completed: Final = next(event for event in events if event["type"] == "response.completed")
+    assert completed["response"]["output"][0]["content"][0]["logprobs"] == [hello, period]
+
+
+def test_streamed_logprobs_on_a_chunk_without_text_still_reach_the_done_events() -> None:
+    events: Final = [
+        event.model_dump(mode="json")
+        for event in _build_iterator(
+            [
+                _logprobs_chunk("Caf", -0.25),
+                _logprobs_chunk("", -0.75, token="bytes:\\xc3"),
+                _logprobs_chunk("\u00e9", -0.5, finish_reason="stop"),
+            ]
+        )
+    ]
+    tokens: Final = ["Caf", "bytes:\\xc3", "\u00e9"]
+
+    done: Final = next(event for event in events if event["type"] == "response.output_text.done")
+    part_done: Final = next(event for event in events if event["type"] == "response.content_part.done")
+    completed: Final = next(event for event in events if event["type"] == "response.completed")
+
+    assert [logprob["token"] for logprob in done["logprobs"]] == tokens
+    assert [logprob["token"] for logprob in part_done["part"]["logprobs"]] == tokens
+    assert [logprob["token"] for logprob in completed["response"]["output"][0]["content"][0]["logprobs"]] == tokens
+
+
+def test_streamed_logprobs_on_chat_chunks_without_text_reach_the_done_events_through_the_chat_stream() -> None:
+    logging_obj: Final = Logging(
+        model="qwen4-max",
+        messages=[{"role": "user", "content": "Reply with three different emoji and nothing else."}],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="logprobs-without-text",
+        function_id="test",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={}, model="qwen4-max", custom_llm_provider="fireworks_ai"
+    )
+    chat_stream: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(
+            model_responses=[
+                _logprobs_chunk("", -0.75, token="bytes:\\xf0\\x9f"),
+                _logprobs_chunk("", -0.5, token="bytes:\\x8c\\x9f"),
+                _logprobs_chunk("\U0001f31f", -0.25),
+                _logprobs_chunk("", -0.75, token="bytes:\\xf0\\x9f"),
+                _logprobs_chunk("\U0001f388", -0.25, finish_reason="stop"),
+            ]
+        ),
+        model="qwen4-max",
+        logging_obj=logging_obj,
+        custom_llm_provider="fireworks_ai",
+    )
+    events: Final = [
+        event.model_dump(mode="json")
+        for event in LiteLLMCompletionStreamingIterator(
+            model="qwen4-max",
+            litellm_custom_stream_wrapper=chat_stream,
+            request_input="Reply with three different emoji and nothing else.",
+            responses_api_request={},
+            custom_llm_provider="fireworks_ai",
+        )
+    ]
+    tokens: Final = ["bytes:\\xf0\\x9f", "bytes:\\x8c\\x9f", "\U0001f31f", "bytes:\\xf0\\x9f", "\U0001f388"]
+
+    done: Final = next(event for event in events if event["type"] == "response.output_text.done")
+    part_done: Final = next(event for event in events if event["type"] == "response.content_part.done")
+    completed: Final = next(event for event in events if event["type"] == "response.completed")
+
+    assert done["text"] == "\U0001f31f\U0001f388"
+    assert [logprob["token"] for logprob in done["logprobs"]] == tokens
+    assert [logprob["token"] for logprob in part_done["part"]["logprobs"]] == tokens
+    assert [logprob["token"] for logprob in completed["response"]["output"][0]["content"][0]["logprobs"]] == tokens
+
+
+def test_streamed_answer_logprobs_stay_off_the_reasoning_item_in_the_completed_snapshot() -> None:
+    events: Final = [
+        event.model_dump(mode="json")
+        for event in _build_iterator(
+            [_reasoning_chunk("let me think"), _logprobs_chunk("Hello", -0.25, finish_reason="stop")]
+        )
+    ]
+    hello: Final = {"token": "Hello", "logprob": -0.25, "bytes": None, "top_logprobs": []}
+
+    completed: Final = next(event for event in events if event["type"] == "response.completed")
+    by_type: Final = {item["type"]: item for item in completed["response"]["output"]}
+
+    assert by_type["message"]["content"][0]["logprobs"] == [hello]
+    assert all("logprobs" not in part for part in by_type["reasoning"]["content"])
+
+
+def test_streamed_chat_without_logprobs_emits_text_events_without_a_logprobs_key() -> None:
+    events: Final = [
+        event.model_dump(mode="json") for event in _build_iterator([_chunk("Hello"), _chunk("!", finish_reason="stop")])
+    ]
+
+    text_events: Final = [
+        event for event in events if event["type"] in {"response.output_text.delta", "response.output_text.done"}
+    ]
+
+    assert text_events and all("logprobs" not in event for event in text_events)
 
 
 @pytest.mark.parametrize("sync_mode", [True, False])
@@ -3596,3 +3743,33 @@ async def test_bedrock_thinking_that_opens_with_an_empty_piece_after_text_keeps_
         [{"type": "thinking", "thinking": "Linz or Graz? Linz.", "signature": "sig-over-the-plan", "text_offset": 0}],
         "Checking Linz now.",
     ], "a resend puts each thinking block back after the text it was signed over"
+
+
+@pytest.mark.asyncio
+async def test_each_message_split_by_later_thinking_carries_only_its_own_logprobs() -> None:
+    plan: Final = "Check Linz. "
+    iterator: Final = _build_iterator(
+        [
+            _logprobs_chunk(plan, -0.1),
+            _thinking_chunk("Linz or Graz? Linz.", None, len(plan)),
+            _thinking_chunk("", "sig-over-the-plan", len(plan)),
+            _logprobs_chunk("Linz now.", -0.2, finish_reason="stop"),
+        ]
+    )
+
+    events: Final = [event async for event in iterator]
+
+    def tokens(logprobs: object) -> list[str]:
+        return [entry["token"] for entry in logprobs or []]
+
+    text_done: Final = [tokens(event.logprobs) for event in events if event.type == "response.output_text.done"]
+    part_done: Final = [tokens(event.part.logprobs) for event in events if event.type == "response.content_part.done"]
+    item_done: Final = [
+        tokens(event.item.content[0].get("logprobs"))
+        for event in events
+        if event.type == "response.output_item.done" and event.item.type == "message"
+    ]
+    completed: Final = next(event.response.output for event in events if event.type == "response.completed")
+    completed_messages: Final = [tokens(item.content[0].logprobs) for item in completed if item.type == "message"]
+    expected: Final = [[plan], ["Linz now."]]
+    assert (text_done, part_done, item_done, completed_messages) == (expected, expected, expected, expected)

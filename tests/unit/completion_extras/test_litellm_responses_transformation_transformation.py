@@ -262,6 +262,53 @@ def test_translate_responses_chunk_passthrough_chat_completion_chunk():
 
 
 
+class _LoggingObj:
+    pass
+
+
+def test_transform_request_flattens_chat_web_search_user_location_for_the_responses_tool():
+    """Chat Completions nests the location under `approximate`; OpenAI's Responses web_search tool rejects that
+    key ("Unknown parameter: 'tools[0].user_location.approximate'") and takes the fields flat."""
+    handler: Final = LiteLLMResponsesTransformationHandler()
+
+    result: Final = handler.transform_request(
+        model="gpt-5.6-sol",
+        messages=[{"role": "user", "content": "What is a top local headline today?"}],
+        optional_params={
+            "web_search_options": {
+                "search_context_size": "medium",
+                "user_location": {"type": "approximate", "approximate": {"country": "US", "city": "San Francisco"}},
+            }
+        },
+        litellm_params={},
+        headers={},
+        litellm_logging_obj=_LoggingObj(),
+    )
+
+    assert result["tools"] == [
+        {
+            "type": "web_search",
+            "search_context_size": "medium",
+            "user_location": {"type": "approximate", "country": "US", "city": "San Francisco"},
+        }
+    ], result["tools"]
+
+
+def test_transform_request_keeps_a_web_search_option_without_a_location_as_sent():
+    handler: Final = LiteLLMResponsesTransformationHandler()
+
+    result: Final = handler.transform_request(
+        model="gpt-5.6-sol",
+        messages=[{"role": "user", "content": "What is the top headline today?"}],
+        optional_params={"web_search_options": {"search_context_size": "low"}},
+        litellm_params={},
+        headers={},
+        litellm_logging_obj=_LoggingObj(),
+    )
+
+    assert result["tools"] == [{"type": "web_search", "search_context_size": "low"}], result["tools"]
+
+
 def test_transform_request_strips_azure_auth_params_from_extra_body() -> None:
     """Azure Entra auth params parked in extra_body must not reach the
     upstream Responses request body, from either extra_body source."""

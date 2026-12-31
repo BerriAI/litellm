@@ -1646,9 +1646,18 @@ def perform_redaction(
             if typed_result.reasoning is not None:
                 typed_result.reasoning = None
             return typed_result.model_copy(
-                update={"instructions": REDACTED_BY_LITELLM}
-                if redact_streaming_responses and typed_result.instructions is not None
-                else {}
+                update={
+                    **(
+                        {"output": _redact_responses_api_output_dict(output, REDACTED_BY_LITELLM)}
+                        if isinstance(output, list)
+                        else {}
+                    ),
+                    **(
+                        {"instructions": REDACTED_BY_LITELLM}
+                        if redact_streaming_responses and typed_result.instructions is not None
+                        else {}
+                    ),
+                }
             )
         elif isinstance(_result, litellm.EmbeddingResponse):
             if hasattr(_result, "data") and _result.data is not None:

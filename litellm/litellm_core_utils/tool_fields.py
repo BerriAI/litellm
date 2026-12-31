@@ -569,11 +569,11 @@ def _is_mcp_toolset(tool: object) -> bool:
             return False
 
 
-def drops_mcp_servers(request_kwargs: Mapping[str, object]) -> bool:
+def drops_mcp_servers(request_kwargs: Mapping[str, object], allowed_openai_params: Container[str] = ()) -> bool:
     additional_drop_params: Final = request_kwargs.get("additional_drop_params")
-    return drops_unsupported_params(request_kwargs.get("drop_params")) or (
-        isinstance(additional_drop_params, list) and "mcp_servers" in additional_drop_params
-    )
+    if isinstance(additional_drop_params, list) and "mcp_servers" in additional_drop_params:
+        return True
+    return drops_unsupported_params(request_kwargs.get("drop_params")) and "mcp_servers" not in allowed_openai_params
 
 
 def tools_without_mcp_servers(

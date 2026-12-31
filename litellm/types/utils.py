@@ -548,6 +548,7 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
     ocr_add_on_cost_per_page: ReadOnly[float | None]
     ocr_query_fields_cost_per_page: ReadOnly[float | None]
     search_context_cost_per_query: SearchContextCostPerQuery | None  # Cost for using web search tool
+    web_search_tool_cost_per_query: ReadOnly[SearchContextCostPerQuery | None]
     search_queries_cost_per_query: ReadOnly[float | SearchContextCostPerQuery | None]
     web_search_billing_unit: (
         Literal["per_query", "per_prompt"] | None
@@ -4508,6 +4509,7 @@ class CustomPricingLiteLLMParams(MirroredPricingParams):
     output_cost_per_video_per_second: float | None = None
     output_cost_per_audio_per_second: float | None = None
     search_context_cost_per_query: dict[str, Any] | None = None
+    web_search_tool_cost_per_query: SearchContextCostPerQuery | None = None
     search_queries_cost_per_query: float | SearchContextCostPerQuery | None = None
     google_maps_grounding_cost_per_query: float | None = None
     citation_cost_per_token: float | None = None

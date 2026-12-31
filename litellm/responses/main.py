@@ -766,6 +766,7 @@ def _bridges_to_chat_completions(
 
 
 _RESPONSES_ONLY_REQUEST_FIELDS_NEVER_BRIDGED: Final = frozenset({"client_metadata"})
+_RESPONSES_FIELDS_THE_BRIDGE_TRANSLATES: Final = frozenset({"top_logprobs"})
 _BACKGROUND_FIELDS_THE_BRIDGE_DROPS: Final = frozenset({"background_options"})
 
 
@@ -831,7 +832,13 @@ def _bridge_kwargs(
 ) -> Mapping[str, object] | _UntranslatableResponsesFields:
     forwarded_keys: Final = _chat_completion_request_fields(allowed_openai_params)
     if responses_api_provider_config is not None:
-        return MappingProxyType({key: value for key, value in kwargs.items() if key in forwarded_keys})
+        return MappingProxyType(
+            {
+                key: value
+                for key, value in kwargs.items()
+                if key in forwarded_keys and key not in _RESPONSES_FIELDS_THE_BRIDGE_TRANSLATES
+            }
+        )
     background_fields: Final = _BACKGROUND_FIELDS_THE_BRIDGE_DROPS.difference(forwarded_keys)
     candidate_keys: Final = _RESPONSES_REQUEST_FIELDS.difference(
         forwarded_keys, _explicitly_dropped_fields(kwargs), background_fields
@@ -839,23 +846,10 @@ def _bridge_kwargs(
     untranslatable: Final = tuple(sorted(key for key in candidate_keys if kwargs.get(key) is not None))
     if untranslatable and not drops_unsupported_params(kwargs.get("drop_params")):
         return _UntranslatableResponsesFields(untranslatable)
-    dropped_keys: Final = _RESPONSES_ONLY_REQUEST_FIELDS_NEVER_BRIDGED.union(untranslatable, background_fields)
+    dropped_keys: Final = _RESPONSES_ONLY_REQUEST_FIELDS_NEVER_BRIDGED.union(
+        untranslatable, background_fields, _RESPONSES_FIELDS_THE_BRIDGE_TRANSLATES
+    )
     return MappingProxyType({key: value for key, value in kwargs.items() if key not in dropped_keys})
-
-
-def _without_top_logprobs_the_bridged_reply_loses(
-    bridge_kwargs: Mapping[str, object], custom_llm_provider: str | None, allowed_openai_params: Sequence[str] | None
-) -> Mapping[str, object] | _UntranslatableResponsesFields:
-    if custom_llm_provider != "databricks" or bridge_kwargs.get("top_logprobs") is None:
-        return bridge_kwargs
-    if "top_logprobs" in (
-        *_explicitly_dropped_fields(bridge_kwargs),
-        *allowed_openai_param_names(allowed_openai_params),
-    ):
-        return bridge_kwargs
-    if not drops_unsupported_params(bridge_kwargs.get("drop_params")):
-        return _UntranslatableResponsesFields(("top_logprobs",))
-    return MappingProxyType({key: value for key, value in bridge_kwargs.items() if key != "top_logprobs"})
 
 
 def _raise_untranslatable_responses_fields(
@@ -883,14 +877,7 @@ def _chat_completions_bridge_kwargs(
     custom_llm_provider: str | None,
     prompt_kwargs: Mapping[str, object],
 ) -> Mapping[str, object]:
-    translatable_kwargs: Final = _bridge_kwargs(kwargs, responses_api_provider_config, allowed_openai_params)
-    bridge_kwargs: Final = (
-        translatable_kwargs
-        if isinstance(translatable_kwargs, _UntranslatableResponsesFields)
-        else _without_top_logprobs_the_bridged_reply_loses(
-            translatable_kwargs, custom_llm_provider, allowed_openai_params
-        )
-    )
+    bridge_kwargs: Final = _bridge_kwargs(kwargs, responses_api_provider_config, allowed_openai_params)
     if isinstance(bridge_kwargs, _UntranslatableResponsesFields):
         _raise_untranslatable_responses_fields(bridge_kwargs, model, custom_llm_provider)
     chat_kwargs: Final = bridged_audio_output_request({**bridge_kwargs, **prompt_kwargs}, model, custom_llm_provider)
