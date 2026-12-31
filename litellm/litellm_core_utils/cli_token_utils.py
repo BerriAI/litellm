@@ -207,6 +207,23 @@ def save_cli_token(record: CliTokenRecord, *, vault: SecretVault = SYSTEM_KEYRIN
         return CredentialNotSaved(str(error))
 
 
+_STORE_PROBE_BYTES: Final = 8192
+
+
+def probe_cli_token_store() -> CredentialNotSaved | None:
+    """Stage and discard a throwaway file larger than any token record in the token folder as it stands, so a
+    renewal can tell before it spends its single-use refresh token that no save would keep the pair it gets back.
+    The folder's mode is left alone: a folder its owner made read-only counts as read-only."""
+    path: Final = Path(get_cli_token_file_path())
+    if not path.parent.is_dir():
+        return None
+    try:
+        discard_staged_json(stage_private_json(str(path), {"probe": "x" * _STORE_PROBE_BYTES}))
+    except OSError as error:
+        return CredentialNotSaved(f"{path.parent} refused a write ({error.strerror or error})")
+    return None
+
+
 def _save_cli_token(record: CliTokenRecord, vault: SecretVault) -> SecretSave:
     """Store a freshly minted credential. Reports where its secret material ended up, and why.
 

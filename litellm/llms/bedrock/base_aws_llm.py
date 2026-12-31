@@ -38,7 +38,11 @@ from litellm.litellm_core_utils.aws_partition import (
 )
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
-from litellm.llms.bedrock.session_identity import resolve_bedrock_session_identity
+from litellm.llms.bedrock.session_identity import (
+    resolve_bedrock_session_identity,
+    warn_identity_tags_not_applied,
+    warn_session_tags_without_role,
+)
 from litellm.llms.bedrock.web_identity_session_policy import (
     BEDROCK_SESSION_POLICY,
     WebIdentitySessionPolicy,
@@ -461,6 +465,10 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         # AssumeRole. Do not cache profile / explicit session-token paths here.
         #########################################################
         ensure_optional_import("botocore")
+        if litellm_params is not None and aws_role_name and aws_web_identity_token is not None:
+            warn_identity_tags_not_applied(aws_role_name)
+        if session_tags and aws_role_name is None:
+            warn_session_tags_without_role(tuple(tag["Key"] for tag in session_tags))
         if self._is_auth_with_web_identity_token(
             aws_web_identity_token,
             aws_role_name,
@@ -475,6 +483,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
                     aws_region_name=aws_region_name,
                     aws_sts_endpoint=aws_sts_endpoint,
                     aws_external_id=aws_external_id,
+                    aws_session_tags=session_tags,
                     ssl_verify=ssl_verify,
                 ),
             )
@@ -1062,6 +1071,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         aws_region_name: str | None,
         aws_sts_endpoint: str | None,
         aws_external_id: str | None = None,
+        aws_session_tags: Sequence[AwsSessionTag] | None = None,
         ssl_verify: bool | str | None = None,
     ) -> tuple[Credentials, int | None]:
         """
@@ -1122,9 +1132,13 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             "Policy": self._effective_web_identity_session_policy_document,
         }
 
-        # Add ExternalId parameter if provided
-        if aws_external_id is not None:
-            assume_role_params["ExternalId"] = aws_external_id
+        if aws_external_id:
+            verbose_logger.warning(
+                "Ignoring the external id (aws_external_id or AWS_EXTERNAL_ID) for web identity auth on role %s, "
+                "since STS AssumeRoleWithWebIdentity takes no ExternalId. If the role's trust policy requires "
+                "sts:ExternalId, this login is denied.",
+                aws_role_name,
+            )
 
         try:
             sts_response: Final = sts_client.assume_role_with_web_identity(**assume_role_params)
@@ -1135,6 +1149,34 @@ class BaseAWSLLM(SignsRequestsWithAWS):
                 status_code=401,
                 message=f"AWS STS rejected the web identity token: {e}.{detail}",
             ) from e
+        except sts_client.exceptions.ClientError as e:
+            error: Final = e.response.get("Error", {})
+            if not aws_external_id or error.get("Code") != "AccessDenied":
+                raise
+            raise sts_client.exceptions.ClientError(
+                {
+                    **e.response,
+                    "Error": {
+                        **error,
+                        "Message": (
+                            f"{error.get('Message', '').rstrip('.')}. An external id is set (aws_external_id or "
+                            "AWS_EXTERNAL_ID) but is never sent, since web identity logins cannot carry one, so if "
+                            "this role's trust policy requires sts:ExternalId, no web identity login can pass it."
+                        ),
+                    },
+                },
+                e.operation_name,
+            ) from e
+
+        if aws_session_tags:
+            verbose_logger.warning(
+                "aws_session_tags %s are not applied to role %s: STS AssumeRoleWithWebIdentity takes no Tags "
+                "parameter, so these credentials carry none of them. On this login AWS reads session tags only from "
+                "the web identity token's https://aws.amazon.com/tags claim, which the token issuer has to set and "
+                "the role's trust policy has to allow with sts:TagSession.",
+                [tag["Key"] for tag in aws_session_tags],
+                aws_role_name,
+            )
 
         iam_creds_dict: Final = {
             "aws_access_key_id": sts_response["Credentials"]["AccessKeyId"],
