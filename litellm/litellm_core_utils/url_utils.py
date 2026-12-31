@@ -25,12 +25,13 @@ import socket
 from collections.abc import Collection, Mapping, Sequence
 from functools import reduce
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
+from itertools import accumulate, repeat, takewhile
 from types import MappingProxyType
 from typing import Final, Protocol, TypeAlias
 from urllib.parse import quote, unquote, urlparse, urlsplit, urlunparse
 
 import httpx
-from typing_extensions import ReadOnly, TypedDict, Unpack
+from typing_extensions import ReadOnly, TypeAliasType, TypedDict, Unpack
 
 import litellm
 from litellm._logging import verbose_logger
@@ -194,18 +195,34 @@ def fully_decoded_url_path(path: str) -> str | None:
     return decoded if unquote(decoded) == decoded else None
 
 
-def _without_dot_segment(kept: tuple[str, ...], segment: str) -> tuple[str, ...]:
+_SegmentStack = TypeAliasType("_SegmentStack", "tuple[str, _SegmentStack] | None")
+
+
+def _without_dot_segment(kept: _SegmentStack, segment: str) -> _SegmentStack:
     name: Final = segment if "/" in segment else segment.split(";", 1)[0]
     if name == ".":
         return kept
     if name == "..":
-        return kept[:-1]
-    return (*kept, segment)
+        return None if kept is None else kept[1]
+    return (segment, kept)
+
+
+def _below(node: _SegmentStack, _: None) -> _SegmentStack:
+    return None if node is None else node[1]
+
+
+def _is_node(node: _SegmentStack) -> bool:
+    return node is not None
+
+
+def _bottom_up(stack: _SegmentStack) -> tuple[str, ...]:
+    nodes: Final = takewhile(_is_node, accumulate(repeat(None), _below, initial=stack))
+    return tuple(node[0] for node in nodes if node is not None)[::-1]
 
 
 def _each_segment_decoded_once(path: str) -> str:
     segments: Final = (unquote(segment) for segment in path.replace("\\", "/").split("/") if segment)
-    return "/".join(reduce(_without_dot_segment, segments, ()))
+    return "/".join(_bottom_up(reduce(_without_dot_segment, segments, None)))
 
 
 def segment_decoded_url_path(path: str) -> str | None:
