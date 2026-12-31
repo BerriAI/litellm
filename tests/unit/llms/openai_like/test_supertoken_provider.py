@@ -8,7 +8,7 @@ def test_supertoken_registered():
     assert JSONProviderRegistry.exists("supertoken")
     provider = JSONProviderRegistry.get("supertoken")
     assert provider is not None
-    assert provider.base_url == "https://std.ai.id/v1"
+    assert provider.base_url == "https://api.supertoken.id/v1"
     assert provider.api_key_env == "SUPERTOKEN_API_KEY"
     assert provider.api_base_env == "SUPERTOKEN_API_BASE"
     assert provider.param_mappings.get("max_completion_tokens") == "max_tokens"
@@ -18,7 +18,7 @@ def test_supertoken_config_resolution():
     provider = JSONProviderRegistry.get("supertoken")
     config = create_config_class(provider)()
     api_base, _ = config.get_openai_compatible_provider_info(None, None)
-    assert api_base == "https://std.ai.id/v1"
+    assert api_base == "https://api.supertoken.id/v1"
 
 
 def test_supertoken_param_mapping():
