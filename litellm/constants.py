@@ -2221,6 +2221,11 @@ BACKGROUND_INTERACTION_COST_POLL_TIMEOUT_SECONDS: Final = get_env_float(
     "BACKGROUND_INTERACTION_COST_POLL_TIMEOUT_SECONDS", 7800.0
 )
 VERTEX_DEFERRED_SERVICE_TIER: Final = "deferred"
+# Vertex fails a Deferred turn still unfinished after 24 hours, so the poll outlasts that by an hour
+# (https://docs.cloud.google.com/gemini/platform/models/deferred-tier)
+BACKGROUND_INTERACTION_DEFERRED_COST_POLL_TIMEOUT_SECONDS: Final = get_env_float(
+    "BACKGROUND_INTERACTION_DEFERRED_COST_POLL_TIMEOUT_SECONDS", 90000.0
+)
 _background_interaction_cost_polling_env: Final = os.getenv(
     "BACKGROUND_INTERACTION_COST_POLLING_ENABLED", "true"
 ).lower()

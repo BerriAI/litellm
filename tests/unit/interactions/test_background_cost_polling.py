@@ -1501,3 +1501,103 @@ def test_an_explicit_shorter_poll_window_still_gives_up_before_a_job_that_outlas
     assert outcome == "unsettled"
     assert job.last_polled_at is not None and job.last_polled_at <= 3600.0
     assert logging_obj.model_call_details.get("response_cost") is None
+
+
+_TWENTY_HOURS_SECONDS: Final = 20 * 3600.0
+
+
+class _DeferredJobFinishingAt(_JobFinishingAt):
+    async def fetch(self, context: BackgroundInteractionPollContext) -> InteractionsAPIResponse:
+        polled: Final = await super().fetch(context)
+        return polled.model_copy(update={"service_tier": "deferred"})
+
+
+def _schedule_and_poll_on_a_virtual_clock(
+    created: InteractionsAPIResponse, create_kwargs: dict, job: _JobFinishingAt
+) -> SettlementOutcome | None:
+    async def schedule_and_wait() -> SettlementOutcome | None:
+        task: Final = await maybe_schedule_background_interaction_cost_polling(
+            response=created,
+            create_kwargs=create_kwargs,
+            custom_llm_provider="vertex_ai",
+            store=InMemoryBackgroundSettlementStore(),
+            fetch_interaction=job.fetch,
+        )
+        assert task is not None
+        return await task
+
+    loop: Final = AutojumpClockLoop()
+    try:
+        return loop.run_until_complete(schedule_and_wait())
+    finally:
+        loop.run_until_complete(_finish_owned_loop_tasks())
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.run_until_complete(loop.shutdown_default_executor())
+        loop.close()
+
+
+@pytest.mark.parametrize(
+    ("created_tier", "requested_tier"),
+    [
+        pytest.param("deferred", None, id="google-echoed-deferred"),
+        pytest.param(None, "deferred", id="caller-requested-deferred"),
+    ],
+)
+def test_a_deferred_background_job_that_finishes_after_twenty_hours_is_still_billed(
+    created_tier: str | None, requested_tier: str | None
+) -> None:
+    logging_obj: Final = _logging_obj()
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={"service_tier": requested_tier}, custom_llm_provider="vertex_ai"
+    )
+    job: Final = _DeferredJobFinishingAt(_TWENTY_HOURS_SECONDS)
+    created: Final = _response("queued", with_usage=False).model_copy(update={"service_tier": created_tier})
+
+    outcome: Final = _schedule_and_poll_on_a_virtual_clock(created, {"litellm_logging_obj": logging_obj}, job)
+
+    assert outcome == "billed"
+    assert job.last_polled_at is not None and job.last_polled_at >= _TWENTY_HOURS_SECONDS
+    assert logging_obj.model_call_details["response_cost"] > 0
+
+
+def test_a_standard_background_job_still_gives_up_at_the_default_poll_window() -> None:
+    logging_obj: Final = _logging_obj()
+    job: Final = _JobFinishingAt(_TWENTY_HOURS_SECONDS)
+
+    outcome: Final = _schedule_and_poll_on_a_virtual_clock(
+        _response("in_progress", with_usage=False), {"litellm_logging_obj": logging_obj}, job
+    )
+
+    assert outcome == "unsettled"
+    assert job.last_polled_at is not None and job.last_polled_at < _TWENTY_HOURS_SECONDS
+
+
+def test_a_deferred_background_job_resumed_after_a_restart_keeps_the_deferred_poll_window() -> None:
+    job: Final = _DeferredJobFinishingAt(_TWENTY_HOURS_SECONDS)
+    store: Final = InMemoryBackgroundSettlementStore()
+    deferred_create: Final = _logging_obj()
+    deferred_create.update_environment_variables(
+        litellm_params={}, optional_params={"service_tier": "deferred"}, custom_llm_provider="vertex_ai"
+    )
+
+    async def restart_and_wait() -> SettlementOutcome | None:
+        await store.register(
+            PendingBackgroundInteraction(
+                interaction_id="interactions/bg-abc",
+                custom_llm_provider="vertex_ai",
+                create_context=_create_context(deferred_create, "vertex_ai"),
+                created_at=datetime.now(timezone.utc),
+            )
+        )
+        (resumed,) = await resume_unsettled_background_interactions(store, job.fetch)
+        return await resumed
+
+    loop: Final = AutojumpClockLoop()
+    try:
+        outcome: Final = loop.run_until_complete(restart_and_wait())
+    finally:
+        loop.run_until_complete(_finish_owned_loop_tasks())
+        loop.close()
+
+    assert outcome == "billed"
+    assert job.last_polled_at is not None and job.last_polled_at >= _TWENTY_HOURS_SECONDS

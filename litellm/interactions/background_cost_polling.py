@@ -59,7 +59,9 @@ from litellm.constants import (
     BACKGROUND_INTERACTION_COST_POLL_MAX_INTERVAL_SECONDS,
     BACKGROUND_INTERACTION_COST_POLL_TIMEOUT_SECONDS,
     BACKGROUND_INTERACTION_COST_POLLING_ENABLED,
+    BACKGROUND_INTERACTION_DEFERRED_COST_POLL_TIMEOUT_SECONDS,
     BACKGROUND_INTERACTION_SETTLEMENT_CLAIM_LEASE_SECONDS,
+    VERTEX_DEFERRED_SERVICE_TIER,
 )
 from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
 from litellm.types.interactions import InteractionsAPIResponse
@@ -103,6 +105,7 @@ class BackgroundInteractionCreateContext(LiteLLMBaseModel):
     custom_llm_provider: str
     metadata: Mapping[str, JsonValue]
     custom_pricing: Mapping[str, JsonValue]
+    service_tier: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -348,10 +351,15 @@ def _request_tags(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
     return {}
 
 
-def _create_context(logging_obj: "LiteLLMLoggingObj", custom_llm_provider: str) -> BackgroundInteractionCreateContext:
+def _create_context(
+    logging_obj: "LiteLLMLoggingObj", custom_llm_provider: str, served_tier: str | None = None
+) -> BackgroundInteractionCreateContext:
     metadata: Final = spend_metadata(logging_obj)
     litellm_params: Final = _OBJECT_MAPPING.validate_python(logging_obj.litellm_params)
     model: Final = logging_obj.model_call_details.get("model")
+    requested_tier: Final = _OBJECT_MAPPING.validate_python(
+        logging_obj.model_call_details.get("optional_params") or {}
+    ).get("service_tier")
     return BackgroundInteractionCreateContext(
         model=model if isinstance(model, str) else logging_obj.model,
         call_type=_STRING.validate_python(logging_obj.call_type),
@@ -364,6 +372,7 @@ def _create_context(logging_obj: "LiteLLMLoggingObj", custom_llm_provider: str) 
         custom_pricing=json_values(
             (key, value) for key, value in litellm_params.items() if key in _PRICING_KEYS and value is not None
         ),
+        service_tier=served_tier or (requested_tier if isinstance(requested_tier, str) else None),
     )
 
 
@@ -768,10 +777,11 @@ async def maybe_schedule_background_interaction_cost_polling(
     logging_obj: Final = create_kwargs.get("litellm_logging_obj")
     if not isinstance(logging_obj, Logging):
         return None
+    create_context: Final = _create_context(logging_obj, custom_llm_provider, response.service_tier)
     pending: Final = PendingBackgroundInteraction(
         interaction_id=response.id,
         custom_llm_provider=custom_llm_provider,
-        create_context=_create_context(logging_obj, custom_llm_provider),
+        create_context=create_context,
         created_at=datetime.now(timezone.utc),
     )
     context: Final = BackgroundInteractionPollContext(
@@ -779,9 +789,18 @@ async def maybe_schedule_background_interaction_cost_polling(
         custom_llm_provider=custom_llm_provider,
         logging_obj=logging_obj,
         credentials=_fetch_credentials(create_kwargs),
+        timeout_seconds=_poll_timeout_seconds(create_context, DEFAULT_POLL_SCHEDULE),
         store=await _registered_store(store or _STORE.store, pending),
     )
     return _track_poll(context, fetch_interaction)
+
+
+def _poll_timeout_seconds(create_context: BackgroundInteractionCreateContext, schedule: "PollSchedule") -> float:
+    """A Deferred interaction can sit in Google's queue for up to a day, so it gets the longer Deferred window."""
+    tier: Final = create_context.service_tier
+    if tier is not None and tier.lower() == VERTEX_DEFERRED_SERVICE_TIER:
+        return max(schedule.timeout_seconds, BACKGROUND_INTERACTION_DEFERRED_COST_POLL_TIMEOUT_SECONDS)
+    return schedule.timeout_seconds
 
 
 async def _pending(store: BackgroundSettlementStore, interaction_id: str) -> PendingBackgroundInteraction | None:
@@ -890,7 +909,7 @@ def _resumed_context(
         model_group=_model_group(row.create_context),
         initial_interval_seconds=schedule.initial_interval_seconds,
         max_interval_seconds=schedule.max_interval_seconds,
-        timeout_seconds=schedule.timeout_seconds,
+        timeout_seconds=_poll_timeout_seconds(row.create_context, schedule),
         start_delay_seconds=_seconds_until(row.claim_expires_at),
         store=store,
         resumed=True,
