@@ -357,6 +357,16 @@ class SlackAlerting(CustomBatchLogger):
         # return list of all values AlertType enum
         return list(AlertType)
 
+    def _configured_url_behind_mask(self, litellm_params: object, api_base: str | None) -> str | None:
+        deployment_id: Final = _masked_deployment_id(litellm_params, api_base)
+        if deployment_id is None:
+            return None
+        deployment: Final = self.llm_router.registry().deployment(deployment_id) if self.llm_router else None
+        if deployment is None:
+            return deployment_id
+        base_url: Final = (as_str_mapping(deployment.litellm_params.model_extra) or {}).get("base_url")
+        return deployment.litellm_params.api_base or (base_url if isinstance(base_url, str) else deployment_id)
+
     def _response_taking_too_long_callback_helper(
         self,
         kwargs: Mapping[str, object],  # kwargs to completion
@@ -370,7 +380,7 @@ class SlackAlerting(CustomBatchLogger):
             litellm_params: Final = kwargs.get("litellm_params", {})
             model: Final = str(kwargs.get("model") or "")
             api_base: Final = litellm.get_api_base(model=model, optional_params=litellm_params)
-            digest_group: Final = _masked_deployment_id(litellm_params, api_base)
+            digest_group: Final = self._configured_url_behind_mask(litellm_params, api_base)
             messages = kwargs.get("messages", None)
             # if messages does not exist fallback to "input"
             if messages is None:

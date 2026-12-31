@@ -138,6 +138,51 @@ class TestDigestMode(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(texts), 1)
         self.assertIn("API Base: `https://api.openai.com/v1/`", texts[0])
 
+    async def test_slow_responses_to_deployments_sharing_one_credentialed_url_share_a_digest(self):
+        url_password = "pass" + "word-" + "x" * 8
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "gateway",
+                    "litellm_params": {
+                        "model": "openai/gpt-5.6",
+                        "api_base": f"https://user:{url_password}@gateway.test/v1",
+                        "api_key": f"test-key-{deployment_id}",
+                    },
+                    "model_info": {"id": deployment_id},
+                }
+                for deployment_id in ("shared-a", "shared-b")
+            ]
+        )
+        slack_alerting = SlackAlerting(
+            alerting=["slack"],
+            alert_types=[AlertType.llm_too_slow],
+            alerting_threshold=1,
+            alert_type_config={"llm_too_slow": {"digest": True, "digest_interval": 0}},
+        )
+        slack_alerting.update_values(llm_router=router)
+        slack_alerting.periodic_started = True
+        started = datetime(2026, 1, 1)
+        for deployment_id in ("shared-a", "shared-b"):
+            await slack_alerting.response_taking_too_long_callback(
+                {
+                    "model": "openai/gpt-5.6",
+                    "messages": "hi",
+                    "litellm_params": {
+                        "api_base": "https://*****@gateway.test/v1",
+                        "metadata": {"model_info": {"id": deployment_id}},
+                    },
+                },
+                None,
+                started,
+                started + timedelta(seconds=5),
+            )
+
+        self.assertEqual(
+            [(entry["api_base"], entry["count"]) for entry in slack_alerting.digest_buckets.values()],
+            [("https://*****@gateway.test/v1", 2)],
+        )
+
     async def test_slow_responses_to_one_deployment_get_a_digest_per_called_url(self):
         router = Router(
             model_list=[
