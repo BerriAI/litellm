@@ -88,10 +88,8 @@ async def test_admin_mcp_failure_still_closes_proxy_resources(
 ) -> None:
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
     from apscheduler.schedulers.base import STATE_PAUSED
-    from litellm_admin_mcp import server as connector_server
-    from litellm_admin_mcp.gateway import Gateway
 
-    from litellm.proxy import proxy_server
+    from litellm.proxy import admin_mcp, proxy_server
     from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
     from litellm.proxy.shutdown.scheduled_jobs import AwaitableAsyncIOExecutor
 
@@ -114,10 +112,10 @@ async def test_admin_mcp_failure_still_closes_proxy_resources(
         if failure_phase == "shutdown":
             raise RuntimeError("shutdown failed")
 
-    def connector_app(_gateway: Gateway) -> FastAPI:
+    def connector_app(*_args: object) -> FastAPI:
         return FastAPI(lifespan=failing_connector)
 
-    monkeypatch.setattr(connector_server, "create_http_app", connector_app)
+    monkeypatch.setattr(admin_mcp, "_create_http_app", connector_app)
     expected_error: Final = (
         HTTPException if failure_phase == "license"
         else asyncio.CancelledError if failure_phase == "cancelled"
@@ -148,6 +146,7 @@ async def test_proxy_shutdown_drains_active_admin_tool_before_closing_connector(
     import httpx2
 
     from litellm.proxy.middleware.in_flight_requests_middleware import InFlightRequestsMiddleware
+    from litellm.proxy.route_metadata import RouteCategory, route_category
     from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 
     monkeypatch.setenv("LITELLM_ADMIN_TOOLS", "list_teams")
@@ -162,7 +161,9 @@ async def test_proxy_shutdown_drains_active_admin_tool_before_closing_connector(
             "admin_mcp_permissions": {"tools": ["list_teams"], "action_allowed": True},
         }
 
-    @admin_mcp_proxy.get("/team/list", operation_id="list_team_team_list_get")
+    @admin_mcp_proxy.get(
+        "/team/list", operation_id="list_team_team_list_get", openapi_extra=route_category(RouteCategory.MANAGEMENT)
+    )
     async def list_teams() -> dict[str, object]:
         started.set()
         await release.wait()
@@ -5265,3 +5266,74 @@ def test_a_quoted_max_request_size_mb_still_refuses_a_larger_request_body(monkey
     )
 
     assert response.status_code == 413, response.text
+
+
+_OPENAI_BASE_READ_LOGGING_MANAGER: Final = '''
+import os
+
+from litellm.integrations.custom_secret_manager import CustomSecretManager
+
+
+class OpenAIBaseReadLog(CustomSecretManager):
+    def sync_read_secret(self, secret_name, optional_params=None, timeout=None, **kwargs):
+        with open(os.environ["SECRET_READ_LOG"], "a") as log:
+            log.write(secret_name + "\\n")
+        return "https://gateway.example/v1" if secret_name == "OPENAI_BASE_URL" else None
+
+    async def async_read_secret(self, secret_name, optional_params=None, timeout=None, **kwargs):
+        return self.sync_read_secret(secret_name)
+'''
+
+
+def test_loading_the_config_leaves_no_openai_base_url_read_running_for_a_forked_worker_to_inherit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import threading
+
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    reads: Final = tmp_path / "secret_reads.log"
+    (tmp_path / "openai_base_read_log.py").write_text(_OPENAI_BASE_READ_LOGGING_MANAGER)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("SECRET_READ_LOG", str(reads))
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "secret_manager_client", None)
+    monkeypatch.setattr(litellm, "_key_management_system", None)
+    monkeypatch.setattr(litellm, "_key_management_settings", litellm._key_management_settings)
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        "  - model_name: gpt\n"
+        "    litellm_params:\n"
+        "      model: openai/gpt-6.3-astra\n"
+        "general_settings:\n"
+        "  key_management_system: custom\n"
+        "  key_management_settings:\n"
+        "    custom_secret_manager: openai_base_read_log.OpenAIBaseReadLog\n"
+        "    hosted_keys: [OPENAI_BASE_URL, OPENAI_API_BASE]\n"
+    )
+
+    asyncio.run(ProxyConfig().get_config(config_file_path=str(config_file)))
+    for thread in threading.enumerate():
+        if thread.name == "openai-api-base-secret-refresh":
+            thread.join(timeout=10)
+
+    assert "OPENAI_BASE_URL" not in (reads.read_text() if reads.exists() else "")
+
+
+def test_the_proxy_answers_a_google_client_on_v1_agents_with_gemini_404_carrying_security_and_cors_headers() -> None:
+    client: Final = TestClient(litellm.proxy.proxy_server.app, raise_server_exceptions=False)
+    response: Final = client.get(
+        "/v1/agents",
+        headers={
+            "x-goog-api-client": "google-genai-sdk/3.12.0 gl-python/3.12.3",
+            "x-goog-api-key": "caller-key",
+            "origin": "https://app.example.com",
+        },
+    )
+
+    assert response.status_code == 404, response.text
+    assert response.json()["error"]["status"] == "NOT_FOUND"
+    assert response.headers["x-frame-options"] == "DENY"
+    assert "access-control-allow-origin" in response.headers

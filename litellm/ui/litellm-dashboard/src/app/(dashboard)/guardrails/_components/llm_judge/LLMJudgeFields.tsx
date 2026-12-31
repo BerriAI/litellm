@@ -3,7 +3,7 @@
 import type { ParseKeys } from "i18next";
 import { Plus, X } from "lucide-react";
 import React from "react";
-import { useController } from "react-hook-form";
+import { useController, useWatch } from "react-hook-form";
 import { Trans, useTranslation } from "react-i18next";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Button } from "@/components/ui/button";
@@ -27,10 +27,13 @@ import {
   type GuardrailFieldControlProps,
   type GuardrailFormControl,
 } from "../GuardrailFormField";
+import { llmJudgeWeightsAddUp } from "../guardrailFormValidation";
 
 interface LLMJudgeFieldsProps {
   availableModels: string[];
   control: GuardrailFormControl;
+  descriptionRequired?: boolean;
+  weightTolerance?: number;
 }
 
 const DEFAULT_CRITERIA: GuardrailCriterion[] = [{ name: "", weight: 100, description: "" }];
@@ -55,6 +58,7 @@ interface BoundedNumberInputProps {
 
 const BoundedNumberInput: React.FC<BoundedNumberInputProps> = ({ control, min, max, suffix, placeholder }) => {
   const { id, name, value, onChange, onBlur, ...aria } = control;
+  const [edited, setEdited] = React.useState(false);
 
   return (
     <InputGroup>
@@ -62,13 +66,17 @@ const BoundedNumberInput: React.FC<BoundedNumberInputProps> = ({ control, min, m
         id={id}
         name={name}
         type="number"
-        min={min}
-        max={max}
+        step="any"
+        min={edited ? min : undefined}
+        max={edited ? max : undefined}
         placeholder={placeholder}
         value={asText(value)}
-        onChange={(event) => onChange(event.target.value === "" ? null : Number(event.target.value))}
+        onChange={(event) => {
+          setEdited(true);
+          onChange(event.target.value === "" ? null : Number(event.target.value));
+        }}
         onBlur={() => {
-          onChange(clampToRange(value, min, max));
+          if (edited) onChange(clampToRange(value, min, max));
           onBlur();
         }}
         {...aria}
@@ -78,14 +86,21 @@ const BoundedNumberInput: React.FC<BoundedNumberInputProps> = ({ control, min, m
   );
 };
 
-const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({ availableModels, control }) => {
+const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({
+  availableModels,
+  control,
+  descriptionRequired = true,
+  weightTolerance = 0,
+}) => {
   const { t } = useTranslation();
   const { field } = useController({ control, name: "criteria", defaultValue: DEFAULT_CRITERIA });
-  const criteria: GuardrailCriterion[] = Array.isArray(field.value) ? field.value : [];
+  const watchedCriteria = useWatch({ control, name: "criteria" }) ?? field.value;
+  const criteria: GuardrailCriterion[] = Array.isArray(watchedCriteria) ? watchedCriteria : [];
   const setCriteria = field.onChange;
+  const [removals, setRemovals] = React.useState(0);
 
   const weightTotal = criteria.reduce((sum, entry) => sum + (Number(entry?.weight) || 0), 0);
-  const weightOk = weightTotal === 100;
+  const weightOk = llmJudgeWeightsAddUp(weightTotal, weightTolerance);
   const onFailureItems = ON_FAILURE_ITEMS.map(({ labelKey, value }) => ({ label: t(labelKey), value }));
 
   return (
@@ -160,7 +175,7 @@ const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({ availableModels, contro
         </FieldLabel>
 
         {criteria.map((_, index) => (
-          <div key={index} className="mb-2 rounded-md border border-border p-3">
+          <div key={`${removals}-${index}`} className="mb-2 rounded-md border border-border p-3">
             <div className="flex items-end gap-2">
               <GuardrailField
                 control={control}
@@ -204,7 +219,10 @@ const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({ availableModels, contro
                 size="sm"
                 aria-label={t("guardrails.llmJudge.criteria.remove")}
                 className="mb-1 text-destructive hover:text-destructive/80"
-                onClick={() => setCriteria(criteria.filter((_, position) => position !== index))}
+                onClick={() => {
+                  setCriteria(criteria.filter((_, position) => position !== index));
+                  setRemovals(removals + 1);
+                }}
               >
                 <X className="size-4" />
               </Button>
@@ -212,7 +230,9 @@ const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({ availableModels, contro
             <GuardrailField
               control={control}
               name={`criteria.${index}.description`}
-              rules={requiredRule(t("guardrails.llmJudge.criteria.descriptionRequired"))}
+              rules={
+                descriptionRequired ? requiredRule(t("guardrails.llmJudge.criteria.descriptionRequired")) : undefined
+              }
               className="mt-2"
             >
               {({ ref, value, ...field }) => (

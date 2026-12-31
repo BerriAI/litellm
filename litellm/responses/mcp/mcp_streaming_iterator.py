@@ -834,9 +834,14 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
         try:
             # Import the core aresponses function that doesn't have MCP logic
             from litellm.responses.main import aresponses  # noqa: TID251  # core call without MCP logic
+            from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
 
             # Make the initial response API call - but avoid the MCP wrapper
-            params: Final[dict[str, object]] = self.original_request_params.copy()
+            params: Final[dict[str, object]] = dict(
+                LiteLLM_Proxy_MCP_Handler.gateway_round_params(self.original_request_params)
+                if self.should_auto_execute
+                else self.original_request_params
+            )
             params["stream"] = True  # Ensure streaming
 
             # Use the pre-fetched all_tools from original_request_params (no re-processing needed)
@@ -1044,6 +1049,7 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
             self.base_iterator = None
             return
 
+        from litellm.responses.litellm_completion_transformation.transformation import routes_to_snowflake
         from litellm.responses.main import aresponses  # noqa: TID251  # follow-up call without MCP logic
         from litellm.responses.mcp.litellm_proxy_mcp_handler import (
             LiteLLM_Proxy_MCP_Handler,
@@ -1055,12 +1061,16 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
                 persistence_disabled: Final = LiteLLM_Proxy_MCP_Handler.is_persistence_disabled(
                     self.original_request_params
                 )
+                requested_model: Final = self.original_request_params.get("model")
+                provider_param: Final = self.original_request_params.get("custom_llm_provider")
+                requested_provider: Final = provider_param if isinstance(provider_param, str) else None
 
                 follow_up_input: Final = LiteLLM_Proxy_MCP_Handler.create_follow_up_input(
                     response=self.collected_response,
                     tool_results=self.tool_results,
                     original_input=self._follow_up_history,
                     preserve_reasoning=persistence_disabled,
+                    text_before_reasoning=routes_to_snowflake(str(requested_model or ""), requested_provider),
                 )
                 self._follow_up_history = cast(  # cast-ok: helper returns valid input items
                     "ResponseInputParam", follow_up_input
@@ -1068,10 +1078,13 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
 
                 # Make follow-up call with streaming
                 follow_up_params: Final = self.original_request_params.copy()
+                if self.original_request_params.get("cache_key") is not None:
+                    follow_up_params.pop("cache_key")
                 follow_up_params.update(
                     {
                         "input": follow_up_input,
                         "stream": True,
+                        **LiteLLM_Proxy_MCP_Handler.round_cache_controls(self.original_request_params),
                     }
                 )
             else:

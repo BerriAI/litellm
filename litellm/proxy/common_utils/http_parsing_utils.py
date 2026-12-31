@@ -160,7 +160,7 @@ def apply_model_name_aliases(model: object, key: UserAPIKeyAuth) -> object:
 
 @dataclass(frozen=True, slots=True)
 class _UrlModelDispatch:
-    param: Literal["model", "model_name"]
+    param: Literal["model", "model_name"] | None
     kind: InferenceModelKind
     group_alias: GroupAliasAtDispatch
 
@@ -191,19 +191,66 @@ def dispatches_url_model(
     return mark
 
 
+def dispatches_model_kind(kind: InferenceModelKind) -> Callable[[_Handler], _Handler]:
+    """Mark a handler that takes no model from its URL and ranks its model sources as ``kind``."""
+
+    def mark(handler: _Handler) -> _Handler:
+        setattr(handler, _URL_MODEL_DISPATCH_MARKER, _UrlModelDispatch(None, kind, "applied"))
+        return handler
+
+    return mark
+
+
+def _endpoint_dispatch(request: object) -> _UrlModelDispatch | None:
+    scope: Final[Mapping[str, object]] = getattr(request, "scope", {})
+    dispatch: Final = getattr(scope.get("endpoint"), _URL_MODEL_DISPATCH_MARKER, None)
+    return dispatch if isinstance(dispatch, _UrlModelDispatch) else None
+
+
+def _dispatch_url_model(request: object, dispatch: _UrlModelDispatch) -> str | None:
+    if dispatch.param is None:
+        return None
+    scope: Final[Mapping[str, object]] = getattr(request, "scope", {})
+    in_path: Final = dispatch.param in getattr(scope.get("route"), "param_convertors", ())
+    params: Final[Mapping[str, object]] = getattr(request, "path_params" if in_path else "query_params", {})
+    url_model: Final = params.get(dispatch.param)
+    return url_model if isinstance(url_model, str) and url_model else None
+
+
+def _url_model_dispatch(request: object) -> tuple[_UrlModelDispatch, str] | None:
+    dispatch: Final = _endpoint_dispatch(request)
+    url_model: Final = _dispatch_url_model(request, dispatch) if dispatch is not None else None
+    return (dispatch, url_model) if dispatch is not None and url_model is not None else None
+
+
+@dataclass(frozen=True, slots=True)
+class HandlerDispatch:
+    kind: InferenceModelKind
+    group_alias: GroupAliasAtDispatch
+    url_model: str | None
+
+
+def handler_dispatch(request: object) -> HandlerDispatch | None:
+    dispatch: Final = _endpoint_dispatch(request)
+    if dispatch is None:
+        return None
+    return HandlerDispatch(dispatch.kind, dispatch.group_alias, _dispatch_url_model(request, dispatch))
+
+
+def handler_url_model(request: object) -> str | None:
+    dispatched: Final = handler_dispatch(request)
+    return dispatched.url_model if dispatched is not None else None
+
+
 def dispatched_url_model(request: object, body_model: object) -> DispatchedUrlModel | None:
     """The URL model the dispatched handler runs in place of ``body_model``, or None."""
     if litellm.check_url_model_against_key_models is False:
         return None
+    dispatched: Final = _url_model_dispatch(request)
+    if dispatched is None:
+        return None
+    dispatch, url_model = dispatched
     scope: Final[Mapping[str, object]] = getattr(request, "scope", {})
-    dispatch: Final = getattr(scope.get("endpoint"), _URL_MODEL_DISPATCH_MARKER, None)
-    if not isinstance(dispatch, _UrlModelDispatch):
-        return None
-    in_path: Final = dispatch.param in getattr(scope.get("route"), "param_convertors", ())
-    params: Final[Mapping[str, object]] = getattr(request, "path_params" if in_path else "query_params", {})
-    url_model: Final = params.get(dispatch.param)
-    if not isinstance(url_model, str) or not url_model:
-        return None
     from litellm.proxy import proxy_server  # noqa: PLC0415  # circular import
 
     settings: Final = proxy_server.general_settings_view()
@@ -635,7 +682,7 @@ def _parse_binary_body(body: bytes) -> dict[str, object]:
         return {}
     except meteorjson.JSONDecodeError as e:
         if parses_request_body_like_route():
-            return dict(_parsed_or_refused(body, e))  # pyright: ignore[reportUnknownArgumentType]  # meteorjson error is untyped
+            return dict(_parsed_or_refused(body, e))
     if not _over_repair_limit(body):
         _refuse_json_nested_too_deep(body)
     return {}
@@ -813,19 +860,12 @@ async def _read_form_data(request: Request, uncapped_fields: bool) -> FormData:
     return form_data
 
 
-def _check_json_repair_size(body: bytes, e: Exception) -> None:
+def _check_json_repair_size(body: bytes, e: ValueError) -> None:
     # The surrogate-repair fallback below runs two full-body re.sub
     # passes, which block the event loop on multi-MB malformed bodies.
     # Above the configured size, skip the repair and raise the 400 now.
-    repair_limit_bytes: Final = MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB * 1024 * 1024
-    if repair_limit_bytes > 0 and len(body) > repair_limit_bytes:
-        verbose_proxy_logger.error("Invalid JSON payload received: %s", e)
-        raise ProxyException(
-            message=f"Invalid JSON payload: {e}",
-            type="invalid_request_error",
-            param="request_body",
-            code=status.HTTP_400_BAD_REQUEST,
-        )
+    if _over_repair_limit(body):
+        raise _invalid_json_payload(str(e))
 
 
 async def read_request_body(request: Request | None, *, uncapped_form_fields: bool = False) -> dict:
@@ -869,10 +909,10 @@ async def read_request_body(request: Request | None, *, uncapped_form_fields: bo
                 try:
                     parsed_body = dict(_decode_json_object(body))
                 except meteorjson.JSONDecodeError as e:
-                    _check_json_repair_size(body, e)  # pyright: ignore[reportUnknownArgumentType]  # orjson error is untyped
+                    _check_json_repair_size(body, e)
                     utf8: Final = _is_utf8(body)
                     if not utf8 and parses_request_body_like_route():
-                        non_utf8_body: Final = dict(_parsed_or_refused(body, e))  # pyright: ignore[reportUnknownArgumentType]  # orjson error is untyped
+                        non_utf8_body: Final = dict(_parsed_or_refused(body, e))
                         safe_set_request_parsed_body(request=request, parsed_body=non_utf8_body)
                         return non_utf8_body
                     if not utf8:

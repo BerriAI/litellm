@@ -75,9 +75,7 @@ class _OperationScope:
 
 def _auth_profile_secrets_digest(server: MCPServer) -> Mapping[str, str]:
     return (
-        {"additional_auth_secrets_digest": profile_secrets_digest(server.additional_auth)}
-        if server.additional_auth
-        else {}
+        {"auth_profiles_secrets_digest": profile_secrets_digest(server.auth_profiles)} if server.auth_profiles else {}
     )
 
 
@@ -1082,6 +1080,7 @@ async def get_filtered_server_tools(
             listed_generation,
             record_listing=record_listing,
             continuation=params is not None and params.cursor is not None,
+            proxy_logging_obj=proxy_logging_obj,
         )
         if listing_updates is None:
             record()

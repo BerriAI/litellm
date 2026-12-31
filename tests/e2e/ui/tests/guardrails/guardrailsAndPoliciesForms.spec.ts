@@ -66,7 +66,7 @@ test.describe("Guardrails and policies forms", () => {
       }
     });
 
-    await page.goto(`${rootPath()}/ui/guardrails`, { waitUntil: "networkidle" });
+    await page.goto(`${rootPath()}/ui/guardrails`);
     await page.getByRole("button", { name: "Add New Guardrail" }).click();
     await page.getByRole("menuitem", { name: "Add Provider Guardrail" }).click();
 
@@ -145,7 +145,7 @@ test.describe("Guardrails and policies forms", () => {
     const renamedName = `${initialName}-edited`;
     createdGuardrailNames.push(initialName, renamedName);
 
-    await page.goto(`${rootPath()}/ui/guardrails`, { waitUntil: "networkidle" });
+    await page.goto(`${rootPath()}/ui/guardrails`);
     await page.getByRole("button", { name: "Add New Guardrail" }).click();
     await page.getByRole("menuitem", { name: "Create Custom Code Guardrail" }).click();
 
@@ -216,7 +216,7 @@ test.describe("Guardrails and policies forms", () => {
       }
     });
 
-    await page.goto(`${rootPath()}/ui/policies`, { waitUntil: "networkidle" });
+    await page.goto(`${rootPath()}/ui/policies`);
     await page.getByRole("tab", { name: "Policies", exact: true }).click();
     await page.getByRole("button", { name: "Add New Policy" }).click();
 
