@@ -48,14 +48,16 @@ def _config(provider: str, bucket: str, settings: dict[str, JsonValue]) -> dict[
     }
 
 
-def _logged_messages(
+def _logged_payloads(
     bucket: Wire, uploads: list[Request], marker: str
-) -> tuple[JsonValue, ...]:  # mutable-ok: drain() consumes the queue
+) -> tuple[dict[str, JsonValue], ...]:  # mutable-ok: drain() consumes the queue
     uploads.extend(bucket.drain())
-    payloads: Final = (
-        json.loads(line) for upload in uploads for line in upload.body.splitlines() if marker.encode() in line
+    return tuple(
+        object_value(json.loads(line))
+        for upload in uploads
+        for line in upload.body.splitlines()  # comprehension-ok: reads each upload's lines
+        if marker.encode() in line
     )
-    return tuple(payload["messages"] for payload in payloads)
 
 
 @pytest.mark.parametrize(
@@ -104,7 +106,9 @@ def test_rust_first_hands_messages_to_python_only_when_the_log_drops_attachments
         assert response.headers["x-litellm-gateway"].startswith(served_by), response.headers
         assert [json.loads(request.body)["messages"] for request in provider.drain()] == [messages]
         (logged,) = eventually(
-            lambda: _logged_messages(bucket, uploads, marker), lambda found: len(found) == 1, seconds=45
+            lambda: _logged_payloads(bucket, uploads, marker), lambda found: len(found) == 1, seconds=45
         )
-        parts: Final = list_value(object_value(list_value(logged)[0])["content"])
+        parts: Final = list_value(object_value(list_value(logged["messages"])[0])["content"])
         assert [object_value(part)["type"] for part in parts] == logged_types, logged
+        details: Final = client.get("/health/readiness/details", headers={"Authorization": f"Bearer {MASTER_KEY}"})
+        assert logged.get("litellm_version") == object_value(details.json())["litellm_version"], logged

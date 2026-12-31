@@ -1552,6 +1552,53 @@ async def test_deployment_state_returns_to_healthy_after_cooldown_when_group_nam
     assert deployment_state_values("dep-1") == [0.0, 0.0]
 
 
+@pytest.mark.usefixtures(
+    "_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry", "proxy_server_imported"
+)
+@pytest.mark.asyncio
+async def test_deployment_state_returns_to_healthy_on_a_success_inside_the_cooldown_under_health_check_routing(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    deployment_state_values: Callable[[str], list[float]],
+) -> None:
+    clock: Final = ManualClock()
+    monkeypatch.setattr(deployment_state_series, "monotonic_seconds", clock)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [PrometheusLogger()])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "prod-chat",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "fake"},
+                "model_info": {"id": "dep-1"},
+            }
+        ],
+        enable_health_check_routing=True,
+        allowed_fails_policy=AllowedFailsPolicy(InternalServerErrorAllowedFails=0),
+    )
+    respx_mock.post(url__regex=r".*/chat/completions$").mock(return_value=httpx.Response(200, json=CHAT_COMPLETION))
+    await router.acompletion(model="prod-chat", messages=[{"role": "user", "content": "hi"}])
+    await await_scheduled_success_logging()
+    started: Final = time.time()
+    monkeypatch.setattr(cooldown_callbacks, "wall_seconds", lambda: started)
+    RoutingContext(router).health().cooldowns.cooldown_store.put(
+        "dep-1",
+        CooldownCacheValue(exception_received="cooled down", status_code="500", timestamp=started, cooldown_time=60.0),
+        60.0,
+    )
+    await router_cooldown_event_callback(
+        ctx=RoutingContext(router), deployment_id="dep-1", exception_status=500, cooldown_time=60.0
+    )
+    cooled_down: Final = deployment_state_values("dep-1")
+    clock.now = 1.0
+
+    await router.acompletion(model="prod-chat", messages=[{"role": "user", "content": "hi"}])
+    await await_scheduled_success_logging()
+
+    assert cooled_down == [0.0, 2.0]
+    assert deployment_state_values("dep-1") == [0.0, 0.0]
+
+
 @pytest.mark.parametrize(
     "model_params",
     [

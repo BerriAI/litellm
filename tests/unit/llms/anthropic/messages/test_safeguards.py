@@ -27,6 +27,7 @@ from litellm.llms.anthropic.messages.safeguards import (
     CLASSIFIER_POLICY_PROMPT,
     CLASSIFIER_REPLY_FORMAT_PROMPT,
     CLASSIFIER_SYSTEM_PROMPT,
+    DECISIONS_CLASSIFIER_BATCH_SIZE,
     DECISIONS_CLASSIFIER_FLAG_THRESHOLD,
     TOOL_RESULT_CHAR_LIMIT,
     TRANSCRIPT_CHAR_BUDGET,
@@ -53,7 +54,6 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.router import Router
 from litellm.types.decisions import (
-    MAX_DECISION_QUESTIONS,
     OpenAIDecisionResponse,
     OpenAIDecisionUsage,
     OpenAIPredicateAnswer,
@@ -2344,22 +2344,22 @@ async def test_a_decisions_classifier_answer_that_is_not_a_probability_leaves_th
 
 
 @pytest.mark.asyncio
-async def test_a_turn_with_more_tool_uses_than_one_decisions_request_allows_is_asked_in_batches() -> None:
+async def test_a_turn_with_more_tool_uses_than_one_classifier_batch_holds_is_asked_in_batches() -> None:
     tool_uses: Final = tuple(
         ToolUseUnderReview(id=f"call_{index}", name="Bash", input={"command": "ls"})
-        for index in range(MAX_DECISION_QUESTIONS + 1)
+        for index in range(DECISIONS_CLASSIFIER_BATCH_SIZE + 1)
     )
     decision_model: Final = _RecordingDecisionModel({tool_use.id: 0.9 for tool_use in tool_uses})
     verdicts: Final = _outcomes(await _decisions_evaluator(decision_model).evaluate(tool_uses))
     assert verdicts == {tool_use.id: {"type": "evaluated", "outcome": "flagged"} for tool_use in tool_uses}
-    assert sorted(len(call["questions"]) for call in decision_model.calls) == [1, MAX_DECISION_QUESTIONS]
+    assert sorted(len(call["questions"]) for call in decision_model.calls) == [1, DECISIONS_CLASSIFIER_BATCH_SIZE]
 
 
 @pytest.mark.asyncio
 async def test_a_decisions_batch_that_fails_stops_the_batches_after_it_and_each_batch_gets_its_own_metadata() -> None:
     tool_uses: Final = tuple(
         ToolUseUnderReview(id=f"call_{index}", name="Bash", input={"command": "ls"})
-        for index in range(MAX_DECISION_QUESTIONS + 1)
+        for index in range(DECISIONS_CLASSIFIER_BATCH_SIZE + 1)
     )
     failing: Final = _RecordingDecisionModel(RuntimeError("boom"))
     verdicts: Final = _verdicts(await _decisions_evaluator(failing).evaluate(tool_uses))

@@ -58,14 +58,16 @@ def _served(gateway: Gateway, provider: SharedProvider, model: str, key: str) ->
     assert len(provider.received()) == 1
 
 
-def _spend_reaches(table: Literal["key", "team"], identity: str, amount: float) -> None:
-    query: Final = (
-        'SELECT spend FROM "LiteLLM_VerificationToken" WHERE token = %s'
-        if table == "key"
-        else 'SELECT spend FROM "LiteLLM_TeamTable" WHERE team_id = %s'
-    )
+_SPEND_QUERIES: Final = {
+    "key": 'SELECT spend FROM "LiteLLM_VerificationToken" WHERE token = %s',
+    "team": 'SELECT spend FROM "LiteLLM_TeamTable" WHERE team_id = %s',
+    "user": 'SELECT spend FROM "LiteLLM_UserTable" WHERE user_id = %s',
+}
+
+
+def _spend_reaches(table: Literal["key", "team", "user"], identity: str, amount: float) -> None:
     eventually(
-        lambda: read_rows(query, (identity,)),
+        lambda: read_rows(_SPEND_QUERIES[table], (identity,)),
         lambda rows: len(rows) == 1 and float(str(rows[0]["spend"])) >= amount,
         seconds=70,
     )
@@ -128,6 +130,25 @@ def test_a_key_with_room_for_two_calls_serves_both_before_answering_budget_excee
         _served(gateway, provider, model, key)
         _spend_reaches("key", _hashed(key), _CALL_COST * 2)
         _budget_refusal(gateway, provider, model, key, spent=_CALL_COST * 2, limit=limit)
+
+
+@pytest.mark.parametrize("line_break", ("\u0085", "\u2028", "\u2029"), ids=("U+0085", "U+2028", "U+2029"))
+def test_a_user_whose_id_holds_a_unicode_line_break_is_held_to_their_own_budget(
+    gateway: Gateway, provider: SharedProvider, line_break: str
+) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = _priced_model(scenario)
+        user_id: Final = scenario.user(user_id=f"integration-{uuid.uuid4().hex}{line_break}end", max_budget=_TINY_BUDGET)
+        key: Final = scenario.key(models=[model], user_id=user_id)
+        assert read_rows('SELECT user_id FROM "LiteLLM_VerificationToken" WHERE token = %s', (_hashed(key),)) == [
+            {"user_id": user_id}
+        ]
+        _served(gateway, provider, model, key)
+        _spend_reaches("user", user_id, _CALL_COST)
+        refused: Final = _ask(gateway, model, key)
+        assert refused.status_code == 422, refused.text
+        assert object_value(JSON_OBJECT.validate_json(refused.content)["error"])["type"] == "budget_exceeded"
+        assert provider.received() == ()
 
 
 def test_a_team_key_serves_once_and_then_answers_the_team_budget_envelope(

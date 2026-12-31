@@ -71,6 +71,7 @@ from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.messages.responses_adapters.streaming_iterator import AnthropicResponsesStreamWrapper
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, MaskedHTTPStatusError
 from litellm.llms.openai.common_utils import CreatedButUnreadable, read_create_answer
+from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.llms.vertex_ai.gemini.long_decode import AsyncStreamResume
 from litellm.proxy._types import Litellm_EntityType, LitellmUserRoles, ProxyErrorTypes, ProxyException
 from litellm.proxy._types import UserAPIKeyAuth as ProxyUserAPIKeyAuth
@@ -123,8 +124,13 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
     team_member_budget_entity_id,
 )
 from litellm.proxy.litellm_pre_call_utils import reject_url_valued_destination
+from litellm.proxy.route_llm_request import ProxyModelNotFoundError
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.mcp.parked_stream_dispatch import IN_FLIGHT_ROUND
+from litellm.responses.streaming_iterator import (
+    ResponsesAPIStreamingIterator,
+    settle_responses_stream_after_consumer_left,
+)
 from litellm.router import Router
 from litellm.router_config import build_router_config
 from litellm.router_python_host import python_host
@@ -8693,7 +8699,19 @@ class TestCancelOnDisconnect:
             skip_pre_call_logic=True,
         )
 
-    async def test_disconnect_ignored_when_flag_disabled(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "general_settings",
+        (
+            {},
+            {"cancel_on_disconnect": "false"},
+            {"cancel_on_disconnect": "0"},
+            {"cancel_on_disconnect": "no"},
+            {"cancel_on_disconnect": "off"},
+        ),
+    )
+    async def test_disconnect_ignored_when_flag_disabled(
+        self, monkeypatch: pytest.MonkeyPatch, general_settings: dict[str, object]
+    ) -> None:
         upstream_cancelled = asyncio.Event()
         model_response = litellm.ModelResponse()
 
@@ -8707,7 +8725,7 @@ class TestCancelOnDisconnect:
 
         result = await self._drive_base_process_llm_request(
             monkeypatch,
-            general_settings={},
+            general_settings=general_settings,
             llm_call=llm_call,
             request=self._request([{"type": "http.disconnect"}]),
         )
@@ -8715,7 +8733,10 @@ class TestCancelOnDisconnect:
         assert result is model_response
         assert not upstream_cancelled.is_set()
 
-    async def test_disconnect_cancels_upstream_when_flag_enabled(self, monkeypatch):
+    @pytest.mark.parametrize("cancel_on_disconnect", (True, 1, "true", "1", "yes"))
+    async def test_disconnect_cancels_upstream_when_flag_enabled(
+        self, monkeypatch: pytest.MonkeyPatch, cancel_on_disconnect: object
+    ) -> None:
         upstream_cancelled = asyncio.Event()
 
         async def llm_call():
@@ -8729,7 +8750,7 @@ class TestCancelOnDisconnect:
         with pytest.raises(HTTPException) as exc_info:
             await self._drive_base_process_llm_request(
                 monkeypatch,
-                general_settings={"cancel_on_disconnect": True},
+                general_settings={"cancel_on_disconnect": cancel_on_disconnect},
                 llm_call=llm_call,
                 request=self._request([{"type": "http.disconnect"}]),
             )
@@ -8766,6 +8787,117 @@ class TestCancelOnDisconnect:
             await processing
 
         assert cancelled.is_set()
+
+    async def _cut_a_responses_stream_mid_answer(
+        self, monkeypatch: pytest.MonkeyPatch, general_settings: dict[str, object]
+    ) -> tuple[ResponsesAPIStreamingIterator, asyncio.Event, asyncio.Event]:
+        provider_finishes: Final = asyncio.Event()
+        upstream_closed: Final = asyncio.Event()
+
+        def event(event_type: str, sequence_number: int, status: str) -> bytes:
+            body: Final = {
+                "type": event_type,
+                "sequence_number": sequence_number,
+                "response": {
+                    "id": "resp_cut_mid_answer",
+                    "object": "response",
+                    "created_at": 1700000000.0,
+                    "model": "gpt-5.4-nano",
+                    "status": status,
+                    "output": [],
+                    "parallel_tool_calls": True,
+                    "tool_choice": "auto",
+                    "tools": [],
+                },
+            }
+            return f"data: {json.dumps(body)}\n\n".encode()
+
+        class UpstreamStillGenerating:
+            headers: dict[str, str] = {}
+
+            async def aiter_bytes(self) -> AsyncGenerator[bytes, None]:
+                yield event("response.created", 0, "in_progress")
+                await provider_finishes.wait()
+                yield event("response.completed", 1, "completed")
+
+            async def aclose(self) -> None:
+                upstream_closed.set()
+
+        stream: Final = ResponsesAPIStreamingIterator(
+            response=UpstreamStillGenerating(),
+            model="gpt-5.4-nano",
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            logging_obj=LiteLLMLoggingObj(
+                model="gpt-5.4-nano",
+                messages=[{"role": "user", "content": "write a long story"}],
+                stream=True,
+                call_type="aresponses",
+                start_time=datetime.datetime(2026, 1, 1),
+                litellm_call_id="cut-mid-answer",
+                function_id="cut-mid-answer",
+            ),
+            request_data={"model": "gpt-5.4-nano", "input": "write a long story"},
+            custom_llm_provider="openai",
+        )
+
+        async def llm_call() -> ResponsesAPIStreamingIterator:
+            return stream
+
+        await self._drive_base_process_llm_request(
+            monkeypatch,
+            general_settings=general_settings,
+            llm_call=llm_call,
+            request=self._request([]),
+        )
+        assert (await stream.__anext__()).type == "response.created"
+        waiting_on_the_provider: Final = asyncio.ensure_future(stream.__anext__())
+        await asyncio.sleep(0)
+        waiting_on_the_provider.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting_on_the_provider
+        await stream.aclose()
+        return stream, provider_finishes, upstream_closed
+
+    @pytest.mark.parametrize("cancel_on_disconnect", (True, 1, "true", "1", "yes"))
+    async def test_cancel_mode_closes_a_cut_responses_stream_instead_of_reading_it_on(
+        self, monkeypatch: pytest.MonkeyPatch, cancel_on_disconnect: object
+    ) -> None:
+        stream, provider_finishes, upstream_closed = await self._cut_a_responses_stream_mid_answer(
+            monkeypatch, {"cancel_on_disconnect": cancel_on_disconnect}
+        )
+        provider_finishes.set()
+
+        drained: Final = await asyncio.wait_for(settle_responses_stream_after_consumer_left(stream, drain=True), 5)
+
+        assert drained is False
+        assert stream.completed_response is None
+        assert upstream_closed.is_set()
+
+    @pytest.mark.parametrize(
+        "general_settings",
+        (
+            {},
+            {"cancel_on_disconnect": False},
+            {"cancel_on_disconnect": "false"},
+            {"cancel_on_disconnect": "0"},
+            {"cancel_on_disconnect": "no"},
+            {"cancel_on_disconnect": "off"},
+        ),
+    )
+    async def test_without_cancel_mode_a_cut_responses_stream_is_read_on_to_its_final_response(
+        self, monkeypatch: pytest.MonkeyPatch, general_settings: dict[str, object]
+    ) -> None:
+        stream, provider_finishes, upstream_closed = await self._cut_a_responses_stream_mid_answer(
+            monkeypatch, general_settings
+        )
+        assert not upstream_closed.is_set()
+        provider_finishes.set()
+
+        await asyncio.wait_for(settle_responses_stream_after_consumer_left(stream, drain=True), 5)
+
+        assert stream.completed_response is not None
+        assert stream.completed_response.type == "response.completed"
+        assert upstream_closed.is_set()
 
     async def test_499_still_fires_post_call_failure_hook(self):
         """Regression guard: the 499 path must NOT bypass post_call_failure_hook,
@@ -20743,6 +20875,160 @@ def test_get_custom_headers_reports_recovered_provider_errors_count(
     )
 
     assert headers.get("x-litellm-recovered-provider-errors") == expected_header
+
+
+_AWS_SESSION_TOKEN: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+_AWS_SIGNATURE_ERROR: Final = (
+    "The request signature we calculated does not match the signature you provided.\n\n"
+    "The Canonical String for this request should have been\n'POST\n/model/m/converse\n\n"
+    f"host:bedrock-runtime.us-west-2.amazonaws.com\nx-amz-security-token:{_AWS_SESSION_TOKEN}\n\n"
+    "host;x-amz-security-token\nUNSIGNED-PAYLOAD'\n"
+)
+_AWS_SIGNING_DETAILS: Final = (_AWS_SESSION_TOKEN, "/model/m/converse", "host;x-amz-security-token")
+
+
+def _aws_signature_rejection() -> HTTPException:
+    return HTTPException(
+        status_code=403,
+        detail={"error": {"message": _AWS_SIGNATURE_ERROR, "upstream": [{"body": _AWS_SIGNATURE_ERROR}]}},
+    )
+
+
+def test_a_rejected_request_keeps_the_aws_signing_details_out_of_its_structured_detail() -> None:
+    reported: Final = proxy_exception_from_http_exception(_aws_signature_rejection(), {}).to_dict()
+    body: Final = json.dumps(reported)
+
+    assert reported["provider_specific_fields"] == {
+        "error": {
+            "message": "The request signature we calculated does not match the signature you provided.\n\n"
+            "The Canonical String for this request should have been\nREDACTED\n",
+            "upstream": [
+                {
+                    "body": "The request signature we calculated does not match the signature you provided.\n\n"
+                    "The Canonical String for this request should have been\nREDACTED\n"
+                }
+            ],
+        }
+    }
+    assert not [detail for detail in _AWS_SIGNING_DETAILS if detail in body]
+
+
+def test_a_streamed_error_event_keeps_the_aws_signing_details_out() -> None:
+    error_status, error_obj = sse_error_payload(_aws_signature_rejection())
+    event: Final = _sse_error_frames(error_obj)[0]
+
+    assert error_status == 403
+    assert json.loads(event.removeprefix("data: "))["error"]["message"] == (
+        "The request signature we calculated does not match the signature you provided.\n\n"
+        "The Canonical String for this request should have been\nREDACTED\n"
+    )
+    assert not [detail for detail in _AWS_SIGNING_DETAILS if detail in event]
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    (
+        "'GET\n/x\n\nhost:qa",
+        "'GET\\n/x\\n\\nhost:qa",
+        "".join(("AKIA", "IOSFODNN7EXAMPLE")),
+        "asiapacificsalesassistant",
+    ),
+    ids=("canonical_request_opening", "escaped_canonical_request_opening", "access_key_id_shape", "holding_asia"),
+)
+def test_an_unknown_model_error_reports_the_model_name_as_typed(model_name: str) -> None:
+    expected: Final = (
+        f"/chat/completions: Invalid model name passed in model={model_name}. "
+        "Call `/v1/models` to view available models for your key."
+    )
+
+    reported: Final = proxy_exception_from_http_exception(
+        ProxyModelNotFoundError("/chat/completions", model_name), {}
+    ).to_dict()
+
+    assert (reported["message"], reported["provider_specific_fields"]) == (expected, {"error": expected})
+
+
+_FAILED_FALLBACK_NOTE: Final = (
+    "\n\nLiteLLM: model group 'qa-primary' failed with the error above. Fallback to qa-backup also failed: "
+    "No deployments available - crossed budget"
+)
+
+
+def _cut_short_echo_then_failed_fallback() -> Exception:
+    return litellm.BadRequestError(
+        message="bedrock does not support service_tier='GET\n/x\n\nhost:h\nx-amz-date:1" + _FAILED_FALLBACK_NOTE,
+        model="qa-primary",
+        llm_provider="bedrock",
+    )
+
+
+def _traceback_then_failed_fallback() -> Exception:
+    return litellm.APIConnectionError(
+        message="unexpected failure\nTraceback (most recent call last):\n  File \"router.py\", line 1, in route\n"
+        "ValueError: boom" + _FAILED_FALLBACK_NOTE,
+        model="qa-primary",
+        llm_provider="bedrock",
+    )
+
+
+def _secret_shaped_value_naming_no_deployments() -> Exception:
+    return litellm.BadRequestError(
+        message="bedrock does not support service_tier='password=No deployments available here'",
+        model="qa-primary",
+        llm_provider="bedrock",
+    )
+
+
+_FAILED_FALLBACK_STATUSES: Final = (
+    pytest.param(_cut_short_echo_then_failed_fallback, "429", id="cut_short_aws_echo_first"),
+    pytest.param(_traceback_then_failed_fallback, "500", id="traceback_first"),
+    pytest.param(_secret_shaped_value_naming_no_deployments, "400", id="secret_shaped_value"),
+)
+
+
+@pytest.mark.parametrize(("failure", "status_code"), _FAILED_FALLBACK_STATUSES)
+def test_a_route_error_reads_the_fallback_status_from_the_text_a_client_is_shown(
+    failure: Callable[[], Exception], status_code: str
+) -> None:
+    from litellm.proxy.common_request_processing import proxy_exception_from_route_error
+
+    mapped: Final = proxy_exception_from_route_error(failure())
+
+    assert mapped.code == status_code
+    assert "x-amz-date:1" not in mapped.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("failure", "status_code"), _FAILED_FALLBACK_STATUSES)
+async def test_a_failed_request_reads_the_fallback_status_from_the_text_a_client_is_shown(
+    failure: Callable[[], Exception], status_code: str
+) -> None:
+    with pytest.raises(ProxyException) as raised:
+        await ProxyBaseLLMRequestProcessing(data={}).handle_llm_api_exception(
+            e=failure(),
+            user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+        )
+
+    assert raised.value.code == status_code
+    assert "x-amz-date:1" not in raised.value.message
+
+
+@pytest.mark.parametrize(("failure", "status_code"), _FAILED_FALLBACK_STATUSES)
+def test_a_stream_error_frame_reads_the_fallback_status_from_the_text_a_client_is_shown(
+    failure: Callable[[], Exception], status_code: str
+) -> None:
+    from litellm.proxy.common_request_processing import _stream_failure_frame
+
+    frame: Final = _stream_failure_frame(
+        failure(),
+        serialize_error=lambda error: json.dumps(error.to_dict()),
+        seal_open_frame=None,
+        recent_tail=b"",
+    )
+
+    assert json.loads(frame)["code"] == status_code
+    assert "x-amz-date:1" not in frame
 
 
 _RESPONSES_TOOL_TURN_INPUT: Final = (

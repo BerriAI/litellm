@@ -2763,6 +2763,14 @@ _GENAI_CONTENTS: Final[tuple[Mapping[str, object], ...]] = (
     {"contents": [{"parts": [{"text": "q"}]}], "tools": [{"functionDeclarations": [{"name": "f"}]}]},
     {
         "contents": [{"parts": [{"text": "q"}]}],
+        "tools": [{"function_declarations": [{"name": "f", "parameters_json_schema": {"type": "object"}}]}],
+    },
+    {"contents": [{"parts": [{"text": "q"}]}], "tools": [{"function_declarations": None, "google_search": {}}]},
+    {"contents": [{"parts": [{"text": "q"}]}], "tools": [{"function_declarations": "f"}]},
+    {"contents": [{"parts": [{"text": "q"}]}], "tool_config": {"function_calling_config": {"mode": ["ANY"]}}},
+    {"contents": [{"parts": [{"text": "q"}]}], "toolConfig": {"function_calling_config": "NONE"}},
+    {
+        "contents": [{"parts": [{"text": "q"}]}],
         "tools": [{"other": 1}],
         "toolConfig": {"functionCallingConfig": {"mode": "ANY"}},
     },

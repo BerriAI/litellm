@@ -1033,7 +1033,11 @@ class BaseResponsesAPIStreamingIterator:
         if getattr(completed_response, "type", None) not in cacheable_event_types:
             return
 
-        from litellm.caching.caching_handler import create_cache_write_task, is_response_without_output
+        from litellm.caching.caching_handler import (
+            create_cache_write_task,
+            is_response_missing_dropped_web_search,
+            is_response_without_output,
+        )
 
         response_obj: Final = self._get_completed_response_object()
         if response_obj is None or is_response_without_output(response_obj):
@@ -1047,6 +1051,8 @@ class BaseResponsesAPIStreamingIterator:
         if not _is_json_object(request_kwargs):
             return
         if request_kwargs.get("stream") is not True and not converted_stream_requested(request_kwargs):
+            return
+        if is_response_missing_dropped_web_search(response_obj, request_kwargs):
             return
         request_kwargs = request_kwargs.copy()
         preset_cache_key = getattr(caching_handler, "preset_cache_key", None)

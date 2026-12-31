@@ -167,10 +167,8 @@ def _output_leaves(output: object) -> Iterator[object]:
             yield item
 
 
-def replicate_output_urls(output: object) -> tuple[str, ...]:
-    return tuple(
-        leaf for leaf in _output_leaves(output) if isinstance(leaf, str) and leaf.startswith(("http://", "https://"))
-    )
+def replicate_output_urls(output: object, prefixes: tuple[str, ...] = ("http://", "https://")) -> tuple[str, ...]:
+    return tuple(leaf for leaf in _output_leaves(output) if isinstance(leaf, str) and leaf.startswith(prefixes))
 
 
 def replicate_prediction_failure(prediction: Mapping[str, object]) -> str | None:

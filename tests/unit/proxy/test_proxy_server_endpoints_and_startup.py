@@ -79,6 +79,7 @@ from litellm.redis.stores.rate_limits import RateLimitScope, RateLimitStore
 from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.rust_bridge import _rust
 from litellm.rust_bridge._rust import RedisStoreError
+from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.conftest import start_as_fips_build
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
@@ -9127,6 +9128,13 @@ async def test_update_general_settings_apply_user_budget_to_team_keys_yaml_wins(
         assert ps.general_settings["apply_user_budget_to_team_keys"] is True
 
 
+def _configured_pass_through_handler() -> None:
+    return None
+
+
+setattr(_configured_pass_through_handler, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
+
+
 @pytest.mark.asyncio
 async def test_update_general_settings_keeps_yaml_pass_through_endpoints_next_to_db_ones():
     """user_api_key_auth honours ``auth: false`` only for entries it finds in
@@ -9144,6 +9152,7 @@ async def test_update_general_settings_keeps_yaml_pass_through_endpoints_next_to
         request.url.path = path
         request.headers = {}
         request.query_params = {}
+        request.scope = {"type": "http", "endpoint": _configured_pass_through_handler}
         return request
 
     settings: Final = patch(
@@ -9200,6 +9209,7 @@ async def test_update_general_settings_db_pass_through_endpoint_overrides_yaml_e
     request.method = "POST"
     request.headers = {}
     request.query_params = {}
+    request.scope = {"type": "http", "method": "POST", "endpoint": _configured_pass_through_handler}
 
     settings: Final = patch(
         "litellm.proxy.proxy_server.general_settings", {"pass_through_endpoints": [yaml_endpoint]}

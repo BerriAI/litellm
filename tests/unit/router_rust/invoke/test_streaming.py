@@ -8,13 +8,14 @@ import queue
 import select
 import signal
 import socket
+import sys
 import threading
 import time
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Iterator, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
-from types import MappingProxyType, SimpleNamespace
+from types import FrameType, MappingProxyType, SimpleNamespace
 from typing import Final, cast
 
 import anyio
@@ -56,7 +57,11 @@ from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator as AnthropicStreamIterator
 from litellm.llms.anthropic.messages.native import handler as python_messages
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
-from litellm.llms.custom_httpx.first_output_deadline import first_output_deadline_hooks, first_output_miss_or
+from litellm.llms.custom_httpx.first_output_deadline import (
+    FirstOutputDue,
+    first_output_deadline_hooks,
+    first_output_miss_or,
+)
 from litellm.llms.custom_httpx.sse_lines import iter_sse_lines
 from litellm.llms.custom_httpx.stream_close import (
     AsyncStreamThatClosesItsResponse,
@@ -1521,8 +1526,10 @@ class _ConnectionBody(httpx.SyncByteStream):
     def __init__(self, connection: socket.socket) -> None:
         self._connection: Final = connection
         self.closed: Final = threading.Event()
+        self.reading: Final = threading.Event()
 
     def __iter__(self) -> Iterator[bytes]:
+        self.reading.set()
         while chunk := self._connection.recv(65536):
             yield chunk
 
@@ -1606,23 +1613,91 @@ def test_a_sync_chat_stream_interrupted_before_its_first_output_shuts_down_its_s
     upstream, connection = socket.socketpair()
     main_thread: Final = threading.main_thread().ident
     assert main_thread is not None
-    interrupt: Final = threading.Timer(0.3, signal.pthread_kill, (main_thread, signal.SIGINT))
     with upstream, connection:
         body: Final = _ConnectionBody(connection)
+        attempt: Final = _chat_attempt(stream_attempt)
+        stream: Final = _cached_chat_stream(_openai_sdk_stream(_response_over(body, connection)))
+        deadline: Final = _deadline_in(stream_attempt, 30)
+
+        def interrupt_once_the_read_began() -> None:
+            assert body.reading.wait(timeout=30), "the stream's first read never began"
+            signal.pthread_kill(main_thread, signal.SIGINT)
+
+        interrupt: Final = threading.Thread(target=interrupt_once_the_read_began)
         interrupt.start()
 
         with pytest.raises(KeyboardInterrupt):
-            open_attempt_stream_sync(
-                _chat_attempt(stream_attempt),
-                _cached_chat_stream(_openai_sdk_stream(_response_over(body, connection))),
-                _deadline_in(stream_attempt, 30),
-            )
+            open_attempt_stream_sync(attempt, stream, deadline)
         interrupt.join()
         readable, _, _ = select.select([upstream], [], [], 2)
 
         assert readable, "the connection stays open after Ctrl+C while its upstream is silent"
         assert upstream.recv(1) == b""
         assert body.closed.wait(timeout=2)
+
+
+def test_a_ctrl_c_that_does_not_wake_a_waiting_sync_chat_stream_still_shuts_down_its_silent_connection(
+    stream_attempt: StreamAttempt,
+) -> None:
+    upstream, connection = socket.socketpair()
+    closed_while_silent: Final = queue.SimpleQueue[bool]()
+    with upstream, connection:
+        body: Final = _ConnectionBody(connection)
+        stream: Final = _cached_chat_stream(_openai_sdk_stream(_response_over(body, connection)))
+
+        def interrupt_without_waking_the_main_thread() -> None:
+            assert body.reading.wait(timeout=30), "the stream's first read never began"
+            time.sleep(0.2)
+            signal.pthread_kill(threading.get_ident(), signal.SIGINT)
+            closed_while_silent.put(body.closed.wait(timeout=30))
+            upstream.shutdown(socket.SHUT_RDWR)
+
+        interrupt: Final = threading.Thread(target=interrupt_without_waking_the_main_thread)
+        interrupt.start()
+
+        with pytest.raises(KeyboardInterrupt):
+            open_attempt_stream_sync(_chat_attempt(stream_attempt), stream, _deadline_in(stream_attempt, 3600))
+        interrupt.join()
+
+        assert closed_while_silent.get_nowait(), "the stream ignores Ctrl+C while its upstream is silent"
+
+
+@dataclass(frozen=True, kw_only=True)
+class _DueOnceReading(FirstOutputDue):
+    reading: threading.Event
+
+    @property
+    def at(self) -> float:
+        return 0.0 if self.reading.is_set() else time.monotonic() + 5
+
+
+def test_a_sync_chat_stream_interrupted_as_its_first_output_deadline_passes_shuts_down_its_silent_connection(
+    stream_attempt: StreamAttempt,
+) -> None:
+    def interrupt_as_the_read_is_given_up(frame: FrameType, event: str, _arg: object) -> None:
+        if event == "call" and frame.f_code is concurrent.futures.Future.cancel.__code__:
+            sys.setprofile(None)
+            signal.raise_signal(signal.SIGINT)
+
+    upstream, connection = socket.socketpair()
+    with upstream, connection:
+        body: Final = _ConnectionBody(connection)
+        stream: Final = _cached_chat_stream(_openai_sdk_stream(_response_over(body, connection)))
+        missed: Final = _deadline_in(stream_attempt, 3600).due.missed
+        deadline: Final = SyncFirstOutputDeadline(
+            seconds=3600, due=_DueOnceReading(seconds=3600, missed=missed, reading=body.reading)
+        )
+        sys.setprofile(interrupt_as_the_read_is_given_up)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                open_attempt_stream_sync(_chat_attempt(stream_attempt), stream, deadline)
+        finally:
+            sys.setprofile(None)
+        readable, _, _ = select.select([upstream], [], [], 30)
+
+        assert readable, "the connection stays open after a Ctrl+C that arrives as the deadline passes"
+        assert upstream.recv(1) == b""
+        assert body.closed.wait(timeout=30)
 
 
 def _provider_client_over(connection: socket.socket) -> httpx.Client:
@@ -1706,6 +1781,19 @@ def test_a_sync_call_that_stops_for_a_human_runs_that_step_on_its_waiting_main_t
     assert login_ran_on.get_nowait() is threading.main_thread()
 
 
+@dataclass(frozen=True, kw_only=True)
+class _DueWhileAHumanIsAsked(FirstOutputDue):
+    asking: threading.Event
+
+    @property
+    def at(self) -> float:
+        return 0.0 if self.asking.is_set() else time.monotonic() + 3600
+
+    def restart(self) -> None:
+        self.asking.clear()
+        super().restart()
+
+
 @pytest.mark.parametrize("logs_in_while", ("calling", "fetching"))
 def test_a_sync_chat_stream_that_stopped_for_a_human_past_its_first_output_deadline_streams_its_answer(
     stream_attempt: StreamAttempt, logs_in_while: str
@@ -1713,12 +1801,16 @@ def test_a_sync_chat_stream_that_stopped_for_a_human_past_its_first_output_deadl
     upstream, connection = socket.socketpair()
     with upstream, connection, _provider_client_over(connection) as provider_client:
         attempt: Final = _chat_attempt(stream_attempt)
-        deadline: Final = _deadline_in(stream_attempt, 2)
+        asking: Final = threading.Event()
+        missed: Final = _deadline_in(stream_attempt, 3600).due.missed
+        deadline: Final = SyncFirstOutputDeadline(
+            seconds=3600, due=_DueWhileAHumanIsAsked(seconds=3600, missed=missed, asking=asking)
+        )
 
         def logged_in_lines() -> Iterator[ModelResponseStream]:
             if not can_block_current_thread():
                 raise _NeedsAHuman
-            _ = wait_for_a_human(lambda: time.sleep(max(0.0, deadline.due.at - time.monotonic()) + 0.1))
+            _ = wait_for_a_human(asking.set)
             return _provider_lines(provider_client, reads_first_line=False)
 
         def call() -> CustomStreamWrapper:

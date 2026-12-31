@@ -5266,7 +5266,7 @@ export interface paths {
         put?: never;
         /**
          * Ask questions about an input (OpenAI Decisions format)
-         * @description Judge an `input` against 1 to 128 `questions` and get the answers back in the same order.
+         * @description Judge an `input` against one or more `questions` and get the answers back in the same order.
          *
          *     Question types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with
          *     `probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the
@@ -22931,7 +22931,7 @@ export interface paths {
         put?: never;
         /**
          * Ask questions about an input (OpenAI Decisions format)
-         * @description Judge an `input` against 1 to 128 `questions` and get the answers back in the same order.
+         * @description Judge an `input` against one or more `questions` and get the answers back in the same order.
          *
          *     Question types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with
          *     `probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the
@@ -43386,7 +43386,7 @@ export interface components {
             checks?: components["schemas"]["BedrockChecksConfigModel"] | components["schemas"]["DecisionModelCheck"][] | null;
             /**
              * Chunk Budget Chars
-             * @description ApplyGuardrail: batch size, in characters, used to re-send content after AWS has rejected a request as too large. Requests AWS accepts are always sent in a single call, so this has no effect until a rejection happens. Defaults to 25,000; a batch AWS still rejects is bisected automatically, so this value only trades round trips against batch size and cannot fail a request on its own.
+             * @description ApplyGuardrail: batch size, in characters, used to re-send content after AWS has rejected a request as too large. Requests AWS accepts are always sent in a single call, so this has no effect until a rejection happens. A text-units-per-second throttle on content longer than this is split the same way, and shorter content is retried whole, so raise it when the account's per-second quota is above 25 text units. Defaults to 25,000; a batch AWS still rejects is bisected automatically, so this value only trades round trips against batch size and cannot fail a request on its own.
              * @default 25000
              */
             chunk_budget_chars: number;
