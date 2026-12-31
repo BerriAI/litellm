@@ -21,6 +21,7 @@ from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.gemini.count_tokens import handler as gemini_count_tokens_handler
 from litellm.llms.vertex_ai.common_utils import (
+    GEMINI_MAX_ENUM_BYTES,
     MAX_ANYOF_MERGE_GROWTH_BYTES,
     GeminiRowFlag,
     VertexAITokenCounter,
@@ -3627,7 +3628,10 @@ _LOOKUP_DECLARATION: Final[JsonValue] = {
 }
 _WEATHER_DECLARATION: Final[JsonValue] = {
     "name": "weather",
-    "parametersJsonSchema": {"type": "object", "properties": {"unit": {"enum": ["celsius", "fahrenheit"]}}},
+    "parametersJsonSchema": {
+        "type": "object",
+        "properties": {"station": {"enum": [f"station-{n:04d}" for n in range(GEMINI_MAX_ENUM_BYTES // 12 + 1)]}},
+    },
 }
 
 
@@ -3670,7 +3674,7 @@ _WEATHER_DECLARATION: Final[JsonValue] = {
         "unknown-mode",
     ],
 )
-def test_gemini_enum_budget_counts_the_compiled_declarations_and_the_integer_enums_added_to_the_rest(
+def test_gemini_enum_budget_counts_the_compiled_declarations_whole_and_only_added_enums_on_the_rest(
     tool_config: JsonValue, asks_for_json: bool, constrained_names: tuple[str, ...]
 ) -> None:
     tools: Final[JsonValue] = [
@@ -3678,12 +3682,19 @@ def test_gemini_enum_budget_counts_the_compiled_declarations_and_the_integer_enu
         {"googleSearch": {}},
         {"functionDeclarations": [_WEATHER_DECLARATION]},
     ]
+    bare_lookup: Final[JsonValue] = {
+        "name": "lookup",
+        "parameters": {"type": "object", "properties": {"zone": {"type": "integer"}}},
+    }
+    bare_tools: Final[JsonValue] = [
+        {"function_declarations": [bare_lookup]},
+        {"googleSearch": {}},
+        {"functionDeclarations": [_WEATHER_DECLARATION]},
+    ]
 
-    budget_part: Final = gemini_enum_budget_part(tools, tool_config, asks_for_json)
+    budget_part: Final = gemini_enum_budget_part(tools, tool_config, asks_for_json, lambda: bare_tools)
 
-    by_name: Final = {"lookup": _LOOKUP_DECLARATION, "weather": _WEATHER_DECLARATION}
-    added_zone_enum: Final = [] if "lookup" in constrained_names else [{"type": "integer", "enum": ["1", "2"]}]
-    assert budget_part == [*(by_name[name] for name in constrained_names), *added_zone_enum]
+    assert enums_fit(budget_part) is ("weather" not in constrained_names)
 
 
 def test_map_function_types_each_const_it_sends_unpinned_by_its_value():

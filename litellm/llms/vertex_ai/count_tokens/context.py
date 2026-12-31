@@ -118,7 +118,8 @@ def _map_function_tools(
             "tools": list(chat_tools),
             "tool_choice": chat_params.get("tool_choice"),
             "response_format": chat_params.get("response_format"),
-        }
+        },
+        lambda: config.function_tools_without_enum_rewrites(chat_tools, allow_parameters_json_schema),
     )
     try:
         mapped_tools: Final = with_integer_enums_that_fit(

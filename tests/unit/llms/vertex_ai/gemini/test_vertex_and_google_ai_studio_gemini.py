@@ -5311,6 +5311,64 @@ def test_gemini_tools_drop_integer_enums_whose_own_values_pass_the_enum_budget_o
     assert declarations[0]["parameters"]["properties"]["code"] == {"type": "integer"}
 
 
+_UNION_WITH_INTEGER_CODES: Final = {
+    "type": "function",
+    "function": {
+        "name": "lookup_union",
+        "parameters": {
+            "anyOf": [
+                {"type": "object", "properties": {"code": {"type": "integer", "enum": list(range(300000, 300400))}}},
+                {"type": "object", "properties": {"name": {"type": "string"}}},
+            ]
+        },
+    },
+}
+_LEVEL_TOOL: Final = _tool("set_level", {"level": {"type": "integer", "enum": [1, 2]}})
+
+
+@pytest.mark.parametrize(
+    ("call_params", "level"),
+    [
+        ({}, {"type": "integer", "enum": ["1", "2"]}),
+        ({"tool_choice": "required"}, {"type": "integer"}),
+    ],
+    ids=["no-tool-choice", "required"],
+)
+def test_gemini_integer_codes_a_union_tool_sends_as_parameters_json_schema_count_only_when_gemini_constrains_it(
+    call_params: dict[str, object], level: dict[str, object]
+) -> None:
+    request_params: Final = VertexGeminiConfig().map_openai_params(
+        non_default_params={"tools": [_UNION_WITH_INTEGER_CODES, _LEVEL_TOOL], **call_params},
+        optional_params={},
+        model="gemini-3.8-flash",
+        drop_params=False,
+    )
+
+    declarations: Final = request_params["tools"][0]["function_declarations"]
+    assert declarations[1]["parameters"]["properties"]["level"] == level
+
+
+@pytest.mark.parametrize(("name_count", "merged"), [(20, True), (200, False)], ids=["under-budget", "past-budget"])
+def test_gemini_anyof_choices_it_merges_count_against_the_enum_budget_on_calls_gemini_does_not_constrain(
+    name_count: int, merged: bool
+) -> None:
+    names: Final = [f"item-name-{n:05d}" for n in range(name_count)]
+    pick_item: Final = _tool(
+        "pick_item", {"item": {"type": ["string", "null"], "anyOf": [{"enum": names}, {"pattern": "^custom-"}]}}
+    )
+
+    request_params: Final = VertexGeminiConfig().map_openai_params(
+        non_default_params={"tools": [pick_item, _LEVEL_TOOL]},
+        optional_params={},
+        model="gemini-3.8-flash",
+        drop_params=False,
+    )
+
+    declarations: Final = request_params["tools"][0]["function_declarations"]
+    assert (names[-1] in json.dumps(declarations[0]["parameters"]["properties"]["item"])) is merged
+    assert declarations[1]["parameters"]["properties"]["level"] == {"type": "integer", "enum": ["1", "2"]}
+
+
 def test_vertex_ai_transform_parts():
     """
     Test the _transform_parts method for converting Vertex AI function calls

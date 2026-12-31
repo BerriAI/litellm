@@ -1134,7 +1134,9 @@ def _asks_for_json(response_format: object) -> bool:
     return fields is not None and (fields.get("type") == "json_object" or bool(_response_format_schemas(fields)))
 
 
-def gemini_tools_budget_view(request_params: Mapping[str, object]) -> Callable[[object], JsonValue]:
+def gemini_tools_budget_view(
+    request_params: Mapping[str, object], bare_tools: Callable[[], object]
+) -> Callable[[object], JsonValue]:
     tools: Final[JsonValue] = [
         *_listed(cast(JsonValue, request_params.get("tools"))),  # cast-ok: tools are JSON request data
         *_listed(cast(JsonValue, request_params.get("functions"))),  # cast-ok: functions are JSON request data
@@ -1142,6 +1144,7 @@ def gemini_tools_budget_view(request_params: Mapping[str, object]) -> Callable[[
     return gemini_enum_budget_view(
         gemini_tool_config_for(_TOOL_CHOICE_PARAM.validate_python(request_params).get("tool_choice"), tools),
         _asks_for_json(request_params.get("response_format")),
+        bare_tools,
     )
 
 
@@ -1789,9 +1792,10 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         tool_choice: object = None,
         keep_search_tools_with_functions: bool = False,
         budgeted_part: Callable[[object], JsonValue] = whole_part,
+        may_copy_enums: bool = True,
     ) -> list[Tools]:
         return with_merges_that_fit(
-            lambda may_copy_enums: self._build_function_tools(
+            lambda copies_enums: self._build_function_tools(
                 value,
                 optional_params,
                 send_integer_enums,
@@ -1800,7 +1804,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 outside_declarations,
                 tool_choice,
                 keep_search_tools_with_functions,
-                may_copy_enums,
+                copies_enums and may_copy_enums,
             ),
             budgeted_part,
         )
@@ -2516,6 +2520,48 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             budgeted_part=budgeted_part,
         )
 
+    def function_tools_without_enum_rewrites(
+        self,
+        value: Sequence[Mapping[str, object]],
+        allow_parameters_json_schema: bool,
+        outside_declarations: JsonValue = None,
+        tool_choice: object = None,
+        keep_search_tools_with_functions: bool = False,
+    ) -> Sequence[Tools]:
+        return self._build_function_tools_that_fit(
+            value,
+            {},
+            send_integer_enums=False,
+            pin_consts=False,
+            allow_parameters_json_schema=allow_parameters_json_schema,
+            outside_declarations=outside_declarations,
+            tool_choice=tool_choice,
+            keep_search_tools_with_functions=keep_search_tools_with_functions,
+            may_copy_enums=False,
+        )
+
+    def _request_tools_without_enum_rewrites(
+        self,
+        request_params: Mapping[str, object],
+        allow_parameters_json_schema: bool,
+        keep_search_tools_with_functions: bool,
+    ) -> Sequence[Tools]:
+        return list(
+            chain.from_iterable(
+                self.function_tools_without_enum_rewrites(
+                    cast(Sequence[Mapping[str, object]], listed),  # cast-ok: tools are JSON request data
+                    allow_parameters_json_schema,
+                    cast(  # cast-ok: tools are JSON request data
+                        JsonValue, request_params.get("functions" if param == "tools" else "tools")
+                    ),
+                    _TOOL_CHOICE_PARAM.validate_python(request_params).get("tool_choice"),
+                    keep_search_tools_with_functions,
+                )
+                for param in ("tools", "functions")
+                if isinstance(listed := request_params.get(param), list) and listed
+            )
+        )
+
     def _schema_pins_fit(
         self,
         request_params: Mapping[str, object],
@@ -2591,7 +2637,15 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         )
         if isinstance(candidate_count, UnsupportedParamsError) and not allow_unsupported_n:
             raise candidate_count
-        budgeted_tools: Final = gemini_tools_budget_view(typed_request_params)
+        budgeted_tools: Final = gemini_tools_budget_view(
+            typed_request_params,
+            partial(
+                self._request_tools_without_enum_rewrites,
+                typed_request_params,
+                allow_parameters_json_schema,
+                keeps_search_tools_with_functions,
+            ),
+        )
         pins_fit: Final = self._schema_pins_fit(
             typed_request_params,
             model,

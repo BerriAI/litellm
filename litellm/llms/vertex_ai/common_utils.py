@@ -1,6 +1,7 @@
 import json
 import math
 import re
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -1028,17 +1029,50 @@ def _constrains_declaration(
             return lambda _declaration: True
 
 
-def gemini_enum_budget_part(tools: JsonValue, tool_config: JsonValue, asks_for_json: bool) -> JsonValue:
-    declarations: Final = list(chain.from_iterable(map(_tool_declarations, tools if isinstance(tools, list) else ())))
+def _declarations_of(tools: JsonValue) -> Sequence[JsonValue]:
+    return list(chain.from_iterable(map(_tool_declarations, tools if isinstance(tools, list) else ())))
+
+
+def _enum_nodes(schema: JsonValue) -> Sequence[JsonValue]:
+    return [
+        {"type": node.get("type"), "enum": node["enum"]}
+        for node in _json_nodes(schema)
+        if isinstance(node, dict) and isinstance(node.get("enum"), list)
+    ]
+
+
+def _added_enum_nodes(declarations: JsonValue, bare_declarations: JsonValue) -> Sequence[JsonValue]:
+    nodes_by_key: Final = {json.dumps(node, sort_keys=True): node for node in _enum_nodes(declarations)}
+    added: Final = Counter(json.dumps(node, sort_keys=True) for node in _enum_nodes(declarations)) - Counter(
+        json.dumps(node, sort_keys=True) for node in _enum_nodes(bare_declarations)
+    )
+    return [nodes_by_key[key] for key in added.elements()]
+
+
+def gemini_enum_budget_part(
+    tools: JsonValue, tool_config: JsonValue, asks_for_json: bool, bare_tools: Callable[[], JsonValue]
+) -> JsonValue:
+    declarations: Final = _declarations_of(tools)
     constrains: Final = _constrains_declaration(_function_calling_config(tool_config), asks_for_json)
     constrained: Final = [declaration for declaration in declarations if constrains(declaration)]
-    unconstrained: Final[JsonValue] = [declaration for declaration in declarations if not constrains(declaration)]
-    added_integer_enums: Final = [node for node in _json_nodes(unconstrained) if _is_integer_enum(node)]
-    return [*constrained, *added_integer_enums]
+    unconstrained: Final = [declaration for declaration in declarations if not constrains(declaration)]
+    counted_whole: Final[JsonValue] = [*constrained, *_enum_nodes(unconstrained)]
+    if enums_fit(counted_whole):
+        return counted_whole
+    unconstrained_names: Final = frozenset(map(declared_function_name, unconstrained))
+    bare_unconstrained: Final[JsonValue] = [
+        declaration
+        for declaration in _declarations_of(bare_tools())
+        if declared_function_name(declaration) in unconstrained_names
+    ]
+    return [*constrained, *_added_enum_nodes(unconstrained, bare_unconstrained)]
 
 
-def gemini_enum_budget_view(tool_config: JsonValue, asks_for_json: bool) -> Callable[[object], JsonValue]:
-    return lambda tools: gemini_enum_budget_part(whole_part(tools), tool_config, asks_for_json)
+def gemini_enum_budget_view(
+    tool_config: JsonValue, asks_for_json: bool, bare_tools: Callable[[], object]
+) -> Callable[[object], JsonValue]:
+    bare_once: Final = lru_cache(maxsize=1)(lambda: whole_part(bare_tools()))
+    return lambda tools: gemini_enum_budget_part(whole_part(tools), tool_config, asks_for_json, bare_once)
 
 
 def _without_integer_enums(schema: JsonValue, depth: int = 0) -> JsonValue:
