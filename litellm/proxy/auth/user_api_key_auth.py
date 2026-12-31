@@ -111,6 +111,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     stamp_matched_model_access_groups,
     team_member_max_budget_alert_check,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
     team_model_aliases_for_auth_check,
+    teamless_caller_auth,
     virtual_key_max_budget_alert_check,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
     virtual_key_max_budget_check,
     virtual_key_soft_budget_check,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
@@ -831,6 +832,7 @@ async def _can_personal_key_owner_call_model(
         llm_router=llm_router,
         user_object=owner,
         key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+        teamless_caller=teamless_caller_auth(valid_token),
     )
 
 
@@ -2019,7 +2021,7 @@ def get_api_key(
         passed_in_key = google_auth_key
         api_key = google_auth_key
     elif pass_through_endpoints is not None:
-        for endpoint in pass_through_serving_entries(pass_through_endpoints, route, request):
+        for endpoint in _dispatched_pass_through_entries(pass_through_endpoints, route, request):
             headers = endpoint.get("headers")
             if isinstance(headers, dict):
                 header_key = _REQUEST_HEADERS_ADAPTER.validate_python(headers).get("litellm_user_api_key")
@@ -2027,6 +2029,14 @@ def get_api_key(
                     api_key = request.headers[header_key]
                     passed_in_key = api_key
     return api_key, passed_in_key
+
+
+def _dispatched_pass_through_entries(
+    endpoints: Sequence[object], route: str, request: Request
+) -> tuple[Mapping[str, object], ...]:
+    if not request_dispatched_to_pass_through_endpoint(request):
+        return ()
+    return pass_through_serving_entries(endpoints, route, request)
 
 
 def _route_pass_through_endpoints(
@@ -2072,7 +2082,7 @@ def pass_through_key(
     )
     return reduce(
         _endpoint_key,
-        pass_through_serving_entries(pass_through_endpoints or (), route, request),
+        _dispatched_pass_through_entries(pass_through_endpoints or (), route, request),
         api_key if mapped_header is None else mapped_header,
     )
 
@@ -3972,6 +3982,7 @@ async def _authorize_authenticated_request_checks(
                                 register=register,
                                 register_organization=register_organization,
                                 header_names=customer_header_names,
+                                teamless_caller=teamless_caller_auth(user_api_key_auth_obj),
                             ),
                             header_names=customer_header_names,
                         )

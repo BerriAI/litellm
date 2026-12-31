@@ -215,3 +215,8 @@ reason = "Fixed in docutils 0.23.1 (2026-12-01). Sphinx caps docutils below the 
 id = "GHSA-rr9w-vmjp-9cg9"
 ignoreUntil = 2027-01-22
 reason = "No fixed Pillow release as of 2026-12-22. Recheck for a patched release and remove this entry when the bump is lockable"
+
+[[IgnoredVulns]]
+id = "GHSA-9v8h-qqgm-4m35"
+ignoreUntil = 2027-01-29
+reason = "Fixed in pyarrow 26.0.1 (2026-11-03), which requires Python >= 3.11. uv.lock uses 26.0.1 on Python 3.11+; no fixed release exists for Python 3.10, where the ci group and litellm[mlflow] pull in pyarrow. Revisit on 2027-01-29 or when Python 3.10 support ends"

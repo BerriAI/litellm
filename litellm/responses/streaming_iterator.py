@@ -1033,7 +1033,11 @@ class BaseResponsesAPIStreamingIterator:
         if getattr(completed_response, "type", None) not in cacheable_event_types:
             return
 
-        from litellm.caching.caching_handler import create_cache_write_task, is_response_without_output
+        from litellm.caching.caching_handler import (
+            create_cache_write_task,
+            is_response_missing_dropped_web_search,
+            is_response_without_output,
+        )
 
         response_obj: Final = self._get_completed_response_object()
         if response_obj is None or is_response_without_output(response_obj):
@@ -1047,6 +1051,8 @@ class BaseResponsesAPIStreamingIterator:
         if not _is_json_object(request_kwargs):
             return
         if request_kwargs.get("stream") is not True and not converted_stream_requested(request_kwargs):
+            return
+        if is_response_missing_dropped_web_search(response_obj, request_kwargs):
             return
         request_kwargs = request_kwargs.copy()
         preset_cache_key = getattr(caching_handler, "preset_cache_key", None)
@@ -4245,6 +4251,7 @@ class ResponsesWebSocketStreaming:
 _RESPONSE_CREATE_PARAMS: Final[frozenset[str]] = (
     get_openai_response_types().ResponsesAPIRequestParams.__required_keys__
     | get_openai_response_types().ResponsesAPIRequestParams.__optional_keys__
+    | {"drop_params"}
 )
 
 _MANAGED_WS_SKIP_KWARGS: Final[frozenset[str]] = frozenset(
@@ -4941,7 +4948,9 @@ class ManagedResponsesWebSocketHandler:
                 call_kwargs.get("litellm_metadata"), guarded.guardrail_information
             )
         self._update_proxy_request(call_kwargs, requested_model or self.model_group or model)
-        call_kwargs.update(self.extra_kwargs)
+        call_kwargs.update(
+            {key: value for key, value in self.extra_kwargs.items() if key != "drop_params" or key not in call_kwargs}
+        )
         verdict: Final = await _admit_frame_turn(
             turn_admission, self.token_limits, self._served_histories, turn_message, self.deployment_request_params
         )

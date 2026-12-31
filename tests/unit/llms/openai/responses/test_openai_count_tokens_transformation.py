@@ -927,3 +927,14 @@ def test_a_reasoning_item_is_counted_without_its_null_fields() -> None:
     body: Final = native_count_request(request, "gpt-5.6", policy)
 
     assert body["input"] == [reasoning]
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_access_programs_are_counted_as_sent(drop_params: bool) -> None:
+    access_programs: Final = {"cyber": "daybreak_blue"}
+    request: Final = {"model": "gpt-6.2-cyber", "input": "hi", "access_programs": access_programs}
+    policy: Final = DropPolicy(drop_params=drop_params, additional_drop_params=frozenset())
+
+    body: Final = native_count_request(request, "gpt-6.2-cyber", policy)
+
+    assert body["access_programs"] == access_programs

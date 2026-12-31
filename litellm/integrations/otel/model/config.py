@@ -1,5 +1,6 @@
 """Typed configuration for the OpenTelemetry instrumentation."""
 
+import os
 from collections.abc import Mapping
 from enum import Enum
 from functools import cache, lru_cache
@@ -69,6 +70,15 @@ def background_service_spans_from_yaml(settings: object) -> bool | None:
     )
 
 
+def provider_model_as_request_model_from_yaml(settings: object) -> bool | None:
+    otel_settings: Final = otel_v2_yaml_settings(settings)
+    return parse_background_service_spans_setting(
+        otel_settings.get(
+            "provider_model_as_request_model", otel_settings.get("LITELLM_OTEL_PROVIDER_MODEL_AS_REQUEST_MODEL")
+        )
+    )
+
+
 def server_span_metadata_keys_from_yaml(settings: object) -> tuple[str, ...] | None:
     """The YAML ``server_span_metadata_keys``, or ``None`` when the YAML does not set it."""
     otel_settings: Final = otel_v2_yaml_settings(settings)
@@ -109,6 +119,12 @@ def is_otel_v2_enabled() -> bool:
     # (auth, logging-callback setup) compounded into a measurable throughput
     # regression. Tests that toggle the env must call ``is_otel_v2_enabled.cache_clear()``.
     return _OTelV2Flag().enabled
+
+
+def ignores_context_propagation() -> bool:
+    """Whether OTel V2 is on and ``OTEL_IGNORE_CONTEXT_PROPAGATION`` is ``true``, so each request starts a new trace
+    whatever trace context its caller sends."""
+    return is_otel_v2_enabled() and (os.getenv("OTEL_IGNORE_CONTEXT_PROPAGATION") or "").strip().lower() == "true"
 
 
 class ExporterSpec(LiteLLMBaseModel):
@@ -279,6 +295,16 @@ class OpenTelemetryV2Config(BaseSettings):
         validation_alias=AliasChoices("emit_background_service_spans", EMIT_BACKGROUND_SERVICE_SPANS_ENV),
         description=(
             "Export service spans that start their own trace, such as background jobs and post-response cache writes"
+        ),
+    )
+    provider_model_as_request_model: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "provider_model_as_request_model", "LITELLM_OTEL_PROVIDER_MODEL_AS_REQUEST_MODEL"
+        ),
+        description=(
+            "Set ``gen_ai.request.model`` on LLM call spans to the model sent to the provider, without the "
+            "provider prefix, and add the model group as ``litellm.model_group``"
         ),
     )
     langfuse_span_scope: OtelSpanScope = Field(

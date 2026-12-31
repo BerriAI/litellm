@@ -4,6 +4,7 @@ templates:
   - gateway/deployment.yaml
   - gateway/service.yaml
   - gateway/service-metrics.yaml
+  - gateway/keda.yaml
 values:
   - ./values/required.yaml
 tests:
@@ -135,6 +136,36 @@ tests:
             app.kubernetes.io/instance: RELEASE-NAME
             app.kubernetes.io/component: gateway
         template: gateway/service-metrics.yaml
+
+  - it: leaves a metrics service name that already fits in 63 characters untouched
+    release:
+      name: production-europe-west-inference-canary
+    set:
+      gateway.metricsServer.enabled: true
+    template: gateway/service-metrics.yaml
+    asserts:
+      - equal:
+          path: metadata.name
+          value: production-europe-west-inference-canary-litellm-gateway-metrics
+
+  - it: keeps the metrics service name within 63 characters on a long release name and points the KEDA job selector at it
+    release:
+      name: production-europe-west-inference-gateway
+    set:
+      gateway.metricsServer.enabled: true
+      gateway.hpa.enabled: false
+      gateway.keda.enabled: true
+      gateway.keda.prometheus.serverAddress: http://prometheus:9090
+      gateway.keda.prometheus.targetRequestsPerSecond: 50
+    asserts:
+      - equal:
+          path: metadata.name
+          value: production-europe-west-inference-gateway-litel-791b5f62-metrics
+        template: gateway/service-metrics.yaml
+      - equal:
+          path: spec.triggers[0].metadata.query
+          value: sum(rate(litellm_proxy_total_requests_metric_total{namespace="NAMESPACE",job="production-europe-west-inference-gateway-litel-791b5f62-metrics"}[1m]))
+        template: gateway/keda.yaml
 
   - it: rejects a metrics port equal to the gateway port
     template: gateway/deployment.yaml
