@@ -9967,7 +9967,7 @@ class TestUserSubjectTeamUnion:
         t_grant.organization_id = "org-team"
         auth = _make_admitted_subject("sso-user")
         auth.org_id = "org-user-primary"
-        server = MagicMock(server_id="srv1")
+        server = self._manager_with(["srv1"]).registry["srv1"]
         with self._patch(teams_by_id={"t-grant": t_grant}, user_teams=["t-grant"]):
             with patch(
                 "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager.get_mcp_server_from_tool_name",
@@ -9980,6 +9980,43 @@ class TestUserSubjectTeamUnion:
                 )
         assert (billed.team_id, billed.org_id) == ("t-grant", "org-team")
         assert (auth.team_id, auth.org_id) == (None, "org-user-primary"), "authz object must be untouched"
+
+    @pytest.mark.parametrize(("tool", "granting_team"), [("lookup", "t-a"), ("echo", "t-b")])
+    async def test_call_uses_only_the_team_that_grants_the_tool(self, tool: str, granting_team: str) -> None:
+        """Two teams grant one server with different tool allowlists. The call carries the metadata,
+        spend team and rate limit of the team that allows the called tool, never the other team's."""
+        from litellm.proxy.hooks.parallel_request_limiter_v3 import (
+            PROXY_MaxParallelRequestsHandler_v3,
+            _mcp_scope,
+            run_scoped,
+        )
+
+        teams: Final = {
+            "t-a": _make_team("t-a", ["srv1"], tool_perms={"srv1": ["lookup"]}),
+            "t-b": _make_team("t-b", ["srv1"], tool_perms={"srv1": ["echo"]}),
+        }
+        teams["t-a"].metadata = {"disable_global_guardrails": True, "mcp_rpm_limit": {"srv1": 5}}
+        teams["t-b"].metadata = {"guardrails": ["team-b-guard"], "mcp_rpm_limit": {"srv1": 9}}
+        auth: Final = _make_admitted_subject("sso-user")
+        manager: Final = self._manager_with(["srv1"])
+        server: Final = manager.registry["srv1"]
+        with self._patch(teams_by_id=teams, user_teams=["t-a", "t-b"]):
+            with patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager):
+                auth.mcp_source_team_rpm_limits = await MCPRequestHandler._admitted_subject_team_rpm_limits(auth)
+                billed: Final = await MCPRequestHandler.billing_auth_for_tool_call(
+                    auth, tool_name=tool, scoped_server=server, native_tool_name=tool, allowed_mcp_servers=(server,)
+                )
+        assert billed.team_id == granting_team
+        assert billed.team_metadata == teams[granting_team].metadata
+
+        limiter: Final = PROXY_MaxParallelRequestsHandler_v3(internal_usage_cache=InternalUsageCache(DualCache()))
+        scoped: Final = await run_scoped(
+            limiter, billed, {}, {"kind": "mcp", **_mcp_scope(billed, server)}, {"kind": "build"}, lookups=False
+        )
+        charged: Final = {
+            d["value"]: d["rate_limit"]["requests_per_unit"] for d in scoped.descriptors if d["key"] == "mcp_per_team"
+        }
+        assert charged == {f"{granting_team}:srv1": teams[granting_team].metadata["mcp_rpm_limit"]["srv1"]}
 
     async def test_own_grant_bills_the_user_not_a_team(self):
         """A server the user's OWN grant reaches is not reached "through a team", so it bills the

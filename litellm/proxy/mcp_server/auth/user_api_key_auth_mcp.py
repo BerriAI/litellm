@@ -2826,16 +2826,15 @@ class MCPRequestHandler:
             )
             if server is None:
                 return auth
+            called_tool: Final = (
+                native_tool_name
+                if native_tool_name is not None
+                else strip_known_server_prefix(resolved_tool_name, server)
+            )
             source: Final = await (
-                MCPRequestHandler.attributing_source_for_server(auth, server.server_id)
+                MCPRequestHandler.attributing_source_for_server(auth, server.server_id, tool_name=called_tool)
                 if is_mcp_admitted_user_subject(auth)
-                else MCPRequestHandler.personal_key_attributing_source(
-                    auth,
-                    server.server_id,
-                    native_tool_name
-                    if native_tool_name is not None
-                    else strip_known_server_prefix(resolved_tool_name, server),
-                )
+                else MCPRequestHandler.personal_key_attributing_source(auth, server.server_id, called_tool)
             )
             if source is None or not source.team_id:
                 return auth
@@ -2846,6 +2845,7 @@ class MCPRequestHandler:
                             "team_id": source.team_id,
                             "org_id": source.org_id,
                             "team_metadata": source.team_metadata,
+                            "mcp_source_team_rpm_limits": None,
                         }
                     )
                 )
@@ -2969,6 +2969,8 @@ class MCPRequestHandler:
         auth: UserAPIKeyAuth,
         server_id: str,
         source_grants: list[tuple[UserAPIKeyAuth, set[str]]] | None = None,
+        *,
+        tool_name: str | None = None,
     ) -> UserAPIKeyAuth | None:
         """The source a billable call to ``server_id`` is attributed to, or None to bill the caller as
         themselves (their own grant reaches it, or nothing does).
@@ -2977,15 +2979,29 @@ class MCPRequestHandler:
         bills a granting team, deterministically the lowest ``team_id`` when several grant the server so
         the pick is stable rather than dict-ordering-dependent. Reads the one grant owner, so the billed
         team is always one that actually granted the server (restoring the team budget accrual and
-        owning-org charge that a keyless, team_id-less subject otherwise skipped)."""
+        owning-org charge that a keyless, team_id-less subject otherwise skipped).
+
+        With ``tool_name``, only sources whose tool allowlist permits that tool are considered."""
         source_grants = source_grants or await MCPRequestHandler.admitted_source_grants(auth)
-        granting: Final = [(source, granted) for source, granted in source_grants if server_id in granted]
-        if not granting:
-            return None
-        for source, _granted in granting:
-            if source.team_id is None:
-                return None  # the user's own grant reaches it: their spend, their org
-        return min((source for source, _ in granting), key=lambda s: s.team_id or "")
+        reaching: Final = tuple(source for source, granted in source_grants if server_id in granted)
+        allowlists: Final = (
+            (None,) * len(reaching)
+            if tool_name is None
+            else await asyncio.gather(
+                *(
+                    MCPRequestHandler.get_allowed_tools_for_server(server_id, source, keyless_source=True)
+                    for source in reaching
+                )
+            )
+        )
+        granting: Final = tuple(
+            source
+            for source, allowed_tools in zip(reaching, allowlists)
+            if allowed_tools is None or tool_name in allowed_tools
+        )
+        if not granting or any(source.team_id is None for source in granting):
+            return None  # nothing grants it, or the user's own grant reaches it: their spend, their org
+        return min(granting, key=lambda s: s.team_id or "")
 
     @staticmethod
     async def resolve_admitted_subject_tools(
