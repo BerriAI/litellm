@@ -97,7 +97,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     user_api_key_has_admin_view,
 )
-from litellm.proxy.management_helpers.audit_logs import create_object_audit_log, is_audit_logging_enabled
+from litellm.proxy.management_helpers.audit_logs import create_object_audit_log, is_audit_logging_enabled, role_author
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import GuardrailsRepository
@@ -129,6 +129,7 @@ from litellm.types.llms.openai import (
     ChatCompletionTextObject,
     ChatCompletionUserMessage,
 )
+from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.proxy.guardrails.guardrail_hooks.hide_secrets import (
     HideSecretsGuardrailConfigModel,
 )
@@ -270,7 +271,7 @@ async def _audit_guardrail_change(
         action=action,
         litellm_changed_by=None,
         user_api_key_dict=user_api_key_dict,
-        litellm_proxy_admin_name=litellm_proxy_admin_name,
+        litellm_proxy_admin_name=role_author(user_api_key_dict) or litellm_proxy_admin_name,
         table_name=LitellmTableNames.GUARDRAILS_TABLE_NAME,
         before_value=None if before is None else safe_dumps(_guardrail_audit_snapshot(before)),
         after_value=None
@@ -327,7 +328,7 @@ async def _decide_submission(
             (_parse_json_field(row.guardrail_info) or {}).get("submitted_by_user_id"),
             caller.user_id,
             # A submission comes in on a team key, whose user need not be whoever held the key.
-            in_team=row.team_id in await _get_user_team_ids(caller, fresh=True),
+            in_team=row.team_id in (caller.team_id, *await _get_user_team_ids(caller, fresh=True)),
             approving=decision == "active",
             every_team=team_guardrails_apply_to_all_teams(),
         ),
@@ -1284,15 +1285,18 @@ async def _get_user_team_ids(user_api_key_dict: UserAPIKeyAuth, *, fresh: bool =
 
     if not user_api_key_dict.user_id or prisma_client is None:
         return []
-    user_obj: Final = await get_user_object(
-        user_id=user_api_key_dict.user_id,
-        prisma_client=prisma_client,
-        user_api_key_cache=user_api_key_cache,
-        user_id_upsert=False,
-        parent_otel_span=user_api_key_dict.parent_otel_span,
-        proxy_logging_obj=proxy_logging_obj,
-        check_db_only=fresh or None,
-    )
+    try:
+        user_obj: Final = await get_user_object(
+            user_id=user_api_key_dict.user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            user_id_upsert=False,
+            parent_otel_span=user_api_key_dict.parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+            check_db_only=fresh or None,
+        )
+    except UserNotFoundError:
+        return []
     if user_obj is None or not user_obj.teams:
         return []
     return [t for t in user_obj.teams if t]
