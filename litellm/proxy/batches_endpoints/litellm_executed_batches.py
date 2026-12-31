@@ -39,11 +39,11 @@ from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
 from litellm.proxy.litellm_pre_call_utils import (
     ROUTER_RESERVED_METADATA_FIELDS,
     LiteLLMProxyRequestSetup,
+    caller_settable_user_config,
     client_pricing_fields_stripped_for,
     client_pricing_metadata_fields_stripped_for,
     metadata_variable_name_for_route,
     normalized_metadata_object,
-    user_config_without_proxy_owned_metadata,
     without_client_callback_credentials,
 )
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
@@ -762,7 +762,7 @@ class LiteLLMExecutedBatchRunner:
                 "disable_fallbacks": True,
             }
         )
-        user_config: Final = user_config_without_proxy_owned_metadata(body.get("user_config"))
+        user_config: Final = caller_settable_user_config(body.get("user_config"), run.user_api_key_dict)
         if user_config is None or sets_own_credentials(body):
             return _dump(await self._router_call(run.endpoint)(**params))
         return _dump(

@@ -1181,7 +1181,7 @@ async def test_route_request_never_forwards_router_settings_override(
 @pytest.mark.parametrize(
     "routing_fields, upstream_base, least_upstream_calls",
     [
-        pytest.param({"api_key": "sk-from-the-request"}, _PROXY_DEPLOYMENT_BASE, 1, id="request-api-key"),
+        pytest.param({"api_key": "<REQUEST_KEY>"}, _PROXY_DEPLOYMENT_BASE, 1, id="request-api-key"),
         pytest.param(
             {"api_base": "https://clientside.example/v1"}, "https://clientside.example/v1", 1, id="request-api-base"
         ),
@@ -1208,7 +1208,7 @@ async def test_a_request_the_main_router_serves_never_sends_its_user_config_upst
                 "model_name": "gpt-3.5-turbo",
                 "litellm_params": {
                     "model": "openai/gpt-3.5-turbo",
-                    "api_key": "sk-user-config",
+                    "api_key": "<USER_CONFIG_KEY>",
                     "api_base": "https://user-config.example/v1",
                 },
             }

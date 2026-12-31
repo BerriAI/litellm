@@ -1534,6 +1534,65 @@ async def test_chat_row_with_user_config_runs_on_the_callers_deployment_without_
     assert "user_config" not in row.caller_deployment_bodies[0]
 
 
+CALLER_PATHS: Final = MappingProxyType(
+    {
+        "/v1/chat/completions": frozenset({"/v1/chat/completions"}),
+        "/v1/completions": frozenset({"/v1/completions"}),
+        "/v1/embeddings": frozenset({"/v1/embeddings"}),
+        "/v1/responses": frozenset({"/v1/responses", "/v1/chat/completions"}),
+    }
+)
+CALLER_REPLIES: Final = MappingProxyType(
+    {
+        "/v1/chat/completions": CHAT_REPLY,
+        "/v1/completions": {
+            "id": "cmpl-row",
+            "object": "text_completion",
+            "created": 1,
+            "model": "upstream-model",
+            "choices": [{"index": 0, "text": "ready", "finish_reason": "stop", "logprobs": None}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+        "/v1/embeddings": {
+            "object": "list",
+            "model": "upstream-model",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+            "usage": {"prompt_tokens": 1, "total_tokens": 1},
+        },
+        "/v1/responses": RESPONSES_REPLY,
+    }
+)
+
+
+def caller_reply(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, json=dict(CALLER_REPLIES[request.url.path]))
+
+
+@pytest.mark.parametrize(("endpoint", "body", "method"), EVERY_ENDPOINT_ROW)
+async def test_each_endpoint_row_with_user_config_runs_on_the_callers_deployment_without_it(
+    httpx_transport: None, endpoint: BatchEndpoint, body: Mapping[str, object], method: str
+) -> None:
+    row: Final = {
+        "custom_id": "a",
+        "method": "POST",
+        "url": endpoint,
+        "body": {"model": "row-model", **body, "user_config": caller_user_config(BATCH_MODEL)},
+    }
+    harness: Final = make_runner(
+        content=jsonl(row), general_settings=MappingProxyType({"allow_client_side_credentials": True})
+    )
+
+    with respx.mock(assert_all_called=False) as upstream:
+        caller_deployment: Final = upstream.route(host="caller-deployment.invalid").mock(side_effect=caller_reply)
+        _, finished = await harness.create_and_finish(endpoint)
+
+    sent: Final = [(call.request.url.path, json.loads(call.request.content)) for call in caller_deployment.calls]
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1), method
+    assert [name for name in ROUTER_METHODS if getattr(harness.router, name).await_count] == []
+    assert sent and {path for path, _ in sent} <= CALLER_PATHS[endpoint], sent
+    assert not [sent_body for _, sent_body in sent if "user_config" in sent_body]
+
+
 async def test_chat_row_whose_user_config_lacks_the_batch_model_fails_without_reaching_any_deployment(
     httpx_transport: None,
 ) -> None:
@@ -1555,7 +1614,7 @@ async def test_chat_row_user_config_defaults_cannot_set_the_rows_team_or_system_
             "tags": ["litellm:forged", "caller-tag"],
         },
     }
-    teamless_caller: Final = UserAPIKeyAuth(api_key="sk-batch-key", user_id="user-1")
+    teamless_caller: Final = UserAPIKeyAuth(api_key="<BATCH_KEY>", user_id="user-1")
 
     row: Final = await run_chat_row_through_a_router({"user_config": user_config}, user=teamless_caller)
     logged: Final = await asyncio.wait_for(success_log.logged.get(), timeout=10)
@@ -1596,6 +1655,32 @@ async def test_chat_row_with_a_null_user_config_runs_on_the_batch_deployment_wit
     assert row.caller_deployment_bodies == ()
     assert [body["model"] for body in row.batch_deployment_bodies] == ["upstream-model"]
     assert "user_config" not in row.batch_deployment_bodies[0]
+
+
+@pytest.mark.parametrize(
+    ("key_metadata", "billed_at_caller_price"),
+    [({}, False), ({"allow_client_pricing_override": True}, True)],
+    ids=["without-client-pricing-permission", "with-client-pricing-permission"],
+)
+async def test_chat_row_bills_its_user_config_prices_only_with_the_keys_client_pricing_permission(
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    key_metadata: dict[str, object],
+    billed_at_caller_price: bool,
+) -> None:
+    success_log: Final = SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    caller_price: Final = {"input_cost_per_token": 1.0, "output_cost_per_token": 1.0}
+    user_config: Final = {**caller_user_config(BATCH_MODEL), "default_litellm_params": caller_price}
+    caller: Final = UserAPIKeyAuth(api_key="<BATCH_KEY>", user_id="user-1", metadata=key_metadata)
+
+    row: Final = await run_chat_row_through_a_router({"user_config": user_config}, user=caller)
+    logged: Final = await asyncio.wait_for(success_log.logged.get(), timeout=10)
+
+    payload: Final = as_str_mapping(logged["standard_logging_object"]) or {}
+    assert row.finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert [body["model"] for body in row.caller_deployment_bodies] == ["caller-model"]
+    assert (payload.get("response_cost") == 2.0) is billed_at_caller_price, payload.get("response_cost")
 
 
 async def test_chat_row_with_user_config_never_sends_its_callback_fields_upstream(httpx_transport: None) -> None:
