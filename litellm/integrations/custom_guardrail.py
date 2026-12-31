@@ -1438,7 +1438,8 @@ class CustomGuardrail(CustomLogger):
                 )
             finally:
                 self._record_deployment_hook_run(kwargs)
-            _record_guardrail_marker(kwargs, self._marker(_DEPLOYMENT_PRE_CALL_RAN_TOKEN))
+            if _post_call_guardrails_run_by_caller(kwargs):
+                _record_guardrail_marker(kwargs, self._marker(_DEPLOYMENT_PRE_CALL_RAN_TOKEN))
 
             if result is not None and isinstance(result, dict):
                 result_messages: Final = result.get("messages")
