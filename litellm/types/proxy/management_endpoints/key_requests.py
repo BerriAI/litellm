@@ -48,6 +48,7 @@ class KeyRequestBase(GenerateRequestBase):
     tags: list[str] | None = None
     disable_global_guardrails: bool | None = None
     enable_prompt_caching: bool | None = None
+    mcp_auto_attach: bool | None = None
     throttle_on_budget_exceeded: bool | None = None
     enforced_params: list[str] | None = None
     allowed_routes: list[object] | None = []
