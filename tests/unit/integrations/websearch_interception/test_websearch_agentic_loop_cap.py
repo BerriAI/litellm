@@ -3142,6 +3142,87 @@ async def test_bedrock_mantle_chat_model_pinned_to_responses_answers_after_the_a
     assert answer == WORLD_CUP_ANSWER
 
 
+def _chat_reply_calling_once_the_search_is_gone(tool_name: str) -> Callable[[httpx.Request], httpx.Response]:
+    def reply(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        name: Final = INTERNAL_TOOL_NAME if INTERNAL_TOOL_NAME in offered_tool_names(body) else tool_name
+        call: Final = {
+            "id": f"call_{len(body['messages'])}",
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps({"query": "world cup winner"})},
+        }
+        return httpx.Response(
+            200,
+            json={
+                "id": f"chatcmpl-{len(body['messages'])}",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "openai.gpt-oss-120b",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": None, "tool_calls": [call]},
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            },
+        )
+
+    return reply
+
+
+@pytest.mark.asyncio
+async def test_capped_search_turn_never_hands_the_client_a_call_to_a_tool_the_last_call_did_not_offer(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    perplexity_search: respx.Route,
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["bedrock_mantle"])])
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post(BEDROCK_MANTLE_CHAT_URL).mock(
+        side_effect=_chat_reply_calling_once_the_search_is_gone("litellm_web_open")
+    )
+
+    response: Final = await litellm.acompletion(
+        model="bedrock_mantle/openai.gpt-oss-120b",
+        messages=[{"role": "user", "content": "Who won the last World Cup?"}],
+        tools=[{"type": "web_search"}],
+        max_agentic_loops=1,
+        api_key="mantle-test-key",
+        aws_region_name="us-east-1",
+    )
+
+    assert perplexity_search.call_count == 1
+    assert not response.choices[0].message.tool_calls
+    assert response.choices[0].finish_reason == "stop"
+
+
+@pytest.mark.asyncio
+async def test_capped_search_turn_still_hands_the_client_a_call_to_its_own_tool(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    perplexity_search: respx.Route,
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["bedrock_mantle"])])
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post(BEDROCK_MANTLE_CHAT_URL).mock(
+        side_effect=_chat_reply_calling_once_the_search_is_gone("get_player_stats")
+    )
+
+    response: Final = await litellm.acompletion(
+        model="bedrock_mantle/openai.gpt-oss-120b",
+        messages=[{"role": "user", "content": "Who won the last World Cup?"}],
+        tools=[{"type": "web_search"}, _chat_function_tool("get_player_stats")],
+        max_agentic_loops=1,
+        api_key="mantle-test-key",
+        aws_region_name="us-east-1",
+    )
+
+    assert perplexity_search.call_count == 1
+    assert [call.function.name for call in response.choices[0].message.tool_calls or []] == ["get_player_stats"]
+
+
 def _tool_names(tools: Sequence[Mapping[str, object]]) -> list[object]:
     return [tool["function"]["name"] if "function" in tool else tool.get("type") for tool in tools]
 
