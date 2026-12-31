@@ -2187,7 +2187,7 @@ class AmazonConverseConfig(BaseConfig):
             schema_description: Final = description if isinstance(description, str) else None
             base_model_id: Final = BedrockModelInfo.get_base_model(model)
             fronts_claude: Final = base_model_id.startswith("anthropic") or rejects_budget_thinking(model)
-            asks_to_be_called: Final = not tool_is_forced if fronts_claude else "." in base_model_id
+            asks_to_be_called: Final = not tool_is_forced and (fronts_claude or "." in base_model_id)
             _tool: Final = self._create_json_tool_call_for_response_format(
                 json_schema=json_schema,
                 description=(
