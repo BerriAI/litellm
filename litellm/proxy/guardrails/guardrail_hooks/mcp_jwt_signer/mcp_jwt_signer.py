@@ -239,12 +239,11 @@ def _sanitize_act_chain(
             raise ValueError("nested act claim must be a JSON object")
         cursor = nested_act
 
-    rebuilt: dict[str, object] | None = None  # mutable-ok: JSON-serializable nested act payload; # rebind-ok: fold
-    for sub in reversed(subjects):
-        rebuilt = {"sub": sub} if rebuilt is None else {"sub": sub, "act": rebuilt}
-    if rebuilt is None:
-        raise ValueError("act claim must be a JSON object")
-    return rebuilt, len(subjects)
+    innermost: Final[Mapping[str, object]] = {"sub": subjects[-1]}
+    return (
+        functools.reduce(lambda nested, sub: {"sub": sub, "act": nested}, reversed(subjects[:-1]), innermost),
+        len(subjects),
+    )
 
 
 def _build_act_claim(

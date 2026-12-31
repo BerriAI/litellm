@@ -2479,6 +2479,36 @@ async def test_blocked_instructions_never_reach_the_backend_and_the_session_goes
 
 
 @pytest.mark.asyncio
+async def test_a_blocked_side_request_gets_the_error_and_no_refusal_is_spoken_into_the_live_conversation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_SecretProjectGuardrail(guardrail_name="secrets", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+    side_request: Final = {
+        "type": "response.create",
+        "response": {"conversation": "none", "instructions": _SECRET_INSTRUCTIONS},
+    }
+
+    relayed: Final = await _screened_client_events([json.dumps(side_request)])
+
+    assert relayed.to_backend == ()
+    assert relayed.to_client == (
+        {
+            "type": "error",
+            "error": {
+                "type": "guardrail_violation",
+                "message": "secret project is not allowed",
+                "code": "content_policy_violation",
+            },
+        },
+    )
+    assert not relayed.backend_closed
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("event_type", "container"), [("session.update", "session"), ("response.create", "response")])
 async def test_masked_instructions_reach_the_backend_masked(
     monkeypatch: pytest.MonkeyPatch, event_type: str, container: str

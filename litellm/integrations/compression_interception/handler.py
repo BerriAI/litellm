@@ -16,7 +16,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.compression import compress
-from litellm.compression.compress import binds_thinking_to_history
+from litellm.compression.compress import COUNTED_SHARE_OF_CONTEXT_WINDOW, binds_thinking_to_history
 from litellm.exceptions import BadRequestError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.allowed_tools_tool_choice import allowed_tools_tool_choice_with_function
@@ -24,6 +24,7 @@ from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.call_kwargs import optional_str
 from litellm.litellm_core_utils.core_helpers import int_of
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+from litellm.litellm_core_utils.harness_context import reminder_markers_for_request
 from litellm.litellm_core_utils.token_counter import max_input_tokens
 from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 from litellm.llms.anthropic.messages.native.handler import serves_messages_natively
@@ -70,9 +71,6 @@ def _text_blocks_streamed_before_first_tool_use(response: object) -> tuple[Mappi
     return tuple({"type": "text", "text": text} for text in texts if isinstance(text, str) and text)
 
 
-# The local token count reads up to 40% below Claude 5.x's own tokenizer, so a request whose local count passes
-# half the window can already be over it.
-_COUNTED_SHARE_OF_CONTEXT_WINDOW: Final = 0.5
 _ASSUMED_CONTEXT_WINDOW: Final = 128_000
 
 
@@ -259,8 +257,9 @@ class CompressionInterceptionLogger(CustomLogger):
                 custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None,
                 base_model=base_model if isinstance(base_model, str) else None,
                 thinking_block_binding=thinking_block_binding if isinstance(thinking_block_binding, bool) else None,
-                stub_attachments_past_tokens=int(context_window * _COUNTED_SHARE_OF_CONTEXT_WINDOW),
+                stub_attachments_past_tokens=int(context_window * COUNTED_SHARE_OF_CONTEXT_WINDOW),
                 drops_left_out_tool_exchanges=drops_left_out_tool_exchanges,
+                harness_markers=reminder_markers_for_request(kwargs),
             )
 
         # The local count never reads above the provider's, so a request it puts past the window is one the provider
