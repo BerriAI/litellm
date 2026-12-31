@@ -99290,6 +99290,8 @@
         "cache_creation_input_token_cost": 6.25e-06,
         "cache_creation_input_token_cost_above_1hr": 1e-05,
         "cache_read_input_token_cost": 5e-07,
+        "deprecation_date": "2027-01-22",
+        "deprecation_source": "https://docs.perplexity.ai/docs/orchestrator/models",
         "input_cost_per_token": 5e-06,
         "litellm_provider": "perplexity_orchestrator",
         "max_input_tokens": 200000,
@@ -99340,6 +99342,8 @@
         "cache_creation_input_token_cost": 3.75e-06,
         "cache_creation_input_token_cost_above_1hr": 6e-06,
         "cache_read_input_token_cost": 3e-07,
+        "deprecation_date": "2027-01-22",
+        "deprecation_source": "https://docs.perplexity.ai/docs/orchestrator/models",
         "input_cost_per_token": 3e-06,
         "litellm_provider": "perplexity_orchestrator",
         "max_input_tokens": 200000,
@@ -100340,22 +100344,73 @@
         "supports_reasoning": true
     },
     "perplexity_orchestrator/perplexity/glm-5.3-flash": {
-        "cache_read_input_token_cost": 0.0,
-        "input_cost_per_token": 0.0,
+        "cache_read_input_token_cost": 3e-08,
+        "input_cost_per_token": 1.5e-07,
         "litellm_provider": "perplexity_orchestrator",
         "max_input_tokens": 1000000,
         "max_output_tokens": 131072,
         "mode": "chat",
-        "output_cost_per_token": 0.0,
-        "scheduled_pricing": [
-            {
-                "effective_at": "2026-12-16T00:00:00Z",
-                "input_cost_per_token": 1.5e-07,
-                "output_cost_per_token": 5e-07,
-                "cache_read_input_token_cost": 3e-08,
-                "source": "https://docs.perplexity.ai/docs/orchestrator/models"
-            }
+        "output_cost_per_token": 5e-07,
+        "source": "https://docs.perplexity.ai/docs/orchestrator/models",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages"
         ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true
+    },
+    "perplexity_orchestrator/perplexity/deepseek-v4.1-flash": {
+        "cache_read_input_token_cost": 6e-09,
+        "deprecation_date": "2027-01-15",
+        "deprecation_source": "https://docs.perplexity.ai/docs/orchestrator/models",
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "perplexity_orchestrator",
+        "max_input_tokens": 262144,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://docs.perplexity.ai/docs/orchestrator/models",
+        "successor_model": "perplexity_orchestrator/perplexity/deepseek-v4.1-flash-1214",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true
+    },
+    "perplexity_orchestrator/perplexity/deepseek-v4.1-flash-1214": {
+        "cache_read_input_token_cost": 6e-09,
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "perplexity_orchestrator",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 393216,
+        "mode": "chat",
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://docs.perplexity.ai/docs/orchestrator/models",
+        "supported_endpoints": [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/messages"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true
+    },
+    "perplexity_orchestrator/perplexity/hydra-1-flash": {
+        "cache_read_input_token_cost": 3e-08,
+        "input_cost_per_token": 1.5e-07,
+        "litellm_provider": "perplexity_orchestrator",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 5e-07,
         "source": "https://docs.perplexity.ai/docs/orchestrator/models",
         "supported_endpoints": [
             "/v1/chat/completions",
@@ -108600,7 +108655,6 @@
         "supports_reasoning": true,
         "supports_prompt_caching": true,
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/deepseek-v4-flash-0731"
     },
     "empiriolabs/deepseek-v4-flash-0731:variant1": {
@@ -108874,7 +108928,6 @@
         },
         "supports_prompt_caching": true,
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/glm-4-6v-flashx"
     },
     "empiriolabs/glm-4-7-flashx": {
@@ -108895,7 +108948,6 @@
         },
         "supports_prompt_caching": true,
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/glm-4-7-flashx"
     },
     "empiriolabs/glm-5-1": {
@@ -108934,7 +108986,6 @@
         },
         "supports_prompt_caching": true,
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/glm-5-2"
     },
     "empiriolabs/glm-5-2:variant1": {
@@ -109654,7 +109705,6 @@
             "search_context_size_high": 0.01
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-5-122b-a10b"
     },
     "empiriolabs/qwen3-5-27b": {
@@ -109676,7 +109726,6 @@
             "search_context_size_high": 0.01
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-5-27b"
     },
     "empiriolabs/qwen3-5-35b-a3b": {
@@ -109698,7 +109747,6 @@
             "search_context_size_high": 0.01
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-5-35b-a3b"
     },
     "empiriolabs/qwen3-5-397b-a17b": {
@@ -109720,7 +109768,6 @@
             "search_context_size_high": 0.01
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-5-397b-a17b"
     },
     "empiriolabs/qwen3-5-4b": {
@@ -109772,7 +109819,6 @@
             "search_context_size_high": 0.015
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-5-flash"
     },
     "empiriolabs/qwen3-5-flash:variant1": {
@@ -109796,7 +109842,6 @@
             "search_context_size_high": 0.01
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-5-flash"
     },
     "empiriolabs/qwen3-5-omni-flash": {
@@ -109834,7 +109879,6 @@
             "search_context_size_high": 0.015
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "supports_audio_input": true,
         "source": "https://empiriolabs.ai/models/qwen3-5-omni-plus"
     },
@@ -109857,7 +109901,6 @@
             "search_context_size_high": 0.015
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-5-plus"
     },
     "empiriolabs/qwen3-5-plus:variant1": {
@@ -109881,7 +109924,6 @@
             "search_context_size_high": 0.01
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-5-plus"
     },
     "empiriolabs/qwen3-6-27b": {
@@ -109901,7 +109943,6 @@
             "search_context_size_high": 0.01
         },
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/qwen3-6-27b"
     },
     "empiriolabs/qwen3-6-35b-a3b": {
@@ -110516,7 +110557,6 @@
         },
         "supports_prompt_caching": true,
         "supports_function_calling": true,
-        "supports_response_schema": true,
         "supports_audio_input": true,
         "source": "https://empiriolabs.ai/models/stepaudio-2-5-chat"
     },
