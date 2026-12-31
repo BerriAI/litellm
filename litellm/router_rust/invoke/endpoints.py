@@ -37,6 +37,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     blank_request_credentials_over_configured,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    drops_unsupported_params,
     independent_snapshot,  # pyright: ignore[reportUnknownVariableType]  # the shared helper uses untyped dicts
     only,
     without,
@@ -1153,12 +1154,13 @@ def _attempt_call(
             update_kwargs_with_deployment(
                 shaping, deployment, kwargs, usage=core.router_usage, function_name=plan.function_name
             )
+            deployment_provider: Final = _provider(core, data)
             final = {  # rebind-ok: rebound as the Python router rebinds it
                 **data,
                 "caching": caching,
                 "client": model_client(core, plan, deployment, kwargs),
                 **kwargs,
-                "custom_llm_provider": _routed_provider(lambda: _provider(core, data), deployment, kwargs),
+                "custom_llm_provider": _routed_provider(lambda: deployment_provider, deployment, data, kwargs),
             }
             return AttemptCall(plan.host_op, final, kwargs, str(data.get("model")), group)
         case "generic":
@@ -1182,7 +1184,7 @@ def _attempt_call(
                 **data,
                 "caching": caching,
                 **kwargs,
-                "custom_llm_provider": _routed_provider(lambda: _generic_provider(data), deployment, kwargs),
+                "custom_llm_provider": _routed_provider(lambda: _generic_provider(data), deployment, data, kwargs),
             }
             return AttemptCall(plan.host_op, final, kwargs, model_name, group)
         case "moderation":
@@ -1473,24 +1475,40 @@ def _cached_client(core: EndpointCore, key: str, span: object, *, local_only: bo
 
 
 def _routed_provider(
-    deployment_provider: Callable[[], object], deployment: Mapping[str, object], kwargs: Mapping[str, object]
+    deployment_provider: Callable[[], object],
+    deployment: Mapping[str, object],
+    params: Mapping[str, object],
+    kwargs: Mapping[str, object],
 ) -> object:
     """The provider a routed call runs on: the deployment's, unless the deployment is a wildcard whose
-    params name no provider, which leaves the choice to the caller's ``custom_llm_provider``."""
+    params name no provider, which leaves the choice to the caller's ``custom_llm_provider``. A caller
+    value naming another provider is dropped under ``drop_params`` and refused without it."""
     requested: Final = kwargs.get("custom_llm_provider")
     if requested and _leaves_provider_to_caller(deployment):
         return requested
     provider: Final = deployment_provider()
-    if requested and (provider is None or str(requested).partition("/")[0] == provider):
-        return requested
-    return provider
+    if not requested or provider is None or str(requested).partition("/")[0] == provider:
+        return requested or provider
+    if drops_unsupported_params(kwargs.get("drop_params", params.get("drop_params"))):
+        return provider
+    from litellm.exceptions import UnsupportedParamsError
+
+    raise UnsupportedParamsError(
+        message=(
+            f"custom_llm_provider={requested} does not match {provider}, the provider of the deployment "
+            f"model={deployment.get('model_name')} routes to. Remove it, or set drop_params=True to ignore it."
+        ),
+        llm_provider=str(provider),
+        model=str(params.get("model")),
+    )
 
 
 def _leaves_provider_to_caller(deployment: Mapping[str, object]) -> bool:
     params: Final = as_dict(deployment.get("litellm_params"))
+    names: Final = (deployment.get("model_name"), as_dict(deployment.get("model_info")).get("team_public_model_name"))
     prefix, separator, _ = str(params.get("model")).partition("/")
     return (
-        "*" in str(deployment.get("model_name"))
+        any("*" in str(name) for name in names if name)
         and not params.get("custom_llm_provider")
         and not (separator and _is_known_provider(prefix))
     )
@@ -2945,6 +2963,8 @@ class RustEndpoints:
         raise Exception(f"Unable to find batch in any model. Received errors - {errors}")  # noqa: TRY002  # as the Python router
 
     async def alist_batches(self, model: str, **kwargs: object) -> object:  # kwargs-ok: the request
+        from litellm.types.utils import LIST_BATCHES_SUPPORTED_PROVIDERS
+
         deployments: Final = self._group(model)
 
         async def try_list(deployment: Mapping[str, object]) -> object:
@@ -2952,18 +2972,17 @@ class RustEndpoints:
             blank: Final = blank_request_credentials_over_configured(
                 kwargs, params, self._core.shaping.default_litellm_params
             )
+            provider: Final = _routed_provider(lambda: _generic_provider(params), deployment, params, kwargs)
+            chosen: Final = {} if provider is None else {"custom_llm_provider": provider}
             try:
-                provider: Final = _routed_provider(lambda: _provider(self._core, params), deployment, kwargs)
-                return await self._direct(
-                    "alist_batches", {**params, **without(kwargs, *blank), "custom_llm_provider": provider}
-                )
-            except Exception as error:  # noqa: BLE001  # a failing deployment is left out unless every one fails
-                return error
+                return await self._direct("alist_batches", {**params, **without(kwargs, *blank), **chosen})
+            except Exception as error:  # noqa: BLE001  # a failing deployment is left out, as the Python router does
+                return error if provider is not None and provider not in LIST_BATCHES_SUPPORTED_PROVIDERS else None
 
         results: Final = await asyncio.gather(*(try_list(d) for d in deployments))
-        failures: Final = tuple(result for result in results if isinstance(result, Exception))
-        if failures and len(failures) == len(results):
-            raise failures[0]
+        unsupported: Final = tuple(result for result in results if isinstance(result, Exception))
+        if unsupported and len(unsupported) == len(results):
+            raise unsupported[0]
         final: Final[dict[str, object]] = {  # mutable-ok: the request kwargs the Python router mutates in place
             "object": "list",
             "data": [],
@@ -3071,7 +3090,7 @@ class RustEndpoints:
                         "caching": self._cache_responses,
                         "client": model_client(self._core, PLANS["acreate_file"], deployment, kwargs_copy),  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values
                         **kwargs_copy,
-                        "custom_llm_provider": _routed_provider(lambda: provider, deployment, request),
+                        "custom_llm_provider": _routed_provider(lambda: provider, deployment, data, request),
                     },  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values
                 )
             self.counters.success_calls[model_name] += 1
