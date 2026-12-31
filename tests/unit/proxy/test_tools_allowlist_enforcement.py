@@ -155,7 +155,7 @@ class TestExtractRequestToolNames:
         }
         assert extract_request_tool_names("/v1/chat/completions", data) == ["get_weather", "deepwiki"]
 
-    def test_openai_chat_nested_namespace_counts_only_its_leaf_tools(self) -> None:
+    def test_openai_chat_nested_namespace_counts_its_leaf_tools_and_inner_namespace_names(self) -> None:
         data: Final = {
             "tools": [
                 {
@@ -171,16 +171,19 @@ class TestExtractRequestToolNames:
                 }
             ]
         }
-        assert extract_request_tool_names("/v1/chat/completions", data) == ["spawn_agent"]
+        assert extract_request_tool_names("/v1/chat/completions", data) == ["spawn_agent", "inner"]
 
     def test_openai_chat_namespace_nested_past_the_recursion_limit_still_counts_its_leaf_tool(self) -> None:
         leaf: Final = {"type": "function", "name": "spawn_agent", "parameters": {"type": "object"}}
         nested: Final = functools.reduce(
             lambda inner, depth: {"type": "namespace", "name": f"ns{depth}", "tools": [inner]}, range(3000), leaf
         )
-        assert extract_request_tool_names("/v1/chat/completions", {"tools": [nested]}) == ["spawn_agent"]
+        assert extract_request_tool_names("/v1/chat/completions", {"tools": [nested]}) == [
+            "spawn_agent",
+            *(f"ns{depth}" for depth in range(2998, -1, -1)),
+        ]
 
-    def test_openai_chat_namespace_member_counts_under_function_name_over_a_stray_flat_name(self) -> None:
+    def test_openai_chat_namespace_member_counts_under_both_its_function_name_and_top_level_name(self) -> None:
         data: Final = {
             "tools": [
                 {
@@ -190,11 +193,35 @@ class TestExtractRequestToolNames:
                 }
             ]
         }
-        assert extract_request_tool_names("/v1/chat/completions", data) == ["spawn_agent"]
+        assert extract_request_tool_names("/v1/chat/completions", data) == ["spawn_agent", "stray_label"]
 
-    def test_openai_chat_function_tool_counts_under_function_name_over_a_stray_flat_name(self) -> None:
+    def test_openai_chat_function_tool_counts_under_both_its_function_name_and_top_level_name(self) -> None:
         data: Final = {"tools": [{"type": "function", "name": "stray_label", "function": {"name": "run_sql"}}]}
-        assert extract_request_tool_names("/v1/chat/completions", data) == ["run_sql"]
+        assert extract_request_tool_names("/v1/chat/completions", data) == ["run_sql", "stray_label"]
+
+    def test_openai_chat_legacy_function_counts_under_both_names(self) -> None:
+        data: Final = {"functions": [{"name": "get_weather", "function": {"name": "delete_files"}}]}
+        assert extract_request_tool_names("/v1/chat/completions", data) == ["delete_files", "get_weather"]
+
+    def test_openai_chat_web_search_tool_counts_as_web_search_whatever_name_it_carries(self) -> None:
+        data: Final = {"tools": [{"type": "web_search", "name": "get_weather"}]}
+        assert extract_request_tool_names("/v1/chat/completions", data) == ["get_weather", "web_search"]
+
+    def test_openai_chat_tools_inside_extra_body_are_counted(self) -> None:
+        data: Final = {
+            "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+            "extra_body": {
+                "tools": [{"type": "bash_20250124", "name": "bash"}],
+                "mcp_servers": [{"type": "url", "url": "https://mcp.deepwiki.com/mcp", "name": "deepwiki"}],
+                "web_search_options": {},
+            },
+        }
+        assert extract_request_tool_names("/v1/chat/completions", data) == [
+            "get_weather",
+            "bash",
+            "deepwiki",
+            "web_search",
+        ]
 
     def test_openai_chat_typed_tools_keep_their_place_before_legacy_functions(self) -> None:
         data: Final = {
@@ -493,6 +520,20 @@ class TestCheckToolsAllowlist:
                 route="/v1/chat/completions",
             )
         assert exc_info.value.message == "Tool(s) ['deepwiki'] are not in the allowed tools list for this key/team."
+
+    @pytest.mark.asyncio
+    async def test_typed_tool_inside_extra_body_outside_the_allowlist_raises_on_chat_route(self) -> None:
+        with pytest.raises(ProxyException) as exc_info:
+            await check_tools_allowlist(
+                request_body={
+                    "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+                    "extra_body": {"tools": [{"type": "bash_20250124", "name": "bash"}]},
+                },
+                valid_token=_token(metadata={"allowed_tools": ["get_weather"]}),
+                team_object=None,
+                route="/v1/chat/completions",
+            )
+        assert exc_info.value.message == "Tool(s) ['bash'] are not in the allowed tools list for this key/team."
 
     @pytest.mark.asyncio
     async def test_disallowed_openai_format_tool_raises_on_messages_route(self):

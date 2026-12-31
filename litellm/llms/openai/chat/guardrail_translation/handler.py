@@ -49,6 +49,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     MessageTextSlot,
     anthropic_mcp_server_name,
     blocked_chat_stream_usage,
+    chat_function_names,
     chat_tool_names,
     choice_payload,
     choice_refusal,
@@ -106,6 +107,16 @@ if TYPE_CHECKING:
 _REFUSAL_CONTENT_POSITION: Final = -1
 _JSON_MODE_PREAMBLE_TEXT_POSITION: Final = -2
 _REFUSAL_FIELD: Final = "refusal"
+
+
+def _chat_body_tool_names(body: Mapping[str, object]) -> tuple[str, ...]:
+    tool_names: Final = chain.from_iterable(map(chat_tool_names, list_field(body, "tools")))
+    function_names: Final = chain.from_iterable(map(chat_function_names, list_field(body, "functions")))
+    server_names: Final = (name for name in map(anthropic_mcp_server_name, list_field(body, "mcp_servers")) if name)
+    web_search_names: Final = (
+        (ANTHROPIC_HOSTED_TOOLS.WEB_SEARCH.value,) if body.get("web_search_options") is not None else ()
+    )
+    return (*tool_names, *function_names, *server_names, *web_search_names)
 
 
 class OpenAIChatCompletionsHandler(BaseTranslation):
@@ -338,18 +349,12 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
     def extract_request_tool_names(self, data: Mapping[str, object]) -> list[str]:
         """Extract tool names from OpenAI chat completions request (tools[].function.name, the names Claude's typed
-        tools act under, functions[].name, mcp_servers[].name, web search asked for through web_search_options, and
-        the tools a replayed tool_search_output loads)."""
-        tool_names: Final = chain.from_iterable(map(chat_tool_names, list_field(data, "tools")))
-        names: Final[list[str]] = []
-        for fn in list_field(data, "functions"):
-            if isinstance(fn, dict) and fn.get("name"):
-                names.append(str(fn["name"]))
-        web_search_names: Final = (
-            (ANTHROPIC_HOSTED_TOOLS.WEB_SEARCH.value,) if data.get("web_search_options") is not None else ()
-        )
-        server_names: Final = (name for name in map(anthropic_mcp_server_name, list_field(data, "mcp_servers")) if name)
-        return [*tool_names, *names, *server_names, *web_search_names, *replayed_tool_search_tool_names(data)]
+        tools act under, functions[].name, mcp_servers[].name, web search asked for through web_search_options, the
+        same fields inside extra_body, which providers merge into the request, and the tools a replayed
+        tool_search_output loads)."""
+        extra_body: Final = as_str_mapping(data.get("extra_body"))
+        extra_body_names: Final = _chat_body_tool_names(extra_body) if extra_body is not None else ()
+        return [*_chat_body_tool_names(data), *extra_body_names, *replayed_tool_search_tool_names(data)]
 
     def _extract_inputs(
         self,
