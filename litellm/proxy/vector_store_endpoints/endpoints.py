@@ -162,10 +162,12 @@ async def _with_model_less_caller_credentials(
 ) -> Mapping[str, object]:
     from litellm.proxy.proxy_server import llm_router
 
-    if data.get("model") or _carries_own_provider_key(data):
+    if data.get("model"):
         return data
     match await model_less_vector_store_credentials(llm_router, user_api_key_dict, _requested_provider(data)):
         case ProxyProviderCredentials():
+            return data
+        case GrantedDeploymentCredentials() if _carries_own_provider_key(data):
             return data
         case GrantedDeploymentCredentials(credentials=credentials):
             return {
@@ -177,7 +179,7 @@ async def _with_model_less_caller_credentials(
                 message=f"Access denied: this key cannot use any {provider} deployment, "
                 f"so it cannot call the {provider} vector store API",
                 type=ProxyErrorTypes.key_model_access_denied,
-                param="custom_llm_provider",
+                param="custom_llm_provider" if "custom_llm_provider" in data else None,
                 code=403,
             )
 

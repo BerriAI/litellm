@@ -53,6 +53,7 @@ from litellm.repositories.table_repositories import (
     ManagedObjectRepository,
 )
 from litellm.router_api import RoutingContext
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import OpenAIFilesPurpose
 from litellm.types.utils import CallTypes, SpecialEnums
 
@@ -917,17 +918,28 @@ async def provider_credentials_the_caller_may_use(
         return None
     aliases: Final = _aliases_of(llm_router, user_api_key_dict)
 
-    async def caller_may_use_by(name: str) -> bool:
-        if "*" not in name:
-            return await is_model_allowed_for_key(name, user_api_key_dict, llm_router)
-        model: Final = await model_the_caller_may_use_team_deployment_by(
-            name, custom_llm_provider, llm_router, user_api_key_dict
+    async def caller_may_use_wildcard_by(pattern: str, allowlist: Sequence[str] | None) -> bool:
+        models_the_list_names_under_it: Final = (
+            ()
+            if allowlist is None
+            else _models_the_key_reaches_deployment_by(pattern, allowlist, allowlist, custom_llm_provider)
         )
-        return model is not None and await is_model_allowed_for_key(model, user_api_key_dict, llm_router)
+        for listed_model in models_the_list_names_under_it:
+            if await is_model_allowed_for_key(listed_model, user_api_key_dict, llm_router):
+                return True
+        key_model: Final = await model_the_caller_may_use_team_deployment_by(
+            pattern, custom_llm_provider, llm_router, user_api_key_dict
+        )
+        return key_model is not None and await is_model_allowed_for_key(key_model, user_api_key_dict, llm_router)
+
+    async def caller_may_use_by(name: str, allowlist: Sequence[str] | None) -> bool:
+        if "*" in name:
+            return await caller_may_use_wildcard_by(name, allowlist)
+        return await is_model_allowed_for_key(name, user_api_key_dict, llm_router)
 
     identifiers_by_group: Final = _identifiers_by_group(llm_router)
 
-    async def caller_may_use(model_name: str) -> bool:
+    async def caller_may_use(model_name: str, allowlist: Sequence[str] | None) -> bool:
         names: Final = dict.fromkeys(
             (
                 model_name,
@@ -936,12 +948,19 @@ async def provider_credentials_the_caller_may_use(
             )
         )
         for name in names:
-            if await caller_may_use_by(name):
+            if await caller_may_use_by(name, allowlist):
                 return True
         return False
 
     registry: Final = llm_router.registry()
     team_id: Final = user_api_key_dict.team_id
+    proxy_provider_key: Final = get_secret_str(f"{custom_llm_provider.upper()}_API_KEY")
+
+    def runs_on_the_proxys_own_account(deployment_credentials: Mapping[str, object]) -> bool:
+        return not deployment_credentials.get("api_base") and deployment_credentials.get("api_key") in (
+            None,
+            proxy_provider_key,
+        )
 
     async def first_usable(allowlist: Sequence[str] | None) -> Mapping[str, object] | None:
         candidate_names: Final = _names_the_caller_may_reach(
@@ -970,12 +989,12 @@ async def provider_credentials_the_caller_may_use(
             for model_name, deployment_credentials in provider_deployments
             if deployment_credentials.get("api_base")
         )
+        candidates: Final = (*team_deployments, *on_the_providers_own_endpoint, *on_another_endpoint)
         for model_name, deployment_credentials in (
-            *team_deployments,
-            *on_the_providers_own_endpoint,
-            *on_another_endpoint,
+            *(candidate for candidate in candidates if runs_on_the_proxys_own_account(candidate[1])),
+            *(candidate for candidate in candidates if not runs_on_the_proxys_own_account(candidate[1])),
         ):
-            if await caller_may_use(model_name):
+            if await caller_may_use(model_name, allowlist):
                 return deployment_credentials
         return None
 

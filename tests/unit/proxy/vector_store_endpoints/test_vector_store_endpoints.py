@@ -4332,17 +4332,73 @@ async def test_a_granted_deployments_key_never_goes_to_an_api_base_the_caller_se
 
 
 @pytest.mark.asyncio
-async def test_a_caller_sending_its_own_provider_key_uses_that_key(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "caller",
+    [
+        pytest.param(UserAPIKeyAuth(api_key="hashed-gpt-key", models=["gpt-qa"]), id="granted_an_openai_deployment"),
+        pytest.param(UserAPIKeyAuth(api_key="hashed-open-key"), id="allowed_every_model"),
+    ],
+)
+async def test_a_caller_allowed_the_provider_sending_its_own_key_uses_that_key(
+    monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth
+) -> None:
     response, upstream_requests = await _call_vector_store_route(
-        monkeypatch,
-        UserAPIKeyAuth(api_key="hashed-claude-key", models=["claude-qa"]),
-        "POST",
-        "/v1/vector_stores",
-        {"name": "docs", "api_key": "callers-own-openai-key"},
+        monkeypatch, caller, "POST", "/v1/vector_stores", {"name": "docs", "api_key": "callers-own-openai-key"}
     )
 
     assert response.status_code == 200, response.text
     assert _bearer_tokens(upstream_requests) == ["callers-own-openai-key"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param({"name": "docs", "api_key": "callers-own-openai-key"}, id="openai"),
+        pytest.param(
+            {"name": "docs", "api_key": "callers-own-key", "custom_llm_provider": "vertex_ai"},
+            id="provider_that_signs_in_with_the_proxys_own_credentials",
+        ),
+    ],
+)
+async def test_a_model_limited_key_sending_its_own_key_still_needs_a_deployment_of_that_provider(
+    monkeypatch: pytest.MonkeyPatch, body: Mapping[str, object]
+) -> None:
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch, UserAPIKeyAuth(api_key="hashed-claude-key", models=["claude-qa"]), "POST", "/v1/vector_stores", body
+    )
+
+    assert response.status_code == 403, response.text
+    assert upstream_requests == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "path", "body", "expected_param"),
+    [
+        pytest.param("GET", "/v1/vector_stores", None, None, id="list_names_no_field"),
+        pytest.param(
+            "POST",
+            "/v1/vector_stores",
+            {"name": "docs", "custom_llm_provider": "azure"},
+            "custom_llm_provider",
+            id="create_names_the_provider_it_sent",
+        ),
+    ],
+)
+async def test_a_refusal_names_custom_llm_provider_only_when_the_request_sent_it(
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
+    body: Mapping[str, object] | None,
+    expected_param: str | None,
+) -> None:
+    response, _ = await _call_vector_store_route(
+        monkeypatch, UserAPIKeyAuth(api_key="hashed-claude-key", models=["claude-qa"]), method, path, body
+    )
+
+    assert response.status_code == 403, response.text
+    assert response.json()["error"]["param"] == expected_param
 
 
 @pytest.mark.asyncio
@@ -4905,3 +4961,95 @@ async def test_a_team_key_with_no_team_access_groups_keeps_its_own_list(monkeypa
 
     assert response.status_code == 403, response.text
     assert upstream_requests == ()
+
+
+_ONLY_A_WILDCARD_OPENAI_DEPLOYMENT: Final[tuple[DeploymentTypedDict, ...]] = (
+    *(deployment for deployment in _QA_MODEL_LIST if deployment["model_name"] != "gpt-qa"),
+    {"model_name": "openai/*", "litellm_params": {"model": "openai/*", "api_key": "wildcard-deployment-key"}},
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_models", "expected_status", "expected_tokens"),
+    [
+        pytest.param(["openai/gpt-5.5"], 200, ["wildcard-deployment-key"], id="team_names_a_model_under_it"),
+        pytest.param(["openai/gpt-5*"], 200, ["wildcard-deployment-key"], id="team_pattern_under_it"),
+        pytest.param(["claude-qa"], 403, [], id="team_names_no_openai_model"),
+    ],
+)
+async def test_a_team_list_reaches_vector_stores_through_a_wildcard_deployment_like_chat(
+    monkeypatch: pytest.MonkeyPatch, team_models: list[str], expected_status: int, expected_tokens: list[str]
+) -> None:
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="hashed-team-key", team_id="team-wildcard", team_models=team_models),
+        "GET",
+        "/v1/vector_stores",
+        None,
+        model_list=_ONLY_A_WILDCARD_OPENAI_DEPLOYMENT,
+    )
+
+    assert response.status_code == expected_status, response.text
+    assert _bearer_tokens(upstream_requests) == expected_tokens
+
+
+@pytest.mark.asyncio
+async def test_a_personal_keys_user_list_reaches_vector_stores_through_a_wildcard_deployment_like_chat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy._types import LiteLLM_UserTable
+
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="hashed-personal-key", user_id="wildcard-user"),
+        "GET",
+        "/v1/vector_stores",
+        None,
+        model_list=_ONLY_A_WILDCARD_OPENAI_DEPLOYMENT,
+        users=(LiteLLM_UserTable(user_id="wildcard-user", models=["openai/gpt-5.5"]),),
+    )
+
+    assert response.status_code == 200, response.text
+    assert _bearer_tokens(upstream_requests) == ["wildcard-deployment-key"]
+
+
+_DEPLOYMENT_ON_THE_PROXYS_OWN_KEY: Final[DeploymentTypedDict] = {
+    "model_name": "gpt-proxy-key",
+    "litellm_params": {"model": "openai/gpt-5.5", "api_key": "os.environ/OPENAI_API_KEY"},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller",
+    [
+        pytest.param(UserAPIKeyAuth(api_key="hashed-two-deployment-key", models=["gpt-qa", "gpt-proxy-key"]), id="key"),
+        pytest.param(
+            UserAPIKeyAuth(api_key="hashed-team-key", team_id="team-byok", team_models=["team-gpt", "gpt-proxy-key"]),
+            id="team_with_its_own_deployment",
+        ),
+    ],
+)
+async def test_a_key_allowed_a_deployment_on_the_proxys_own_key_keeps_the_proxys_account(
+    monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth
+) -> None:
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        caller,
+        "GET",
+        "/v1/vector_stores",
+        None,
+        model_list=(
+            *_QA_MODEL_LIST,
+            {
+                "model_name": "team-byok-gpt-internal",
+                "litellm_params": {"model": "openai/gpt-5.5", "api_key": "team-byok-openai-key"},
+                "model_info": {"id": "team-byok-gpt", "team_id": "team-byok", "team_public_model_name": "team-gpt"},
+            },
+            _DEPLOYMENT_ON_THE_PROXYS_OWN_KEY,
+        ),
+    )
+
+    assert response.status_code == 200, response.text
+    assert _bearer_tokens(upstream_requests) == [_PROCESS_OPENAI_KEY]
