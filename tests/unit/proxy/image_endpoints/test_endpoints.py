@@ -1157,7 +1157,7 @@ def _edit_through_openai(
                 "model_name": "gpt-image-1",
                 "litellm_params": {
                     "model": "openai/gpt-image-1",
-                    "api_key": "sk-upstream",
+                    "api_key": "upstream-key",
                     "api_base": "https://edit.example/v1",
                     **params,
                 },

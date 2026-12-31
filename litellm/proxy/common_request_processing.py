@@ -1446,10 +1446,37 @@ def resolve_counted_tool_fields(
     return _malformed_field_error(resolved) if isinstance(resolved, MalformedField) else resolved
 
 
+def _deployments_a_model_reaches(
+    llm_router: Router, model: str, team_id: str | None
+) -> tuple[Mapping[str, object], ...]:
+    named: Final = _named_deployments(llm_router, model, team_id)
+    if named:
+        return named
+    registry: Final = llm_router.registry()
+    members: Final = (
+        *registry.deployments(model, source="routing_groups"),
+        *registry.deployments(model, source="wildcard", team_id=team_id),
+    )
+    return tuple(_REQUEST_FIELDS.validate_python(member["litellm_params"]) for member in members)
+
+
+def _prompt_drop_policies(
+    data: Mapping[str, object], llm_router: Router | None, team_id: str | None
+) -> tuple[DropPolicy, ...]:
+    requested: Final = {**_router_defaults(llm_router), **data}
+    model: Final = data.get("model")
+    deployments: Final = (
+        _deployments_a_model_reaches(llm_router, model, team_id)
+        if llm_router is not None and isinstance(model, str)
+        else ()
+    )
+    return tuple(drop_policy({**deployment, **requested}) for deployment in deployments) or (drop_policy(requested),)
+
+
 def resolve_counted_prompt_fields(
     data: Mapping[str, object], llm_router: Router | None, team_id: str | None
 ) -> Mapping[str, object] | ProxyException:
-    resolved: Final = resolve_prompt_fields(data, lambda: counted_drop_policies(data, llm_router, team_id))
+    resolved: Final = resolve_prompt_fields(data, lambda: _prompt_drop_policies(data, llm_router, team_id))
     return _malformed_field_error(resolved) if isinstance(resolved, MalformedField) else resolved
 
 

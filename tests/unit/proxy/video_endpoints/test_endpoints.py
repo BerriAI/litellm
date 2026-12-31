@@ -911,10 +911,6 @@ async def test_extension__restamps_new_video_id_with_source_model_id(harness: Ha
     _assert_id_resolves_to_deployment(resp)
 
 
-# =========================================================================== #
-#   Prompt text outside `prompt` on every video route that takes a prompt     #
-# =========================================================================== #
-
 _PROMPT_TEXT: Final = "a name tag for jane@example.com"
 _VIDEO_API_BASE: Final = "https://video.example/v1"
 _REQUIRED_VIDEO_FIELDS: Final = {
@@ -953,14 +949,15 @@ def _video_through_openai(
     body: Dict[str, object],
     deployments: tuple[Dict[str, object], ...] = ({},),
     callbacks: tuple[CustomLogger, ...] = (),
+    model_name: str = "sora-2",
 ) -> tuple[httpx.Response, respx.Route]:
     path, upstream_url = _VIDEO_ROUTES[route]
     cache: Final = UserApiKeyCache()
     router: Final = Router(
         model_list=[
             {
-                "model_name": "sora-2",
-                "litellm_params": {"model": "openai/sora-2", "api_key": "sk-upstream", "api_base": _VIDEO_API_BASE, **params},
+                "model_name": model_name,
+                "litellm_params": {"model": f"openai/{model_name.removeprefix('openai/')}", "api_key": "upstream-key", "api_base": _VIDEO_API_BASE, **params},
             }
             for params in deployments
         ],
@@ -978,7 +975,7 @@ def _video_through_openai(
     app: Final = FastAPI()
     app.include_router(endpoints.router)
     app.add_exception_handler(ProxyException, proxy_server.openai_exception_handler)
-    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key="sk-test")
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(api_key="test-key")
 
     try:
         with respx.mock(assert_all_called=False) as respx_mock:
@@ -1058,3 +1055,41 @@ def test_video_fields_that_only_look_like_prompt_reach_the_provider(monkeypatch:
     assert response.status_code == 200, response.text
     sent: Final = upstream.calls.last.request.content
     assert b"blurry" in sent and b"a sunset" in sent
+
+
+@pytest.mark.parametrize("route", ["generation", "remix"])
+@pytest.mark.parametrize(
+    ("fields", "mistyped"),
+    [
+        pytest.param({"prompt": [_PROMPT_TEXT]}, "prompt", id="list_prompt"),
+        pytest.param({"prompt": {"0": _PROMPT_TEXT}}, "prompt", id="object_prompt"),
+        pytest.param({"extra_body": [["prompt", _PROMPT_TEXT]]}, "extra_body", id="extra_body_pairs"),
+        pytest.param({"extra_body": "{}"}, "extra_body", id="extra_body_string"),
+    ],
+)
+def test_video_prompt_or_extra_body_of_the_wrong_type_is_refused_before_the_provider(
+    monkeypatch: pytest.MonkeyPatch, route: str, fields: Dict[str, object], mistyped: str
+) -> None:
+    """regression: the video guardrail skips a non-string prompt, and remix merged a list extra_body over the checked prompt."""
+    response, upstream = _video_through_openai(monkeypatch, route, fields)
+
+    assert response.status_code == 400, response.text
+    error: Final = response.json()["error"]
+    assert (error["type"], error["param"]) == ("invalid_request_error", mistyped)
+    assert upstream.calls.call_count == 0
+
+
+def test_video_drop_params_on_a_wildcard_deployment_drops_prompt_text_outside_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, upstream = _video_through_openai(
+        monkeypatch,
+        "generation",
+        {"model": "openai/sora-2", "messages": _PROMPT_TEXT},
+        deployments=({"drop_params": True},),
+        model_name="openai/*",
+    )
+
+    assert response.status_code == 200, response.text
+    assert upstream.calls.call_count == 1
+    assert b"jane@example.com" not in upstream.calls.last.request.content

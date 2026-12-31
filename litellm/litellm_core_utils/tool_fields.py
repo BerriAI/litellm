@@ -418,8 +418,8 @@ def _prompt_outside_prompt(
 ) -> MalformedField:
     return MalformedField(
         field,
-        f"Unsupported parameter: '{field}'. Send the prompt as one string in 'prompt'. "
-        + _drop_params_hint(f"'{field}'"),
+        f"Unsupported parameter: '{field}'. Send the prompt as one string in 'prompt', or set `drop_params: true` "
+        f"on the request, on the deployment, or in `litellm_settings` to drop '{field}' instead.",
         dropped,
     )
 
