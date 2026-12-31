@@ -108,6 +108,7 @@ from litellm.llms.openai.responses.guardrail_translation.tool_merge import (
 )
 from litellm.llms.openai.responses.guardrail_translation.web_search_calls import (
     WEB_SEARCH_CALL_TYPE,
+    is_sent_web_search_call,
     scanned_web_search_call,
     web_search_call_rewrite,
 )
@@ -434,7 +435,7 @@ _ITEM_ID_KEYED_TOOL_CALL_TYPES: Final = frozenset({_TOOL_SEARCH_CALL_TYPE, WEB_S
 _OUTPUT_TOOL_CALL_ITEM_TYPES: Final = _TOOL_CALL_ITEM_TYPES | {_TOOL_SEARCH_CALL_TYPE}
 _MCP_CALL_TYPE: Final = "mcp_call"
 _MCP_CALL_ID_PREFIX: Final = "mcp_litellm_"
-_INPUT_TOOL_CALL_ITEM_TYPES: Final = _OUTPUT_TOOL_CALL_ITEM_TYPES | {_MCP_CALL_TYPE, WEB_SEARCH_CALL_TYPE}
+_INPUT_TOOL_CALL_ITEM_TYPES: Final = _OUTPUT_TOOL_CALL_ITEM_TYPES | {_MCP_CALL_TYPE}
 _SCANNED_TOOL_SEARCH_NAME: Final = "tool_search"
 _TOOL_SEARCH_ARGUMENTS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _RAW_ITEMS_ADAPTER: Final = TypeAdapter(tuple[object, ...])
@@ -578,7 +579,9 @@ def _scanned_tool_call_item(item: Mapping[str, object]) -> Mapping[str, object]:
 
 
 def _is_tool_call_input_item(item: object) -> bool:
-    return isinstance(item, Mapping) and item.get("type") in _INPUT_TOOL_CALL_ITEM_TYPES
+    return is_sent_web_search_call(item) or (
+        isinstance(item, Mapping) and item.get("type") in _INPUT_TOOL_CALL_ITEM_TYPES
+    )
 
 
 def _unique_keys_object(pairs: Sequence[tuple[str, object]]) -> Mapping[str, object]:

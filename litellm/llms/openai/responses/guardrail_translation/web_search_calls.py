@@ -5,17 +5,30 @@ from itertools import chain
 from typing import Final
 
 from pydantic import TypeAdapter, ValidationError
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.llms.vertex_ai.gemini.web_search_calls import is_gemini_web_search_call
 from litellm.types.llms.openai import ChatCompletionToolCallChunk, ChatCompletionToolCallFunctionChunk
 
 WEB_SEARCH_CALL_TYPE: Final = "web_search_call"
 _SCANNED_TOOL_NAME: Final = "web_search"
 _UNSCANNED_ITEM_FIELDS: Final = frozenset({"id", "type", "status", "encrypted_content"})
 _DISCRIMINATOR: Final = "type"
-_TEXTS_ADAPTER: Final = TypeAdapter(tuple[str, ...])
 _JSON_VALUE_ADAPTER: Final = TypeAdapter(object)
+
+
+class _ScannedArguments(TypedDict):
+    texts: ReadOnly[tuple[str, ...]]
+
+
+_ARGUMENTS_ADAPTER: Final = TypeAdapter(_ScannedArguments)
+
+
+def is_sent_web_search_call(item: object) -> bool:
+    fields: Final = as_str_mapping(item)
+    return fields is not None and fields.get("type") == WEB_SEARCH_CALL_TYPE and not is_gemini_web_search_call(fields)
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,7 +72,9 @@ def scanned_web_search_call(item: Mapping[str, object], index: int) -> ChatCompl
     return ChatCompletionToolCallChunk(
         id=item_id if isinstance(item_id, str) and item_id else f"{WEB_SEARCH_CALL_TYPE}_{index}",
         type="function",
-        function=ChatCompletionToolCallFunctionChunk(name=_SCANNED_TOOL_NAME, arguments=_json_text(_item_texts(item))),
+        function=ChatCompletionToolCallFunctionChunk(
+            name=_SCANNED_TOOL_NAME, arguments=_json_text(_ScannedArguments(texts=_item_texts(item)))
+        ),
         index=index,
     )
 
@@ -97,7 +112,7 @@ def _with_search_texts(value: object, texts: Iterator[str], depth: int) -> objec
 
 def web_search_call_rewrite(item: Mapping[str, object], arguments: str) -> Mapping[str, object] | None:
     try:
-        returned: Final = _TEXTS_ADAPTER.validate_json(arguments)
+        returned: Final = _ARGUMENTS_ADAPTER.validate_json(arguments)["texts"]
     except ValidationError:
         return None
     if len(returned) != len(_item_texts(item)):

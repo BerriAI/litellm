@@ -51,10 +51,12 @@ from litellm.types.router import GenericLiteLLMParams
 from litellm.litellm_core_utils.tool_fields import chat_member_name
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
+from litellm.exceptions import ModifyResponseException
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api import GenericGuardrailAPI
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import BedrockGuardrail
+from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail import CustomCodeGuardrail
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
 from litellm.types.guardrails import BlockedWord, ContentFilterAction, ContentFilterPattern
 from litellm.types.llms.openai import (
@@ -667,7 +669,7 @@ class SearchArgumentsAnsweringGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
+        request_data: dict[str, object],
         input_type: Literal["request", "response"],
         logging_obj: LiteLLMLoggingObj | None = None,
     ) -> GenericGuardrailAPIInputs:
@@ -685,11 +687,12 @@ class SearchArgumentsAnsweringGuardrail(CustomGuardrail):
     [
         "[REDACTED]",
         '{"query": "fruit", "queries": ["fruit"]}',
-        '["fruit"]',
-        '["fruit", "fruit", "fruit"]',
-        '["fruit", 1]',
+        '["fruit", "fruit"]',
+        '{"texts": ["fruit"]}',
+        '{"texts": ["fruit", "fruit", "fruit"]}',
+        '{"texts": ["fruit", 1]}',
     ],
-    ids=["not-json", "object", "text-dropped", "text-added", "text-became-number"],
+    ids=["not-json", "item-shaped-object", "bare-list", "text-dropped", "text-added", "text-became-number"],
 )
 async def test_a_web_search_call_answer_in_another_shape_is_never_written_back(answer: str, strict: bool) -> None:
     guardrail: Final = SearchArgumentsAnsweringGuardrail(answer, guardrail_name="reshape")
@@ -718,7 +721,7 @@ async def test_a_web_search_call_answer_in_another_shape_is_never_written_back(a
 async def test_a_web_search_call_answer_that_is_not_json_past_the_depth_bound_is_never_written_back(
     strict: bool,
 ) -> None:
-    guardrail: Final = SearchArgumentsAnsweringGuardrail('["fruit", "{not json"]', guardrail_name="reshape")
+    guardrail: Final = SearchArgumentsAnsweringGuardrail('{"texts": ["fruit", "{not json"]}', guardrail_name="reshape")
     guardrail.scan_tool_calls_as_text = strict
     data: Final = _search_request(
         {
@@ -738,6 +741,43 @@ async def test_a_web_search_call_answer_that_is_not_json_past_the_depth_bound_is
         await OpenAIResponsesHandler().process_input_messages(data, guardrail)
 
     assert data["input"] == original["input"]
+
+
+
+@pytest.mark.asyncio
+async def test_a_resent_gemini_search_that_no_provider_receives_is_never_scanned() -> None:
+    search: Final = gemini_web_search_calls("resp_1", ["persimmon tree"])[0].model_dump()
+    data: Final = _search_request(copy.deepcopy(search))
+
+    await OpenAIResponsesHandler().process_input_messages(data, _persimmon_content_filter(ContentFilterAction.BLOCK))
+
+    assert data["input"][1] == search
+
+
+_SEARCH_TEXT_BLOCKING_SCRIPT: Final = """
+def apply_guardrail(inputs, request_data, input_type):
+    for call in inputs.get("tool_calls") or []:
+        arguments = json_parse(call["function"]["arguments"])
+        for text in arguments.get("texts") or []:
+            if "persimmon" in text:
+                return block("persimmon search")
+    return allow()
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("query", "blocked"), [("persimmon tree", True), ("plum tree", False)], ids=["word", "clean"])
+async def test_a_custom_code_guardrail_reads_a_resent_search_as_an_arguments_object(query: str, blocked: bool) -> None:
+    data: Final = _search_request(
+        {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "search", "query": query}}
+    )
+    guardrail: Final = CustomCodeGuardrail(custom_code=_SEARCH_TEXT_BLOCKING_SCRIPT, guardrail_name="code")
+
+    if blocked:
+        with pytest.raises(ModifyResponseException, match="persimmon search"):
+            await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+    else:
+        await OpenAIResponsesHandler().process_input_messages(data, guardrail)
 
 
 class TextAndCallMaskingGuardrail(PersimmonMaskingGuardrail):
