@@ -1,3 +1,4 @@
+import json
 import locale
 import os
 import signal
@@ -653,15 +654,35 @@ def test_stop_from_another_terminal_treats_a_group_macos_refuses_after_sigterm_a
     assert waits == []
 
 
+def _refuse(_pid: int, _sig: int) -> None:
+    raise PermissionError
+
+
 @pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
-def test_a_live_proxy_group_this_user_may_not_signal_still_counts_as_running(monkeypatch):
-    def _refuse(_pgid: int, _sig: int) -> None:
-        raise PermissionError
-
-    monkeypatch.setattr(process_module.os, "getsid", lambda pid: pid)
+@pytest.mark.parametrize(
+    ("session_of", "port_is_free", "expected"),
+    [
+        (lambda pid: pid, False, True),
+        (lambda pid: pid - 1, False, True),
+        (lambda pid: pid, True, False),
+        (lambda pid: pid - 1, True, False),
+    ],
+    ids=[
+        "live_proxy_group_still_holding_its_port",
+        "live_proxy_pid_still_holding_its_port",
+        "group_leader_that_took_a_dead_proxys_pid",
+        "process_that_took_a_dead_proxys_pid",
+    ],
+)
+def test_a_recorded_pid_this_user_may_not_signal_counts_as_running_only_while_the_proxy_port_is_held(
+    monkeypatch, session_of, port_is_free, expected
+):
+    monkeypatch.setattr(process_module.os, "getsid", session_of)
     monkeypatch.setattr(process_module.os, "killpg", _refuse)
+    monkeypatch.setattr(process_module.os, "kill", _refuse)
+    monkeypatch.setattr(process_module, "is_port_available", lambda port: port_is_free)
 
-    assert is_running(4242, 4321) is True
+    assert is_running(4242, 4321) is expected
 
 
 @pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
@@ -683,9 +704,6 @@ def test_stop_shrugs_off_the_refused_sigkill_when_the_last_worker_exits_just_bef
 
 @pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX only")
 def test_stop_never_reports_a_live_proxy_this_user_may_not_signal_as_stopped(monkeypatch):
-    def _refuse(_pgid: int, _sig: int) -> None:
-        raise PermissionError
-
     monkeypatch.setattr(process_module.os, "getsid", lambda pid: pid)
     monkeypatch.setattr(process_module.os, "killpg", _refuse)
 
@@ -865,6 +883,14 @@ class TestPidRecordRoundTrip:
         with pytest.raises(UpError, match="invalid or unexpected JSON"):
             read_pid_record(path)
 
+    @pytest.mark.parametrize("recorded_pid", [1, 0, -1])
+    def test_read_refuses_a_pid_no_launched_proxy_can_have(self, tmp_path, recorded_pid):
+        path = tmp_path / "pid.json"
+        path.write_text(json.dumps({"pid": recorded_pid, "port": 4321, "config_path": "c", "log_path": "l"}))
+
+        with pytest.raises(UpError, match="invalid or unexpected JSON"):
+            read_pid_record(path)
+
     def test_clear_removes_an_existing_record(self, tmp_path):
         path = tmp_path / "pid.json"
         write_pid_record(PidRecord(pid=1, port=1, config_path="a", log_path="b"), path)
@@ -891,14 +917,6 @@ class TestIsRunning:
 
     def test_huge_unlikely_pid_is_not_running(self):
         assert is_running(2**30, 4321) is False
-
-    def test_permission_error_from_kill_is_treated_as_running(self, monkeypatch):
-        def fake_kill(pid: int, sig: int) -> None:
-            raise PermissionError("not permitted to signal this pid")
-
-        monkeypatch.setattr(process_module.os, "kill", fake_kill)
-
-        assert is_running(999, 4321) is True
 
 
 class TestPollLiveliness:

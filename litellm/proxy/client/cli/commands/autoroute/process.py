@@ -12,12 +12,12 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final
+from typing import Annotated, Final
 
 import click
 import requests
 from dotenv.main import DotEnv
-from pydantic import TypeAdapter, ValidationError
+from pydantic import Field, TypeAdapter, ValidationError
 
 from ..up import UpError, secure_create
 
@@ -33,7 +33,10 @@ class ProcessLaunchError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class PidRecord:
-    pid: int
+    """No proxy lite launched has a pid of 1 or below, and on Linux signalling the group of pid 1 signals every process
+    the user owns, since killpg(1) is kill(-1)."""
+
+    pid: Annotated[int, Field(gt=1)]
     port: int
     config_path: str
     log_path: str
@@ -372,7 +375,15 @@ def _responds(pid: int, *, whole_group: bool, refusal_means_exited: bool = False
 
 
 def is_running(pid: int, port: int) -> bool:
-    return _responds(pid, whole_group=_leads_proxy_session(pid, port))
+    """A recorded pid this user may not signal is another account's live proxy only while something still holds the
+    proxy's port. Once the port is free the proxy is gone and its pid went to another account's process."""
+    try:
+        _signal_proxy(pid, 0, whole_group=_leads_proxy_session(pid, port))
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return not is_port_available(port)
+    return True
 
 
 def _stop(running: Callable[[bool], bool], send: Callable[[int], None], grace_period: float) -> None:

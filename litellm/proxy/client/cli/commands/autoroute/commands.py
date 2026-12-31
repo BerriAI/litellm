@@ -289,7 +289,13 @@ def stop() -> None:
         click.echo(f"{e} Clearing it and continuing cleanup.", err=True)
         record = None
     if record is not None and is_running(record.pid, record.port):
-        terminate(record.pid, record.port)
+        try:
+            terminate(record.pid, record.port)
+        except PermissionError:
+            raise click.ClickException(
+                f"Could not stop the ephemeral proxy recorded at pid {record.pid}: another account owns it and port "
+                f"{record.port} is still in use. Stop it from that account, then run `lite autoroute stop` again."
+            ) from None
         click.echo(f"Stopped leftover ephemeral proxy (pid {record.pid}).")
     clear_pid_record()
 

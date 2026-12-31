@@ -57,6 +57,22 @@ def _silence_signal_handling(monkeypatch):
     monkeypatch.setattr(commands_module, "stream_log", lambda *a, **k: None)
 
 
+def _record_a_crashed_session_whose_pid_another_account_now_owns(monkeypatch, tmp_path, *, port_is_free: bool):
+    _config_path, _log_path, claude_settings_path, backup_path, pid_record_path = _patch_paths(monkeypatch, tmp_path)
+    write_backup(ClaudeBackupRecord(existed=True, content={"theme": "dark"}), backup_path)
+    claude_settings_path.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1234"}}))
+    write_pid_record(PidRecord(pid=4242, port=1234, config_path="c", log_path="l"), pid_record_path)
+
+    def _refuse(_pid: int, _sig: int) -> None:
+        raise PermissionError
+
+    monkeypatch.setattr(process_module.os, "getsid", lambda pid: pid, raising=False)
+    monkeypatch.setattr(process_module.os, "killpg", _refuse, raising=False)
+    monkeypatch.setattr(process_module.os, "kill", _refuse)
+    monkeypatch.setattr(process_module, "is_port_available", lambda port: port_is_free)
+    return claude_settings_path, backup_path, pid_record_path
+
+
 class TestStartCommand:
     def setup_method(self):
         self.runner = CliRunner()
@@ -766,6 +782,60 @@ class TestStopCommand:
 
         assert result.exit_code != 0
         assert "invalid or unexpected JSON" in result.output
+
+    def test_clears_a_stale_pid_record_whose_pid_another_account_took_and_restores_settings(self, monkeypatch, tmp_path):
+        claude_settings_path, backup_path, pid_record_path = (
+            _record_a_crashed_session_whose_pid_another_account_now_owns(monkeypatch, tmp_path, port_is_free=True)
+        )
+
+        result = self.runner.invoke(stop)
+
+        assert result.exit_code == 0, result.output
+        assert "Stopped leftover ephemeral proxy" not in result.output
+        assert "Restored" in result.output
+        assert not pid_record_path.exists()
+        assert not backup_path.exists()
+        assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
+
+    @pytest.mark.parametrize("recorded_pid", [1, 0, -1])
+    def test_never_signals_a_pid_record_naming_init_or_a_process_group_and_still_restores_settings(
+        self, monkeypatch, tmp_path, recorded_pid
+    ):
+        _config_path, _log_path, claude_settings_path, backup_path, pid_record_path = _patch_paths(
+            monkeypatch, tmp_path
+        )
+        write_backup(ClaudeBackupRecord(existed=True, content={"theme": "dark"}), backup_path)
+        claude_settings_path.write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1234"}}))
+        pid_record_path.write_text(
+            json.dumps({"pid": recorded_pid, "port": 1234, "config_path": "c", "log_path": "l"})
+        )
+        signalled: list[tuple[int, int]] = []
+        monkeypatch.setattr(process_module.os, "killpg", lambda pgid, sig: signalled.append((pgid, sig)), raising=False)
+        monkeypatch.setattr(process_module.os, "kill", lambda pid, sig: signalled.append((pid, sig)))
+
+        result = self.runner.invoke(stop)
+
+        assert result.exit_code == 0, result.output
+        assert signalled == []
+        assert "invalid or unexpected JSON" in result.output
+        assert not pid_record_path.exists()
+        assert not backup_path.exists()
+        assert json.loads(claude_settings_path.read_text()) == {"theme": "dark"}
+
+    def test_explains_a_proxy_another_account_still_runs_and_keeps_its_session(self, monkeypatch, tmp_path):
+        claude_settings_path, backup_path, pid_record_path = (
+            _record_a_crashed_session_whose_pid_another_account_now_owns(monkeypatch, tmp_path, port_is_free=False)
+        )
+        patched_settings = claude_settings_path.read_text()
+
+        result = self.runner.invoke(stop)
+
+        assert result.exit_code == 1
+        assert isinstance(result.exception, SystemExit)
+        assert "pid 4242: another account owns it and port 1234 is still in use" in result.output
+        assert pid_record_path.exists()
+        assert backup_path.exists()
+        assert claude_settings_path.read_text() == patched_settings
 
 
 class TestSubcommandNames:
