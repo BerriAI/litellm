@@ -28,6 +28,7 @@ export interface MultiSelectOption {
 interface MultiSelectProps {
   id?: string;
   "aria-describedby"?: string;
+  "aria-label"?: string;
   options: MultiSelectOption[];
   value?: string[];
   onValueChange: (value: string[]) => void;
@@ -36,6 +37,7 @@ interface MultiSelectProps {
   disabled?: boolean;
   loading?: boolean;
   allowCustomValues?: boolean;
+  search?: { value: string; onChange: (query: string) => void };
   className?: string;
   contentClassName?: string;
 }
@@ -57,6 +59,7 @@ const matchesQuery = (option: MultiSelectOption, query: string): boolean => {
 export function MultiSelect({
   id,
   "aria-describedby": describedBy,
+  "aria-label": ariaLabel,
   options,
   value = [],
   onValueChange,
@@ -65,12 +68,15 @@ export function MultiSelect({
   disabled = false,
   loading = false,
   allowCustomValues = false,
+  search,
   className,
   contentClassName,
 }: MultiSelectProps) {
   const { t } = useTranslation();
   const anchor = useComboboxAnchor();
-  const [query, setQuery] = useState("");
+  const [localQuery, setLocalQuery] = useState("");
+  const query = search?.value ?? localQuery;
+  const setQuery = search?.onChange ?? setLocalQuery;
   const safeOptions = options.filter(
     (option): option is MultiSelectOption =>
       option != null && typeof option.value === "string" && option.value.length > 0,
@@ -84,12 +90,20 @@ export function MultiSelect({
           value: selectedValue,
         },
     );
+  const availableOptions = search
+    ? [...safeOptions, ...selectedOptions.filter((option) => !safeOptions.includes(option))]
+    : safeOptions;
   const customOption = query.trim();
-  const customOptionExists = safeOptions.some((option) => option.value.toLowerCase() === customOption.toLowerCase());
+  const customOptionExists = availableOptions.some((option) =>
+    search ? option.value === customOption : option.value.toLowerCase() === customOption.toLowerCase(),
+  );
   const items =
     allowCustomValues && customOption && !customOptionExists
-      ? [...safeOptions, { label: t("shared.multiSelect.createOption", { value: customOption }), value: customOption }]
-      : safeOptions;
+      ? [
+          ...availableOptions,
+          { label: t("shared.multiSelect.createOption", { value: customOption }), value: customOption },
+        ]
+      : availableOptions;
 
   const canClear = (selected: MultiSelectOption[]) => selected.length > 0 && !disabled && !loading;
   const inputPlaceholder = selectedOptions.length ? undefined : placeholder;
@@ -99,7 +113,7 @@ export function MultiSelect({
       ? selected.flatMap((option) => (value.includes(option.value) ? [option.value] : splitOnCommas(option.value)))
       : selected.map((option) => option.value);
     onValueChange(Array.from(new Set(next)));
-    setQuery("");
+    if (!search || next.some((option) => !value.includes(option))) setQuery("");
   };
 
   return (
@@ -109,7 +123,13 @@ export function MultiSelect({
       value={selectedOptions}
       onValueChange={handleValueChange}
       inputValue={query}
-      onInputValueChange={setQuery}
+      onInputValueChange={(nextQuery, details) => {
+        if (search && details.reason === "input-clear") {
+          details.cancel();
+          return;
+        }
+        setQuery(nextQuery);
+      }}
       isItemEqualToValue={(option: MultiSelectOption, selected: MultiSelectOption) => option.value === selected.value}
       itemToStringLabel={(option: MultiSelectOption) => option.label}
       filter={matchesQuery}
@@ -137,7 +157,7 @@ export function MultiSelect({
                 aria-describedby={describedBy}
                 placeholder={loading ? t("shared.multiSelect.loading") : inputPlaceholder}
                 className="min-w-8"
-                aria-label={placeholder || undefined}
+                aria-label={ariaLabel ?? (placeholder || undefined)}
               />
               {canClear(selected) && (
                 <ComboboxClear className="absolute top-1 right-1" aria-label={t("shared.multiSelect.clearAll")} />
