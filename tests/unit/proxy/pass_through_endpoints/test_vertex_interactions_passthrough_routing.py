@@ -707,8 +707,15 @@ def test_poll_skips_unavailable_credentials_at_the_same_origin(
 
 
 @pytest.mark.parametrize(("method", "suffix"), [("GET", ""), ("POST", "/cancel"), ("POST", ":cancel"), ("DELETE", "")])
+@pytest.mark.parametrize(("project", "location"), [(None, None), ("different", "global"), ("cooling", "us-central1")])
 def test_item_cooldown_preserves_retry_and_caller_credentials(
-    proxy: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, method: str, suffix: str
+    project: str | None,
+    location: str | None,
+    proxy: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    suffix: str,
 ) -> None:
     collection: Final = _UPSTREAM.replace("/origin/", "/cooling/")
     respx_mock.post(collection).respond(json={"id": _RAW})
@@ -721,6 +728,8 @@ def test_item_cooldown_preserves_retry_and_caller_credentials(
     monkeypatch.setattr(proxy_server, "master_key", key)
     path: Final = f"{_SHORT}/{created.json()['id']}{suffix}"
     upstream: Final = respx_mock.request(method, f"{collection}/{_RAW}{suffix}").respond(json={"id": _RAW})
+    if project:
+        passthrough_endpoint_router.set_default_vertex_config({"vertex_project": project, "vertex_location": location})
     denied: Final = proxy.request(method, path, headers={"Authorization": "Bearer " + key})
     assert denied.status_code == 429, denied.text
     assert 0 < int(denied.headers["retry-after"]) <= 120

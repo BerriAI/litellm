@@ -3959,12 +3959,16 @@ def _encode_interaction_response(
     )
 
 
+def _interaction_routing_enabled(settings: Mapping[str, object]) -> bool:
+    setting: Final = settings.get("vertex_interactions_passthrough_auto_routing")
+    enabled: Final = str_to_bool(setting) if isinstance(setting, str) else setting
+    return enabled is True
+
+
 def _interaction_id_codec(endpoint: str, settings: Mapping[str, object]) -> InteractionIdCodec | None:
     from litellm.llms.vertex_ai.common_utils import is_vertex_interactions_route
 
-    setting: Final = settings.get("vertex_interactions_passthrough_auto_routing")
-    enabled: Final = str_to_bool(setting) if isinstance(setting, str) else setting
-    if enabled is not True or not is_vertex_interactions_route(endpoint):
+    if not _interaction_routing_enabled(settings) or not is_vertex_interactions_route(endpoint):
         return None
 
     from litellm.llms.vertex_ai.interactions_passthrough.id_codec import InteractionIdCodec
@@ -4414,7 +4418,7 @@ def _is_vertex_interactions_host(url: httpx.URL, location: str) -> bool:
         return False
 
 
-async def interactions_passthrough_poll_headers(url: httpx.URL) -> Mapping[str, str] | None:
+async def interactions_passthrough_poll_headers(url: httpx.URL, team_id: str | None = None) -> Mapping[str, str] | None:
     vertex_target: Final = _VERTEX_INTERACTIONS_TARGET.search(url.path)
     if vertex_target is None:
         if not _same_origin(url, os.getenv("GEMINI_API_BASE") or "https://generativelanguage.googleapis.com"):
@@ -4425,10 +4429,19 @@ async def interactions_passthrough_poll_headers(url: httpx.URL) -> Mapping[str, 
         return None if gemini_api_key is None else {"x-goog-api-key": gemini_api_key}
     if not _is_vertex_interactions_host(url, vertex_target["location"]):
         return None
-    vertex_credentials: Final = passthrough_endpoint_router.get_vertex_credentials(
-        project_id=vertex_target["project"], location=vertex_target["location"]
+    project: Final = vertex_target["project"]
+    location: Final = vertex_target["location"]
+    auto_route: Final = _interaction_routing_enabled(_proxy_general_settings())
+    vertex_credentials: Final = (
+        await passthrough_endpoint_router.get_vertex_interaction_credentials(project, location, team_id)
+        if auto_route
+        else passthrough_endpoint_router.get_vertex_credentials(project_id=project, location=location)
     )
-    if vertex_credentials is None or vertex_credentials.vertex_project is None:
+    if not isinstance(vertex_credentials, VertexPassThroughCredentials) or vertex_credentials.vertex_project is None:
+        return None
+    if auto_route and (
+        vertex_credentials.vertex_project != project or vertex_credentials.vertex_location not in (None, location)
+    ):
         return None
     access_token, _ = await VertexBase().ensure_access_token_async(
         credentials=vertex_credentials.vertex_credentials,

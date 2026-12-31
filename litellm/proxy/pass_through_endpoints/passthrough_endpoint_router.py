@@ -526,8 +526,9 @@ class PassthroughEndpointRouter:
         for key, _, credentials in eligible:
             if key not in unavailable:
                 return credentials
-        if self.default_vertex_config and self.default_vertex_config.vertex_project:
-            return self.default_vertex_config
+        default: Final = self.default_vertex_config
+        if default and default.vertex_project == project_id and default.vertex_location in (None, location):
+            return default
         earliest: Final = min(entry["timestamp"] + entry["cooldown_time"] for _, entry in cooling)
         return VertexCooldown(max(1.0, earliest - time.time()))
 
