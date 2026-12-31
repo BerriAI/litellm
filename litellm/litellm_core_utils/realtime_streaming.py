@@ -304,6 +304,12 @@ def _decode_json_object(payload: str) -> Mapping[str, object]:
     return decoded_json_object(_decode_json(payload))
 
 
+def _is_side_request(client_event: Mapping[str, object]) -> bool:
+    """A response.create with conversation "none" runs outside the live conversation."""
+    response: Final = client_event.get("response")
+    return isinstance(response, Mapping) and _SESSION_FIELDS.validate_python(response).get("conversation") == "none"
+
+
 def _session_update_fields(client_event: Mapping[str, object]) -> Mapping[str, object]:
     session: Final = client_event.get("session")
     return _SESSION_FIELDS.validate_python(session) if isinstance(session, Mapping) else _NO_SESSION_FIELDS
@@ -2208,7 +2214,11 @@ class RealTimeStreaming:
         self._violation_count += 1
         verbose_logger.warning("[realtime guardrail] BLOCKED instructions (violation %d)", self._violation_count)
         await self.websocket.send_text(guardrail_violation_error_event(block.message))
-        if self._client_event_starts_response(client_event) and self._has_assistant_turn:
+        if (
+            self._client_event_starts_response(client_event)
+            and self._has_assistant_turn
+            and not _is_side_request(client_event)
+        ):
             await self._send_proxy_response_create(guardrail_voice_prompt_events(block.message))
         if block.ends_session(self._violation_count):
             verbose_logger.warning("[realtime guardrail] ending session after violation %d", self._violation_count)
@@ -2981,7 +2991,6 @@ class RealTimeStreaming:
                 if not replayed and self.provider_config is not None:
                     self.provider_config.note_client_message()
 
-                ## GUARDRAIL: intercept conversation.item.create and instructions for text-based injection.
                 guardrail_turn_detection_injected = False
                 msg_type: object = None
                 starts_response = False

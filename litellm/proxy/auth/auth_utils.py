@@ -142,9 +142,37 @@ def pass_through_serving_entries(
     return tuple(endpoint for endpoint in entries if pass_through_entry_serves(endpoint, route, as_get))
 
 
+def _forwarded_by_a_closed_entry(
+    endpoints: Sequence[object], route: str, request: Request, *, default_auth: bool
+) -> bool:
+    """The handler forwards with the first registered entry for the path. When that is a broader include_subpath
+    entry, its own auth setting decides, since the registry stores a missing auth and auth: false alike."""
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
+
+    method: Final[object] = request.scope.get("method")
+    forwarding: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(
+        route=route, method=method if isinstance(method, str) else None
+    )
+    if forwarding is None or forwarding.get("type") == "exact":
+        return forwarding is not None and forwarding.get("auth") is True
+    parent_path: Final = forwarding.get("path")
+    parents: Final = tuple(
+        entry
+        for entry in pass_through_serving_entries(
+            endpoints, parent_path if isinstance(parent_path, str) else "", request
+        )
+        if entry.get("include_subpath") is True
+    )
+    return not parents or any(pass_through_auth_enabled(entry, default=default_auth) for entry in parents)
+
+
 def pass_through_request_is_open(
     endpoints: Sequence[object], route: str, request: Request, *, default_auth: bool
 ) -> bool:
+    if not request_dispatched_to_pass_through_endpoint(request) or _forwarded_by_a_closed_entry(
+        endpoints, route, request, default_auth=default_auth
+    ):
+        return False
     serving: Final = pass_through_serving_entries(endpoints, route, request)
     return bool(serving) and not any(pass_through_auth_enabled(endpoint, default=default_auth) for endpoint in serving)
 
@@ -463,6 +491,14 @@ _DEPLOYMENT_LIST: Final = TypeAdapter(tuple[DeploymentTypedDict, ...], config=Co
 def _model_group_deployments(
     model: str, llm_router: Router, team_id: str | None = None
 ) -> Sequence[DeploymentTypedDict]:
+    return _routed_group_deployments(model, llm_router, team_id) or _deployments_serving_litellm_model(
+        model, llm_router, team_id
+    )
+
+
+def _routed_group_deployments(
+    model: str, llm_router: Router, team_id: str | None = None
+) -> Sequence[DeploymentTypedDict]:
     registry: Final = llm_router.registry()
     provider_group: Final = model.split("/", 1)[0]
     if team_id is not None and registry.routing_group(model) is None:
@@ -476,6 +512,21 @@ def _model_group_deployments(
         or (registry.deployments(provider_group, team_id=team_id) if provider_group in provider_list else None)
         or ()
     )
+
+
+def _deployments_serving_litellm_model(
+    model: str, llm_router: Router, team_id: str | None
+) -> Sequence[DeploymentTypedDict]:
+    """The deployments the proxy serves a provider model name with when no group or wildcard has that name."""
+    return tuple(
+        deployment
+        for deployment in llm_router.registry().deployments(team_id=team_id) or ()
+        if _configured_model(deployment["litellm_params"]) == model
+    )
+
+
+def _configured_model(litellm_params: Mapping[str, object]) -> object:
+    return litellm_params.get("model")
 
 
 _VERTEX_TARGET_READING_PROVIDERS: Final[frozenset[str]] = frozenset(
@@ -542,8 +593,16 @@ def _leaves_aws_region_to_caller(litellm_params: Mapping[str, object]) -> bool:
     )
 
 
+def _never_reads_aws_fields(litellm_params: Mapping[str, object]) -> bool:
+    provider: Final = _deployment_provider(litellm_params)
+    return provider is not None and provider not in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
+
+
 def _deployment_allows(param: str, request_body_value: object, litellm_params: LiteLLMParamsTypedDict) -> bool:
-    return (param == "aws_region_name" and _leaves_aws_region_to_caller(litellm_params)) or _is_param_allowed(
+    return (
+        param == "aws_region_name"
+        and (_leaves_aws_region_to_caller(litellm_params) or _never_reads_aws_fields(litellm_params))
+    ) or _is_param_allowed(
         param=param,
         request_body_value=request_body_value,
         configurable_clientside_auth_params=deployment_clientside_auth_params(litellm_params),
@@ -931,7 +990,9 @@ def _routed_opt_in_hop(
 ) -> tuple[frozenset[str], frozenset[str]]:
     frontier, reached = frontier_and_reached
     llm_router, team_id = router_and_team
-    deployments: Final = chain.from_iterable(_model_group_deployments(model, llm_router, team_id) for model in frontier)
+    deployments: Final = chain.from_iterable(
+        _routed_group_deployments(model, llm_router, team_id) for model in frontier
+    )
     routed_groups: Final = frozenset(deployment["model_name"] for deployment in deployments) - reached
     fallbacks: Final = frozenset[str]().union(
         *(router_fallback_model_names(name, llm_router, _EVERY_FALLBACK_TYPE) for name in routed_groups)
@@ -2222,8 +2283,11 @@ def get_request_route(request: Request) -> str:
         if not isinstance(scope, dict):
             return str(request.url.path)
         scope_fields: Final[Mapping[str, object]] = MappingProxyType(scope)
+        raw_path: Final = scope_fields.get("path")
+        if not isinstance(raw_path, str):
+            return str(request.url.path)
         return route_without_root_path(
-            str(scope_fields.get("path", request.url.path)),
+            raw_path,
             str(scope_fields.get("app_root_path", scope_fields.get("root_path", ""))),
         )
     except Exception as e:
@@ -3196,13 +3260,13 @@ def _get_customer_id_from_standard_headers(
     for standard_header in STANDARD_CUSTOMER_ID_HEADERS:
         for header_name, header_value in request_headers.items():
             if header_name.lower() == standard_header.lower():
-                user_id_str = _coerce_user_id_to_str(header_value)
+                user_id_str = coerce_user_id_to_str(header_value)
                 if user_id_str:
                     return user_id_str
     return None
 
 
-def _coerce_user_id_to_str(value: object) -> str | None:
+def coerce_user_id_to_str(value: object) -> str | None:
     """Return a usable end-user identifier string, or None if the value isn't one.
 
     Always drops non-string structured values (dict/list/tuple/set) because
@@ -3271,20 +3335,20 @@ def get_end_user_id_from_request_body(
         if isinstance(custom_header_name_to_check, list):
             headers_lower: Final = {k.lower(): v for k, v in request_headers.items()}
             for expected_header in custom_header_name_to_check:
-                user_id_str = _coerce_user_id_to_str(headers_lower.get(expected_header))
+                user_id_str = coerce_user_id_to_str(headers_lower.get(expected_header))
                 if user_id_str:
                     return user_id_str
 
         elif isinstance(custom_header_name_to_check, str):
             for header_name, header_value in request_headers.items():
                 if header_name.lower() == custom_header_name_to_check.lower():
-                    user_id_str = _coerce_user_id_to_str(header_value)
+                    user_id_str = coerce_user_id_to_str(header_value)
                     if user_id_str:
                         return user_id_str
 
     # Check 3: 'user' field in request_body (commonly OpenAI)
     if "user" in request_body:
-        user_id_str = _coerce_user_id_to_str(request_body["user"])
+        user_id_str = coerce_user_id_to_str(request_body["user"])
         if user_id_str:
             return user_id_str
 
@@ -3301,13 +3365,13 @@ def get_end_user_id_from_request_body(
 
     # Check 4: 'litellm_metadata.user' in request_body (commonly Anthropic)
     litellm_metadata: Final = _as_dict(request_body.get("litellm_metadata"))
-    user_id_str = _coerce_user_id_to_str(litellm_metadata.get("user"))
+    user_id_str = coerce_user_id_to_str(litellm_metadata.get("user"))
     if user_id_str:
         return user_id_str
 
     # Check 5: 'metadata.user_id' in request_body (another common pattern)
     metadata_dict: Final = _as_dict(request_body.get("metadata"))
-    user_id_str = _coerce_user_id_to_str(metadata_dict.get("user_id"))
+    user_id_str = coerce_user_id_to_str(metadata_dict.get("user_id"))
     if user_id_str:
         return user_id_str
 
@@ -3316,7 +3380,7 @@ def get_end_user_id_from_request_body(
     # Only use this for end-user identification in trusted environments where you control
     # the calling application. For untrusted callers, prefer using headers or server-side
     # middleware to set the end_user_id to prevent impersonation.
-    user_id_str = _coerce_user_id_to_str(request_body.get("safety_identifier"))
+    user_id_str = coerce_user_id_to_str(request_body.get("safety_identifier"))
     if user_id_str:
         return user_id_str
 

@@ -345,6 +345,20 @@ def test_model_alias_map_applies_only_to_the_requested_model(monkeypatch: pytest
         pytest.param({"model": "anthropic/claude-sonnet-4-5", "n": 2}, True, id="unsupported-n"),
         pytest.param({"model": "anthropic/claude-sonnet-4-5", "max_tokens": 16, "stream": True}, False, id="supported"),
         pytest.param({"model": "unknown-model", "temperature": 0.2}, False, id="unresolved-provider"),
+        pytest.param(
+            {"model": "zai/glm-unlisted-gating-model", "max_completion_tokens": 100000},
+            False,
+            id="zai-no-own-limit",
+        ),
+        pytest.param(
+            {
+                "model": "zai/glm-unlisted-gating-model",
+                "max_completion_tokens": 100000,
+                "model_info": {"max_output_tokens": 1024},
+            },
+            True,
+            id="zai-over-its-own-limit",
+        ),
         pytest.param({}, False, id="no-params"),
     ),
 )

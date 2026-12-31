@@ -12,6 +12,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, RootModel, Type
 from typing_extensions import ReadOnly, Required, TypedDict
 
 from litellm import verbose_logger
+from litellm._logging import redact_aws_sigv4_echoes
 from litellm.constants import AWS_ERROR_TYPE_HEADER
 from litellm.litellm_core_utils.aws_event_stream import EventStreamTally
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -377,7 +378,9 @@ class SagemakerError(BaseLLMException):
         headers: dict | httpx.Headers | None = None,
         response: httpx.Response | None = None,
     ):
-        super().__init__(status_code=status_code, message=message, headers=headers, response=response)
+        super().__init__(
+            status_code=status_code, message=redact_aws_sigv4_echoes(message), headers=headers, response=response
+        )
 
 
 def client_error(
