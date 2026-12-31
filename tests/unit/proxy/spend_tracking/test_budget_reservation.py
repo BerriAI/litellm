@@ -793,6 +793,18 @@ async def _reserved_input_tokens(router: Router, model: str, route: str, message
 
 
 @pytest.mark.asyncio
+async def test_a_queued_chat_request_reserves_the_pdf_pages_the_same_chat_request_reserves() -> None:
+    from tests.unit.proxy.spend_tracking.test_input_tokens import _one_page_pdf_message
+
+    router: Final = _router_with_groups(("on-openai", "openai/gpt-5.6-sol"))
+    two_pdfs: Final = [*_one_page_pdf_message(), *_one_page_pdf_message()]
+
+    assert await _reserved_input_tokens(router, "on-openai", "/queue/chat/completions", two_pdfs) == (
+        await _reserved_input_tokens(router, "on-openai", "/v1/chat/completions", two_pdfs)
+    )
+
+
+@pytest.mark.asyncio
 async def test_an_openai_chat_request_reserves_what_openai_chat_bills_on_top_of_each_pdf_files_pages() -> None:
     from litellm.constants import OPENAI_CHAT_PDF_FILE_TOKENS
     from tests.unit.proxy.spend_tracking.test_input_tokens import _one_page_pdf_message

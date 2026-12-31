@@ -1233,6 +1233,7 @@ async def route_request(
     user_model: str | None,
     route_type: RouteType,
     user_api_key_dict: UserAPIKeyAuth | None = None,
+    queued: bool = False,
 ) -> Awaitable[object]:
     """
     Common helper to route the request
@@ -1247,6 +1248,7 @@ async def route_request(
             route_type=route_type,
             router_only_settings_from_override=router_only_settings_from_override,
             user_api_key_dict=user_api_key_dict,
+            queued=queued,
         )
     except (ProxyModelNotFoundError, ProxyMissingParamWithoutLoadedModelError) as e:
         requested_model: Final = data.get("model", "")
@@ -1270,6 +1272,7 @@ async def route_request(
             route_type=route_type,
             router_only_settings_from_override=router_only_settings_from_override,
             user_api_key_dict=user_api_key_dict,
+            queued=queued,
         )
 
 
@@ -1280,6 +1283,7 @@ async def _route_request_single_attempt(
     route_type: RouteType,
     router_only_settings_from_override: frozenset[str],
     user_api_key_dict: UserAPIKeyAuth | None = None,
+    queued: bool = False,
 ) -> Awaitable[object]:
     raise_if_a_model_name_holds_a_newline(route_type=route_type, data=data)  # pyright: ignore[reportUnknownArgumentType]  # route_request takes an untyped dict body
     raise_if_required_body_param_missing(route_type=route_type, data=data, llm_router=llm_router)
@@ -1497,7 +1501,7 @@ async def _route_request_single_attempt(
         elif data["model"] not in router_model_names:
             # Check wildcards before checking deployment_names
             # Priority: 1. Exact model_name match, 2. Wildcard match, 3. deployment_names match
-            if llm_router.settings().router_general_settings.pass_through_all_models:
+            if llm_router.settings().router_general_settings.pass_through_all_models and not queued:
                 return direct_litellm_endpoint()(**direct_litellm_kwargs())
             elif (
                 llm_router.settings().default_deployment is not None

@@ -4912,6 +4912,7 @@ class ProxyBaseLLMRequestProcessing:
                     llm_router=llm_router,
                     user_model=user_model,
                     user_api_key_dict=user_api_key_dict,
+                    queued=self.queued,
                 )
                 llm_call_task: Final = asyncio.create_task(with_proxy_compaction_executor(llm_call, request))
             try:
