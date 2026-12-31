@@ -15201,8 +15201,8 @@ class TestApplyStreamUsageTracking:
             pytest.param(
                 {"include_usage": False, "continuous_usage_stats": True},
                 {},
-                {"stream_options": {"continuous_usage_stats": True}, "top_k": 5},
-                id="usage-off-dropped-other-keys-kept",
+                {"stream_options": {"include_usage": False, "continuous_usage_stats": True}, "top_k": 5},
+                id="usage-off-beside-other-keys-kept-as-sent",
             ),
             pytest.param({"include_usage": 0}, {}, {"top_k": 5}, id="non-boolean-dropped"),
             pytest.param(

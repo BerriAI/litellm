@@ -1258,7 +1258,7 @@ def stream_usage_tracking_updates(
     if route_type not in _STREAM_USAGE_TRACKED_ROUTES or extra_body is None or "stream_options" not in extra_body:
         return for_top_level
     if _drops_like_an_unsupported_param(data, general_settings, extra_body["stream_options"], lacks_stream_options):
-        return {**for_top_level, "extra_body": _without_usage_opt_out(extra_body)}
+        return {**for_top_level, "extra_body": _without_stream_options(extra_body)}
     sent: Final = extra_body["stream_options"]
     asked: Final = _stream_options_the_caller_asked_for(data.get("stream_options"), sent)
     for_extra_body: Final = sent_body_stream_usage_updates(
@@ -1296,17 +1296,18 @@ def _drops_like_an_unsupported_param(
         and always_include is not True
         and always_include is not False
         and not _asks_for_usage(sent_stream_options)
+        and _sets_only_usage(sent_stream_options)
         and lacks_stream_options()
     )
 
 
-def _without_usage_opt_out(extra_body: Mapping[str, object]) -> Mapping[str, object]:
-    stream_options: Final = as_str_mapping(extra_body["stream_options"])
-    kept_options: Final = (
-        {key: value for key, value in stream_options.items() if key != "include_usage"} if stream_options else {}
-    )
-    without_stream_options: Final = {key: value for key, value in extra_body.items() if key != "stream_options"}
-    return {**without_stream_options, "stream_options": kept_options} if kept_options else without_stream_options
+def _sets_only_usage(stream_options: object) -> bool:
+    options: Final = as_str_mapping(stream_options)
+    return options is None or frozenset(options) <= frozenset({"include_usage"})
+
+
+def _without_stream_options(extra_body: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in extra_body.items() if key != "stream_options"}
 
 
 def _stream_options_the_caller_asked_for(top_level: object, in_extra_body: object) -> object:
