@@ -284,6 +284,29 @@ async def test_sdk_chat_stream(monkeypatch: pytest.MonkeyPatch) -> None:
     assert ep.usage.cost == pytest.approx(6 * 0.001 + 2 * 0.002)
 
 
+@pytest.mark.parametrize("stream_options", [5, "yes", [], True, ""])
+async def test_sdk_chat_stream_hands_a_non_object_stream_options_to_litellm_to_judge(
+    monkeypatch: pytest.MonkeyPatch, stream_options: object
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    async def fake_acompletion(**kwargs: Any) -> AsyncIterator[ModelResponseStream]:
+        calls.append(kwargs)
+        return fake_chat_stream()
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    async with ModelEndpoint(Harness.OPENCODE, "openai/gpt-x", None) as ep:
+        async with httpx.AsyncClient(base_url=ep.url) as client:
+            resp = await client.post(
+                "/chat/completions",
+                json={"messages": [], "stream": True, "stream_options": stream_options},
+                headers=auth(ep),
+            )
+    assert resp.status_code == 200
+    assert calls[0]["stream_options"] == stream_options
+    assert calls[0]["_litellm_stream_usage_injected"] is True
+
+
 async def fake_anthropic_stream() -> AsyncIterator[Any]:
     yield {"type": "message_start", "message": {"usage": {"input_tokens": 4}}}
     yield b'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":9}}\n\n'

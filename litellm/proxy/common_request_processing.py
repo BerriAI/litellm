@@ -1231,8 +1231,6 @@ def stream_usage_tracking_updates(
         return scrub
     always_include: Final = general_settings.get("always_include_stream_usage")
     stream_options: Final = data.get("stream_options")
-    if stream_options is not None and not isinstance(stream_options, dict):
-        return scrub
     if always_include is True:
         if "stream_options" not in data:
             return {**scrub, "stream_options": {"include_usage": True}, STREAM_USAGE_INJECTED_FIELD: True}

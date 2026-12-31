@@ -334,6 +334,9 @@ _DEPLOYMENT_HOOK_CALL_TYPES: Final[Mapping[str, CallTypes]] = {
     value: ct for value, ct in _CALL_TYPE_ENUM_MAP.items() if ct is not CallTypes.alist_batches
 }
 _BACKFILL_MODES: Final[frozenset[str]] = frozenset({"chat", "responses"})
+_STREAM_OPTIONS_CALL_TYPES: Final[frozenset[str]] = frozenset(
+    {"completion", "acompletion", "text_completion", "atext_completion"}
+)
 
 # +-----------------------------------------------+
 # |                                               |
@@ -2281,7 +2284,16 @@ async def async_pre_call_deployment_hook(
             llm_provider=_deployment_provider(kwargs),
             body={"type": "invalid_request_error", "param": resolved.field},
         )
-    modified_kwargs = dict(resolved)
+    modified_kwargs = (
+        {
+            **resolved,
+            "stream_options": stream_options_or_refuse(
+                resolved.get("stream_options"), str(resolved.get("model") or ""), resolved
+            ),
+        }
+        if call_type in _STREAM_OPTIONS_CALL_TYPES and "stream_options" in resolved
+        else dict(resolved)
+    )
     callbacks: Final = litellm.callbacks
     if (
         include_v2
