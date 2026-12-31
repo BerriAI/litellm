@@ -428,7 +428,7 @@ async def assert_user_can_access_vector_stores(
     if not vector_store_ids or _is_proxy_admin(user_api_key_dict):
         return
     if any("\x00" in vector_store_id for vector_store_id in vector_store_ids):
-        raise HTTPException(status_code=400, detail={"error": "a vector store id must not contain a NUL character"})
+        raise HTTPException(status_code=400, detail="a vector store id must not contain a NUL character")
     for vector_store in await get_litellm_managed_vector_stores(sorted(vector_store_ids)):
         await assert_user_can_access_vector_store(vector_store=vector_store, user_api_key_dict=user_api_key_dict)
 

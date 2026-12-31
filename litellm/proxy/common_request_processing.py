@@ -4097,9 +4097,6 @@ class ProxyBaseLLMRequestProcessing:
                 }
         if not general_settings.get("expose_fallback_errors_to_caller"):
             self.data.pop("include_fallback_errors", None)
-        if rate_limited_model is None:
-            # A rate-limit fallback attempt adds only the admin's fallback params to a request this check already passed
-            await _authorize_requested_vector_stores(data=self.data, user_api_key_dict=user_api_key_dict)
         # Calculate request queue time after add_litellm_data_to_request
         # which sets arrival_time in proxy_server_request. Ends at start_time
         # (not a freshly captured time.time() here) so this window is exactly
@@ -4160,6 +4157,11 @@ class ProxyBaseLLMRequestProcessing:
                     apply_model_group_alias=True,
                 )
             )
+
+        if rate_limited_model is None:
+            # Runs after the key's and team's router_settings merge in, since key owners and team admins write those
+            # fallbacks. A rate-limit fallback attempt then adds only a fallback from the proxy's own router settings
+            await _authorize_requested_vector_stores(data=self.data, user_api_key_dict=user_api_key_dict)
 
         aliased_model: Final = self.data.get("model")
         if llm_router is not None and route_type in ROUTER_SCHEDULED_ROUTE_TYPES and isinstance(aliased_model, str):

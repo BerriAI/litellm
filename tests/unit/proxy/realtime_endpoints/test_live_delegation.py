@@ -189,6 +189,21 @@ async def test_a_client_frame_delegating_a_search_of_another_teams_vector_store_
     assert relayed.denial is not None
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("proxy_with_live_and_text_groups")
+async def test_a_client_frame_delegating_a_search_of_a_store_id_with_a_nul_byte_says_why_it_is_denied() -> None:
+    client_frame: Final = {
+        "type": "session.update",
+        "session": _session(
+            {"model": "text-group", "tools": [{"type": "file_search", "vector_store_ids": ["vs_\x00abc"]}]}
+        ),
+    }
+
+    relayed: Final = await live_client_frame(json.dumps(client_frame), "openai", _team_a_key())
+
+    assert relayed.denial == "a vector store id must not contain a NUL character"
+
+
 @pytest.mark.usefixtures("proxy_with_live_and_text_groups")
 def test_create_forwards_a_delegation_the_key_may_use(
     started_sidebands: list[_LiveSession], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
