@@ -207,7 +207,7 @@ class OptionalChecks:
         return group is not None and group.routing_strategy == "priority"
 
     def _group_has_alternatives(self, model: str) -> bool:
-        return len(self._hosted._core_deployments_named(model) or ()) > 1  # pyright: ignore[reportPrivateUsage]  # the host registry's name index
+        return len(self._deployments_named(model)) > 1
 
     async def repin_session_after_success(
         self, litellm_params: Mapping[str, object], response: object, cooldowns: "CooldownCache"
@@ -244,7 +244,7 @@ class OptionalChecks:
                 litellm_params,
                 model_group,
                 registered_ids - cooldown_ids - _declined_session_pin(litellm_params),
-                () if deployment_name is None else self._hosted._core_deployments_named(deployment_name) or (),  # pyright: ignore[reportPrivateUsage]  # the host registry's name index
+                () if deployment_name is None else self._deployments_named(deployment_name),
             )
         except Exception as error:  # noqa: BLE001  # optional pin updates must not interrupt success accounting
             verbose_router_logger.debug("Session re-pinning failed: %s", error)

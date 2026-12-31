@@ -335,17 +335,31 @@ def test_get_logging_payload_includes_kubernetes_pod_routing(
     assert _get_spend_logs_metadata(None)["kubernetes_pod_routing"] is None
 
 
-@pytest.mark.parametrize("no_log", [True, False])
+@pytest.mark.parametrize(
+    ("no_log_mode", "params_no_log", "client_no_log", "no_log"),
+    [
+        ("skip", True, True, True),
+        ("skip", False, False, False),
+        ("redact", False, True, True),
+        ("redact", False, False, False),
+    ],
+    ids=["no-log", "plain", "no-log-in-redact-mode", "plain-in-redact-mode"],
+)
 def test_get_logging_payload_stores_request_and_response_only_without_no_log(
-    monkeypatch: pytest.MonkeyPatch, no_log: bool
+    monkeypatch: pytest.MonkeyPatch, no_log_mode: str, params_no_log: bool, client_no_log: bool, no_log: bool
 ) -> None:
     from litellm.proxy import proxy_server
 
     monkeypatch.setattr(
         proxy_server, "general_settings", {"store_prompts_in_spend_logs": True, "use_spend_logs_ledger": False}
     )
+    monkeypatch.setattr(litellm, "no_log_mode", no_log_mode)
     now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
-    body: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "stored prompt"}]}
+    body: Final = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": "stored prompt"}],
+        **({"no-log": True} if client_no_log else {}),
+    }
     logger: Final = LiteLLMLoggingObj(
         model="gpt-4o-mini",
         messages=[],
@@ -368,7 +382,7 @@ def test_get_logging_payload_stores_request_and_response_only_without_no_log(
     payload: Final = get_logging_payload(
         kwargs={
             **logger.model_call_details,
-            "litellm_params": {"metadata": {}, "proxy_server_request": {"body": body}, "no-log": no_log},
+            "litellm_params": {"metadata": {}, "proxy_server_request": {"body": body}, "no-log": params_no_log},
             "standard_logging_object": {
                 **standard,
                 "guardrail_information": [{"guardrail_name": "pii", "guardrail_response": "stored prompt"}],
@@ -2162,6 +2176,43 @@ def test_stored_response_masks_a_token_in_a_tool_call_argument(monkeypatch: pyte
 
     assert stored["content"][0]["text"] == "Cloning now"
     assert stored["content"][1]["input"]["cmd"] == "git clone https://REDACTED_BY_LITELM@github.com/o/r"
+
+
+def _logprob_entries(tokens: Sequence[str]) -> list[dict[str, object]]:
+    return [{"token": token, "logprob": -0.1, "bytes": list(token.encode()), "top_logprobs": []} for token in tokens]
+
+
+@pytest.mark.parametrize(
+    "logprobs_of",
+    (
+        lambda tokens: {"content": _logprob_entries(tokens), "refusal": None},
+        lambda tokens: {"content": None, "refusal": _logprob_entries(tokens)},
+        lambda tokens: {"tokens": list(tokens), "token_logprobs": [-0.1] * len(tokens)},
+        _logprob_entries,
+    ),
+    ids=("chat_content", "chat_refusal", "text_completion", "responses"),
+)
+def test_stored_response_drops_logprobs_only_when_they_spell_a_masked_token(
+    monkeypatch: pytest.MonkeyPatch, logprobs_of: Callable[[Sequence[str]], object]
+) -> None:
+    from litellm.proxy import proxy_server
+
+    secret_tokens: Final = ("Your", " key", " is", " ", *(_GITHUB_TOKEN[i : i + 3] for i in range(0, 40, 3)))
+    spelled: Final = logprobs_of(secret_tokens)
+    harmless: Final = logprobs_of(("No", " key", " here"))
+    response: Final = {"choices": [{"index": 0, "logprobs": spelled}, {"index": 1, "logprobs": harmless}]}
+
+    def stored(redact: bool) -> object:
+        monkeypatch.setattr(
+            proxy_server,
+            "general_settings",
+            {"store_prompts_in_spend_logs": True, "redact_tokens_in_spend_logs": redact},
+        )
+        payload: Final = cast(StandardLoggingPayload, {"response": response})
+        return json.loads(_get_response_for_spend_logs_payload(payload))
+
+    assert stored(redact=True) == {"choices": [{"index": 0, "logprobs": None}, {"index": 1, "logprobs": harmless}]}
+    assert stored(redact=False) == response
 
 
 def test_stored_request_masks_a_token_kept_in_the_head_of_a_truncated_string(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -6776,6 +6827,28 @@ def spend_log_writer(request: pytest.FixtureRequest) -> Iterator[None]:
     forget()
 
 
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize("client_provider", [123, 1.5, True, 0, False, ["anthropic"], {"name": "anthropic"}])
+def test_get_logging_payload_attributes_a_client_provider_that_is_not_a_string_to_the_model_group(
+    client_provider: object,
+):
+    payload: Final = get_logging_payload(
+        kwargs={
+            "model": "openai-group",
+            "custom_llm_provider": client_provider,
+            "litellm_params": {
+                "metadata": {"user_api_key": "test-key", "model_group": "openai-group", "status": "failure"}
+            },
+        },
+        response_obj={},
+        start_time=_ATTRIBUTION_TIME,
+        end_time=_ATTRIBUTION_TIME,
+        llm_router=_openai_and_anthropic_router(),
+    )
+
+    assert payload["custom_llm_provider"] == "openai"
+
+
 _RERANK_CONTENT: Final = MappingProxyType(
     {"query": "private query", "documents": ["private document"], "instruction": "private instruction"}
 )
@@ -10298,7 +10371,6 @@ def _logged_field_payload(kwargs: Mapping[str, object], response_obj: object = N
     [
         ("kwargs", "agent_id", "agent_id"),
         ("metadata", "agent_id", "agent_id"),
-        ("kwargs", "custom_llm_provider", "custom_llm_provider"),
         ("litellm_params", "api_base", "api_base"),
         ("metadata", "billing_agent_id", "billing_agent_id"),
         ("metadata", "user_api_key_team_id", "team_id"),
@@ -10311,6 +10383,16 @@ def test_a_list_in_a_request_field_is_written_as_an_empty_optional_column(where:
     payload: Final = _logged_field_payload(_kwargs_carrying_field(where, field, _LIST_OF_DICTS))
 
     assert payload[column] is None
+
+
+@patch("litellm.proxy.proxy_server.master_key", None)
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize("client_provider", [123, _LIST_OF_DICTS])
+def test_a_client_provider_that_is_not_a_string_is_written_like_a_missing_one(client_provider: object) -> None:
+    sent: Final = _logged_field_payload(_kwargs_carrying_field("kwargs", "custom_llm_provider", client_provider))
+    missing: Final = _logged_field_payload(_kwargs_carrying_field("kwargs", "x", None))
+
+    assert sent["custom_llm_provider"] == missing["custom_llm_provider"] == ""
 
 
 @patch("litellm.proxy.proxy_server.master_key", None)
