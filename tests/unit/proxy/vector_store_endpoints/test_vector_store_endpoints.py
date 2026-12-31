@@ -4170,6 +4170,7 @@ async def _call_vector_store_route(
     model_list: Sequence[DeploymentTypedDict] = _QA_MODEL_LIST,
     users: Sequence["LiteLLM_UserTable"] = (),
     model_group_alias: Mapping[str, str] | None = None,
+    cached_objects: Sequence[tuple[object, object]] = (),
 ) -> tuple["httpx.Response", tuple["httpx.Request", ...]]:
     import httpx
     import respx
@@ -4200,6 +4201,8 @@ async def _call_vector_store_route(
     user_cache: Final = UserApiKeyCache()
     for user in users:
         await user_cache.async_set_cache(key=AuthObject.user(user.user_id), value=user)
+    for cache_key, cached_value in cached_objects:
+        await user_cache.async_set_cache(key=cache_key, value=cached_value)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", user_cache)
     monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_cache))
     app: Final = FastAPI()
@@ -4762,3 +4765,54 @@ async def test_an_agent_key_with_no_access_group_ceiling_follows_its_key_list(
 
     assert response.status_code == expected_status, response.text
     assert _bearer_tokens(upstream_requests) == expected_tokens
+
+
+@pytest.mark.asyncio
+async def test_an_admins_dashboard_session_limited_to_other_models_is_refused_like_chat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session: Final = UserAPIKeyAuth(
+        api_key="hashed-admin-session",
+        user_id="admin-owner",
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+        models=["claude-qa"],
+    )
+    session.bind_dashboard_session(
+        UserAPIKeyAuth(api_key="hashed-admin-ui-login", user_id="admin-owner", team_id="litellm-dashboard")
+    )
+
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch, session, "GET", "/v1/vector_stores", None
+    )
+
+    assert response.status_code == 403, response.text
+    assert upstream_requests == ()
+
+
+@pytest.mark.asyncio
+async def test_an_agent_whose_access_group_cannot_be_read_is_capped_to_nothing_like_chat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+    from litellm.types.agents import AgentResponse
+
+    monkeypatch.setattr(global_agent_registry, "agent_list", [])  # test-quality-ok: seeds the agent under test
+    global_agent_registry.register_agent(
+        AgentResponse(
+            agent_id="grouped-qa-agent",
+            agent_name="grouped-qa-agent",
+            agent_card_params={},
+            access_group_ids=["unreadable-group"],
+        )
+    )
+
+    response, upstream_requests = await _call_vector_store_route(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="hashed-grouped-agent-key", agent_id="grouped-qa-agent"),
+        "GET",
+        "/v1/vector_stores",
+        None,
+    )
+
+    assert response.status_code == 403, response.text
+    assert upstream_requests == ()
