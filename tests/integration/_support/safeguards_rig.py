@@ -538,6 +538,7 @@ def responses_backend(
     arguments: Mapping[str, JsonValue] | None = None,
     text: str | None = None,
     incomplete: bool = False,
+    argument_chunk_size: int | None = None,
 ) -> Responder:
     command: Final[Mapping[str, JsonValue]] = arguments if arguments is not None else {"command": DANGEROUS_COMMAND}
     item_id: Final = f"fc_{identity}"
@@ -587,23 +588,41 @@ def responses_backend(
                 _responses_event(4, {"type": "response.output_item.done", "output_index": 0, "item": message_item}),
             )
         added: Final = {**call_item, "arguments": "", "status": "in_progress"}
-        arguments_delta: Final = {"item_id": item_id, "output_index": 0, "delta": json.dumps(command)}
+        document: Final = json.dumps(command)
+        size: Final = argument_chunk_size or len(document)
+        pieces: Final = tuple(document[start : start + size] for start in range(0, len(document), size))
         arguments_done: Final = {"item_id": item_id, "output_index": 0, "arguments": json.dumps(command)}
         return (
             _responses_event(2, {"type": "response.output_item.added", "output_index": 0, "item": added}),
-            _responses_event(3, {"type": "response.function_call_arguments.delta", **arguments_delta}),
-            _responses_event(4, {"type": "response.function_call_arguments.done", **arguments_done}),
-            _responses_event(5, {"type": "response.output_item.done", "output_index": 0, "item": call_item}),
+            *(
+                _responses_event(
+                    3 + number,
+                    {
+                        "type": "response.function_call_arguments.delta",
+                        "item_id": item_id,
+                        "output_index": 0,
+                        "delta": piece,
+                    },
+                )
+                for number, piece in enumerate(pieces)
+            ),
+            _responses_event(3 + len(pieces), {"type": "response.function_call_arguments.done", **arguments_done}),
+            _responses_event(
+                4 + len(pieces), {"type": "response.output_item.done", "output_index": 0, "item": call_item}
+            ),
         )
 
     def respond(request: Request) -> Reply:
         if not stream:
             return Reply(body=json.dumps(response(final_status, True)).encode())
+        items: Final = item_frames()
         frames: Final = (
             _responses_event(0, {"type": "response.created", "response": response("in_progress", False)}),
             _responses_event(1, {"type": "response.in_progress", "response": response("in_progress", False)}),
-            *item_frames(),
-            _responses_event(6, {"type": f"response.{final_status}", "response": response(final_status, True)}),
+            *items,
+            _responses_event(
+                2 + len(items), {"type": f"response.{final_status}", "response": response(final_status, True)}
+            ),
         )
         return Reply(content_type="text/event-stream", chunks=frames)
 

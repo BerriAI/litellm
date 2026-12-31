@@ -3,6 +3,7 @@ import re
 import threading
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from functools import reduce
@@ -12,10 +13,15 @@ from types import MappingProxyType
 from typing import Final
 
 import pytest
+import websockets
 import yaml
 from integration._support.client import Gateway, eventually, gateway_from_environment, list_value, object_value
 from integration._support.process import owned_proxy_process
+from integration._support.responses_ws_peer import PROVIDER_MODEL, create, responses_peer, turn
+from integration._support.safeguards_rig import responses_backend
+from integration._support.tls import write_self_signed_cert
 from integration._support.wire import Reply, Request, Wire, wire_server
+from openai.types.responses import ResponseFunctionToolCall
 from pydantic import JsonValue, TypeAdapter
 
 EMAIL: Final = "jane.doe@example.com"
@@ -57,6 +63,7 @@ CUSTOM_TOOL_MODEL: Final = "token-map-custom-tool"
 LEGACY_FUNCTIONS_MODEL: Final = "token-map-legacy-functions"
 JSON_MODEL: Final = "token-map-json"
 PERMISSIVE_POLICY_MODEL: Final = "token-map-permissive-policy"
+BACKGROUND_REPLY: Final = "respond with a background run"
 SLOW_READER: Final = "reads-a-slow-stream"
 THINK_FIRST: Final = "Think first."
 CITATIONS: Final[list[JsonValue]] = ["https://crm.example"]
@@ -73,6 +80,7 @@ REWRITES_STREAMS: Final[Mapping[str, JsonValue]] = MappingProxyType({"streaming_
 RESTORES_AND_REWRITES_STREAMS: Final[Mapping[str, JsonValue]] = MappingProxyType(
     {**REWRITES_STREAMS, "supports_token_map": True}
 )
+MESSAGES_MCP: Final[list[JsonValue]] = [{"type": "url", "name": "contacts", "url": "https://contacts.example.invalid"}]
 MCP_TOOL_THE_PROXY_RUNS: Final[dict[str, JsonValue]] = {
     "type": "mcp",
     "server_label": "crm",
@@ -267,9 +275,11 @@ def _complete(identity: str, text: str, call: ToolCall | None, choices: int) -> 
 
 
 def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
+    stored: Final[dict[str, Reply]] = {}  # mutable-ok: the upstream serves a previously stored response by its id
+
     def respond(request: Request) -> Reply:
         if request.method == "GET":
-            return Reply(body=b'{"object":"list","data":[]}')
+            return stored.get(request.target.split("?")[0], Reply(body=b'{"object":"list","data":[]}'))
         body: Final = _JSON.validate_json(request.body)
         if body["model"] == DOWN_MODEL or fails_once.is_set():
             fails_once.clear()
@@ -279,6 +289,21 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
             return Reply(content_type="text/event-stream", chunks=(opening, b""), abort_after=1)
         sent: Final = json.dumps(body.get("messages") or body.get("input"), ensure_ascii=False)
         placeholders: Final = list(dict.fromkeys(_PLACEHOLDERS.findall(sent)))
+        if request.target == "/v1/responses":
+            response: Final = responses_backend(
+                next(iter(_MARKERS.findall(sent)), "unmarked"),
+                stream=body.get("stream") is True,
+                name="lookup_profile",
+                arguments={"who": placeholders},
+                argument_chunk_size=3,
+            )(request)
+            if BACKGROUND_REPLY in sent:
+                return replace(
+                    response, body=json.dumps({**_JSON.validate_json(response.body), "background": True}).encode()
+                )
+            if body.get("store") is True and not body.get("stream"):
+                stored[f"/v1/responses/{_JSON.validate_json(response.body)['id']}"] = response
+            return response
         identity: Final = "chatcmpl-" + next(iter(_MARKERS.findall(sent)), "unmarked")
         text: Final = (
             json.dumps({"recipients": placeholders})
@@ -383,6 +408,7 @@ def _moderation(name: str, api_base: str) -> dict[str, JsonValue]:
 
 @dataclass(frozen=True, slots=True)
 class Rig:
+    cert: tuple[Path, Path]
     gateway: Gateway
     provider: Wire
     provider_fails_once: threading.Event
@@ -394,6 +420,7 @@ class Rig:
 @pytest.fixture(scope="module")
 def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
     directory: Final = tmp_path_factory.mktemp("generic-guardrail-token-map")
+    cert: Final = write_self_signed_cert(directory)
     fails_once: Final = threading.Event()
     with ExitStack() as stack:
         provider: Final = stack.enter_context(wire_server(_provider(fails_once)))
@@ -471,9 +498,15 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
         )
         shared: Final = stack.enter_context(gateway_from_environment())
         owned: Final = stack.enter_context(
-            owned_proxy_process(shared, directory, {"REDACTION_PROBE_URL": logged.url}, config=path, workers=2)
+            owned_proxy_process(
+                shared,
+                directory,
+                {"REDACTION_PROBE_URL": logged.url, "SSL_CERT_FILE": str(cert[0])},
+                config=path,
+                workers=2,
+            )
         )
-        yield Rig(owned.gateway, provider, fails_once, pii, moderation, logged)
+        yield Rig(cert, owned.gateway, provider, fails_once, pii, moderation, logged)
 
 
 @dataclass(frozen=True, slots=True)
@@ -898,8 +931,16 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
             {"model": PERMISSIVE_POLICY_MODEL, "messages": [{"role": "user", "content": f"Email {EMAIL}"}]},
             TOKEN_MAP,
         ),
-        ("/v1/responses", {"input": f"Email {EMAIL}"}, TOKEN_MAP),
-        ("/v1/messages", {"messages": [{"role": "user", "content": f"Email {EMAIL}"}], "max_tokens": 64}, TOKEN_MAP),
+        ("/v1/responses", {"input": f"Email {EMAIL}", "background": True}, TOKEN_MAP),
+        (
+            "/v1/messages",
+            {
+                "messages": [{"role": "user", "content": f"Email {EMAIL}"}],
+                "max_tokens": 64,
+                "mcp_servers": MESSAGES_MCP,
+            },
+            TOKEN_MAP,
+        ),
     ],
     ids=[
         "legacy_functions",
@@ -910,8 +951,8 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
         "legacy_functions_set_on_the_model",
         "one_reply_from_each_of_two_models",
         "policy_that_lets_a_failed_guardrail_through",
-        "responses_api",
-        "messages_api",
+        "responses_background",
+        "messages_mcp",
     ],
 )
 def test_a_token_map_the_reply_cannot_use_refuses_the_request_before_the_model_is_called(
@@ -1036,6 +1077,112 @@ def test_a_guardrail_that_returned_a_token_map_can_still_block_the_reply(rig: Ri
 
     assert BLOCKED_REPLY in served.raw, served.raw
     assert EMAIL not in served.raw + _spend_rows(rig, marker)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_a_responses_tool_call_restores_arguments_only_for_the_client(rig: Rig, stream: bool) -> None:
+    marker: Final = _marker()
+    _ = rig.provider.drain()
+    _ = rig.pii.drain()
+    response: Final = rig.gateway.request(
+        "POST",
+        "/v1/responses",
+        {
+            "model": MODEL,
+            "input": f"Look up {NAME} ({marker})",
+            "guardrails": [TOKEN_MAP_NAMES],
+            "tools": [{"type": "function", "name": "lookup_profile", "parameters": {"type": "object"}}],
+            "stream": stream,
+            "store": False,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    events: Final = _payloads(response.text, stream)
+    terminal: Final = object_value(events[-1]["response"]) if stream else events[0]
+    (call,) = list_value(terminal["output"])
+    sdk_call: Final = ResponseFunctionToolCall.model_validate(call)
+    assert sdk_call.name == "lookup_profile"
+    expected: Final = {"who": [NAME]}
+    assert json.loads(sdk_call.arguments) == expected
+    if stream:
+        fragments: Final = (str(e["delta"]) for e in events if e["type"] == "response.function_call_arguments.delta")
+        assert json.loads("".join(fragments)) == expected
+        (finished,) = (e for e in events if e["type"] == "response.function_call_arguments.done")
+        assert json.loads(str(finished["arguments"])) == expected
+    (sent,) = _provider_bodies(rig)
+    assert "<NAME_1>" in sent and NAME_FRAGMENT not in sent
+    assert _guardrail_calls(rig) == ["request"]
+    _assert_the_logs_keep_the_placeholders(rig, marker, NAME_FRAGMENT)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_the_responses_output_check_receives_masked_tool_arguments(rig: Rig, stream: bool) -> None:
+    _ = rig.moderation.drain()
+    response: Final = rig.gateway.request(
+        "POST",
+        "/v1/responses",
+        {"model": MODEL, "input": f"Look up {EMAIL}", "guardrails": [TOKEN_MAP, REPLY_MODERATION], "stream": stream},
+    )
+    assert response.status_code == 200, response.text
+    assert EMAIL in response.text
+    checked: Final = tuple(request.body for request in rig.moderation.drain())
+    assert checked and any(EMAIL_PLACEHOLDER.encode() in body for body in checked)
+    assert all(EMAIL.encode() not in body for body in checked)
+
+
+def test_concurrent_responses_with_the_same_call_id_restore_each_requests_value(rig: Rig) -> None:
+    call_id: Final = str(uuid.uuid4())
+
+    def lookup(email: str) -> object:
+        response: Final = rig.gateway.request(
+            "POST",
+            "/v1/responses",
+            {"model": MODEL, "guardrails": [TOKEN_MAP], "input": f"Look up {email}"},
+            headers={"x-litellm-call-id": call_id},
+        )
+        assert response.status_code == 200, response.text
+        (call,) = list_value(_JSON.validate_json(response.content)["output"])
+        return json.loads(ResponseFunctionToolCall.model_validate(call).arguments)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results: Final = tuple(pool.map(lookup, (EMAIL, OTHER_EMAIL)))
+    assert results == ({"who": [EMAIL]}, {"who": [OTHER_EMAIL]})
+
+
+def test_responses_refuse_to_restore_a_background_run_created_by_the_provider(rig: Rig) -> None:
+    response: Final = rig.gateway.request(
+        "POST", "/v1/responses", {"model": MODEL, "input": f"{EMAIL} {BACKGROUND_REPLY}", "guardrails": [TOKEN_MAP]}
+    )
+    assert response.status_code == 400 and "returned a token_map" in response.text, response.text
+    assert EMAIL not in response.text
+
+
+def test_getting_a_stored_response_cannot_replay_the_create_requests_map(rig: Rig) -> None:
+    _ = rig.provider.drain()
+    created: Final = rig.gateway.post(
+        "/v1/responses", {"model": MODEL, "input": f"{EMAIL} {_marker()}", "guardrails": [TOKEN_MAP], "store": True}
+    )
+    assert EMAIL in str(created["output"])
+    stored: Final = rig.gateway.get(f"/v1/responses/{created['id']}")
+    assert EMAIL_PLACEHOLDER in str(stored["output"]) and EMAIL not in str(stored["output"])
+    assert EMAIL not in "".join(_provider_bodies(rig))
+
+
+@pytest.mark.asyncio
+async def test_responses_websocket_turns_refuse_a_map_before_an_upstream_turn(rig: Rig) -> None:
+    with responses_peer(rig.cert) as peer, rig.gateway.scenario() as scenario:
+        model: Final = scenario.model(model=f"openai/{PROVIDER_MODEL}", api_base=peer.url)
+        frame: Final = json.dumps({**_JSON.validate_json(create(model, EMAIL)), "guardrails": [TOKEN_MAP]})
+        _ = rig.pii.drain()
+        url: Final = str(rig.gateway.client.base_url).rstrip("/").replace("http://", "ws://")
+        async with websockets.connect(
+            f"{url}/v1/responses?model={model}", additional_headers={"Authorization": f"Bearer {rig.gateway.key}"}
+        ) as connection:
+            events: Final = await turn(connection, frame)
+        assert events[-1]["type"] == "error" and "returned a token_map" in str(events[-1]), events
+        assert _guardrail_calls(rig) == ["request"]
+        assert peer.frames.empty()
 
 
 def test_a_token_map_nobody_turned_on_refuses_no_request(rig: Rig) -> None:

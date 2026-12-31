@@ -26,7 +26,7 @@ CONFLICTING_TOKEN_MAP: Final = (
     "that overlaps a placeholder of another guardrail, so the request was refused"
 )
 UNRESTORABLE_TOKEN_MAP: Final = (
-    "the guardrail returned a token_map, which is only restored on proxy /chat/completions requests that run the "
+    "the guardrail returned a token_map, which requires proxy requests that support token restoration, run the "
     "guardrail in pre_call mode (not in a pre_call policy pipeline, with run_in_parallel, with scan_raw_request or "
     "on a fallback model alone) and use no legacy functions, custom tools, comma-separated models or MCP tools with "
     "require_approval: never, so the request was refused"
@@ -64,6 +64,26 @@ class TokenMap:
 
 
 _NOTHING_TO_RESTORE: Final = TokenMap(values=MappingProxyType({}), in_text=(), in_json=())
+
+
+_JSON_REPLY_FORMATS: Final = ("json_object", "json_schema")
+
+
+def asks_for_a_json_reply(
+    request_data: Mapping[str, object], logging_obj: object, *, request_text: object = None
+) -> bool:
+    """The model that answered can set the format itself, as ``text`` when it is called through the Responses API."""
+    model_params: Final = as_str_mapping(attribute_or_none(logging_obj, "optional_params")) or {}
+    text: Final = as_str_mapping(model_params.get("text")) or {}
+    text_format: Final = as_str_mapping(request_text) or {}
+    asked: Final = (
+        request_data.get("response_format"),
+        model_params.get("response_format"),
+        text.get("format"),
+        text_format.get("format"),
+    )
+    formats: Final = (as_str_mapping(each) or {} for each in asked)
+    return any(each.get("type") in _JSON_REPLY_FORMATS for each in formats)
 
 
 def _lookup_of(values: Mapping[str, str]) -> _Lookup:
@@ -127,22 +147,55 @@ def _could_grow_into_a_placeholder(ending: str, ordered: tuple[str, ...]) -> boo
     return following < len(ordered) and ordered[following].startswith(ending)
 
 
-def _with_one_answer_undone(so_far: RestoredText, lookup: _Lookup) -> RestoredText:
-    text: Final = so_far.text
-    settled: Final = len(text) - so_far.unsettled
-
-    def value(match: re.Match[str]) -> str:
-        return lookup.values[match.group()]
-
+def _unsettled_start(text: str, settled: int, lookup: _Lookup) -> int:
     window: Final = range(max(0, settled - lookup.longest + 1), settled)
     starts: Final = (at for at in window if _could_grow_into_a_placeholder(text[at:settled], lookup.ordered))
     growing: Final = next(starts, settled)
     if growing == len(text):
-        return RestoredText(lookup.pattern.sub(value, text), 0)
-    matches: Final = lookup.pattern.finditer(text)
-    cut: Final = next((match.start() for match in matches if match.start() < growing < match.end()), growing)
-    ending: Final = lookup.pattern.sub(value, text[cut:])
-    return RestoredText(lookup.pattern.sub(value, text[:cut]) + ending, len(ending))
+        return growing
+    return next((m.start() for m in lookup.pattern.finditer(text) if m.start() < growing < m.end()), growing)
+
+
+def _substitute(text: str, lookup: _Lookup) -> str:
+    return lookup.pattern.sub(lambda match: lookup.values[match.group()], text)
+
+
+def _with_one_answer_undone(so_far: RestoredText, lookup: _Lookup) -> RestoredText:
+    text: Final = so_far.text
+    cut: Final = _unsettled_start(text, len(text) - so_far.unsettled, lookup)
+    if cut == len(text):
+        return RestoredText(_substitute(text, lookup), 0)
+    ending: Final = _substitute(text[cut:], lookup)
+    return RestoredText(_substitute(text[:cut], lookup) + ending, len(ending))
+
+
+class _StreamingLookup:
+    def __init__(self, lookup: _Lookup) -> None:
+        self.lookup: Final = lookup
+        self.pending: str = ""
+
+    def take(self, fragment: str, *, final: bool) -> str:
+        raw: Final = self.pending + fragment
+        cut: Final = len(raw) if final else _unsettled_start(raw, len(raw), self.lookup)
+        self.pending = raw[cut:]
+        return _substitute(raw[:cut], self.lookup)
+
+
+class StreamingTokenText:
+    """A stream field keeps each guardrail's original ambiguous suffix until the next fragment settles it."""
+
+    def __init__(self, token_map: TokenMap, *, as_json: bool = False) -> None:
+        self._lookups: Final = tuple(map(_StreamingLookup, token_map.in_json if as_json else token_map.in_text))
+
+    @property
+    def has_pending(self) -> bool:
+        return any(lookup.pending for lookup in self._lookups)
+
+    def append(self, text: str) -> str:
+        return reduce(lambda piece, lookup: lookup.take(piece, final=False), self._lookups, text)
+
+    def finish(self) -> str:
+        return reduce(lambda piece, lookup: lookup.take(piece, final=True), self._lookups, "")
 
 
 def restored_text(text: str, token_map: TokenMap, *, as_json: bool = False) -> RestoredText:
@@ -211,15 +264,23 @@ def restored_json_reply(text: str, token_map: TokenMap) -> str:
     return restored_json(text, token_map)
 
 
+@dataclass(frozen=True, slots=True)
+class NativeTokenMapRoute:
+    call_type: str
+    restore_reply: Callable[[object, TokenMap, Mapping[str, object], object], object]
+    rejects_tools: Callable[[Mapping[str, object]], bool] | None = None
+
+
 class GuardrailTokenMaps:
     """One request's token maps by the name of the guardrail that may return them."""
 
-    __slots__ = ("_returned", "restoring", "serves_a_stream")
+    __slots__ = ("_returned", "native_route", "restoring", "serves_a_stream")
 
     def __init__(self) -> None:
         self._returned: Mapping[str | None, Mapping[str, str]] = MappingProxyType({})
         self.restoring: TokenMap = _NOTHING_TO_RESTORE
         self.serves_a_stream: bool = False
+        self.native_route: NativeTokenMapRoute | None = None
 
     def __deepcopy__(self, memo: object) -> GuardrailTokenMaps:
         return self
@@ -272,6 +333,9 @@ class GuardrailTokenMaps:
     def restores_reply(self) -> bool:
         return bool(self.restoring.values)
 
+    def restores_native_reply(self, call_type: str) -> bool:
+        return self.restores_reply() and self.native_route is not None and self.native_route.call_type == call_type
+
 
 def token_maps_of(carrier: object) -> GuardrailTokenMaps:
     held: Final = attribute_or_none(carrier, "guardrail_token_maps")
@@ -282,6 +346,15 @@ def hides_tool_calls(*, tools: object, functions: object, function_call: object)
     """Custom and legacy tool calls are never rewritten, so their placeholders would reach the client."""
     offered: Final = (as_str_mapping(tool) or {} for tool in as_object_list(tools) or ())
     return bool(functions or function_call) or any(tool.get("type") == "custom" for tool in offered)
+
+
+def executes_or_hides_tool_calls(data: Mapping[str, object]) -> bool:
+    offered: Final = data.get("tools")
+    tools: Final = (as_str_mapping(tool) or {} for tool in as_object_list(offered) or ())
+    runs: Final = any(tool.get("type") == "mcp" and tool.get("require_approval") == "never" for tool in tools)
+    return runs or hides_tool_calls(
+        tools=offered, functions=data.get("functions"), function_call=data.get("function_call")
+    )
 
 
 def refuse_hidden_tool_calls(carrier: object, *, tools: object, functions: object, function_call: object) -> None:

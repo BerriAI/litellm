@@ -13,6 +13,7 @@ from litellm.litellm_core_utils.guardrail_token_map import (
     UNRESTORABLE_TOKEN_MAP,
     GuardrailTokenMaps,
     RefusedTokenMap,
+    StreamingTokenText,
     TokenMap,
     refuse_hidden_tool_calls,
     restored_json,
@@ -48,6 +49,19 @@ def _park(token_maps: GuardrailTokenMaps, guardrail_name: str, returned: object)
 
 def _values(token_maps: GuardrailTokenMaps) -> dict[str, str]:
     return dict(token_maps.restoring.values)
+
+
+def test_stream_restores_the_longest_alias_and_composes_answers_without_delaying_ordinary_text() -> None:
+    earlier: Final = token_map_of({"<A>": "short", "<A>B": "long"})
+    cursor: Final = StreamingTokenText(token_map_of({"!": "<A>"}, earlier))
+
+    assert cursor.append("ordinary text! ") == "ordinary textshort "
+    assert cursor.append("then !") == "then "
+    assert cursor.has_pending
+    assert cursor.append("B and &lt;A&gt;") == "long and "
+    assert cursor.append("! unfinished <") == "shortshort unfinished "
+    assert cursor.finish() == "<"
+    assert not cursor.has_pending
 
 
 def test_every_placeholder_is_replaced_by_its_value() -> None:

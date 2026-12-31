@@ -64,6 +64,13 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     declared_authenticating_provider,
     get_provider_affinity_header,
 )
+from litellm.litellm_core_utils.guardrail_token_map import (
+    UNRESTORABLE_TOKEN_MAP,
+    RefusedTokenMap,
+    executes_or_hides_tool_calls,
+    token_maps_of,
+)
+from litellm.litellm_core_utils.internal_call_metadata import is_background_response
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.per_call_pricing import per_call_model_info, request_set_prices
@@ -1596,6 +1603,21 @@ def _resolve_prompt_swapped_provider(
     )
 
 
+def _check_token_map_delivery(
+    logging_obj: object,
+    request_kwargs: Mapping[str, object],
+    *,
+    tools: object,
+    extra_body: Mapping[str, object] | None,
+    background: bool | None,
+) -> None:
+    if not token_maps_of(logging_obj).restores_native_reply(CallTypes.aresponses.value):
+        return
+    effective: Final = {**request_kwargs, "tools": tools, **(extra_body or {})}
+    if background or is_background_response(effective) or executes_or_hides_tool_calls(effective):
+        raise RefusedTokenMap(message=UNRESTORABLE_TOKEN_MAP, should_wrap_with_default_message=False)
+
+
 def _record_model_for_the_responses_agentic_loop(
     logging_obj: LiteLLMLoggingObj, model: str, request_kwargs: Mapping[str, object]
 ) -> None:
@@ -2080,6 +2102,9 @@ def responses(
                 local_vars=local_vars,
                 use_chat_completions_api=use_chat_completions_api,
             )
+        )
+        _check_token_map_delivery(
+            litellm_logging_obj, request_kwargs, tools=tools, extra_body=extra_body, background=background
         )
         _record_model_for_the_responses_agentic_loop(litellm_logging_obj, model, request_kwargs)
 
