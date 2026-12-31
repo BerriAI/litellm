@@ -9848,9 +9848,7 @@ def validate_environment(
             if not any(os.environ.get(name) for name in _provider_api_key_env_vars(custom_llm_provider)):
                 missing_keys.append("FORGE_API_KEY")
         elif custom_llm_provider == "kling":
-            if os.environ.get("KLING_AI_API_KEY"):
-                keys_in_environment = True
-            else:
+            if not os.environ.get("KLING_AI_API_KEY"):
                 missing_keys.append("KLING_AI_API_KEY")
         elif custom_llm_provider == "wandb":
             if "WANDB_API_KEY" in os.environ:
@@ -13015,9 +13013,11 @@ class ProviderConfigManager:
     ) -> BaseVideoConfig | None:
         if not isinstance(provider, LlmProviders):
             custom_video_config: Final = ProviderConfigManager.get_custom_provider_video_config(provider)
-            if custom_video_config is not None or provider not in LlmProvidersSet:
-                return custom_video_config
-            return ProviderConfigManager.get_provider_video_config(model=model, provider=LlmProviders(provider))
+            return (
+                custom_video_config
+                if custom_video_config is not None or provider not in LlmProvidersSet
+                else ProviderConfigManager.get_provider_video_config(model=model, provider=LlmProviders(provider))
+            )
         if LlmProviders.OPENAI == provider:
             from litellm.llms.openai.videos.transformation import OpenAIVideoConfig
 

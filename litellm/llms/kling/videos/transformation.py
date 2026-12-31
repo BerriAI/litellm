@@ -91,6 +91,12 @@ def _seconds(model: str, value: object) -> int:
     return int(text)
 
 
+def _dimensions(ratio: str, short: int) -> str:
+    width, height = map(int, ratio.split(":"))
+    scale: Final = short / (2 * min(width, height))
+    return f"{2 * round(width * scale)}x{2 * round(height * scale)}"
+
+
 def _size(model: str, size: object) -> tuple[str | None, str | None]:
     if size is None:
         return None, None
@@ -99,9 +105,7 @@ def _size(model: str, size: object) -> tuple[str | None, str | None]:
         return value, None
     for resolution, short in (("480p", 480), ("1080p", 1080)):
         for ratio in _RATIOS - {"adaptive"}:
-            width, height = map(int, ratio.split(":"))
-            scale: Final = short / (2 * min(width, height))
-            if value == f"{2 * round(width * scale)}x{2 * round(height * scale)}":
+            if value == _dimensions(ratio, short):
                 return resolution, ratio
     raise _invalid(model, "Kling size must use a supported aspect ratio at 480p or 1080p.")
 
@@ -179,7 +183,7 @@ def _task(response: httpx.Response, *, create: bool = False) -> _Task:
             if created.status not in _STATUS:
                 raise ValueError("Unknown Kling create status.")
             return created
-        task_id: Final = response.request.url.params.get("task_ids")
+        task_id: Final = response.request.url.params["task_ids"]
         tasks: Final = _TASKS.validate_python(reply.data)
     except ValidationError as exc:
         if create:
