@@ -1,66 +1,58 @@
+from types import ModuleType
 from typing import Final
 
 import pytest
-from packaging.requirements import Requirement
 
 from litellm._version import UNKNOWN
-from litellm.rust_bridge.runtime_release import (
-    NoRuntime,
-    OtherRelease,
-    SameRelease,
-    UnknownSdkRelease,
-    Verdict,
-    judge,
-    refusal,
-)
+from litellm.rust_bridge.runtime_release import checked_runtime
 
 SDK: Final = "1.115.1"
 
 
-@pytest.mark.parametrize(
-    ("sdk", "runtime", "verdict"),
-    [
-        pytest.param(SDK, SDK, SameRelease(), id="same release"),
-        pytest.param(SDK, "1.115.0", OtherRelease("1.115.0"), id="older runtime"),
-        pytest.param(SDK, "1.116.0", OtherRelease("1.116.0"), id="newer runtime"),
-        pytest.param(SDK, f"{SDK}+local.1", OtherRelease(f"{SDK}+local.1"), id="local build of the same version"),
-        pytest.param(SDK, f"{SDK}rc1", OtherRelease(f"{SDK}rc1"), id="prerelease of the same version"),
-        pytest.param(SDK, None, NoRuntime(), id="no runtime"),
-        pytest.param(UNKNOWN, None, NoRuntime(), id="no runtime and an unknown SDK version"),
-        pytest.param(UNKNOWN, "1.115.0", UnknownSdkRelease(), id="unknown SDK version"),
-    ],
-)
-def test_the_sdk_accepts_only_the_runtime_released_at_its_own_version(
-    sdk: str, runtime: str | None, verdict: Verdict
-) -> None:
-    assert judge(sdk, runtime) == verdict
+class Runtime(ModuleType):
+    __version__: str
+
+    def __init__(self, version: str) -> None:
+        super().__init__("_rust")
+        self.__version__ = version
 
 
-@pytest.mark.parametrize("verdict", [SameRelease(), UnknownSdkRelease()])
-def test_an_accepted_runtime_loads_without_an_error(verdict: Verdict) -> None:
-    assert refusal(SDK, verdict) is None
+@pytest.mark.parametrize("sdk", [SDK, UNKNOWN])
+def test_the_bridge_exposes_the_checked_module_itself(sdk: str) -> None:
+    runtime: Final = Runtime(SDK)
+    assert checked_runtime(sdk, runtime) is runtime
 
 
 @pytest.mark.parametrize(
-    ("verdict", "problem"),
+    "version",
     [
-        pytest.param(NoRuntime(), "Missing LiteLLM runtime", id="no runtime"),
-        pytest.param(OtherRelease("1.115.0"), "Incompatible litellm-runtime 1.115.0", id="other release"),
+        pytest.param("1.115.0", id="older runtime"),
+        pytest.param("1.116.0", id="newer runtime"),
+        pytest.param(f"{SDK}+local.1", id="local build"),
+        pytest.param(f"{SDK}rc1", id="prerelease"),
     ],
 )
-def test_a_refused_runtime_is_an_import_error_with_the_command_that_installs_the_sdk_release(
-    verdict: Verdict, problem: str
-) -> None:
-    error: Final = refusal(SDK, verdict)
+def test_a_mismatch_names_the_loaded_version_and_reinstalls_the_required_release(version: str) -> None:
+    error: Final = checked_runtime(SDK, Runtime(version))
+
+    assert isinstance(error, ImportError)
+    assert f"Incompatible litellm-runtime {version}." in str(error)
+    assert f"python -m pip install --force-reinstall litellm-runtime==={SDK}" in str(error)
+
+
+@pytest.mark.parametrize("sdk", [SDK, UNKNOWN])
+@pytest.mark.parametrize(
+    ("runtime", "problem"),
+    [
+        (None, "Missing LiteLLM runtime"),
+        (ModuleType("_rust"), "no embedded version"),
+        (Runtime(""), "no embedded version"),
+    ],
+)
+def test_missing_and_unversioned_runtimes_require_repair(sdk: str, runtime: ModuleType | None, problem: str) -> None:
+    error: Final = checked_runtime(sdk, runtime)
 
     assert isinstance(error, ImportError)
     assert problem in str(error)
-    command: Final = str(error).split("'")[1]
-    assert Requirement(command.removeprefix("python -m pip install ")) == Requirement(f"litellm-runtime==={SDK}")
-
-
-def test_a_missing_runtime_under_an_unknown_sdk_version_points_at_the_locked_sync() -> None:
-    error: Final = refusal(UNKNOWN, NoRuntime())
-
-    assert isinstance(error, ImportError)
-    assert "uv sync --frozen" in str(error)
+    command: Final = "uv sync --frozen" if sdk == UNKNOWN else f"pip install --force-reinstall litellm-runtime==={sdk}"
+    assert command in str(error)
