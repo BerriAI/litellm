@@ -322,7 +322,7 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
     return typeof text === "string" ? estimateTokens(text) : estimateMessageTokens(text);
   }
 
-  private async sessionModels(token: vscode.CancellationToken): Promise<LiteLLMModel[]> {
+  private async sessionModels(token: vscode.CancellationToken, retryWithNewerSignIn = true): Promise<LiteLLMModel[]> {
     const root = this.deps.connection().gatewayRoot;
     if (root === undefined) {
       return [];
@@ -347,11 +347,11 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
       return [];
     }
     const rejection = sessionRejection(called.value);
-    if (rejection !== undefined) {
-      await this.rejectSession(root, { apiKey: called.apiKey, mode: called.mode }, rejection.reason);
-      return [];
+    if (rejection === undefined) {
+      return modelsFrom(called.value, { kind: "session", gatewayRoot: root });
     }
-    return modelsFrom(called.value, { kind: "session", gatewayRoot: root });
+    const notice = await this.rejectSession(root, { apiKey: called.apiKey, mode: called.mode }, rejection.reason);
+    return notice === undefined && retryWithNewerSignIn ? this.sessionModels(token, false) : [];
   }
 
   private openWith(config: GatewayConfig, body: ChatCompletionCreateParamsStreaming, signal: AbortSignal): Promise<GatewayOpening> {
@@ -499,7 +499,7 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
       return this.surface(model, failure);
     }
     if (failure.cause !== "auth_error") {
-      return new Error((await this.rejectSession(route.gatewayRoot, credential, failure.reason)).message);
+      return this.rejectedError(route.gatewayRoot, credential, failure.reason, error);
     }
     const probe = await this.probeCredential(route.gatewayRoot, credential.apiKey);
     switch (probe.kind) {
@@ -508,8 +508,13 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
       case "unreachable":
         return this.surface(model, { kind: "unreachable", reason: "the credential check could not reach the gateway" });
       case "rejected":
-        return new Error((await this.rejectSession(route.gatewayRoot, credential, probe.reason ?? failure.reason)).message);
+        return this.rejectedError(route.gatewayRoot, credential, probe.reason ?? failure.reason, error);
     }
+  }
+
+  private async rejectedError(root: string, credential: UsedCredential, reason: string | undefined, error: unknown): Promise<unknown> {
+    const notice = await this.rejectSession(root, credential, reason);
+    return notice === undefined ? error : new Error(notice.message);
   }
 
   private async probeCredential(root: string, apiKey: string): Promise<CredentialProbe> {
@@ -521,9 +526,9 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
     return rejection === undefined ? { kind: "accepted" } : { kind: "rejected", reason: rejection.reason };
   }
 
-  private async rejectSession(root: string, credential: UsedCredential, reason: string | undefined): Promise<FailureNotice> {
-    await this.deps.sessions.endSession(root, credential.apiKey);
-    return this.noticeOnce(root, credential.apiKey, signedOutNotice(credential.mode, reason));
+  private async rejectSession(root: string, credential: UsedCredential, reason: string | undefined): Promise<FailureNotice | undefined> {
+    const end = await this.deps.sessions.endSession(root, credential.apiKey);
+    return end === "newer_kept" ? undefined : this.noticeOnce(root, credential.apiKey, signedOutNotice(credential.mode, reason));
   }
 
   private noticeOnce(root: string, apiKey: string | undefined, notice: FailureNotice): FailureNotice {

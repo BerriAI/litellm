@@ -316,6 +316,34 @@ describe("two VS Code windows renewing one SSO session", () => {
     expect(gateway.revoked).toEqual(["refresh-1", "refresh-2"]);
   });
 
+  it("sends nothing with the old token when another window signed out while this window's renewal failed", async () => {
+    const secrets = await sharedStore();
+    const gateway = scriptedGateway();
+    const clock = { now: NOW };
+    const renewing = windowOver(secrets, gateway.tokens, clock);
+    const other = windowOver(secrets, gateway.tokens, clock);
+    const pending = renewing.manager.credential(ROOT);
+    await settle();
+    await other.manager.signOut(ROOT);
+    gateway.answer(0, { kind: "failed", reason: "the token endpoint answered 503" });
+    expect(await pending).toEqual({ kind: "signed_out" });
+  });
+
+  it("stays signed out and revokes the renewed tokens when the gateway rejected the sign-in during the refresh", async () => {
+    const secrets = await sharedStore();
+    const gateway = scriptedGateway();
+    const clock = { now: NOW };
+    const renewing = windowOver(secrets, gateway.tokens, clock);
+    const pending = renewing.manager.credential(ROOT);
+    await settle();
+    expect(await renewing.manager.endSession(ROOT, expiringSoon.accessToken)).toBe("ended");
+    gateway.answer(0, renewedAs("access-2", "refresh-2"));
+    expect(await pending).toEqual({ kind: "signed_out" });
+    expect(await renewing.manager.credential(ROOT)).toEqual({ kind: "signed_out" });
+    expect(gateway.revoked).toEqual(["refresh-2"]);
+    expect(renewing.changes).toEqual(["session_ended"]);
+  });
+
   it("keeps a new sign-in another window made during the refresh and drops the renewed tokens without revoking them", async () => {
     const secrets = await sharedStore();
     const gateway = scriptedGateway();
@@ -578,11 +606,11 @@ describe("SessionManager.endSession", () => {
     const { manager, secrets, changes } = harness(async (session) => rotated(session));
     await manager.save(ROOT, { kind: "key", apiKey: "sk-revoked" });
     const before = changes.count;
-    await manager.endSession(ROOT, "sk-revoked");
-    expect(secrets.values.has(sessionKey(ROOT))).toBe(false);
+    expect(await manager.endSession(ROOT, "sk-revoked")).toBe("ended");
+    expect(await manager.credential(ROOT)).toEqual({ kind: "signed_out" });
     expect(changes.count).toBe(before + 1);
     await manager.save(ROOT, ssoSession({ accessToken: "access-deleted-user" }));
-    await manager.endSession(ROOT, "access-deleted-user");
+    expect(await manager.endSession(ROOT, "access-deleted-user")).toBe("ended");
     expect(await manager.credential(ROOT)).toEqual({ kind: "signed_out" });
   });
 
@@ -590,7 +618,7 @@ describe("SessionManager.endSession", () => {
     const { manager, changes } = harness(async (session) => rotated(session));
     await manager.save(ROOT, ssoSession({ accessToken: "access-new" }));
     const before = changes.count;
-    await manager.endSession(ROOT, "access-old");
+    expect(await manager.endSession(ROOT, "access-old")).toBe("newer_kept");
     expect(await manager.credential(ROOT)).toEqual({ kind: "ok", apiKey: "access-new", mode: "sso" });
     expect(changes.count).toBe(before);
   });
@@ -617,7 +645,7 @@ describe("callWithSession", () => {
         renewals.push(rejected);
         return renewed === undefined ? { kind: "signed_out" } : { kind: "ok", apiKey: renewed, mode };
       },
-      endSession: async () => undefined,
+      endSession: async () => "ended",
     };
   };
 

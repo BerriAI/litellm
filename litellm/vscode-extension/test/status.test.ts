@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { ContextKeys } from "../src/ids";
 import { budgetDetails } from "../src/account";
 import { effectiveSettings } from "../src/policy";
-import type { CredentialLookup, StoredSession } from "../src/session";
+import type { CredentialLookup, SessionEnd, StoredSession } from "../src/session";
 import { StatusController, type StatusSessions } from "../src/status";
 import { createdStatusBarItems, executedCommands, type MockStatusBarItem } from "./vscode-mock";
 
@@ -27,8 +27,9 @@ class SwitchableSessions implements StatusSessions {
     return { kind: "signed_out" };
   }
 
-  async endSession(): Promise<void> {
+  async endSession(): Promise<SessionEnd> {
     this.current = undefined;
+    return "ended";
   }
 
   async noCopilotSeat(): Promise<boolean> {

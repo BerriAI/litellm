@@ -30,8 +30,10 @@ export type CredentialLookup =
 export interface SessionAccess {
   credential(root: string): Promise<CredentialLookup>;
   renewAfterRejection(root: string, rejectedApiKey: string): Promise<CredentialLookup>;
-  endSession(root: string, rejectedApiKey: string): Promise<void>;
+  endSession(root: string, rejectedApiKey: string): Promise<SessionEnd>;
 }
+
+export type SessionEnd = "ended" | "newer_kept";
 
 export type SessionChange = "signed_in" | "signed_out" | "session_ended" | "renewed_late";
 
@@ -148,7 +150,7 @@ export class SessionManager implements SessionAccess {
       return usable(session);
     }
     const renewal = await this.renewOnce(root);
-    return renewal.kind === "failed" && session.expiresAt > this.deps.now() ? usable(session) : lookupAfter(renewal);
+    return renewal.kind === "failed" && session.expiresAt > this.deps.now() ? this.storedLookup(root) : lookupAfter(renewal);
   }
 
   async renewAfterRejection(root: string, rejectedApiKey: string): Promise<CredentialLookup> {
@@ -163,15 +165,18 @@ export class SessionManager implements SessionAccess {
     return session.accessToken === rejectedApiKey ? lookupAfter(await this.renewOnce(root)) : usable(session);
   }
 
-  async endSession(root: string, rejectedApiKey: string): Promise<void> {
+  async endSession(root: string, rejectedApiKey: string): Promise<SessionEnd> {
     const session = await this.session(root);
-    const current = session === undefined ? undefined : usable(session);
-    if (current?.kind !== "ok" || current.apiKey !== rejectedApiKey) {
-      return;
+    if (session === undefined) {
+      return "ended";
     }
-    await this.deps.secrets.delete(sessionKey(root));
+    if (usableKey(session) !== rejectedApiKey) {
+      return "newer_kept";
+    }
+    await this.deps.secrets.store(sessionKey(root), SIGNED_OUT_MARKER);
     this.deps.log.warn(`The gateway at ${root} rejected your LiteLLM sign-in, so it was cleared. Sign in again`);
     this.deps.onDidChange("session_ended");
+    return "ended";
   }
 
   async save(root: string, session: StoredSession): Promise<void> {
@@ -225,6 +230,11 @@ export class SessionManager implements SessionAccess {
 
   private lookupFor(session: StoredSession): CredentialLookup {
     return this.refusalFor(session) ?? usable(session);
+  }
+
+  private async storedLookup(root: string): Promise<CredentialLookup> {
+    const current = await this.session(root);
+    return current === undefined ? SIGNED_OUT : this.lookupFor(current);
   }
 
   private async storedState(root: string): Promise<StoredState> {

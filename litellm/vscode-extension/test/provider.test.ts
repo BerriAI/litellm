@@ -19,7 +19,7 @@ import {
   type RequestSummary,
 } from "../src/provider";
 import { effectiveSettings, loadPolicy, parsePowerShellPolicy, signInModeRefusal } from "../src/policy";
-import { SessionManager, type CredentialLookup, type SecretStore, type SessionAccess, type StoredSession } from "../src/session";
+import { SessionManager, type CredentialLookup, type SecretStore, type SessionAccess, type SessionEnd, type StoredSession } from "../src/session";
 import type { SettledRefresh } from "../src/sso";
 import { StatusController } from "../src/status";
 import { CancellationTokenSource, LanguageModelTextPart, LanguageModelToolCallPart } from "./vscode-mock";
@@ -133,9 +133,13 @@ class FakeSessions implements SessionAccess {
     return this.token === undefined ? { kind: "signed_out" } : { kind: "ok", apiKey: this.token, mode: "sso" };
   }
 
-  async endSession(_root: string, rejected: string): Promise<void> {
+  async endSession(_root: string, rejected: string): Promise<SessionEnd> {
     this.ended.push(rejected);
-    this.token = this.token === rejected ? undefined : this.token;
+    if (this.token !== undefined && this.token !== rejected) {
+      return "newer_kept";
+    }
+    this.token = undefined;
+    return "ended";
   }
 }
 
@@ -891,6 +895,41 @@ describe("a session the gateway no longer accepts", () => {
     await expect(collect(provider).run).rejects.toThrow(/Key is blocked/);
     expect(sessions.ended).toEqual([]);
     expect(errors).toEqual([]);
+  });
+
+  it("lists the newer sign-in's models without a sign-out notice when the gateway rejected the token it replaced", async () => {
+    const sessions = new FakeSessions("access-old");
+    const client: FakeGateway = {
+      ...fakeGateway(),
+      async listModelGroups(config) {
+        if (config.apiKey !== "access-old") {
+          return modelGroups;
+        }
+        sessions.rotate("access-new");
+        return BLOCKED_LISTING;
+      },
+    };
+    const { provider, errors } = harness({ gateway: client, sessions });
+    expect((await provider.provideLanguageModelChatInformation(prepare(undefined), token())).map((listed) => listed.id)).toEqual(["gpt-5.6"]);
+    expect(sessions.ended).toEqual(["access-old"]);
+    expect(errors).toEqual([]);
+  });
+
+  it("hands the gateway's error to VS Code's retry without a sign-out notice when a newer sign-in replaced the rejected token", async () => {
+    const sessions = new FakeSessions("access-old");
+    const base = fakeGateway(BLOCKED_LISTING, (config) => {
+      if (config.apiKey !== "access-old") {
+        return emptyStream();
+      }
+      sessions.rotate("access-new");
+      return gatewayError(401, "auth_error", "Authentication Error, Key is blocked.");
+    });
+    const { provider, errors } = harness({ gateway: base, sessions });
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(/Key is blocked/);
+    expect(sessions.ended).toEqual(["access-old"]);
+    expect(errors).toEqual([]);
+    await collect(provider, model({ route: sessionRoute })).run;
+    expect(base.streamRequests.map((request) => request.config.apiKey)).toEqual(["access-old", "access-new"]);
   });
 
   it("clears the session and lists nothing when model listing is rejected, instead of leaving an error behind", async () => {

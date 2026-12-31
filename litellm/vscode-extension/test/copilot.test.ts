@@ -242,7 +242,7 @@ const json = (status: number, body: unknown): Response => new Response(JSON.stri
 const signedIn = (token: string, renewed?: string): SessionAccess => ({
   credential: async (): Promise<CredentialLookup> => ({ kind: "ok", apiKey: token, mode: "sso" }),
   renewAfterRejection: async (): Promise<CredentialLookup> => (renewed === undefined ? { kind: "signed_out" } : { kind: "ok", apiKey: renewed, mode: "sso" }),
-  endSession: async () => undefined,
+  endSession: async () => "ended",
 });
 
 describe("createCopilotApi", () => {

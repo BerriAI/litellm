@@ -175,7 +175,7 @@ describe("status bar text and tooltip", () => {
 const fixedSession = (token: string): SessionAccess => ({
   credential: async (): Promise<CredentialLookup> => ({ kind: "ok", apiKey: token, mode: "sso" }),
   renewAfterRejection: async (): Promise<CredentialLookup> => ({ kind: "signed_out" }),
-  endSession: async () => undefined,
+  endSession: async () => "ended",
 });
 
 describe("fetchAccount", () => {
