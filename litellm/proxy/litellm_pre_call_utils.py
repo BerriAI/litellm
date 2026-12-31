@@ -1091,6 +1091,21 @@ def untrusted_root_fields_stripped_for(user_api_key_dict: UserAPIKeyAuth) -> fro
     )
 
 
+def client_timeout_markers(request_data: Mapping[str, object]) -> Mapping[str, bool]:
+    from litellm.router_rust.invoke.shaping import is_requested_stream_ttft_timeout
+
+    sets_timeout: Final = any(
+        request_data.get(field) is not None for field in ("timeout", "request_timeout", "stream_timeout")
+    )
+    sets_stream_ttft_timeout: Final = is_requested_stream_ttft_timeout(request_data.get("stream_ttft_timeout"))
+    return MappingProxyType(
+        {
+            **({"client_side_timeout": True} if sets_timeout else {}),
+            **({"client_side_stream_ttft_timeout": True} if sets_stream_ttft_timeout else {}),
+        }
+    )
+
+
 def client_pricing_fields_stripped_for(user_api_key_dict: UserAPIKeyAuth) -> frozenset[str]:
     return (
         frozenset()
@@ -2955,18 +2970,11 @@ class LiteLLMProxyRequestSetup:
         # so this marker (never trusted verbatim from the client; stripped above) must cover
         # every source router_rust.surface.health.RustHealthCallbacks.blocked_failure_exempt needs to
         # distinguish from a real deployment health signal.
-        if (
-            header_timeout is not None
-            or header_stream_timeout is not None
-            or request_data.get("timeout") is not None
-            or request_data.get("request_timeout") is not None
-            or request_data.get("stream_timeout") is not None
-        ):
+        body_markers: Final = client_timeout_markers(request_data)
+        if header_timeout is not None or header_stream_timeout is not None or "client_side_timeout" in body_markers:
             data["client_side_timeout"] = True
         # This marker records that the caller chose the value. Cooldown exemption also requires the router's TTFT expiry.
-        from litellm.router_rust.invoke.shaping import is_requested_stream_ttft_timeout
-
-        if is_requested_stream_ttft_timeout(request_data.get("stream_ttft_timeout")):
+        if "client_side_stream_ttft_timeout" in body_markers:
             data["client_side_stream_ttft_timeout"] = True
 
         num_retries: Final = LiteLLMProxyRequestSetup._get_num_retries_from_request(headers)

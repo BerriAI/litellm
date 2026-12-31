@@ -1444,6 +1444,35 @@ async def test_rows_never_hand_the_router_a_field_a_direct_call_takes_only_from_
     assert set(claimed).isdisjoint(call.kwargs)
 
 
+@pytest.mark.parametrize(
+    ("timeout_field", "value", "marker"),
+    [
+        ("timeout", 0.5, "client_side_timeout"),
+        ("request_timeout", 0.5, "client_side_timeout"),
+        ("stream_timeout", 0.5, "client_side_timeout"),
+        ("stream_ttft_timeout", 0.5, "client_side_stream_ttft_timeout"),
+    ],
+)
+async def test_a_rows_own_timeout_is_marked_as_the_callers_choice_like_a_direct_call(
+    timeout_field: str, value: float, marker: str
+) -> None:
+    harness: Final = make_runner(content=jsonl(chat_row("row-1", "hi", **{timeout_field: value})))
+    await harness.create_and_finish()
+
+    assert harness.router.acompletion.await_args.kwargs.get(marker) is True
+
+
+async def test_a_row_without_its_own_timeout_cannot_claim_the_callers_timeout_markers() -> None:
+    harness: Final = make_runner(
+        content=jsonl(chat_row("row-1", "hi", client_side_timeout=True, client_side_stream_ttft_timeout=True))
+    )
+    await harness.create_and_finish()
+
+    kwargs: Final = harness.router.acompletion.await_args.kwargs
+    assert "client_side_timeout" not in kwargs
+    assert "client_side_stream_ttft_timeout" not in kwargs
+
+
 async def test_a_key_allowed_to_mock_keeps_its_rows_mock_response() -> None:
     harness: Final = make_runner(
         content=jsonl(chat_row("row-1", "hi", mock_response="canned")),

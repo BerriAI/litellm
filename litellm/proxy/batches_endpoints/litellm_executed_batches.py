@@ -41,6 +41,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
     client_pricing_fields_stripped_for,
     client_pricing_metadata_fields_stripped_for,
+    client_timeout_markers,
     metadata_variable_name_for_route,
     normalized_metadata_object,
     untrusted_root_fields_stripped_for,
@@ -760,6 +761,7 @@ class LiteLLMExecutedBatchRunner:
         params: Final = MappingProxyType(
             {
                 **_without_proxy_owned_metadata(body),
+                **client_timeout_markers(body),
                 "model": run.model,
                 **self._proxy_metadata(run, body),
                 "disable_fallbacks": True,
