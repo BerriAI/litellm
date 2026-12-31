@@ -1259,6 +1259,11 @@ def _first_token_predates_the_attempt(logging_obj: "LiteLLMLogging") -> bool:
             return False
 
 
+def _drop_first_token_unless_cancelled(attempt: StreamAttempt, error: BaseException) -> None:
+    if isinstance(error, Exception):
+        attempt.drop_first_token(attempt.request)
+
+
 def _continues_client_output(request: Mapping[str, object]) -> bool:
     from litellm.litellm_core_utils.routing_common_utils import MID_STREAM_CONTINUATION_KWARG
     from litellm.router_utils.pre_call_checks.continuation_prefill_check import (
@@ -3841,8 +3846,8 @@ async def _open_attempt_stream(
                     if fetch_scope.cancelled_caught:
                         raise _mid_stream_retry_trigger(expired())
                 return await _aread_first_chunk(stream, chat_deadline, expired)
-            except BaseException:
-                attempt.drop_first_token(attempt.request)
+            except BaseException as error:
+                _drop_first_token_unless_cancelled(attempt, error)
                 with anyio.CancelScope(shield=True), contextlib.suppress(BaseException):
                     await stream.aclose()
                 raise

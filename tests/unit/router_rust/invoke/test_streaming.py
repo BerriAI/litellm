@@ -439,6 +439,43 @@ async def test_a_timed_attempt_that_fails_before_text_keeps_the_first_token_only
     assert (logging_obj.completion_start_time is not None) is client_saw_output
 
 
+@pytest.mark.asyncio
+async def test_a_timed_attempt_the_client_abandons_keeps_its_first_token(stream_attempt: StreamAttempt) -> None:
+    request_start: Final = datetime(2026, 1, 1, 12, 0, 0)
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=request_start,
+        litellm_call_id="abandoned-timed-attempt",
+        function_id="f",
+    )
+
+    async def role_chunk_then_stall() -> AsyncIterator[ModelResponseStream]:
+        yield ModelResponseStream(choices=[StreamingChoices(delta=Delta(role="assistant"))])
+        await anyio.sleep_forever()
+
+    source: Final = CustomStreamWrapper(
+        completion_stream=role_chunk_then_stall(),
+        model="gpt-4o-mini",
+        custom_llm_provider="cached_response",
+        logging_obj=logging_obj,
+    )
+    attempt: Final = replace(
+        stream_attempt,
+        op="acompletion",
+        request=_PRIMARY_REQUEST,
+        kwargs=MappingProxyType({"stream": True, "litellm_logging_obj": logging_obj}),
+    )
+
+    with anyio.move_on_after(0.2) as client_gone:
+        await open_attempt_stream(attempt, source, FirstOutputDeadline(seconds=30, at=anyio.current_time() + 30))
+
+    assert client_gone.cancelled_caught
+    assert logging_obj.completion_start_time is not None
+
+
 def test_generic_sync_iterator_owns_its_pod_lease(stream_attempt: StreamAttempt) -> None:
     store: Final = RouterPodSessionStore()
     pods: Final = ("first", "second")
