@@ -50,6 +50,7 @@ from litellm import _logging as litellm_logger_settings
 from litellm._internal_context import current_request_parent_otel_span, in_post_response_phase
 from litellm._logging import format_base64_size, session_id_var, trace_id_var, verbose_logger
 from litellm._service_logger import ServiceLogging
+from litellm._version import version as litellm_version
 from litellm.caching.caching import Cache, DualCache
 from litellm.constants import (
     FAILED_PROMPT_TOKEN_ESTIMATE_KEY,
@@ -2987,6 +2988,27 @@ class TestGetRouterDeploymentModelInfo:
             info = logging_obj.get_router_deployment_model_info()
             assert info is not None
             assert info["input_cost_per_token"] == 7e-06
+        finally:
+            litellm.model_cost.pop(deployment_id, None)
+
+    @pytest.mark.parametrize("price_key", ["ocr_add_on_cost_per_page", "ocr_query_fields_cost_per_page"])
+    def test_add_on_only_deployment_pricing_counts_as_declared_pricing(self, logging_obj, price_key: str) -> None:
+        deployment_id = "deploy-ocr-add-on-only-pricing-1"
+        litellm.model_cost[deployment_id] = {
+            "id": deployment_id,
+            "litellm_provider": "azure_ai",
+            "mode": "ocr",
+            price_key: 0.5,
+        }
+        logging_obj.litellm_params = {
+            "litellm_metadata": {"model_info": {"id": deployment_id}},
+            "model": "azure_ai/doc-intelligence/prebuilt-layout",
+        }
+        logging_obj.model_call_details["model"] = "azure_ai/doc-intelligence/prebuilt-layout"
+        try:
+            info = logging_obj.get_router_deployment_model_info()
+            assert info is not None
+            assert info[price_key] == 0.5
         finally:
             litellm.model_cost.pop(deployment_id, None)
 
@@ -10930,6 +10952,26 @@ def test_get_standard_logging_object_payload_includes_litellm_call_id(logging_ob
 
     assert payload is not None
     assert payload["litellm_call_id"] == call_id
+
+
+@pytest.mark.parametrize("status", ["success", "failure"])
+def test_get_standard_logging_object_payload_names_the_running_litellm_version(
+    logging_obj: LitellmLogging, status: Literal["success", "failure"]
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+
+    now: Final = dt_object(2026, 1, 1, 12, 0, 0)
+    payload: Final = get_standard_logging_object_payload(
+        kwargs={"model": "gpt-4o", "messages": []},
+        init_response_obj={},
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status=status,
+    )
+
+    assert payload is not None
+    assert payload["litellm_version"] == litellm_version
 
 
 @pytest.mark.parametrize(

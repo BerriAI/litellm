@@ -70,7 +70,9 @@ def _resolve_routed_model_info(model: str) -> ModelInfo:
         return get_model_info(model=base_model, custom_llm_provider="fireworks_ai")
 
 
-def cost_per_token(model: str, usage: Usage, current_time: datetime | None = None) -> tuple[float, float]:
+def cost_per_token(
+    model: str, usage: Usage, current_time: datetime | None = None, service_tier: str | None = None
+) -> tuple[float, float]:
     """
     Calculates the cost per token for a given model, prompt tokens, and completion tokens,
     swapping in the model's off_peak_pricing rates while one of its windows is open.
@@ -79,6 +81,7 @@ def cost_per_token(model: str, usage: Usage, current_time: datetime | None = Non
         - model: str, the model name without provider prefix
         - usage: LiteLLM Usage block, containing anthropic caching information
         - current_time: the moment the request is billed at; defaults to now, UTC
+        - service_tier: the tier the call was served on, billed at the row's rates for that tier when it has them
 
     Returns:
         Tuple[float, float] - prompt_cost_in_usd, completion_cost_in_usd
@@ -88,6 +91,7 @@ def cost_per_token(model: str, usage: Usage, current_time: datetime | None = Non
         model=model,
         usage=usage,
         custom_llm_provider=model_info["litellm_provider"],
+        service_tier=service_tier,
         model_info=model_info,
         current_time=current_time,
     )

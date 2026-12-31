@@ -308,3 +308,75 @@ def test_metrics_under_a_root_path_still_requires_auth(monkeypatch):
 
     response = client.get("/metrics")
     assert response.status_code == 401, response.text
+
+
+_METRICS_UPSTREAM = "http://127.0.0.1:9/metrics-upstream"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("builtin_metrics", "status"), [(False, 200), (True, 401)], ids=["configured", "builtin"])
+async def test_an_open_entry_at_metrics_opens_only_its_own_handler(
+    monkeypatch, httpx_transport, respx_mock, builtin_metrics, status
+):
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        InitPassThroughEndpointHelpers,
+        _register_pass_through_endpoint,
+    )
+    from litellm.proxy.proxy_server import openai_exception_handler
+
+    entry = {"id": "open-metrics", "path": "/metrics", "target": _METRICS_UPSTREAM, "auth": False}
+    monkeypatch.setattr(litellm, "require_auth_for_metrics_endpoint", True)
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"pass_through_endpoints": [entry]})
+    app = FastAPI(exception_handlers={ProxyException: openai_exception_handler})
+    app.add_middleware(PrometheusAuthMiddleware)
+    served = []
+    if builtin_metrics:
+
+        @app.get("/metrics")
+        async def metrics():
+            served.append("builtin")
+            return {"served_by": "builtin"}
+
+    await _register_pass_through_endpoint(endpoint=entry, app=app, premium_user=False, visited_endpoints=set())
+    upstream = respx_mock.get(_METRICS_UPSTREAM).respond(json={"served_by": "configured"})
+
+    try:
+        with TestClient(app) as client:
+            response = client.get("/metrics")
+    finally:
+        InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint_id="open-metrics")
+
+    assert response.status_code == status, response.text
+    assert served == []
+    assert upstream.called is (not builtin_metrics)
+
+
+@pytest.mark.asyncio
+async def test_metrics_auth_still_runs_in_front_of_a_bare_asgi_app(monkeypatch):
+    monkeypatch.setattr(litellm, "require_auth_for_metrics_endpoint", True)
+    auth_saw_endpoint = []
+
+    async def reject(request, api_key, **kwargs):
+        auth_saw_endpoint.append(request.scope.get("endpoint"))
+        raise Exception("Invalid API key")
+
+    monkeypatch.setattr("litellm.proxy.middleware.prometheus_auth_middleware.user_api_key_auth", reject)
+
+    async def inner(scope, receive, send):
+        raise AssertionError("the wrapped app must not run when auth refuses")
+
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "method": "GET", "path": "/metrics", "headers": [], "query_string": b""}
+    await PrometheusAuthMiddleware(inner)(scope, receive, send)
+
+    assert sent[0]["status"] == 401
+    assert auth_saw_endpoint == [None]

@@ -49,6 +49,7 @@ from litellm._logging import (
     verbose_logger,
 )
 from litellm._uuid import uuid
+from litellm._version import version as litellm_version
 from litellm.batches.batch_utils import RecordedBatchCost, handle_completed_batch
 from litellm.caching.caching import DualCache
 from litellm.caching.caching_handler import LLMCachingHandler
@@ -192,6 +193,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.error_normalization import normalize_error
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+from litellm.litellm_core_utils.guardrail_token_map import GuardrailTokenMaps
 from litellm.litellm_core_utils.hidden_params import (
     HIDDEN_PARAMS_ATTR,
     get_hidden_params,
@@ -637,6 +639,8 @@ _DEPLOYMENT_PRICING_KEYS: Final = (
     "ocr_cost_per_page_batches",
     "annotation_cost_per_page",
     "annotation_cost_per_page_batches",
+    "ocr_add_on_cost_per_page",
+    "ocr_query_fields_cost_per_page",
 )
 _INPUT_PRICING_KEY_PREFIXES: Final = (
     "input_cost_per_token",
@@ -1854,6 +1858,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.failed_attempts_billed_on_success: tuple[ServedRound, ...] = ()
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
         self.logging_only_guardrail_masked: bool = False
+        self.guardrail_token_maps: GuardrailTokenMaps = GuardrailTokenMaps()
 
     def copy_for_new_call(self, litellm_call_id: str, start_time: datetime.datetime) -> "Logging":
         """One turn of a long-lived connection: the connection's deployment, key and metadata under its own call id,
@@ -2340,6 +2345,7 @@ class Logging(LiteLLMLoggingBaseClass):
         so callers don't need to manually plumb them into litellm_params.
         """
         base_litellm_params: Final[dict[str, object]] = {}
+        self.model_call_details.pop("model_id", None)
 
         # The proxy creates the logger before routing. Use this attempt's resolved
         # credential type, clearing any subscription marker on an API-key retry.
@@ -8490,6 +8496,7 @@ def build_custom_logger_compatible_class(
                 OpenTelemetryV2Config,
                 background_service_spans_from_yaml,
                 otel_v2_yaml_settings,
+                provider_model_as_request_model_from_yaml,
                 server_span_metadata_keys_from_yaml,
             )
 
@@ -8497,8 +8504,13 @@ def build_custom_logger_compatible_class(
             yaml_server_span_keys: Final = server_span_metadata_keys_from_yaml(
                 (litellm.callback_settings or {}).get("otel")
             )
+            yaml_provider_model: Final = provider_model_as_request_model_from_yaml(
+                (litellm.callback_settings or {}).get("otel")
+            )
             for callback in _in_memory_loggers:
                 if isinstance(callback, OpenTelemetryV2):
+                    if yaml_provider_model is not None:
+                        callback.config.provider_model_as_request_model = yaml_provider_model
                     if yaml_setting is not None:
                         callback.config.emit_background_service_spans = yaml_setting
                         callback.background_service_spans_db_override = None
@@ -10677,6 +10689,7 @@ def get_standard_logging_object_payload(
                 logging_obj=logging_obj,
                 litellm_params=litellm_params,
             ),
+            litellm_version=litellm_version,
             call_type=call_type or "",
             cache_hit=cache_hit,
             stream=stream,
