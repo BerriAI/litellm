@@ -2632,6 +2632,74 @@ def test_cluster_settings_share_clean_scans_through_the_cluster_client(monkeypat
     assert built == ["cluster", "single"]
 
 
+class _HangingCleanScanStore(_CleanScanStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.reading: Final = asyncio.Event()
+
+    async def async_batch_get_cache(self, key_list: list[str]) -> Mapping[str, object]:  # mutable-ok: matches RedisCache
+        self.reading.set()
+        await asyncio.Event().wait()
+        return {}
+
+
+@pytest.mark.asyncio
+async def test_a_request_cancelled_during_the_shared_cache_read_is_still_redacted_before_it_is_logged():
+    store: Final = _HangingCleanScanStore()
+    data: Final = _clean_message_request("password=hunter2hunter2")
+    hook: Final = asyncio.create_task(_pre_call(_worker(store), data))
+    await store.reading.wait()
+    hook.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await hook
+    assert data["messages"][0]["content"] == "password=[REDACTED]"
+
+
+@pytest.mark.asyncio
+async def test_a_scan_that_gives_up_waiting_for_another_configs_settings_frees_its_thread(monkeypatch: pytest.MonkeyPatch):
+    """Later scans on that thread must not wait behind a request that already gave up."""
+    clock: Final = _ScanClock()
+    holding: Final = threading.Event()
+    release_holder: Final = threading.Event()
+
+    def scan(lines: Sequence[str], first_owned_line: int = 1) -> frozenset[tuple[str, str]]:
+        if lines[0] == "holder":
+            holding.set()
+            release_holder.wait(timeout=10)
+        return frozenset()
+
+    monkeypatch.setattr(secret_detection, "_scan_clock", clock)
+    monkeypatch.setattr(secret_detection, "_scan_lines", scan)
+    other_config: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="other",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_removed": [{"name": "CredentialKeywordDetector"}]},
+    )
+    limited: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="hide-secrets",
+        event_hook="pre_call",
+        default_on=True,
+        scan_timeout_seconds=5,
+        scan_timeout_fallback="fail_open",
+    )
+    holder: Final = asyncio.create_task(_pre_call(other_config, _clean_message_request("holder")))
+    try:
+        assert await asyncio.to_thread(holding.wait, 5)
+        gave_up: Final = asyncio.create_task(_pre_call(limited, _clean_message_request("large " + "x" * 70_000)))
+        for _ in range(500):
+            if any(secret_detection._detect_secrets_settings._waiting.values()):
+                break
+            await asyncio.sleep(0.01)
+        clock.advance(10)
+        await asyncio.wait_for(gave_up, timeout=5)
+        await asyncio.wait_for(_pre_call(other_config, _clean_message_request("later " + "y" * 70_000)), timeout=5)
+        assert not holder.done()
+    finally:
+        release_holder.set()
+    await holder
+
+
 def _worker(store: object, **kwargs: object) -> _ENTERPRISE_SecretDetection:
     from litellm_enterprise.enterprise_callbacks.secret_detection_shared_cache import SharedCleanScans
 

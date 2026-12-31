@@ -80,6 +80,10 @@ _small_scans: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hide
 _large_scans: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hide-secrets-scan-large")
 
 
+# How often a scan waiting for another config's settings checks whether its request gave up.
+_SETTINGS_WAIT_POLL_SECONDS: Final = 0.05
+
+
 class _DetectSecretsSettings:
     """detect-secrets keeps its plugin and filter settings in one process-wide object, so scans under the same config
     share it while any of them runs, and a scan under another config waits until none does. A config that is waiting
@@ -97,29 +101,46 @@ class _DetectSecretsSettings:
         return self._active[0] != key or any(count for other, count in self._waiting.items() if other != key)
 
     @contextlib.contextmanager
-    def using(self, key: str, config: Mapping[str, object]) -> Generator[None, None, None]:
-        from detect_secrets.settings import transient_settings
-
+    def using(
+        self, key: str, config: Mapping[str, object], abandoned: Callable[[], bool]
+    ) -> Generator[bool, None, None]:
+        """Yield True while the scan holds the settings, or False without them once ``abandoned`` turned true
+        during the wait, so a scan whose request gave up frees its thread instead of waiting on."""
         with self._changed:
-            self._waiting[key] = self._waiting.get(key, 0) + 1  # rebind-ok: count of scans waiting on this config
-            try:
-                _ = self._changed.wait_for(lambda: not self._must_wait(key))
-            finally:
-                self._waiting[key] -= 1  # rebind-ok: count of scans waiting on this config
-            if self._active is None:
-                settings: Final[contextlib.AbstractContextManager[object]] = transient_settings(config)  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
-                _ = settings.__enter__()  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # detect-secrets is not installed for type checking
-                try:
-                    _register_plugin_classes()
-                except BaseException:
-                    _ = settings.__exit__(None, None, None)  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # detect-secrets is not installed for type checking
-                    raise
-                self._active = (key, settings)  # rebind-ok: the settings every running scan shares
-            self._users += 1  # rebind-ok: scans running under the active settings
+            acquired: Final = self._wait_for_turn(key, abandoned)
+            if acquired:
+                self._activate(key, config)
+        if not acquired:
+            yield False
+            return
         try:
-            yield
+            yield True
         finally:
             self._release()
+
+    def _wait_for_turn(self, key: str, abandoned: Callable[[], bool]) -> bool:
+        self._waiting[key] = self._waiting.get(key, 0) + 1  # rebind-ok: count of scans waiting on this config
+        try:
+            while self._must_wait(key) and not abandoned():
+                _ = self._changed.wait(timeout=_SETTINGS_WAIT_POLL_SECONDS)
+        finally:
+            self._waiting[key] -= 1  # rebind-ok: count of scans waiting on this config
+            self._changed.notify_all()
+        return not self._must_wait(key)
+
+    def _activate(self, key: str, config: Mapping[str, object]) -> None:
+        from detect_secrets.settings import transient_settings
+
+        if self._active is None:
+            settings: Final[contextlib.AbstractContextManager[object]] = transient_settings(config)  # pyright: ignore[reportUnknownVariableType]  # detect-secrets is not installed for type checking
+            _ = settings.__enter__()  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # detect-secrets is not installed for type checking
+            try:
+                _register_plugin_classes()
+            except BaseException:
+                _ = settings.__exit__(None, None, None)  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # detect-secrets is not installed for type checking
+                raise
+            self._active = (key, settings)  # rebind-ok: the settings every running scan shares
+        self._users += 1  # rebind-ok: scans running under the active settings
 
     def _release(self) -> None:
         with self._changed:
@@ -1060,8 +1081,10 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
     ) -> frozenset[tuple[str, str]] | None:
         if abandoned():
             return None
-        with _detect_secrets_settings.using(self._detect_secrets_config_key, self._detect_secrets_config):
-            if abandoned():
+        with _detect_secrets_settings.using(
+            self._detect_secrets_config_key, self._detect_secrets_config, abandoned
+        ) as acquired:
+            if not acquired or abandoned():
                 return None
             return _scan_lines(lines) if first_owned_line == 1 else _scan_lines(lines, first_owned_line)
 
@@ -1114,16 +1137,38 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
             _ = redact()
         texts: Final = MappingProxyType({_digest(text): text for text in collected.texts})
         unknown: Final = tuple(digest for digest in texts if not self._is_clean(digest))
-        shared: Final = (
-            frozenset[bytes]()
-            if self._shared_clean_scans is None
-            else await self._shared_clean_scans.clean(self._clean_scan_key_prefix, unknown)
-        )
+        budget: Final = _ScanBudget(stop=threading.Event(), limit=self._scan_timeout_seconds)
+        try:
+            shared: Final = (
+                frozenset[bytes]()
+                if self._shared_clean_scans is None
+                else await self._shared_clean_scans.clean(self._clean_scan_key_prefix, unknown)
+            )
+        except asyncio.CancelledError:
+            uncached: Final = self._start_scan(MappingProxyType({digest: texts[digest] for digest in unknown}), budget)
+            await self._finish_after_cancel(redact, texts, uncached[0], budget)
+            raise
         self._remember_clean(shared)
         to_scan: Final = MappingProxyType({digest: texts[digest] for digest in unknown if digest not in shared})
         if not to_scan:
             return self._finish(redact, texts, MappingProxyType({}))
-        budget: Final = _ScanBudget(stop=threading.Event(), limit=self._scan_timeout_seconds)
+        scan, started = self._start_scan(to_scan, budget)
+        try:
+            _ = await started.wait()
+            scanned: Final = await asyncio.wait_for(asyncio.shield(scan), timeout=self._scan_timeout_seconds)
+        except asyncio.TimeoutError:
+            budget.stop.set()
+            return self._on_scan_timeout()
+        except asyncio.CancelledError:
+            await self._finish_after_cancel(redact, texts, scan, budget)
+            raise
+        if not scanned.complete:
+            return self._on_scan_timeout()
+        return self._finish(redact, texts, scanned.findings)
+
+    def _start_scan(
+        self, to_scan: Mapping[bytes, str], budget: _ScanBudget
+    ) -> "tuple[asyncio.Future[_ScanOutcome], asyncio.Event]":
         loop: Final = asyncio.get_running_loop()
         started: Final = asyncio.Event()
 
@@ -1134,23 +1179,21 @@ class _ENTERPRISE_SecretDetection(CustomGuardrail):
         lane: Final = _small_scans if sum(map(len, to_scan.values())) <= _SMALL_SCAN_CHARS else _large_scans
         scan: Final = loop.run_in_executor(lane, contextvars.copy_context().run, scan_once_started)
         scan.add_done_callback(self._share_clean)
-        try:
-            _ = await started.wait()
-            scanned: Final = await asyncio.wait_for(asyncio.shield(scan), timeout=self._scan_timeout_seconds)
-        except asyncio.TimeoutError:
-            budget.stop.set()
-            return self._on_scan_timeout()
-        except asyncio.CancelledError:
-            # A cancelled request is still logged, so it finishes redacting before the cancellation surfaces.
-            with contextlib.suppress(Exception):
-                late: Final = await asyncio.shield(scan)
-                if late.complete:
-                    _ = self._finish(redact, texts, late.findings)
-            budget.stop.set()
-            raise
-        if not scanned.complete:
-            return self._on_scan_timeout()
-        return self._finish(redact, texts, scanned.findings)
+        return scan, started
+
+    async def _finish_after_cancel(
+        self,
+        redact: Callable[[], object],
+        texts: Mapping[bytes, str],
+        scan: "asyncio.Future[_ScanOutcome]",
+        budget: _ScanBudget,
+    ) -> None:
+        """A cancelled request is still logged, so it finishes redacting before the cancellation surfaces."""
+        with contextlib.suppress(Exception):
+            late: Final = await asyncio.shield(scan)
+            if late.complete:
+                _ = self._finish(redact, texts, late.findings)
+        budget.stop.set()
 
     def _finish(self, redact: Callable[[], _T], texts: Mapping[bytes, str], scanned: Mapping[bytes, _Findings]) -> _T:
         with _planned(_UseScanResults(findings={**dict.fromkeys(texts, ()), **scanned})):
