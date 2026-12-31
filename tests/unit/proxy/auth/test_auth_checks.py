@@ -1907,15 +1907,13 @@ async def test_a_team_models_wildcard_name_still_grants_what_the_team_model_serv
 def _team_x_object(
     models: list[str], recorded: list[str] | None, proxy_admin_wildcards: list[str] | None = None
 ) -> LiteLLM_TeamTable:
-    from litellm.constants import PROXY_ADMIN_WILDCARDS_METADATA_KEY, TEAM_MODEL_WILDCARDS_METADATA_KEY
+    from litellm.constants import TEAM_MODEL_WILDCARDS_METADATA_KEY
 
     return LiteLLM_TeamTable(
         team_id="team-x",
         models=models,
-        metadata={
-            **({} if recorded is None else {TEAM_MODEL_WILDCARDS_METADATA_KEY: recorded}),
-            **({} if proxy_admin_wildcards is None else {PROXY_ADMIN_WILDCARDS_METADATA_KEY: proxy_admin_wildcards}),
-        },
+        metadata={} if recorded is None else {TEAM_MODEL_WILDCARDS_METADATA_KEY: recorded},
+        proxy_admin_wildcards=proxy_admin_wildcards or [],
     )
 
 
@@ -1981,11 +1979,13 @@ async def test_a_live_team_models_wildcard_reaches_no_proxy_admin_model_whatever
     "metadata",
     [
         {"team_model_wildcards": "unreadable"},
-        {"team_model_wildcards": ["admin-*"], "proxy_admin_granted_wildcards": "unreadable"},
+        {"proxy_admin_granted_wildcards": ["admin-*"], "proxy_admin_wildcards": ["admin-*"]},
     ],
 )
 @pytest.mark.asyncio
-async def test_an_unreadable_team_record_never_opens_proxy_admin_models(metadata: dict[str, object]) -> None:
+async def test_no_team_metadata_value_opens_proxy_admin_models_through_a_team_models_wildcard(
+    metadata: dict[str, object],
+) -> None:
     with pytest.raises(ProxyException) as denied:
         await can_team_access_model(
             model="admin-tagged",

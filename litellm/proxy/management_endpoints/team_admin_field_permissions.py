@@ -22,7 +22,6 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     ADMIN_ONLY_BATCH_LIMIT_METADATA_KEYS,
     OTEL_SERVICE_NAME_METADATA_KEYS,
-    PROXY_ADMIN_WILDCARDS_METADATA_KEY,
     TEAM_MODEL_WILDCARDS_METADATA_KEY,
 )
 from litellm.integrations.lens.policy import LENS_ENABLED_METADATA_KEY
@@ -91,7 +90,7 @@ _METADATA_FOLDED_FIELDS: Final[frozenset[str]] = frozenset(
     (*LiteLLM_ManagementEndpoint_MetadataFields, *LiteLLM_ManagementEndpoint_MetadataFields_Premium)
 )
 _SYSTEM_MANAGED_METADATA_KEYS: Final[frozenset[str]] = frozenset(
-    {"team_member_budget_id", TEAM_MODEL_WILDCARDS_METADATA_KEY, PROXY_ADMIN_WILDCARDS_METADATA_KEY}
+    {"team_member_budget_id", TEAM_MODEL_WILDCARDS_METADATA_KEY}
 )
 PROXY_CONTROLLED_TEAM_METADATA_KEYS: Final[frozenset[str]] = frozenset(
     (
