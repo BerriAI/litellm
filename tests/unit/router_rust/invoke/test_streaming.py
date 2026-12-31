@@ -1781,6 +1781,19 @@ def test_a_sync_call_that_stops_for_a_human_runs_that_step_on_its_waiting_main_t
     assert login_ran_on.get_nowait() is threading.main_thread()
 
 
+@dataclass(frozen=True, kw_only=True)
+class _DueWhileAHumanIsAsked(FirstOutputDue):
+    asking: threading.Event
+
+    @property
+    def at(self) -> float:
+        return 0.0 if self.asking.is_set() else time.monotonic() + 3600
+
+    def restart(self) -> None:
+        self.asking.clear()
+        super().restart()
+
+
 @pytest.mark.parametrize("logs_in_while", ("calling", "fetching"))
 def test_a_sync_chat_stream_that_stopped_for_a_human_past_its_first_output_deadline_streams_its_answer(
     stream_attempt: StreamAttempt, logs_in_while: str
@@ -1788,12 +1801,16 @@ def test_a_sync_chat_stream_that_stopped_for_a_human_past_its_first_output_deadl
     upstream, connection = socket.socketpair()
     with upstream, connection, _provider_client_over(connection) as provider_client:
         attempt: Final = _chat_attempt(stream_attempt)
-        deadline: Final = _deadline_in(stream_attempt, 2)
+        asking: Final = threading.Event()
+        missed: Final = _deadline_in(stream_attempt, 3600).due.missed
+        deadline: Final = SyncFirstOutputDeadline(
+            seconds=3600, due=_DueWhileAHumanIsAsked(seconds=3600, missed=missed, asking=asking)
+        )
 
         def logged_in_lines() -> Iterator[ModelResponseStream]:
             if not can_block_current_thread():
                 raise _NeedsAHuman
-            _ = wait_for_a_human(lambda: time.sleep(max(0.0, deadline.due.at - time.monotonic()) + 0.1))
+            _ = wait_for_a_human(asking.set)
             return _provider_lines(provider_client, reads_first_line=False)
 
         def call() -> CustomStreamWrapper:
