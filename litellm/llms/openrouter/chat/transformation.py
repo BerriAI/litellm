@@ -15,6 +15,7 @@ import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 import litellm
+from litellm.litellm_core_utils.core_helpers import declare_upstream_usage_cost
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_params
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_class_defaults
@@ -227,6 +228,7 @@ class OpenrouterConfig(OpenAIGPTConfig):
             json_mode=json_mode,
         )
 
+        declare_upstream_usage_cost(model_response, getattr(getattr(model_response, "usage", None), "cost", None))
         response_json: Final = _JSON_OBJECT.validate_python(raw_response.json())
         response_provider: Final = response_json.get("provider")
         if isinstance(response_provider, str) and response_provider:

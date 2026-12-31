@@ -252,9 +252,13 @@ def test_a_margin_bills_streamed_and_non_streamed_eden_responses_the_same(eden_k
     stream = litellm.responses(model=MODEL, input="Say OK", stream=True)
     events = list(stream)
 
-    assert events[-1].response.usage.cost == pytest.approx(non_streamed.usage.cost)
-    assert stream.logging_obj.model_call_details["response_cost"] == pytest.approx(
-        non_streamed._hidden_params["response_cost"]
+    assert (non_streamed.usage.cost, non_streamed._hidden_params["response_cost"]) == (
+        pytest.approx(EDEN_REPORTED_COST),
+        pytest.approx(EDEN_REPORTED_COST),
+    )
+    assert (events[-1].response.usage.cost, stream.logging_obj.model_call_details["response_cost"]) == (
+        pytest.approx(EDEN_REPORTED_COST),
+        pytest.approx(EDEN_REPORTED_COST),
     )
 
 

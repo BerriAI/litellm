@@ -165,10 +165,10 @@ from litellm.litellm_core_utils.classifier_logging import (
     is_classifier_call,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    PROVIDER_DECLARED_USAGE_COST,
     as_object_list,
     as_str_mapping,
     attribute_or_none,
-    billed_usage_cost,
     claude_subscription_covers_cost,
     claude_subscription_usage,
     decoded_json_object,
@@ -4136,7 +4136,7 @@ class Logging(LiteLLMLoggingBaseClass):
         return (
             self._provider_reported_cost == 0
             or get_response_cost_from_hidden_params(get_hidden_params_dict(result)) == 0
-            or billed_usage_cost(result, custom_llm_provider) == 0
+            or finite_cost(get_hidden_params_dict(result).get(PROVIDER_DECLARED_USAGE_COST)) == 0
         )
 
     def _response_price_is_known(self, result: object, cost: float, payload: StandardLoggingPayload) -> bool:

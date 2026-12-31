@@ -11,9 +11,10 @@ Docs: https://openrouter.ai/docs/api/reference/responses/overview
 from collections.abc import Mapping
 from typing import Final
 
+import httpx
+
 import litellm
-from litellm.litellm_core_utils.core_helpers import UPSTREAM_USAGE_COST, finite_cost
-from litellm.litellm_core_utils.hidden_params import set_hidden_params
+from litellm.litellm_core_utils.core_helpers import declare_upstream_usage_cost
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
@@ -45,6 +46,20 @@ class OpenRouterResponsesAPIConfig(OpenAIResponsesAPIConfig):
     @property
     def custom_llm_provider(self) -> LlmProviders:
         return LlmProviders.OPENROUTER
+
+    def transform_response_api_response(
+        self,
+        model: str,
+        raw_response: httpx.Response,
+        logging_obj: LiteLLMLoggingObj,
+    ) -> ResponsesAPIResponse:
+        response: Final = super().transform_response_api_response(
+            model=model,
+            raw_response=raw_response,
+            logging_obj=logging_obj,
+        )
+        _declare_reported_cost(response)
+        return response
 
     def transform_streaming_response(
         self,
@@ -105,6 +120,4 @@ class OpenRouterResponsesAPIConfig(OpenAIResponsesAPIConfig):
 
 def _declare_reported_cost(response: ResponsesAPIResponse) -> None:
     usage: Final = responses_api_response_typed_where_valid(response).usage
-    cost: Final = finite_cost(usage.cost) if usage is not None else None
-    if cost is not None:
-        set_hidden_params(response, {**response.hidden_params, UPSTREAM_USAGE_COST: cost})
+    declare_upstream_usage_cost(response, usage.cost if usage is not None else None)

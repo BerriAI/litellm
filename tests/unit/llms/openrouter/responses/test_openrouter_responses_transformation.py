@@ -347,6 +347,7 @@ def test_openrouter_responses_bill_the_reported_cost_with_the_configured_discoun
     assert response._hidden_params["response_cost"] == pytest.approx(_discounted_and_margined(0.25))
     assert response.usage is not None
     assert response.usage.cost == pytest.approx(_discounted_and_margined(0.25))
+    assert _openrouter_bill(response, priced_openrouter_model) == pytest.approx(_discounted_and_margined(0.25))
 
 
 @pytest.mark.parametrize("cost", [0.25, 0])

@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
 import pytest
+import respx
 from fastapi import HTTPException
 import websockets.exceptions
 from pydantic import BaseModel, TypeAdapter
@@ -1828,6 +1829,70 @@ async def test_streamed_responses_outside_the_usage_channel_keep_their_bill(
 
     terminal: Final = await _stream_upstream_usage(model, usage, recorder)
 
+    assert terminal.response.usage is not None
+    assert terminal.response.usage.cost == pytest.approx(expected)
+    assert recorder.costs == (pytest.approx(expected),)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["sdk_on_an_unmapped_model", "router_without_native_streaming"])
+async def test_a_faked_openrouter_responses_stream_bills_the_reported_cost_with_adjustments_once(
+    monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    model: Final = "openrouter/test-org/faked-stream-reported-cost"
+    if route == "router_without_native_streaming":
+        _register_streamed_cost_model(model, "openrouter")
+    monkeypatch.setattr(litellm, "cost_discount_config", {"openrouter": _STREAM_DISCOUNT})
+    monkeypatch.setattr(
+        litellm,
+        "cost_margin_config",
+        {"openrouter": {"percentage": _STREAM_MARGIN_PERCENT, "fixed_amount": _STREAM_MARGIN_FIXED}},
+    )
+    recorder: Final = _LoggedResponseCosts()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content).get("stream") is not True
+        return httpx.Response(
+            200,
+            json={
+                "id": "resp_faked_stream",
+                "created_at": 1,
+                "model": "test-org/faked-stream-reported-cost",
+                "object": "response",
+                "output": [],
+                "status": "completed",
+                "usage": {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30, "cost": 0.25},
+            },
+        )
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    deployment: Final = {"model": model, "api_key": "sk-test", "api_base": "https://upstream.test/v1"}
+    with respx.mock(assert_all_called=False) as upstream:
+        upstream.route(host="upstream.test").mock(side_effect=respond)
+        stream: Final = (
+            await litellm.Router(
+                model_list=[
+                    {
+                        "model_name": "openrouter-faked-stream",
+                        "litellm_params": deployment,
+                        "model_info": {"supports_native_streaming": False},
+                    }
+                ]
+            ).aresponses(model="openrouter-faked-stream", input="hi", stream=True)
+            if route == "router_without_native_streaming"
+            else await litellm.aresponses(**deployment, input="hi", stream=True)
+        )
+        received: Final = [event async for event in stream]
+    await asyncio.wait_for(recorder.logged.wait(), timeout=30)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    expected: Final = 0.25 * (1 - _STREAM_DISCOUNT) * (1 + _STREAM_MARGIN_PERCENT) + _STREAM_MARGIN_FIXED
+    terminal: Final = received[-1]
+    assert isinstance(terminal, ResponseCompletedEvent)
     assert terminal.response.usage is not None
     assert terminal.response.usage.cost == pytest.approx(expected)
     assert recorder.costs == (pytest.approx(expected),)
