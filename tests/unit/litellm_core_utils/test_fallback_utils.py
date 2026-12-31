@@ -2044,3 +2044,61 @@ async def test_acompletion_context_window_fallback_runs_the_pre_call_deployment_
         ["system", "user"],
         ["system", "user"],
     ]
+
+
+class _SystemPromptInserter(CustomLogger):
+    async def async_pre_call_deployment_hook(
+        self, kwargs: dict[str, object], call_type: CallTypes | None
+    ) -> dict[str, object] | None:
+        messages = kwargs.get("messages")
+        if isinstance(messages, list):
+            messages.insert(0, {"role": "system", "content": "be brief"})
+        return kwargs
+
+
+@pytest.mark.timeout(30, method="thread")
+@pytest.mark.asyncio
+async def test_acompletion_context_window_fallback_runs_a_hook_that_edits_messages_in_place_once_per_model(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "num_retries", None)
+    monkeypatch.setattr(litellm, "callbacks", [_SystemPromptInserter()])
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=_overflow_then_answer()
+    )
+
+    _ = await python_acompletion(
+        model=SMALL_CONTEXT_MODEL,
+        messages=[{"role": "user", "content": "hello"}],
+        api_key="test-key",
+        context_window_fallback_dict={SMALL_CONTEXT_MODEL: LARGE_CONTEXT_MODEL},
+    )
+
+    assert [[message["role"] for message in json.loads(call.request.content)["messages"]] for call in route.calls] == [
+        ["system", "user"],
+        ["system", "user"],
+    ]
+
+
+@pytest.mark.timeout(30, method="thread")
+@pytest.mark.asyncio
+async def test_acompletion_context_window_fallback_to_a_named_provider_uses_that_providers_credentials(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "num_retries", None)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-env-key")
+    _ = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(return_value=_context_window_exceeded())
+    anthropic: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, json=ANTHROPIC_ANSWER)
+    )
+
+    _ = await python_acompletion(
+        model=SMALL_CONTEXT_MODEL,
+        messages=[{"role": "user", "content": "hello"}],
+        api_key="caller-openai-key",
+        context_window_fallback_dict={SMALL_CONTEXT_MODEL: "anthropic/claude-haiku-4-5"},
+    )
+
+    assert [call.request.headers.get("x-api-key") for call in anthropic.calls] == ["anthropic-env-key"]

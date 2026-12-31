@@ -130,6 +130,7 @@ from litellm.litellm_core_utils.fallback_utils import (
     aopen_fallback_attempt_stream,
     checked_fallback_attempt,
     completion_with_context_window_fallback,
+    context_window_fallback_snapshot,
     context_window_fallback_target,
     open_fallback_attempt_stream,
     report_failed_sync_fallback_attempt,
@@ -3059,7 +3060,7 @@ def client(original_function):
                 bind_budget_reservation_to_callbacks(logging_obj.litellm_params)
 
             kwargs["litellm_logging_obj"] = logging_obj
-            request_before_deployment_hooks = kwargs  # pyright: ignore[reportUnknownVariableType]  # kwargs is the untyped request dict  # rebind-ok: the request as deployment hooks receive it
+            request_before_deployment_hooks = context_window_fallback_snapshot(kwargs, model)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict  # rebind-ok: the request before deployment hooks edit it
             modified_kwargs: Final = await async_pre_call_deployment_hook(kwargs, call_type, include_v2=True)
             transcription_runs_unstreamed: Final = _transcription_runs_unstreamed(call_type, kwargs, modified_kwargs)
             if modified_kwargs is not None:

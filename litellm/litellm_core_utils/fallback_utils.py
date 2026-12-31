@@ -41,7 +41,7 @@ _PROVIDER_BOUND_PARAMS: Final = UPSTREAM_BOUND_PARAMS | {
     "headers",
     "litellm_credential_name",
 }
-_MODEL_BOUND_PARAMS: Final = frozenset(CustomPricingLiteLLMParams.model_fields) | {"base_model", "model_info"}
+_MODEL_BOUND_PARAMS: Final = frozenset(CustomPricingLiteLLMParams.model_fields) | {"base_model"}
 _GLOBAL_FALLBACKS_OFF: Final[ContextVar[bool]] = ContextVar("litellm_global_model_fallbacks_off", default=False)
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -321,12 +321,27 @@ def context_window_fallback_target(request_kwargs: Mapping[str, object], model: 
     return target if isinstance(target, str) else None
 
 
+def context_window_fallback_snapshot(request_kwargs: Mapping[str, object], model: object) -> Mapping[str, object]:
+    if context_window_fallback_target(request_kwargs, model) is None:
+        return request_kwargs
+    copied: Final = _REQUEST_KWARGS.validate_python(safe_deep_copy(without(request_kwargs, "litellm_logging_obj")))
+    return {**copied, "litellm_logging_obj": request_kwargs.get("litellm_logging_obj")}
+
+
+def _names_another_provider(plan: _FallbackPlan, target: str) -> bool:
+    named: Final = target.split("/", 1)[0] if "/" in target else None
+    if named not in litellm.provider_list:
+        return False
+    return named != _provider_of(plan.original_model, plan.base_kwargs.get("custom_llm_provider"))
+
+
 def _context_window_fallback(
     call: Callable[..., object], args: tuple[object, ...], request_kwargs: Mapping[str, object], target: str
 ) -> tuple[_FallbackPlan, _FallbackAttempt]:
     positional: Final[Mapping[str, object]] = inspect.signature(call).bind_partial(*args).arguments
     plan: Final = _fallback_plan({**positional, **without(request_kwargs, "context_window_fallback_dict")})
-    inherited: Final = without(plan.base_kwargs, *_MODEL_BOUND_PARAMS)
+    provider_bound: Final = _PROVIDER_BOUND_PARAMS if _names_another_provider(plan, target) else frozenset[str]()
+    inherited: Final = without(plan.base_kwargs, *_MODEL_BOUND_PARAMS, "model_info", *provider_bound)
     request: Final = filter_internal_params(_REQUEST_KWARGS.validate_python(safe_deep_copy(inherited)))
     return plan, _FallbackAttempt(
         model=target,
