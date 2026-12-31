@@ -2885,6 +2885,33 @@ def test_embeddings_batch_line_drops_a_config_that_is_not_an_object_under_drop_p
     assert row == _uploaded_rows(config, deployment, [_embeddings_entry_with(**entry_body)])[0]
 
 
+@pytest.mark.parametrize(
+    ("block", "known_fields"),
+    [
+        pytest.param(
+            {"type": "text", "text": "hello", "unknown_field": 1}, {"type": "text", "text": "hello"}, id="text"
+        ),
+        pytest.param(
+            {"type": "file", "file": {"file_id": "gs://my-bucket/clip.mp4", "unknown_field": 1}},
+            {"type": "file", "file": {"file_id": "gs://my-bucket/clip.mp4"}},
+            id="file",
+        ),
+    ],
+)
+def test_embeddings_batch_line_drops_an_unknown_content_block_key_under_deployment_drop_params(
+    config: VertexAIFilesConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    block: Mapping[str, object],
+    known_fields: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    deployment: Final = {**_EMBEDDINGS_DEPLOYMENT, "drop_params": True}
+
+    (row,) = _uploaded_rows(config, deployment, [_embeddings_entry_with(input=[block])])
+
+    assert row == _uploaded_rows(config, deployment, [_embeddings_entry_with(input=[known_fields])])[0]
+
+
 def test_embeddings_batch_line_with_a_config_that_is_not_an_object_is_refused_without_drop_params(
     config: VertexAIFilesConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:

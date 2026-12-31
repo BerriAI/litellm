@@ -1709,33 +1709,35 @@ class TestEmbedContentConfigParams:
 
         assert request["embedContentConfig"] == {"documentOcr": True, "audioTrackExtraction": True}
 
-    def test_named_params_override_a_top_level_config_that_overrides_extra_body(self) -> None:
-        request: Final = transform_openai_input_gemini_embed_content(
-            input=["hello"],
-            model="gemini-embedding-2",
-            optional_params={
+    @pytest.mark.parametrize("request_for", _REQUEST_FOR)
+    def test_named_params_override_an_extra_body_config_that_overrides_a_top_level_config(
+        self, request_for: Callable[[Mapping[str, object]], Mapping[str, object]]
+    ) -> None:
+        request: Final = request_for(
+            {
                 "audio_track_extraction": False,
-                "embedContentConfig": {"audioTrackExtraction": True, "documentOcr": True},
-                "extra_body": {"embedContentConfig": {"documentOcr": False, "autoTruncate": False}},
-            },
+                "embedContentConfig": {"audioTrackExtraction": True, "documentOcr": True, "autoTruncate": True},
+                "extra_body": {"embedContentConfig": {"audioTrackExtraction": True, "documentOcr": False}},
+            }
         )
 
         assert request["embedContentConfig"] == {
             "audioTrackExtraction": False,
-            "documentOcr": True,
-            "autoTruncate": False,
+            "documentOcr": False,
+            "autoTruncate": True,
         }
 
     @pytest.mark.parametrize("request_for", _REQUEST_FOR)
     @pytest.mark.parametrize(
-        "caller_config",
-        [{"embedContentConfig": {"audioTrackExtraction": True}}, {"audio_track_extraction": True}],
+        ("caller_config", "audio_track_extraction"),
+        [({"embedContentConfig": {"audioTrackExtraction": True}}, False), ({"audio_track_extraction": True}, True)],
         ids=["top-level-config", "named-param"],
     )
     def test_a_snake_case_extra_body_config_merges_into_the_one_config_sent(
         self,
         request_for: Callable[[Mapping[str, object]], Mapping[str, object]],
         caller_config: dict[str, object],
+        audio_track_extraction: bool,
     ) -> None:
         request: Final = request_for(
             {
@@ -1745,7 +1747,7 @@ class TestEmbedContentConfigParams:
         )
 
         assert "embed_content_config" not in request
-        assert request["embedContentConfig"] == {"autoTruncate": False, "audioTrackExtraction": True}
+        assert request["embedContentConfig"] == {"autoTruncate": False, "audioTrackExtraction": audio_track_extraction}
 
     @pytest.mark.parametrize("request_for", _REQUEST_FOR)
     def test_a_snake_case_extra_body_config_alone_is_sent_as_given(

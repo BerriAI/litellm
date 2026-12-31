@@ -612,8 +612,8 @@ def _spelled_embed_content_config(fields: Mapping[str, object]) -> Mapping[objec
 
 
 def _embed_content_config(optional_params: Mapping[str, object]) -> Mapping[str, object]:
-    """The `embedContentConfig` a caller set as a top-level object or as named params, on top of any config it sent in
-    `extra_body`."""
+    """The `embedContentConfig` a caller set as named params, over any config it sent in `extra_body`, over a top-level
+    config object, so a top-level config only fills fields the other two leave unset."""
     named_config: Final = {
         field: optional_params[param]
         for param, field in _EMBED_CONTENT_CONFIG_FIELD_BY_PARAM.items()
@@ -624,8 +624,8 @@ def _embed_content_config(optional_params: Mapping[str, object]) -> Mapping[str,
         return {}
     return {
         _EMBED_CONTENT_CONFIG_FIELD: {
-            **_spelled_embed_content_config(extra_body_fields(optional_params)),
             **top_level_config,
+            **_spelled_embed_content_config(extra_body_fields(optional_params)),
             **named_config,
         }
     }
