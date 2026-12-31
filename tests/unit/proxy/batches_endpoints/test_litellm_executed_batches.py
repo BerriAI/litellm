@@ -1381,6 +1381,20 @@ async def test_rows_price_by_the_deployment_unless_the_key_allows_client_pricing
     )
 
 
+async def test_chat_rows_log_none_of_the_status_their_litellm_metadata_claims() -> None:
+    row: Final = chat_row("row-1", "hi")
+    body: Final = row["body"]
+    assert isinstance(body, dict)
+    claimed_row: Final = {**row, "body": {**body, "litellm_metadata": {"status": "failure", "app_flow": "checkout"}}}
+    harness: Final = make_runner(content=jsonl(claimed_row))
+    await harness.create_and_finish("/v1/chat/completions")
+
+    logged: Final = as_str_mapping(harness.router.acompletion.await_args.kwargs.get("litellm_metadata"))
+    assert logged is not None
+    assert "status" not in logged
+    assert logged.get("app_flow") == "checkout"
+
+
 async def test_responses_row_cannot_claim_another_keys_semantic_cache_scope() -> None:
     semantic_cache: Final = Cache(
         type=LiteLLMCacheType.VALKEY_SEMANTIC, host="localhost", port="6379", similarity_threshold=0.8

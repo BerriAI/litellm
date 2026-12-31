@@ -191,10 +191,13 @@ fn scrub_raw_model_from_error_information(information: &Value, raw_model: &str) 
     if matches!(information, Value::None) || raw_model.is_empty() {
         return information.clone();
     }
+    let spellings = raw_model_spellings(raw_model);
+    if let Value::Str(content) = information {
+        return Value::Str(scrub_raw_model_from_error_text(content, &spellings));
+    }
     let Some(items) = entries(information) else {
         return information.clone();
     };
-    let spellings = raw_model_spellings(raw_model);
     Value::Dict(
         items
             .iter()
@@ -245,10 +248,7 @@ fn placeholder_stored_request(
                 Some("model_group") => (key.clone(), text(persisted_model_group)),
                 Some("error_information") => (
                     key.clone(),
-                    match value {
-                        Value::Dict(_) => scrub_raw_model_from_error_information(value, raw_model),
-                        other => other.clone(),
-                    },
+                    scrub_raw_model_from_error_information(value, raw_model),
                 ),
                 _ => (key.clone(), value.clone()),
             })
