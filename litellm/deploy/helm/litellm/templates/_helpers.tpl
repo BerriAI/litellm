@@ -51,8 +51,7 @@ resolve their name, component label and selector through these.
 {{- end -}}
 
 {{- define "litellm.proxy.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "litellm.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+{{ include "litellm.releaseLabels" . }}
 app.kubernetes.io/component: proxy
 {{- end -}}
 
@@ -178,9 +177,18 @@ Secret the chart generates when `masterKey.generate` is true.
 {{- $origin -}}
 {{- end -}}
 
+{{- define "litellm.labelValue" -}}
+{{- $plain := fromYaml (printf "value: %s" .) -}}
+{{- ternary . (quote .) (kindIs "string" $plain.value) -}}
+{{- end -}}
+
+{{- define "litellm.releaseLabels" -}}
+app.kubernetes.io/name: {{ include "litellm.name" . | include "litellm.labelValue" }}
+app.kubernetes.io/instance: {{ include "litellm.labelValue" .Release.Name }}
+{{- end -}}
+
 {{- define "litellm.commonLabels" -}}
-app.kubernetes.io/name: {{ include "litellm.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+{{ include "litellm.releaseLabels" . }}
 {{ include "litellm.chartLabels" . }}
 {{- end -}}
 
@@ -215,25 +223,22 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 Per-component selector labels — used in both Service selectors and Deployment matchLabels.
 */}}
 {{- define "litellm.gateway.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "litellm.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+{{ include "litellm.releaseLabels" . }}
 app.kubernetes.io/component: gateway
 {{- end -}}
 
 {{- define "litellm.backend.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "litellm.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+{{ include "litellm.releaseLabels" . }}
 app.kubernetes.io/component: backend
 {{- end -}}
 
 {{- define "litellm.ui.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "litellm.name" . }}
-app.kubernetes.io/instance: {{ .Release.Name }}
+{{ include "litellm.releaseLabels" . }}
 app.kubernetes.io/component: ui
 {{- end -}}
 
 {{- define "litellm.quotedReleaseLabels" -}}
-app.kubernetes.io/name: {{ include "litellm.name" . }}
+app.kubernetes.io/name: {{ include "litellm.name" . | include "litellm.labelValue" }}
 app.kubernetes.io/instance: {{ .Release.Name | quote }}
 {{- end -}}
 

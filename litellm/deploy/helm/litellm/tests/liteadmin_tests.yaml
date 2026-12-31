@@ -15,6 +15,8 @@ tests:
           count: 0
 
   - it: enabled renders a Deployment, Service and PVC on the shared image
+    release:
+      name: "false"
     set:
       liteadmin.enabled: true
       liteadmin.existingSecret: liteadmin-secret
@@ -41,6 +43,18 @@ tests:
           path: spec.template.spec.containers[0].args
           value: ["--admin-agent"]
         documentIndex: 0
+      - equal:
+          path: spec.selector.matchLabels["app.kubernetes.io/instance"]
+          value: "false"
+        documentIndex: 0
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/instance"]
+          value: "false"
+        documentIndex: 0
+      - equal:
+          path: spec.selector["app.kubernetes.io/instance"]
+          value: "false"
+        documentIndex: 1
 
   - it: refuses to render without liteadmin.existingSecret
     set:

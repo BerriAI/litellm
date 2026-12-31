@@ -54,6 +54,7 @@ tests:
     values:
       - ./values/required.yaml
     set:
+      nameOverride: "0012"
       controlPlane.enabled: true
       image.tag: "1.112.0"
       controlPlane.masterKeySecretName: fleet-admin
@@ -65,6 +66,10 @@ tests:
       - equal:
           path: metadata.labels["app.kubernetes.io/instance"]
           value: "true"
+        template: control-plane/service.yaml
+      - equal:
+          path: spec.selector["app.kubernetes.io/name"]
+          value: "0012"
         template: control-plane/service.yaml
 
   - it: rejects the default image tag when the control plane is enabled
