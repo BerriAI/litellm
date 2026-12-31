@@ -2931,32 +2931,8 @@ class TestVLLMProxyRoute:
         assert payloads[1]["system_fingerprint"] == "fp-1"
         assert body.endswith(b"data: [DONE]\n\n")
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("deployment_models", "upstream_stream_options"),
-        [
-            (("hosted_vllm/Qwen/Qwen3-0.6B",), {"include_usage": True}),
-            (("hosted_vllm/Qwen/Qwen3-0.6B", "hosted_vllm/Qwen/Qwen3-1.7B"), {"include_usage": True}),
-            (("azure/gpt-6.1-sol",), {"include_usage": "false"}),
-            (("hosted_vllm/Qwen/Qwen3-0.6B", "azure/gpt-6.1-sol"), {"include_usage": "false"}),
-        ],
-    )
-    async def test_vllm_proxy_route_reads_the_usage_flag_the_way_every_routed_server_reads_it(
-        self, httpx_transport: None, deployment_models, upstream_stream_options
-    ):
-        router = litellm.Router(
-            model_list=[
-                {
-                    "model_name": "router-model",
-                    "litellm_params": {
-                        "model": model,
-                        "api_base": "http://upstream.invalid",
-                        "api_version": "2025-04-01-preview",
-                    },
-                }
-                for model in deployment_models
-            ]
-        )
+    @staticmethod
+    async def _stream_options_the_upstream_receives(router: litellm.Router, caller: UserAPIKeyAuth) -> object:
         mock_request = MagicMock(spec=Request)
         mock_request.method = "POST"
         mock_request.headers = {"content-type": "application/json"}
@@ -2985,12 +2961,76 @@ class TestVLLMProxyRoute:
                 endpoint="/chat/completions",
                 request=mock_request,
                 fastapi_response=MagicMock(spec=Response),
-                user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
+                user_api_key_dict=caller,
             )
             relayed = b"".join([piece async for piece in result.body_iterator])
 
         assert relayed.endswith(b"data: [DONE]\n\n")
-        assert json.loads(served.calls.last.request.content)["stream_options"] == upstream_stream_options
+        return json.loads(served.calls.last.request.content)["stream_options"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("deployment_models", "upstream_stream_options"),
+        [
+            (("hosted_vllm/Qwen/Qwen3-0.6B",), {"include_usage": True}),
+            (("vllm/Qwen/Qwen3-0.6B",), {"include_usage": True}),
+            (("hosted_vllm/Qwen/Qwen3-0.6B", "hosted_vllm/Qwen/Qwen3-1.7B"), {"include_usage": True}),
+            (("azure/gpt-6.1-sol",), {"include_usage": "false"}),
+            (("hosted_vllm/Qwen/Qwen3-0.6B", "azure/gpt-6.1-sol"), {"include_usage": "false"}),
+        ],
+    )
+    async def test_vllm_proxy_route_reads_the_usage_flag_the_way_every_routed_server_reads_it(
+        self, httpx_transport: None, deployment_models, upstream_stream_options
+    ):
+        router = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "router-model",
+                    "litellm_params": {
+                        "model": model,
+                        "api_base": "http://upstream.invalid",
+                        "api_version": "2025-04-01-preview",
+                    },
+                }
+                for model in deployment_models
+            ]
+        )
+
+        sent_upstream = await self._stream_options_the_upstream_receives(router, UserAPIKeyAuth(api_key="hashed-token"))
+
+        assert sent_upstream == upstream_stream_options
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("team_id", "upstream_stream_options"),
+        [("team-a", {"include_usage": True}), ("team-b", {"include_usage": "false"})],
+    )
+    async def test_vllm_proxy_route_reads_the_usage_flag_for_the_deployments_the_callers_team_routes_to(
+        self, httpx_transport: None, team_id, upstream_stream_options
+    ):
+        router = litellm.Router(
+            model_list=[
+                {
+                    "model_name": "router-model",
+                    "litellm_params": {
+                        "model": "azure/gpt-6.1-sol",
+                        "api_base": "http://upstream.invalid",
+                        "api_version": "2025-04-01-preview",
+                    },
+                },
+                {
+                    "model_name": "model_name_team-a_1",
+                    "litellm_params": {"model": "hosted_vllm/Qwen/Qwen3-0.6B", "api_base": "http://upstream.invalid"},
+                    "model_info": {"id": "team-a-vllm", "team_id": "team-a", "team_public_model_name": "router-model"},
+                },
+            ]
+        )
+
+        sent_upstream = await self._stream_options_the_upstream_receives(
+            router, UserAPIKeyAuth(api_key="hashed-token", team_id=team_id)
+        )
+
+        assert sent_upstream == upstream_stream_options
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("stream_options", [None, {"include_usage": True}])
