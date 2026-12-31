@@ -880,6 +880,11 @@ def _none_tool_choice(tool_choice: object) -> object:
     return {"type": "none"} if choice is not None and choice.get("type") in ("tool", "any") else "none"
 
 
+def _auto_tool_choice(tool_choice: object) -> object:
+    choice: Final = _object_mapping(tool_choice)
+    return {"type": "auto"} if choice is not None and choice.get("type") in ("tool", "any") else "auto"
+
+
 def _requires_a_tool(tool_choice: object) -> bool:
     choice: Final = _object_mapping(tool_choice)
     return tool_choice == "required" or (choice is not None and choice.get("type") == "any")
@@ -1891,7 +1896,12 @@ class ToolPermissionGuardrail(CustomGuardrail):
         return frozenset(tool_type for _, tool_type in targets if tool_type is not None)
 
     def _rewritten_tool_choice(
-        self, tool_choice: object, removed_names: frozenset[str], removed_types: frozenset[str], tools_remain: bool
+        self,
+        tool_choice: object,
+        removed_names: frozenset[str],
+        removed_types: frozenset[str],
+        tools_remain: bool,
+        added_tools_remain: bool,
     ) -> object:
         named: Final = self._get_named_tool_choice(tool_choice)
         if named is not None and named in removed_names:
@@ -1905,7 +1915,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
             kept: Final = [entry for entry in allowed if not _is_removed_entry(entry, removed_names, removed_types)]
             return _with_allowed_tool_entries(choice, kept) if kept and tools_remain else _none_tool_choice(choice)
         if not tools_remain and (named is not None or _requires_a_tool(tool_choice)):
-            return _none_tool_choice(tool_choice)
+            return _auto_tool_choice(tool_choice) if added_tools_remain else _none_tool_choice(tool_choice)
         return tool_choice
 
     def _modify_request_with_permission_errors(
@@ -1946,6 +1956,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
             removed_names=removed_names,
             removed_types=removed_types,
             tools_remain=tools_remain,
+            added_tools_remain=bool(kept_added_tools),
         )
         rewritten: Final = tuple(
             self._rewritten_layer_fields(kept, rewrite_choice, removed_names, "function" in kept_types)
